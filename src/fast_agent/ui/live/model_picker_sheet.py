@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
+from urllib.parse import parse_qsl
 
 from rich.text import Text
 
+from fast_agent.llm.compaction_support import CompactAt
 from fast_agent.llm.llamacpp_discovery import (
     LlamaCppDiscoveryError,
     candidate_local_llamacpp_urls,
@@ -24,6 +27,7 @@ from fast_agent.llm.model_overlays import (
     ModelOverlayManifest,
     ModelOverlayMetadata,
     ModelOverlayPicker,
+    is_ephemeral_model_overlay,
     load_model_overlay_registry,
     write_model_overlay_manifest,
 )
@@ -54,6 +58,8 @@ from fast_agent.ui.model_picker_common import (
 )
 from fast_agent.ui.model_picker_state import (
     LOCAL_TAB_KEY,
+    PROVIDER_DISPLAY_NAME_OVERRIDES,
+    READY_TAB_KEY,
     LocalLlamaCppModel,
     ModelPickerController,
     ModelPickerRow,
@@ -79,7 +85,7 @@ if TYPE_CHECKING:
 DEFAULT_LLAMACPP_PROBE_TIMEOUT_SECONDS = 1.5
 _LLAMACPP_CUSTOM_ROW_KEY = "__llamacpp_custom__"
 
-type _SheetMode = Literal["browse", "custom_spec", "llamacpp"]
+type _SheetMode = Literal["browse", "custom_spec", "llamacpp", "tune", "connect", "save", "saved"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,9 +282,17 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         is_turn_active: Callable[[], bool] | bool = False,
         show_detail: bool = True,
         startup: bool = False,
+        insert: bool = False,
     ) -> None:
         self.controller = controller
         self._startup = startup
+        self._insert = insert
+        self._child: InteractiveSheet[str | None] | None = None
+        self._editing_row: ModelPickerRow | None = None
+        self._saved_spec = ""
+        self._query_caret = len(controller.query)
+        self._chord = False
+        self._cols = 100
         self._agent_name = agent_name
         self._mode: _SheetMode = "browse"
         self._compact = False
@@ -311,6 +325,8 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         self._finish_cb = callback
 
     def _turn_active(self) -> bool:
+        if self._insert:
+            return False
         if callable(self._is_turn_active):
             return bool(self._is_turn_active())
         return bool(self._is_turn_active)
@@ -337,6 +353,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
 
     def set_viewport(self, cols: int, rows: int) -> None:
         # A stacked inspector crowds the list on phones and short landscape screens.
+        self._cols = cols
         self._compact = compact_viewport(cols, rows)
         if not self._compact:
             self._compact_detail = False
@@ -372,6 +389,15 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         )
 
     def frame(self) -> SheetFrame:
+        if self._child is not None:
+            return self._child.frame()
+        if self._mode == "saved":
+            return SheetFrame(
+                title="Overlay saved",
+                summary="Workers need the same overlay and credentials",
+                rows=(SheetRow(key="saved", label=self._saved_spec),),
+                hints=(esc_hint("back"), enter_hint(self._verb())),
+            )
         if self._mode == "custom_spec":
             return self._custom_spec_frame()
         if self._mode == "llamacpp":
@@ -379,43 +405,176 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         return self._browse_frame()
 
     def handle(self, event: InputEvent) -> SheetStep[ModelPickerOutcome | None] | None:
+        if self._child is not None:
+            step = self._child.handle(event)
+            if step is not None and step.done:
+                return self._finish_child(step.result)
+            return SheetStep(effect=step.effect if step else None)
+        if self._mode == "saved":
+            if isinstance(event, KeyEvent):
+                if event.name == "enter":
+                    return self._resolved(self._saved_spec)
+                if event.name in ("escape", "ctrl_c", "ctrl_d"):
+                    self._mode = "browse"
+            return SheetStep()
         if self._mode == "custom_spec":
             return self._handle_custom_spec(event)
         if self._mode == "llamacpp":
             return self._handle_llamacpp(event)
         return self._handle_browse(event)
 
+    def _verb(self) -> str:
+        if self._insert:
+            return "insert"
+        if self._startup:
+            return "start"
+        return "queue" if self._turn_active() else "switch"
+
+    def _resolved(self, spec: str) -> SheetStep[ModelPickerOutcome | None]:
+        return SheetStep(
+            done=True,
+            result=ModelPickerOutcome(
+                resolved_model=spec,
+                selected_model=spec,
+                provider=infer_initial_picker_provider(spec),
+            ),
+        )
+
+    def _finish_child(self, spec: str | None) -> SheetStep[ModelPickerOutcome | None]:
+        mode, row = self._mode, self._editing_row
+        self._mode, self._child, self._editing_row = "browse", None, None
+        if spec is None:
+            return SheetStep()
+        if mode == "connect":
+            return self._resolved(spec)
+        if mode == "save":
+            self._saved_spec = spec
+            self._mode = "saved"
+        elif row is not None:
+            self.controller.set_selection_spec(row, spec)
+            self._detail_scroll = 0
+        return SheetStep()
+
+    def _connect(self, url: str = "") -> SheetStep[ModelPickerOutcome | None]:
+        from fast_agent.ui.live.model_connection import ModelConnection
+
+        child = ModelConnection(
+            initial_url=url,
+            insert=self._insert,
+            config_path=self.controller.config_path,
+            start_path=self.controller.start_path,
+        )
+        self._mode, self._child = "connect", child
+
+        def finish(spec: str | None) -> None:
+            if self._child is child:
+                step = self._finish_child(spec)
+                if step.done and self._finish_cb is not None:
+                    self._finish_cb(step.result)
+
+        child.set_finish_callback(finish)
+        return SheetStep()
+
+    @staticmethod
+    def _can_edit(row: ModelPickerRow) -> bool:
+        return not (
+            row.credential_pending
+            or row.option.activation_action
+            or row.refer_to_docs
+            or row.llamacpp_model
+            or row.availability != "active"
+            or is_generic_custom_model(row.provider_key, row.option)
+            or is_llamacpp_import_model(row.provider_key, row.option)
+        )
+
+    def _edit_model(self, name: str) -> SheetStep[ModelPickerOutcome | None]:
+        row = self.controller.selected_row()
+        if row is None or not self._can_edit(row):
+            return SheetStep()
+        spec = self.controller.selection_spec(row)
+        if name == "ctrl_s":
+            from fast_agent.ui.live.model_overlay_save import ModelOverlaySave
+
+            self._child = ModelOverlaySave(
+                spec, start_path=self.controller.start_path, config_path=self.controller.config_path
+            )
+            self._mode = "save"
+            return SheetStep()
+
+        from fast_agent.ui.live.model_tuning import ModelTuning, cycle_effort
+
+        caps = self.controller.get_capabilities(self.controller.display_spec(row))
+        if name == "f3":
+            self._editing_row = row
+            self._child = ModelTuning(
+                spec,
+                caps,
+                allow_profile=bool(
+                    caps and caps.provider in {Provider.GENERIC, Provider.OPENRESPONSES}
+                ),
+            )
+            self._mode = "tune"
+        else:
+            tuned = cycle_effort(spec, caps, -1 if name == "shift_f6" else 1)
+            if tuned != spec:
+                self.controller.set_selection_spec(row, tuned)
+            else:
+                self._status = "No adjustable reasoning levels for this model."
+                self._status_kind = "info"
+        return SheetStep()
+
+    def _url_query(self) -> bool:
+        return self.controller.query.lower().startswith(("http://", "https://"))
+
     # ── Browse mode ──────────────────────────────────────────────────────────
 
     def _browse_frame(self) -> SheetFrame:
-        rows = self.controller.visible_rows()
+        unified = self.controller.unified
+        connecting = unified and (self.controller.active_tab.key == "connect" or self._url_query())
+        rows = () if connecting else self.controller.visible_rows()
         tabs = tuple(
             SheetTab(
                 label=tab.label,
                 key=tab.key,
-                badge=tab.glyph,
+                badge="" if unified and tab.synthetic else tab.glyph,
                 badge_slot=_availability_slot(tab.availability),
+                label_slot="state.ok_tick" if tab.key == "ready" else "",
             )
             for tab in self.controller.tabs
         )
 
         sheet_rows: list[SheetRow] = []
+        grouped = (
+            unified
+            and not self._compact
+            and not self.controller.query
+            and self.controller.active_tab.key == READY_TAB_KEY
+        )
         for idx, row in enumerate(rows):
-            sheet_rows.append(self._to_sheet_row(row, index=idx))
+            entry = self._to_sheet_row(row, index=idx)
+            if grouped and (idx == 0 or rows[idx - 1].is_recent != row.is_recent):
+                entry = replace(entry, section="Recent" if row.is_recent else "Available")
+            sheet_rows.append(entry)
 
-        selected = self.controller.selected_row()
+        selected = self.controller.selected_row() if rows else None
         detail = (
             self._build_detail(selected) if (self.show_detail and selected is not None) else None
         )
 
         turn_active = self._turn_active()
         summary_parts: list[str] = []
-        if self._agent_name:
+        if self._insert:
+            summary_parts.append("chat unchanged")
+        elif self._agent_name and self._agent_name != "agent":
             summary_parts.append(f"agent {self._agent_name}")
         if self.controller.current_model_spec:
             label = "last used" if self._startup else "current"
             summary_parts.append(f"{label} {self.controller.current_model_spec}")
-        summary_parts.append(self.controller.source)
+        if unified:
+            count = "1 model" if len(rows) == 1 else f"{len(rows)} models"
+            summary_parts.append("temporary overlay" if connecting else count)
+        if not unified or self.controller.source != "curated":
+            summary_parts.append(self.controller.source)
         if self.controller.widened_all_providers:
             summary_parts.append("all providers")
         if turn_active:
@@ -423,7 +582,9 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         summary = " · ".join(summary_parts)
 
         echo: str | None = None
-        if selected is not None:
+        if connecting:
+            echo = "Review URL and credentials before discovery"
+        elif selected is not None:
             echo = self._echo_for_row(selected)
 
         status = self._status
@@ -438,11 +599,54 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         if not turn_active:
             actions.append(action_hint("ctrl+g", "custom"))
         if selected is not None and self.controller.context_options(selected) is not None:
-            actions.append(action_hint("alt+c", "context", priority=PRIO_ACTION))
+            actions.append(action_hint("alt+c", "context", priority=1 if unified else PRIO_ACTION))
         actions.append(action_hint("alt+a", "all"))
 
         inspecting = self.inspecting and detail is not None
-        if self._compact:
+        if unified:
+            verb = self._verb()
+            if connecting:
+                verb = "connect"
+            elif selected is None:
+                verb = "custom" if self.controller.query else ""
+            elif selected.option.activation_action:
+                verb = "sign in"
+            elif self._can_edit(selected):
+                caps = self.controller.get_capabilities(self.controller.display_spec(selected))
+                if caps and caps.reasoning_values:
+                    actions.insert(0, action_hint("f6", "effort", priority=PRIO_ACTION))
+                actions.insert(0, action_hint("f3", "tune", priority=PRIO_ACTION))
+                actions.insert(0, action_hint("ctrl+s", "save", priority=3))
+            if selected:
+                actions.insert(
+                    0, action_hint("f2", "hide" if self.show_detail else "details", priority=3)
+                )
+            actions.insert(
+                0, action_hint("f4" if self.controller.query else "←→", "tabs", priority=3)
+            )
+            if not self._compact and selected and self._access(selected)[0].startswith("$ Metered"):
+                verb += " · $ Metered"
+            hints = list_hints(
+                enter=verb,
+                actions=actions,
+                has_query=bool(self.controller.query),
+                blocking=self._startup,
+                move=bool(rows),
+                in_subview=inspecting,
+            )
+            if self._compact:
+                actions = [a for a in actions if a.key in {"f2", "f3", "f6", "ctrl+s"}]
+                hints = (
+                    esc_step_hint(
+                        has_query=bool(self.controller.query) and not inspecting,
+                        in_subview=inspecting,
+                        blocking=self._startup,
+                    ),
+                    action_hint("↑", ""),
+                    action_hint("↓", ""),
+                    enter_hint(verb),
+                )
+        elif self._compact:
             hints = (
                 esc_step_hint(
                     has_query=bool(self.controller.query) and not inspecting,
@@ -466,7 +670,12 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
                 blocking=self._startup,
             )
         return SheetFrame(
-            title="model",
+            title=(
+                ("start with" if self._startup else "insert" if self._insert else "switch")
+                + " model"
+            )
+            if unified
+            else "model",
             compact_controls=self._compact,
             show_header=not self._compact,
             compact_actions=tuple(actions) if self._compact else (),
@@ -474,18 +683,26 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             rows=() if inspecting else tuple(sheet_rows),
             cursor=self.controller.cursor if sheet_rows else -1,
             query=None if inspecting else self.controller.query,
-            query_placeholder="type to filter…"
+            query_caret=self._query_caret if unified else None,
+            query_placeholder="model, provider or URL…  ·  + connect"
+            if unified
+            else "type to filter…"
             if self._compact
             else "type to filter models…  ·  ←→ providers",
             status=status,
             status_kind=status_kind,
             hints=hints,
-            empty_message=""
+            empty_message="Enter to connect to a model endpoint"
+            if connecting
+            else ""
             if inspecting
             else "(no matching models — press ctrl+g to enter a custom spec)",
             tabs=tabs,
             active_tab=self.controller.active_tab_index,
-            detail=detail,
+            # Keep the list full-width: provider, model and access must be visible together.
+            preview=detail.lines if unified and detail and not inspecting else (),
+            preview_share=0.45,
+            detail=detail if inspecting or not unified else None,
             echo=None if inspecting else echo,
             echo_label="→",
             tall=True,
@@ -495,10 +712,20 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
     def _to_sheet_row(self, row: ModelPickerRow, *, index: int) -> SheetRow:
         badge = ""
         badge_slot = "muted"
-        if row.is_current:
+        if row.is_current and not self._insert:
             badge = "last used" if self._startup else "current"
             badge_slot = "state.ok_tick"
-        elif row.is_default:
+        elif (
+            row.is_recent
+            and self.controller.unified
+            and (
+                self._compact
+                or self.controller.query
+                or self.controller.active_tab.key != READY_TAB_KEY
+            )
+        ):
+            badge = "recent"
+        elif row.is_default and not self._insert:
             badge = "default"
             badge_slot = "focus"
         elif row.is_overlay:
@@ -520,6 +747,8 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
 
         trail = ""
         trail_slot = "muted"
+        if self.controller.unified and row.llamacpp_model is None:
+            return self._route_row(row, index, spec, badge, badge_slot)
         if self.controller.widened_all_providers:
             trail = row.provider_label
         elif row.llamacpp_model is not None:
@@ -563,6 +792,74 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             trail_slot=trail_slot,
         )
 
+    def _route_row(
+        self, row: ModelPickerRow, index: int, spec: str, badge: str, badge_slot: str
+    ) -> SheetRow:
+        provider = row.provider_label
+        label = row.option.preset_token or row.option.label
+        if row.is_overlay:
+            inherited = row.inherited_provider
+            provider = (
+                PROVIDER_DISPLAY_NAME_OVERRIDES.get(inherited.config_name, inherited.display_name)
+                if inherited
+                else row.option.spec.partition(".")[0]
+            )
+            badge = "session" if is_ephemeral_model_overlay(label) else "overlay"
+            badge_slot = "role.peer"
+        effort = dict(parse_qsl(spec.partition("?")[2])).get("reasoning", "")
+        if row.is_overlay and not effort:
+            effort = dict(parse_qsl(row.option.spec.partition("?")[2])).get("reasoning", "")
+        access, slot = self._access(row)
+        provider = provider.removesuffix(" (Plan)").removeprefix("GitHub ")
+        # Reserve the trailing cells for the route, even on a narrow terminal.
+        if self._cols < 66:
+            access = access.partition(" · ")[0]
+        gap = " · " if self._cols < 80 else "  "
+        if self._cols >= 80 and len(provider) < 15:
+            provider = provider.ljust(15)
+        return SheetRow(
+            key=f"{row.provider_key}:{row.option.spec}:{index}",
+            label=f"{provider}{gap}{label}",
+            meta=badge,
+            meta_slot=badge_slot,
+            badge=effort,
+            badge_slot="muted",
+            trail=access,
+            trail_slot=slot,
+            state_glyph=row.glyph if row.availability != "active" else "",
+            state_slot=_availability_slot(row.availability),
+            dim=row.availability == "inactive",
+        )
+
+    @staticmethod
+    def _access(row: ModelPickerRow) -> tuple[str, str]:
+        if row.credential_pending:
+            return "checking…", "muted"
+        if row.option.activation_action:
+            return "Sign in", "state.attention"
+        if row.availability != "active":
+            return "Not configured", "muted"
+        if row.is_overlay and row.inherited_provider is None:
+            label = f" · {row.credential_label}" if row.credential_label else ""
+            return f"Cost unknown{label}", "role.peer"
+        key = row.inherited_provider.config_name if row.inherited_provider else row.provider_key
+        if key == Provider.CODEX_RESPONSES.config_name:
+            return (
+                "Plan · Token" if row.credential_label in ("api key", "env") else "Plan · OAuth"
+            ), "state.ok_tick"
+        if key == Provider.COPILOT.config_name:
+            return "Quota · GitHub", "state.ok_tick"
+        if key == Provider.FAST_AGENT.config_name:
+            return "Local", "muted"
+        if key == Provider.GENERIC.config_name:
+            return "Cost unknown", "muted"
+        cred = row.credential_label or ""
+        if cred in ("api key", "env", "hf login") and key != Provider.META_AI.config_name:
+            return "$ Metered · " + (
+                "HF login" if cred == "hf login" else "API key"
+            ), "state.attention"
+        return cred or "Ready", "text"
+
     def _build_detail(self, row: ModelPickerRow) -> SheetDetail:
         strong_s = resolve_style("strong")
         muted_s = resolve_style("muted")
@@ -575,7 +872,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         spec_line = Text()
         spec_line.append("spec        ", style=muted_s)
         spec = self.controller.display_spec(row)
-        spec_line.append(spec, style=strong_s)
+        spec_line.append(row.option.spec if row.is_overlay else spec, style=strong_s)
         lines.append(spec_line)
 
         auth_line = Text()
@@ -584,6 +881,10 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             auth_line.append("checking credentials…", style=muted_s)
         elif row.option.activation_action is not None:
             auth_line.append(f"{row.glyph} sign in / activate on select", style=attn_s)
+        elif self.controller.unified and row.provider_available:
+            access, slot = self._access(row)
+            auth_line.append(f"{row.glyph} ready", style=ok_s)
+            auth_line.append(f" · {access}", style=resolve_style(slot))
         elif row.provider_available:
             cred = (row.credential_label or "").strip()
             if cred and cred.casefold() != "ready":
@@ -599,6 +900,8 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             ov_line = Text()
             ov_line.append("overlay     ", style=muted_s)
             ov_line.append(row.option.preset_token or row.option.spec, style=focus_s)
+            if self._insert:
+                ov_line.append(" · worker needs the same overlay", style=muted_s)
             lines.append(ov_line)
 
         if row.option.fast:
@@ -639,16 +942,31 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
                         else:
                             available = format_context_window(caps.long_context_window)
                             ctx_line.append(f" · {available} available", style=muted_s)
+                    if self.controller.unified:
+                        compact = dict(parse_qsl(spec.partition("?")[2])).get("compact_at")
+                        if compact:
+                            point = CompactAt.parse(compact).describe(caps.context_window)
+                            ctx_line.append(f" · compact at {point}", style=muted_s)
                     lines.append(ctx_line)
                 if caps.reasoning_values:
                     gauge = format_reasoning_gauge(caps.reasoning_values, caps.default_reasoning)
                     r_line = Text()
                     r_line.append("reasoning   ", style=muted_s)
-                    r_line.append(" · ".join(caps.reasoning_values), style=strong_s)
-                    if caps.default_reasoning:
-                        r_line.append(f"  default {caps.default_reasoning}", style=muted_s)
-                    if gauge:
-                        r_line.append(f"  {gauge}", style=focus_s)
+                    if self.controller.unified:
+                        setting = dict(parse_qsl(spec.partition("?")[2])).get(
+                            "reasoning", caps.default_reasoning.removeprefix("effort=")
+                        )
+                        for level in caps.reasoning_values:
+                            if level == setting:
+                                r_line.append(f"[{level}] ", style=focus_s)
+                            else:
+                                r_line.append(f"{level} ", style=muted_s)
+                    else:
+                        r_line.append(" · ".join(caps.reasoning_values), style=strong_s)
+                        if caps.default_reasoning:
+                            r_line.append(f"  default {caps.default_reasoning}", style=muted_s)
+                        if gauge:
+                            r_line.append(f"  {gauge}", style=focus_s)
                     lines.append(r_line)
                 if caps.web_search_supported:
                     ws_line = Text()
@@ -660,6 +978,14 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
                     c_line.append("cache       ", style=muted_s)
                     c_line.append(f"{caps.cache_ttl_default} default ttl", style=muted_s)
                     lines.append(c_line)
+
+        if self.controller.unified and not self.inspecting:
+            # The exact selection already has its own echo line.
+            if not row.is_overlay:
+                lines.pop(0)
+            if row.description:
+                lines.append(Text(row.description, style=muted_s))
+            return SheetDetail(lines=tuple(lines))
 
         if row.description:
             lines.append(Text(""))
@@ -697,6 +1023,8 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         spec = self.controller.selection_spec(row)
         if self._turn_active():
             return f"Queue {spec} for next turn"
+        if self._insert:
+            return f"Insert {spec} · chat unchanged"
         if self._startup:
             return f"Start with {spec}"
         return f"Switch to {spec}"
@@ -715,12 +1043,85 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         return self._model_echo(self.controller.selection_spec(row))
 
     def _model_echo(self, spec: str) -> str:
+        if self._insert or self.controller.unified:
+            return spec
         if self._startup:
             return f"--model {spec}"
         base = f"/model switch {spec}"
         if self._turn_active():
             return f"{base} · ⧗ queued for next turn"
         return base
+
+    def _handle_picker_key(self, event: InputEvent) -> SheetStep[ModelPickerOutcome | None] | None:
+        """Editing the filter never changes a route or its reasoning level."""
+        query = self.controller.query
+        if self._chord:
+            self._chord = False
+            if isinstance(event, TextEvent) and event.text in ("2", "3", "6"):
+                event = KeyEvent("f" + event.text)
+            else:
+                return SheetStep()
+        if isinstance(event, KeyEvent):
+            name = event.name
+            if name == "ctrl_x":
+                self._chord = True
+                self._status = "^X 2 details · 3 configure · 6 reasoning"
+                self._status_kind = "info"
+                return SheetStep()
+            if name == "f2":
+                self._toggle_detail()
+                return SheetStep()
+            if name == "f4":
+                self.controller.next_tab()
+                return SheetStep()
+            if name in ("f3", "f6", "shift_f6", "ctrl_s"):
+                return self._edit_model(name)
+            if name == "enter" and (
+                self.controller.active_tab.key == "connect" or self._url_query()
+            ):
+                return self._connect(query)
+            if not query or self.inspecting:
+                return None
+            edit = apply_single_line_edit_key(
+                query, self._query_caret, name, clear_all_at_zero_ctrl_u=True
+            )
+            if edit is None:
+                return None
+            value, self._query_caret, changed = edit
+            if changed:
+                self.controller.set_query(value)
+                self._detail_scroll = 0
+            return SheetStep()
+        text = event.text
+        if isinstance(event, PasteEvent):
+            text = text.strip()
+            if "--model-auth" in text.casefold() or "--model-api-key-env" in text.casefold():
+                self._status = "Paste only the URL. Choose credentials separately in + Connect."
+                self._status_kind = "warning"
+                return SheetStep()
+            text = re.sub(r"^--model-url(?:\s+|=)", "", text, flags=re.I).strip()
+            if text.lstrip("\"'").casefold().startswith(("http://", "https://")):
+                return self._connect(text)
+            if "://" in text:
+                self._status = "Paste just the endpoint URL to connect."
+                self._status_kind = "warning"
+                return SheetStep()
+        if not query and text == "?":
+            return None
+        if not query and text == "+":
+            return self._connect()
+        text = "".join(c for c in text if c.isprintable())
+        at = min(self._query_caret, len(query))
+        value = query[:at] + text + query[at:]
+        if value.casefold().startswith(("http://", "https://")):
+            self.controller.clear_query()
+            self._query_caret = 0
+            return self._connect(value)
+        self.controller.set_query(value)
+        self._query_caret = at + len(text)
+        self._compact_detail = False
+        self._detail_scroll = 0
+        return SheetStep()
 
     def _handle_browse(self, event: InputEvent) -> SheetStep[ModelPickerOutcome | None] | None:
         self._status = ""
@@ -732,6 +1133,11 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             self.controller.set_cursor(event.row_index)
             self._detail_scroll = 0
             return SheetStep()
+
+        if self.controller.unified:
+            step = self._handle_picker_key(event)
+            if step is not None:
+                return step
 
         if self.inspecting and isinstance(event, KeyEvent):
             if event.name == "escape":
@@ -895,6 +1301,14 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
                 ),
             )
 
+        if (
+            self._insert
+            and row.is_overlay
+            and is_ephemeral_model_overlay(row.selected_value.partition("?")[0])
+        ):
+            self._status = "Session only · save a named overlay before sharing it with workers."
+            self._status_kind = "warning"
+            return SheetStep()
         if row.availability == "inactive":
             if self._armed_inactive_spec != row.option.spec:
                 self._armed_inactive_spec = row.option.spec
@@ -1047,6 +1461,10 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
                 normalized = normalize_generic_model_spec(raw)
                 if not normalized:
                     self._status = "Please enter a non-empty model spec."
+                    self._status_kind = "warning"
+                    return SheetStep()
+                if self._insert and is_ephemeral_model_overlay(raw.partition("?")[0]):
+                    self._status = "Save the session overlay before sharing it with workers."
                     self._status_kind = "warning"
                     return SheetStep()
                 validation = self._validate_custom_input(raw, normalized)
@@ -1406,6 +1824,8 @@ async def run_live_model_selection(
     copilot_preflight_fn: Callable[[dict[str, object]], Awaitable[bool]] | None = None,
     is_turn_active: Callable[[], bool] | bool = False,
     agent_name: str | None = None,
+    insert: bool = False,
+    initial_query: str = "",
 ) -> str | None:
     """Coordinate ``ModelPickerSheet`` with provider activation and snapshot refreshes.
 
@@ -1415,7 +1835,8 @@ async def run_live_model_selection(
     user cancels.
     """
     provider = initial_provider
-    pending_query = ""
+    pending_query = initial_query
+    focus_spec: str | None = None
     confirmed_copilot_auth = False
     start_path = Path(env_dir) if env_dir is not None else None
     resolved_config_path = Path(config_path) if isinstance(config_path, str) else config_path
@@ -1435,25 +1856,44 @@ async def run_live_model_selection(
                 resolved_config_path,
                 start_path=start_path,
                 copilot_authenticated=confirmed_copilot_auth,
+                defer_adc=insert,
             )
 
-        controller = ModelPickerController(
+        controller = await asyncio.to_thread(
+            ModelPickerController,
             snapshot,
             config_path=resolved_config_path,
             start_path=start_path,
-            initial_provider=provider,
+            initial_provider=initial_provider,
             initial_model_spec=default_model,
             default_model=default_model,
             recent_models=recent_models,
+            unified=True,
         )
         if confirmed_copilot_auth:
             controller.apply_copilot_status(True)
+        if pending_status and provider:
+            controller.select_tab(provider)
+        elif insert:
+            # The current chat is context, not an insertion preference.
+            if any(
+                tab.key == "ready" and controller.tab_total_count(tab) for tab in controller.tabs
+            ):
+                controller.select_tab("ready")
+            controller.home()
         if pending_query:
             controller.set_query(pending_query)
+        if focus_spec:
+            for i, row in enumerate(controller.visible_rows()):
+                if controller.selection_spec(row) == focus_spec:
+                    controller.set_cursor(i)
+                    break
 
         sheet = ModelPickerSheet(
             controller,
             agent_name=agent_name,
+            insert=insert,
+            show_detail=False,
             initial_status=pending_status,
             initial_status_kind=pending_status_kind,
             llamacpp_probe_fn=llamacpp_probe_fn,
@@ -1518,6 +1958,7 @@ async def run_live_model_selection(
             if outcome.activation_action.provider == Provider.COPILOT:
                 confirmed_copilot_auth = True
             provider = outcome.provider or outcome.activation_action.provider.config_name
+            focus_spec = outcome.selected_model
             pending_status = f"{outcome.activation_action.provider.display_name} activated."
             pending_status_kind = "info"
             continue

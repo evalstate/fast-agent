@@ -24,6 +24,11 @@ from fast_agent.commands.command_catalog import (
 from fast_agent.mcp.connect_targets import mcp_connect_flag_descriptions
 from fast_agent.ui.prompt.attachment_tokens import encode_local_attachment_reference
 from fast_agent.ui.prompt.completer import AgentCompleter
+from fast_agent.ui.prompt.model_completion import (
+    ModelCompletionIndex,
+    ModelReference,
+    model_reference,
+)
 from fast_agent.ui.prompt.path_index import (
     PathIndex,
     PathMatch,
@@ -44,6 +49,8 @@ from fast_agent.ui.sheet_primitives import SheetFrame, SheetRow
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
+
+    from fast_agent.config import Settings
 
 
 def _format_at_path_whisper(tok: str) -> str:
@@ -74,6 +81,7 @@ class CompletionCandidate:
     state_slot: str = "muted"
     is_dir: bool = False
     rel_path: str = ""
+    model_spec: str = ""
     match_spans: tuple[tuple[int, int], ...] = ()
 
 
@@ -207,7 +215,9 @@ def completion_frame(
         SheetRow(
             key=f"{i}:{c.display}",
             label=_display_label_for_width(c, label_budget=label_budget),
-            meta=c.meta,
+            meta="" if c.model_spec else c.meta,
+            trail=c.meta if c.model_spec else "",
+            trail_slot=c.state_slot,
             badge=c.badge,
             state_glyph=c.state_glyph,
             state_slot=c.state_slot,
@@ -223,7 +233,14 @@ def completion_frame(
     active_is_dir = active is not None and CompletionAdapter.is_directory_candidate(active)
 
     hint_items: list[SheetHint]
-    if is_file_ctx:
+    if active and active.model_spec:
+        hint_items = [
+            action_hint("tab", "insert", priority=PRIO_ANCHOR),
+            move_hint("choose"),
+            action_hint("^X i", "browse"),
+            esc_hint("close"),
+        ]
+    elif is_file_ctx:
         if sel < 0:
             if active_is_dir:
                 hint_items = [
@@ -290,6 +307,7 @@ def completion_frame(
         show_header=False,
         rows=rows,
         cursor=sel,
+        echo=active.text.rstrip() if active and active.model_spec else None,
         hints=tuple(hint_items),
         min_rows=min_rows,
     )
@@ -348,7 +366,10 @@ class CompletionAdapter:
         custom_command_completions: Sequence[str] | None = None,
         file_completer: Callable[[str], Sequence[str]] | None = None,
         path_index: PathIndex | None = None,
+        settings: Settings | None = None,
+        recent_models: Callable[[], Sequence[str]] = tuple,
     ) -> None:
+        self.model_mentions = ModelCompletionIndex(settings, recent_models)
         self._state_lock = threading.Lock()
         self._context_gen: int = 0
         self._context_key: tuple[tuple[str, ...], str | None, Path | None, bool] = (
@@ -445,8 +466,10 @@ class CompletionAdapter:
             self._last_warmed = None
             return True
 
-    def needs_async_warmup(self, text_before_cursor: str) -> bool:
+    def needs_async_warmup(self, text_before_cursor: str, *, requested: bool = False) -> bool:
         """Return True when cursor context may depend on async MCP/tool/plugin or PathIndex caches."""
+        if model_reference(text_before_cursor, requested=requested):
+            return self.model_mentions.needs_refresh()
         last_line = text_before_cursor.rsplit("\n", 1)[-1]
         if "^" in last_line:
             return True
@@ -598,8 +621,38 @@ class CompletionAdapter:
                 )
         return out
 
+    def _model_candidates(
+        self, ref: ModelReference, end: int
+    ) -> tuple[list[CompletionCandidate], str | None]:
+        index = self.model_mentions
+        if index.needs_refresh():
+            return [], "Checking model credentials…"
+        if not index.rows:
+            return [], index.error or "No ready models · ^X m to configure a provider"
+
+        from fast_agent.ui.model_mentions import search_model_mentions
+
+        matches = search_model_mentions(index.rows, ref.query)
+        if not matches:
+            return [], "No matching ready models · ^X i to browse"
+        return [
+            CompletionCandidate(
+                text=ref.replacement(row.spec),
+                display=f"{row.provider} · {row.model}",
+                meta=row.access,
+                badge="recent" if row.recent else "",
+                start=ref.start,
+                end=end,
+                model_spec=row.spec,
+                state_slot="state.attention" if row.metered else "text",
+            )
+            for row in matches[:30]
+        ], None
+
     def query(self, q: CompletionQuery) -> tuple[list[CompletionCandidate], str | None]:
         """Synchronously return warmed or freshly computed ``(candidates, ghost_hint)`` for ``q``."""
+        if ref := model_reference(q.text_before_cursor, requested=q.requested):
+            return self._model_candidates(ref, len(q.text_before_cursor))
         with self._state_lock:
             gen = self._context_gen
             warmed = self._last_warmed
@@ -851,6 +904,18 @@ class CompletionAdapter:
                     return (converted, whisper)
                 return ([], whisper)
 
+        if active_tok.startswith("^") and not full_before.lstrip().startswith(("/", "!")):
+            for trigger, label in (
+                ("^model:", "insert a model · ^m:"),
+                ("^delegate:", "Herdr delegation snippet"),
+            ):
+                if trigger.startswith(active_tok.lower()):
+                    candidates.append(
+                        CompletionCandidate(
+                            trigger, trigger, label, rep_token_start, len(full_before)
+                        )
+                    )
+
         ghost = hint_from_completer or (
             derive_ghost_hint(line_before) if line_offset == 0 else None
         )
@@ -858,6 +923,9 @@ class CompletionAdapter:
 
     async def refresh(self, q: CompletionQuery) -> tuple[list[CompletionCandidate], str | None]:
         """Populate async MCP/tool/plugin and PathIndex caches off-loop."""
+        if ref := model_reference(q.text_before_cursor, requested=q.requested):
+            await self.model_mentions.load()
+            return self._model_candidates(ref, len(q.text_before_cursor))
         with self._state_lock:
             gen = self._context_gen
             idx = self._path_index
@@ -996,6 +1064,19 @@ class CompletionAdapter:
         new_cur = tok_start + len(new_tok)
         return (new_buf, new_cur, True)
 
+    def accept_edit(
+        self,
+        buffer: str,
+        cursor: int,
+        candidates: Sequence[CompletionCandidate],
+        selected_idx: int | None,
+    ) -> tuple[int, int, str] | None:
+        """Resolve a committed edit and remember its exact route for later mentions."""
+        edit = self.resolve_edit(buffer, cursor, candidates, selected_idx)
+        if edit and candidates[0].model_spec:
+            self.model_mentions.record(candidates[(selected_idx or 0) % len(candidates)].model_spec)
+        return edit
+
     @staticmethod
     def resolve_edit(
         buffer: str,
@@ -1013,7 +1094,7 @@ class CompletionAdapter:
         current_slice = buffer[start:end]
 
         # Only step through LCP when user pressed Tab without explicitly selecting a row (`selected_idx is None`)
-        if len(candidates) > 1 and selected_idx is None:
+        if len(candidates) > 1 and selected_idx is None and not sel.model_spec:
             stripped_texts = [c.text.rstrip(" ") for c in candidates]
             lcp = _longest_common_prefix(stripped_texts)
             if len(lcp) > len(current_slice):

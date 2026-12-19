@@ -5241,18 +5241,19 @@ class LiveComposer(Widget):
             toast_fn("attached as ^file: · Ctrl+Z undo")
         return True
 
-    def insert_token_at_cursor(self, token: str) -> None:
+    def insert_token_at_cursor(self, token: str, *, replace_from: int | None = None) -> None:
         ta = self.query_one("#composer-input", _ComposerTextArea)
         cur_offset = self._cursor_offset(ta)
         old_text = ta.text
-        lead = " " if cur_offset > 0 and not old_text[cur_offset - 1].isspace() else ""
+        start = cur_offset if replace_from is None else replace_from
+        lead = " " if start > 0 and not old_text[start - 1].isspace() else ""
         insert = f"{lead}{token}"
         loc = self._offset_to_location(old_text, cur_offset)
         self._menu_idx = None
         self._menu_dismissed_buf = None
         self._force_open = False
-        ta.replace(insert, loc, loc)
-        ta.move_cursor(self._offset_to_location(ta.text, cur_offset + len(insert)))
+        ta.replace(insert, self._offset_to_location(old_text, start), loc)
+        ta.move_cursor(self._offset_to_location(ta.text, start + len(insert)))
         self._update_completion_hint(ta.text)
         if self.is_mounted:
             self._refresh_top_rule()
@@ -5294,12 +5295,13 @@ class LiveComposer(Widget):
                 CompletionQuery(text_before_cursor=before, requested=True, inserted=False)
             )
         if not cands:
-            if before and self._completion_adapter.needs_async_warmup(before):
+            if before and self._completion_adapter.needs_async_warmup(before, requested=True):
+                self._force_open = True
                 self._schedule_async_warmup(before)
                 return True
             return False
         old_text = ta.text
-        edit = CompletionAdapter.resolve_edit(old_text, cur_offset, cands, self._menu_idx)
+        edit = self._completion_adapter.accept_edit(old_text, cur_offset, cands, self._menu_idx)
         if edit is None:
             return False
         rep_start, rep_end, replacement = edit
@@ -5411,6 +5413,8 @@ class LiveComposer(Widget):
             cands = []
         self._current_candidates = cands
         if cands:
+            if cands[0].model_spec and self._menu_idx is None:
+                self._menu_idx = 0
             if self._menu_idx is not None:
                 self._menu_idx = self._menu_idx % len(cands)
         else:
@@ -5422,7 +5426,9 @@ class LiveComposer(Widget):
 
         if self._async_comp_task is not None and not self._async_comp_task.done():
             self._async_comp_task.cancel()
-        if not before or not self._completion_adapter.needs_async_warmup(before):
+        if not before or not self._completion_adapter.needs_async_warmup(
+            before, requested=self._force_open
+        ):
             return
         ta = self.query_one("#composer-input", _ComposerTextArea)
         snap = ta.text

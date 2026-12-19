@@ -1,0 +1,706 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>Model picker · fast-agent Workbench</title>
+<style>
+:root{--ink:#202e2c;--paper:#f4f4ef;--line:#36424f;--dim:#a1afc2;--mint:#88e3c5;--green:#abe78b;--amber:#ffc689;--lilac:#c7bbff;--mono:"DejaVu Sans Mono",Consolas,monospace}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.45 "Ubuntu Sans",system-ui,sans-serif}
+main{max-width:1040px;margin:auto;padding:0 25px 22px}
+header,.bar,nav,.title,.keys,.tabs,.choices,.search,.pair,.actions,.brand,aside{display:flex;align-items:center;gap:12px}
+header,.bar,.title,aside,.pair{justify-content:space-between}
+header{padding:16px 0;border-bottom:1px solid #ced6cf;font-weight:600}
+.brand{gap:10px}.brand i{font-style:normal;color:#879590}
+.logo{background:#173b32;color:var(--mint);padding:3px 7px;border-radius:6px;font:700 16px/1.35 var(--mono)}
+.study{font:11px var(--mono);letter-spacing:1.5px;color:#4d615b}
+h1{margin:0;font-size:clamp(27px,3vw,36px);line-height:1.2;letter-spacing:-1.4px}
+button,input,select{font:inherit;color:inherit;border:0;background:none;min-width:0;padding:0}
+button,select{cursor:pointer}
+button:focus-visible,select:focus-visible{outline:2px solid #4db59c;outline-offset:2px}
+button:disabled{opacity:.55;cursor:default}
+nav{background:#e2e7e1;padding:4px;gap:4px;font-size:14px;font-weight:600;border-radius:10px}
+nav button{color:#53625d;padding:6px 15px;border-radius:7px}
+nav [aria-pressed=true]{background:white;color:#19382f;box-shadow:0 1px 4px #1a2d2522}
+.bar{margin:18px 0;flex-wrap:wrap}
+.reset{font-size:14px;color:#346057;margin-left:8px}
+#terminal{color-scheme:dark;background:#161c25;color:#e6edf8;border-radius:13px;overflow:hidden;box-shadow:0 12px 34px #1c33251e;font:15px/1.5 var(--mono);overflow-wrap:anywhere;--pad:24px}
+.title{padding:11px var(--pad);background:#242d39;color:#bbc7d6;font-size:13px}
+.title strong{color:#edf4ff;font-size:14px}
+.title button:hover,.keys button:not(.primary):hover,.textlink:hover,.reset:hover,aside button:hover{text-decoration:underline;text-underline-offset:4px}
+.mint{color:var(--mint)}.green{color:var(--green)}.dim{color:var(--dim)}.amber{color:var(--amber)}.error{color:#ffabac}.lilac{color:var(--lilac)}
+.tabs{padding:12px var(--pad) 0;gap:22px;flex-wrap:wrap;border-bottom:1px solid var(--line);font-size:14px;color:var(--dim)}
+.tabs button,.tabs select{padding:0 1px 10px}
+.tabs [aria-pressed=true]{box-shadow:inset 0 -2px currentColor;color:#fff}
+.tabs #ready{color:var(--green)}
+.tabs button:hover{color:var(--mint)}
+.tabs select{max-width:165px}
+.tabs .add{margin-left:auto;color:var(--mint)}
+.search{margin:0 var(--pad);padding:11px 1px;border-bottom:1px solid var(--line)}
+.search input{flex:1;outline:none;caret-color:var(--mint)}
+.search input::placeholder{color:#8b9ab0}
+.search:focus-within{border-color:#54867c}
+.search small{color:var(--dim);font-size:12px}
+#rows{height:259px;overflow:auto;padding:0 var(--pad) 6px;scrollbar-color:#485665 transparent;scrollbar-width:thin;overscroll-behavior:contain}
+.group{display:flex;align-items:center;gap:12px;font-size:12px;letter-spacing:1px;color:var(--dim);padding:8px 3px 4px}
+.group:after{content:"";flex:1;height:1px;background:#2b3441}
+.row{display:grid;width:100%;grid-template-columns:18px 1.12fr 2fr 1fr 1.95fr;gap:6px;align-items:center;text-align:left;min-height:33px;padding:4px 9px 4px 5px;border-radius:4px}
+.row:hover{background:#232d3b}
+.row[aria-selected=true]{background:#233e40;box-shadow:inset 3px 0 var(--mint)}
+.row.paid[aria-selected=true]{background:#43352e;box-shadow:inset 3px 0 var(--amber)}
+.why{font-size:13px;text-align:right}.why small{font:inherit;color:var(--dim)}
+.effort{color:#b1c2d8;font-size:14px}
+#info{background:#1d2530;padding:11px var(--pad) 13px;border-top:1px solid var(--line);font-size:14px}
+.spec,.hint{overflow-wrap:anywhere}
+.spec{color:var(--mint)}.spec.paid{color:var(--amber)}
+#info .pair{align-items:baseline}.textlink{white-space:nowrap;font-size:13px;color:#c1cede}
+.details{margin-top:8px;display:grid;grid-template-columns:13ch 1fr;gap:3px 10px}
+.details>span:nth-child(odd){color:var(--dim)}
+.details button{color:#becbdf;margin-right:1ch}
+.details button:hover{text-decoration:underline}
+.details button[aria-pressed=true]{color:var(--mint);font-weight:bold}
+.keys{flex-wrap:wrap;gap:8px 19px;padding:11px var(--pad);font-size:13px;color:var(--dim);border-top:1px solid var(--line)}
+.keys b{color:#e0eaf7;font-weight:500}
+.primary,.chip{background:#2b3746;padding:5px 11px;border-radius:5px}
+.primary{background:var(--mint);color:#102720;font-weight:bold}
+.primary.paid{background:var(--amber);color:#302012}
+.keys .primary{margin-left:auto}
+.chip[aria-pressed=true]{box-shadow:inset 0 0 0 1px var(--mint);color:var(--mint);background:#203e3a}
+.chip:hover,.primary:hover{filter:brightness(1.15)}
+.body{min-height:360px;padding:22px var(--pad)}
+.body p,.desc{margin:6px 0 16px}
+.desc{font-size:14px;color:var(--dim)}
+.field{display:grid;grid-template-columns:170px minmax(0,1fr);align-items:center;gap:8px;margin:15px 0}
+.choices{flex-wrap:wrap;gap:7px}
+.text{padding:7px 10px;background:#10161f;border:1px solid #4c5869;border-radius:4px;max-width:100%;outline:none;caret-color:var(--mint)}
+.text:focus{border-color:var(--mint)}
+.rule{border:0;border-top:1px solid var(--line);margin:18px 0}
+.hint{padding:10px 14px;margin:16px 0;background:#232e3a;border-left:2px solid var(--mint)}
+aside{gap:6px 18px;flex-wrap:wrap;font-size:14px;margin:17px 0;color:#51615c}
+aside button{font-weight:600;color:#196553}
+aside .actions{gap:16px;flex-wrap:wrap}
+@media(max-width:810px){
+ #terminal{font-size:14px;--pad:15px}.tabs{gap:10px 14px}.row{grid-template-columns:14px 1fr 1.75fr .85fr 1.7fr}
+ .keys{gap:10px}.bar{margin:12px 0}.title{flex-wrap:wrap;gap:4px}
+ .why small{display:none}
+}
+@media(max-width:650px){
+ main{padding:0 10px}header{font-size:14px;padding:12px 0}.study{font-size:9px}
+ #terminal{--pad:12px;font-size:13px}.title,.keys,.tabs,#info,.why,.effort,.desc{font-size:12px}
+ .row{grid-template-columns:12px 1.15fr 1fr;grid-template-rows:auto auto;gap:0 4px;padding:5px}
+ .row .marker{grid-row:1/3}.row .name{grid-column:2;grid-row:1}.row .provider{grid-column:2;grid-row:2;color:var(--dim)}.row .why{grid-column:3;grid-row:2}
+ .row .effort{grid-column:3;grid-row:1;text-align:right}
+ .search{gap:5px}.search input{font-size:13px}.search small{display:none}
+ .field{grid-template-columns:1fr}.details{grid-template-columns:10ch 1fr}
+ .tabs{gap:7px 12px}.tabs select{max-width:115px}.tabs .add{margin:0}
+ nav button{padding:6px 10px}#rows{height:252px}.pair{flex-wrap:wrap;gap:4px}
+ .body{min-height:290px}.actions{gap:6px}.keys .primary{margin:0}
+}
+.discovery{margin:12px var(--pad) 0;font-size:13px;color:var(--dim)}
+.session{grid-template-columns:15px 2.5fr 1.2fr 1fr}
+.text[type=number]{width:10ch}
+.text:invalid{border-color:#f1ad91}
+#tune-threshold{margin:7px 0 0}
+#meter{display:flex;align-items:center;gap:12px;max-width:470px;margin:14px 0 0;font-size:12px}
+#meter .track{height:6px;background:#445161;flex:1;border-radius:3px}
+#marker{display:block;height:100%;background:var(--mint);border-radius:3px;border-right:2px solid #ecfffb}
+#meter span{white-space:nowrap}
+#tune-form .field{align-items:baseline}
+@media(max-height:800px) and (min-width:651px){
+ header{padding:9px 0}.bar{margin:10px 0}#rows{height:clamp(140px,calc(100vh - 548px),230px)}
+}
+#rows.short{height:auto;min-height:165px;max-height:255px}
+#info .pair .spec{min-width:0}
+@media(max-width:650px){
+ .row.session{grid-template-rows:auto;grid-template-columns:12px 2.2fr 1fr 1fr}
+ .discovery{font-size:12px}
+}
+.previous{position:sticky;top:0;z-index:1;display:flex;align-items:center;gap:1.5ch;
+  width:100%;padding:8px 6px;background:#161c25;border-bottom:1px solid var(--line);
+  font-size:14px;text-align:left;white-space:nowrap}
+.previous:hover,.previous[aria-selected=true]{background:#233e40}
+.previous[aria-selected=true]{box-shadow:inset 3px 0 var(--mint)}
+.previous .topic{overflow:hidden;text-overflow:ellipsis;flex:1}
+.previous .dim{font-size:13px}
+@media(max-width:650px){
+ .previous{font-size:12px;display:grid;grid-template-columns:1fr auto;gap:2px}
+ .previous .topic{grid-column:1/3;grid-row:2;color:var(--dim)}
+ .previous .dim{font-size:11px}
+ .keys{gap:8px 12px}
+}
+</style>
+<main>
+<header><div class="brand"><span class="logo">❯_</span>fast-agent <i>/</i> Workbench</div><span class="study">INTERACTIVE STUDY 02</span></header>
+<div class="bar"><h1>Model picker</h1><div class="actions">
+<nav aria-label="Picker context"><button data-mode="start">Startup</button><button data-mode="switch">Switch</button><button data-mode="insert">Insert</button></nav>
+<button class="reset" onclick="reset()">↺ Reset</button></div></div>
+<section id="terminal" aria-label="Simulated terminal"></section>
+<aside><div class="actions"><button onclick="example()">Try a local URL ↗</button><button onclick="demoSol()">Compare Sol routes ↗</button></div>
+<span>Offline simulation · Changes last until reset or reload</span></aside>
+</main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const esc=s=>String(s).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;").replaceAll("'","&#39;");
+let customKey;
+function pane(html){customKey=null;$("terminal").innerHTML=html}
+function modalKey(fn){customKey=fn}
+$("terminal").addEventListener("keydown",e=>{
+  if(e.isComposing || e.metaKey) return;
+  if(customKey?.(e))e.preventDefault();
+});
+
+const levels=["low","medium","high","xhigh","max","default"];
+function route(id,provider,name,base,access,extra={}){
+  return {id,provider,name,base,access,status:"ready",levels,effort:"high",ctx:272,max:872,
+          web:true,compact:0,auth:access==="Plan"?"OAuth":"API key",...extra};
+}
+// Built-in aliases eligible under the demo's naming rules, from llm/model_aliases.py.
+// A live picker must check runtime presets, including the active home's overlays.
+const reserved=new Set(`argon astra astra6 astra62 beam carbon chat-latest chatgpt claude codex codexplan
+codexplan53 codexplan54 codexplan55 codexspark deepseek deepseek-hf deepseek-hf-coreweave deepseek-v41 deepseek-v41-hf deepseek41-hf deepseekpro
+deepseekvision ergo fable fable5 fable51 fable52 gemini gemini-4-helium gemini2 gemini25 gemini25pro
+gemini3 gemini31pro gemini35 gemini35flash gemini37 gemini37flash gemini38 gemini38flash gemini3flash gemini4argon gemini4carbon
+gemini4helium gemini4hydrogen gemini4neon geminihelium glimmer glm glm5 glm52 glm53 glm53flash gpt-4o
+gpt-6-astra gpt-6-luna gpt-6-sol gpt-oss gpt-oss-20b gpt51 gpt52 gpt54 gpt54-mini gpt54-nano gpt55
+gpt56 gpt56-luna gpt56-sol gpt56-terra gpt61sol gpt61terra gpt62astra gpt62sol gpt63astra gpt6astra gpt6luna
+gpt6sol grok grok4 grok43 grok45 grok46 grok47 grok47fast grokfast haiku haiku45
+haiku55 helium hy4 hy4-flash hydrogen inkling kimi kimi25 kimi25instant kimi26 kimi26instant
+kimik3 kimik31 kimithink luna luna56 muse muse-spark musecontrib neon opus opus4
+opus46 opus47 opus48 opus5 opus55 passthrough playback qwen-turbo qwen3-32b qwen3-max qwen35
+qwen35instruct qwen36 qwen36instruct qwen38 qwen38-27b sol sol56 sol6 sol61 sonnet sonnet4
+sonnet46 sonnet5 sonnet55 terra terra56 zaiglm zaiglm52 zaiglm53 zaiglm53flash`.split(/\s+/));
+function catalogue(){
+  const astra=route("astra","Codex","Astra","codexresponses.gpt-6.3-astra","Plan");
+  return [
+    astra,
+    route("sol","Codex","Sol","codexresponses.gpt-6.2-sol","Plan"),
+    {...astra,id:"review",alias:"review",effort:"xhigh",savedEffort:"xhigh"},
+    route("local","llama.cpp","Qwen3.5-9B","openresponses.Qwen3.5-9B","Local",
+      {alias:"qwen-local",url:"http://localhost:8080/v1",levels:[],effort:"",profile:"auto",ctx:64,max:128,web:false,auth:"None"}),
+    route("cp","Copilot","Sol","copilot.gpt-6.2-sol","Quota",{effort:"medium",auth:"GitHub"}),
+    route("api","OpenAI","Sol","responses.gpt-6.2-sol","Metered",{effort:"medium"}),
+    route("api2","OpenAI","Astra","responses.gpt-6.3-astra","Metered"),
+    route("opus","Anthropic","Opus","anthropic.claude-opus-4-6","Metered",
+      {levels:["low","medium","high","max"],ctx:200,max:1000}),
+    route("login","xAI","Grok Fast","xai.grok-4.7-build-fast","Unknown",
+      {status:"login",auth:"OAuth",ctx:200,max:500,web:false,levels:["low","medium","high","xhigh"]}),
+    route("setup","Groq","GPT-OSS 120B","groq.openai/gpt-oss-120b","Metered",
+      {status:"setup",auth:"GROQ_API_KEY",ctx:131,max:131,levels:["low","medium","high"],web:false})
+  ];
+}
+let batch,mode,models,active,tab,provider,query,cursor,expanded,used,inserted,serial;
+const tabs=["Ready","Not ready","Overlays"];
+const action={start:"Start",switch:"Switch",insert:"Insert"};
+const title={start:"Start with model",switch:"Switch model",insert:"Insert model"};
+function settingsOf(m){
+  return {ctx:m.ctx,compact:m.compact,effort:m.effort,profile:m.profile||"auto"};
+}
+function initialize(m){
+  m.initialCtx=m.ctx;
+  m.defaults=settingsOf(m);
+  m.last={};
+}
+function reset(){
+  batch=[];models=catalogue();models.forEach(initialize);active={...models[0]}; serial=0;
+  used=["astra","sol","review"]; inserted=[]; expanded={start:true,switch:false,insert:false};
+  changeMode("start");
+}
+function changeMode(value){
+  mode=value;
+  // Discard uncommitted changes. Merely drafting a mention can't tune the next chat.
+  for (const m of models) Object.assign(m,m.last[mode==="insert"?"mention":"chat"]||m.defaults);
+  document.querySelectorAll("[data-mode]").forEach(b=>b.setAttribute("aria-pressed",b.dataset.mode===mode));
+  showTab("Ready");
+}
+document.querySelectorAll("[data-mode]").forEach(b=>b.onclick=()=>changeMode(b.dataset.mode));
+function showTab(t,p=""){tab=t;provider=p;batch=[];query="";cursor=0;render()}
+function preview(m){
+  const params=[];
+  if(m.effort && m.effort!==(m.savedEffort||"default"))params.push("reasoning="+m.effort);
+  if(m.ctx!==m.initialCtx)params.push("context_window="+m.ctx+"k");
+  if(m.compact)params.push("compact_at="+m.compact/100);
+  if(m.profile && m.profile!=="auto" && m.profile!==m.savedProfile)params.push("profile="+m.profile);
+  return (m.alias||m.base)+(params.length?"?"+params.join("&"):"");
+}
+function paid(m){return m.access.includes("Metered")}
+function cost(m){
+  const cls=paid(m)||m.access==="Unknown"?"amber":m.access==="Plan"?"mint":"";
+  const label=paid(m)?"$ Metered":m.access==="Unknown"?"Cost unknown":m.access;
+  return `<span class="${cls}">${esc(label)}</span>`;
+}
+function historyIds(){return mode==="insert"?inserted:used}
+function visible(){
+  if(isURL())return [];
+  const recent=historyIds(), q=query.trim().toLowerCase().split(/\s+/);
+  return models.filter(m=>
+    (!batch.length || batch.includes(m)) && (!provider || m.provider===provider) &&
+    (tab==="Overlays" ? m.temp||m.alias : tab==="Ready" ? m.status==="ready" : m.status!=="ready") &&
+    q.every(word=>[m.alias,m.base,m.provider,m.name,m.access,m.url].join(" ").toLowerCase().includes(word))
+  ).sort((a,b)=>rank(a)-rank(b));
+  function rank(m){
+    const pos=recent.indexOf(m.id);
+    if(query.trim()){
+      const match=[m.alias,m.name].some(n=>n?.toLowerCase()===query.trim().toLowerCase());
+      return (match?0:20)+(pos<0?10:pos);
+    }
+    return pos<0?10:pos;
+  }
+}
+function readyToSave(m){return m.auth!=="Token"}
+function verb(m){
+  if(m.status!=="ready")return m.status==="login"?"Sign in":"Configure";
+  if(mode==="insert"&&m.temp)return readyToSave(m)?"Save to insert":"Change auth";
+  return action[mode];
+}
+function render(){
+  const providers=[...new Set(models.map(m=>m.provider))];
+  pane(`<div class="title"><strong>${title[mode]}</strong>${mode==="start"?
+    '<button class="mint" onclick="resume()">All sessions ›</button>':
+    `<span>${mode==="insert"?"^X i · Chat unchanged":"^X m · Current chat"} · ${esc(active.alias||active.name)} / ${esc(active.provider)}</span>`}</div>
+  <div class="tabs">${tabs.map((t,i)=>`<button id="${i?"tab"+i:"ready"}" aria-pressed="${tab===t}" onclick="showTab(tabs[${i}])">${["● ","○ ",""][i]+t}</button>`).join("")}
+    <select id="provider" aria-label="Filter provider"><option value="">All providers</option>${providers.map(p=>`<option ${provider===p?"selected":""}>${esc(p)}</option>`).join("")}</select>
+    <button class="add" onclick="connect()">＋ Connect</button>
+  </div>
+  ${batch.length?`<div class="discovery"><span class="mint">● ${esc(batch[0].url)}</span> · Session overlays <button class="textlink" onclick="showTab(tab)">Show all</button></div>`:""}
+  <label class="search"><span class="mint">❯</span><input id="q" type="search" placeholder="Find model, provider or paste URL…" aria-label="Search models" spellcheck="false" autocomplete="off" role="combobox" aria-controls="rows" aria-expanded="true"><small id="count"></small></label>
+  <div id="rows" role="listbox" aria-label="Models"></div>
+  <div id="info" aria-live="polite"></div><div class="keys" id="keys"></div>`);
+  $("provider").onchange=e=>{provider=e.target.value;batch=[];cursor=0;render()};
+  $("q").value=query;
+  $("q").oninput=e=>{query=e.target.value;cursor=0;paint()};
+  modalKey(listKey);paint();focusSearch();
+}
+function focusSearch(){$("q").focus({preventScroll:true})}
+function isURL(){return /^(https?:\/\/|--model-url(?:\s|=))/i.test(query.trim())}
+function row(m,i){
+  const on=i===cursor;
+  const tag=m.alias?"overlay":m.temp?(m.loaded?"loaded":"session"):m.effort;
+  const access=m.status==="ready"?cost(m)+`<small> · ${esc(m.auth==="None"?"No auth":m.auth)}</small>`:
+    `<span class="amber">${m.status==="login"?"○ Sign in":"× Set up"}</span> · ${cost(m)}`;
+  return `<button id="r${i}" tabindex="-1" role="option" class="row ${paid(m)?"paid":""}" aria-selected="${on}" onclick="selectRow(${i})">
+    <span class="marker ${paid(m)?"amber":"mint"}">${on?"❯":""}</span>
+    <span class="provider">${esc(m.temp?new URL(m.url).host:m.provider)}</span>
+    <span class="name ${m.alias?"lilac":""}">${esc(m.alias||m.name)}</span>
+    <span class="effort">${esc(tag||"—")}</span><span class="why">${access}</span></button>`;
+}
+function paint(){
+  const list=visible(), recents=historyIds();
+  const pinned=mode==="start"&&tab==="Ready"&&!query&&!provider;
+  cursor=Math.min(Math.max(pinned?-1:0,cursor),Math.max(0,list.length-1));
+  const m=list[cursor], showRecent=!query && tab==="Ready";
+  $("rows").classList.toggle("short",list.length<5);
+  let group="";
+  const [topic,model,age]=sessions.at(-1);
+  const previous=`<button id="previous" class="previous" role="option" tabindex="-1"
+      aria-selected="${cursor===-1}" onclick="selectRow(-1)">
+    <span class="mint">${cursor===-1?"❯":"↑"} Resume previous</span>
+    <span class="topic">${topic}</span><span class="dim">${model} · ${age} ago</span></button>`;
+  $("rows").innerHTML=(pinned?previous:"")+list.map((r,i)=>{
+    const label=showRecent&&recents.includes(r.id)?"Recent":tab==="Ready"?"Available":tab;
+    const section=label!==group?`<div class="group" role="presentation">${label}</div>`:"";
+    group=label;
+    return section+row(r,i);
+  }).join("");
+  $("count").textContent=`${list.length} ${list.length===1?"model":"models"}`;
+  $("q").removeAttribute("aria-activedescendant");
+  if(cursor===-1){
+    $("rows").scrollTop=0;
+    $("q").setAttribute("aria-activedescendant","previous");
+    $("info").innerHTML=`<div class="spec">${topic}</div><div class="dim">Continue with ${model} · ${age} ago · original conversation and model</div>`;
+    $("keys").innerHTML=`<button onclick="selectRow(0)"><b>↓</b> models</button><button onclick="resume()">All sessions ›</button>
+      <button class="primary" onclick="restore(sessions.at(-1))">enter Resume</button>`;
+    return;
+  }
+  if(!m){
+    const url=isURL();
+    $("rows").innerHTML=`<p class="hint">${url?"Connect to an OpenAI-compatible endpoint?":"No models match this filter."}</p>
+      <p class="desc">${url?"Review the URL and authentication before discovery. No network requests in this demo.":"Try a shorter name, another provider or a different tab."}</p>`;
+    $("info").textContent=url?"URL connections start as temporary overlays.":"No selection";
+    $("keys").innerHTML=`<button onclick="showTab(tab)">esc clear</button><button class="primary" onclick="emptyAction()">enter ${url?"Connect":"Clear filters"}</button>`;
+    return;
+  }
+  $("q").setAttribute("aria-activedescendant","r"+cursor);
+  const el=$("r"+cursor),box=$("rows");
+  const y=el.getBoundingClientRect().top-box.getBoundingClientRect().top;
+  if(cursor===0)box.scrollTop=0;
+  else if(y<($("previous")?.offsetHeight||0))box.scrollTop+=y-($("previous")?.offsetHeight||0);
+  else if(y+el.offsetHeight>box.clientHeight)box.scrollTop+=y+el.offsetHeight-box.clientHeight;
+  const canTune=m.status==="ready", details=expanded[mode];
+  const note=m.temp ? (m.auth==="Token"?"Session token · reconnect with an environment variable to save.":mode==="insert"?"Session only · save an overlay before sharing with workers.":"Temporary overlay · available in this session only.") :
+    m.alias?`→ ${esc(m.base)}${mode==="insert"?" · worker must resolve this exact route":""}`:"";
+  $("info").innerHTML=`<div class="pair"><span class="spec ${paid(m)?"paid":""}">${esc(preview(m))}</span>
+      <button class="textlink" onclick="toggle()">F2 ${details?"hide ▴":"details ▾"}</button></div>
+      ${m.url?`<div class="dim">↳ ${esc(m.url)}</div>`:""}
+      ${note?`<div class="dim">${note}</div>`:""}${details?panel(m):""}`;
+  $("keys").innerHTML=`<span><b>↑↓</b> move</span>
+    <button onclick="nextTab(1)"><b>${query?"F4":"←→"}</b> tabs</button>
+    ${canTune&&m.levels.length?`<button onclick="cycle(1)" title="Shift+F6 steps back"><b>F6</b> effort: ${esc(m.effort)}</button>`:""}
+    ${canTune?'<button onclick="configure()"><b>F3</b> configure</button>':""}
+    ${canTune&&readyToSave(m)?'<button onclick="saveOverlay()"><b>^S</b> save overlay</button>':""}
+    <button class="primary ${paid(m)?"paid":""}" onclick="commit()">enter ${verb(m)}${paid(m)&&canTune?" · $ Metered":""}</button>`;
+}
+function panel(m){
+  const ready=m.status==="ready";
+  return `<div class="details">
+    <span>Access</span><span>${ready?'<span class="green">● Ready</span>':`<span class="amber">${verb(m)}</span>`} · ${cost(m)} · ${esc(m.env||(m.auth==="None"?"No auth":m.auth))}</span>
+    ${m.profile&&m.profile!=="auto"?`<span>Profile</span><span>${esc(m.profile)}</span>`:""}
+    <span>Context</span><span>${m.ctx}k <span class="dim">· ${m.max}k max · ${m.compact?m.compact+"%":"auto"} compact</span></span>
+    <span>Reasoning</span><span>${m.levels.map((l,i)=>`<button ${ready?"":"disabled"} aria-pressed="${m.effort===l}" onclick="effort(${i})">${esc(l)}</button>`).join("")||"Not reported"}</span>
+    <span>Web search</span><span class="${m.web?"green":"dim"}">${m.web?"● Supported":"Not reported"}</span>
+  </div>`;
+}
+function selected(){return visible()[cursor]}
+function emptyAction(){if(isURL())connect(query.trim());else showTab("Ready")}
+function selectRow(i){cursor=i;paint();focusSearch()}
+function nextTab(dir){showTab(tabs[(tabs.indexOf(tab)+dir+tabs.length)%tabs.length])}
+function toggle(){expanded[mode]=!expanded[mode];selectRow(cursor)}
+function effort(i){const m=selected(); m.effort=m.levels[i];selectRow(cursor)}
+function cycle(dir){
+  const m=selected();
+  if(m?.status!=="ready"||!m.levels.length)return;
+  effort((m.levels.indexOf(m.effort)+dir+m.levels.length)%m.levels.length);
+}
+function configure(){if(selected()?.status==="ready")tune(selected())}
+function updated(m,changes){Object.assign(m,changes);expanded[mode]=true;render()}
+function listKey(e){
+  const k=e.key, input=e.target===$("q");
+  if(k==="Escape"){
+    if(cursor===-1)selectRow(0);else if(query||provider||batch.length)showTab(tab);else if(tab!=="Ready")showTab("Ready");else focusSearch();
+  }else if(k==="F2"&&selected())toggle();
+  else if(k==="F3")configure();
+  else if(k==="F4")nextTab(e.shiftKey?-1:1);
+  else if(k==="F6"){if(!e.repeat)cycle(e.shiftKey?-1:1)}
+  else if(e.ctrlKey&&k.toLowerCase()==="s")saveOverlay();
+  else if(!input)return false;
+  else if(k==="Enter"){
+    if(cursor===-1)restore(sessions.at(-1));else commit();
+  }
+  else if(!query&&!e.altKey&&!e.ctrlKey&&(k==="ArrowRight"||k==="ArrowLeft"))nextTab(k==="ArrowRight"?1:-1);
+  else if(k==="ArrowDown"||k==="ArrowUp")selectRow(cursor+(k==="ArrowDown"?1:-1));
+  else return false;
+  return true;
+}
+
+function example(){connect("http://localhost:8000/v1")}
+function demoSol(){showTab("Ready");query="sol";render()}
+function discovered(rows){
+  models=models.filter(m=>!(m.temp&&m.url===rows[0].url)).concat(rows);
+  rows.forEach(initialize);
+  batch=rows;tab="Overlays";query=provider="";cursor=0;expanded[mode]=true;render();
+}
+function reveal(m){
+  tab=m.alias?"Overlays":"Ready";query=provider="";batch=[];
+  cursor=visible().indexOf(m);render();
+}
+function dialog(label,body,ok,fn){
+  pane(`<div class="title"><strong>${label}</strong><span>Offline demo</span></div>
+    <div class="body">${body}</div><div class="keys"><button onclick="render()">esc Back</button>
+    <button class="primary" id="confirm">enter ${ok}</button></div>`);
+  $("confirm").onclick=fn;
+  modalKey(e=>{
+    if(e.key==="Escape")render();
+    else if(e.key==="Enter"&&e.target.tagName!=="BUTTON")fn();
+    else return false;
+    return true;
+  });
+  $("confirm").focus({preventScroll:true});
+}
+function saveOverlay(){
+  const m=selected();
+  if(!m||m.status!=="ready"||!readyToSave(m))return;
+  dialog("Save overlay",`
+    <div class="spec">${esc(m.base)}</div>
+    <div class="details">
+      <span>Route</span><span>${esc(m.provider)} · ${cost(m)}</span>
+      ${m.url?`<span>Endpoint</span><span>${esc(m.url)}</span>`:""}
+      <span>Auth</span><span>${esc(m.env?"Environment · "+m.env:m.auth)}</span>
+      <span>Reasoning</span><span>${esc(m.effort||"Not reported")}</span>
+      <span>Context</span><span>${m.ctx}k</span>
+      ${m.profile&&m.profile!=="auto"?`<span>Profile</span><span>${esc(m.profile)}</span>`:""}
+      ${m.compact?`<span>Override</span><span>Keep ?compact_at=${m.compact/100} on the model string</span>`:""}
+    </div>
+    <div class="rule"></div>
+    <label class="field">Overlay name<input id="alias" class="text" maxlength="40" spellcheck="false" autocomplete="off"></label>
+    <div id="problem" class="error" role="alert"></div>
+    <p class="desc">Saves this route and its defaults for this demo only. No secrets are stored. Workers need the same overlay and access to its endpoint.</p>`,
+    "Save",()=>{
+      const alias=$("alias").value.trim();
+      if(!/^[a-z][a-z0-9-]{0,39}$/.test(alias))return invalid("Use a lowercase name with letters, digits or hyphens.");
+      if(reserved.has(alias)||models.some(r=>[r.id,r.alias,r.name,r.base].some(n=>n?.toLowerCase()===alias)))return invalid("Choose a name that isn’t already in use.");
+      const copy={...m,id:"saved-"+(++serial),alias,savedEffort:m.effort,temp:false,
+                  initialCtx:m.ctx,savedProfile:m.profile==="auto"?null:m.profile};
+      initialize(copy);
+      models.push(copy);
+      if(m.temp)models=models.filter(x=>x!==m);
+      reveal(copy);
+    });
+  function invalid(msg){$("problem").textContent=msg;$("alias").focus()}
+  $("alias").value=(m.alias||m.name.toLowerCase().replace(/[^a-z0-9]+/g,"-"))+(m.url?"-lab":"-custom");
+  $("alias").focus();$("alias").select();
+}
+function authorize(m){
+  const login=m.status==="login";
+  dialog(`${verb(m)} · ${esc(m.provider)}`,`
+    <div class="spec">${esc(m.base)}</div>
+    <p class="hint">${login?"Continue with a sample xAI account.":"Set GROQ_API_KEY in your environment. This demo can simulate finding the variable."}</p>
+    <p>${cost(m)} · ${esc(m.auth)}</p>
+    <p class="desc">No live login or credentials. You’ll return to this model, without selecting it.</p>`,
+    login?"Simulate sign in":"Simulate setup",()=>{m.status="ready";reveal(m)});
+}
+function commit(){
+  const m=selected();
+  if(!m)return emptyAction();
+  if(m.status!=="ready")return authorize(m);
+  if(mode==="insert"&&m.temp)return readyToSave(m)?saveOverlay():connect(m.url,true);
+  const spec=preview(m);
+  if(!m.temp){
+    m.last[mode==="insert"?"mention":"chat"]=settingsOf(m);
+    const ids=[m.id,...historyIds().filter(id=>id!==m.id)].slice(0,5);
+    if(mode==="insert")inserted=ids;else used=ids;
+    cursor=visible().indexOf(m);
+  }
+  if(mode!=="insert")active={...m};
+  const result=mode==="insert"?"Inserted into draft":mode==="start"?"Session started":"Model switched";
+  dialog(result,`<div class="hint">${mode==="insert"?"Delegate to Herdr workers using ":""}<span class="spec">${esc(spec)}</span>${mode==="insert"?": ▏":""}</div>
+    <div>${esc(m.provider)} · ${cost(m)} · ${esc(m.auth==="None"?"No auth":m.auth)}</div>
+    ${m.url?`<p>${esc(m.url)}</p>`:""}
+    ${mode==="insert"?`<p>Chat unchanged · ${esc(active.alias||active.name)} / ${esc(active.provider)}</p>`:
+      `<p>Context ${m.ctx}k · Compaction ${m.compact?m.compact+"%":"Auto"}${m.url?" · Profile "+esc(m.profile):""}</p>`}
+    <p class="desc">${m.alias?"Workers need the same overlay and credentials. ":""}${m.temp?"Temporary route · not resumable. ":""}Simulation only. No requests sent or billed.</p>`,
+    "Reopen picker",()=>changeMode(mode));
+}
+const sessions=[["Test a local overlay","qwen-local","Yesterday"],["Compare prompt layouts","Sol","2 hr"],["Review the streaming changes","Astra","8 min"]];
+function restore([name,model]){
+  active={...models.find(m=>(m.alias||m.name)===model)};
+  dialog("Session resumed",`<p class="hint">${name}</p><p class="mint">${model}</p><p class="desc">Example conversation · no history loaded.</p>`,"Back to picker",render);
+}
+function resume(){
+  let index=sessions.length-1;
+  function draw(){
+    pane(`<div class="title"><strong>Resume session</strong><span>All sessions</span></div>
+      <div class="body"><p class="desc">Recent conversations · original models</p>
+      ${sessions.map(([name,model,time],i)=>`<button id="session${i}" class="row session" aria-selected="${i===index}">
+        <span class="mint">${i===index?"❯":""}</span><span>${name}</span><span>${model}</span><span class="dim">${time}</span></button>`).join("")}</div>
+      <div class="keys"><button onclick="render()">↓ Back to models</button><span>↑↓ move</span>
+      <button class="primary" id="resume">enter Resume</button></div>`);
+    sessions.forEach((_,i)=>$("session"+i).onclick=()=>{index=i;draw()});
+    $("resume").onclick=()=>restore(sessions[index]);
+    modalKey(e=>{
+      if(e.key==="Escape"||(e.key==="ArrowDown"&&index===sessions.length-1))render();
+      else if(e.key==="ArrowUp"){index=Math.max(index-1,0);draw()}
+      else if(e.key==="ArrowDown"){index++;draw()}
+      else if(e.key==="Enter"&&e.target.id.startsWith("session"))$("resume").click();
+      else return false;
+      return true;
+    });
+    $("session"+index).focus({preventScroll:true});
+  }
+  draw();
+}
+
+function connect(url = '', changeAuth = false) {
+  const example = 'http://localhost:8000/v1';
+  pane(`<div class="title"><strong>Connect an endpoint</strong><span class="dim">Offline demo</span></div>
+    <div class="body">
+      <p class="desc">Discover three sample models as temporary overlays. No requests leave this page.</p>
+      <form id="connect-form" autocomplete="off">
+        <div class="field"><label for="connect-url">--model-url</label>
+          <input id="connect-url" class="text" placeholder="${esc(example)}" spellcheck="false"
+            autocapitalize="off" maxlength="2048" aria-describedby="connect-target"></div>
+        <p class="desc">Use a bare origin or /v1 address. Never paste a real token.</p>
+        <div class="field"><label for="connect-auth">Authentication</label>
+          <select id="connect-auth" class="text">
+            <option value="None">None</option><option value="Environment">Environment variable · --model-api-key-env</option>
+            <option value="Token">Bearer token · --model-auth (demo)</option>
+          </select></div>
+        <div class="field" id="connect-env-field" hidden><label for="connect-env">Variable name</label>
+          <input id="connect-env" class="text" placeholder="Name only, never paste a key" spellcheck="false"
+            autocapitalize="off" maxlength="128" aria-describedby="connect-note"></div>
+        <div class="field" id="connect-token-field" hidden><span>Session only</span><div class="choices">
+          <button id="connect-sample" type="button" class="chip" aria-pressed="false">Use sample token</button>
+        </div></div>
+        <p id="connect-note" class="desc" aria-live="polite"></p>
+      </form>
+      <div class="rule"></div>
+      <div class="hint" aria-live="polite"><span class="dim">Discovery target</span>
+        <div class="spec" id="connect-target"></div><div class="desc" id="connect-source"></div></div>
+    </div>
+    <div class="keys"><button id="connect-back" type="button">esc Back</button>
+      <button class="primary" type="submit" form="connect-form">enter Discover</button></div>`);
+
+  const input = $('connect-url'), auth = $('connect-auth'), env = $('connect-env');
+  const token = $('connect-sample'), target = $('connect-target'), source = $('connect-source');
+  const notes = {
+    None: 'No credentials are used.',
+    Environment: 'Enter the variable name only. This demo never reads its value.',
+    Token: 'Use the built-in sample, not a real token. Nothing is saved.'
+  };
+  let sample = false;
+  function endpoint() {
+    let raw = input.value.trim().replace(/^--model-url(?:\s+|=)/, '').trim();
+    if (/^(['"]).*\1$/.test(raw)) raw = raw.slice(1, -1);
+    if (!/^https?:\/\/[^/]/i.test(raw) || /[\s\\\u0000-\u001f\u007f]/.test(raw))
+      throw new Error('Enter a full http:// or https:// URL.');
+    if (/^https?:\/\/[^/]*@/i.test(raw)) throw new Error('Remove credentials from the URL.');
+    if (/[?#]/.test(raw)) throw new Error('Remove the query string or fragment.');
+    let parsed;
+    try { parsed = new URL(raw); } catch { throw new Error('Check the hostname and port.'); }
+    const local = ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname);
+    if (parsed.protocol === 'http:' && !local && auth.value !== 'None')
+      throw new Error('Use HTTPS for credentials on a remote endpoint.');
+    const path=parsed.pathname.replace(/\/+$/, "");
+    return parsed.origin+path+(path.endsWith("/v1")?"":"/v1");
+  }
+  function refresh() {
+    $('connect-env-field').hidden = auth.value !== 'Environment';
+    $('connect-token-field').hidden = auth.value !== 'Token';
+    $('connect-note').textContent = notes[auth.value];
+    token.setAttribute('aria-pressed', sample);
+    token.textContent = sample ? '•••••••• · Sample token selected' : 'Use sample token';
+    const name = env.value.trim();
+    source.textContent = auth.value === 'Environment'
+      ? `Credentials: environment · ${/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? 'variable specified' : 'variable name required'}`
+      : auth.value === 'Token' ? `Credentials: sample bearer · ${sample ? 'in memory' : 'not selected'}`
+      : 'Credentials: none';
+    try {
+      const clean = endpoint();
+      target.className = 'spec mint';
+      target.textContent = clean;
+      input.removeAttribute('aria-invalid');
+      return clean;
+    } catch (error) {
+      target.className = 'spec error';
+      target.textContent = error.message;
+      input.setAttribute('aria-invalid', 'true');
+    }
+  }
+  input.value = url || example;
+  if(changeAuth)auth.value='Environment';
+  input.oninput = env.oninput = refresh;
+  auth.onchange = () => { sample = false; refresh(); };
+  token.onclick = () => { sample = !sample; refresh(); };
+  $('connect-back').onclick = () => render();
+  modalKey(event => { if (event.key === 'Escape') { render(); return true; } });
+  $('connect-form').onsubmit = event => {
+    event.preventDefault();
+    const clean = refresh(), name = env.value.trim();
+    if (!clean) return input.focus();
+    if (auth.value === 'Environment' && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+      $('connect-note').textContent = 'Use letters, digits and underscores, starting with a letter or underscore.';
+      return env.focus();
+    }
+    if (auth.value === 'Token' && !sample) {
+      $('connect-note').textContent = 'Choose the sample token to continue.';
+      return token.focus();
+    }
+    const batch = connect.batch = (connect.batch || 0) + 1;
+    discovered([
+      ['Harbor 8B', 'harbor-8b', 32, 64, true], ['Harbor 14B', 'harbor-14b', 64, 128, false],
+      ['Beacon 32B', 'beacon-32b', 128, 128, false]
+    ].map(([name, slug, ctx, max, loaded]) => ({
+      id: `endpoint-${batch}-${slug}`, name, base: `generic.${slug}`, provider: 'Endpoint',
+      access: 'Unknown', auth: auth.value, ...(auth.value === 'Environment' ? {env: env.value.trim()} : {}),
+      status: 'ready', levels: [], effort: '', ctx, max, compact: 0,
+      web: false, profile: 'auto', url: clean, temp: true, loaded
+    })));
+  };
+  refresh();
+  (changeAuth?env:input).focus();
+}
+
+function tune(m) {
+  const profiles = new Map([["auto", "Auto"]]);
+  if (m.url) {
+    profiles.set("qwen/qwen4-35b-a3b","Qwen4 35B A3B");
+    profiles.set("gpt-5.4","GPT-5.4");
+    if(m.savedProfile) profiles.delete("auto");
+  }
+  let effort = m.effort;
+  pane(`
+    <div class="title"><strong>Tune ${esc(m.name)}</strong><span>${esc(m.provider)}</span></div>
+    <form id="tune-form" class="body">
+      <div class="dim">${m.url?esc(m.url):esc(m.base)} · ${cost(m)}</div>
+      <div class="field"><span id="tune-reasoning">Reasoning</span>
+        <div class="choices" role="group" aria-labelledby="tune-reasoning">
+          ${m.levels.map((level, i) => `<button type="button" class="chip" id="tune-level-${i}"
+            aria-pressed="${level === effort}">${esc(level)}</button>`).join("")
+            || '<span class="dim">Not configurable for this model</span>'}
+        </div>
+      </div>
+      <div class="field"><label for="tune-ctx">Context window</label>
+        <div><input class="text" id="tune-ctx" type="number" required min="1" max="${esc(m.max)}"
+          value="${esc(m.ctx)}" aria-describedby="tune-max">
+          <span class="dim" id="tune-max">k tokens · max ${esc(m.max)}k</span></div>
+      </div>
+      <div class="field"><label for="tune-compact">Compaction point</label>
+        <div><div class="choices">
+          <input class="text" id="tune-compact" type="number" min="1" max="95"
+            placeholder="Auto" value="${esc(m.compact || "")}" aria-describedby="tune-threshold">
+          <span class="dim">%</span><button class="chip" id="tune-auto" type="button">Auto</button>
+        </div>
+          <div id="meter" class="dim" aria-hidden="true"><span>0</span><div class="track"><i id="marker"></i></div><span id="window-end"></span></div>
+          <div class="desc" id="tune-threshold" aria-live="polite"></div></div>
+      </div>
+      ${m.url ? `<div class="field"><label for="tune-profile">Model profile</label>
+        <select class="text" id="tune-profile">${[...profiles].map(([value, label]) =>
+          `<option value="${esc(value)}"${value === (m.profile || "auto") ? " selected" : ""}>${esc(label)}</option>`
+        ).join("")}</select></div>` : ""}
+      <div class="hint"><div class="dim">${mode==="insert"?"Insert preview":"Model specification"}</div>
+        <div id="tune-spec" class="spec ${paid(m)?"paid":""}" aria-live="polite"></div></div>
+    </form>
+    <div class="keys">
+      <button id="tune-cancel" type="button">esc Cancel</button>
+      <button class="primary" id="tune-apply" type="submit" form="tune-form">enter Apply</button>
+    </div>`);
+  const form = $("tune-form"), ctx = $("tune-ctx"), compact = $("tune-compact"), auto = $("tune-auto");
+  const chips = m.levels.map((_, i) => $("tune-level-" + i));
+  function showEffort() {
+    chips.forEach((chip, i) => chip.setAttribute("aria-pressed", String(m.levels[i] === effort)));
+    showThreshold();
+  }
+  chips.forEach((chip, i) => {
+    chip.onclick = () => { effort = m.levels[i]; showEffort(); };
+  });
+  function showThreshold() {
+    const automatic = compact.value === "" && !compact.validity.badInput;
+    auto.setAttribute("aria-pressed", String(automatic));
+    const percent = automatic ? 85 : +compact.value;
+    const valid = ctx.validity.valid && compact.validity.valid;
+    $("tune-spec").textContent = valid ? preview({...m,...settings()}) : "Check the highlighted values.";
+    $("meter").hidden=!valid;
+    $("marker").style.width=percent+"%";
+    $("window-end").textContent=ctx.value+"k";
+    const tokens = Math.round(+ctx.value * percent * 10).toLocaleString("en-US");
+    $("tune-threshold").textContent = valid
+      ? `Compacts at ${tokens} tokens${automatic ? " (sample auto · 85%)" : ""}.`
+      : "Enter a valid window and compaction percentage.";
+  }
+  function settings(){
+    return {effort,ctx:+ctx.value,compact:+compact.value,profile:$("tune-profile")?.value||"auto"};
+  }
+  if($("tune-profile"))$("tune-profile").onchange=showThreshold;
+  ctx.oninput = compact.oninput = showThreshold;
+  auto.onclick = () => { compact.value = ""; showThreshold(); };
+  form.onsubmit = event => {
+    event.preventDefault();
+    updated(m, settings());
+  };
+  $("tune-cancel").onclick = () => render();
+  modalKey(event => {
+    if (event.key === "Escape") { render(); return true; }
+    if (chips.includes(event.target) && ["ArrowLeft","ArrowRight"].includes(event.key)) {
+      const next = chips[(chips.indexOf(event.target)+(event.key==="ArrowLeft"?-1:1)+chips.length)%chips.length];
+      next.click(); next.focus(); return true;
+    }
+    return false;
+  });
+  showEffort();
+  ctx.select();
+}
+
+reset();
+</script>
+</html>

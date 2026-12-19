@@ -159,10 +159,16 @@ def _stored_session_has_persisted_content(stored: "StoredSession") -> bool:
     return False
 
 
-def latest_resumable_session(manager: SessionManager) -> StoredSession | None:
+def latest_resumable_session(
+    manager: SessionManager,
+    *,
+    eligible: Callable[[StoredSession], bool] | None = None,
+) -> StoredSession | None:
     """Match --resume latest without activating or leasing the displayed session."""
     fallback = None
     for stored in manager.list_sessions():
+        if eligible is not None and not eligible(stored):
+            continue
         if manager.owned_elsewhere(stored.session_id):
             continue
         if _session_has_assistant_preview(stored):

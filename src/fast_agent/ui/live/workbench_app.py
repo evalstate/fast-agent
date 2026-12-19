@@ -149,6 +149,7 @@ if TYPE_CHECKING:
     from textual.binding import Binding
     from textual.widget import AwaitMount, Widget
 
+    from fast_agent.config import Settings
     from fast_agent.ui.live.styles import DisclosureLevel
     from fast_agent.ui.prompt.completion_adapter import CompletionAdapter
 
@@ -553,6 +554,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
             "toggle_multiline",
             "paste_clipboard_image",
             "open_model_picker",
+            "insert_model",
             "clear_attachments",
             "force_redraw",
             "clear_screen",
@@ -616,6 +618,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         on_plugin_shortcut: Callable[[PluginKeyBinding], Awaitable[None]] | None = None,
         connecting: bool = False,
         startup_status: str = "Connecting tools",
+        settings: Settings | None = None,
     ) -> None:
         super().__init__()
         self._app_context: contextvars.Context | None = None
@@ -765,10 +768,14 @@ class WorkbenchApp(FullscreenApp[str | None]):
 
         from fast_agent.ui.prompt.completion_adapter import CompletionAdapter
 
+        if settings is None:
+            settings = get_settings()
         self.completion_adapter = (
             completion_adapter
             if completion_adapter is not None
             else CompletionAdapter(
+                settings=settings,
+                recent_models=lambda: self.store.recent_models,
                 agents=self.available_agents,
                 current_agent=self.current_agent,
                 agent_provider=self.prompt_provider,
@@ -789,6 +796,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
             open_url_fn=open_url_fn,
             copy_fn=copy_fn,
             allow_sync_attachment_fallback=True,
+            settings=settings,
         )
         if hasattr(self.reducer, "add_file_touched_listener"):
             self.reducer.add_file_touched_listener(self._on_file_touched)
@@ -805,7 +813,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
             agent_name=self.current_agent,
         )
 
-        settings = get_settings()
         self.theme = "ansi-light" if settings.logger.code_theme == "ansi_light" else "ansi-dark"
 
     def compose(self) -> ComposeResult:
@@ -2959,6 +2966,25 @@ class WorkbenchApp(FullscreenApp[str | None]):
             with suppress(NoMatches):
                 composer_history = self.query_one("#live-composer", LiveComposer).get_history()
         return collect_prompt_history(composer_history, self.store)
+
+    def action_insert_model(self) -> None:
+        if self._open_sheet() is not None:
+            return
+        self.run_worker(self._run_insert_model(), group="insert_model", exclusive=True)
+
+    async def _run_insert_model(self) -> None:
+        comp = self.query_one("#live-composer", LiveComposer)
+        comp.dismiss_completion_menu()
+        edit = await self._host_services.pick_model(
+            self.run_sheet,
+            lambda: comp.text[: comp.get_caret()],
+            activate_provider_fn=self.command_io.activate_model_provider,
+            is_turn_active=lambda: self.is_turn_active,
+        )
+        if edit and self._ui_mounted:
+            start, text = edit
+            comp.insert_token_at_cursor(text, replace_from=start)
+            comp.focus_input()
 
     def action_find_file(self) -> None:
         if self._open_sheet() is not None:
