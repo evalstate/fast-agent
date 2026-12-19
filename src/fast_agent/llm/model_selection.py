@@ -123,11 +123,11 @@ class ModelSelectionCatalog:
                 description="Frontier intelligence with fast end-to-end coding and agentic work.",
             ),
             CatalogModelEntry(
-                alias="hydrogen",
-                display_label="Gemini 4 Hydrogen",
-                model="google.gemini-4-hydrogen",
+                alias="helium",
+                display_label="Gemini Helium",
+                model="google.gemini-helium",
                 fast=True,
-                description="Fast Gemini 4 model for everyday coding and agentic workflows.",
+                description="Fast model for everyday coding and parallel agents.",
             ),
             CatalogModelEntry(
                 alias="argon",

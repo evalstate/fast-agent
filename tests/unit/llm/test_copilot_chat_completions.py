@@ -40,7 +40,13 @@ if TYPE_CHECKING:
 
     from fast_agent.llm.stream_types import StreamChunk
 
-MODELS = ("gemini-4-neon", "gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen")
+MODELS = (
+    "gemini-4-neon",
+    "gemini-4-argon",
+    "gemini-4-carbon",
+    "gemini-helium",
+    "gemini-4-hydrogen",
+)
 
 
 class _ChatBroker:
@@ -107,15 +113,22 @@ def test_factory_selects_chat_completions_and_isolates_native_metadata(model: st
     assert native.google_search_supported
     assert route.reasoning == "openai"
     assert route.reasoning_effort_spec is not None
-    expected_default = "high" if model.endswith(("hydrogen", "neon")) else "medium"
+    expected_default = "high" if model.endswith(("helium", "hydrogen", "neon")) else "medium"
     assert route.reasoning_effort_spec.default is not None
     assert route.reasoning_effort_spec.default.kind == "effort"
     assert route.reasoning_effort_spec.default.value == expected_default
-    assert route.reasoning_effort_spec.allowed_efforts == (
-        ["low", "medium", "high", "xhigh"]
-        if model.endswith(("hydrogen", "neon"))
-        else ["low", "medium", "high"]
-    )
+    if model == "gemini-helium":
+        assert route.reasoning_effort_spec.allowed_efforts == [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+        ]
+    elif model.endswith(("hydrogen", "neon")):
+        assert route.reasoning_effort_spec.allowed_efforts == ["low", "medium", "high", "xhigh"]
+    else:
+        assert route.reasoning_effort_spec.allowed_efforts == ["low", "medium", "high"]
     assert not route.google_search_supported
     assert route.google_service_tiers == ()
     assert route.json_mode is None
@@ -130,6 +143,7 @@ def test_factory_selects_chat_completions_and_isolates_native_metadata(model: st
         ("gemini-4-neon", "xhigh"),
         ("gemini-4-argon", "high"),
         ("gemini-4-carbon", "medium"),
+        ("gemini-helium", "minimal"),
         ("gemini-4-hydrogen", "xhigh"),
     ],
 )

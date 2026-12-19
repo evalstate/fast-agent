@@ -1,4 +1,4 @@
-"""Native Gemini 4 registration contracts; no API requests are made."""
+"""Gemini 4 and Helium registration contracts; no API requests are made."""
 
 import pytest
 
@@ -14,6 +14,32 @@ from fast_agent.llm.reasoning_effort import ReasoningEffortSetting
 pytestmark = pytest.mark.unit
 
 VARIANTS = ("neon", "argon", "hydrogen", "carbon")
+
+
+@pytest.mark.parametrize("route", ["google", "copilot"])
+@pytest.mark.parametrize("name", ["helium", "gemini-4-helium", "gemini-helium"])
+def test_helium_routes_use_unversioned_wire_name(route: str, name: str) -> None:
+    resolved = ModelFactory.resolve_model_spec(f"{route}.{name}?reasoning=minimal")
+    assert resolved.provider.value == route
+    assert resolved.wire_model_name == "gemini-helium"
+    assert resolved.context_window == 1_048_576
+    assert resolved.max_output_tokens == 65_536
+    assert resolved.resolve_ptc_enabled()
+
+
+@pytest.mark.parametrize("name", ["helium", "geminihelium", "gemini4helium", "gemini-4-helium"])
+def test_helium_aliases_select_native_google_with_flex_and_search(name: str) -> None:
+    factory = ModelFactory.create_factory(f"{name}?service_tier=flex&web_search=on")
+    llm = factory(LlmAgent(AgentConfig(name="Helium registration test")))
+    assert isinstance(llm, GoogleNativeLLM)
+    assert llm.default_request_params.model == "gemini-helium"
+    assert llm.service_tier == "flex"
+    assert llm.web_search_enabled
+    spec = llm.reasoning_effort_spec
+    assert spec is not None
+    assert spec.default == ReasoningEffortSetting(kind="effort", value="high")
+    assert spec.allowed_efforts == ["minimal", "low", "medium", "high", "xhigh"]
+    assert ModelDatabase.is_fast_model("google.gemini-helium")
 
 
 @pytest.mark.parametrize("variant", VARIANTS)
@@ -86,23 +112,19 @@ def test_gemini4_ptc_is_opt_out(route: str, variant: str) -> None:
     assert not ModelFactory.resolve_model_spec(f"{model}?ptc=off").resolve_ptc_enabled()
 
 
-def test_native_gemini4_picker_entries_dispatch_without_changing_default_alias() -> None:
-    entries = ModelSelectionCatalog.list_current_entries(Provider.GOOGLE)
-    gemini4_entries = [entry for entry in entries if entry.model.startswith("google.gemini-4-")]
-
-    assert {entry.model for entry in gemini4_entries} == {
-        f"google.gemini-4-{variant}" for variant in VARIANTS
-    }
-    for entry in gemini4_entries:
+def test_google_picker_dispatches_helium_as_default_gemini() -> None:
+    entries = {e.alias: e for e in ModelSelectionCatalog.list_current_entries(Provider.GOOGLE)}
+    for alias in ("argon", "carbon", "helium", "neon"):
+        entry = entries[alias]
         from_alias = ModelFactory.resolve_model_spec(entry.alias)
         from_model = ModelFactory.resolve_model_spec(entry.model)
         assert from_alias.provider is from_model.provider is Provider.GOOGLE
         assert from_alias.wire_model_name == from_model.wire_model_name
-        assert entry.fast is (from_model.wire_model_name == "gemini-4-hydrogen")
+        assert entry.fast is (from_model.wire_model_name == "gemini-helium")
         assert ModelDatabase.is_fast_model(entry.model) is entry.fast
     default = ModelFactory.resolve_model_spec("gemini")
     assert default.provider is Provider.GOOGLE
-    assert default.wire_model_name == "gemini-3.8-flash"
+    assert default.wire_model_name == "gemini-helium"
 
 
 @pytest.mark.parametrize("variant", VARIANTS)

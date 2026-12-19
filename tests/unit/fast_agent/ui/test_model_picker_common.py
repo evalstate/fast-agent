@@ -94,6 +94,15 @@ def test_format_catalog_model_entry_label_includes_tags_and_description() -> Non
     )
 
 
+def test_google_picker_offers_helium_instead_of_hydrogen() -> None:
+    snapshot = build_snapshot(config_payload={})
+    for source in ("curated", "all"):
+        options = model_options_for_provider(snapshot, Provider.GOOGLE, source=source)
+        specs = [option.spec for option in options]
+        assert specs.count("google.gemini-helium") == 1
+        assert "google.gemini-4-hydrogen" not in specs
+
+
 def test_picker_filters_legacy_presets_and_preserves_the_selected_route() -> None:
     provider = ProviderOption(
         provider=Provider.HUGGINGFACE,

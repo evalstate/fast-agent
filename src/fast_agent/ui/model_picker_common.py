@@ -709,6 +709,9 @@ def model_identity(model_spec: str) -> tuple[Provider, str] | None:
 def _static_provider_models(provider: Provider) -> list[str]:
     models: list[str] = []
     for model in ModelDatabase.list_models():
+        # Keep Hydrogen addressable by ID without reintroducing it in the All picker.
+        if provider == Provider.GOOGLE and model == "gemini-4-hydrogen":
+            continue
         default_provider = ModelDatabase.get_default_provider(model)
         if provider == Provider.ANTHROPIC_VERTEX:
             if default_provider != Provider.ANTHROPIC:

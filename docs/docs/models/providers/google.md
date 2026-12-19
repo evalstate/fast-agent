@@ -26,32 +26,37 @@ google:
 
 - `GOOGLE_API_KEY`: Your Google API key
 
-The generic `gemini` alias selects Gemini 3.8 Flash (`gemini38`, `gemini38flash`, or
-`gemini3.8flash`). Explicit older aliases, including `gemini37flash`, `gemini35flash`, and
-`gemini3flash`, retain their original models.
+Both `gemini` and `helium` select Gemini Helium (`google.gemini-helium`).
+Helium replaces Hydrogen in the picker. Use `hydrogen` to select Hydrogen explicitly,
+or `gemini38`, `gemini38flash`, or `gemini3.8flash` for Gemini 3.8 Flash.
 
 Gemini 3.8 Flash capabilities were verified against the official [Gemini model page](https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash),
 [Vertex model page](https://cloud.google.com/vertex-ai/generative-ai/docs/models/gemini/3-8-flash),
 [migration guide](https://ai.google.dev/gemini-api/docs/latest-model), and
 [pricing](https://ai.google.dev/gemini-api/docs/pricing#gemini-3.8-flash) on September 5, 2026.
 
-## Gemini 4 (native API)
+## Gemini Helium and Gemini 4 (native API)
 
 | Native model | Short alias | Thinking levels | Default thinking |
 | --- | --- | --- | --- |
+| [`google.gemini-helium`](https://aistudio.google.com/docs/models/gemini-helium) | `helium` | minimal, low, medium, high, xhigh | high |
 | [`google.gemini-4-neon`](https://aistudio.google.com/docs/models/gemini-4-neon) | `neon` | low, medium, high, xhigh | high |
 | [`google.gemini-4-argon`](https://aistudio.google.com/docs/models/gemini-4-argon) | `argon` | low, medium, high | medium |
 | [`google.gemini-4-hydrogen`](https://aistudio.google.com/docs/models/gemini-4-hydrogen) | `hydrogen` | low, medium, high, xhigh | high |
 | [`google.gemini-4-carbon`](https://aistudio.google.com/docs/models/gemini-4-carbon) | `carbon` | low, medium, high | medium |
 
 ```bash
+fast-agent go --model 'helium?reasoning=minimal'
 fast-agent go --model 'neon?reasoning=xhigh'
 fast-agent go --model 'argon?reasoning=low'
 fast-agent go --model 'google.gemini-4-hydrogen?reasoning=xhigh'
 fast-agent go --model 'carbon?web_search=on'
 ```
 
-All four accept text, images, audio, video and PDFs, return text, and support function calling,
+Helium succeeds Hydrogen. Its API ID is `gemini-helium` (without `4`).
+`gemini-4-helium` and `google.gemini-4-helium` also resolve to the new ID.
+
+All five accept text, images, audio, video and PDFs, return text, and support function calling,
 JSON Schema output, Google Search grounding and Flex. They share a **1,048,576-token window
 for input and output combined**. fast-agent uses a 65,536-token output limit by default;
 a single non-streaming hop on Argon or Carbon is limited to 32,768. The separate
