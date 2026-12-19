@@ -1805,15 +1805,23 @@ def _classify_cli_mcp_failure(
 
 async def _apply_herdr_template_role(request: AgentRunRequest) -> None:
     # Templates own their command line; hc records the worker role on the terminal.
-    if not os.environ.get("HC_TERMINAL_ID"):
-        return
-    from fast_agent.integrations.hc_children import read_hc_self_info
+    from fast_agent.integrations.hc_children import hc_environment, read_hc_self_info
 
+    if hc_environment() is None:
+        return
     info = await asyncio.to_thread(read_hc_self_info)
-    if info and info.delegated_worker:
+    if info is None:
+        info = await asyncio.to_thread(read_hc_self_info)
+    if info is None:
+        # A failed lookup cannot distinguish a coordinator from a delegated template.
+        logger.warning("Cannot verify hc terminal role; disabling Herdr tools and subagents.")
+        request.herdr = False
+    elif info.delegated_worker:
         request.herdr_worker_parent = info.parent
-        request.subagents = False
-        request.subagent_model = None
+    else:
+        return
+    request.subagents = False
+    request.subagent_model = None
 
 
 async def run_agent_request(request: AgentRunRequest) -> None:

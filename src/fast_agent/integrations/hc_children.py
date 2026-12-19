@@ -173,7 +173,9 @@ def read_hc_self_info() -> HcSelfInfo | None:
     if env is None:
         return None
     detail = _hc_json(env, "get", env.terminal_id, strip_caller=True)
-    if not detail:
+    if not detail or detail.get("address") != env.terminal_id:
+        return None
+    if detail.get("template") and not is_str_object_dict(detail.get("labels")):
         return None
     raw_parent = detail.get("parent")
     raw_name = detail.get("name")

@@ -41,10 +41,13 @@ From there, you don't need to memorize `hc` commands — just ask your agent in 
 Interactive `fast-agent go` sessions with a local shell automatically get five tools when `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET` and the `hc` executable are available. No plugin is required. In PTC mode these functions are visible upfront, even with `--ptc-search`.
 
 - `herdr_delegate` launches a local interactive agent (fast-agent by default), waits for readiness and delivers your brief with the reply address. It returns **before** the work completes. Do other work or end the turn; reports wake the session automatically.
-- `herdr_list`, `herdr_read` and `herdr_send` let the coordinator inspect and steer its children. Use `herdr_close` to remove a child after accepting its work.
+- By default, `herdr_delegate` passes the coordinator’s resolved model to the new fast-agent worker when available. Set `model` to override it for that worker only, or choose a [role template](#1-define-role-templates-for-models-you-use-often) instead.
+- `herdr_list()` shows the coordinator’s live direct children. `herdr_list(templates=True)` also returns installed template names and descriptions. Use `herdr_read` and `herdr_send` to inspect and steer a child, then `herdr_close` after accepting its work.
 - Delegated fast-agent workers get only `herdr_send` among the Herdr tools, to reply to their parent. Ordinary programs and watchers still use `hc run --bg`, not an LLM worker.
 
-Use `/events status` to check the role. `--no-herdr` removes these tools and the injected instructions, not status reporting, wake-ups or access to `hc` through the shell. `--no-subagents` only controls the in-process subagent tool. Isolated sessions, remote shells, serve mode and in-process subagents don't get coordinator tools. One-shot `-m` / `-p` calls require explicit `--herdr`; they cannot wait across turns, so the caller must manage outstanding workers.
+Use `/events status` to check the role. If `hc` cannot confirm the terminal’s identity after a retry at startup, fast-agent disables Herdr tools and subagents for that session.
+
+`--no-herdr` removes these tools and the injected instructions, not status reporting, wake-ups or access to `hc` through the shell. `--no-subagents` only controls the in-process subagent tool. Isolated sessions, remote shells, serve mode and in-process subagents don't get coordinator tools. One-shot `-m` / `-p` calls require explicit `--herdr`; they cannot wait across turns, so the caller must manage outstanding workers.
 
 ```yaml title="fast-agent.yaml"
 herdr:

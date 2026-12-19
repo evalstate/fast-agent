@@ -492,6 +492,11 @@ class McpPtcCoordinator:
         """Move an installed user function aside before installing a canonical PTC built-in."""
         if not self.canonical:
             return False
+        self.displace_for_builtin(name)
+        return True
+
+    def displace_for_builtin(self, name: str) -> None:
+        """Keep the local function callable under a stable, non-conflicting alias."""
         tool = self._execution_tools[name]
         alias = f"{name}_tool"
         suffix = 2
@@ -501,8 +506,7 @@ class McpPtcCoordinator:
         displaced = tool.model_copy(update={"name": alias})
         self._displaced_functions[name] = displaced
         self._displace_local_tool(name, displaced)
-        self._logger.warning(f"PTC tool '{name}' conflicts with a built-in; exposed as '{alias}'")
-        return True
+        self._logger.warning(f"Tool '{name}' conflicts with a built-in; exposed as '{alias}'")
 
     def unavailable_tool_hint(
         self,

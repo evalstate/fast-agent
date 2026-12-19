@@ -165,7 +165,7 @@ async def test_legacy_plugin_is_never_loaded_and_auto_respects_opt_out(
         await agent.shutdown()
 
 
-async def test_same_named_card_function_keeps_ownership(settings: Settings) -> None:
+async def test_direct_herdr_keeps_native_name_and_aliases_card_function(settings: Settings) -> None:
     def herdr_list() -> str:
         return "card function"
 
@@ -175,9 +175,13 @@ async def test_same_named_card_function_keeps_ownership(settings: Settings) -> N
     )
     try:
         assert (await _names(agent)).count("herdr_list") == 1
-        settings._herdr_override = False
-        assert await _names(agent) == ["herdr_list"]
         result = await agent.call_tool("herdr_list", {})
+        assert any(isinstance(item, TextContent) and "t74" in item.text for item in result.content)
+        result = await agent.call_tool("herdr_list_tool", {})
+        assert result.content == [TextContent(type="text", text="card function")]
+        settings._herdr_override = False
+        assert await _names(agent) == ["herdr_list_tool"]
+        result = await agent.call_tool("herdr_list_tool", {})
         assert result.content == [TextContent(type="text", text="card function")]
     finally:
         await agent.shutdown()
@@ -211,7 +215,10 @@ async def test_detached_agent_never_controls_parent_workers(
         await parent.shutdown()
 
 
-async def test_ptc_preserves_colliding_card_function_under_alias(settings: Settings) -> None:
+@pytest.mark.parametrize("canonical", [True, False])
+async def test_ptc_preserves_colliding_card_function_under_alias(
+    settings: Settings, canonical: bool
+) -> None:
     pytest.importorskip("pydantic_monty")
 
     def herdr_list() -> str:
@@ -219,6 +226,7 @@ async def test_ptc_preserves_colliding_card_function_under_alias(settings: Setti
 
     settings._herdr_interactive = True
     settings.ptc.enabled = True
+    settings.ptc.function_names = "canonical" if canonical else "profile"
     agent = McpAgent(
         AgentConfig("card", shell=True), context=Context(config=settings), tools=[herdr_list]
     )

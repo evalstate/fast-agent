@@ -2884,12 +2884,11 @@ class McpAgent(ABC, ToolAgent):
         self._sync_plugin_tools(
             self._reserved_runtime_tool_names() | names, force_reload=force_reload
         )
-        # Canonical PTC gives built-ins the stable name; preserve a same-named
-        # card function under an alias, as for the harness and subagent tools.
+        # Herdr instructions use the native names in every mode, including direct calls.
         for tool in herdr:
             existing = self._execution_tools.get(tool.name)
-            if existing is not None and existing is not tool and self.ptc_enabled:
-                self.reserve_ptc_builtin_name(tool.name)
+            if existing is not None and existing is not tool:
+                self._ptc.displace_for_builtin(tool.name)
         for tool in enabled:
             if tool.name not in self._execution_tools:
                 self.add_tool(tool, replace=False)
