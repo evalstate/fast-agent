@@ -9,7 +9,9 @@ from mcp_types import (
     CallToolRequestParams,
     CallToolResult,
     ListToolsResult,
+    ReadResourceResult,
     TextContent,
+    TextResourceContents,
     Tool,
 )
 
@@ -17,6 +19,7 @@ from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.mcp_agent import McpAgent
 from fast_agent.config import ProgrammaticToolCallingSettings, Settings
 from fast_agent.context import Context
+from fast_agent.core.harness_tools import GET_RESOURCE_TOOL_NAME, set_harness_tools
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.mcp import tool_result_spool
 from fast_agent.mcp.mcp_aggregator import NamespacedTool
@@ -398,5 +401,157 @@ async def test_ptc_with_shell_prefers_spool_file_over_sandbox_store(tmp_path: Pa
         assert _STORE_KEY_PATTERN.search(text) is None
         assert agent.ptc_store is not None
         assert len(agent.ptc_store) == 0
+    finally:
+        await agent.shutdown()
+
+
+_LONG_RESOURCE = "\n".join(f"line {index:04d} of the chapter" for index in range(1, 501))
+_LONG_RESOURCE += "\nLAST_SECTION_TOKEN"
+
+
+def _serve_long_resource(
+    agent: McpAgent, text: str = _LONG_RESOURCE, *, byte_limit: int = 100_000
+) -> None:
+    async def fake_get_resource(
+        resource_uri: str, namespace: str | None = None, server_name: str | None = None
+    ) -> ReadResourceResult:
+        del namespace, server_name
+        return ReadResourceResult(
+            contents=[TextResourceContents(uri=resource_uri, mime_type="text/plain", text=text)]
+        )
+
+    agent.get_resource = cast("Any", fake_get_resource)
+    agent._model_tool_output_byte_limit = cast("Any", lambda _llm=None: byte_limit)
+    assert set_harness_tools(agent, True)
+
+
+async def _resource_text(agent: McpAgent, arguments: dict[str, Any]) -> str:
+    result = await _run_tool(agent, GET_RESOURCE_TOOL_NAME, {"uri": "res://book", **arguments})
+    assert isinstance(result.content[0], TextContent)
+    return result.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_long_resource_is_paged_and_retained_whole(tmp_path: Path) -> None:
+    agent = _agent(tmp_path, shell=True, result=_structured_result())
+    _serve_long_resource(agent)
+    try:
+        text = await _resource_text(agent, {})
+        assert len(text) < 4500
+        assert "[Resource truncated: showing lines 1-" in text
+        assert "LAST_SECTION_TOKEN" not in text
+        match = _PATH_PATTERN.search(text)
+        assert match is not None
+        assert _LONG_RESOURCE in Path(match.group(1)).read_text(encoding="utf-8")
+    finally:
+        await agent.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_long_resource_pages_continue_without_a_shell(tmp_path: Path) -> None:
+    agent = _agent(tmp_path, shell=False, result=_structured_result())
+    _serve_long_resource(agent)
+    try:
+        first = await _resource_text(agent, {})
+        assert _PATH_PATTERN.search(first) is None
+        continue_at = re.search(r"Continue with line=(\d+)", first)
+        assert continue_at is not None
+        second = await _resource_text(agent, {"line": int(continue_at.group(1))})
+        assert second.splitlines()[0] == f"line {int(continue_at.group(1)) - 1:04d} of the chapter"
+        last = await _resource_text(agent, {"line": 500, "limit": 10})
+        assert last.splitlines()[:2] == ["line 0499 of the chapter", "line 0500 of the chapter"]
+        assert "LAST_SECTION_TOKEN" in last
+        assert "end of resource" in last
+    finally:
+        await agent.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "arguments"),
+    [
+        pytest.param(_LONG_RESOURCE, {"limit": 450}, id="large-limit"),
+        pytest.param("\n".join(["\u4e2d" * 99] * 100), {}, id="multibyte"),
+    ],
+)
+async def test_resource_page_stays_within_the_output_limit(
+    tmp_path: Path, text: str, arguments: dict[str, Any]
+) -> None:
+    agent = _agent(tmp_path, shell=True, result=_structured_result())
+    _serve_long_resource(agent, text, byte_limit=8000)
+    try:
+        page = await _resource_text(agent, arguments)
+        assert "[Tool result truncated:" not in page
+        assert len(page.encode("utf-8")) <= 8000
+        shown = re.search(r"showing lines 1-(\d+) of .*Continue with line=(\d+)", page)
+        assert shown is not None
+        assert int(shown.group(2)) == int(shown.group(1)) + 1
+    finally:
+        await agent.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("length", [3990, 50_000])
+async def test_long_line_is_readable_to_its_end(tmp_path: Path, length: int) -> None:
+    line = "".join(f"{index:06d}," for index in range(length // 7))
+    agent = _agent(tmp_path, shell=False, result=_structured_result())
+    _serve_long_resource(agent, line, byte_limit=8000)
+    try:
+        page = await _resource_text(agent, {})
+        assert "000000," in page
+        shown = ""
+        while True:
+            assert "[Tool result truncated:" not in page
+            body, _, notice = page.rpartition("\n[")
+            shown += body.replace("\n", "")
+            continue_at = re.search(r"Continue with line=(\d+)", notice)
+            if continue_at is None:
+                break
+            page = await _resource_text(agent, {"line": int(continue_at.group(1))})
+        assert shown.endswith(line)
+    finally:
+        await agent.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_resource_page_survives_a_failed_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def fail(*args: object, **kwargs: object) -> str | None:
+        del args, kwargs
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr("fast_agent.core.harness_tools.spool_tool_result", fail)
+    agent = _agent(tmp_path, shell=True, result=_structured_result())
+    _serve_long_resource(agent)
+    try:
+        page = await _resource_text(agent, {})
+        assert "line 0001 of the chapter" in page
+        assert "Continue with line=" in page
+        assert _PATH_PATTERN.search(page) is None
+    finally:
+        await agent.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_ptc_code_reads_the_whole_resource(tmp_path: Path) -> None:
+    pytest.importorskip("pydantic_monty")
+    agent = _ptc_agent(tmp_path, shell=False, output_byte_limit=256)
+    _serve_long_resource(agent)
+    try:
+        await agent.list_tools()
+        result = await _run_tool(
+            agent,
+            PTC_TOOL_NAME,
+            {
+                "code": (
+                    "text = await get_resource(uri='res://book')\n"
+                    "print('LAST_SECTION_TOKEN' in str(text))"
+                )
+            },
+        )
+        assert not result.is_error
+        assert isinstance(result.content[0], TextContent)
+        assert result.content[0].text.endswith("Output:\nTrue")
     finally:
         await agent.shutdown()
