@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 
+from fast_agent import trace
 from fast_agent.config import Settings
 from fast_agent.integrations import herdr_client
 from fast_agent.mcp.helpers.content_helpers import get_text
@@ -172,6 +173,51 @@ async def test_interactive_startup_and_literal_brief_no_result_wait(hc, tmp_path
     assert send[-1].startswith(brief + "\n")
     assert 'herdr_send(target="t1"' in send[-1]
     assert "$HC_TERMINAL_ID" not in send[-1]
+
+
+@pytest.mark.asyncio
+async def test_delegate_records_each_launch_without_changing_template_argv(hc, tmp_path):
+    output = tmp_path / "private run.atif.jsonl"
+    hc.agent.context.config._fast_agent_no_home = True
+    async with trace.capture_run(output, include_tool_errors=True):
+        paths = []
+        for _ in range(2):
+            hc.replies(_CHILD, _IDLE, _AGENT, _SENT)
+            with trace.action("delegate", "herdr_delegate"):
+                await hc.delegate()
+            run, _, _, send = hc.calls()
+            path = Path(run[run.index("--atif2") + 1])
+            assert path.parent == tmp_path / "private run.children"
+            assert "--atif2-tool-errors" not in run
+            assert str(path) not in send[-1]
+            paths.append(path)
+        assert paths[0] != paths[1]
+        hc.replies(_TEMPLATES, {**_TEMPLATE_CHILD, "first_message": {"sent": True}})
+        await hc.delegate(template="reviewer")
+        assert "--atif2" not in hc.calls()[1]
+
+    assert str(tmp_path) not in output.read_text()
+    launches = [
+        row["extension"]["data"]
+        for line in output.read_text().splitlines()
+        if (row := json.loads(line))["type"] == "extension"
+        and row["extension"]["data"]["kind"] == "hc.launch"
+    ]
+    assert [row["child_file"] for row in launches] == [paths[0].name, paths[1].name, None]
+    assert launches[0]["action_id"] != launches[1]["action_id"]
+    assert all(row["terminal_id"] == "t2b" for row in launches)
+
+
+@pytest.mark.asyncio
+async def test_unsafe_child_directory_does_not_retry_or_fail_delegation(hc, tmp_path):
+    (tmp_path / "run.children").symlink_to(tmp_path, target_is_directory=True)
+    hc.replies(_CHILD, _IDLE, _AGENT, _SENT)
+    with pytest.raises(trace.TraceError):
+        async with trace.capture_run(tmp_path / "run.atif.jsonl"):
+            result = await hc.delegate()
+            assert result["status"] == "sent"
+    assert [row[0] for row in hc.calls()] == ["run", "wait", "get", "send"]
+    assert "--atif2" not in hc.calls()[0]
 
 
 @pytest.mark.asyncio

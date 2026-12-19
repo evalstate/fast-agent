@@ -19,6 +19,7 @@ from pathlib import Path
 
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.session.atomic_io import atomic_write_json
+from fast_agent.trace.propagation import TraceContext, read_context
 
 logger = get_logger(__name__)
 
@@ -35,6 +36,7 @@ class HcTerminalPointer:
     session_id: str
     session_dir: Path
     agent_name: str | None = None
+    trace_context: TraceContext | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +52,7 @@ class HcParentSessionTarget:
     parent_terminal_id: str | None = None
     core_id: str | None = None
     parent_model: str | None = None
+    trace_context: TraceContext | None = None
 
 
 def _is_safe_segment(value: str) -> bool:
@@ -111,7 +114,7 @@ def write_terminal_pointer(pointer: HcTerminalPointer) -> Path | None:
     if target is None:
         return None
 
-    payload = {
+    payload: dict[str, object] = {
         "core_id": pointer.core_id,
         "terminal_id": pointer.terminal_id,
         "home_dir": str(pointer.home_dir.resolve()),
@@ -119,6 +122,8 @@ def write_terminal_pointer(pointer: HcTerminalPointer) -> Path | None:
         "session_dir": str(pointer.session_dir.resolve()),
         "agent_name": pointer.agent_name,
     }
+    if pointer.trace_context is not None:
+        payload["trace"] = pointer.trace_context.to_dict()
     try:
         atomic_write_json(target, payload, indent=2, mode=0o600)
         return target
@@ -167,6 +172,7 @@ def read_terminal_pointer(core_id: str, terminal_id: str) -> HcTerminalPointer |
         session_id=raw_session_id,
         session_dir=Path(raw_session_dir),
         agent_name=raw_agent,
+        trace_context=read_context(raw.get("trace")),
     )
 
 

@@ -16,6 +16,8 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from fast_agent.trace.propagation import TraceContext, new_context
+
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
     from pathlib import Path
@@ -90,7 +92,12 @@ class Capture:
     """A single file owner shared by a tree of context-local producers."""
 
     def __init__(
-        self, journal: Journal, session_id: str | None, *, include_tool_errors: bool = False
+        self,
+        journal: Journal,
+        session_id: str | None,
+        *,
+        include_tool_errors: bool = False,
+        parent: TraceContext | None = None,
     ) -> None:
         from fast_agent.session.trace_export_common import resolve_package_version
 
@@ -104,7 +111,33 @@ class Capture:
         self.last_event_id: str | None = None
         self.changed: dict[tuple[str, str], dict[str, object]] = {}
         self.roots: list[_Trajectory] = []
-        self.event(None, session={"tags": ["fast-agent"]})
+        self.context = new_context(journal.output, parent)
+        self._session_extension: dict[str, object] = {
+            "version": 1,
+            "run_id": self.context.run_id,
+            "root_run_id": self.context.root_run_id,
+        }
+        if parent:
+            self._session_extension["parent_run_id"] = parent.run_id
+        self.session(tags=["fast-agent"])
+
+    def session(self, **fields: object) -> None:
+        self.event(
+            None, session={**fields, "extensions": {"ai.fast-agent": self._session_extension}}
+        )
+
+    def incomplete_usage(self, trajectory: _Trajectory) -> None:
+        # ATIF replaces each extension namespace as a unit. Keep the lineage
+        # when marking session totals as lower bounds.
+        trajectory.incomplete_usage = True
+        patch = {
+            "version": 1,
+            "provider_usage_complete": False,
+            "token_totals": "observed_lower_bounds",
+        }
+        self.event(trajectory, trajectory={"extensions": {"ai.fast-agent": patch}})
+        self._session_extension.update(patch)
+        self.session()
 
     def event(self, trajectory: _Trajectory | None, /, **fields: object) -> None:
         if self.error is not None or self.sealed:
@@ -205,6 +238,7 @@ async def capture_run(
     agent_name: str = "fast-agent",
     session_id: str | None = None,
     include_tool_errors: bool = False,
+    parent: TraceContext | None = None,
 ) -> AsyncGenerator[Capture | None, None]:
     """Capture one run. None is a no-op and preserves an enclosing SDK capture.
 
@@ -219,7 +253,9 @@ async def capture_run(
     try:
         journal = Journal(output)
         try:
-            run = Capture(journal, session_id, include_tool_errors=include_tool_errors)
+            run = Capture(
+                journal, session_id, include_tool_errors=include_tool_errors, parent=parent
+            )
         except BaseException:
             journal.close()
             raise
@@ -445,24 +481,24 @@ def model_returned(
         ):
             # Native ATIF rollups sum known tokens, even when some are missing.
             # Mark that fact at both scopes without replacing the SDK's sums.
-            scope.trajectory.incomplete_usage = True
-            patch = {
-                "extensions": {
-                    "ai.fast-agent": {
-                        "version": 1,
-                        "provider_usage_complete": False,
-                        "token_totals": "observed_lower_bounds",
-                    }
-                }
-            }
-            scope.run.event(scope.trajectory, trajectory=patch)
-            scope.run.event(None, session=patch)
+            scope.run.incomplete_usage(scope.trajectory)
 
 
 def outcome(status: str) -> None:
     scope = _active()
     if scope is not None:
         scope.trajectory.status = "failed" if status == "error" else status
+
+
+def worker_output() -> Path | None:
+    """Prepare an independent writer without turning a trace failure into a tool error."""
+    scope = _active()
+    if scope is not None:
+        with _record(scope):
+            from fast_agent.trace.writer import child_output
+
+            return child_output(scope.run.context.output)
+    return None
 
 
 def note(kind: str, **data: object) -> None:

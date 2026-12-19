@@ -215,8 +215,9 @@ Capture starts with this execution, not the full history of a resumed agent.
 Use a new destination on every run. Runtime hooks record new inputs, model
 returns and per-tool receipts. The `ai.fast-agent` extensions distinguish
 lifecycle notifications, hook edits, synthetic replies and nested programmatic
-tool calls from new user turns or model calls. Each herdr worker needs its own
-output path; an observed worker link is not a copy of that worker's journal.
+tool calls from new user turns or model calls. Local fast-agent herdr workers
+can [inherit capture](../guides/atif.md#record-local-herdr-workers) and write
+separate journals under `<stem>.children/`. Template commands are not rewritten.
 Background tasks that started before capture may have only their later inbox
 delivery recorded. Token totals with incomplete usage are lower bounds.
 

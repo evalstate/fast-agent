@@ -7,7 +7,7 @@ import os
 import sys
 import time
 import uuid
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -825,6 +825,7 @@ async def _run_cli_flow(
     session_manager: SessionManager | None = None,
     harness_session: HarnessSession | None = None,
 ) -> None:
+    from fast_agent.session.session_manager import SessionManager as ConcreteSessionManager
     from fast_agent.trace import TraceError, capture_run
 
     _enable_atif_child_capture(agent_app, request)
@@ -858,19 +859,25 @@ async def _run_cli_flow(
     if request.atif2_output is not None:
         request.atif_session_id = _live_atif_session_id(session_manager, harness_session)
     try:
-        async with capture_run(
-            request.atif2_output,
-            agent_name=request.target_agent_name or default_name,
-            session_id=request.atif_session_id,
-            include_tool_errors=request.atif2_tool_errors,
-        ) as capture:
+        async with (
+            capture_run(
+                request.atif2_output,
+                agent_name=request.target_agent_name or default_name,
+                session_id=request.atif_session_id,
+                include_tool_errors=request.atif2_tool_errors,
+                parent=request.atif_parent,
+            ) as capture,
+            AsyncExitStack() as stack,
+        ):
             if capture is not None:
                 from fast_agent.session.subagent_runs import trace_active_hc_worker
 
-                trace_active_hc_worker(
-                    session_manager
-                    or (harness_session.session_manager if harness_session is not None else None)
+                manager = session_manager or (
+                    harness_session.session_manager if harness_session is not None else None
                 )
+                trace_active_hc_worker(manager)
+                if isinstance(manager, ConcreteSessionManager):
+                    stack.enter_context(manager.advertise_trace(capture.context))
             if request.is_repl:
                 # A normal UI exit must not mark the run failed or mask a writer error.
                 with suppress(PromptExitError):

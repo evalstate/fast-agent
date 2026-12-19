@@ -6,6 +6,7 @@ import os
 from contextlib import ExitStack
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any, cast
+from uuid import uuid4
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -20,6 +21,19 @@ def journal_path(output: Path) -> Path:
     if not output.name.endswith(_SUFFIX):
         raise ValueError(f"ATIF v2 output must end in {_SUFFIX}")
     return output.with_name(output.name.removesuffix(_SUFFIX) + ".atif-e.jsonl")
+
+
+def child_output(output: Path) -> Path:
+    """Allocate a private sibling directory lazily; never use a worker-supplied name."""
+    directory = output.with_name(output.name.removesuffix(_SUFFIX) + ".children")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    if directory.is_symlink() or directory.is_junction():
+        raise ValueError("ATIF child directory must not be a link")
+    if os.name == "posix":
+        info = directory.stat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("ATIF child directory must be private to this user")
+    return directory / f"{uuid4().hex}{_SUFFIX}"
 
 
 def _private_opener(path: str, flags: int) -> int:
@@ -49,6 +63,10 @@ class Journal:
             self._stream = stack.enter_context(open(self._events, "xb", opener=_private_opener))
             self._writer = stack.enter_context(EventWriter(self._stream, mode="x", auto_seq=True))
             self._resources = stack.pop_all()
+
+    @property
+    def output(self) -> Path:
+        return self._output
 
     def write(self, record: dict[str, Any]) -> None:
         """Serialize and flush one complete record to the kernel (not fsync)."""

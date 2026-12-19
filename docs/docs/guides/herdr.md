@@ -130,6 +130,7 @@ Press `Esc` (or `Ctrl+C`) to cancel an active turn without losing queued message
 
 ### Check outstanding work with `/events` and `/subagents`
 - **`/events status`** shows a unified view of everything that can wake the session: active **MCP Events** subscriptions alongside a **`herdr-core children`** section listing outstanding waking `hc` tasks (with elapsed time) and running `role=service` count.
+- **`--atif2 run.atif.jsonl`** on the coordinator [records local fast-agent workers](atif.md#record-local-herdr-workers) in separate files under `run.children/`.
 - **`/subagents list`** shows persisted child runs — local interactive `hc` workers automatically nest their session history under the coordinator alongside built-in subagents.
 
 ### Paste images and copy across machines

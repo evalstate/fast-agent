@@ -10,6 +10,7 @@ if TYPE_CHECKING:
 
     from fast_agent.config import MCPServerSettings
     from fast_agent.llm.request_params import StructuredToolPolicy
+    from fast_agent.trace.propagation import TraceContext
 
 Mode = Literal["interactive", "serve"]
 ExecutionMode = Literal["repl", "one_shot_message", "one_shot_prompt_file"]
@@ -79,6 +80,7 @@ class AgentRunRequest:
     trajectory_output: Path | None = None
     atif2_output: Path | None = None
     atif2_tool_errors: bool = False
+    atif_parent: TraceContext | None = field(default=None, init=False, repr=False, compare=False)
     # Execution-only correlation for dual output, including isolated runs.
     atif_session_id: str | None = field(default=None, init=False, repr=False, compare=False)
     trajectory_format: Literal["atif"] = "atif"
