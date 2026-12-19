@@ -1131,6 +1131,19 @@ class ModelDatabase:
     KIMI_K31 = _model_variant(KIMI_K3, ptc_enabled=True)
     KIMI_K31_HF = _model_variant(KIMI_K3_HF, ptc_enabled=True)
 
+    # Glimmer 1.5 has a 1M context and defaults to xhigh. Do not inherit
+    # the original Glimmer's Together-specific streaming workaround.
+    MUSE_GLIMMER_15 = ModelParameters(
+        context_window=1_048_576,
+        max_output_tokens=131_072,  # Client budget, not a separate limit in the model card.
+        tokenizes=[*OPENAI_VISION, "video/mp4", "video/webm"],
+        json_mode=None,
+        reasoning="reasoning_content",
+        reasoning_effort_spec=_effort_spec(["low", "medium", "high", "xhigh"], default="xhigh"),
+        default_provider=Provider.HUGGINGFACE,
+        default_temperature=1.0,
+    )
+
     MUSE_GLIMMER_HF = ModelParameters(
         context_window=131_072,
         max_output_tokens=128_000,
@@ -1668,6 +1681,8 @@ class ModelDatabase:
         "moonshotai/kimi-k3": KIMI_K3_HF,
         "moonshotai/kimi-k3.1-pro": KIMI_K31_HF,
         "meta-models/muse-glimmer-30b": MUSE_GLIMMER_HF,
+        "meta-models/muse-glimmer-1.5-30b": MUSE_GLIMMER_15,
+        "meta-models/muse-glimmer-1.5-30b-nvfp4": MUSE_GLIMMER_15,
         "reflection/beam-1.0-501b-a23b": BEAM_1_HF,
         "thinkingmachines/inkling-2-small": INKLING_2_SMALL_HF,
         "thinkingmachines/inkling-2-mini": INKLING_2_SMALL_HF,
@@ -1810,6 +1825,13 @@ class ModelDatabase:
         ),
         (Provider.HUGGINGFACE, "qwen/qwen3.8-27b"): "Qwen/Qwen3.8-27B",
         (Provider.HUGGINGFACE, "qwen/qwen3.8-2.4t-a95b"): "Qwen/Qwen3.8-2.4T-A95B",
+        (
+            Provider.HUGGINGFACE,
+            "meta-models/muse-glimmer-1.5-30b",
+        ): "meta-models/Muse-Glimmer-1.5-30B",
+        (Provider.HUGGINGFACE, "meta-models/muse-glimmer-1.5-30b-nvfp4"): (
+            "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
+        ),
         (Provider.HUGGINGFACE, "qwen/qwen4-35b-a3b"): "Qwen/Qwen4-35B-A3B",
         (Provider.HUGGINGFACE, "qwen/qwen4-35b-a3b-fp8"): "Qwen/Qwen4-35B-A3B-FP8",
         (Provider.HUGGINGFACE, "thinkingmachines/inkling-2-mini"): (

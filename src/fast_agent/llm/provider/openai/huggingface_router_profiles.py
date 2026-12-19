@@ -534,6 +534,24 @@ HUGGINGFACE_ROUTE_PROFILES = RouterProfileRegistry(
             model=_KIMI_K3,
             profile=HuggingFaceRouteProfile(reasoning=_KIMI_K3_REASONING),
         ),
+        *(
+            RouterProfileRule(
+                model=model,
+                backends=frozenset({HUGGINGFACE_CUSTOM_ENDPOINT_BACKEND}),
+                profile=HuggingFaceRouteProfile(
+                    reasoning=ChatTemplateReasoningEffort(
+                        default_effort="xhigh",
+                        allowed_efforts=frozenset({"low", "medium", "high", "xhigh"}),
+                    ),
+                    preserve_raw_reasoning=True,
+                    omit_default_max_tokens=True,
+                ),
+            )
+            for model in (
+                "meta-models/muse-glimmer-1.5-30b",
+                "meta-models/muse-glimmer-1.5-30b-nvfp4",
+            )
+        ),
         RouterProfileRule(
             model=_MUSE_GLIMMER,
             backends=frozenset({"together"}),

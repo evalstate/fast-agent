@@ -333,6 +333,25 @@ default should not be read as equivalent to the provider default. Use
 fast-agent --model "hf.google/gemma-4-31B-it?reasoning=on"
 ```
 
+## Muse Glimmer 1.5 on a dedicated endpoint
+
+Set `hf.base_url` to your endpoint's OpenAI-compatible `/v1` URL and use
+the full ID of the deployed checkpoint. The `glimmer` preset still selects
+the original 30B model on Together.
+
+```bash
+fast-agent --model "hf.meta-models/Muse-Glimmer-1.5-30B?reasoning=high&ptc=on"
+```
+
+For the NVFP4 checkpoint, use `hf.meta-models/Muse-Glimmer-1.5-30B-NVFP4`.
+The dedicated endpoint profile passes `low`, `medium`, `high` or `xhigh`
+(default) via `chat_template_kwargs.reasoning_effort`. It leaves the output
+limit to the server unless you set `max_tokens`.
+
+The model supports up to 1,048,576 tokens, but a deployment may serve less.
+Use `--model-url` for discovery or set `context_window` to the deployed
+limit. Check the server's image and video limits separately.
+
 ## Muse Glimmer via Together
 
 `glimmer` routes [Muse Glimmer 30B](https://huggingface.co/meta-models/Muse-Glimmer-30B)

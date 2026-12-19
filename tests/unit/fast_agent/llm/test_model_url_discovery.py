@@ -310,6 +310,56 @@ async def test_discover_hf_vllm_endpoint_builds_custom_inkling_overlay(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("url", "wire_id", "root", "engine"),
+    [
+        (
+            "https://example.endpoints.huggingface.cloud",
+            "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+            "/repository",
+            "vllm",
+        ),
+        ("http://localhost:8000", "local-alias", "meta-models/Muse-Glimmer-1.5-30B", "vllm"),
+        ("http://localhost:8080", "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", None, "llamacpp"),
+    ],
+)
+async def test_glimmer_15_discovery_keeps_wire_id_and_live_limits(
+    url: str, wire_id: str, root: str | None, engine: str
+) -> None:
+    if engine == "vllm":
+        transport = _vllm_transport(wire_id, max_model_len=65_536, root=root)
+    else:
+        transport, _ = _mock_transport(
+            {
+                "/v1/models": (200, {"data": [{"id": wire_id, "owned_by": engine}]}),
+                "/props": (200, {"default_generation_settings": {"n_ctx": 65_536}}),
+            }
+        )
+    catalog = await discover_model_url_catalog(url, model_auth="Bearer test", transport=transport)
+    discovered = await interrogate_model_url_model(
+        catalog=catalog, model_id=wire_id, transport=transport
+    )
+    assert discovered.server_kind == engine
+    overlay = build_ephemeral_model_url_overlay(discovered=discovered, catalog=catalog)
+    register_ephemeral_model_overlay(overlay)
+    resolved = ModelFactory.resolve_model_spec(f"{overlay.name}?reasoning=high")
+    assert resolved.context_window == 65_536
+    assert resolved.max_output_tokens == 65_536
+    assert resolved.resolve_ptc_enabled() is False
+    llm = ModelFactory.create_factory_for_resolved_model(resolved)(
+        agent=LlmAgent(AgentConfig(name="glimmer-discovery")),
+        context=Context(config=Settings()),
+    )
+    assert isinstance(llm, (GenericLLM, HuggingFaceLLM))
+    request = llm._prepare_api_request(
+        [{"role": "user", "content": "hello"}], None, llm.default_request_params
+    )
+    assert request["model"] == wire_id
+    assert request["extra_body"]["chat_template_kwargs"] == {"reasoning_effort": "high"}
+    assert "reasoning_effort" not in request
+
+
+@pytest.mark.asyncio
 async def test_discover_vllm_matches_model_database_by_root_and_overrides_context(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
