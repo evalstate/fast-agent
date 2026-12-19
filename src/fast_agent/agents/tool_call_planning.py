@@ -9,6 +9,7 @@ from typing import Any
 
 from mcp_types import CallToolResult
 
+from fast_agent import trace
 from fast_agent.types import RequestParams
 
 
@@ -93,7 +94,9 @@ async def execute_planned_tool_call(
     execute_tool: ToolCallExecutor,
     request_params: RequestParams | None,
 ) -> PlannedToolCallResult:
-    start_time = time.perf_counter()
-    result = await execute_tool(planned_call, request_params)
-    duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
+    with trace.action(planned_call.correlation_id, planned_call.name) as receipt:
+        start_time = time.perf_counter()
+        result = await execute_tool(planned_call, request_params)
+        duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
+        receipt(result)
     return PlannedToolCallResult(result=result, duration_ms=duration_ms)

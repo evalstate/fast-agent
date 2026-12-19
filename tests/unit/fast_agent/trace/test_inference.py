@@ -1,0 +1,316 @@
+"""Exercise the provider boundaries offline and inspect actual consolidated steps."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import TYPE_CHECKING, Any
+
+import httpx
+import pytest
+from pydantic import BaseModel
+
+from fast_agent.context import Context
+from fast_agent.llm.internal.passthrough import PassthroughLLM
+from fast_agent.llm.internal.playback import PlaybackLLM
+from fast_agent.llm.prompt_cache import CACHE_KEEP_WARM_MESSAGE
+from fast_agent.llm.provider.openai.llm_openai import OpenAILLM
+from fast_agent.llm.provider.openai.responses import ResponsesLLM
+from fast_agent.llm.provider_types import Provider
+from fast_agent.llm.usage_tracking import (
+    CompletionTokenUsage,
+    PromptTokenUsage,
+    TurnUsage,
+    UsageSchema,
+)
+from fast_agent.mcp.prompt import Prompt
+from fast_agent.session.trace_export_common import message_usage_report
+from fast_agent.trace import capture_run
+from fast_agent.trace.writer import journal_path
+from fast_agent.types import LlmStopReason, PromptMessageExtended
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+pytestmark = pytest.mark.asyncio
+
+
+def _usage(tokens: int) -> TurnUsage:
+    return TurnUsage(
+        provider=Provider.OPENAI,
+        usage_schema=UsageSchema.OPENAI_CHAT,
+        model="test-model",
+        prompt=PromptTokenUsage(total=tokens),
+        completion=CompletionTokenUsage(total=2),
+        cost_usd=tokens / 100,
+        raw_usage={"private": "not-for-export"},
+    )
+
+
+def _rows(output: Path, kind: str) -> list[dict[str, Any]]:
+    rows = map(json.loads, output.read_text().splitlines())
+    return [row[kind] for row in rows if row["type"] == kind]
+
+
+async def test_passthrough_structured_and_replayed_history(tmp_path: Path) -> None:
+    class Answer(BaseModel):
+        count: int
+
+    output = tmp_path / "structured.atif.jsonl"
+    llm = PassthroughLLM()
+    messages = [Prompt.user('{"count": 7}')]
+    async with capture_run(output):
+        await llm.generate([Prompt.user("***CALL_TOOL lookup {}")])
+        parsed, reply = await llm.structured(messages, Answer)
+        assert parsed == Answer(count=7)
+        await llm.structured_schema(messages, Answer.model_json_schema())
+        await llm.generate([reply])
+        playback = PlaybackLLM()
+        await playback.generate([*messages, reply])
+        await playback.generate(messages)
+
+    tool, structured, schema = _rows(output, "step")
+    assert tool["actions"][0]["name"] == "lookup"
+    assert structured["content"] == schema["content"] == [{"type": "text", "text": '{"count": 7}'}]
+    notes = [row["data"] for row in _rows(output, "extension")]
+    assert sum(note["kind"] == "model.replay" for note in notes) == 2
+    assert sum(note.get("structured", False) for note in notes) == 2
+
+
+@pytest.mark.parametrize("provider", ["chat", "responses"])
+@pytest.mark.parametrize("retry_tokens", [None, 17])
+async def test_empty_completion_is_distinct_even_if_retry_unmetered(
+    provider: str, retry_tokens: int | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = tmp_path / "retry.atif.jsonl"
+    attempts = iter([(11, ""), (retry_tokens, "done")])
+    llm = (
+        OpenAILLM(context=Context(), model="test-model")
+        if provider == "chat"
+        else ResponsesLLM(context=Context(), model="test-model", transport="sse")
+    )
+
+    async def once(*args: Any, **kwargs: Any) -> PromptMessageExtended:
+        tokens, text = next(attempts)
+        if tokens:
+            llm._finalize_turn_usage(_usage(tokens))
+        return Prompt.assistant(text, stop_reason=LlmStopReason.END_TURN)
+
+    if provider == "chat":
+        monkeypatch.setattr(llm, "_openai_completion_once", once)
+    else:
+        monkeypatch.setattr(llm, "_run_responses_transport", once)
+        monkeypatch.setattr(llm, "_finalize_responses_completion", lambda **kw: kw["result"])
+
+    async with capture_run(output):
+        reply = await llm.generate([Prompt.user("go")])
+
+    first, second = _rows(output, "step")
+    assert first["metrics"]["input_tokens"] == 11
+    assert second["content"] == [{"type": "text", "text": "done"}]
+    assert second.get("metrics", {}).get("input_tokens") == retry_tokens
+    assert second.get("metrics", {}).get("retry_count", 0) == 0
+    assert sum(s.get("metrics", {}).get("cost_usd", 0) for s in [first, second]) == pytest.approx(
+        (11 + (retry_tokens or 0)) / 100
+    )
+    report = message_usage_report(reply)
+    assert report is not None
+    assert len(report.provider_attempts) == (2 if retry_tokens else 1)
+    assert "not-for-export" not in journal_path(output).read_text()
+
+
+@pytest.mark.parametrize("charged", [True, False])
+async def test_transport_failure_is_an_attempt_even_without_a_receipt(
+    tmp_path: Path, charged: bool
+) -> None:
+    class Flaky(PassthroughLLM):
+        first = True
+
+        async def _apply_prompt_provider_specific(self, *args, **kwargs):
+            if self.first:
+                self.first = False
+                if charged:
+                    self.usage_accumulator.add_turn(_usage(7))
+                raise httpx.ReadError("private diagnostic")
+            self.usage_accumulator.add_turn(_usage(13))
+            return Prompt.assistant("success")
+
+    output = tmp_path / "transport.atif.jsonl"
+    llm = Flaky()
+    llm.retry_count = 1
+    llm.retry_backoff_seconds = 0
+    async with capture_run(output):
+        await llm.generate([Prompt.user("hello")])
+    failed, succeeded = _rows(output, "step")
+    assert failed["error"]["code"] == "provider_error"
+    assert failed.get("metrics", {}).get("input_tokens") == (7 if charged else None)
+    assert succeeded["metrics"]["input_tokens"] == 13
+    assert succeeded["metrics"]["duration_ms"] >= 0
+    (trajectory,) = _rows(output, "trajectory")
+    totals = trajectory["final_metrics"]
+    assert totals["total_llm_calls"] == 2
+    if charged:
+        assert totals["total_cost_usd"] == pytest.approx(0.2)
+    else:
+        assert "total_cost_usd" not in totals
+        assert trajectory["extensions"]["ai.fast-agent"]["provider_usage_complete"] is False
+        (session,) = _rows(output, "session")
+        assert session["extensions"]["ai.fast-agent"]["token_totals"] == "observed_lower_bounds"
+    assert "private diagnostic" not in journal_path(output).read_text()
+
+
+async def test_concurrent_requests_on_same_llm_do_not_share_usage(tmp_path: Path) -> None:
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    class Overlap(PassthroughLLM):
+        async def _apply_prompt_provider_specific(self, multipart_messages, *args, **kwargs):
+            text = multipart_messages[-1].first_text()
+            self._observe_stream_usage(_usage(int(text)), partial=True)
+            self.usage_accumulator.add_turn(_usage(int(text)))
+            if text == "1":
+                started.set()
+                await resume.wait()
+            return Prompt.assistant(text)
+
+    output = tmp_path / "overlap.atif.jsonl"
+    llm = Overlap()
+    async with capture_run(output):
+        pending = asyncio.create_task(llm.generate([Prompt.user("1")]))
+        await started.wait()
+        second = await llm.generate([Prompt.user("2")])
+        resume.set()
+        first = await pending
+
+    # Journal order is by first receipt, not completion order.
+    assert [
+        (step["content"][0]["text"], step["metrics"]["input_tokens"])
+        for step in _rows(output, "step")
+    ] == [("1", 1), ("2", 2)]
+    for expected, reply in enumerate([first, second], 1):
+        report = message_usage_report(reply)
+        assert report
+        (attempt,) = report.provider_attempts
+        assert attempt.prompt.total == expected
+        assert attempt.timing is not None
+
+
+async def test_cache_warming_is_a_child_charge_not_a_user_turn(tmp_path: Path) -> None:
+    class Warm(PassthroughLLM):
+        async def _apply_prompt_provider_specific(self, *args, **kwargs):
+            self._finalize_turn_usage(_usage(123))
+            return Prompt.assistant("discard me")
+
+    output = tmp_path / "warm.atif.jsonl"
+    async with capture_run(output):
+        await Warm().warm_cache([Prompt.user("history")])
+    (step,) = _rows(output, "step")
+    assert step["source"] == "agent"
+    assert step["metrics"]["input_tokens"] == 123
+    assert step["metrics"]["duration_ms"] >= 0
+    rows = [json.loads(line) for line in output.read_text().splitlines()]
+    root, child_row = [row for row in rows if row["type"] == "trajectory"]
+    child = child_row["trajectory"]
+    assert child["parent_trajectory_id"] == root["trajectory_id"]
+    assert child["parent_reason"] == "other"
+    assert child["step_count"] == 1
+    journal = journal_path(output).read_text()
+    for value in (CACHE_KEEP_WARM_MESSAGE, "discard me", "history"):
+        assert value not in journal
+
+
+@pytest.mark.parametrize("charged", [False, True])
+async def test_raised_failure_keeps_charges_but_never_exception_text(
+    tmp_path: Path, charged: bool
+) -> None:
+    class Failing(PassthroughLLM):
+        async def _apply_prompt_provider_specific(self, *args, **kwargs):
+            if charged:
+                self._finalize_turn_usage(_usage(15))
+            raise httpx.ReadError("private exception detail")
+
+    output = tmp_path / "raised.atif.jsonl"
+    llm = Failing()
+    llm.retry_count = 0
+    async with capture_run(output):
+        with pytest.raises(httpx.ReadError, match="private exception detail"):
+            await llm.generate([Prompt.user("go")])
+    (step,) = _rows(output, "step")
+    assert step["error"]["code"] == "provider_error"
+    assert step.get("metrics", {}).get("input_tokens") == (15 if charged else None)
+    assert step["extensions"]["ai.fast-agent"]["usage_status"] == (
+        "reported" if charged else "unknown"
+    )
+    assert "private exception detail" not in journal_path(output).read_text()
+
+
+async def test_multiple_reported_turns_only_declare_the_final_intent_once(tmp_path: Path) -> None:
+    class Multi(PassthroughLLM):
+        async def _apply_prompt_provider_specific(self, *args, **kwargs):
+            self._finalize_turn_usage(_usage(3))
+            self._finalize_turn_usage(_usage(5))
+            return await super()._apply_prompt_provider_specific(*args, **kwargs)
+
+    output = tmp_path / "attempts.atif.jsonl"
+    async with capture_run(output):
+        await Multi().generate([Prompt.user("***CALL_TOOL lookup {}")])
+    prior, final = _rows(output, "step")
+    assert not prior.get("actions")
+    assert prior["metrics"]["input_tokens"] == 3
+    assert final["metrics"]["input_tokens"] == 5
+    assert len(final["actions"]) == 1
+
+
+@pytest.mark.parametrize("partial", [True, False])
+async def test_failed_warm_stream_never_changes_context(tmp_path: Path, partial: bool) -> None:
+    class Warm(PassthroughLLM):
+        async def _warm_cache_request(self, *args, **kwargs):
+            self._observe_stream_usage(_usage(77), partial=partial)
+            raise TimeoutError("sensitive")
+
+    llm = Warm()
+    llm.usage_accumulator.set_context_estimate(1234)
+    output = tmp_path / "warm-error.atif.jsonl"
+    async with capture_run(output):
+        with pytest.raises(TimeoutError):
+            await llm.warm_cache([Prompt.user("history")])
+    assert llm.usage_accumulator.current_context_tokens == 1234
+    assert len(llm.usage_accumulator.turns) == (0 if partial else 1)
+    (step,) = _rows(output, "step")
+    assert step["stop_reason"] == "timed_out"
+    assert step["metrics"]["input_tokens"] == 77
+    assert step["metrics"].get("cost_usd") == (None if partial else 0.77)
+    assert step["extensions"]["ai.fast-agent"]["usage_status"] == (
+        "partial" if partial else "reported"
+    )
+    for private in ("sensitive", "not-for-export"):
+        assert private not in journal_path(output).read_text()
+
+
+async def test_receipts_replace_counters_and_never_leak_stale_subsets(tmp_path: Path) -> None:
+    class Stream(PassthroughLLM):
+        async def _apply_prompt_provider_specific(self, *args, **kwargs):
+            progress = _usage(5000)
+            progress.prompt.cache_read = 4900
+            self._observe_stream_usage(progress, partial=True)
+            final = _usage(4500)
+            self._observe_stream_usage(final)
+            self._finalize_turn_usage(final)
+            return Prompt.assistant("done")
+
+    output = tmp_path / "cumulative.atif.jsonl"
+    async with capture_run(output):
+        await Stream().generate([Prompt.user("go")])
+    (step,) = _rows(output, "step")
+    assert step["metrics"]["input_tokens"] == 4500
+    assert "cache_read_tokens" not in step["metrics"]
+    assert "in_progress" not in step["extensions"]["ai.fast-agent"]
+    assert _rows(output, "trajectory")[0]["final_metrics"]["total_cost_usd"] == 45
+
+
+async def test_assistant_replay_does_not_open_a_billable_attempt(tmp_path: Path) -> None:
+    llm = OpenAILLM(context=Context(), model="test-model")
+    previous = Prompt.assistant("supplied", stop_reason=LlmStopReason.CONTINUE)
+    output = tmp_path / "replay.atif.jsonl"
+    async with capture_run(output):
+        assert await llm.generate([previous]) is previous
+    assert not _rows(output, "step")

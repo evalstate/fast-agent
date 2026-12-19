@@ -49,6 +49,8 @@ fast-agent go [OPTIONS]
 - `--results <path>`: Write the resulting history to a file, or per-model suffixed files in comparison mode
 - `--trajectory-output <path>`: Write a self-contained ATIF v1.8 JSON trajectory for a one-shot run
 - `--trajectory-format atif`: Select the direct trajectory format (currently ATIF)
+- `--atif2-output`, `--atif2 <path.atif.jsonl>`: Capture a native ATIF v2 event journal and consolidated trajectory. Both paths must be new.
+- `--atif2-tool-errors`: With `--atif2`, retain failed tools' returned output in both files, including potentially sensitive diagnostic text. Off by default.
 
 For Harbor-style one-shot execution, keep the Fast-Agent result artifact and
 the interoperability trajectory separate:
@@ -183,6 +185,46 @@ fast-agent go -x
 fast-agent go --environment ubuntu -x
 
 ```
+
+### Native ATIF v2 capture
+
+The built-in v2 recorder is opt-in. It works with a
+one-shot command or an interactive session, independently of `--live` (the
+terminal UI). To compare v1 and v2 on **one** execution:
+
+```bash
+fast-agent go --message "$INSTRUCTION" --shell \
+  --trajectory-output logs/trajectory.json \
+  --atif2 logs/trajectory.atif.jsonl
+```
+
+- `trajectory.json` remains the self-contained v1.8 file. Leave that option
+  enabled for consumers that expect v1, including the Harbor v1 viewer.
+- `trajectory.atif-e.jsonl` is the live journal. Each event is flushed to the
+  OS before returning to the caller, not synced to durable storage. On hard
+  termination, the last line may be incomplete. A dispatched action without a
+  receipt has an **unknown** outcome; never automatically retry it.
+- `trajectory.atif.jsonl` is published after validation and consolidation on
+  exit, including handled cancellation. Use a local filesystem supporting hard
+  links. A recording error fails the requested export, not the tool call.
+
+See [ATIF & Trajectories](../guides/atif.md) for choosing a format,
+inspecting a run and recording from Python with `capture_run`.
+
+Capture starts with this execution, not the full history of a resumed agent.
+Use a new destination on every run. Runtime hooks record new inputs, model
+returns and per-tool receipts. The `ai.fast-agent` extensions distinguish
+lifecycle notifications, hook edits, synthetic replies and nested programmatic
+tool calls from new user turns or model calls. Each herdr worker needs its own
+output path; an observed worker link is not a copy of that worker's journal.
+Background tasks that started before capture may have only their later inbox
+delivery recorded. Token totals with incomplete usage are lower bounds.
+
+**Keep both files private.** They can contain prompts, reasoning, command
+arguments, media and tool output. The recorder excludes internal replay
+channels and masks selected credential keys, but it does not sanitize
+arbitrary text. The persisted export command's `--privacy-filter` does not
+apply here. Do not upload these files without a separate privacy review.
 
 ### Machine-readable JSON output
 

@@ -834,6 +834,24 @@ def go(
         "--trajectory-output",
         help="Write a self-contained ATIF trajectory JSON document.",
     ),
+    atif2_output: Path | None = typer.Option(
+        None,
+        "--atif2-output",
+        "--atif2",
+        metavar="PATH.atif.jsonl",
+        help=(
+            "Capture ATIF v2 and retain the PATH.atif-e.jsonl event journal. "
+            "Both files must be new and may contain sensitive prompts and tool data."
+        ),
+    ),
+    atif2_tool_errors: bool = typer.Option(
+        False,
+        "--atif2-tool-errors",
+        help=(
+            "Include failed tools' returned output in both --atif2 files. "
+            "May contain sensitive exception text."
+        ),
+    ),
     trajectory_format: str = typer.Option(
         "atif",
         "--trajectory-format",
@@ -973,6 +991,32 @@ def go(
     )
     effective_home = resolved_home
 
+    if atif2_tool_errors and atif2_output is None:
+        raise typer.BadParameter("Requires --atif2-output.", param_hint="--atif2-tool-errors")
+    if atif2_output is not None:
+        from fast_agent.cli.runtime.output_paths import preflight_atif2
+
+        try:
+            atif2_output = preflight_atif2(
+                atif2_output,
+                trajectory=trajectory_output,
+                results=results,
+                model=model,
+                target_agent=agent,
+                inputs=[
+                    config_path,
+                    instruction,
+                    prompt_file,
+                    json_schema,
+                    pack_registry,
+                    *(attach or ()),
+                    *(agent_cards or ()),
+                    *(card_tools or ()),
+                ],
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise typer.BadParameter(str(exc), param_hint="--atif2-output") from exc
+
     if pack:
         from fast_agent.cards import service as card_service
 
@@ -1089,6 +1133,8 @@ def go(
         structured_tool_policy=structured_tool_policy,
         result_file=results,
         trajectory_output=trajectory_output,
+        atif2_output=atif2_output,
+        atif2_tool_errors=atif2_tool_errors,
         trajectory_format="atif",
         resume=resume,
         npx=npx,
@@ -1141,9 +1187,11 @@ def go(
 
         queue_startup_notice(update_notice)
 
+    from fast_agent.trace import TraceError
+
     try:
         run_request(request)
-    except (AgentConfigError, EnvironmentStartupError) as exc:
+    except (AgentConfigError, EnvironmentStartupError, TraceError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
     finally:

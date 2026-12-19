@@ -38,6 +38,7 @@ from mcp_types import (
 )
 from pydantic import BaseModel
 
+from fast_agent import trace
 from fast_agent.agents.agent_types import AgentConfig, AgentType
 from fast_agent.agents.mcp_ptc_coordinator import McpPtcCoordinator
 from fast_agent.agents.mcp_shell_controller import (
@@ -1972,22 +1973,30 @@ class McpAgent(ABC, ToolAgent):
         # run_tools refreshed both; host calls stay unrestricted and PTC builds its
         # nested functions from the filtered tool list.
         if self._model_call_blocked(call.execution_tool_name):
-            result = CallToolResult(
-                content=[
-                    TextContent(type="text", text=f"Tool '{call.tool_name}' is not available.")
-                ],
-                is_error=True,
-            )
-        elif hint := self._unavailable_tool_hint(call.execution_tool_name):
-            result = CallToolResult(content=[TextContent(type="text", text=hint)], is_error=True)
+            hint = f"Tool '{call.tool_name}' is not available."
         else:
-            result = await self.call_tool(
-                call.execution_tool_name,
-                call.tool_args,
-                call.correlation_id,
-                request_params=request_params,
+            hint = self._unavailable_tool_hint(call.execution_tool_name)
+
+        if hint:
+            result = CallToolResult(content=[TextContent(type="text", text=hint)], is_error=True)
+            end_time = time.perf_counter()
+            trace.note(
+                "action.rejected",
+                call_id=call.correlation_id,
+                name=call.tool_name,
+                reason="unavailable",
             )
-        end_time = time.perf_counter()
+        else:
+            with trace.action(call.correlation_id, call.execution_tool_name) as receipt:
+                start_time = time.perf_counter()
+                result = await self.call_tool(
+                    call.execution_tool_name,
+                    call.tool_args,
+                    call.correlation_id,
+                    request_params=request_params,
+                )
+                end_time = time.perf_counter()
+                receipt(result)
         return call.correlation_id, result, round((end_time - start_time) * 1000, 2)
 
     async def _record_planned_tool_result(

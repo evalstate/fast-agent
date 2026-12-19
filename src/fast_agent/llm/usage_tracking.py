@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Annotated, Literal
+from uuid import uuid4
 
 from pydantic import (
     BaseModel,
@@ -17,6 +20,7 @@ from pydantic import (
     model_validator,
 )
 
+import fast_agent.trace as trace
 from fast_agent.core.logging.json_serializer import JsonValue, snapshot_json_value
 from fast_agent.llm.model_database import ModelDatabase
 from fast_agent.llm.provider_types import Provider
@@ -112,6 +116,8 @@ class TurnUsage(BaseModel):
     requested_service_tier: str | None = None
     service_tier: str | None = None
     cost_usd: CostUsd | None = None
+    discarded: bool = Field(default=False, exclude_if=lambda value: not value)
+    """Billed response discarded before completion; never advances conversation context."""
     timestamp: float | None = Field(default_factory=time.time)
     """Completion time; None for restored history with no recorded wall clock."""
     timing: InferenceTiming | None = None
@@ -385,7 +391,10 @@ def usage_from_openai_responses(
     model: str,
     upstream_provider: str | None = None,
 ) -> TurnUsage:
-    """Translate the distinct OpenAI Responses usage type."""
+    """Translate SDK responses and sparse WebSocket usage frames."""
+
+    input_details = getattr(usage, "input_tokens_details", None)
+    output_details = getattr(usage, "output_tokens_details", None)
 
     _validated_provider_total(
         usage.total_tokens,
@@ -400,12 +409,12 @@ def usage_from_openai_responses(
         model=model,
         prompt=PromptTokenUsage(
             total=usage.input_tokens,
-            cache_read=usage.input_tokens_details.cached_tokens,
-            cache_write=usage.input_tokens_details.cache_write_tokens,
+            cache_read=getattr(input_details, "cached_tokens", None),
+            cache_write=getattr(input_details, "cache_write_tokens", None),
         ),
         completion=CompletionTokenUsage(
             total=usage.output_tokens,
-            reasoning=usage.output_tokens_details.reasoning_tokens,
+            reasoning=getattr(output_details, "reasoning_tokens", None),
         ),
         raw_usage=snapshot_json_value(usage),
     )
@@ -655,9 +664,30 @@ class UsageAccumulator(BaseModel):
         self.last_cache_activity_time = None
         self._context_estimate = None
 
+    @contextmanager
+    def capture_request(self, model: str | None) -> Generator[RequestUsage]:
+        """Collect the same turn objects, without including concurrent or nested requests."""
+        request = RequestUsage(self, model, UsageAccumulator())
+        token = _request_usage.set(request)
+        try:
+            yield request
+        finally:
+            _request_usage.reset(token)
+
+    def current_request(self) -> RequestUsage | None:
+        request = _request_usage.get()
+        return request if request is not None and request.source is self else None
+
     def add_turn(self, turn: TurnUsage) -> None:
-        self._context_estimate = None
+        if not turn.discarded:
+            self._context_estimate = None
         self.turns.append(turn)
+        if request := self.current_request():
+            if request.pending is None and request.current_turn is None:
+                request.observe(turn, partial=False)
+            request.usage.turns.append(turn)
+            request.pending = None
+            request.partial = False
         if self.model is None:
             self.model = turn.model
         if (turn.prompt.cache_read or 0) > 0 or (turn.prompt.cache_write or 0) > 0:
@@ -681,10 +711,10 @@ class UsageAccumulator(BaseModel):
     def current_context_tokens(self) -> int | None:
         if self._context_estimate is not None:
             return self._context_estimate
-        if not self.turns:
-            return None
-        last = self.turns[-1]
-        return last.context_tokens if last.context_tokens is not None else last.total
+        for turn in reversed(self.turns):
+            if not turn.discarded:
+                return turn.context_tokens if turn.context_tokens is not None else turn.total
+        return None
 
     @computed_field
     @property
@@ -712,6 +742,59 @@ class UsageAccumulator(BaseModel):
             "context_window_size": self.context_window_size,
             "context_usage_percentage": self.context_usage_percentage,
         }
+
+
+@dataclass(slots=True)
+class RequestUsage:
+    """A request can include several billed completions as well as transport retries."""
+
+    source: UsageAccumulator
+    model: str | None
+    usage: UsageAccumulator
+    attempt_start: int = 0
+    request_id: str = field(default_factory=lambda: uuid4().hex)
+    attempt: int = 0
+    response_id: str | None = None
+    pending: TurnUsage | None = None
+    failure: BaseException | None = None
+    partial: bool = False
+
+    def begin_attempt(self, *, dispatch: bool = True) -> None:
+        """One identity across all snapshots and the terminal ATIF step."""
+        self.attempt += 1
+        self.response_id = f"{self.request_id}:{self.attempt}"
+        self.failure = None
+        self.pending = None
+        self.partial = False
+        if dispatch:
+            trace.model_progress(self.response_id, model=self.model)
+
+    def observe(self, turn: TurnUsage, *, partial: bool) -> None:
+        """Snapshots replace, never add. The final provider return takes precedence."""
+        if self.response_id is None:
+            return
+        self.partial = partial
+        self.pending = turn
+        trace.model_progress(self.response_id, model=self.model, usage=turn, partial=partial)
+
+    def commit_pending(self) -> None:
+        """Promote a final receipt even when normal finalization was interrupted.
+
+        Partial snapshots remain trace evidence, not priceable history turns.
+        """
+        if self.pending is not None and not self.partial and self.current_turn is None:
+            self.source.add_turn(
+                self.pending.model_copy(update={"discarded": True, "raw_usage": None})
+            )
+
+    @property
+    def current_turn(self) -> TurnUsage | None:
+        if len(self.usage.turns) > self.attempt_start:
+            return self.usage.turns[-1]
+        return None
+
+
+_request_usage: ContextVar[RequestUsage | None] = ContextVar("request_usage", default=None)
 
 
 def create_character_usage(

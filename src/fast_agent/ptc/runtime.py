@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from mcp_types import CallToolResult, ContentBlock, TextContent, Tool
 
+from fast_agent import trace
 from fast_agent.constants import (
     FAST_AGENT_PTC_CALLS,
     FAST_AGENT_PTC_VALUE,
@@ -1315,9 +1316,12 @@ def _search_function(
         record["function"] = SEARCH_FUNCTION_NAME
         stats.calls.append(record)
         try:
-            result = run_tool_search(
-                catalog, **kwargs, byte_limit=byte_limit, cell_state=cell_state
-            )
+            with trace.action(call_id, SEARCH_FUNCTION_NAME, arguments=kwargs) as receipt:
+                result = run_tool_search(
+                    catalog, **kwargs, byte_limit=byte_limit, cell_state=cell_state
+                )
+                if trace.enabled():
+                    receipt(CallToolResult(content=[TextContent(type="text", text=result.text)]))
         except Exception:
             record.update(status="raised", is_error=True)
             stats.failed.append(SEARCH_FUNCTION_NAME)

@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
 from mcp_types import ContentBlock, EmbeddedResource, ImageContent, ResourceLink, TextContent
 
+from fast_agent import trace
 from fast_agent.constants import FAST_AGENT_COMPACTION_CHANNEL, REASONING
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.event_progress import ProgressAction
@@ -952,16 +953,19 @@ async def compact_conversation(
         # Planning succeeded: compaction will now call the model.
         on_start()
     summary_source = plan.templates + plan.compact_region
-    if uses_native_compaction(llm, settings, instructions=instructions):
-        checkpoint = await _native_checkpoint(llm, summary_source)
-    else:
-        checkpoint = await _client_summary(
-            llm,
-            summary_source,
-            request_text,
-            prompt_text,
-            context_window=context_window,
-        )
+    # Keep summary work (including retries) distinct from the committed
+    # context change. Even an unavailable archive cannot undo the inference.
+    with trace.child(agent.name, reason="compaction") as summary_id:
+        if uses_native_compaction(llm, settings, instructions=instructions):
+            checkpoint = await _native_checkpoint(llm, summary_source)
+        else:
+            checkpoint = await _client_summary(
+                llm,
+                summary_source,
+                request_text,
+                prompt_text,
+                context_window=context_window,
+            )
 
     archive_file = _archive_history(agent, history)
     if archive_file is None and _session_persistence_enabled(agent):
@@ -1014,6 +1018,17 @@ async def compact_conversation(
     tokens_after_estimate = estimate_tokens(estimate_history) + pending_context_tokens
     if usage is not None:
         usage.set_context_estimate(tokens_after_estimate)
+
+    if summary_id is not None:
+        trace.compacted(
+            summary_id,
+            plan=plan,
+            trigger=trigger,
+            strategy=checkpoint.strategy.value,
+            summary=checkpoint.text if checkpoint.strategy == CompactionStrategy.SUMMARY else None,
+            tokens_before=tokens_before,
+            tokens_after_estimate=tokens_after_estimate,
+        )
 
     logger.info(
         "Compacted conversation history",

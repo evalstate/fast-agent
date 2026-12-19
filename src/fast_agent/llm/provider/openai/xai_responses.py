@@ -241,9 +241,9 @@ class XAIResponsesLLM(ResponsesLLM):
             response = await client.responses.compact(
                 model=model, input=cast("list[ResponseInputItemParam]", input_items)
             )
+            if response.usage is not None:
+                self._record_usage(_compaction_usage(response.usage), model)
         stream_capture.save_stream_chunk(capture, response, logger_name=__name__)
-        if response.usage is not None:
-            self._record_usage(_compaction_usage(response.usage), model)
         blocks = self._capture_compaction_blocks(response, origin=self.provider.config_name)
         return PromptMessageExtended(
             role="assistant",

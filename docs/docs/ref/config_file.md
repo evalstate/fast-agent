@@ -51,6 +51,9 @@ git_aware: false
 
 Set `session_history_window: 0` to disable automatic pruning.
 
+You can [export a saved session as ATIF](../guides/atif.md#export-a-saved-session).
+Recording a new run with `--atif2` works even when session history is off.
+
 ### Programmatic tool calling (PTC)
 
 PTC is included in the core install from **0.10.53**, using the bundled

@@ -33,6 +33,7 @@ from anthropic.types.beta import (
     BetaRawContentBlockStartEvent,
     BetaRawContentBlockStopEvent,
     BetaRawMessageDeltaEvent,
+    BetaRawMessageStartEvent,
     BetaRedactedThinkingBlock,
     BetaServerToolUseBlock,
     BetaSignatureDelta,
@@ -1919,6 +1920,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         """Process the streaming response and display real-time token usage."""
         # Track estimated output tokens by counting text chunks
         state = _AnthropicStreamState()
+        message_started = False
 
         try:
             # Process the raw event stream to get token counts.
@@ -1932,7 +1934,18 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                     self._handle_anthropic_content_block_delta(event, model, state)
                 elif isinstance(event, BetaRawContentBlockStopEvent):
                     self._handle_anthropic_content_block_stop(event, model, state)
-                elif isinstance(event, BetaRawMessageDeltaEvent) and event.usage.output_tokens:
+                elif isinstance(event, BetaRawMessageStartEvent):
+                    message_started = True
+                    self._track_anthropic_usage(event.message, model, observe=True)
+                elif isinstance(event, BetaRawMessageDeltaEvent):
+                    # The public SDK snapshot already incorporates the cumulative delta.
+                    snapshot = (
+                        getattr(stream, "current_message_snapshot", None)
+                        if message_started
+                        else None
+                    )
+                    if snapshot is not None:
+                        self._track_anthropic_usage(snapshot, model, observe=True)
                     self._handle_anthropic_message_delta(event, model)
 
             self._raise_for_incomplete_anthropic_tools(model, state)
@@ -2927,7 +2940,9 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             request_tools.extend(cast("list[BetaToolParam]", provider_mcp_payload.tools))
         return request_tools, list(web_tool_betas), provider_mcp_payload
 
-    def _track_anthropic_usage(self, response: BetaMessage, model: str) -> None:
+    def _track_anthropic_usage(
+        self, response: BetaMessage, model: str, *, observe: bool = False
+    ) -> None:
         if not response.usage:
             return
         try:
@@ -2936,7 +2951,10 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                 provider=self.provider,
                 model=model or DEFAULT_ANTHROPIC_MODEL,
             )
-            self._finalize_turn_usage(turn_usage)
+            if observe:
+                self._observe_stream_usage(turn_usage, partial=response.stop_reason is None)
+            else:
+                self._finalize_turn_usage(turn_usage)
         except Exception as exc:
             logger.warning(f"Failed to track usage: {exc}")
 
@@ -3110,7 +3128,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                 capture_filename=capture_filename,
                 timeout_seconds=request.params.streaming_timeout,
             )
-        except RequestTooLargeError:
+        except RequestTooLargeError as error:
             if not request.has_images:
                 raise
             sent = request_bytes(arguments)
@@ -3138,6 +3156,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                     "omitted": total_omitted,
                 },
             )
+            self._record_provider_retry(error)
             _save_stream_request(capture_filename, arguments)
             (
                 response,
