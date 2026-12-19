@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import os
 import stat
-import sys
 from typing import TYPE_CHECKING, Any
 
 import atif
@@ -35,15 +34,6 @@ def test_only_replace_exact_terminal_suffix(tmp_path: Path) -> None:
     for name in ("a.jsonl", "a.atif-e.jsonl", "a.ATIF.jsonl", "a.atif.jsonl.gz"):
         with pytest.raises(ValueError, match=r"\.atif\.jsonl"):
             Journal(tmp_path / name)
-    assert not list(tmp_path.iterdir())
-
-
-def test_missing_extra_fails_before_creating_files(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setitem(sys.modules, "atif", None)
-    with pytest.raises(RuntimeError, match=r"fast-agent-mcp\[atif\]"):
-        Journal(tmp_path / "run.atif.jsonl")
     assert not list(tmp_path.iterdir())
 
 

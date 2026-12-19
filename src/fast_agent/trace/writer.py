@@ -39,10 +39,7 @@ class Journal:
     def __init__(self, output: Path) -> None:
         self._output = output.absolute()
         self._events = journal_path(self._output)
-        try:
-            from atif import EventWriter
-        except ImportError as exc:
-            raise RuntimeError("ATIF v2 output requires fast-agent-mcp[atif]") from exc
+        from atif import EventWriter
 
         if self._output.exists(follow_symlinks=False):
             raise FileExistsError(f"ATIF v2 output already exists: {output}")

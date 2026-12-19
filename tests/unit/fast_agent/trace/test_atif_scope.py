@@ -29,7 +29,6 @@ if TYPE_CHECKING:
     from fast_agent.interfaces import AgentProtocol
     from fast_agent.types import PromptMessageExtended
 
-pytest.importorskip("atif")
 pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
 
 

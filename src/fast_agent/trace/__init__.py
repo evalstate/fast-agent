@@ -1,4 +1,4 @@
-"""Optional native execution tracing. No ATIF SDK import until capture starts."""
+"""Opt-in native execution tracing. No ATIF SDK import until capture starts."""
 
 from fast_agent.trace.runtime import (
     Capture,

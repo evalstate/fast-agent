@@ -32,15 +32,14 @@ run `fast-agent export --list` and replace `latest` with its ID.
 
 ## Record a new run
 
-For v2, install fast-agent with the `atif` extra. Choose a new filename for each run.
+ATIF v2 is built in. Choose a new filename for each run.
 
 ```bash
-uv tool install -U "fast-agent-mcp[atif]"
 fast-agent go --atif2 run.atif.jsonl
 ```
 
 If your release doesn’t list `--atif2` in `fast-agent go --help`, run
-`uv run --extra atif fast-agent go --atif2 run.atif.jsonl` from the fast-agent checkout.
+`uv run fast-agent go --atif2 run.atif.jsonl` from the fast-agent checkout.
 
 Try a few prompts, then type `/exit`. You’ll get two files:
 

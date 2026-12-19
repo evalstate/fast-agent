@@ -23,7 +23,6 @@ from tests.unit.fast_agent.trace.test_inference import _usage
 if TYPE_CHECKING:
     from pathlib import Path
 
-pytest.importorskip("atif")
 pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
 
 

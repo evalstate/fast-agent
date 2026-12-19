@@ -49,7 +49,7 @@ fast-agent go [OPTIONS]
 - `--results <path>`: Write the resulting history to a file, or per-model suffixed files in comparison mode
 - `--trajectory-output <path>`: Write a self-contained ATIF v1.8 JSON trajectory for a one-shot run
 - `--trajectory-format atif`: Select the direct trajectory format (currently ATIF)
-- `--atif2-output`, `--atif2 <path.atif.jsonl>`: Capture a native ATIF v2 event journal and consolidated trajectory. Requires the `atif` extra. Both paths must be new.
+- `--atif2-output`, `--atif2 <path.atif.jsonl>`: Capture a native ATIF v2 event journal and consolidated trajectory. Both paths must be new.
 - `--atif2-tool-errors`: With `--atif2`, retain failed tools' returned output in both files, including potentially sensitive diagnostic text. Off by default.
 
 For Harbor-style one-shot execution, keep the Fast-Agent result artifact and
@@ -188,7 +188,7 @@ fast-agent go --environment ubuntu -x
 
 ### Native ATIF v2 capture
 
-Install `fast-agent-mcp[atif]`. The v2 recorder is opt-in. It works with a
+The built-in v2 recorder is opt-in. It works with a
 one-shot command or an interactive session, independently of `--live` (the
 terminal UI). To compare v1 and v2 on **one** execution:
 
