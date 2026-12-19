@@ -36,6 +36,7 @@ from fast_agent.mcp.events_extension import (
     PollEventsResult,
 )
 from fast_agent.mcp.skills_extension import (
+    SKILLS_EXTENSION,
     GetSkillResult,
     ListSkillsResult,
     ReadResourceDirectoryResult,
@@ -664,7 +665,8 @@ async def test_skills_extension_requests_and_parses_results(
             assert isinstance(meta, dict)
             assert meta["io.modelcontextprotocol/protocolVersion"] == LATEST_PROTOCOL_VERSION
             assert isinstance(meta["io.modelcontextprotocol/clientInfo"], dict)
-            assert isinstance(meta["io.modelcontextprotocol/clientCapabilities"], dict)
+            capabilities = meta["io.modelcontextprotocol/clientCapabilities"]
+            assert capabilities["extensions"][SKILLS_EXTENSION] == {}
 
 
 class EventsResponseStreamableHTTPSimulator(StatefulStreamableHTTPSimulator):
@@ -833,9 +835,13 @@ async def test_events_extension_requests_and_parses_results(
             assert isinstance(meta, dict)
             capabilities = meta["io.modelcontextprotocol/clientCapabilities"]
             assert capabilities["extensions"][EVENTS_EXTENSION] == {}
+            assert capabilities["extensions"][SKILLS_EXTENSION] == {}
     else:
         assert simulator.initialize_capabilities is not None
-        assert simulator.initialize_capabilities["extensions"] == {EVENTS_EXTENSION: {}}
+        assert simulator.initialize_capabilities["extensions"] == {
+            EVENTS_EXTENSION: {},
+            SKILLS_EXTENSION: {},
+        }
 
 
 @pytest.mark.asyncio

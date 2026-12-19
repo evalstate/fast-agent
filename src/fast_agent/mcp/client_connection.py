@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 import anyio
 from mcp.client import CacheConfig, CacheMode, Client, Transport
+from mcp.client.extension import advertise
 from mcp.shared.exceptions import MCPError
 from mcp.shared.inbound import MCP_NAME_HEADER, encode_header_value, find_invalid_x_mcp_header
 from mcp_types import (
@@ -49,6 +50,7 @@ from fast_agent.mcp.events_extension import (
 )
 from fast_agent.mcp.events_stream import EventStream, EventStreamRouter
 from fast_agent.mcp.skills_extension import (
+    SKILLS_EXTENSION,
     GetSkillRequest,
     GetSkillRequestParams,
     GetSkillResult,
@@ -290,7 +292,7 @@ class MCPClientConnection:
             message_handler=callbacks.message_handler,
             client_info=callbacks.client_info,
             cache=CacheConfig() if cache else None,
-            extensions=[self._event_streams, self._tasks_extension],
+            extensions=[self._event_streams, self._tasks_extension, advertise(SKILLS_EXTENSION)],
             event_streams=self._event_streams,
             tasks_extension=self._tasks_extension,
         )
