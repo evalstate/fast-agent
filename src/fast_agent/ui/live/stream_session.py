@@ -141,6 +141,9 @@ except ImportError:  # pragma: no cover - non-POSIX
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Generator, Sequence
 
+    from fast_agent.config import Settings
+    from fast_agent.ui.model_picker_common import ProviderActivation
+
     type _CycleCallback = Callable[[], str | None]
 
 # Terminal mode sequences (NEVER alt-screen, NEVER mouse tracking, NEVER CSI 2J).
@@ -405,6 +408,7 @@ _CSI_MAP: dict[str, str] = {
     "\x1b[14~": "f4",
     "\x1b[15~": "f5",
     "\x1b[17~": "f6",
+    "\x1b[17;2~": "shift_f6",
     "\x1b[18~": "f7",
     "\x1b[19~": "f8",
     "\x1b[20~": "f9",
@@ -504,6 +508,8 @@ class StreamSession:
         agent_completions: Sequence[str] = (),
         file_completer: Callable[[str], Sequence[str]] | None = None,
         completion_adapter: CompletionAdapter | None = None,
+        settings: Settings | None = None,
+        activate_model_provider: Callable[[ProviderActivation], Awaitable[bool]] | None = None,
         allow_mode_switch: bool = False,
         initial_multiline: bool = False,
         initial_history: Sequence[str] = (),
@@ -532,6 +538,7 @@ class StreamSession:
         self.store = store
         self.reducer = reducer
         self._submit_turn = submit_turn
+        self._activate_model_provider = activate_model_provider
         stream = sys.stdout if output_stream is None else output_stream
         # Raw mode control sequences must bypass the same proxy as frame writes.
         self._output_stream = cast("TextIO", unwrap_tty_stream(stream) or stream)
@@ -565,6 +572,8 @@ class StreamSession:
             completion_adapter
             if completion_adapter is not None
             else CompletionAdapter(
+                settings=settings,
+                recent_models=lambda: self.store.recent_models,
                 agents=merged_agents,
                 current_agent=self.store.world.agent_name,
                 cwd=Path.cwd(),
@@ -635,6 +644,7 @@ class StreamSession:
             on_draft_state_changed=lambda: self._redraw(),
             open_url_fn=open_url_fn,
             copy_fn=copy_fn,
+            settings=settings,
         )
         self._draft_effects_ready = True
         if self.reducer is not None and hasattr(self.reducer, "add_file_touched_listener"):
@@ -1233,6 +1243,8 @@ class StreamSession:
             result = ([], ghost)
         else:
             result = (cands, ghost)
+        if result[0] and result[0][0].model_spec and self._menu_idx is None:
+            self._menu_idx = 0
         self._completion_query_cache_key = cache_key
         self._completion_query_cache_value = (list(result[0]), result[1])
         return result
@@ -1848,9 +1860,9 @@ class StreamSession:
         self._menu_dismissed_buf = None
         return True
 
-    def _splice_token_at_cursor(self, token: str) -> None:
+    def _splice_token_at_cursor(self, token: str, *, replace_from: int | None = None) -> None:
         self._record_undo()
-        before = self._buffer[: self._cursor]
+        before = self._buffer[: self._cursor if replace_from is None else replace_from]
         after = self._buffer[self._cursor :]
         lead = " " if before and not before[-1].isspace() else ""
         insert = f"{lead}{token}"
@@ -1865,7 +1877,9 @@ class StreamSession:
         if not cands:
             self._schedule_async_completion_warmup()
             return
-        edit = CompletionAdapter.resolve_edit(self._buffer, self._cursor, cands, self._menu_idx)
+        edit = self._completion_adapter.accept_edit(
+            self._buffer, self._cursor, cands, self._menu_idx
+        )
         if edit is None:
             return
         start, end, replacement = edit
@@ -2339,6 +2353,19 @@ class StreamSession:
 
         asyncio.create_task(_stage())
 
+    async def _insert_model(self) -> None:
+        edit = await self._host_services.pick_model(
+            self.run_sheet,
+            lambda: self._buffer[: self._cursor],
+            activate_provider_fn=self._activate_model_provider,
+            is_turn_active=lambda: self.is_turn_active,
+        )
+        if edit:
+            start, text = edit
+            self._warmed_completions = None
+            self._splice_token_at_cursor(text, replace_from=start)
+        self._redraw()
+
     def _handle_open_find_file(self) -> None:
         if self._active_sheet is not None:
             return
@@ -2668,6 +2695,7 @@ class StreamSession:
 
         if name == "ctrl_space":
             self._force_path_menu = True
+            self._schedule_async_completion_warmup()
             self._menu_dismissed_buf = None
             self._menu_idx = None
             self._redraw()
@@ -3318,6 +3346,8 @@ class StreamSession:
             self._handle_open_queue_sheet()
         elif action_name == "paste_clipboard_image":
             await self._handle_clipboard_image_paste()
+        elif action_name == "insert_model":
+            asyncio.create_task(self._insert_model())
         elif action_name == "open_model_picker":
             if self._immediate_slash_handler is not None:
                 asyncio.ensure_future(self._immediate_slash_handler("/models"))

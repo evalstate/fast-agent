@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Final, Literal
+from typing import TYPE_CHECKING, Final, Literal
 from urllib.parse import urlsplit
 
 import httpx
@@ -36,6 +39,10 @@ from fast_agent.llm.provider_types import Provider
 from fast_agent.utils.numeric import positive_int_or_none
 from fast_agent.utils.text import strip_casefold, strip_to_none
 
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
+_MAX_PROBE_BYTES: Final[int] = 2 * 1024 * 1024
 _HF_ENDPOINT_HOST_SUFFIX: Final[str] = ".endpoints.huggingface.cloud"
 _LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"localhost", "127.0.0.1", "::1"})
 _LLAMACPP_PROPS_MARKER_KEYS: Final[frozenset[str]] = frozenset(
@@ -251,6 +258,7 @@ def resolve_model_url_auth(
     model_auth: str | None = None,
     api_key_env: str | None = None,
     config: object | None = None,
+    allow_implicit_auth: bool = True,
 ) -> ModelUrlAuth:
     """Resolve provider and fail-closed credentials for `--model-url`.
 
@@ -261,6 +269,8 @@ def resolve_model_url_auth(
        using `HF_TOKEN` then `hf.api_key` in config/secrets (never `~/.cache/huggingface/token`).
     4. For non-HF hosts: `Provider.GENERIC`, using `GENERIC_API_KEY` only for `https://`
        or loopback (`localhost` / `127.0.0.1` / `::1`) URLs, else unauthenticated.
+
+    With `allow_implicit_auth=False`, only the two explicit credential sources are used.
     """
     endpoints = normalize_model_url(url)
     parsed = urlsplit(endpoints.request_base_url)
@@ -306,6 +316,9 @@ def resolve_model_url_auth(
             api_key_env=env_name,
             is_hf_endpoint=is_hf,
         )
+
+    if not allow_implicit_auth:
+        return ModelUrlAuth(provider=provider, source="none", is_hf_endpoint=is_hf)
 
     if is_hf:
         hf_env_token = ProviderKeyManager.get_env_var("hf")
@@ -354,12 +367,57 @@ def resolve_model_url_auth(
     )
 
 
+@asynccontextmanager
+async def _probe_client(
+    auth: ModelUrlAuth, timeout_seconds: float, transport: httpx.AsyncBaseTransport | None
+) -> AsyncGenerator[httpx.AsyncClient, None]:
+    # HTTPX's read timeout restarts for each chunk. Share one deadline across
+    # the whole probe, including any follow-up version or capabilities requests.
+    try:
+        async with (
+            asyncio.timeout(timeout_seconds),
+            httpx.AsyncClient(
+                headers={**auth.headers(), "Accept-Encoding": "identity"},
+                timeout=timeout_seconds,
+                transport=transport,
+            ) as client,
+        ):
+            yield client
+    except TimeoutError:
+        raise ModelUrlDiscoveryError("Model endpoint discovery timed out.") from None
+
+
+async def _probe_json(client: httpx.AsyncClient, url: str) -> object:
+    async with client.stream("GET", url) as response:
+        response.raise_for_status()
+        # Avoid expanding compressed data before enforcing the byte limit.
+        if response.headers.get("Content-Encoding", "identity").strip().lower() != "identity":
+            raise ModelUrlDiscoveryError("Unexpected compressed model endpoint response.")
+        body = bytearray()
+        async for chunk in response.aiter_bytes():
+            if len(body) + len(chunk) > _MAX_PROBE_BYTES:
+                raise ModelUrlDiscoveryError(
+                    f"Model endpoint response exceeds {_MAX_PROBE_BYTES} bytes."
+                )
+            body.extend(chunk)
+        return json.loads(body)
+
+
+async def _optional_probe_json(client: httpx.AsyncClient, url: str) -> dict[str, object] | None:
+    try:
+        payload = await _probe_json(client, url)
+    except (httpx.HTTPError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
 async def discover_model_url_catalog(
     url: str,
     *,
     model_auth: str | None = None,
     api_key_env: str | None = None,
     config: object | None = None,
+    allow_implicit_auth: bool = True,
     timeout_seconds: float = DEFAULT_DISCOVERY_TIMEOUT_SECONDS,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> ModelUrlDiscoveryCatalog:
@@ -370,35 +428,26 @@ async def discover_model_url_catalog(
         model_auth=model_auth,
         api_key_env=api_key_env,
         config=config,
+        allow_implicit_auth=allow_implicit_auth,
     )
-    headers = resolved_auth.headers()
     models_url = endpoints.models_urls()[0]
 
-    async with httpx.AsyncClient(timeout=timeout_seconds, transport=transport) as client:
+    async with _probe_client(resolved_auth, timeout_seconds, transport) as client:
         try:
-            response = await client.get(models_url, headers=headers)
+            payload = await _probe_json(client, models_url)
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            if status in {401, 403}:
+                raise ModelUrlDiscoveryError(
+                    _format_unauthorized_error(models_url, auth=resolved_auth, status_code=status)
+                ) from None
+            raise ModelUrlDiscoveryError(
+                f"Model endpoint {models_url} returned HTTP {status}."
+            ) from exc
         except httpx.HTTPError as exc:
             raise ModelUrlDiscoveryError(
                 f"Unable to reach model endpoint {models_url} ({type(exc).__name__})."
             ) from None
-
-        if response.status_code in {401, 403}:
-            raise ModelUrlDiscoveryError(
-                _format_unauthorized_error(
-                    models_url,
-                    auth=resolved_auth,
-                    status_code=response.status_code,
-                )
-            )
-        try:
-            response.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            raise ModelUrlDiscoveryError(
-                f"Model endpoint {models_url} returned HTTP {response.status_code}."
-            ) from exc
-
-        try:
-            payload = response.json()
         except ValueError as exc:
             raise ModelUrlDiscoveryError(
                 f"Model endpoint {models_url} returned invalid JSON: {exc}"
@@ -417,7 +466,6 @@ async def discover_model_url_catalog(
             props_probe = await _probe_llamacpp_props(
                 client=client,
                 endpoints=endpoints,
-                headers=headers,
                 models=models,
             )
             if props_probe is not None:
@@ -430,13 +478,11 @@ async def discover_model_url_catalog(
             server_version = await _probe_vllm_version(
                 client=client,
                 server_url=endpoints.server_url,
-                headers=headers,
             )
         else:
             props_probe = await _probe_llamacpp_props(
                 client=client,
                 endpoints=endpoints,
-                headers=headers,
                 models=models,
             )
             if props_probe is not None:
@@ -781,20 +827,10 @@ async def _probe_vllm_version(
     *,
     client: httpx.AsyncClient,
     server_url: str,
-    headers: dict[str, str],
 ) -> str | None:
     version_url = f"{server_url.rstrip('/')}/version"
-    try:
-        response = await client.get(version_url, headers=headers)
-    except httpx.HTTPError:
-        return None
-    if response.status_code != 200:
-        return None
-    try:
-        payload = response.json()
-    except ValueError:
-        return None
-    if not isinstance(payload, dict):
+    payload = await _optional_probe_json(client, version_url)
+    if payload is None:
         return None
     raw_version = payload.get("version")
     return strip_to_none(raw_version) if isinstance(raw_version, str) else None
@@ -804,21 +840,11 @@ async def _probe_llamacpp_props(
     *,
     client: httpx.AsyncClient,
     endpoints: LlamaCppServerEndpoints,
-    headers: dict[str, str],
     models: tuple[ModelUrlModelListing, ...],
 ) -> tuple[object, str] | None:
     props_url = endpoints.props_urls()[0]
-    try:
-        response = await client.get(props_url, headers=headers)
-    except httpx.HTTPError:
-        return None
-    if response.status_code != 200:
-        return None
-    try:
-        payload = response.json()
-    except ValueError:
-        return None
-    if not isinstance(payload, dict):
+    payload = await _optional_probe_json(client, props_url)
+    if payload is None:
         return None
     has_llamacpp_owner = any(
         item.owned_by is not None and strip_casefold(item.owned_by) == "llamacpp" for item in models
@@ -835,26 +861,16 @@ async def _fetch_llamacpp_props_for_model(
     timeout_seconds: float,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> object | None:
-    headers = catalog.auth.headers()
     is_multi_model = len(catalog.models) > 1
     if is_multi_model:
         props_urls: tuple[str, ...] = (catalog.endpoints.props_urls(model_id=model_id)[0],)
     else:
         props_urls = catalog.endpoints.props_urls(model_id=model_id)
 
-    async with httpx.AsyncClient(timeout=timeout_seconds, transport=transport) as client:
+    async with _probe_client(catalog.auth, timeout_seconds, transport) as client:
         for props_url in props_urls:
-            try:
-                response = await client.get(props_url, headers=headers)
-            except httpx.HTTPError:
-                continue
-            if response.status_code != 200:
-                continue
-            try:
-                payload = response.json()
-            except ValueError:
-                continue
-            if isinstance(payload, dict):
+            payload = await _optional_probe_json(client, props_url)
+            if payload is not None:
                 return payload
     if is_multi_model:
         return None

@@ -26,20 +26,35 @@ model is restored.
 
 Use `fast-agent go --model` to open the picker explicitly.
 
-- In full-screen live mode (`--live-mode fullscreen`), the picker opens as the
-  same bottom sheet as `Ctrl+X m`. Switch providers with `←`/`→` or `Tab`,
-  type to filter models, and press `Enter` to select. `?` toggles details,
-  `Ctrl+G` opens custom model entry, and `Esc` clears the filter or cancels.
-  Each model shows its active context window when known. On supported models,
-  `Alt+C` toggles long context before selection. Details show the larger window
-  available; using it may increase costs.
-  The last-used model starts selected. If a previous session is available,
-  press `↑` from the first model with an empty filter, then `Enter` to resume it,
-  or press `Ctrl+R` directly. `↓` or `Esc` returns from Resume to the model list.
-  Resuming restores the session's saved model, not the highlighted model.
+- In Live fullscreen (`--live-mode fullscreen`), startup uses the same picker as
+  **Ctrl+X M** (switch model) and **Ctrl+X I** (insert a model into your draft).
+  **Ready** groups recent choices above available models. **Not ready** shows
+  routes that need setup or sign-in. Check the provider and access label: a model
+  may be available on both a plan and a metered API.
+- Type to filter and use **↑**/**↓** to choose a row. **Tab** or **F4** changes
+  tabs without discarding the filter. **←**/**→** edits the filter, or changes
+  tabs when the filter is empty. **Ctrl+G** opens custom model entry.
+- **F2** shows details. **F6** cycles reasoning effort; **Shift+F6** steps back.
+  **F3** opens tuning for effort, context window and compaction. **Enter** in
+  tuning applies the draft to the row; **Esc** discards it. **Alt+C** toggles
+  long context on supported models. A larger window can increase costs.
+- **Ctrl+S** opens a preview for saving a named overlay. **Enter** saves the
+  alias; press **Enter** again to start, switch or insert it. Workers need the
+  same overlay and access to its endpoint.
+- At startup, press **↑** from the first unfiltered Ready row and **Enter** to
+  resume the previous session, or use **Ctrl+R** directly. **Ctrl+O** lists
+  sessions. Resume restores the session's own model, not the highlighted row.
+  **↓** or **Esc** returns from Resume to the model list.
 - With `--no-live` or `--live-mode scrollback`, the picker opens inline,
   preserving terminal history. Use `Tab` to switch between providers and
   models, `↑`/`↓` to move, `Enter` to select, and `q` to cancel.
+
+To try an OpenAI-compatible endpoint, paste its base URL in the live picker or
+press **+**. Review the URL and authentication before pressing **Enter** to
+discover models. Authentication defaults to **None**; credentials require HTTPS.
+An environment variable can be saved by name, but a pasted bearer token stays
+in memory. A temporary route cannot be resumed in a new process or inserted
+for a worker. Save a named overlay first if you need either.
 
 <div
   class="fa-terminal-demo"

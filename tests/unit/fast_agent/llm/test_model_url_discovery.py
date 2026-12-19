@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 from pathlib import Path
@@ -45,7 +46,7 @@ from fast_agent.llm.provider.openai.llm_huggingface import HuggingFaceLLM
 from fast_agent.llm.provider_types import Provider
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import AsyncIterator, Iterator
 
 
 @pytest.fixture(autouse=True)
@@ -784,6 +785,56 @@ def test_model_url_rejects_control_chars_in_tokens_without_leaking_secret(
     with pytest.raises(ModelUrlDiscoveryError) as exc_info:
         resolve_model_url_auth("https://demo.endpoints.huggingface.cloud")
     assert "tok_secret_value" not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/models", "/props"])
+async def test_probe_stops_reading_oversized_chunked_response(path: str) -> None:
+    class Oversized(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            chunk = b" " * (1024 * 1024)
+            for _ in range(3):
+                yield chunk
+            pytest.fail("read beyond the response budget")
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    stream = Oversized()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == path:
+            return httpx.Response(200, stream=stream)
+        return httpx.Response(200, json={"data": [{"id": "test-model"}]})
+
+    with pytest.raises(ModelUrlDiscoveryError, match="exceeds"):
+        await discover_model_url_catalog(
+            "http://localhost:8000",
+            allow_implicit_auth=False,
+            transport=httpx.MockTransport(respond),
+        )
+    assert stream.closed
+
+
+@pytest.mark.asyncio
+async def test_probe_deadline_includes_follow_up_requests() -> None:
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "test-model"}]})
+        assert request.url.path == "/props"
+        await asyncio.Event().wait()
+        return httpx.Response(500)
+
+    async with asyncio.timeout(1):
+        with pytest.raises(ModelUrlDiscoveryError, match="timed out"):
+            await discover_model_url_catalog(
+                "http://localhost:8000",
+                timeout_seconds=0.05,
+                allow_implicit_auth=False,
+                transport=httpx.MockTransport(respond),
+            )
 
 
 @pytest.mark.asyncio

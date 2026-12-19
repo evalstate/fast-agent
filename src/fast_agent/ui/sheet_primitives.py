@@ -31,6 +31,7 @@ class SheetRow:
     elide_meta_left: bool = False
     trail: str = ""
     trail_slot: str = "muted"
+    section: str = ""  # Optional non-selectable heading before this row.
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +42,7 @@ class SheetTab:
     key: str = ""
     badge: str = ""
     badge_slot: str = "muted"
+    label_slot: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +100,8 @@ class SheetFrame:
     compact_controls: bool = False  # Full-row targets and tappable navigation / action bars
     compact_actions: Sequence[SheetHint] = ()
     enter_inspects: bool = False  # Enter opens the inspector instead of applying a change.
+    preview_selectable: bool = True
+    query_caret: int | None = None
 
 
 __all__ = [

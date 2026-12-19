@@ -559,6 +559,29 @@ nothing is read or printed.
 Messages delivered by hc are shown under their own heading (`hc · t135 exited`,
 `hc · t7 review`) rather than as text typed by a person.
 
+### Mention a model without switching chats
+
+In the live composer, type `^m:sol` or `^model:sol` and choose a provider with
+the arrow keys. **Tab** inserts the full model specification as editable text.
+You can also type `use model sol` and press **Ctrl+Space** to complete `sol`,
+or use **Ctrl+X** then **I** to open the [model picker](../models/index.md#model-picker-and-defaults)
+with your filter intact. **F2** shows details, **F3** tunes the model and **F6**
+cycles effort. Press **Enter** in the list to insert the previewed text. **Esc**
+backs out of a form, clears the filter or closes the picker.
+**Ctrl+X** then **M** opens the same picker to switch the current chat instead.
+
+For a Herdr task, try `^delegate:sol` and press **Tab**. The result might be:
+
+```text
+Delegate to Herdr workers using codexresponses.gpt-6.2-sol?reasoning=high:
+```
+
+Check the provider and access label before inserting: the same model can appear
+under a plan and a metered API key. The suggestions use local credential status,
+not a live check of access or quota. Recent inserts stay in this session,
+separate from recent startup and switch choices in your fast-agent home.
+Inserting text doesn't start a worker or enforce a billing route at dispatch.
+
 ### Typing ahead and messages sent while working
 
 While a turn is running, fast-agent holds terminal input instead of echoing it into
