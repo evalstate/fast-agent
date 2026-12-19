@@ -1028,7 +1028,7 @@ def test_claude_alias_resolves_to_current_sonnet():
     assert config.model_name == "claude-sonnet-5-5"
 
 
-@pytest.mark.parametrize("alias", ["gemini", "gemini38", "gemini38flash", "gemini3.8flash"])
+@pytest.mark.parametrize("alias", ["gemini38", "gemini38flash", "gemini3.8flash"])
 def test_gemini38_flash_aliases_resolve_to_current_google_flash(alias: str) -> None:
     config = ModelFactory.parse_model_string(alias)
 

@@ -35,7 +35,7 @@ The following variables are available in System Prompt templates:
 | <nobr>`{{hostPlatform}}`</nobr> | Host platform information |  |
 | <nobr>`{{pythonVer}}`</nobr> | Python version |  |
 | <nobr>`{{env}}`</nobr> | Formatted environment block with all environment details |  |
-| <nobr>`{{herdrInstructions}}`</nobr> | Built-in fast-agent/herdr-core guidance plus optional `~/.fast-agent/AGENTS.herdr.md` (or `$FAST_AGENT_HOME/AGENTS.herdr.md`) | Empty unless hc terminal identity is present, the active execution environment is local, and the agent has shell access |
+| <nobr>`{{herdrInstructions}}`</nobr> | Built-in fast-agent/herdr-core guidance plus optional `~/.fast-agent/AGENTS.herdr.md` (or `$FAST_AGENT_HOME/AGENTS.herdr.md`) | Empty when native Herdr tools are disabled or unavailable |
 | <nobr>`{{currentDate}}`</nobr> | Current date in long format |  |
 
 **Example `{{env}}` output:**
@@ -67,12 +67,11 @@ The current date is {{currentDate}}.
 ```
 
 `{{herdrInstructions}}` is included in the default prompt; custom AgentCards can include or
-omit it explicitly. It points agents to `hc --skill` for the installed version's manual
-without running hc during prompt construction. Detection uses non-empty
-`HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET`, not `TERM_PROGRAM`. The guidance is omitted
-when the execution environment is unknown, remote, or container-based, or shell access
-is disabled. Environment refreshes recalculate it, so host identity is not carried into
-another execution environment. The bundled wording lives in `src/fast_agent/resources/shared/herdr.md`.
+omit it explicitly. The prompt follows the [Herdr tools](../guides/herdr.md#built-in-worker-tools):
+coordinators get the bundled `herdr.md` and optional `AGENTS.herdr.md`, while workers
+get reply instructions only. Automatic detection requires an interactive session, a local
+host shell, `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET` and `hc` on PATH. No `hc` process is
+started for detection. `--no-herdr` disables both tools and guidance.
 
 You can also include only the AgentCard guidance section inside your own instruction template:
 

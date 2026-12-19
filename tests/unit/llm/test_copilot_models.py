@@ -45,6 +45,7 @@ PUBLIC_IDS = {
     "gemini-4-neon",
     "gemini-4-argon",
     "gemini-4-carbon",
+    "gemini-helium",
     "gemini-4-hydrogen",
 }
 

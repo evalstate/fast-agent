@@ -36,7 +36,26 @@ From there, you don't need to memorize `hc` commands — just ask your agent in 
 - *"Start the dev server in the background as a service so I can test in the browser."*
 - *"Check the branch on my `vps` machine and run the test suite there."*
 
-`fast-agent`'s [default system prompt](../agents/instructions.md) automatically injects [`herdr.md`](https://github.com/evalstate/fast-agent/blob/main/src/fast_agent/resources/shared/herdr.md), which points the agent to read `hc --skill` (the version-matched manual) and supplies core coordination rules.
+### Built-in worker tools
+
+Interactive `fast-agent go` sessions with a local shell automatically get five tools when `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET` and the `hc` executable are available. No plugin is required. In PTC mode these functions are visible upfront, even with `--ptc-search`.
+
+- `herdr_delegate` launches a local interactive agent (fast-agent by default), waits for readiness and delivers your brief with the reply address. It returns **before** the work completes. Do other work or end the turn; reports wake the session automatically.
+- By default, `herdr_delegate` passes the coordinator’s resolved model to the new fast-agent worker when available. Set `model` to override it for that worker only, or choose a [role template](#1-define-role-templates-for-models-you-use-often) instead.
+- `herdr_list()` shows the coordinator’s live direct children. `herdr_list(templates=True)` also returns installed template names and descriptions. Use `herdr_read` and `herdr_send` to inspect and steer a child, then `herdr_close` after accepting its work.
+- Delegated fast-agent workers get only `herdr_send` among the Herdr tools, to reply to their parent. Ordinary programs and watchers still use `hc run --bg`, not an LLM worker.
+
+Use `/events status` to check the role. If `hc` cannot confirm the terminal’s identity after a retry at startup, fast-agent disables Herdr tools and subagents for that session.
+
+`--no-herdr` removes these tools and the injected instructions, not status reporting, wake-ups or access to `hc` through the shell. `--no-subagents` only controls the in-process subagent tool. Isolated sessions, remote shells, serve mode and in-process subagents don't get coordinator tools. One-shot `-m` / `-p` calls require explicit `--herdr`; they cannot wait across turns, so the caller must manage outstanding workers.
+
+```yaml title="fast-agent.yaml"
+herdr:
+  enabled: auto  # or true / false
+```
+
+Set `herdr: false` on an individual AgentCard to opt out. The legacy `herdr` plugin can be removed; its tools are skipped and an explicit legacy disable is respected in auto mode. The [default system prompt](../agents/instructions.md) includes `{{herdrInstructions}}`; omitting that placeholder from a custom card suppresses the guidance, not the tools.
+
 
 ---
 
@@ -110,7 +129,7 @@ You can type and queue follow-up messages while `fast-agent` is mid-turn. If an 
 Press `Esc` (or `Ctrl+C`) to cancel an active turn without losing queued messages.
 
 ### Check outstanding work with `/events` and `/subagents`
-- **`/events`** shows a unified view of everything that can wake the session: active **MCP Events** subscriptions alongside a **`herdr-core children`** section listing outstanding waking `hc` tasks (with elapsed time) and running `role=service` count.
+- **`/events status`** shows a unified view of everything that can wake the session: active **MCP Events** subscriptions alongside a **`herdr-core children`** section listing outstanding waking `hc` tasks (with elapsed time) and running `role=service` count.
 - **`/subagents list`** shows persisted child runs — local interactive `hc` workers automatically nest their session history under the coordinator alongside built-in subagents.
 
 ### Paste images and copy across machines
@@ -143,6 +162,10 @@ Review the requested changes read-only. Do not edit files or run git mutations.
 Report findings to your parent with `hc send` and end your turn.
 ```
 
+Use `herdr_list(templates=True)` to discover installed roles by name and description. Then call `herdr_delegate(name="review", template="reviewer", brief="Review the cache invalidation change.")`. Choose either `template` or `model`, not both. A template runs its own configured command and instructions, so use only trusted templates. Other agent CLIs have their own permissions.
+
+Herdr delivers the template body and brief together. If delivery isn't confirmed, inspect the returned address with `herdr_read` before resending; the worker might be showing a startup dialog.
+
 If a local `hc` child is launched without `--model` and no `default_model` is configured, `fast-agent` inherits the live parent session's model automatically (or falls back to `$system.last_used`) instead of stalling on the interactive model picker.
 
 Workers don't have to be `fast-agent` — because `hc` runs any interactive CLI, `fast-agent` can also delegate to **Claude Code** (`claude`), **Codex** (`codex`), or other terminal agents (directly or via `hc` templates) and still track live status, receive `hc send` reports, and let you attach or take over the exact same way.
@@ -164,7 +187,7 @@ When you ask an agent to run a dev server, preview server, or dashboard in the b
 
 ## Personal preferences (`AGENTS.herdr.md`)
 
-Put your own model preferences and coordination conventions in `~/.fast-agent/AGENTS.herdr.md` (or `$FAST_AGENT_HOME/AGENTS.herdr.md` if `FAST_AGENT_HOME` is set). `fast-agent` automatically appends it after the built-in [`herdr.md`](https://github.com/evalstate/fast-agent/blob/main/src/fast_agent/resources/shared/herdr.md) prompt whenever you run with shell access inside a local `hc` terminal — and skips it completely outside `hc`, so it adds zero prompt overhead to regular sessions.
+Put your own model preferences and coordination conventions in `~/.fast-agent/AGENTS.herdr.md` (or `$FAST_AGENT_HOME/AGENTS.herdr.md` if `FAST_AGENT_HOME` is set). `fast-agent` automatically appends it after the built-in [`herdr.md`](https://github.com/evalstate/fast-agent/blob/main/src/fast_agent/resources/shared/herdr.md) prompt for coordinators — and skips it completely outside `hc`, so it adds zero prompt overhead to regular sessions.
 
 ```markdown title="~/.fast-agent/AGENTS.herdr.md"
 Good models for delegated work:
@@ -174,9 +197,9 @@ Good models for delegated work:
 Use Claude Code for user experience design reviews.
 
 Practical `hc` conventions:
-- For non-trivial tasks, write a brief file (`/tmp/<slug>-brief.md`) naming the return address (`hc send <$HC_TERMINAL_ID>`) and verification steps.
+- For non-trivial tasks, give `herdr_delegate` a brief with verification steps. It adds the reply address for you.
 - When parallel workers share a checkout, give each a disjoint file allowlist and forbid `git commit`, `checkout`, `stash`, and `reset`.
-- Reuse the same reviewer terminal across fix/re-review rounds to keep context and prompt cache warm; kill and remove accepted workers immediately (`hc kill <name> && hc rm <name>`).
+- Reuse the same reviewer terminal across fix/re-review rounds to keep context and prompt cache warm; close accepted workers with `herdr_close`.
 ```
 
 ---
@@ -185,7 +208,7 @@ Practical `hc` conventions:
 
 | Feature | Default behavior inside `hc` | How to control |
 |---|---|---|
-| **Built-in `hc` guidance** | Injected via `{{herdrInstructions}}` when `HC_TERMINAL_ID` + `HC_TERMINAL_SOCKET` are set and `--shell` is enabled; appends `AGENTS.herdr.md` from `FAST_AGENT_HOME` or `~/.fast-agent` if present. | Include or omit `{{herdrInstructions}}` in custom AgentCards; customize via `AGENTS.herdr.md`. |
+| **Built-in `hc` guidance** | Injected via `{{herdrInstructions}}` when Herdr tools are active; the coordinator appends `AGENTS.herdr.md` from `FAST_AGENT_HOME` or `~/.fast-agent` if present. | Include or omit `{{herdrInstructions}}` in custom AgentCards; customize via `AGENTS.herdr.md`. |
 | **Headless child startup** | `hc` children skip first-run plugin offers, update checks, and the interactive model picker (inheriting the parent's model or `$system.last_used`, or failing fast if none is configured). | Pass `--model <provider.model>` (or bare `--model` to force the picker). |
 | **Live terminal status** | Reports `idle`, `working`, `blocked` (question, permission, or OAuth), `error`, model, context %, queued input count, child count, and cache countdown via the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status). | Automatic on TTYs. |
 | **Automatic cache warming** | Keeps the coordinator's prompt cache warm while idle and waiting on waking `hc` children, up to `cache_warm.max_minutes`. | `cache_warm.auto` in config, or `/warm` / `/warm off`. |

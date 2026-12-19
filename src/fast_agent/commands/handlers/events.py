@@ -175,6 +175,8 @@ async def handle_events(
         sections = []
         if aggregator is not None:
             sections.append(_render_status(aggregator))
+        if hc_terminal_id() and isinstance(agent, _HerdrAgent):
+            sections.append(f"Herdr tools: **{agent.herdr_role}**")
         if herdr_status := await _render_herdr_status():
             sections.append(herdr_status)
         if sections:
@@ -336,6 +338,12 @@ async def _handle_select(
     if result.message:
         _add_markdown(outcome, result.message, "events select")
     return mutated
+
+
+@runtime_checkable
+class _HerdrAgent(Protocol):
+    @property
+    def herdr_role(self) -> str: ...
 
 
 async def _render_herdr_status() -> str | None:

@@ -124,8 +124,9 @@ def render_text_ansi16(text: Text, *, no_color: bool = False) -> str:
         buf = io.StringIO()
         console = Console(
             file=buf,
-            color_system=None if key else "standard",
-            force_terminal=not key,
+            # Non-terminal Rich output drops OSC 8 along with colour.
+            color_system="standard",
+            force_terminal=True,
             no_color=key,
             width=100_000,
             legacy_windows=False,
@@ -136,7 +137,9 @@ def render_text_ansi16(text: Text, *, no_color: bool = False) -> str:
         console, buf = cached
     try:
         console.print(text, end="", overflow="ignore", crop=False)
-        return buf.getvalue()
+        rendered = buf.getvalue()
+        # NO_COLOR suppresses SGR, not the link metadata the terminal needs.
+        return re.sub(r"\x1b\[[0-9;]*m", "", rendered) if no_color else rendered
     finally:
         buf.seek(0)
         buf.truncate(0)

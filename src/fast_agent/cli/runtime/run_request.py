@@ -84,6 +84,8 @@ class AgentRunRequest:
     trajectory_format: Literal["atif"] = "atif"
     subagents: bool | None = None
     subagent_model: str | None = None
+    herdr: bool | None = None
+    herdr_worker_parent: str | None = None
     image_gen: bool | None = None
     image_gen_model: str | None = None
     model_base_url: str | None = None
@@ -256,6 +258,8 @@ class AgentRunRequest:
             "no_shell": self.no_shell,
             "subagents": self.subagents,
             "subagent_model": self.subagent_model,
+            "herdr": self.herdr,
+            "herdr_worker_parent": self.herdr_worker_parent,
             "image_gen": self.image_gen,
             "image_gen_model": self.image_gen_model,
             "model_base_url": self.model_base_url,

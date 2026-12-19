@@ -135,6 +135,7 @@ class AgentConfig:
     mcp_connect: list[MCPConnectTarget] = field(default_factory=list)
     mcp_connect_source_form: MCPConnectSourceForm = field(default="list", repr=False)
     source_path: Path | None = field(default=None, repr=False)
+    herdr: bool | None = None
 
     def __post_init__(self):
         """Ensure default_request_params exists with proper history setting"""
