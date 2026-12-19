@@ -1,6 +1,6 @@
 ---
 title: Benchmarks
-description: "fast-agent on Terminal-Bench 2.1: every run, every trial, with costs, sources and atif-scan review."
+description: "Explore fast-agent benchmark results, trial costs, and published traces."
 hide:
 - navigation
 - toc

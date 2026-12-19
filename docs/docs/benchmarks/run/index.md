@@ -1,6 +1,9 @@
 ---
 title: Benchmark run
-description: "One Terminal-Bench 2.1 run: every attempt, costs, sources and atif-scan review."
+description: "Review the score, cost, and traces for each attempt in this run."
+social:
+  title: fast-agent benchmark result
+  alt: fast-agent benchmark result
 hide:
 - navigation
 - toc

@@ -1,6 +1,6 @@
 ---
 title: Compare benchmark runs
-description: "Head-to-head Terminal-Bench 2.1 comparisons, task by task, and vendor claims set against our runs."
+description: "Compare fast-agent benchmark runs task by task, including scores and costs."
 hide:
 - navigation
 - toc
