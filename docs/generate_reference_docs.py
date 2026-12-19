@@ -1014,6 +1014,8 @@ def generate_tui_runtime_reference() -> str:
         "shell_execution.process_poll_max_wait_seconds",
         "shell_execution.foreground_auto_await_max_seconds",
         "shell_execution.managed_process_poll_history_folding",
+        "tui.live_mode",
+        "tui.detail",
         "tui.completion_menu_reserved_lines",
     ]
     descriptions = {
@@ -1063,6 +1065,7 @@ def generate_tui_runtime_reference() -> str:
             "Maximum total foreground runtime before returning a live process."
         ),
         "shell_execution.managed_process_poll_history_folding": "Fold repetitive quiet managed-process polling.",
+        "tui.live_mode": "Starting Live view for interactive sessions: alternate screen or native scrollback.",
         "tui.completion_menu_reserved_lines": "Prompt-toolkit lines reserved below the input for completion menus.",
     }
 

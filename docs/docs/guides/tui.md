@@ -23,6 +23,50 @@ fast-agent --url https://huggingface.co/mcp
 fast-agent --npx @modelcontextprotocol/server-everything
 ```
 
+## Choose a terminal view
+
+On a capable interactive terminal, `fast-agent go` opens in **Live fullscreen**
+with minimal detail. Fullscreen uses the alternate screen to keep the prompt,
+transcript and inspectors together; it does not write the transcript to native
+terminal history. Press **Ctrl+O** to switch views, or start with
+`fast-agent go --live-mode scrollback` to keep output in your terminal history.
+
+Watch **Live fullscreen** review changes in a local demo repository:
+run Git with `!`, open **F4** to check that no model request ran, then use `!!!`
+to bring shell output into an editable draft. See [Shell Integration](#shell-integration).
+
+<div
+  class="fa-terminal-demo"
+  role="group"
+  aria-label="Terminal recording: review Git changes in fast-agent Live fullscreen"
+  data-fa-asciinema-cast="../../assets/tui/tui-shell.cast"
+  data-fa-asciinema-cols="88"
+  data-fa-asciinema-rows="27"
+  data-fa-asciinema-poster="npt:0:04.8"
+  data-fa-asciinema-speed="1"
+  data-fa-asciinema-idle-time-limit="1.5"
+  data-fa-asciinema-fit="width"
+  data-fa-asciinema-autoplay="false"
+>
+  <div class="fa-terminal-theme-switch" aria-label="Terminal theme">
+    <button type="button" data-fa-terminal-theme="auto">Auto</button>
+    <button type="button" data-fa-terminal-theme="light">Light</button>
+    <button type="button" data-fa-terminal-theme="dark">Dark</button>
+  </div>
+  <div data-fa-asciinema-target></div>
+</div>
+
+<!--
+Cast asset:
+- Source: docs/docs/assets/tui/tui-shell.cast
+- Regenerate: uv run --no-sync scripts/docs.py cast-build tui-shell
+- Replay locally: asciinema play docs/docs/assets/tui/tui-shell.cast
+-->
+
+To use the classic interactive interface during 0.11.x, run `fast-agent go --tui`.
+It will be removed in 0.12.0. See [Migrating to 0.11](migrating-to-0-11.md) for
+one-shot output and compatibility settings.
+
 ## Typing during startup
 
 In the fullscreen CLI, you can start typing while the agent loads and
@@ -54,7 +98,7 @@ Highlighting is applied while the heredoc is still streaming.
 
 ## Live inference and cost
 
-In `--live` fullscreen or scrollback mode, press **F4** and then **1** for
+In an interactive Live session, press **F4** and then **1** for
 Inference. The first line shows the current request’s elapsed time and time to
 first token (TTFT). Between requests it shows the last completed request.
 Each completed call updates the token counts, cache usage and cost, even if
@@ -300,32 +344,6 @@ You can enter an interactive shell by typing `!` ++return++ (`!!` ++return++ for
 
 File names and paths can be automatically completed with either ++tab++ or ++ctrl+space++.
 
-<div
-  class="fa-terminal-demo"
-  data-fa-asciinema-cast="../../assets/tui/tui-shell.cast"
-  data-fa-asciinema-cols="96"
-  data-fa-asciinema-rows="22"
-  data-fa-asciinema-poster="npt:0:03"
-  data-fa-asciinema-speed="1"
-  data-fa-asciinema-idle-time-limit="1.3"
-  data-fa-asciinema-fit="width"
-  data-fa-asciinema-autoplay="true"
->
-  <div class="fa-terminal-theme-switch" aria-label="Terminal theme">
-    <button type="button" data-fa-terminal-theme="auto">Auto</button>
-    <button type="button" data-fa-terminal-theme="light">Light</button>
-    <button type="button" data-fa-terminal-theme="dark">Dark</button>
-  </div>
-  <div data-fa-asciinema-target></div>
-</div>
-
-<!--
-Cast asset:
-- Source: docs/docs/assets/tui/tui-shell.cast
-- Regenerate: uv run scripts/docs.py cast-build tui-shell
-- Replay locally: asciinema play docs/docs/assets/tui/tui-shell.cast
--->
-
 ## File Previews
 
 When the internal `read_text_file` tool is used, by default 5 lines of the file are displayed. Adjust this with `shell_execution.output_display_lines`, `SHELL_EXECUTION__OUTPUT_DISPLAY_LINES`, or `fast-agent config shell`.
@@ -397,16 +415,18 @@ tools are included automatically rather than loaded on demand.
 
 During a turn, you can inspect the cache but not change it.
 
-The recording connects to the Hugging Face MCP server as `hf` and inspects its
-`hf_whoami` declaration.
+Try `/tools` to browse the two tools on the demo server, then press **Esc**
+and run `/tools hf__hf_whoami`. **Page Up** shows the input and output schemas
+together. This recording uses a local Hugging Face fixture; inspecting its
+declaration doesn't call the tool.
 
 <div
   class="fa-terminal-demo"
   data-fa-asciinema-cast="../../assets/tui/mcp-tool-schema.cast"
-  data-fa-asciinema-cols="110"
-  data-fa-asciinema-rows="32"
-  data-fa-asciinema-poster="npt:0:08"
-  data-fa-asciinema-speed="0.85"
+  data-fa-asciinema-cols="88"
+  data-fa-asciinema-rows="28"
+  data-fa-asciinema-poster="npt:0:06"
+  data-fa-asciinema-speed="1"
   data-fa-asciinema-idle-time-limit="3"
   data-fa-asciinema-fit="width"
 >
@@ -429,23 +449,26 @@ Cast asset:
 
 Images received from the Assistant or tool calls are rendered to the console on the final turn. Local images that you attach to a user message are previewed in the user panel beneath the attachment link text.
 
-The recording below uses Hugging Face's live MCP server. It shows progress
-notifications during image generation, renders the returned image as terminal
-cells, and then opens `/mcp` to inspect the same modern connection with a
-60-segment, one-second-resolution activity timeline.
+In Live, this demo streams progress from an MCP image tool and renders the
+returned landscape inline. It then opens `/mcp` to inspect the connection.
+A local MCP fixture and scripted model replay a Z-Image Turbo sample from an
+earlier demo; no Hugging Face account or live image generation is involved.
 
 !!! note "Recording format"
-    The image in this asciinema capture uses halfblock rendering so it can be recorded as plain terminal cells. In a real terminal, `fast-agent` can use higher-resolution terminal image protocols when your terminal supports them.
-    
+    The recording uses half-cell rendering so asciinema can capture the image
+    as ordinary terminal cells. In a compatible terminal, fast-agent can use
+    higher-resolution image protocols instead.
 
 <div
   class="fa-terminal-demo"
+  role="group"
+  aria-label="Live renders a sunrise over an alpine lake, returned by an MCP image tool"
   data-fa-asciinema-cast="../../assets/tui/hf-image-generation.cast"
-  data-fa-asciinema-cols="120"
-  data-fa-asciinema-rows="34"
-  data-fa-asciinema-poster="npt:0:42.3"
+  data-fa-asciinema-cols="106"
+  data-fa-asciinema-rows="32"
+  data-fa-asciinema-poster="npt:0:09.7"
   data-fa-asciinema-speed="1"
-  data-fa-asciinema-idle-time-limit="1.3"
+  data-fa-asciinema-idle-time-limit="2.5"
   data-fa-asciinema-fit="width"
 >
   <div class="fa-terminal-theme-switch" aria-label="Terminal theme">
@@ -812,11 +835,14 @@ Save a modified copy and point `logger.theme_file` at it to override these style
 
 Use `fast-agent config` to configure your preferences:
 
-- `fast-agent config display` edits console display, markdown rendering, streaming, and prompt mark settings.
+- `fast-agent config display` edits `logger` settings for console display, Markdown rendering, streaming, and prompt marks. Set the Live view and detail level under `tui` in `fast-agent.yaml`.
 - `fast-agent config shell` edits shell execution and file preview settings.
 
 !!! tip "Environment variables"
-    The table below lists the matching environment variable for each setting. In general, any nested setting can be overridden by uppercasing the path and joining segments with double underscores; for example, `logger.code_theme` becomes `LOGGER__CODE_THEME`.
+    The table below lists the matching environment variable for each setting.
+    For nested settings, uppercase the path and join segments with double
+    underscores (`logger.code_theme` becomes `LOGGER__CODE_THEME`). An explicit
+    value in the loaded YAML takes precedence over the environment variable.
 
 --8<-- "docs/docs/_generated/tui_runtime_reference.md"
 

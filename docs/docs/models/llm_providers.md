@@ -10,9 +10,10 @@ social:
 
 For each model provider, you can configure parameters either through environment variables or in your `fast-agent.yaml` file.
 
-Be sure to run `fast-agent check` to troubleshoot API Key issues:
+Run `fast-agent check` to see which provider keys come from the environment or
+your configuration. The screenshot uses placeholder keys.
 
-![Key Check](check.png)
+![The API Keys section of fast-agent check, listing providers and their environment, config, and masked active key statuses](check.png)
 
 ## Common Configuration Format
 

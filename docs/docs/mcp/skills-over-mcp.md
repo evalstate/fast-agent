@@ -73,12 +73,19 @@ Listings show `integrity: SHA-256 manifest; checked on install` when the server
 supplies a complete resource manifest. A listing has not yet checked the served
 file bytes.
 
+The fullscreen Live demo uses a local `field-guide` MCP server with three sample
+skills. It opens the catalog from `/mcp`, searches for `field-notes`, and installs
+a local copy to demonstrate the manifest check. For normal use, leave MCP skills
+on the server and use them live at runtime.
+
 <div
   class="fa-terminal-demo"
+  role="group"
+  aria-label="Fullscreen Live demo: browse an MCP skills catalog and verify a local copy"
   data-fa-asciinema-cast="../../assets/tui/skills-over-mcp.cast"
   data-fa-asciinema-cols="96"
-  data-fa-asciinema-rows="22"
-  data-fa-asciinema-poster="npt:0:02"
+  data-fa-asciinema-rows="26"
+  data-fa-asciinema-poster="npt:0:08.4"
   data-fa-asciinema-speed="1"
   data-fa-asciinema-idle-time-limit="1.3"
   data-fa-asciinema-fit="width"

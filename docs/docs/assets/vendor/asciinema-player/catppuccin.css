@@ -51,6 +51,7 @@
 
 .fa-terminal-theme-switch {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 0.35rem;
   margin: 0.5rem 0 0.35rem;
@@ -73,9 +74,35 @@
   color: var(--fa-ink);
 }
 
-.fa-terminal-theme-switch button[aria-pressed] {
+.fa-terminal-theme-switch button[aria-pressed="true"] {
   border-color: var(--fa-accent);
   background: var(--fa-accent-wash);
   color: var(--fa-accent);
   box-shadow: inset 0 -1px 0 var(--amber);
+}
+
+/* Terminal hints often use ANSI faint. Keep them legible at guide width. */
+.fa-terminal-demo pre.ap-terminal .ap-faint {
+  opacity: 0.8;
+}
+
+.fa-terminal-theme-switch .fa-terminal-play {
+  margin-right: auto;
+  color: var(--petrol);
+  background: var(--amber);
+  font-weight: bold;
+  min-width: 6em;
+}
+
+.fa-terminal-play::before {
+  content: "▶" / "";
+  margin-right: 0.4em;
+}
+
+.fa-terminal-play.is-playing::before {
+  content: "Ⅱ" / "";
+}
+
+.fa-terminal-theme-switch:has(.fa-terminal-play) + [data-fa-asciinema-target] .ap-play-button {
+  display: none;
 }

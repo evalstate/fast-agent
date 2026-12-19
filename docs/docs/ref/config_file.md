@@ -921,6 +921,25 @@ otel:
   sample_rate: 1.0  # Sample rate (0.0-1.0)
 ```
 
+## Terminal Display Settings
+
+```yaml
+tui:
+  live_mode: fullscreen  # Or scrollback for native terminal history
+  detail: minimal       # Or calm or detail
+```
+
+These settings select the starting view and detail level for interactive Live
+sessions. `TUI__LIVE_MODE` and `TUI__DETAIL` supply values for settings not
+explicitly set in the loaded YAML. The CLI `--live-mode` option overrides the
+configured view. One-shot prompts use
+the [one-shot display rules](go_command.md#terminal-display), not the interactive
+view setting.
+
+The existing `tui.live: false` opt-out still works for interactive runs in 0.11.x.
+Remove it before 0.12.0, when the classic interactive interface is retired. See
+[Migrating to 0.11](../guides/migrating-to-0-11.md).
+
 ## Logging Settings
 
 ```yaml

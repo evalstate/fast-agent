@@ -186,10 +186,12 @@ fast-agent --instruction mcp-expert.md --model sonnet --url https://huggingface.
 
 Starts an interactive agent session, with the MCP Schema loaded, attached to Sonnet with the Hugging Face MCP Server.
 
-![Instructions](instructions.png)
+In this local fixture, `/system` displays the loaded instructions before the agent answers.
 
-You can even specify multiple models to directly compare their outputs:
+![Live terminal showing the loaded MCP schema instructions and a reply comparing resources, tools, and prompts](instructions.png)
 
-![Instructions Parallel](instructions_parallel.png)
+Pass comma-separated model names to `--model` to compare their replies to the same prompt and instructions. This one-shot example uses fixture replies rather than live model calls.
+
+![One-shot terminal output showing the two model replies and their usage summary](instructions_parallel.png)
 
 Read more about the `fast-agent` command [here](../ref/go_command/).

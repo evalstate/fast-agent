@@ -46,7 +46,9 @@ fast-agent --image-gen
 fast-agent model llamacpp
 ```
 
-Inside a session, run shell commands with `!`, attach MCP servers with `/mcp connect`, manage skills with `/skills`, and install plugins with `/plugins add`. See the **[Installation & Quick Start Guide](https://fast-agent.ai/getting_started/installation/)**.
+[Watch a quick Git review in Live fullscreen](https://fast-agent.ai/guides/tui/#choose-a-terminal-view) or try it yourself with `! git status`.
+
+Attach MCP servers with `/mcp connect`, manage skills with `/skills`, and install plugins with `/plugins add`. See the **[Installation & Quick Start Guide](https://fast-agent.ai/getting_started/installation/)**.
 
 ---
 
@@ -59,7 +61,9 @@ Instead of serializing dozens of tool round-trips through the context window, **
 - **Persistent cell state**: keep structured intermediate values across sandbox turns via `store()` / `load()`.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/readme/ptc-tool-select.png" alt="fast-agent /tools select interactive picker connected to https://huggingface.co/mcp showing deferred PTC functions, token estimates, and typed Python stub preview" width="880" />
+  <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/readme/ptc-tool-select.png" alt="Live /tools select sheet staging two deferred MCP tools, with token estimates and a typed Python preview" width="880" />
+  <br />
+  <sub>Staging two tools from a sample model-hub catalog.</sub>
 </p>
 
 See **[CLI Reference (`fast-agent go`)](https://fast-agent.ai/ref/go_command/)** and **[Configuration](https://fast-agent.ai/ref/config_file/)**.
@@ -82,9 +86,9 @@ Explore interactive leaderboards, model comparisons, and raw trial traces at **[
 
 ## Built for Real Terminals
 
-`fast-agent` runs in your real primary terminal buffer — never trapping you in an alternate-screen TUI:
+`fast-agent go` opens in Live fullscreen with minimal detail by default. Press **Ctrl+O** to switch to native terminal scrollback, or start there with `fast-agent --live-mode scrollback`. One-shot prompts use scrollback automatically when printing to a capable terminal. See [Migrating to 0.11](https://fast-agent.ai/guides/migrating-to-0-11/) for the display changes.
 
-- **Native scrollback & copy-paste**: full terminal scrollback, native mouse selection, true ANSI colors, and themeable syntax highlighting.
+- **Native scrollback & copy-paste**: the scrollback view preserves output in your terminal history and supports native mouse selection.
 - **Modern terminal protocols**: **OSC 133** prompt marks (jump between turns in Kitty, Ghostty, WezTerm, iTerm2), **OSC 7501** live lifecycle status, and **DEC Mode 2026** synchronized output for a flicker-free inline prompt and completion menu.
 - **Fast terminal diagnostics**: verify color depth, protocol support, and inline image capabilities anytime with `fast-agent check terminal`.
 
@@ -99,7 +103,7 @@ Run `fast-agent -x` inside [Herdr](https://herdr.dev) / [`herdr-core`](https://g
 - **Prompt-cache keep-warm**: automatically keeps your provider prompt cache warm while waiting on long-running workers without mutating conversation history.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/guides/herdr-coordination.png" alt="fast-agent coordinating child workers inside Herdr with PTC sandbox and live cache warming" width="880" />
+  <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/guides/herdr-coordination.png" alt="fast-agent Live shows two running Herdr checks in the Tasks &amp; Queue inspector" width="880" />
 </p>
 
 Read the **[Herdr Guide](https://fast-agent.ai/guides/herdr/)** and **[Prompt-Cache Keep-Warm Guide](https://fast-agent.ai/guides/cache_warming/)**.
@@ -110,10 +114,12 @@ Read the **[Herdr Guide](https://fast-agent.ai/guides/herdr/)** and **[Prompt-Ca
 
 `fast-agent` is a full-featured Model Context Protocol client and server runtime covering Streamable HTTP, STDIO, OAuth, Elicitations, Sampling with Tools, **Skills over MCP** (`io.modelcontextprotocol/skills` with SHA-256 manifest verification), and **MCP Events** (SEP-3415 poll and push streams).
 
-Run `/mcp status` to inspect negotiated protocol era (`modern` / `legacy`), live `POST (JSON)` & `POST (SSE)` activity timelines, capability badges, and extension availability:
+Open `/mcp` and select a server. The **Connection** tab shows the negotiated protocol era (`modern` or `legacy`), capabilities, and extensions. The **Activity** tab shows live `POST (JSON)` and `POST (SSE)` timelines:
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/readme/mcp-transport.png" alt="fast-agent /mcp status transport diagnostics showing Streamable HTTP JSON/SSE timelines, Skills over MCP, and MCP Events" width="880" />
+  <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/readme/mcp-transport.png" alt="Live MCP Activity tab showing a modern Streamable HTTP connection, POST JSON and SSE timelines, and per-method counts" width="880" />
+  <br />
+  <sub>Transport activity from a local MCP demo server.</sub>
 </p>
 
 ### Live MCP Demonstration Servers
@@ -136,7 +142,9 @@ See **[MCP Transport Diagnostics](https://fast-agent.ai/mcp/mcp-inspect-transpor
 Pass `--image-gen` (or `--image-gen=<model>`) for built-in `generate_image` and `edit_image` tools across OpenAI/Codex, xAI, and Google. Generated images render inline via Kitty, Sixel, or halfcell graphics and scroll naturally with your terminal history — verify graphics support with `fast-agent check terminal --image`:
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/readme/image-gen-terminal.png" alt="fast-agent --image-gen generating and rendering a retro cartoon space cat inline in the terminal" width="840" />
+  <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/readme/image-gen-terminal.png" alt="Live transcript showing the generate_image tool and a retro space-cat poster rendered inline via Sixel" width="840" />
+  <br />
+  <sub>Inline Sixel rendering with a sample image returned by a local test endpoint.</sub>
 </p>
 
 ---
@@ -150,7 +158,9 @@ Extend `fast-agent` with lightweight Python plugins installed globally or per-pr
 - **Usage & cost analytics (`usage-tracker`)**: `/stats`, `/cost`, and `/performance` with per-turn cost/TTFT bars and a multi-machine SQLite ledger, plus `edit-assistant` (`/peek`, `/edit-last`).
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/readme/stats-dashboard.png" alt="fast-agent /stats 7d output from the usage-tracker plugin showing tokens, cost, cache hit rate, model mix, and activity rhythm" width="760" />
+  <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/readme/stats-dashboard.png" alt="Live /stats 7d dashboard showing token and cost totals, cache hit rate, model mix, and an hourly activity heatmap" width="760" />
+  <br />
+  <sub>The usage-tracker dashboard with sample usage data.</sub>
 </p>
 
 ```bash

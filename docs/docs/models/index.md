@@ -26,7 +26,7 @@ model is restored.
 
 Use `fast-agent go --model` to open the picker explicitly.
 
-- In full-screen live mode (`--live-mode fullscreen`), the picker opens as the
+- In Live fullscreen (the interactive default), the picker opens as the
   same bottom sheet as `Ctrl+X m`. Switch providers with `←`/`→` or `Tab`,
   type to filter models, and press `Enter` to select. `?` toggles details,
   `Ctrl+G` opens custom model entry, and `Esc` clears the filter or cancels.
@@ -37,20 +37,24 @@ Use `fast-agent go --model` to open the picker explicitly.
   press `↑` from the first model with an empty filter, then `Enter` to resume it,
   or press `Ctrl+R` directly. `↓` or `Esc` returns from Resume to the model list.
   Resuming restores the session's saved model, not the highlighted model.
-- With `--no-live` or `--live-mode scrollback`, the picker opens inline,
+- In Live scrollback (`--live-mode scrollback`) or the classic interface (`--tui`),
+  the picker opens inline,
   preserving terminal history. Use `Tab` to switch between providers and
   models, `↑`/`↓` to move, `Enter` to select, and `q` to cancel.
+
+The fullscreen picker in action: switch providers, filter their catalogs, and
+enable long context before starting a session. The recording uses placeholder
+keys and does not send any model requests.
 
 <div
   class="fa-terminal-demo"
   data-fa-asciinema-cast="../../assets/models/model-picker.cast"
-  data-fa-asciinema-cols="96"
-  data-fa-asciinema-rows="21"
-  data-fa-asciinema-poster="npt:0:03"
+  data-fa-asciinema-cols="104"
+  data-fa-asciinema-rows="18"
+  data-fa-asciinema-poster="npt:0:01.5"
   data-fa-asciinema-speed="1"
   data-fa-asciinema-idle-time-limit="1.3"
   data-fa-asciinema-fit="width"
-  data-fa-asciinema-autoplay="true"
 >
   <div class="fa-terminal-theme-switch" aria-label="Terminal theme">
     <button type="button" data-fa-terminal-theme="auto">Auto</button>

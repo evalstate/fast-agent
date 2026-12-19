@@ -26,7 +26,9 @@ To confirm `fast-agent` sees `hc`, status reporting, and terminal image support:
 fast-agent check terminal --image
 ```
 
-![fast-agent check terminal --image output inside Herdr](herdr-check-terminal.png)
+![Terminal diagnostics inside hc: fast-agent 0.11.0 detects terminal t1, reports status eligibility, and renders a half-cell resolution chart](herdr-check-terminal.png)
+
+This terminal reports neither Kitty nor Sixel support, so `auto` selects the half-cell renderer.
 
 From there, you don't need to memorize `hc` commands — just ask your agent in plain English:
 
@@ -46,32 +48,30 @@ When `fast-agent` is coordinating `hc` children, a few cues tell you what is sti
 
 | Indicator | Where | Meaning |
 |---|---|---|
-| `⧗ hc · waiting on …` | End of turn | At least one waking `hc` child is still running — `fast-agent` will wake automatically when it reports or exits. |
-| `⧗ <name>` | Status bar | Live waiting badge while the prompt is idle and waiting on `hc` children. |
-| `warm next HH:MM` | Status bar & Herdr | Automatic prompt-cache warming while waiting on `hc` children (up to `cache_warm.max_minutes`). See [Prompt-cache warming](cache_warming.md). |
-| `hc · 1 service` | End of turn / bar | A long-lived `--label role=service` process (such as a dev server) is running; it does not wake the session or hold cache warming open. |
-| `▎▶ hc · t2 …` | Turn heading | A peer message (`<hc from="...">`) or exit notice (`<hc>`) from `herdr-core`, unwrapped into a clean heading. |
+| `⧗ <name>` | Status bar | `fast-agent` is idle while a waking `hc` child is still running. A report or exit notice can start the next turn. |
+| `wake` | `F4` → **Tasks & Queue** | This child can wake the session. A long-lived `--label role=service` process, such as a dev server, does not. |
+| `warm next HH:MM` | Status bar & Herdr | With a supported provider, fast-agent can keep the prompt cache warm while waiting, up to `cache_warm.max_minutes`. See [Prompt-cache warming](cache_warming.md). |
+| `hc · t2 …` | Transcript | A peer message (`<hc from="...">`) or exit notice (`<hc>`) from `herdr-core`. |
 
-In Herdr, the sidebar mirrors the coordinator's live status — showing nested child workers, `waiting on 2: audit-cli, audit-docs`, and the automatic cache-warming schedule alongside the `⧗` waiting badge in the terminal toolbar:
+Open **Tasks & Queue** with `F4`, then `3`, to see both checks running as wake sources. The Herdr desktop sidebar also mirrors the coordinator's status and shows its child terminals.
 
-![Herdr workspace with coordinator waiting on two parallel hc child workers](herdr-coordination.png)
+![Live Tasks & Queue inspector lists docs-check and cli-check as wake sources while the coordinator is idle](herdr-coordination.png)
 
-Once both children report back and are cleaned up, the waiting badge clears and the toolbar returns to the normal `cache until` countdown:
+Each report starts a turn. Once both checks finish and their terminals are removed, the waiting badge clears.
 
-![Herdr workspace after both hc child workers report back and are cleaned up](herdr-report-back.png)
+![Live transcript with both hc reports, successful checks, cleanup, and an idle prompt with no waiting badge](herdr-report-back.png)
 
-Here is the full launch → wait → wake cycle recorded live in a terminal:
+Play the launch → wait → wake cycle below. A local fixture supplies the model replies; the two checks run in real `hc` terminals and send real reports. No provider cache is involved.
 
 <div
   class="fa-terminal-demo"
   data-fa-asciinema-cast="../../assets/herdr/herdr-wake-loop.cast"
-  data-fa-asciinema-cols="100"
-  data-fa-asciinema-rows="28"
-  data-fa-asciinema-poster="npt:0:09.8"
+  data-fa-asciinema-cols="120"
+  data-fa-asciinema-rows="23"
+  data-fa-asciinema-poster="npt:0:07"
   data-fa-asciinema-speed="1"
-  data-fa-asciinema-idle-time-limit="1.5"
+  data-fa-asciinema-idle-time-limit="2.8"
   data-fa-asciinema-fit="width"
-  data-fa-asciinema-autoplay="true"
 >
   <div class="fa-terminal-theme-switch" aria-label="Terminal theme">
     <button type="button" data-fa-terminal-theme="auto">Auto</button>

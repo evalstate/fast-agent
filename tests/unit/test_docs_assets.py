@@ -47,51 +47,59 @@ def test_asciinema_index_is_current() -> None:
     assert docs_assets.asciinema_index_problems() == []
 
 
-def test_mcp_inspect_casts_show_modern_progress_and_legacy_health() -> None:
+def test_mcp_inspect_cast_shows_modern_progress() -> None:
     modern = _cast_output(ROOT / "docs" / "docs" / "assets" / "tui" / "hf-image-generation.cast")
-    legacy = _cast_output(ROOT / "docs" / "docs" / "assets" / "mcp" / "mcp-inspect-legacy.cast")
-
-    assert "Connected MCP server 'hf'" in modern
-    assert "$HF_TOKEN" in modern
-    assert re.search(r"\bhf_[A-Za-z0-9]{20,}\b", modern) is None
-    assert "hf_whoami" in modern
-    assert "gr1_z_image_turbo_generate - Progress: Step" in modern
-    assert "[IMAGE 1:" in modern
-    assert "2026-07-28 (modern)" in modern
-    assert "LISTEN (SSE)" in modern
-    assert "POST (JSON)" in modern
-    assert "POST (SSE)" in modern
-    assert "tools/call:2" in modern
-    assert "notif" in modern
 
     modern_plain = strip_ansi(modern).replace("\x1b(B", "")
-    stream_start = modern_plain.index("hf__gr1_z_image_turbo_generate")
-    completed_call_start = modern_plain.index(
-        "agent tool (MCP) hf gr1_z_image_turbo_generate",
-        stream_start,
-    )
-    streamed_call = modern_plain[stream_start:completed_call_start]
-    assert "\r\n{\r\n" in streamed_call
-    assert '\r\n  "prompt": "' in streamed_call
-    assert '\r\n  "resolution": "' in streamed_call
-    assert re.search(
-        r"agent tool \(MCP\) hf hf_whoami · id: [^\r\n]+\r?\n\{\}",
-        modern_plain,
-    )
-    assert re.search(
-        r"agent tool \(MCP\) hf gr1_z_image_turbo_generate · id: [^\r\n]+"
-        r"\r?\n\{\r?\n  \"prompt\":",
-        modern_plain,
-    )
-    assert "\r\n…\r\n" in modern_plain
+    assert "hf__hf_whoami" in modern_plain
+    assert "The fixture profile is docs-demo." in modern_plain
+    image_call = modern_plain.index("hf__gr1_z_image_turbo_generate")
+    progress = [
+        modern_plain.index(message, image_call)
+        for message in ("Preparing canvas", "Rendering the ridgeline", "Finishing reflections")
+    ]
+    image = modern_plain.index("Image 1", progress[-1])
+    assert image_call < progress[0] < progress[1] < progress[2] < image
+    # The viewer displays a real color preview, rather than only image metadata.
+    assert modern.count("▀") > 500
+    assert len(set(re.findall(r"\x1b\[38;2;\d+;\d+;\d+m", modern))) > 100
 
-    assert "Docs Legacy Remote" in legacy
-    assert "2025-11-25 (forced legacy)" in legacy
-    assert "docs-legacy-session" in legacy
-    assert "health" in legacy
-    assert "interval: 1s" in legacy
-    assert "Warning" not in legacy
-    assert "Traceback" not in legacy
+    assert "2026-07-28 · modern · discover" in modern_plain
+    activity = modern_plain.rsplit("16s window", 1)[1]
+    assert re.search(r"listen[^\r\n]+?not advertised", activity)
+    assert re.search(r"post sse[^\r\n]+?open\s+1\s+—\s+3", activity)
+    assert re.search(r"post json[^\r\n]+?open\s+3\s+3\s+0", activity)
+    assert re.search(r"tools/call\s+2\b", activity)
+    assert all(text not in modern_plain for text in ("HF_TOKEN", "/tmp/", "Traceback", "[detached"))
+    assert re.search(r"\bhf_[A-Za-z0-9]{20,}\b", modern) is None
+
+
+def test_mcp_inspect_legacy_cast_shows_session_and_ping() -> None:
+    path = ROOT / "docs" / "docs" / "assets" / "mcp" / "mcp-inspect-legacy.cast"
+    plain = strip_ansi(_cast_output(path)).replace("\x1b(B", "")
+
+    assert "Docs Legacy Remote" in plain
+    assert "2025-11-25 · forced legacy · initialize" in plain
+    assert re.search(r"session\s+docs-legacy-session", plain)
+    assert re.search(r"health\s+connected · ping 3s", plain)
+    activity = plain.rsplit("24s window", 1)[1]
+    assert re.search(r"post json[^\r\n]+\bopen\s+2\s+2\s+1\b", activity)
+    assert re.search(r"ping\s+ok\s+every 3s\s+2 ok", activity)
+    assert all(text not in plain for text in ("Warning", "Traceback", "[detached", "[exited]"))
+
+
+def test_elicitation_cast_submits_the_edited_form() -> None:
+    path = ROOT / "docs" / "docs" / "assets" / "mcp" / "elicitation-sandbox.cast"
+    plain = strip_ansi(_cast_output(path)).replace("\x1b(B", "")
+    form = plain.index("sandbox needs input")
+    result = plain.index("SIMULATED: started sandbox", form)
+
+    assert "eu-west-1" in plain[form:result]
+    assert re.search(r"Duration Hours\s+2\b", plain[form:result])
+    assert re.search(r"Maximum budget \(USD\)\s+1\b", plain[form:result])
+    assert re.search(r"Maximum cost:\s+\$0\.80", plain[result:])
+    assert "No infrastructure or billing was created." in plain[result:]
+    assert all(text not in plain for text in ("Traceback", "[detached", "[exited]"))
 
 
 def test_mcp_inspect_recorders_use_high_resolution_timelines() -> None:
@@ -106,20 +114,6 @@ def test_mcp_inspect_recorders_use_high_resolution_timelines() -> None:
 
     assert "wait_for_prompt" in legacy_script
     assert """wait_for_pane "$SESSION" 'Docs Legacy Remote'""" in legacy_script
-
-
-def test_mcp_tool_schema_recorder_uses_named_local_server() -> None:
-    scenario = docs_assets._scenarios()["mcp-tool-schema"]
-    script = docs_assets._record_script(scenario)
-
-    assert "/mcp connect http://localhost:3000/mcp --name hf" in script
-    assert "/tools hf__hf_whoami" in script
-    assert """wait_for_pane "$SESSION" "Connected MCP server 'hf'""" in script
-    assert """wait_for_pane "$SESSION" 'Structured output schema'""" in script
-    assert "search-backward 'Input schema'" in script
-    assert "search-forward 'Structured output schema'" in script
-    assert 'send-keys -X -t "$SESSION" page-down' in script
-    assert "search-backward 'Structured output schema'" in script
 
 
 def test_mcp_tool_schema_cast_shows_declared_output_schema() -> None:
@@ -141,8 +135,10 @@ def test_mcp_tool_schema_cast_shows_declared_output_schema() -> None:
     )
     final_plain = strip_ansi(final_output).replace("\x1b(B", "")
 
-    assert "Connected MCP server 'hf'" in plain
-    assert "/tool hf__hf_whoami" in plain
+    assert "hf connected · 2 tools" in plain
+    assert "hf__gr1_z_image_turbo_generate" in plain
+    assert "/tools hf__hf_whoami" in plain
+    assert "Account plan" in plain
     assert "Tool schema: hf__hf_whoami" in plain
     assert "Input schema" in plain
     assert "Structured output schema" in plain
@@ -177,3 +173,22 @@ def test_asciinema_index_entries_have_record_commands_and_embeds() -> None:
         assert entry["width"] > 0
         assert entry["height"] > 0
         assert entry["problems"] == []
+
+
+def test_embedded_casts_have_visible_posters_and_clean_playback() -> None:
+    for path, embeds in docs_assets._embedded_casts().items():
+        lines = (ROOT / path).read_text(encoding="utf-8").splitlines()
+        events = [json.loads(line) for line in lines[1:]]
+        assert events and all(event[1] == "o" for event in events), path
+        output = "".join(event[2] for event in events)
+        assert "Traceback (most recent call last)" not in output, path
+        assert "[exited]" not in output and "[detached" not in output, path
+        assert "\x1b[?1049l" not in events[-1][2], path
+        for embed in embeds:
+            poster = embed["poster"]
+            assert poster and poster.startswith("npt:"), embed
+            minutes, seconds = poster.removeprefix("npt:").split(":")
+            timestamp = int(minutes) * 60 + float(seconds)
+            assert events[0][0] <= timestamp <= events[-1][0], embed
+            preview = "".join(text for time, _, text in events if time <= timestamp)
+            assert strip_ansi(preview).strip(), embed

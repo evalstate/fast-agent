@@ -121,8 +121,9 @@ uvx fast-agent-mcp@latest \
   --message "Summarize the AI Industry news for the last 24 hours"
 ```
 
-![ACPX Flow Viewer](./news-output.png)
+The local example below uses an archived news fixture. fast-agent validates the reply against the supplied schema and writes JSON to standard output; `python -m rich.json -` formats it for display.
 
+![Terminal showing a schema-validated news brief with the date, ranked story, and source URL](./news-output.png)
 
 
 Browse the example files [here](https://huggingface.co/buckets/evalstate/demo-bucket)

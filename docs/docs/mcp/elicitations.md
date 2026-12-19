@@ -25,18 +25,21 @@ The quickstart demonstrates the complete modern flow:
 5. The client retries that same request with the user's response.
 6. The server returns a simulated start result.
 
-No infrastructure is created and no charges are incurred.
+No infrastructure is created and no charges are incurred. In the fullscreen
+Live recording, the built-in `passthrough` model calls the local simulator
+without contacting a model provider. The form selects `eu-west-1`, reserves
+two hours, and sets a `$1.00` cap; the retried request returns a simulated
+maximum cost of `$0.80`.
 
 <div
   class="fa-terminal-demo"
   data-fa-asciinema-cast="../../assets/mcp/elicitation-sandbox.cast"
-  data-fa-asciinema-cols="96"
+  data-fa-asciinema-cols="92"
   data-fa-asciinema-rows="24"
-  data-fa-asciinema-poster="npt:0:03"
+  data-fa-asciinema-poster="npt:0:06.65"
   data-fa-asciinema-speed="1"
   data-fa-asciinema-idle-time-limit="1.3"
   data-fa-asciinema-fit="width"
-  data-fa-asciinema-autoplay="true"
 >
   <div class="fa-terminal-theme-switch" aria-label="Terminal theme">
     <button type="button" data-fa-terminal-theme="auto">Auto</button>

@@ -58,7 +58,7 @@
     var override = container.dataset.faTerminalThemeOverride || "auto";
     container.querySelectorAll("[data-fa-terminal-theme]").forEach(function (button) {
       var active = button.getAttribute("data-fa-terminal-theme") === override;
-      button.toggleAttribute("aria-pressed", active);
+      button.setAttribute("aria-pressed", String(active));
     });
   }
 
@@ -73,6 +73,29 @@
         renderDemo(container, true);
       });
     });
+  }
+
+  // Keep the poster readable, including the middle of tool and model pickers.
+  function bindPlayback(container, player) {
+    var controls = container.querySelector(".fa-terminal-theme-switch");
+    if (!controls) return;
+    var button = document.createElement("button");
+    button.type = "button";
+    button.className = "fa-terminal-play";
+    function setPlaying(playing) {
+      button.classList.toggle("is-playing", playing);
+      button.textContent = playing ? "Pause" : "Play";
+      button.onclick = playing ? player.pause : player.play;
+    }
+    setPlaying(false);
+    player.addEventListener("playing", function () { setPlaying(true); });
+    ["idle", "ended"].forEach(function (event) {
+      player.addEventListener(event, function () { setPlaying(false); });
+    });
+
+    var old = controls.querySelector(".fa-terminal-play");
+    if (old) old.remove();
+    controls.prepend(button);
   }
 
   function renderDemo(container, force) {
@@ -97,20 +120,19 @@
     target.dataset.faAsciinemaTheme = theme;
     target.textContent = "";
 
-    players.set(
-      target,
-      window.AsciinemaPlayer.create(cast, target, {
-        cols: Number(container.getAttribute("data-fa-asciinema-cols") || 96),
-        rows: Number(container.getAttribute("data-fa-asciinema-rows") || 22),
-        preload: true,
-        autoPlay: container.getAttribute("data-fa-asciinema-autoplay") === "true",
-        poster: container.getAttribute("data-fa-asciinema-poster") || "npt:0:03",
-        speed: Number(container.getAttribute("data-fa-asciinema-speed") || 1),
-        idleTimeLimit: Number(container.getAttribute("data-fa-asciinema-idle-time-limit") || 1.3),
-        fit: container.getAttribute("data-fa-asciinema-fit") || "width",
-        theme: theme
-      })
-    );
+    var player = window.AsciinemaPlayer.create(cast, target, {
+      cols: Number(container.getAttribute("data-fa-asciinema-cols") || 96),
+      rows: Number(container.getAttribute("data-fa-asciinema-rows") || 22),
+      preload: true,
+      autoPlay: container.getAttribute("data-fa-asciinema-autoplay") === "true",
+      poster: container.getAttribute("data-fa-asciinema-poster") || "npt:0:03",
+      speed: Number(container.getAttribute("data-fa-asciinema-speed") || 1),
+      idleTimeLimit: Number(container.getAttribute("data-fa-asciinema-idle-time-limit") || 1.3),
+      fit: container.getAttribute("data-fa-asciinema-fit") || "width",
+      theme: theme
+    });
+    players.set(target, player);
+    bindPlayback(container, player);
   }
 
   function renderAll(force) {
