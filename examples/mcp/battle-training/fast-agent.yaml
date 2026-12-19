@@ -1,0 +1,23 @@
+# fast-agent configuration for the battle.training example.
+#
+# battle.training hosts its MCP server over Streamable HTTP; read-only
+# tools (ladder, rules, live matches) need no account or key.
+
+default_model: haiku
+
+logger:
+  progress_display: true
+  show_chat: true
+  show_tools: true
+  truncate_tools: true
+
+mcp:
+  servers:
+    battle_training:
+      target: "https://api.battle.training/mcp"
+      # Write tools (create_bot, upload_version, enrol_ladder, ...) need
+      # an arena account key. Create an account once with
+      # --compete, store the key outside the repo, then export it and
+      # uncomment the header below:
+      # headers:
+      #   Authorization: "Bearer ${BATTLE_TRAINING_KEY}"
