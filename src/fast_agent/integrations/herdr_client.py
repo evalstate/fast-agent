@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from fast_agent import trace
 from fast_agent.integrations.hc_children import (
     HERDR_WORKER_PARENT_LABEL,
     hc_environment,
@@ -257,6 +258,12 @@ class HerdrClient:
                 raise ValueError("Choose an installed template from herdr_list(templates=True).")
             options = ["--label", f"{HERDR_WORKER_PARENT_LABEL}={self.caller}"]
 
+        # Only the built-in entrypoint accepts our flags. Templates own their
+        # argv; local fast-agent templates discover capture via the live session.
+        output = trace.worker_output() if template is None else None
+        if output is not None:
+            command.extend(("--atif2", str(output)))
+
         # Finish collecting the stable ID even if cancelled during launch.
         launch = asyncio.create_task(
             self._call(
@@ -287,6 +294,7 @@ class HerdrClient:
         except (ValueError, OSError, RuntimeError) as exc:
             raise RuntimeError(f"{exc}. Check herdr_list for {name} before retrying.") from exc
 
+        trace.note("hc.launch", terminal_id=address, child_file=output.name if output else None)
         return child
 
     async def delegate_template(

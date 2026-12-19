@@ -58,6 +58,35 @@ fast-agent go --shell --message "Run pytest -q and explain any failures." \
   --trajectory-output tests.json --atif2 tests.atif.jsonl
 ```
 
+## Record local herdr workers
+
+Inside a [herdr-core terminal](herdr.md), start the coordinator with:
+
+```bash
+fast-agent go --herdr --atif2 run.atif.jsonl
+```
+
+In-process subagents stay in the same file. Each local fast-agent worker gets
+its **own** journal and trajectory under `run.children/`, with a unique stem
+even if you reuse a worker name. A worker that launches its own workers gets
+a corresponding `.children/` directory. The coordinator never waits for these
+files to close or adds the workers’ token counts to its own ATIF totals.
+
+- `herdr_delegate` passes a new output path to built-in fast-agent workers.
+  The parent’s `hc.launch` event links the invoking action to the terminal
+  and generated filename, even without a shared session.
+- Fresh interactive fast-agent children launched via `hc run` or a template
+  also inherit capture when they join a verified live local parent session.
+  An explicit child `--atif2` path wins. In linked sessions, match the child’s
+  `parent_run_id` to the parent’s `run_id` in `session.extensions["ai.fast-agent"]`.
+  `root_run_id` identifies the tree across multiple generations.
+- Session discovery does not cross machines or apply to resumed, isolated or
+  `--no-home` sessions. Other programs keep their own command lines; fast-agent
+  can record its interactions with them, not their internal execution.
+
+Keep the entire tree private. A child does **not** inherit `--atif2-tool-errors`.
+If you kill a worker, its `.atif-e.jsonl` journal may be the only file it leaves.
+
 ## Account for interrupted requests
 
 Each provider attempt visible to fast-agent has its own `response_id`. ATIF

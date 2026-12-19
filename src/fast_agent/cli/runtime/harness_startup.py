@@ -283,6 +283,26 @@ async def _bind_hc_terminal_session(
     session_manager.bind_terminal(env.terminal_id, core_id=core_id)
 
 
+def _inherit_worker_capture(
+    request: AgentRunRequest,
+    parent: HcParentSessionTarget | None,
+    manager: SessionManager | None,
+) -> None:
+    # The lease can disappear between discovery and app.open(). Never start an
+    # implicit recording if persistence fell back to a standalone session.
+    if parent is None or parent.trace_context is None or manager is None:
+        return
+    child = manager.current_session
+    link = child.snapshot.execution.child_link if child else None
+    if link is None or link.tool_name != "hc" or link.parent_session_id != parent.parent_session_id:
+        return
+    request.atif_parent = parent.trace_context
+    if request.atif2_output is None:
+        from fast_agent.trace.writer import child_output
+
+        request.atif2_output = child_output(parent.trace_context.output)
+
+
 async def _run_harness_session(
     fast: HarnessProvider,
     request: AgentRunRequest,
@@ -311,6 +331,7 @@ async def _run_harness_session(
                 from fast_agent.cli.runtime.session_resume import resume_session_if_requested
 
                 await resume_session_if_requested(session.agent_app, request)
+                _inherit_worker_capture(request, hc_parent, session.env.session_manager)
                 await _bind_hc_terminal_session(request, session.env.session_manager)
                 try:
                     await _run_flow_with_usage_report(

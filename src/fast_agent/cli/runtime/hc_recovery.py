@@ -422,4 +422,5 @@ def resolve_hc_parent_session(request: AgentRunRequest) -> HcParentSessionTarget
         parent_terminal_id=self_info.parent,
         core_id=core_id,
         parent_model=snapshot_model_spec(snapshot),
+        trace_context=pointer.trace_context,
     )

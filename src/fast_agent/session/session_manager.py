@@ -82,12 +82,13 @@ from fast_agent.utils.async_utils import run_coroutine
 from fast_agent.utils.text import strip_to_none
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Generator, Mapping, Sequence
 
     from fast_agent.interfaces import AgentProtocol
     from fast_agent.ptc.store import SandboxStore
     from fast_agent.session.hydrator import SessionHydrationResult, SessionHydrationWarning
     from fast_agent.session.identity import SessionSaveIdentity
+    from fast_agent.trace.propagation import TraceContext
     from fast_agent.types import PromptMessageExtended
 
 logger = get_logger(__name__)
@@ -1430,6 +1431,7 @@ class SessionManager:
         self._owned_by_dir: dict[pathlib.Path, Session] = {}
         self._current_session: Session | None = None
         self._terminal_binding: SessionTerminalAttachmentSnapshot | None = None
+        self._terminal_trace: TraceContext | None = None
 
     @property
     def retain_multiple(self) -> bool:
@@ -2816,8 +2818,26 @@ class SessionManager:
                 session_id=session.session_id,
                 session_dir=session.directory,
                 agent_name=session.snapshot.continuation.active_agent,
+                trace_context=self._terminal_trace,
             )
         )
+
+    @contextlib.contextmanager
+    def advertise_trace(self, context: TraceContext) -> Generator[None, None, None]:
+        """Expose a live run only in the ephemeral pointer, never saved history."""
+
+        def publish(value: TraceContext | None) -> None:
+            self._terminal_trace = value
+            current = self._current_session
+            if self._terminal_binding and current and self.owns_session(current):
+                self._publish_terminal_pointer(current, self._terminal_binding)
+
+        previous = self._terminal_trace
+        publish(context)
+        try:
+            yield
+        finally:
+            publish(previous)
 
     def bind_terminal(self, terminal_id: str, *, core_id: str | None = None) -> None:
         """Bind active interactive sessions in this manager to a terminal identity."""
