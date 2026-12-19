@@ -98,6 +98,61 @@ def test_image_caption_uses_attachment_size_and_keeps_custom_titles() -> None:
     assert ascii_caption.plain.strip() == f"[img] Sunrise . JPEG . 1.5 KB . {uri}"
 
 
+@pytest.mark.parametrize(
+    "target",
+    [
+        "https://[broken",
+        "https://example.org:123456",
+        "https://example.org@other.invalid/",
+        "javascript:alert(1)",
+        "file://remote.invalid/share",
+        "file:////remote.invalid/share",
+        "//remote.invalid/share",
+        "%2F%2Fremote.invalid/share",
+        "#heading",
+        "?query",
+    ],
+)
+def test_transcript_does_not_publish_unsafe_link_destinations(target: str) -> None:
+    rendered = _render_markdown_prose_text(f"[label]({target})", cols=100, no_color=False)
+    assert "label" in rendered.plain
+    assert "\x1b]8;" not in render_text_ansi16(rendered)
+    plugin = render_trusted_markup_ansi16(f"[link={target}]label[/link]")
+    assert "\x1b]8;" not in render_text_ansi16(plugin)
+    image = ImageBlockItem(item_id="i", turn_id="t", data=b"image", uri=target)
+    assert "\x1b]8;" not in render_text_ansi16(render_item_parts(image, cols=80)[0].text)
+
+
+def test_relative_markdown_targets_link_to_local_files(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    rendered = _render_markdown_prose_text(
+        "[notes](README.md) [plot][p] ![thumbnail](out/figure%201.png)\n\n[p]: ../plot.svg#chart",
+        cols=100,
+        no_color=False,
+    )
+    ansi = render_text_ansi16(rendered)
+    assert f";{(tmp_path / 'README.md').as_uri()}\x1b\\" in ansi
+    assert f";{(tmp_path.parent / 'plot.svg').as_uri()}#chart\x1b\\" in ansi
+    assert f";{(tmp_path / 'out/figure 1.png').as_uri()}\x1b\\" in ansi
+
+
+def test_local_image_caption_links_even_when_path_is_clipped(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    image = tmp_path / "preview #1.png"
+    image.write_bytes(_sample_png_bytes())
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    reducer.begin_turn("preview")
+    reducer.finalize_prose("![Chart](preview%20%231.png)")
+    [item] = [i for i in store.all_items() if isinstance(i, ImageBlockItem)]
+    caption = render_item_parts(item, cols=24, no_color=True)[0].text
+    assert "Chart" in caption.plain
+    assert image.as_uri() not in caption.plain
+    ansi = render_text_ansi16(caption, no_color=True)
+    assert f";{image.as_uri()}\x1b\\Chart" in ansi
+    assert f";{image.as_uri()}\x1b\\PNG" in ansi
+
+
 @pytest.mark.asyncio
 async def test_markdown_links_images_and_formatting_render_in_stream_and_workbench() -> None:
     """Markdown links `[label](url)` and images `![alt](url)` must emit OSC-8 links, not raw syntax."""

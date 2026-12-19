@@ -145,6 +145,7 @@ class ModelOverlayConnection(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     base_url: str | None = None
+    isolate_origin_headers: bool | None = None
     auth: Literal["none", "env", "secret_ref"] | None = None
     api_key_env: str | None = None
     secret_ref: str | None = None
@@ -786,6 +787,7 @@ def _load_overlay_file(
         manifest=manifest,
         manifest_path=path,
         secret_entry=secret_entry,
+        isolate_origin_headers=bool(manifest.connection.isolate_origin_headers),
     )
 
 
@@ -1048,6 +1050,11 @@ _EPHEMERAL_MODEL_OVERLAYS: dict[str, LoadedModelOverlay] = {}
 def register_ephemeral_model_overlay(overlay: LoadedModelOverlay) -> None:
     """Register an in-memory runtime overlay (e.g. for `fast-agent --local`)."""
     _EPHEMERAL_MODEL_OVERLAYS[overlay.name] = overlay
+
+
+def is_ephemeral_model_overlay(name: str) -> bool:
+    """Whether this alias resolves only within the current process."""
+    return name in _EPHEMERAL_MODEL_OVERLAYS
 
 
 def clear_ephemeral_model_overlays() -> None:

@@ -64,9 +64,10 @@
 | `gemini3.1flashlite` | `google` | Text, Vision, Document, Audio, Video | `json` (schema) | effort: `minimal`, `low`, `medium`, `high`<br>Example: `gemini3.1flashlite?reasoning=medium` | — | — |
 | `gemini35` | `google` | Text, Vision, Document, Audio, Video | `json` (schema) | effort: `minimal`, `low`, `medium`, `high`<br>Example: `gemini35?reasoning=medium` | — | — |
 | `gemini37` | `google` | Text, Vision, Document, Audio, Video | `json` (schema) | effort: `low`, `medium`, `high`<br>Example: `gemini37?reasoning=medium` | — | — |
+| `gemini38` | `google` | Text, Vision, Document, Audio, Video | `json` (schema) | effort: `low`, `medium`, `high`<br>Example: `gemini38?reasoning=medium` | — | — |
 | `gemini3` | `google` | Text, Vision, Document, Audio, Video | `json` (schema) | effort: `minimal`, `low`, `medium`, `high`<br>Example: `gemini3?reasoning=medium` | — | — |
 | `gemini3flash` | `google` | Text, Vision, Document, Audio, Video | `json` (schema) | effort: `minimal`, `low`, `medium`, `high`<br>Example: `gemini3flash?reasoning=medium` | — | — |
-| `gemini` | `google` | Text, Vision, Document, Audio, Video | `json` (schema) | effort: `low`, `medium`, `high`<br>Example: `gemini?reasoning=medium` | — | — |
+| `gemini` | `google` | Text, Vision, Document, Audio, Video | `json` (schema) | effort: `minimal`, `low`, `medium`, `high`, `xhigh`<br>Example: `gemini?reasoning=high` | — | — |
 | `hydrogen` | `google` | Text, Vision, Document, Audio, Video | `json` (schema) | effort: `low`, `medium`, `high`, `xhigh`<br>Example: `hydrogen?reasoning=high` | — | — |
 | `neon` | `google` | Text, Vision, Document, Audio, Video | `json` (schema) | effort: `low`, `medium`, `high`, `xhigh`<br>Example: `neon?reasoning=high` | — | — |
 | `moonshotai/kimi-k2-instruct-0905` | `groq` | Text | `json` (schema) | — | — | — |
@@ -106,6 +107,8 @@
 | `kimi25` | `hf` | Text, Vision | `json` (schema) | toggle: `on`, `off`<br>Example: `kimi25?reasoning=off` | — | — |
 | `kimi26` | `hf` | Text, Vision | `json` (schema) | toggle: `on`, `off`<br>Example: `kimi26?reasoning=off` | — | — |
 | `kimi` | `hf` | Text, Vision | `json` (schema) | effort: `low`, `high`, `max`<br>Example: `kimi?reasoning=max` | — | — |
+| `meta-models/muse-glimmer-1.5-30b-nvfp4` | `hf` | Text, Vision, Video | — | effort: `low`, `medium`, `high`, `xhigh`<br>Example: `meta-models/muse-glimmer-1.5-30b-nvfp4?reasoning=xhigh` | — | — |
+| `meta-models/muse-glimmer-1.5-30b` | `hf` | Text, Vision, Video | — | effort: `low`, `medium`, `high`, `xhigh`<br>Example: `meta-models/muse-glimmer-1.5-30b?reasoning=xhigh` | — | — |
 | `minimax2.5` | `hf` | Text | `json` (schema) | — | — | — |
 | `moonshotai/kimi-k2.7-code` | `hf` | Text, Vision | `json` (schema) | — | — | — |
 | `qwen/qwen4-35b-a3b-fp8` | `hf` | Text, Vision, Video | `json` (object) | effort: `low`, `high`, `xhigh`, `off`<br>Example: `qwen/qwen4-35b-a3b-fp8?reasoning=high` | — | — |

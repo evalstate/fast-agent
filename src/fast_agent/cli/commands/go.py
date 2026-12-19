@@ -834,6 +834,24 @@ def go(
         "--trajectory-output",
         help="Write a self-contained ATIF trajectory JSON document.",
     ),
+    atif2_output: Path | None = typer.Option(
+        None,
+        "--atif2-output",
+        "--atif2",
+        metavar="PATH.atif.jsonl",
+        help=(
+            "Capture ATIF v2 and retain the PATH.atif-e.jsonl event journal. "
+            "Both files must be new and may contain sensitive prompts and tool data."
+        ),
+    ),
+    atif2_tool_errors: bool = typer.Option(
+        False,
+        "--atif2-tool-errors",
+        help=(
+            "Include failed tools' returned output in both --atif2 files. "
+            "May contain sensitive exception text."
+        ),
+    ),
     trajectory_format: str = typer.Option(
         "atif",
         "--trajectory-format",
@@ -856,6 +874,12 @@ def go(
     no_shell: bool = CommonAgentOptions.no_shell(),
     subagents: bool | None = CommonAgentOptions.subagents(),
     subagent_model: str | None = CommonAgentOptions.subagent_model(),
+    herdr: bool | None = typer.Option(
+        None,
+        "--herdr/--no-herdr",
+        help="Enable or disable native Herdr coordination tools.",
+    ),
+    herdr_worker_parent: str | None = typer.Option(None, "--herdr-worker-parent", hidden=True),
     image_gen: bool | None = CommonAgentOptions.image_gen(),
     image_gen_model: str | None = CommonAgentOptions.image_gen_model(),
     ptc: bool | None = CommonAgentOptions.ptc(),
@@ -892,6 +916,11 @@ def go(
         )
         raise typer.Exit(1)
 
+    if herdr_worker_parent is not None:
+        herdr_worker_parent = herdr_worker_parent.strip()
+        if not herdr_worker_parent:
+            raise typer.BadParameter("Cannot be empty.", param_hint="--herdr-worker-parent")
+
     validate_isolated_conflicts(
         isolated=isolated,
         one_shot=message is not None or prompt_file is not None,
@@ -906,6 +935,8 @@ def go(
             "--skills-dir": skills_dir is not None,
             "--subagents": subagents is True,
             "--subagent-model": subagent_model is not None,
+            "--herdr": herdr is True,
+            "--herdr-worker-parent": herdr_worker_parent is not None,
             "--image-gen": image_gen is True,
             "--image-gen-model": image_gen_model is not None,
             "--resume": resume is not None,
@@ -959,6 +990,32 @@ def go(
         no_home=no_home,
     )
     effective_home = resolved_home
+
+    if atif2_tool_errors and atif2_output is None:
+        raise typer.BadParameter("Requires --atif2-output.", param_hint="--atif2-tool-errors")
+    if atif2_output is not None:
+        from fast_agent.cli.runtime.output_paths import preflight_atif2
+
+        try:
+            atif2_output = preflight_atif2(
+                atif2_output,
+                trajectory=trajectory_output,
+                results=results,
+                model=model,
+                target_agent=agent,
+                inputs=[
+                    config_path,
+                    instruction,
+                    prompt_file,
+                    json_schema,
+                    pack_registry,
+                    *(attach or ()),
+                    *(agent_cards or ()),
+                    *(card_tools or ()),
+                ],
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise typer.BadParameter(str(exc), param_hint="--atif2-output") from exc
 
     if pack:
         from fast_agent.cards import service as card_service
@@ -1076,6 +1133,8 @@ def go(
         structured_tool_policy=structured_tool_policy,
         result_file=results,
         trajectory_output=trajectory_output,
+        atif2_output=atif2_output,
+        atif2_tool_errors=atif2_tool_errors,
         trajectory_format="atif",
         resume=resume,
         npx=npx,
@@ -1092,6 +1151,8 @@ def go(
         no_shell=no_shell,
         subagents=subagents,
         subagent_model=subagent_model,
+        herdr=herdr,
+        herdr_worker_parent=herdr_worker_parent,
         image_gen=image_gen,
         image_gen_model=image_gen_model,
         ptc=ptc,
@@ -1126,9 +1187,11 @@ def go(
 
         queue_startup_notice(update_notice)
 
+    from fast_agent.trace import TraceError
+
     try:
         run_request(request)
-    except (AgentConfigError, EnvironmentStartupError) as exc:
+    except (AgentConfigError, EnvironmentStartupError, TraceError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
     finally:

@@ -257,6 +257,7 @@ class HuggingFaceLLM(OpenAICompatibleLLM):
                     "omitted": retry_report.omitted,
                 },
             )
+            self._record_provider_retry(error)
             return await super()._run_openai_completion_request(retry)
 
     def _provider_base_url(self) -> str:

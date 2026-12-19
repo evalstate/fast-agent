@@ -371,16 +371,17 @@ class GoogleConverter:
     ) -> dict[str, Any]:
         config_args: dict[str, Any] = {}
         model = strip_casefold(request_params.model or "")
-        uses_thinking_levels = "gemini-3" in model or "gemini-4" in model
+        high_by_default = any(
+            name in model for name in ("gemini-helium", "gemini-4-hydrogen", "gemini-4-neon")
+        )
+        uses_thinking_levels = high_by_default or "gemini-3" in model or "gemini-4" in model
         config_args.update(self._google_sampling_config_args(request_params, uses_thinking_levels))
         config_args.update(self._google_base_config_args(request_params))
 
         thinking_config = self._google_thinking_config(
             uses_thinking_levels=uses_thinking_levels,
             default_thinking_level=(
-                types.ThinkingLevel.HIGH
-                if "gemini-4-hydrogen" in model or "gemini-4-neon" in model
-                else types.ThinkingLevel.MEDIUM
+                types.ThinkingLevel.HIGH if high_by_default else types.ThinkingLevel.MEDIUM
             ),
             thinking_budget=thinking_budget,
             thinking_level=thinking_level,
@@ -400,7 +401,7 @@ class GoogleConverter:
     def _google_sampling_config_args(
         self, request_params: RequestParams, uses_thinking_levels: bool
     ) -> dict[str, Any]:
-        # Gemini 3/4 use fixed sampling; Gemini 4 ignores custom values.
+        # Models with named thinking levels use fixed sampling.
         if uses_thinking_levels:
             return {}
 

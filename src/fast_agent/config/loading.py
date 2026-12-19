@@ -782,6 +782,7 @@ def apply_isolation(settings: Settings) -> None:
     settings.otel = None
     settings.skills.directories = []
     settings.plugins.enabled = []
+    settings._herdr_override = False
     settings.discovery.tools_enabled = False
     settings.commands = None
     settings._plugin_post_user_turn = ()

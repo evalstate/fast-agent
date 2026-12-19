@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from fast_agent.config import get_settings
 from fast_agent.constants import DEFAULT_HOME_DIR, FAST_AGENT_RUNTIME_HOME
+from fast_agent.core.exceptions import ModelConfigError
 from fast_agent.llm.model_database import ModelDatabase
 from fast_agent.llm.model_overlays import load_model_overlay_registry
 from fast_agent.llm.model_selection import CatalogModelEntry, ModelSelectionCatalog
@@ -23,6 +24,8 @@ from fast_agent.utils.text import strip_str_to_none
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from fast_agent.llm.model_overlays import LoadedModelOverlay
 
 ModelSource = Literal["curated", "all"]
 ModelAvailability = Literal["active", "attention", "inactive"]
@@ -119,9 +122,17 @@ class ModelCapabilities:
 
 
 @dataclass(frozen=True)
+class OverlayPickerAccess:
+    inherited_provider: Provider | None = None
+    credential_label: str | None = None
+    disabled_reason: str | None = None
+
+
+@dataclass(frozen=True)
 class ModelPickerSnapshot:
     providers: tuple[ProviderOption, ...]
     config_payload: dict[str, Any]
+    overlay_access: dict[str, OverlayPickerAccess] = field(default_factory=dict)
 
 
 def _google_vertex_is_active(config_payload: dict[str, Any]) -> bool:
@@ -380,17 +391,22 @@ def build_snapshot(
     start_path: Path | None = None,
     copilot_authenticated: bool = False,
     defer_oauth: bool = False,
+    defer_adc: bool = False,
 ) -> ModelPickerSnapshot:
     if config_payload is None:
         settings = get_settings(str(config_path) if config_path else None)
         config_payload = settings.model_dump()
 
     credential_by_provider = {
-        provider: provider_credential_summary(
-            provider,
-            config_payload,
-            copilot_authenticated=copilot_authenticated,
-            defer_oauth=defer_oauth,
+        provider: (
+            ProviderCredentialSummary(False)
+            if defer_adc and provider == Provider.ANTHROPIC_VERTEX
+            else provider_credential_summary(
+                provider,
+                config_payload,
+                copilot_authenticated=copilot_authenticated,
+                defer_oauth=defer_oauth,
+            )
         )
         for provider in PICKER_PROVIDER_ORDER
     }
@@ -399,9 +415,9 @@ def build_snapshot(
     }
     # Keep catalog-configured providers (env/config) even if they are not in the
     # picker order helper path above.
-    # The catalog fallback reads OAuth stores too, including refreshes. The
-    # startup picker checks these after painting, not a second time here.
-    if not defer_oauth:
+    # The catalog fallback can refresh OAuth credentials or discover ADC via
+    # the cloud metadata service, so don't use it for deferred checks.
+    if not defer_oauth and not defer_adc:
         active_providers.update(ModelSelectionCatalog.configured_providers(config_payload))
 
     providers: list[ProviderOption] = []
@@ -466,7 +482,9 @@ def build_snapshot(
                 display_name=("Generic (ollama)" if provider == Provider.GENERIC else None),
                 disabled_reason=(
                     anthropic_vertex_ready(config_payload)[1]
-                    if provider == Provider.ANTHROPIC_VERTEX and provider not in active_providers
+                    if provider == Provider.ANTHROPIC_VERTEX
+                    and provider not in active_providers
+                    and not defer_adc
                     else None
                 ),
                 credential_label=summary.label if provider in active_providers else None,
@@ -485,7 +503,30 @@ def build_snapshot(
     provider_rows.sort(key=_provider_picker_sort_key)
     providers = [*overlay_groups, *provider_rows]
 
-    return ModelPickerSnapshot(providers=tuple(providers), config_payload=config_payload)
+    return ModelPickerSnapshot(
+        providers=tuple(providers),
+        config_payload=config_payload,
+        overlay_access={
+            overlay.name: _overlay_picker_access(overlay) for overlay in overlay_registry.overlays
+        },
+    )
+
+
+def _overlay_picker_access(overlay: LoadedModelOverlay) -> OverlayPickerAccess:
+    auth = overlay.manifest.connection.auth_mode()
+    if auth is None and overlay.override_api_key is None:
+        return OverlayPickerAccess(inherited_provider=overlay.provider)
+    try:
+        overlay.resolved_api_key()
+    except ModelConfigError as exc:
+        return OverlayPickerAccess(disabled_reason=str(exc))
+    return OverlayPickerAccess(
+        credential_label={
+            "none": "no auth",
+            "env": "env",
+            "secret_ref": "secret",
+        }.get(auth, "token")
+    )
 
 
 def _provider_picker_sort_key(option: ProviderOption) -> tuple[bool, bool]:
@@ -709,6 +750,9 @@ def model_identity(model_spec: str) -> tuple[Provider, str] | None:
 def _static_provider_models(provider: Provider) -> list[str]:
     models: list[str] = []
     for model in ModelDatabase.list_models():
+        # Keep Hydrogen addressable by ID without reintroducing it in the All picker.
+        if provider == Provider.GOOGLE and model == "gemini-4-hydrogen":
+            continue
         default_provider = ModelDatabase.get_default_provider(model)
         if provider == Provider.ANTHROPIC_VERTEX:
             if default_provider != Provider.ANTHROPIC:

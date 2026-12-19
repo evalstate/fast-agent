@@ -145,7 +145,7 @@ def _make_snapshot(
                 curated_entries=(
                     CatalogModelEntry(
                         alias="copilot-sonnet",
-                        model="copilot.claude-sonnet-4-5",
+                        model="copilot.claude-sonnet-5",
                         current=True,
                         description="Copilot Claude Sonnet",
                     ),
@@ -382,7 +382,7 @@ def test_apply_copilot_status_updates_without_blocking() -> None:
     res_after = controller.selected_result()
     assert res_after is not None
     assert res_after.activation_action is None
-    assert res_after.resolved_model == "copilot.claude-sonnet-4-5"
+    assert res_after.resolved_model == "copilot.claude-sonnet-5"
 
 
 def test_inline_custom_model_sub_mode() -> None:
@@ -545,7 +545,9 @@ def test_run_live_model_selection_activation_loop() -> None:
             step = sheet.handle(KeyEvent("enter"))
             assert step is not None and step.done
             return step.result
-        # Second pass: re-opened on copilot tab, now authenticated -> resolves concrete model!
+        # Signing in moves focus but is not itself a switch.
+        assert sheet.controller.current_model_spec is None
+        assert not sheet.controller.selected_row().is_current
         assert sheet.controller.active_tab.key == "copilot"
         assert sheet.controller.active_tab.glyph == "●"
         step = sheet.handle(KeyEvent("enter"))
@@ -562,7 +564,7 @@ def test_run_live_model_selection_activation_loop() -> None:
     )
     assert activated_providers == [Provider.COPILOT]
     assert opens == 2
-    assert resolved == "copilot.claude-sonnet-4-5"
+    assert resolved == "copilot.claude-sonnet-5"
 
 
 def test_layout_frame_responsive_widths_and_invariants() -> None:
@@ -706,7 +708,7 @@ def test_copilot_preflight_carry_over_and_query_preservation() -> None:
     )
     assert preflight_calls == 1
     assert opens == 1
-    assert resolved == "copilot.claude-sonnet-4-5"
+    assert resolved == "copilot.claude-sonnet-5"
 
 
 def test_llamacpp_probe_generation_ignores_stale_probe() -> None:

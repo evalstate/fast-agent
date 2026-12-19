@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 import anyio
 from mcp.client import CacheConfig, CacheMode, Client, Transport
+from mcp.client.extension import advertise
 from mcp.shared.exceptions import MCPError
 from mcp.shared.inbound import MCP_NAME_HEADER, encode_header_value, find_invalid_x_mcp_header
 from mcp_types import (
@@ -32,6 +33,7 @@ from mcp_types import (
 )
 from mcp_types.version import LATEST_MODERN_VERSION, MODERN_PROTOCOL_VERSIONS
 
+import fast_agent.trace as trace
 from fast_agent.core.exceptions import ServerSessionTerminatedError
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.mcp.definition_tags import META_STALE_KEY, is_stale_result
@@ -49,6 +51,7 @@ from fast_agent.mcp.events_extension import (
 )
 from fast_agent.mcp.events_stream import EventStream, EventStreamRouter
 from fast_agent.mcp.skills_extension import (
+    SKILLS_EXTENSION,
     GetSkillRequest,
     GetSkillRequestParams,
     GetSkillResult,
@@ -290,13 +293,16 @@ class MCPClientConnection:
             message_handler=callbacks.message_handler,
             client_info=callbacks.client_info,
             cache=CacheConfig() if cache else None,
-            extensions=[self._event_streams, self._tasks_extension],
+            extensions=[self._event_streams, self._tasks_extension, advertise(SKILLS_EXTENSION)],
             event_streams=self._event_streams,
             tasks_extension=self._tasks_extension,
         )
 
     async def __aenter__(self) -> MCPClientConnection:
-        await self.client.__aenter__()
+        # The SDK receive loop may outlive the action that opened this
+        # connection. Legacy sampling RPCs do not identify a parent action.
+        with trace.background():
+            await self.client.__aenter__()
         return self
 
     async def __aexit__(

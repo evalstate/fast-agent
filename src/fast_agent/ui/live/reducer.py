@@ -16,10 +16,11 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
 
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.integrations.herdr_lifecycle import report_queued_input
+from fast_agent.io.path_uri import file_uri_to_path
 from fast_agent.mcp.background_wake import (
     is_mcp_wake_message,
 )
@@ -70,6 +71,7 @@ from fast_agent.ui.live.styles import (
     sanitize_display_text,
     sanitize_rich_text_ansi16,
 )
+from fast_agent.utils.links import normalize_link_target, parse_link_uri
 
 if TYPE_CHECKING:
     from rich.text import Text
@@ -1308,10 +1310,10 @@ class ActivityReducer:
         def _replace(match: re.Match[str]) -> str:
             alt = match.group(1).strip()
             raw_target = match.group(2).strip()
-            clean_target = raw_target
-            if clean_target.startswith("sandbox:"):
-                clean_target = clean_target[len("sandbox:") :]
-            parsed = urlparse(clean_target)
+            clean_target = normalize_link_target(raw_target)
+            parsed = parse_link_uri(clean_target)
+            if parsed is None:
+                return match.group(0)
             if parsed.scheme in ("http", "https"):
                 try:
                     from fast_agent.config import get_settings
@@ -1337,14 +1339,9 @@ class ActivityReducer:
                     )
                 return f"![{alt}]({clean_target})" if clean_target != raw_target else match.group(0)
 
-            local_path: Path | None = None
             if parsed.scheme == "file":
-                local_path = Path(unquote(parsed.path))
-            elif not parsed.scheme:
-                local_path = Path(clean_target).expanduser()
-            if local_path is not None:
                 try:
-                    resolved = local_path.resolve()
+                    resolved = file_uri_to_path(urlparse(clean_target)).resolve()
                     if resolved.is_file() and resolved.stat().st_size <= 25 * 1024 * 1024:
                         mime = mimetypes.guess_type(resolved.as_posix())[0] or ""
                         if mime.startswith("image/"):
@@ -1352,16 +1349,17 @@ class ActivityReducer:
                                 resolved.read_bytes(),
                                 mime,
                                 label=resolved.name,
-                                uri=resolved.as_posix(),
+                                uri=clean_target,
                                 caption=alt,
                                 agent_name=agent_name,
                             )
-                            file_uri = resolved.as_uri()
                             link_label = alt or resolved.name
-                            return f"[{link_label}]({file_uri})"
-                except OSError:
+                            return f"[{link_label}]({clean_target})"
+                except (OSError, ValueError):
                     pass
-            return f"![{alt}]({clean_target})" if clean_target != raw_target else match.group(0)
+            if raw_target.startswith("sandbox:"):
+                return f"![{alt}]({raw_target.removeprefix('sandbox:')})"
+            return match.group(0)
 
         return _MARKDOWN_IMAGE_RE.sub(_replace, markdown_text)
 

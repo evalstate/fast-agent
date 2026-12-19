@@ -12,6 +12,7 @@ from fast_agent.core.logging.json_serializer import snapshot_json_value
 from fast_agent.event_progress import ProgressAction
 from fast_agent.llm.provider.openai.compaction_replay import capture_compaction_replay
 from fast_agent.llm.provider.openai.reasoning_replay import capture_reasoning_replay
+from fast_agent.llm.provider.openai.responses_events import is_responses_terminal_event
 from fast_agent.llm.provider.openai.tool_event_helpers import (
     first_nonempty_string,
     item_type_is_responses_function_tool_call,
@@ -58,6 +59,8 @@ class ResponsesOutputMixin:
             *,
             requested_service_tier: Literal["fast", "flex", "ultrafast"] | None = None,
         ) -> None: ...
+
+        def _observe_stream_usage(self, turn: TurnUsage, *, partial: bool = False) -> None: ...
 
         def _normalize_tool_ids(self, tool_use_id: str | None) -> tuple[str, str]: ...
 
@@ -249,6 +252,22 @@ class ResponsesOutputMixin:
         message_phase = phases[0] if len(unique_phases) == 1 else None
         return blocks, message_phase
 
+    def _observe_responses_stream_event_usage(self, event: Any, model: str) -> None:
+        response = getattr(event, "response", None)
+        usage = getattr(response, "usage", None)
+        if usage is None:
+            return
+        event_type = getattr(event, "type", None)
+        self._record_usage(
+            usage,
+            model,
+            service_tier=getattr(response, "service_tier", None),
+            stream_receipt=True,
+            partial=not (
+                is_responses_terminal_event(event_type) or event_type == "response.failed"
+            ),
+        )
+
     def _record_usage(
         self,
         usage: ResponseUsage,
@@ -256,6 +275,8 @@ class ResponsesOutputMixin:
         *,
         requested_service_tier: Literal["fast", "flex", "ultrafast"] | None = None,
         service_tier: str | None = None,
+        stream_receipt: bool = False,
+        partial: bool = False,
     ) -> None:
         try:
             provider_value = getattr(self, "provider", Provider.RESPONSES)
@@ -268,10 +289,13 @@ class ResponsesOutputMixin:
                 model=model_name,
             )
             turn_usage.service_tier = service_tier
-            self._finalize_turn_usage(
-                turn_usage,
-                requested_service_tier=requested_service_tier,
-            )
+            if stream_receipt:
+                self._observe_stream_usage(turn_usage, partial=partial)
+            else:
+                self._finalize_turn_usage(
+                    turn_usage,
+                    requested_service_tier=requested_service_tier,
+                )
         except Exception as e:
             self.logger.warning(f"Failed to track Responses usage: {e}")
 

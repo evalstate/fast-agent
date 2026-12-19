@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 from pathlib import Path
@@ -45,7 +46,7 @@ from fast_agent.llm.provider.openai.llm_huggingface import HuggingFaceLLM
 from fast_agent.llm.provider_types import Provider
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import AsyncIterator, Iterator
 
 
 @pytest.fixture(autouse=True)
@@ -307,6 +308,56 @@ async def test_discover_hf_vllm_endpoint_builds_custom_inkling_overlay(
     assert request["model"] == "thinkingmachines/Inkling-2-Mini"
     assert request["reasoning_effort"] == "medium"
     assert "max_tokens" not in request
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("url", "wire_id", "root", "engine"),
+    [
+        (
+            "https://example.endpoints.huggingface.cloud",
+            "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+            "/repository",
+            "vllm",
+        ),
+        ("http://localhost:8000", "local-alias", "meta-models/Muse-Glimmer-1.5-30B", "vllm"),
+        ("http://localhost:8080", "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", None, "llamacpp"),
+    ],
+)
+async def test_glimmer_15_discovery_keeps_wire_id_and_live_limits(
+    url: str, wire_id: str, root: str | None, engine: str
+) -> None:
+    if engine == "vllm":
+        transport = _vllm_transport(wire_id, max_model_len=65_536, root=root)
+    else:
+        transport, _ = _mock_transport(
+            {
+                "/v1/models": (200, {"data": [{"id": wire_id, "owned_by": engine}]}),
+                "/props": (200, {"default_generation_settings": {"n_ctx": 65_536}}),
+            }
+        )
+    catalog = await discover_model_url_catalog(url, model_auth="Bearer test", transport=transport)
+    discovered = await interrogate_model_url_model(
+        catalog=catalog, model_id=wire_id, transport=transport
+    )
+    assert discovered.server_kind == engine
+    overlay = build_ephemeral_model_url_overlay(discovered=discovered, catalog=catalog)
+    register_ephemeral_model_overlay(overlay)
+    resolved = ModelFactory.resolve_model_spec(f"{overlay.name}?reasoning=high")
+    assert resolved.context_window == 65_536
+    assert resolved.max_output_tokens == 65_536
+    assert resolved.resolve_ptc_enabled() is False
+    llm = ModelFactory.create_factory_for_resolved_model(resolved)(
+        agent=LlmAgent(AgentConfig(name="glimmer-discovery")),
+        context=Context(config=Settings()),
+    )
+    assert isinstance(llm, (GenericLLM, HuggingFaceLLM))
+    request = llm._prepare_api_request(
+        [{"role": "user", "content": "hello"}], None, llm.default_request_params
+    )
+    assert request["model"] == wire_id
+    assert request["extra_body"]["chat_template_kwargs"] == {"reasoning_effort": "high"}
+    assert "reasoning_effort" not in request
 
 
 @pytest.mark.asyncio
@@ -784,6 +835,62 @@ def test_model_url_rejects_control_chars_in_tokens_without_leaking_secret(
     with pytest.raises(ModelUrlDiscoveryError) as exc_info:
         resolve_model_url_auth("https://demo.endpoints.huggingface.cloud")
     assert "tok_secret_value" not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/models", "/props"])
+async def test_probe_stops_reading_oversized_chunked_response(path: str) -> None:
+    class Oversized(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            chunk = b" " * (1024 * 1024)
+            for _ in range(3):
+                yield chunk
+            pytest.fail("read beyond the response budget")
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    stream = Oversized()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == path:
+            return httpx.Response(200, stream=stream)
+        return httpx.Response(200, json={"data": [{"id": "test-model"}]})
+
+    discover = discover_model_url_catalog(
+        "http://localhost:8000",
+        allow_implicit_auth=False,
+        transport=httpx.MockTransport(respond),
+    )
+    if path == "/v1/models":
+        with pytest.raises(ModelUrlDiscoveryError, match="exceeds"):
+            await discover
+    else:
+        # An oversized optional /props response must not discard a valid catalog.
+        catalog = await discover
+        assert catalog.models[0].model_id == "test-model"
+    assert stream.closed
+
+
+@pytest.mark.asyncio
+async def test_probe_deadline_includes_follow_up_requests() -> None:
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "test-model"}]})
+        assert request.url.path == "/props"
+        await asyncio.Event().wait()
+        return httpx.Response(500)
+
+    async with asyncio.timeout(1):
+        with pytest.raises(ModelUrlDiscoveryError, match="timed out"):
+            await discover_model_url_catalog(
+                "http://localhost:8000",
+                timeout_seconds=0.05,
+                allow_implicit_auth=False,
+                transport=httpx.MockTransport(respond),
+            )
 
 
 @pytest.mark.asyncio

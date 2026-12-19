@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Literal
 
 from rich.cells import cell_len
 from rich.console import Console
+from rich.style import Style
 from rich.text import Text
 
 from fast_agent.ui.context_usage_display import resolve_context_severity
@@ -373,8 +374,6 @@ from fast_agent.utils.count_display import format_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
-
-    from rich.style import Style
 
     from fast_agent.ui.live.keymap_spec import InspectorTab
     from fast_agent.ui.live.model import RequestInferenceMetrics
@@ -1088,7 +1087,7 @@ def render_image_caption(
     target = _normalize_link_target(item.uri) if item.uri else ""
     link = make_link_style(target, no_color=no_color) if target else None
     accent = resolve_style("role.peer", no_color=no_color)
-    cap = Text()
+    cap = Text(style=Style(link=link.link) if link else "")
     cap.append("[img] " if ascii_mode else "▣ ", style=accent)
     cap.append(title or "Image", style=link or resolve_style("strong", no_color=no_color))
     cap.append(sep, style=muted)

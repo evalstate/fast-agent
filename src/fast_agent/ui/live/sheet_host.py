@@ -601,7 +601,11 @@ def _render_tabs_strip(
     widths: list[int] = []
     for idx, tab in enumerate(tabs):
         tok = Text()
-        if idx == active_idx:
+        if tab.label_slot and not no_color:
+            tok.append(tab.label, style=resolve_style(tab.label_slot))
+            if idx == active_idx:
+                tok.stylize("bold underline")
+        elif idx == active_idx:
             tok.append(f"[{tab.label}]" if no_color else tab.label, style=active_s)
         else:
             tok.append(tab.label, style=muted_s)
@@ -731,6 +735,8 @@ def _layout_list_body(
             h = len(_wrap_row_lines(r, prov_meta_col))
         else:
             h = 1
+        if r.section and height > 1:
+            h += 1
         row_heights[idx] = h
         return h
 
@@ -782,7 +788,9 @@ def _layout_list_body(
 
     # When the whole list fits twice, spend the spare lines on taller tap targets.
     roomy = (
-        frame.compact_controls and total * 2 <= height and not any(r.wrap_meta for r in frame.rows)
+        frame.compact_controls
+        and total * 2 <= height
+        and not any(r.wrap_meta or r.section for r in frame.rows)
     )
 
     def append_row(line: Text, index: int) -> None:
@@ -796,6 +804,10 @@ def _layout_list_body(
     for abs_idx in range(lo, hi + 1):
         r = frame.rows[abs_idx]
         is_sel = abs_idx == sel
+        if r.section and list_budget > 1:
+            heading = Text(f"  {r.section}", style=muted_s)
+            heading.truncate(width)
+            body_lines.append((heading, False))
         if r.wrap_meta and r.meta and not is_sel:
             wrapped_meta = _wrap_row_lines(r, meta_col)
             st_slot = r.meta_slot if r.meta_slot != "muted" else r.state_slot
@@ -1007,7 +1019,9 @@ def layout_frame(
         tab = frame.tabs[frame.active_tab]
         label = f"{tab.label} {tab.badge}".strip()
         prev = "<" if g.rail == "|" else "←"
-        controls = [("left", f"{prev} prev"), ("", label), ("right", f"next {g.arrow_right}")]
+        # In editable filters, arrow keys belong to the caret, not the tab strip.
+        back, forward = ("shift_tab", "tab") if frame.query_caret is not None else ("left", "right")
+        controls = [(back, f"{prev} prev"), ("", label), (forward, f"next {g.arrow_right}")]
         tab_lines.append((_control_bar(controls, safe_cols, glyphs=g, no_color=no_color), False))
     elif frame.tabs:
         tab_line = Text("  ")
@@ -1025,7 +1039,17 @@ def layout_frame(
     if frame.query is not None:
         q_line = Text()
         q_line.append(f"  {frame.query_label}: ", style=muted_s)
-        if frame.query:
+        if frame.query and frame.query_caret is not None:
+            before, after = _caret_window(
+                frame.query[: frame.query_caret],
+                frame.query[frame.query_caret :],
+                max(1, safe_cols - q_line.cell_len - 1),
+                g,
+            )
+            q_line.append(before, style=text_s)
+            q_line.append(CARET_SENTINEL)
+            q_line.append(after, style=text_s)
+        elif frame.query:
             q_line.append(
                 _left_elide_cells(frame.query, safe_cols - q_line.cell_len - 1, g.elision),
                 style=text_s,

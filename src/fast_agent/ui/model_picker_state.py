@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode
 
+from fast_agent.core.exceptions import ModelConfigError
 from fast_agent.llm.provider_types import Provider
 from fast_agent.ui.model_picker_common import (
     GENERIC_CUSTOM_MODEL_SENTINEL,
@@ -27,6 +28,7 @@ from fast_agent.ui.model_picker_common import (
     ProviderOption,
     build_snapshot,
     find_provider,
+    has_explicit_provider_prefix,
     infer_initial_picker_provider,
     model_capabilities,
     model_identity,
@@ -42,7 +44,13 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 RECENT_TAB_KEY = "recent"
+READY_TAB_KEY = "ready"
+NOT_READY_TAB_KEY = "not-ready"
 OVERLAYS_TAB_KEY = "overlays"
+CONNECT_TAB_KEY = "connect"
+
+# A route includes its provider/profile or overlay alias, but not last-used tuning.
+type _PickerRoute = tuple[str, str, str | None]
 LOCAL_TAB_KEY = "local"
 
 LOCAL_PROVIDER_KEYS: frozenset[str] = frozenset(
@@ -145,6 +153,8 @@ class ModelPickerRow:
     disabled_reason: str | None = None
     llamacpp_model: LocalLlamaCppModel | None = None
     credential_pending: bool = False
+    recent_spec: str | None = None
+    inherited_provider: Provider | None = None
 
     @property
     def selection_key(self) -> tuple[str, str | None]:
@@ -152,6 +162,8 @@ class ModelPickerRow:
 
     @property
     def selected_value(self) -> str:
+        if self.recent_spec is not None:
+            return self.recent_spec
         if self.is_overlay and self.option.preset_token is not None:
             return self.option.preset_token
         return self.option.spec
@@ -309,6 +321,7 @@ def _build_row_haystack(row: ModelPickerRow) -> tuple[str, tuple[str, ...]]:
         row.option.label.casefold(),
         row.option.spec.casefold(),
         (row.option.preset_token or "").casefold(),
+        (row.recent_spec or "").casefold(),
         row.provider_key.casefold(),
         row.provider_label.casefold(),
         row.description.casefold(),
@@ -344,6 +357,10 @@ def _row_matches_query(row: ModelPickerRow, query: str) -> bool:
     return _haystack_matches(_build_row_haystack(row), needle, terms)
 
 
+def _plan_first(row: ModelPickerRow) -> bool:
+    return row.provider_key != Provider.CODEX_RESPONSES.config_name
+
+
 def _row_availability(
     option: ModelOption,
     *,
@@ -374,11 +391,24 @@ class ModelPickerController:
         default_model: str | None = None,
         recent_models: Sequence[str] = (),
         source: ModelSource = "curated",
+        unified: bool = False,
     ) -> None:
         if not snapshot.providers:
             raise ValueError("No providers found in model catalog.")
 
         self.snapshot = snapshot
+        self._unified = unified
+        self._overlay_names = (
+            {
+                entry.alias
+                for option in snapshot.providers
+                if option.overlay_group
+                for entry in option.curated_entries
+            }
+            if unified
+            else set()
+        )
+        self._direct_specs: dict[str, tuple[_PickerRoute, str] | None] = {}
         self._config_path = config_path
         self._start_path = start_path
         self._source: ModelSource = source
@@ -386,15 +416,30 @@ class ModelPickerController:
         self._widened_all_providers: bool = False
         self._initial_model_spec = strip_to_none(initial_model_spec)
         self._default_model = strip_to_none(default_model)
+        if unified and initial_provider and self._initial_model_spec:
+            # A chat may expose just its wire ID. Resolving that ID as a preset
+            # can silently select a different (potentially metered) provider.
+            current = self._initial_model_spec
+            base = current.partition("?")[0]
+            if (
+                initial_provider in {p.config_name for p in Provider}
+                and base not in self._overlay_names
+                and not has_explicit_provider_prefix(base)
+            ):
+                parsed = self._unified_spec(current)
+                if parsed is None or parsed[0][0] != initial_provider:
+                    self._initial_model_spec = f"{initial_provider}.{current}"
+                    if self._default_model == current:
+                        self._default_model = self._initial_model_spec
         self._identity_cache: dict[str, tuple[Provider, str] | None] = {}
         self._initial_model_identity: tuple[Provider, str] | None = (
             self._get_model_identity(self._initial_model_spec)
-            if self._initial_model_spec is not None
+            if self._initial_model_spec is not None and not unified
             else None
         )
         self._default_model_identity: tuple[Provider, str] | None = (
             self._get_model_identity(self._default_model)
-            if self._default_model is not None
+            if self._default_model is not None and not unified
             else None
         )
         self._recent_models: tuple[str, ...] = tuple(
@@ -409,6 +454,9 @@ class ModelPickerController:
         # Precomputed row, haystack, and filtered-view caches for O(1) frame().
         self._tab_rows_cache: dict[tuple[str, ModelSource], tuple[ModelPickerRow, ...]] = {}
         self._all_rows_cache: dict[ModelSource, tuple[ModelPickerRow, ...]] = {}
+        self._status_rows_cache: dict[
+            ModelSource, tuple[tuple[ModelPickerRow, ...], tuple[ModelPickerRow, ...]]
+        ] = {}
         self._row_haystacks: dict[int, tuple[str, tuple[str, ...]]] = {}
         self._visible_cache_key: tuple[str, ModelSource, str] | None = None
         self._visible_cache_rows: tuple[ModelPickerRow, ...] = ()
@@ -419,13 +467,17 @@ class ModelPickerController:
         self._cursor: int = 0
         self._pinned_model: tuple[str, str] | None = None
 
-        self._rebuild_tabs(
-            preferred_tab_key=self._resolve_initial_tab_key(
-                initial_provider=initial_provider,
-                initial_model_spec=self._initial_model_spec,
+        if unified:
+            self._rebuild_tabs()
+            self._select_unified_initial_model(initial_provider)
+        else:
+            self._rebuild_tabs(
+                preferred_tab_key=self._resolve_initial_tab_key(
+                    initial_provider=initial_provider,
+                    initial_model_spec=self._initial_model_spec,
+                )
             )
-        )
-        self._select_initial_model_cursor()
+            self._select_initial_model_cursor()
 
     @classmethod
     def from_config(
@@ -441,6 +493,7 @@ class ModelPickerController:
         copilot_authenticated: bool = False,
         defer_oauth: bool = False,
         source: ModelSource = "curated",
+        unified: bool = False,
     ) -> ModelPickerController:
         """Build a snapshot from config and return an initialized controller."""
         from pathlib import Path as _Path
@@ -462,7 +515,20 @@ class ModelPickerController:
             default_model=default_model,
             recent_models=recent_models,
             source=source,
+            unified=unified,
         )
+
+    @property
+    def config_path(self) -> Path | None:
+        return self._config_path
+
+    @property
+    def start_path(self) -> Path | None:
+        return self._start_path
+
+    @property
+    def unified(self) -> bool:
+        return self._unified
 
     @property
     def source(self) -> ModelSource:
@@ -521,41 +587,35 @@ class ModelPickerController:
         self._reconcile_cursor(preferred_spec=selected_spec)
 
     def set_query(self, query: str) -> None:
+        if self.unified and query != self._query:
+            self._cursor = 0
         self._query = query
         self._reconcile_cursor()
 
     def append_query(self, text: str) -> None:
-        if not text:
-            return
-        self._query += text
-        self._reconcile_cursor()
+        if text:
+            self.set_query(self._query + text)
 
     def backspace_query(self) -> bool:
         if not self._query:
             return False
-        self._query = self._query[:-1]
-        self._reconcile_cursor()
+        self.set_query(self._query[:-1])
         return True
 
     def delete_query_word(self) -> bool:
         if not self._query:
             return False
         trimmed = self._query.rstrip()
-        if not trimmed:
-            self._query = ""
-        else:
-            idx = len(trimmed)
-            while idx > 0 and not trimmed[idx - 1].isspace():
-                idx -= 1
-            self._query = trimmed[:idx]
-        self._reconcile_cursor()
+        idx = len(trimmed)
+        while idx > 0 and not trimmed[idx - 1].isspace():
+            idx -= 1
+        self.set_query(trimmed[:idx])
         return True
 
     def clear_query(self) -> bool:
         if not self._query:
             return False
-        self._query = ""
-        self._reconcile_cursor()
+        self.set_query("")
         return True
 
     def next_tab(self) -> ModelPickerTab:
@@ -627,17 +687,19 @@ class ModelPickerController:
     def _invalidate_row_caches(self) -> None:
         self._tab_rows_cache.clear()
         self._all_rows_cache.clear()
+        self._status_rows_cache.clear()
         self._row_haystacks.clear()
         self._visible_cache_key = None
 
     def set_llamacpp_models(self, models: Sequence[LocalLlamaCppModel]) -> None:
         """Attach discovered local llama.cpp models to the ``local`` tab."""
+        selected = self.selected_row() if self.unified else None
         self._llamacpp_models = tuple(models)
-        self._tab_rows_cache.pop((LOCAL_TAB_KEY, "curated"), None)
-        self._tab_rows_cache.pop((LOCAL_TAB_KEY, "all"), None)
-        self._all_rows_cache.clear()
-        self._visible_cache_key = None
-        self._reconcile_cursor()
+        self._invalidate_row_caches()
+        if self.unified:
+            self._restore_unified_selection(selected)
+        else:
+            self._reconcile_cursor()
 
     def apply_copilot_status(
         self,
@@ -698,21 +760,25 @@ class ModelPickerController:
         selected = self.selected_row()
         selected_spec = selected.option.spec if selected is not None else None
 
-        self.snapshot = ModelPickerSnapshot(
-            providers=tuple([*overlay_groups, *provider_rows]),
-            config_payload=self.snapshot.config_payload,
-        )
+        self.snapshot = replace(self.snapshot, providers=tuple([*overlay_groups, *provider_rows]))
         self._invalidate_row_caches()
         self._rebuild_tabs(preferred_tab_key=current_tab_key)
-        self._reconcile_cursor(preferred_spec=selected_spec)
+        if self.unified:
+            self._restore_unified_selection(selected)
+        else:
+            self._reconcile_cursor(preferred_spec=selected_spec)
 
     def selection_spec(self, row: ModelPickerRow) -> str:
         """Keep edits separate from catalog identities, filters and cursor anchors."""
         return self._selection_specs.get(row.selection_key, row.selected_value)
 
+    def set_selection_spec(self, row: ModelPickerRow, spec: str) -> None:
+        """Store an exact, already validated spec without changing the row's identity."""
+        self._selection_specs[row.selection_key] = spec
+
     def display_spec(self, row: ModelPickerRow) -> str:
         """Show the expanded spec for an unedited overlay."""
-        return self._selection_specs.get(row.selection_key, row.option.spec)
+        return self._selection_specs.get(row.selection_key, row.recent_spec or row.option.spec)
 
     def context_options(self, row: ModelPickerRow) -> ModelCapabilities | None:
         """Return capabilities only when this selection can switch context windows."""
@@ -733,7 +799,7 @@ class ModelPickerController:
         elif len(params) == len(pairs):
             # The preset itself opts in; removing the query would just re-enable it.
             params.append(("long_context", "false"))
-        self._selection_specs[row.selection_key] = f"{base}?{urlencode(params)}" if params else base
+        self.set_selection_spec(row, f"{base}?{urlencode(params)}" if params else base)
 
     def get_capabilities(self, model_spec: str) -> ModelCapabilities | None:
         """Lazily resolve and cache ``ModelCapabilities`` for ``model_spec``."""
@@ -782,7 +848,9 @@ class ModelPickerController:
         matched = tuple(
             row for row in tab_rows if _haystack_matches(self._row_haystack(row), needle, terms)
         )
-        if matched:
+        if matched or self.unified:
+            if self.unified and active_tab.key == READY_TAB_KEY:
+                matched = tuple(sorted(matched, key=_plan_first))
             self._visible_cache_key = cache_key
             self._visible_cache_rows = matched
             self._visible_cache_widened = False
@@ -808,7 +876,7 @@ class ModelPickerController:
 
     def selected_row(self) -> ModelPickerRow | None:
         rows = self.visible_rows()
-        if not rows:
+        if not rows or self._cursor < 0:
             return None
         idx = max(0, min(self._cursor, len(rows) - 1))
         return rows[idx]
@@ -822,7 +890,9 @@ class ModelPickerController:
         selected_value = self.selection_spec(row)
         if row.option.activation_action is not None:
             return ModelPickerResult(
-                provider=row.provider_key,
+                provider=row.option.activation_action.provider.config_name
+                if self.unified
+                else row.provider_key,
                 provider_available=row.provider_available,
                 selected_model=selected_value,
                 resolved_model=None,
@@ -870,6 +940,194 @@ class ModelPickerController:
             refer_to_docs=False,
         )
 
+    def _unified_spec(self, spec: str) -> tuple[_PickerRoute, str] | None:
+        """Qualify direct routes while retaining the exact tuning on recorded specs."""
+        base, _, query = spec.partition("?")
+        if base in self._overlay_names:
+            return (OVERLAYS_TAB_KEY, base, None), spec
+        if base.rsplit(":", 1)[0] in self._overlay_names:
+            return None
+        if spec not in self._direct_specs:
+            from fast_agent.llm.model_factory import ModelFactory
+
+            result = None
+            try:
+                parsed = ModelFactory.parse_model_spec(spec, presets=ModelFactory.MODEL_PRESETS)
+            except ModelConfigError:
+                pass
+            else:
+                provider = parsed.provider.config_name
+                qualified_base = f"{provider}.{parsed.model_name}"
+                if has_explicit_provider_prefix(base):
+                    qualified = spec
+                else:
+                    # An unqualified alias can carry tuning defaults as well.
+                    alias, _, _ = base.partition(":")
+                    defaults = ModelFactory.MODEL_PRESETS.get(alias, "").partition("?")[2]
+                    if defaults:
+                        explicit_keys = {key for key, _ in parse_qsl(query, keep_blank_values=True)}
+                        remaining = [
+                            pair
+                            for pair in parse_qsl(defaults, keep_blank_values=True)
+                            if pair[0] not in explicit_keys
+                        ]
+                        query = "&".join(part for part in (urlencode(remaining), query) if part)
+                    qualified = f"{qualified_base}?{query}" if query else qualified_base
+                # The factory expands presets before resolving provider prefixes.
+                candidate = qualified.partition("?")[0]
+                candidate_preset = candidate.rsplit(":", 1)[0]
+                if (
+                    candidate not in self._overlay_names
+                    and candidate_preset not in self._overlay_names
+                    and (qualified == spec or candidate_preset not in ModelFactory.MODEL_PRESETS)
+                ):
+                    route = (provider, parsed.model_name, parsed.query_overrides.profile)
+                    result = (route, qualified)
+            self._direct_specs[spec] = result
+        return self._direct_specs[spec]
+
+    def _unified_row_route(self, row: ModelPickerRow) -> _PickerRoute:
+        if row.is_overlay:
+            return OVERLAYS_TAB_KEY, row.selected_value.partition("?")[0], None
+        if model := row.llamacpp_model:
+            return LLAMACPP_PROVIDER_KEY, model.spec, model.server_url
+        parsed = self._unified_spec(row.option.spec)
+        return parsed[0] if parsed else (row.provider_key, row.option.spec, None)
+
+    def _rows_for_unified_status(
+        self,
+    ) -> tuple[tuple[ModelPickerRow, ...], tuple[ModelPickerRow, ...]]:
+        cached = self._status_rows_cache.get(self._source)
+        if cached is not None:
+            return cached
+
+        routes: dict[_PickerRoute, ModelPickerRow] = {}
+        for tab in self._tabs:
+            if tab.key in (READY_TAB_KEY, NOT_READY_TAB_KEY, CONNECT_TAB_KEY):
+                continue
+            for row in self._rows_for_tab(tab):
+                if (
+                    row.llamacpp_model is not None
+                    and row.availability != "active"
+                    or is_llamacpp_import_model(row.provider_key, row.option)
+                    or is_generic_custom_model(row.provider_key, row.option)
+                ):
+                    # Discovery and custom input are actions, not model routes.
+                    continue
+                routes.setdefault(self._unified_row_route(row), row)
+
+        recent: dict[_PickerRoute, ModelPickerRow] = {}
+        initial = self._initial_model_spec or self._default_model
+        specs = (*self._recent_models, initial) if initial else self._recent_models
+        for idx, spec in enumerate(specs):
+            if (parsed := self._unified_spec(spec)) is None:
+                continue
+            route, qualified = parsed
+            row = routes.get(route)
+            if row is None and (row := self._recorded_provider_row(route, qualified)) is not None:
+                routes[route] = row
+            if row is not None and idx < len(self._recent_models):
+                recent.setdefault(
+                    route,
+                    replace(row, is_recent=row.availability == "active", recent_spec=qualified),
+                )
+
+        ready = [row for row in recent.values() if row.is_recent]
+        available = []
+        not_ready = []
+        for route, row in routes.items():
+            if row.availability == "active":
+                if route not in recent and not row.refer_to_docs:
+                    available.append(row)
+            else:
+                not_ready.append(recent.get(route, row))
+        available.sort(key=_plan_first)
+        result = (tuple([*ready, *available]), tuple(not_ready))
+        self._status_rows_cache[self._source] = result
+        return result
+
+    def _recorded_provider_row(self, route: _PickerRoute, spec: str) -> ModelPickerRow | None:
+        provider, name, _ = route
+        option = next(
+            (
+                option
+                for option in self.snapshot.providers
+                if option.provider is not None and option.option_key == provider
+            ),
+            None,
+        )
+        if option is None or option.provider is None or name in {"__custom__", "refer-to-docs"}:
+            return None
+        activation = provider_activation_action(self.snapshot, option.provider)
+        if option.provider == Provider.XAI:
+            from fast_agent.llm.provider.openai.xai_oauth import XAI_OAUTH_ONLY_MODELS
+
+            # An API key cannot make an OAuth-only route ready. Prefer the
+            # curated row's per-model status if possible, otherwise fail closed.
+            if name in XAI_OAUTH_ONLY_MODELS and not option.oauth_ready:
+                activation = ProviderActivation(option.provider)
+        avail = provider_availability(self.snapshot, option)
+        model_opt = ModelOption(spec=spec, label=spec, activation_action=activation)
+        row_avail = _row_availability(model_opt, provider_avail=avail)
+        return ModelPickerRow(
+            option=model_opt,
+            provider_key=provider,
+            provider_label=provider_display_name(option),
+            provider_available=avail.available,
+            availability=row_avail,
+            glyph=availability_glyph(row_avail),
+            is_current=self._matches_unified_spec(route, self._initial_model_spec),
+            is_default=self._matches_unified_spec(route, self._default_model),
+            credential_label=option.credential_label,
+            disabled_reason=option.disabled_reason,
+            credential_pending=option.oauth_pending and activation is not None,
+        )
+
+    def _matches_unified_spec(self, route: _PickerRoute, spec: str | None) -> bool:
+        parsed = self._unified_spec(spec) if spec is not None else None
+        return parsed is not None and parsed[0] == route
+
+    def _select_unified_initial_model(self, initial_provider: str | None) -> None:
+        target = self._initial_model_spec or self._default_model
+        parsed = self._unified_spec(target) if target else None
+        if parsed is not None:
+            route, exact = parsed
+            for idx, tab in enumerate(self._tabs[:2]):
+                for cursor, row in enumerate(self._rows_for_tab(tab)):
+                    if self._unified_row_route(row) == route:
+                        self._active_tab_index = idx
+                        self._cursor = cursor
+                        if "?" in exact:
+                            self.set_selection_spec(row, exact)
+                        return
+        elif target is None and initial_provider:
+            self.select_tab(initial_provider)
+
+    def _restore_unified_selection(self, selected: ModelPickerRow | None) -> None:
+        """Follow the same route when a credential check changes its section."""
+        if selected is None:
+            return
+        route = self._unified_row_route(selected)
+        origin = self._active_tab_index
+        candidates = [origin]
+        if self.active_tab.key in (READY_TAB_KEY, NOT_READY_TAB_KEY):
+            candidates.append(1 - origin)
+        for idx in candidates:
+            self._active_tab_index = idx
+            for cursor, row in enumerate(self.visible_rows()):
+                if self._unified_row_route(row) == route:
+                    # Keep the option the user saw, even if the other section
+                    # didn't have (or didn't yet show) its tuned recent spec.
+                    previous = self.selection_spec(selected)
+                    if self.selection_spec(row) != previous:
+                        self.set_selection_spec(row, previous)
+                    self._cursor = cursor
+                    return
+        self._active_tab_index = origin
+        self._invalidate_visible_cache()
+        # An async update must never arm a different row for confirmation.
+        self._cursor = -1
+
     def _resolve_initial_tab_key(
         self,
         *,
@@ -888,7 +1146,18 @@ class ModelPickerController:
     def _rebuild_tabs(self, *, preferred_tab_key: str | None = None) -> None:
         tabs: list[ModelPickerTab] = []
 
-        if self._recent_models:
+        if self.unified:
+            tabs.extend(
+                (
+                    ModelPickerTab(READY_TAB_KEY, "Ready", "active", "●", synthetic=True),
+                    ModelPickerTab(
+                        NOT_READY_TAB_KEY, "Not ready", "attention", "○", synthetic=True
+                    ),
+                    ModelPickerTab(OVERLAYS_TAB_KEY, "Overlays", "active", "", synthetic=True),
+                    ModelPickerTab(CONNECT_TAB_KEY, "+ Connect", "attention", "", synthetic=True),
+                )
+            )
+        elif self._recent_models:
             tabs.append(
                 ModelPickerTab(
                     key=RECENT_TAB_KEY,
@@ -902,7 +1171,7 @@ class ModelPickerController:
         local_options: list[ProviderOption] = []
         for option in self.snapshot.providers:
             if option.overlay_group:
-                if option.curated_entries:
+                if not self.unified and option.curated_entries:
                     tabs.append(
                         ModelPickerTab(
                             key=OVERLAYS_TAB_KEY,
@@ -967,6 +1236,10 @@ class ModelPickerController:
                     self._active_tab_index = idx
                     return
 
+        if self.unified:
+            self._active_tab_index = 0 if self._rows_for_tab(self._tabs[0]) else 1
+            return
+
         # Prefer the recent tab when recent models exist and no explicit provider/current match overrides it.
         if self._recent_models and self._initial_model_spec is None:
             for idx, tab in enumerate(self._tabs):
@@ -983,6 +1256,9 @@ class ModelPickerController:
 
     def pin_initial_model(self) -> None:
         """Keep the last-used row directly below the startup resume action."""
+        if self.unified:
+            # Ready already has an explicit Recent group; keep its order.
+            return
         row = self.selected_row()
         if row is not None and row.is_current:
             self._pinned_model = (self.active_tab.key, row.option.spec)
@@ -1105,26 +1381,92 @@ class ModelPickerController:
         prov_label = provider_display_name(option)
 
         rows: list[ModelPickerRow] = []
+        seen_routes: set[_PickerRoute] = set()
         for model_opt in model_options:
-            row_avail = _row_availability(model_opt, provider_avail=avail)
+            description = descriptions_by_spec.get(model_opt.spec, "")
+            oauth_pending = option.oauth_pending
+            row_provider_avail = avail
+            credential_label = option.credential_label
+            disabled_reason = option.disabled_reason
+            route = None
+            inherited_provider = None
+            if self.unified:
+                if option.overlay_group:
+                    assert model_opt.preset_token is not None
+                    route = (OVERLAYS_TAB_KEY, model_opt.preset_token, None)
+                    access = self.snapshot.overlay_access.get(model_opt.preset_token)
+                    if access is not None:
+                        credential_label = access.credential_label
+                        disabled_reason = access.disabled_reason
+                        if disabled_reason is not None:
+                            row_provider_avail = ProviderAvailability(
+                                disabled_reason, "inactive", False
+                            )
+                        if access.inherited_provider is not None:
+                            inherited_provider = access.inherited_provider
+                            inherited = self._recorded_provider_row(
+                                (
+                                    access.inherited_provider.config_name,
+                                    model_opt.spec.partition("?")[0].partition(".")[2],
+                                    None,
+                                ),
+                                model_opt.spec,
+                            )
+                            if inherited is None:
+                                disabled_reason = "not configured"
+                                row_provider_avail = ProviderAvailability(
+                                    disabled_reason, "inactive", False
+                                )
+                            else:
+                                credential_label = inherited.credential_label
+                                disabled_reason = inherited.disabled_reason
+                                row_provider_avail = ProviderAvailability(
+                                    "", inherited.availability, inherited.provider_available
+                                )
+                                oauth_pending = inherited.credential_pending
+                                model_opt = replace(
+                                    model_opt, activation_action=inherited.option.activation_action
+                                )
+                elif (
+                    option.provider is not None
+                    and not refer_to_docs
+                    and not is_generic_custom_model(option, model_opt)
+                ):
+                    parsed = self._unified_spec(model_opt.spec)
+                    if parsed is None or parsed[0][0] != option.option_key:
+                        # A catalog label must not select a shadowing overlay or
+                        # a different provider than the one displayed.
+                        continue
+                    route, qualified = parsed
+                    model_opt = replace(model_opt, spec=qualified)
+                if route is not None:
+                    if route in seen_routes:
+                        continue
+                    seen_routes.add(route)
+            row_avail = _row_availability(model_opt, provider_avail=row_provider_avail)
             rows.append(
                 ModelPickerRow(
                     option=model_opt,
                     provider_key=option.option_key,
                     provider_label=prov_label,
-                    provider_available=avail.available,
+                    provider_available=row_provider_avail.available,
                     availability=row_avail,
                     glyph=availability_glyph(row_avail),
-                    description=descriptions_by_spec.get(model_opt.spec, ""),
+                    description=description,
                     is_overlay=option.overlay_group,
-                    is_current=self._is_same_model(
+                    inherited_provider=inherited_provider,
+                    is_current=self._matches_unified_spec(route, self._initial_model_spec)
+                    if route is not None
+                    else self._is_same_model(
                         model_opt.spec,
                         self._initial_model_spec,
                         model_opt.preset_token,
                         target_identity=self._initial_model_identity,
                         option_provider=option.provider,
                     ),
-                    is_default=self._is_same_model(
+                    is_default=self._matches_unified_spec(route, self._default_model)
+                    if route is not None
+                    else self._is_same_model(
                         model_opt.spec,
                         self._default_model,
                         model_opt.preset_token,
@@ -1132,10 +1474,9 @@ class ModelPickerController:
                         option_provider=option.provider,
                     ),
                     refer_to_docs=refer_to_docs,
-                    credential_label=option.credential_label,
-                    disabled_reason=option.disabled_reason,
-                    credential_pending=option.oauth_pending
-                    and model_opt.activation_action is not None,
+                    credential_label=credential_label,
+                    disabled_reason=disabled_reason,
+                    credential_pending=oauth_pending and model_opt.activation_action is not None,
                 )
             )
         return rows
@@ -1242,7 +1583,17 @@ class ModelPickerController:
         if cached is not None:
             return cached
 
-        if tab.key == RECENT_TAB_KEY:
+        if tab.key in (READY_TAB_KEY, NOT_READY_TAB_KEY):
+            ready, not_ready = self._rows_for_unified_status()
+            rows = ready if tab.key == READY_TAB_KEY else not_ready
+        elif tab.key == OVERLAYS_TAB_KEY and self.unified:
+            rows = tuple(
+                row
+                for option in self.snapshot.providers
+                if option.overlay_group
+                for row in self._rows_for_provider_option(option)
+            )
+        elif tab.key == RECENT_TAB_KEY:
             rows = self._rows_for_recent_tab()
         elif tab.key == LOCAL_TAB_KEY:
             rows = self._rows_for_local_tab()
@@ -1278,6 +1629,7 @@ class ModelPickerController:
 
 __all__ = [
     "AVAILABILITY_GLYPHS",
+    "CONNECT_TAB_KEY",
     "CustomSpecValidation",
     "LOCAL_PROVIDER_KEYS",
     "LOCAL_TAB_KEY",
@@ -1286,9 +1638,11 @@ __all__ = [
     "ModelPickerResult",
     "ModelPickerRow",
     "ModelPickerTab",
+    "NOT_READY_TAB_KEY",
     "OVERLAYS_TAB_KEY",
     "PROVIDER_DISPLAY_NAME_OVERRIDES",
     "ProviderAvailability",
+    "READY_TAB_KEY",
     "RECENT_TAB_KEY",
     "StartupSession",
     "availability_glyph",

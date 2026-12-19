@@ -217,22 +217,26 @@ async def test_environment_filesystem_runtime_preserves_full_file_content() -> N
 
 @pytest.mark.asyncio
 async def test_environment_filesystem_runtime_attaches_environment_media() -> None:
+    from fast_agent.ui.terminal_images import extract_image_artifacts
+
     env = FakeEnvironment()
-    env.binary_files["/workspace/image.png"] = _PNG_BYTES
+    env.binary_files["/workspace/image #1.png"] = _PNG_BYTES
     runtime = EnvironmentFilesystemRuntime(env, enable_attach_media="on")
 
     tool_names = {tool.name for tool in runtime.tools}
     result = await runtime.call_tool(
         "attach_media",
-        {"source": "image.png", "mime_type": "image/png"},
+        {"source": "image #1.png", "mime_type": "image/png"},
     )
     pending = runtime.consume_pending_media_attachments()
 
     assert "attach_media" in tool_names
     assert result.is_error is False
-    assert "Staged image.png as embedded image/png media input" in _text(result)
+    assert "Staged image #1.png as embedded image/png media input" in _text(result)
     assert len(pending) == 1
     assert isinstance(pending[0], ImageContent)
+    [artifact] = extract_image_artifacts(pending)
+    assert artifact.uri == "file:///workspace/image%20%231.png"
 
 
 @pytest.mark.asyncio

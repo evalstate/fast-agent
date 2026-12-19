@@ -399,8 +399,12 @@ async def test_events_status_shows_herdr_children_and_existing_wait_duration(
         lambda: HcAttachments(resuming=(HcChild("t2", "worker"), HcChild("t3")), services=1),
     )
 
-    status = _text(await handle_events(_context(_Agent()), agent_name="main"))
+    class Coordinator(_Agent):
+        herdr_role = "coordinator"
+
+    status = _text(await handle_events(_context(Coordinator()), agent_name="main"))
     assert "No event subscriptions" in status
+    assert "Herdr tools: **coordinator**" in status
     assert "herdr-core children" in status
     assert "Waiting on `worker (t2)`, `t3` · 16m elapsed" in status
     assert "resumes when a child reports or exits" in status

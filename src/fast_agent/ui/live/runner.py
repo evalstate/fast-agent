@@ -812,6 +812,8 @@ async def run_live_interactive(
 
         loop = asyncio.get_running_loop()
         shared_completion_adapter = CompletionAdapter(
+            settings=settings,
+            recent_models=lambda: store.recent_models,
             agents=controller.available_agents,
             current_agent=controller.current_agent,
             agent_provider=prompt_provider,
@@ -846,6 +848,7 @@ async def run_live_interactive(
                         detail=handoff.detail,
                         shared_renderer=shared_stream_renderer,
                         completion_adapter=shared_completion_adapter,
+                        settings=settings,
                     )
                     pending_prompt = ""
                     handoff.handoff_turn_task = None
@@ -887,6 +890,7 @@ async def run_live_interactive(
                             adopted_turn_task=handoff.handoff_turn_task,
                             completion_adapter=shared_completion_adapter,
                             plugin_keymap=controller.plugin_keymap,
+                            settings=settings,
                             **controller.build_shortcut_callbacks(),
                         )
                     handoff.handoff_turn_task = None
@@ -995,6 +999,7 @@ async def _run_stream_mode(
     detail: DisclosureLevel,
     shared_renderer: PrimaryStreamRenderer | None = None,
     completion_adapter: Any | None = None,
+    settings: Settings | None = None,
 ) -> HostHandoff:
     from fast_agent.ui.live.sheet_host import TextSheet, make_selection_sheet
     from fast_agent.ui.live.stream_session import StreamSession
@@ -1104,6 +1109,8 @@ async def _run_stream_mode(
         output_stream=sys.stdout,
         agent_completions=controller.available_agents,
         completion_adapter=completion_adapter,
+        settings=settings,
+        activate_model_provider=command_io.activate_model_provider,
         allow_mode_switch=True,
         initial_multiline=initial_multiline,
         initial_history=initial_history,

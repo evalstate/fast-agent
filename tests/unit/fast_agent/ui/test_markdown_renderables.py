@@ -111,6 +111,21 @@ def test_build_markdown_renderable_keeps_mixed_markdown_as_markdown() -> None:
     assert isinstance(renderable.renderables[1], Syntax)
 
 
+def test_relative_markdown_links_and_images_render_as_file_uris(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    renderable = build_markdown_renderable(
+        "[report](out/report.md) ![plot](plot%201.png) `[code](raw.md)`",
+        code_theme="monokai",
+        escape_xml=True,
+    )
+    console = Console(force_terminal=True, width=120)
+    with console.capture() as output:
+        console.print(renderable)
+    assert f";{(tmp_path / 'out/report.md').as_uri()}\x1b\\" in output.get()
+    assert f";{(tmp_path / 'plot 1.png').as_uri()}\x1b\\" in output.get()
+    assert "[code](raw.md)" in output.get()
+
+
 def test_build_markdown_renderable_keeps_reference_links_across_mixed_fences() -> None:
     renderable = build_markdown_renderable(
         "See [docs][r]\n\n```python\nprint(1)\n```\n\n[r]: https://example.com\n",

@@ -548,6 +548,7 @@ def test_convert_multiple_function_results_into_single_content():
     [
         ("gemini-4-carbon", types.ThinkingLevel.MEDIUM),
         ("gemini-4-argon", types.ThinkingLevel.MEDIUM),
+        ("gemini-helium", types.ThinkingLevel.HIGH),
         ("gemini-4-hydrogen", types.ThinkingLevel.HIGH),
         ("models/gemini-4-hydrogen", types.ThinkingLevel.HIGH),
         (

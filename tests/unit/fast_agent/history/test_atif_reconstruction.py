@@ -92,6 +92,7 @@ def _checkpoint(
     *,
     templates: int = 0,
     tail: int = 1,
+    prompt: range = range(0),
     serial: int = 1,
     linked: bool = True,
 ) -> list[PromptMessageExtended]:
@@ -111,7 +112,7 @@ def _checkpoint(
                 "archive_file": path.name,
                 "archive_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
                 "template_messages": templates,
-                "retained_messages": tail,
+                "retained_messages": tail + len(prompt),
             }
             if linked
             else None
@@ -122,15 +123,20 @@ def _checkpoint(
     assert isinstance(block, TextContent)
     metadata = json.loads(block.text)
     metadata["compacted_at"] = stamp.isoformat()
+    if prompt:
+        metadata.update(retained_prompt_index=prompt.start, retained_prompt_messages=len(prompt))
     block.text = json.dumps(metadata)
-    return history[:templates] + [summary] + (history[-tail:] if tail else [])
+    retained = history[prompt.start : prompt.stop] + (history[-tail:] if tail else [])
+    return history[:templates] + [summary] + retained
 
 
 def _originals(history: list[PromptMessageExtended]) -> list[PromptMessageExtended]:
     return [m for m in history if not is_export_marker(m)]
 
 
-def _trajectory(history: list[PromptMessageExtended], directory: Path):
+def _trajectory(
+    history: list[PromptMessageExtended], directory: Path, *, system_prompt: str | None = None
+):
     return build_atif_trajectory(
         AtifRunSource(
             session_id="test",
@@ -140,6 +146,7 @@ def _trajectory(history: list[PromptMessageExtended], directory: Path):
             history=history,
             message_timestamps=tuple(m.timestamp for m in history),
             parent_session_dir=directory,
+            system_prompt=system_prompt,
         )
     )
 
@@ -426,6 +433,64 @@ def _with_summary_call(messages: list[PromptMessageExtended]) -> list[PromptMess
     metadata["summary_response"] = response.model_dump(mode="json", exclude_none=True)
     block.text = json.dumps(metadata)
     return messages
+
+
+@pytest.mark.parametrize("linked", [True, False])
+def test_mid_turn_prompt_is_both_summarized_and_retained_across_compactions(
+    tmp_path: Path, linked: bool
+):
+    prompt = _message(1)
+    archived = [
+        _message(0, template=True),
+        prompt,
+        *_exchange(2),
+        _message(3).model_copy(update={"role": "assistant"}),
+        prompt.model_copy(deep=True),  # Identical input, different source step.
+        _message(4),
+        *_exchange(5),
+        *_exchange(6),
+        _exchange(7)[0],
+    ]
+    first = _with_summary_call(
+        _checkpoint(tmp_path, archived, templates=1, prompt=range(5, 7), tail=3, linked=linked)
+    )
+    # The pending call finishes, then the same loop compacts again with another call open.
+    second = [*first, _exchange(7)[1], _exchange(8)[0]]
+    current = _with_summary_call(
+        _checkpoint(
+            tmp_path, second, templates=1, prompt=range(2, 4), tail=3, serial=2, linked=linked
+        )
+    )
+    trajectory = _trajectory(current, tmp_path, system_prompt="system prompt")
+
+    steps = {s.step_id: s for s in trajectory.steps}
+    first_boundary, second_boundary = [
+        _context_management(s) for s in steps.values() if (s.extra or {}).get("context_management")
+    ]
+    first_summary, second_summary = trajectory.subagent_trajectories or []
+    assert first_summary.extra and second_summary.extra
+    assert first_summary.extra["input_step_ids"] == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert first_boundary["retained_step_ids"] == [1, 2, 6, 7, 9, 10]
+    assert first_boundary["removed_step_ids"] == [3, 4, 5, 8]
+    # The second summarizer sees the copied system/template, first summary, and copied turn.
+    assert second_summary.extra["input_step_ids"] == [12, 13, 11, 14, 15, 16]
+    assert second_boundary["retained_step_ids"] == [12, 13, 14, 15, 17, 18]
+    assert second_boundary["removed_step_ids"] == [11, 16]
+    for boundary in (first_boundary, second_boundary):
+        copies = [steps[i] for i in boundary["copied_step_ids"]]
+        retained = boundary["retained_step_ids"]
+        assert [(s.extra or {})["copied_from_step_id"] for s in copies] == retained
+        assert [s.message for s in copies] == [steps[i].message for i in retained]
+        assert copies[-2].observation == steps[retained[-2]].observation is not None
+    assert trajectory.steps[-1].observation is None
+
+
+@pytest.mark.parametrize("index", [0, 2, 3, 4, 8])
+def test_retained_prompt_must_be_user_input_inside_compacted_region(tmp_path: Path, index: int):
+    archived = [_message(0, template=True), _message(1), *_exchange(2), _message(3)]
+    current = _checkpoint(tmp_path, archived, templates=1, prompt=range(index, index + 1))
+    with pytest.raises(HistoryReconstructionError, match="retained prompt"):
+        reconstruct_history(current, tmp_path, "agent")
 
 
 def test_replace_boundary_carries_model_visible_context(tmp_path: Path):

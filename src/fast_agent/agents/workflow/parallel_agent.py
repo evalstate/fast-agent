@@ -5,6 +5,7 @@ from mcp import Tool
 from mcp_types import TextContent
 from opentelemetry import trace
 
+import fast_agent.trace as run_trace
 from fast_agent.agents.agent_types import AgentConfig, AgentType
 from fast_agent.agents.llm_agent import LlmAgent
 from fast_agent.agents.workflow.request_params import child_request_params
@@ -200,7 +201,8 @@ class ParallelAgent(LlmAgent):
                 server_name=self.name,
                 arguments={"agent": agent.name},
             ) as step:
-                result = await agent.generate(messages, request_params)
+                with run_trace.child(agent.name, reason="candidate", inherit_input=True):
+                    result = await agent.generate(messages, request_params)
                 await step.finish(True, text=f"{agent.name} completed fan-out work")
                 return result
 
@@ -251,7 +253,8 @@ class ParallelAgent(LlmAgent):
             server_name=self.name,
             arguments={"agent": self.fan_in_agent.name},
         ) as step:
-            result = await self.fan_in_agent.generate([prompt], request_params)
+            with run_trace.child(self.fan_in_agent.name, reason="other", inherit_input=True):
+                result = await self.fan_in_agent.generate([prompt], request_params)
             await step.finish(True, text=f"{self.fan_in_agent.name} aggregated results")
             return result
 
@@ -269,7 +272,8 @@ class ParallelAgent(LlmAgent):
             server_name=self.name,
             arguments={"agent": self.fan_in_agent.name},
         ) as step:
-            result = await self.fan_in_agent.structured([prompt], model, request_params)
+            with run_trace.child(self.fan_in_agent.name, reason="other", inherit_input=True):
+                result = await self.fan_in_agent.structured([prompt], model, request_params)
             await step.finish(True, text=f"{self.fan_in_agent.name} produced structured output")
             return result
 
@@ -287,6 +291,7 @@ class ParallelAgent(LlmAgent):
             server_name=self.name,
             arguments={"agent": self.fan_in_agent.name},
         ) as step:
-            result = await self.fan_in_agent.structured_schema([prompt], schema, request_params)
+            with run_trace.child(self.fan_in_agent.name, reason="other", inherit_input=True):
+                result = await self.fan_in_agent.structured_schema([prompt], schema, request_params)
             await step.finish(True, text=f"{self.fan_in_agent.name} produced structured output")
             return result

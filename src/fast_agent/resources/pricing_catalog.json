@@ -1,6 +1,6 @@
 {
   "schema": "fast-agent.pricing/v1",
-  "catalog_version": "2026-12-16.3",
+  "catalog_version": "2026-12-19.1",
   "currency": "USD",
   "unit": "usd_per_million_tokens",
   "rules": [
@@ -244,6 +244,74 @@
         "input": "4.00",
         "cache_read": "0.20",
         "output": "20.00"
+      }
+    },
+    {
+      "id": "gemini-helium-standard",
+      "match": {
+        "model": {
+          "values": [
+            "gemini-helium",
+            "gemini-4-helium"
+          ]
+        },
+        "providers": [
+          "google",
+          "copilot"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "rates": {
+        "input": "1.50",
+        "cache_read": "0.075",
+        "output": "7.50"
+      }
+    },
+    {
+      "id": "gemini-helium-batch",
+      "match": {
+        "model": {
+          "values": [
+            "gemini-helium",
+            "gemini-4-helium"
+          ]
+        },
+        "providers": [
+          "google"
+        ],
+        "service_tiers": [
+          "batch",
+          "flex"
+        ]
+      },
+      "rates": {
+        "input": "0.75",
+        "cache_read": "0.0375",
+        "output": "3.75"
+      }
+    },
+    {
+      "id": "gemini-helium-priority",
+      "match": {
+        "model": {
+          "values": [
+            "gemini-helium",
+            "gemini-4-helium"
+          ]
+        },
+        "providers": [
+          "google"
+        ],
+        "service_tiers": [
+          "priority"
+        ]
+      },
+      "rates": {
+        "input": "2.70",
+        "cache_read": "0.135",
+        "output": "13.50"
       }
     },
     {

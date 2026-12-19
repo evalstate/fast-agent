@@ -12,7 +12,7 @@ social:
 
 The `copilot` provider uses native GitHub authentication and provides
 direct access to Anthropic models via Messages, and OpenAI and xAI models
-via Responses, plus Gemini 4 models via Chat Completions. GPT models support websockets.
+via Responses, plus Gemini models via Chat Completions. GPT models support websockets.
 
 The native provider sends `Copilot-Integration-Id: copilot-sdk` by default on
 Messages, Chat Completions, Responses HTTP/SSE and WebSocket requests.
@@ -119,6 +119,7 @@ not canonical and has no alias; use `copilot.claude-opus-5`.
 | `copilot.gpt-6.1-terra` | Responses |
 | `copilot.gpt-6-sol` | Responses |
 | `copilot.gpt-6-luna` | Responses |
+| `copilot.gemini-helium` (`copilot.helium`) | Chat Completions (SSE) |
 | `copilot.gemini-4-neon` | Chat Completions (SSE) |
 | `copilot.gemini-4-argon` | Chat Completions (SSE) |
 | `copilot.gemini-4-carbon` | Chat Completions (SSE) |
@@ -135,7 +136,7 @@ model, for example `copilot.gpt-6.2-astra?web_search=on` or `copilot.sol?web_sea
 
 Live checks on December 12, 2026 confirmed completed `web_search_call` events
 on all active GPT and Grok Responses routes in the fast-agent Copilot registry.
-Copilot rejected the search tool on Claude Messages. Gemini 4 Chat Completions
+Copilot rejected the search tool on Claude Messages. Gemini Chat Completions
 accepted search options but returned no search calls or grounding metadata,
 so search remains disabled there. Copilot reported `gpt-5.6-terra` and
 `claude-opus-4-8` as deprecated and unavailable.
@@ -159,19 +160,22 @@ schema output with and without tools. Audio works inline (tested with WAV);
 use embedded audio rather than remote URLs. Multiple inline images also worked
 despite the single-image limit listed in the catalog.
 
-## Gemini 4 Chat Completions
+## Gemini Chat Completions
 
-The Copilot `/models` catalog confirmed these exact IDs and their
-`/chat/completions` endpoint on November 17, 2026 (Neon on November 18, 2026).
+Copilot's `/models` catalog lists `gemini-helium` on `/chat/completions`.
+Helium supports `minimal`, `low`, `medium`, `high` (default), and `xhigh`.
+Use `copilot.gemini-helium?reasoning=minimal` for short turns.
+`copilot.helium` and `copilot.gemini-4-helium` are aliases for the same route.
+Helium replaces Hydrogen in the picker; `copilot.gemini-4-hydrogen` remains available by ID.
+
 Argon and Carbon advertise `low`, `medium`, and `high` reasoning effort; Neon and
-Hydrogen also advertise `xhigh`. Use, for example,
-`copilot.gemini-4-neon?reasoning=xhigh`.
+Hydrogen also advertise `xhigh`.
 
 This is an OpenAI-compatible gateway route, not the native Google API. Native
 Google thinking configuration, thought-signature replay, Search grounding, and
 service tiers are not enabled through Copilot. Neon text, `xhigh` reasoning and
 PTC tool calls were smoke-tested on November 18, 2026; structured output has not
-been verified for any Gemini 4 route. Catalog availability does not guarantee
+been verified for any Gemini route. Catalog availability does not guarantee
 entitlement for every account.
 
 Gemini 4 routes use Google's implicit prompt caching (4,096-token minimum, no
