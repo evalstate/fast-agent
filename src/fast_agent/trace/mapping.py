@@ -6,6 +6,7 @@ this boundary. In particular, replay channels are not a source of content.
 
 from __future__ import annotations
 
+import asyncio
 import math
 import re
 from typing import TYPE_CHECKING, Any
@@ -24,6 +25,7 @@ from fast_agent.constants import (
     FAST_AGENT_RETRY,
     REASONING,
 )
+from fast_agent.llm.provider.streaming_timeouts import StreamIdleTimeoutError
 from fast_agent.llm.usage_tracking import UsageSchema
 from fast_agent.session.trace_export_common import (
     base64_data_url,
@@ -140,7 +142,15 @@ def action_result(result: CallToolResult, *, include_tool_errors: bool = False) 
     return patch
 
 
-def _metrics(turn: TurnUsage) -> dict[str, Any]:
+def usage_status(turn: TurnUsage | None, *, partial: bool) -> str:
+    if turn is None:
+        return "unknown"
+    if partial or turn.prompt.total is None or turn.completion.total is None:
+        return "partial"
+    return "reported"
+
+
+def usage_metrics(turn: TurnUsage, *, partial: bool) -> dict[str, Any]:
     """The normalized totals already include cache and reasoning tokens."""
     prompt, completion = turn.prompt, turn.completion
     timing = turn.timing
@@ -148,8 +158,8 @@ def _metrics(turn: TurnUsage) -> dict[str, Any]:
         {
             "input_tokens": prompt.total,
             "output_tokens": completion.total,
-            "cost_usd": turn.cost_usd,
-            "cost_source": "reported" if turn.cost_usd is not None else None,
+            "cost_usd": turn.cost_usd if not partial else None,
+            "cost_source": "reported" if turn.cost_usd is not None and not partial else None,
             "duration_ms": timing.duration_ms if timing else None,
             "time_to_first_token_ms": timing.ttft_ms if timing else None,
         }
@@ -180,6 +190,7 @@ def _metrics(turn: TurnUsage) -> dict[str, Any]:
             metrics["reasoning_tokens"] = completion.reasoning
     metrics["extensions"] = _extensions(
         usage_schema=turn.usage_schema.value,
+        observed_cost_usd_lower_bound=turn.cost_usd if partial else None,
         upstream_provider=turn.upstream_provider,
         requested_service_tier=turn.requested_service_tier,
         service_tier=turn.service_tier,
@@ -189,6 +200,36 @@ def _metrics(turn: TurnUsage) -> dict[str, Any]:
         time_to_response_ms=timing.time_to_response_ms if timing else None,
     )
     return metrics
+
+
+def progress_step(
+    response_id: str, model: str | None, turn: TurnUsage | None, *, partial: bool
+) -> dict[str, Any]:
+    # R5 replaces non-null scalars but cannot retract a stale subset. Keep
+    # cache/reasoning breakdowns in the replaceable extension until the end.
+    snapshot = usage_metrics(turn, partial=partial) if turn else {}
+    metrics: dict[str, Any] = {"response_id": response_id}
+    for key in ("input_tokens", "output_tokens", "cost_usd", "cost_source"):
+        if key in snapshot:
+            metrics[key] = snapshot.pop(key)
+    return compact_dict(
+        {
+            "source": "agent",
+            "model": (
+                {"name": turn.model, "provider": turn.provider.value}
+                if turn
+                else {"name": model}
+                if model
+                else None
+            ),
+            "metrics": metrics,
+            "extensions": _extensions(
+                in_progress=True,
+                usage_status=usage_status(turn, partial=partial),
+                receipt=snapshot or None,
+            ),
+        }
+    )
 
 
 def _transport_retries(message: PromptMessageExtended) -> int | None:
@@ -215,13 +256,21 @@ def is_error_response(message: PromptMessageExtended) -> bool:
 
 
 def agent_step(
-    message: PromptMessageExtended, action_ids: dict[str, str], model: str | None
+    message: PromptMessageExtended,
+    action_ids: dict[str, str],
+    model: str | None,
+    *,
+    live: bool = False,
+    turn: TurnUsage | None = None,
+    partial: bool = False,
+    failure: BaseException | None = None,
 ) -> dict[str, Any]:
-    """One model return. Earlier charged attempts are emitted by the model seam."""
-    report = message_usage_report(message, require_last_payload_object=True)
-    turn = report.final_attempt if report else None
-    metrics = _metrics(turn) if turn else {}
-    if (retries := _transport_retries(message)) is not None:
+    """Live attempts own their usage; only standalone messages need history channels."""
+    if not live:
+        report = message_usage_report(message, require_last_payload_object=True)
+        turn = report.final_attempt if report else None
+    metrics = usage_metrics(turn, partial=partial) if turn else {}
+    if not live and (retries := _transport_retries(message)) is not None:
         metrics["retry_count"] = retries
     model_info = compact_dict(
         {
@@ -232,7 +281,18 @@ def agent_step(
     )
 
     reason = message.stop_reason
-    failed = is_error_response(message)
+    failed = failure is not None or is_error_response(message)
+    error_code = "model_error"
+    idle = isinstance(failure, StreamIdleTimeoutError)
+    if isinstance(failure, TimeoutError):
+        reason = LlmStopReason.TIMEOUT
+        error_code = "stream_idle" if idle else "timeout"
+    elif isinstance(failure, asyncio.CancelledError):
+        reason = LlmStopReason.CANCELLED
+        error_code = "cancelled"
+    elif failure is not None:
+        reason = LlmStopReason.ERROR
+        error_code = "provider_error"
     thoughts = [] if failed else channel_texts(message, REASONING)
     parts = [] if failed else content_parts(message.content)
     content: list[dict[str, Any]] = []
@@ -244,8 +304,9 @@ def agent_step(
     content.extend(parts)
 
     actions = []
-    order_inferred = sum(map(bool, (thoughts, parts, message.tool_calls))) > 1
-    for call_id, call in (message.tool_calls or {}).items():
+    calls = {} if failed else message.tool_calls or {}
+    order_inferred = sum(map(bool, (thoughts, parts, calls))) > 1
+    for call_id, call in calls.items():
         uid = action_ids[call_id]
         actions.append(
             compact_dict(
@@ -271,10 +332,13 @@ def agent_step(
             "actions": actions or None,
             "metrics": metrics or None,
             "stop_reason": stop,
-            "error": {"code": "model_error"} if failed else None,
+            "error": {"code": error_code} if failed else None,
             "extensions": _extensions(
                 stop_reason=reason.value if reason else None,
                 phase=message.phase,
+                stream_events_received=failure.events_received if idle else None,
+                timeout_seconds=failure.timeout_seconds if idle else None,
+                usage_status=usage_status(turn, partial=partial),
                 empty_response=True if not content and not failed else None,
                 error_content_omitted=True if failed else None,
                 # The normalized message separates these channels; it cannot

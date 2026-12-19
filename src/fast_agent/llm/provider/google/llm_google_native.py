@@ -142,6 +142,8 @@ class _GoogleToolBuffer:
 @dataclass(slots=True)
 class _GoogleStreamState:
     model: str
+    requested_service_tier: GoogleServiceTier | None = None
+    finish_reported: bool = False
     timeline: list["GoogleTimelineEntry"] = field(default_factory=list)
     tracker: ToolCallTracker = field(default_factory=ToolCallTracker)
     tool_buffers: dict[str, _GoogleToolBuffer] = field(default_factory=dict)
@@ -547,6 +549,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         config: types.GenerateContentConfig,
         client: genai.Client,
         timeout_seconds: float | None,
+        requested_service_tier: GoogleServiceTier | None = None,
     ) -> types.GenerateContentResponse | None:
         """Stream Gemini responses and return the final aggregated completion."""
         capture_base = stream_capture_filename(self.chat_turn())
@@ -587,6 +590,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
             timed_stream,
             model=model,
             capture_base=capture_base,
+            requested_service_tier=requested_service_tier,
         )
 
     @staticmethod
@@ -776,15 +780,23 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         *,
         capture_base,
     ) -> types.Candidate | None:
-        save_stream_chunk(capture_base, chunk)
         state.last_chunk = chunk
+        candidate = chunk.candidates[0] if chunk.candidates else None
+        finish_reason = getattr(candidate, "finish_reason", None)
+        state.finish_reported |= finish_reason not in (
+            None,
+            types.FinishReason.FINISH_REASON_UNSPECIFIED,
+        )
         if getattr(chunk, "usage_metadata", None):
             state.usage_metadata = chunk.usage_metadata
-
-        candidates = chunk.candidates
-        if not candidates:
-            return None
-        return candidates[0]
+            self._track_google_usage(
+                chunk,
+                state.model,
+                requested_service_tier=state.requested_service_tier,
+                partial=not state.finish_reported,
+            )
+        save_stream_chunk(capture_base, chunk)
+        return candidate
 
     def _handle_google_stream_part(
         self,
@@ -1056,6 +1068,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         response_mime_type: str | None,
         response_schema: object | None,
         streaming_timeout: float | None,
+        requested_service_tier: GoogleServiceTier | None = None,
     ) -> types.GenerateContentResponse:
         async with client.aio:
             api_response = None
@@ -1067,12 +1080,21 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
                     config=generate_content_config,
                     client=client,
                     timeout_seconds=streaming_timeout,
+                    requested_service_tier=requested_service_tier,
                 )
+                if api_response is None:
+                    self._record_provider_retry()
             if api_response is None:
                 api_response = await client.aio.models.generate_content(
                     model=model_name,
                     contents=cast("types.ContentListUnion", conversation_history),
                     config=generate_content_config,
+                )
+                self._track_google_usage(
+                    api_response,
+                    model_name,
+                    requested_service_tier=requested_service_tier,
+                    partial=False,
                 )
             return api_response
 
@@ -1082,6 +1104,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         model_name: str,
         *,
         requested_service_tier: GoogleServiceTier | None,
+        partial: bool | None = None,
     ) -> None:
         usage_metadata = getattr(api_response, "usage_metadata", None)
         if not usage_metadata:
@@ -1091,10 +1114,14 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
                 usage_metadata,
                 model=model_name,
             )
-            self._finalize_turn_usage(
-                turn_usage,
-                requested_service_tier=requested_service_tier,
-            )
+            if partial is not None:
+                turn_usage.requested_service_tier = requested_service_tier
+                self._observe_stream_usage(turn_usage, partial=partial)
+            else:
+                self._finalize_turn_usage(
+                    turn_usage,
+                    requested_service_tier=requested_service_tier,
+                )
         except Exception as e:
             self.logger.warning(f"Failed to track usage: {e}")
 
@@ -1250,9 +1277,10 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         *,
         model: str,
         capture_base=None,
+        requested_service_tier: GoogleServiceTier | None = None,
     ) -> types.GenerateContentResponse | None:
         """Consume the async streaming iterator and aggregate the final response."""
-        state = _GoogleStreamState(model=model)
+        state = _GoogleStreamState(model=model, requested_service_tier=requested_service_tier)
 
         try:
             # Cancellation is handled via asyncio.Task.cancel() which raises CancelledError
@@ -1347,6 +1375,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
                 response_mime_type=response_mime_type,
                 response_schema=response_schema,
                 streaming_timeout=request_params.streaming_timeout,
+                requested_service_tier=service_tier,
             )
             self.logger.debug("Google generate_content response:", data=api_response)
             self._track_google_usage(

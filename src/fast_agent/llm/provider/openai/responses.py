@@ -1439,6 +1439,7 @@ class ResponsesLLM(
             },
         )
         self._show_responses_sse_fallback_status()
+        self._record_provider_retry(error)
         response, streamed_summary, normalized_input = await self._responses_completion_sse(
             input_items=input_items,
             request_params=request_params,
@@ -2023,7 +2024,12 @@ class ResponsesLLM(
         phase_started_at = time.perf_counter()
         await send_response_request(attempt_state.connection.websocket, planned_request)
         self._record_ws_phase(context.phase_timings, "send_request", phase_started_at)
-        attempt_state.stream = WebSocketResponsesStream(attempt_state.connection.websocket)
+        attempt_state.stream = WebSocketResponsesStream(
+            attempt_state.connection.websocket,
+            on_failure_event=partial(
+                self._observe_responses_stream_event_usage, model=context.model_name
+            ),
+        )
         response, streamed_summary = await self._process_responses_ws_stream(
             context, attempt_state.stream
         )
@@ -2276,9 +2282,11 @@ class ResponsesLLM(
                     self._record_responses_ws_failure(
                         failure, attempt=attempt, attempt_state=attempt_state
                     )
+                    self._close_failed_attempt(failure)
                 await self._release_responses_ws_attempt(attempt_state)
 
             if attempt_state.retry_after_release:
+                self._record_provider_retry(failure)
                 reconnected = True
                 self._log_responses_ws_retry(
                     context=context,

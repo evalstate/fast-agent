@@ -410,6 +410,7 @@ class CopilotChatCompletionsLLM(broker.CopilotProviderMixin, OpenAILLM):
                         agent_initiated=agent_initiated,
                     ),
                 )
+                self._record_provider_retry(error)
                 retried_413 = True
                 self.logger.warning(
                     "Copilot rejected the Chat Completions request as too large (413); "

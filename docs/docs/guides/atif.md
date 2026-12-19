@@ -45,8 +45,9 @@ If your release doesn’t list `--atif2` in `fast-agent go --help`, run
 Try a few prompts, then type `/exit`. You’ll get two files:
 
 - `run.atif.jsonl` is the finished trajectory. Start here to review the run.
-- `run.atif-e.jsonl` is the event log. fast-agent writes it as each model
-  response or tool result arrives.
+- `run.atif-e.jsonl` is the append-only event log. fast-agent flushes each
+  record as it arrives, including usage reported during a model stream.
+  If the process dies, keep this file even if the finished trajectory is missing.
 
 If the agent stops after sending a tool call but before recording the result,
 **the tool may still have run**. Check before repeating it.
@@ -57,6 +58,29 @@ To keep a v1 copy for Harbor, add `--trajectory-output` to a one-shot run:
 fast-agent go --shell --message "Run pytest -q and explain any failures." \
   --trajectory-output tests.json --atif2 tests.atif.jsonl
 ```
+
+## Account for interrupted requests
+
+Each provider attempt visible to fast-agent has its own `response_id`. ATIF
+consolidation combines updates with the same ID into **one step**. Do not sum
+individual events: streaming usage updates are cumulative. If a stream reports
+77 input tokens, times out, and a retry reports 11, the run used 88 reported
+input tokens. A retry does not erase the first attempt.
+
+Check the step’s `extensions["ai.fast-agent"]`:
+
+- `in_progress: true` means no terminal record has arrived. The request may
+  still incur charges. An attempt is not proof of a billable inference.
+- `usage_status` is `reported`, `partial` or `unknown`. A reported zero is
+  different from a missing count. For an idle timeout, look for
+  `error.code: stream_idle` and `stream_events_received` in the extension.
+
+When an attempt ends with partial or missing usage, the trajectory and session
+extensions mark `provider_usage_complete: false`. Treat token sums as
+**observed lower bounds**, including when recovering an unfinished run. Do not
+treat a missing dollar cost as zero. A provider may never send final usage,
+and retries inside an SDK or gateway may be invisible. Reconcile incomplete
+runs with provider billing before comparing harnesses.
 
 ## Diagnose a failed tool
 

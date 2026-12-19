@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from mcp_types import CallToolResult
 
     from fast_agent.history.compaction import CompactionPlan
+    from fast_agent.llm.usage_tracking import TurnUsage
     from fast_agent.trace.writer import Journal
     from fast_agent.types import PromptMessageExtended
 
@@ -45,6 +46,7 @@ class _Trajectory:
     uid: str = field(default_factory=lambda: uuid4().hex)
     started: bool = False
     busy: bool = False
+    incomplete_usage: bool = False
     input_event_id: str | None = None
     status: str | None = None
     # Correlation IDs can repeat on the next inference. Each dispatch takes
@@ -386,7 +388,33 @@ def input_message(message: PromptMessageExtended | str) -> None:
         scope.trajectory.input_event_id = scope.run.last_event_id
 
 
-def model_returned(message: PromptMessageExtended, *, model: str | None = None) -> None:
+def model_progress(
+    response_id: str, *, model: str | None, usage: TurnUsage | None = None, partial: bool = False
+) -> None:
+    """Write a recoverable step before dispatch and on each provider receipt.
+
+    ATIF R5 merges by response_id even across overlapping calls. Keep an identity
+    in metrics from the outset: an unfinished request must not imply zero cost.
+    """
+    scope = _active()
+    if scope is None:
+        return
+    with _record(scope):
+        from fast_agent.trace.mapping import progress_step
+
+        step = progress_step(response_id, model, usage, partial=partial)
+        scope.run.event(scope.trajectory, response_id=response_id, step=step)
+
+
+def model_returned(
+    message: PromptMessageExtended,
+    *,
+    model: str | None = None,
+    response_id: str | None = None,
+    failure: BaseException | None = None,
+    usage: TurnUsage | None = None,
+    partial: bool = False,
+) -> None:
     scope = _active()
     if scope is None:
         return
@@ -396,12 +424,39 @@ def model_returned(message: PromptMessageExtended, *, model: str | None = None) 
 
         if FAST_AGENT_SYNTHETIC_FINAL_CHANNEL in (message.channels or {}):
             return
-        inference_id = uuid4().hex
+        inference_id = response_id or uuid4().hex
         declarations = {
             call_id: f"{inference_id}:{i}" for i, call_id in enumerate(message.tool_calls or {})
         }
-        scope.trajectory.declarations = declarations
-        scope.run.event(scope.trajectory, step=agent_step(message, declarations, model))
+        step = agent_step(
+            message,
+            declarations,
+            model,
+            live=response_id is not None,
+            turn=usage,
+            partial=partial,
+            failure=failure,
+        )
+        scope.trajectory.declarations = declarations if step.get("actions") else {}
+        scope.run.event(scope.trajectory, response_id=inference_id, step=step)
+        if (
+            not scope.trajectory.incomplete_usage
+            and step["extensions"]["ai.fast-agent"]["usage_status"] != "reported"
+        ):
+            # Native ATIF rollups sum known tokens, even when some are missing.
+            # Mark that fact at both scopes without replacing the SDK's sums.
+            scope.trajectory.incomplete_usage = True
+            patch = {
+                "extensions": {
+                    "ai.fast-agent": {
+                        "version": 1,
+                        "provider_usage_complete": False,
+                        "token_totals": "observed_lower_bounds",
+                    }
+                }
+            }
+            scope.run.event(scope.trajectory, trajectory=patch)
+            scope.run.event(None, session=patch)
 
 
 def outcome(status: str) -> None:
