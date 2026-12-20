@@ -68,6 +68,7 @@ async def greet_tool(ctx: Any, name: str, loud: bool = False) -> dict[str, Any]:
         "plugin": ctx.plugin_name,
         "agent": ctx.agent_name,
         "cwd": str(ctx.session_cwd),
+        "local_shell": ctx.local_shell_enabled,
         "version_tag": "{version_tag}",
     }}
 
@@ -219,6 +220,32 @@ async def test_build_plugin_function_tool_hides_ctx_and_preserves_sync_vs_async(
     sync_result = await sync_tool.run({"name": "sync"})
     sync_payload = json.loads(_first_text(sync_result))
     assert sync_payload == {"sync": "hi sync", "agent": "test-agent"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shell", [False, True])
+async def test_plugin_tool_sees_agent_shell_access(tmp_path: Path, shell: bool) -> None:
+    from unittest.mock import Mock
+
+    from fast_agent.tools.external_runtime_protocol import ExternalRuntime
+
+    manifest = load_plugin_manifest(_write_sample_plugin(tmp_path / "demo-tools"))
+    agent = McpAgent(
+        config=AgentConfig(name="local", instruction="test", shell=shell),
+        context=Context(config=Settings()),
+    )
+    try:
+        agent.set_plugin_tools((manifest.tools["greet_tool"],))
+        result = await agent.call_tool("greet_tool", {"name": "world"})
+        assert json.loads(_first_text(result))["local_shell"] is shell
+
+        terminal = Mock(spec=ExternalRuntime)
+        terminal.tool = Tool(name="client_shell", input_schema={"type": "object"})
+        agent.set_external_runtime(terminal)
+        result = await agent.call_tool("greet_tool", {"name": "world"})
+        assert json.loads(_first_text(result))["local_shell"] is False
+    finally:
+        await agent.shutdown()
 
 
 @pytest.mark.asyncio

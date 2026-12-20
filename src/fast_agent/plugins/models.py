@@ -65,6 +65,7 @@ class PluginToolContext:
     config: Mapping[str, object]
     session_cwd: Path
     runtime: PluginRuntime
+    local_shell_enabled: bool = False
 
 
 @dataclass(frozen=True)

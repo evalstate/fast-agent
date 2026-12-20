@@ -2814,6 +2814,8 @@ class McpAgent(ABC, ToolAgent):
                 config=plugin_config,
                 session_cwd=self._plugin_tool_session_cwd(),
                 runtime=self._plugin_tool_runtime,
+                local_shell_enabled=self.shell_runtime_enabled
+                and self._shell.shell_targets_host(external_runtime=self._external_runtime),
             )
 
         return _factory
