@@ -192,7 +192,10 @@ async def auto_cancel_elicitation_handler(
     capability but automatically decline all requests.
     """
     del context
-    logger.info(f"Auto-cancelling elicitation request: {params.message}")
+    if isinstance(params, ElicitRequestURLParams):
+        logger.info("Auto-cancelling URL elicitation request")
+    else:
+        logger.info(f"Auto-cancelling elicitation request: {params.message}")
     return ElicitResult(action="cancel")
 
 
@@ -231,9 +234,7 @@ async def _handle_url_elicitation(
 
     url = str(params.url)
     elicitation_id = str(params.elicitation_id) if params.elicitation_id is not None else None
-    logger.info(
-        f"URL elicitation from {context_info.server_name}: {url} (elicitationId={elicitation_id})"
-    )
+    logger.info(f"URL elicitation from {context_info.server_name}")
 
     if has_live_elicitation_prompt(context_info.owner):
         from fast_agent.human_input.types import HumanInputRequest
@@ -376,13 +377,13 @@ def make_forms_elicitation_handler(
         params: ElicitRequestParams,
     ) -> ElicitResult | ErrorData:
         del context
-        logger.info(f"Eliciting response for params: {params}")
         if isinstance(params, ElicitRequestURLParams):
             try:
                 return await _handle_url_elicitation(params, context_info)
             except (KeyboardInterrupt, EOFError, TimeoutError):
                 return ElicitResult(action="cancel")
 
+        logger.info(f"Eliciting response for params: {params}")
         try:
             return await _handle_form_elicitation(params, context_info)
         except (KeyboardInterrupt, EOFError, TimeoutError):

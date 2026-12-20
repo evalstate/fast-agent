@@ -155,8 +155,13 @@ class _OAuthProviderSettings:
 
 
 def _trace_url(url: str) -> str:
-    parsed = urlparse(url)
-    return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
+    """Return a diagnostic URL, without userinfo, query or fragment."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return "<invalid URL>"
+    authority = parsed.netloc.rsplit("@", 1)[-1]
+    return urlunparse((parsed.scheme, authority, parsed.path, "", "", ""))
 
 
 def _trace_oauth_http(
@@ -198,12 +203,12 @@ async def _emit_oauth_event(
 
     try:
         await event_handler(event)
-    except Exception:
+    except Exception as exc:
         logger.debug(
             "OAuth event callback failed",
             event_type=event.event_type,
             server_name=event.server_name,
-            exc_info=True,
+            error_type=type(exc).__name__,
         )
 
 
@@ -275,12 +280,12 @@ class _CallbackHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/html")
             self.end_headers()
             self.wfile.write(
-                f"""
+                b"""
                 <html><body>
                 <h1>Authorization Failed</h1>
-                <p>Error: {self._result.error}</p>
+                <p>The OAuth provider returned an error.</p>
                 </body></html>
-                """.encode()
+                """
             )
         else:
             self.send_response(404)
@@ -354,7 +359,7 @@ class _CallbackServer:
                 self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
                 self._thread.start()
                 logger.info(
-                    f"OAuth callback server listening on http://127.0.0.1:{self._actual_port}{self._path}"
+                    f"OAuth callback server listening on {_trace_url(self.get_redirect_uri())}"
                 )
                 if self._actual_port != self._preferred_port:
                     logger.info(
@@ -392,7 +397,7 @@ class _CallbackServer:
                     iss=self._result.issuer,
                 )
             if self._result.error:
-                raise RuntimeError(f"OAuth error: {self._result.error}")
+                raise RuntimeError("OAuth provider returned an error")
             time.sleep(0.1)
         raise TimeoutError("Timeout waiting for OAuth callback")
 
@@ -635,7 +640,7 @@ class _ProtectedResourceDiscoveryOAuthClientProvider(_BaseOAuthClientProvider):
     ) -> bool:
         prm = await handle_protected_resource_response(discovery_response)
         if not prm:
-            logger.debug(f"Protected resource metadata discovery failed: {url}")
+            logger.debug(f"Protected resource metadata discovery failed: {_trace_url(url)}")
             return False
 
         await self._validate_resource_match(prm)
@@ -657,7 +662,7 @@ class _ProtectedResourceDiscoveryOAuthClientProvider(_BaseOAuthClientProvider):
                 validate_metadata_issuer(asm, self.context.auth_server_url)
             self.context.oauth_metadata = asm
             return "found"
-        logger.debug(f"OAuth metadata discovery failed: {url}")
+        logger.debug(f"OAuth metadata discovery failed: {_trace_url(url)}")
         return "continue"
 
     def _update_client_metadata_scope(self, response: httpx.Response) -> None:
@@ -683,7 +688,7 @@ class _ProtectedResourceDiscoveryOAuthClientProvider(_BaseOAuthClientProvider):
             )
             and client_metadata_url is not None
         ):
-            logger.debug(f"Using URL-based client ID (CIMD): {client_metadata_url}")
+            logger.debug(f"Using URL-based client ID (CIMD): {_trace_url(client_metadata_url)}")
             client_information = create_client_info_from_metadata_url(
                 client_metadata_url,
                 redirect_uris=self.context.client_metadata.redirect_uris,
@@ -826,8 +831,9 @@ class _ProtectedResourceDiscoveryOAuthClientProvider(_BaseOAuthClientProvider):
             token_response = yield token_request
             _trace_oauth_http("token response", token_request, token_response)
             await self._handle_token_response(token_response)
-        except Exception:  # pragma: no cover
-            logger.exception("OAuth flow error")
+        except Exception as exc:
+            # SDK exceptions can include authorization URLs or response contents.
+            logger.error("OAuth flow error", error_type=type(exc).__name__)
             raise
 
         self._add_auth_header(request)
@@ -849,8 +855,8 @@ class _ProtectedResourceDiscoveryOAuthClientProvider(_BaseOAuthClientProvider):
 
             self._add_auth_header(request)
             yield request
-        except Exception:  # pragma: no cover
-            logger.exception("OAuth step-up error")
+        except Exception as exc:
+            logger.error("OAuth step-up error", error_type=type(exc).__name__)
             raise
 
     async def async_auth_flow(
@@ -1097,7 +1103,7 @@ async def _capture_local_oauth_callback(
     server.start()
 
     try:
-        callback_uri = _callback_server_uri(server, context)
+        callback_uri = _trace_url(_callback_server_uri(server, context))
         await _emit_oauth_wait_start(
             context,
             f"Waiting for OAuth callback at {callback_uri} (startup timer paused)…",
@@ -1181,6 +1187,8 @@ async def _capture_pasted_oauth_callback(
         await _emit_oauth_wait_end(wait_context)
         raise OAuthFlowCancelledError("OAuth authorization cancelled")
 
+    callback_url = ""
+    read_error = None
     try:
         from fast_agent.integrations.herdr_lifecycle import herdr_blocked
 
@@ -1214,20 +1222,27 @@ async def _capture_pasted_oauth_callback(
         await _emit_oauth_error(context, "OAuth authorization cancelled.")
         raise
     except Exception as exc:
-        message = f"Failed to read callback URL from user: {exc}"
-        await _emit_oauth_error(context, message)
-        raise RuntimeError(message) from exc
+        read_error = f"Failed to read callback URL from user ({type(exc).__name__})"
+        await _emit_oauth_error(context, read_error)
     finally:
         await _emit_oauth_wait_end(wait_context)
 
+    if read_error is not None:
+        # Error reporters can inspect __context__ even if the traceback suppresses it.
+        raise RuntimeError(read_error)
+
     try:
         result = _extract_oauth_callback_params(callback_url)
-    except RuntimeError as exc:
-        await _emit_oauth_error(context, str(exc))
-        raise RuntimeError(str(exc)) from None
+    except RuntimeError:
+        pass
+    else:
+        await _emit_oauth_callback_received(context)
+        return result
 
-    await _emit_oauth_callback_received(context)
-    return result
+    # Parser diagnostics may contain decoded, provider-controlled query values.
+    message = "Invalid OAuth callback URL or authorization was denied."
+    await _emit_oauth_error(context, message)
+    raise RuntimeError(message)
 
 
 async def _handle_oauth_callback(
@@ -1238,24 +1253,23 @@ async def _handle_oauth_callback(
     except (OAuthCallbackTimeoutError, OAuthFlowCancelledError):
         raise
     except Exception as exc:
-        if context.abort_event is not None and context.abort_event.is_set():
-            raise OAuthFlowCancelledError("OAuth authorization cancelled") from exc
+        reason = f"Local callback server unavailable ({type(exc).__name__})"
 
-        if not context.allow_paste_fallback:
-            message = (
-                "OAuth local callback server unavailable and paste fallback is disabled "
-                "for this connection mode."
-            )
-            await _emit_oauth_error(context, message)
-            raise OAuthFlowError(message) from exc
+    if context.abort_event is not None and context.abort_event.is_set():
+        raise OAuthFlowCancelledError("OAuth authorization cancelled")
 
-        reason = f"local callback server unavailable: {exc}"
-        logger.info(f"OAuth local callback server unavailable, fallback to paste flow: {exc}")
-        await _emit_oauth_error(
-            context,
-            f"OAuth local callback server unavailable, using paste URL fallback: {exc}",
+    if not context.allow_paste_fallback:
+        message = (
+            "OAuth local callback server unavailable and paste fallback is disabled "
+            "for this connection mode."
         )
-        return await _capture_pasted_oauth_callback(context, reason=reason)
+        await _emit_oauth_error(context, message)
+        raise OAuthFlowError(message)
+
+    message = f"{reason}; using paste URL fallback."
+    logger.info(message)
+    await _emit_oauth_error(context, message)
+    return await _capture_pasted_oauth_callback(context, reason=reason)
 
 
 class KeyringTokenStorage(TokenStorage):

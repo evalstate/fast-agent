@@ -1,3 +1,6 @@
+from typing import TYPE_CHECKING
+from urllib.parse import urlencode
+
 import httpx2 as httpx
 import pytest
 from mcp.client.auth import OAuthFlowError, OAuthRegistrationError
@@ -5,7 +8,13 @@ from mcp.shared.auth import OAuthClientInformationFull, ProtectedResourceMetadat
 from pydantic import AnyHttpUrl
 
 from fast_agent.config import MCPServerAuthSettings, MCPServerSettings
+from fast_agent.core.exceptions import walk_exception_chain
+from fast_agent.mcp import oauth_client
 from fast_agent.mcp.oauth_client import build_oauth_provider, compute_server_identity
+from fast_agent.mcp.oauth_prompt import OAuthCallbackPromptRequest, use_live_oauth_callback_prompt
+
+if TYPE_CHECKING:
+    from fast_agent.core.logging.events import Event
 
 
 def test_server_identity_canonicalizes_host_case_and_default_ports() -> None:
@@ -260,3 +269,117 @@ async def test_legacy_oauth_discovery_discards_credentials_bound_to_another_issu
     assert str(registration_request.url) == "https://new-auth.example.com/register"
     assert provider.context.client_info is None
     await flow.aclose()
+
+
+@pytest.mark.asyncio
+async def test_oauth_metadata_url_is_sent_but_diagnostics_exclude_credentials(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAST_AGENT_TRACE_MCP_OAUTH", "1")
+    monkeypatch.setattr(oauth_client, "_select_oauth_redirect_port", lambda port: port)
+    diagnostics: list[Event] = []
+    monkeypatch.setattr(oauth_client.logger, "_emit_event", diagnostics.append)
+
+    provider = build_oauth_provider(
+        MCPServerSettings(
+            name="test",
+            transport="http",
+            url="https://resource.example/mcp",
+            auth=MCPServerAuthSettings(persist="memory"),
+        ),
+        emit_console_output=False,
+    )
+    assert provider is not None
+    metadata_url = "https://test:trace-userinfo@auth.example/prm?nonce=trace-query#trace-fragment"
+    request = httpx.Request("GET", "https://resource.example/mcp")
+    flow = provider.async_auth_flow(request)
+    assert await anext(flow) is request
+    discovery = await flow.asend(
+        httpx.Response(
+            401,
+            headers={"WWW-Authenticate": f'Bearer resource_metadata="{metadata_url}"'},
+            request=request,
+        )
+    )
+    assert str(discovery.url) == metadata_url
+    next_discovery = await flow.asend(httpx.Response(404, request=discovery))
+
+    async def broken_metadata_response(_response: httpx.Response) -> None:
+        raise RuntimeError(f"Metadata request failed for {metadata_url}")
+
+    monkeypatch.setattr(
+        oauth_client, "handle_protected_resource_response", broken_metadata_response
+    )
+    # The SDK exception still propagates to its caller, but isn't serialized into a log.
+    with pytest.raises(RuntimeError, match="Metadata request failed"):
+        await flow.asend(httpx.Response(500, request=next_discovery))
+
+    stderr = capsys.readouterr().err
+    assert "https://auth.example/prm" in stderr
+    assert any(
+        "Protected resource metadata discovery failed" in item.message for item in diagnostics
+    )
+    assert any(item.type == "error" for item in diagnostics)
+    assert "https://auth.example/prm" in repr(diagnostics)
+    for secret in ("trace-userinfo", "trace-query", "trace-fragment"):
+        assert secret not in stderr
+        assert secret not in repr(diagnostics)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt_raises", [False, True])
+async def test_oauth_callback_errors_do_not_expose_sensitive_urls(
+    prompt_raises: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    authorization_url = "https://auth.example/authorize?state=authorization-secret"
+    callback_url = "http://127.0.0.1:3030/callback?code=callback-secret"
+    diagnostics: list[Event] = []
+    monkeypatch.setattr(oauth_client.logger, "_emit_event", diagnostics.append)
+
+    async def unavailable(_context: oauth_client._OAuthCallbackContext) -> None:
+        raise OSError(f"Callback listener failed for {callback_url}")
+
+    monkeypatch.setattr(oauth_client, "_capture_local_oauth_callback", unavailable)
+    errors: list[str] = []
+
+    async def event_handler(event: oauth_client.OAuthEvent) -> None:
+        if event.event_type == "oauth_error":
+            assert event.message is not None
+            errors.append(event.message)
+
+    requests: list[OAuthCallbackPromptRequest] = []
+
+    async def prompt(request: OAuthCallbackPromptRequest) -> str:
+        requests.append(request)
+        if prompt_raises:
+            raise RuntimeError(f"Prompt failed for {authorization_url}")
+        # Error descriptions are decoded query values and can contain other secrets.
+        query = urlencode({"error": "access_denied", "error_description": callback_url})
+        return f"http://127.0.0.1:3030/callback?{query}"
+
+    context = oauth_client._OAuthCallbackContext(
+        event_handler=event_handler,
+        server_name="test",
+        emit_console_output=False,
+        abort_event=None,
+        selected_redirect_port=3030,
+        redirect_path="/callback",
+        allow_paste_fallback=True,
+        authorization_url=authorization_url,
+    )
+    expected_error = "Failed to read callback" if prompt_raises else "Invalid OAuth callback"
+    with (
+        use_live_oauth_callback_prompt(prompt),
+        pytest.raises(RuntimeError, match=expected_error) as captured,
+    ):
+        await oauth_client._handle_oauth_callback(context)
+
+    assert len(requests) == 1
+    assert requests[0].authorization_url == authorization_url
+    assert "callback-secret" not in requests[0].reason
+    assert len(errors) == 2
+    exception_text = "\n".join(str(error) for error in walk_exception_chain(captured.value))
+    for secret in ("authorization-secret", "callback-secret"):
+        assert secret not in exception_text
+        assert secret not in repr(errors)
+        assert secret not in repr(diagnostics)
