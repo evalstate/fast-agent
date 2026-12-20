@@ -84,6 +84,23 @@ def _model_picker_scenario() -> TerminalCastScenario:
     )
 
 
+def _llamacpp_scenario() -> TerminalCastScenario:
+    return TerminalCastScenario(
+        name="llamacpp-local",
+        title="Connect to llama.cpp in the fast-agent model picker",
+        output=ASSETS / "models" / "llamacpp-local.cast",
+        cols=100,
+        rows=20,
+        idle_time_limit=3,
+        prompt="Translate to Italian (answer only): Good morning",
+        shell_command="fast-agent --no-update-check go --model",
+        notes=(
+            "Live inference. Requires a single llama.cpp model on localhost:19931 "
+            "(SSH forwarding works). Warms the model before capture."
+        ),
+    )
+
+
 def _skills_direct_install_scenario() -> TerminalCastScenario:
     return TerminalCastScenario(
         name="skills-direct-install",
@@ -203,6 +220,7 @@ def _scenarios() -> dict[str, TerminalCastScenario]:
     scenarios = [
         _tui_shell_scenario(),
         _model_picker_scenario(),
+        _llamacpp_scenario(),
         _skills_direct_install_scenario(),
         _skills_slash_commands_scenario(),
         _skills_over_mcp_scenario(),
@@ -239,11 +257,6 @@ def _cast_recorders() -> dict[Path, CastRecorder]:
         )
         for scenario in _scenarios().values()
     }
-    recorders[(ASSETS / "models" / "llamacpp-local.cast").relative_to(ROOT)] = CastRecorder(
-        name="llamacpp-local",
-        command="fast-agent local -m 'What is MCP in one sentence?'",
-        notes="Historical live recording of llama.cpp startup, local auto-discovery, and one-shot inference.",
-    )
     recorders[(ASSETS / "herdr" / "herdr-wake-loop.cast").relative_to(ROOT)] = CastRecorder(
         name="herdr-wake-loop",
         command=(
@@ -424,6 +437,26 @@ def asciinema_index_problems() -> list[str]:
     return _asciinema_index_problems()
 
 
+# Captions occupy a tmux status line outside the application screen.
+_KEY_STRIP = """
+caption() {
+  m set-option -t "$SESSION" 'status-format[0]' \\
+    "#[bg=colour80,fg=colour16,bold]  $1  #[bg=colour24,fg=colour231,nobold]  $2"
+}
+
+m set-option -t "$SESSION" status-position top
+m set-option -t "$SESSION" status-style 'bg=colour24,fg=colour231'
+m set-option -t "$SESSION" status on
+
+press() {
+  caption "$1" "$2"
+  sleep 0.25
+  m send-keys -t "$SESSION" "$3"
+  sleep 1
+}
+"""
+
+
 def _model_picker_record_script(scenario: TerminalCastScenario) -> str:
     navigation_wait = os.environ.get("FAST_AGENT_MODEL_PICKER_DEMO_NAVIGATION_WAIT", "1.15")
     final_wait = os.environ.get("FAST_AGENT_MODEL_PICKER_DEMO_FINAL_WAIT", "1.3")
@@ -500,7 +533,12 @@ def require_recording_tools(tools: tuple[str, ...] = ("asciinema", "tmux")) -> N
 
 
 def _terminal_demo_record_script(
-    scenario: TerminalCastScenario, *, workspace: str = "skills-demo", setup: str = "", steps: str
+    scenario: TerminalCastScenario,
+    *,
+    workspace: str = "skills-demo",
+    setup: str = "",
+    prepare: str = "",
+    steps: str,
 ) -> str:
     """Record in an isolated workspace and tmux server without user config or credentials."""
     session = f"fast_agent_docs_{scenario.name.replace('-', '_')}"
@@ -568,6 +606,7 @@ wait_for() {{
 
 m new-session -d -s "$SESSION" -x {scenario.cols} -y {scenario.rows} \\
   '{command}' \\; set-option status off
+{prepare}
 (
   trap 'm kill-session -t "$SESSION" 2>/dev/null || true' EXIT
   {steps}
@@ -606,6 +645,49 @@ printf 'Published field-notes revision 2.\\n'
 SH
 chmod +x publish-revision
 """
+
+
+def _llamacpp_record_script(scenario: TerminalCastScenario) -> str:
+    # A nonstandard loopback port exercises URL entry without publishing a real server address.
+    return _terminal_demo_record_script(
+        scenario,
+        workspace="llama.cpp",
+        setup="""endpoint=http://localhost:19931
+demo_env fast-agent --no-update-check local --home "$demo/warmup" --base-url "$endpoint" \\
+  -m "Translate to Italian (answer only): Thank you" >"$demo/warmup.log" 2>&1 || {
+    echo "Could not warm up llama.cpp at $endpoint" >&2
+    cat "$demo/warmup.log" >&2
+    exit 1
+  }
+""",
+        prepare="""wait_for 'Choose a model to start.'
+"""
+        + _KEY_STRIP
+        + """
+caption 'fast-agent go --model' 'Choose a server in the fullscreen picker'
+""",
+        steps=f"""sleep 1.1
+  press 'Tab' 'Open My Models' Tab
+  press '+' 'Connect to another address' +
+  wait_for 'Endpoint URL'
+  caption 'URL' 'Type or paste the server address (here, an SSH tunnel)'
+  type_line "$endpoint"
+  sleep 1.3
+  press 'Enter' 'Discover models on this server' Enter
+  wait_for 'Discovered models'
+  sleep 1
+  press 'Enter' 'Use this model for the current session' Enter
+  wait_for 'F3 view'
+  caption 'Prompt' 'Send a short translation request'
+  type_line {shlex.quote(scenario.prompt)}
+  sleep 0.4
+  caption 'Enter' 'Run on the loaded model'
+  m send-keys -t "$SESSION" Enter
+  wait_for ' out · ctx'
+  caption 'Reply' 'The answer came from llama.cpp'
+  sleep 1
+""",
+    )
 
 
 def _skills_direct_install_record_script(scenario: TerminalCastScenario) -> str:
@@ -1157,6 +1239,8 @@ def build() -> int:
 def _record_script(scenario: TerminalCastScenario) -> str:
     if scenario.name == "model-picker":
         return _model_picker_record_script(scenario)
+    if scenario.name == "llamacpp-local":
+        return _llamacpp_record_script(scenario)
     if scenario.name == "skills-direct-install":
         return _skills_direct_install_record_script(scenario)
     if scenario.name == "skills-slash-commands":
@@ -1305,8 +1389,20 @@ def record(name: str) -> int:
             rows=scenario.rows,
             idle_time_limit=scenario.idle_time_limit,
         )
+    if name == "llamacpp-local":
+        _skip_demo_setup(scenario.output)
     print(f"Recorded {scenario.output.relative_to(ROOT)}")
     return 0
+
+
+def _skip_demo_setup(path: Path) -> None:
+    """Start the v2 replay at tmux attachment, not while seeding the conversation."""
+    header, *lines = path.read_text(encoding="utf-8").splitlines()
+    events = [json.loads(line) for line in lines]
+    start = events[0][0]
+    for event in events:
+        event[0] = round(event[0] - start, 6)
+    path.write_text(header + "\n" + "".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
 
 
 def record_asciinema_cast(

@@ -9,36 +9,35 @@ social:
 
 # llama.cpp
 
-Start `llama-server` (or `llama serve`) and run `fast-agent local`:
+With llama.cpp running locally, connect to the active model without a config file:
 
 ```bash
-llama serve -m ./model.gguf --mmproj ./mmproj.gguf
 fast-agent local
 ```
 
-Both `fast-agent local` (or `fast-agent --local`) and `fast-agent model llamacpp`
-probe `LLAMA_ARG_HOST`/`LLAMA_ARG_PORT`, `http://localhost:9931/v1`, and
-`http://localhost:8080/v1` in order when `--base-url`/`--url` is omitted. `fast-agent local`
-selects the active model and connects over the OpenResponses `/v1/responses` API with no
-config file needed.
+Need to start a server first? Run `llama-server -m ./model.gguf --port 9931`
+in a separate terminal, replacing `./model.gguf` with the path to your model.
 
-In the [fullscreen model picker](../index.md#connect-to-llamacpp-or-vllm),
-open **My Models**, select the detected **llama.cpp** server and press
-**Enter**. Choose a model and press **Enter** to use it or **Ctrl+S** to
-save it. **Ctrl+R** refreshes the list. If the server isn't detected,
-press **Enter** on the **llama.cpp** row to edit the suggested URL.
+## Choose a model or enter a URL
 
-This recording from an earlier release shows `fast-agent local -m` discovering
-a running llama.cpp server and sending a one-shot prompt to a local model.
+Run `fast-agent go --model` to open the [model picker](../index.md#connect-to-llamacpp-or-vllm).
+In a chat, press **Ctrl+X** then **M** instead.
+
+Watch how to enter a URL in **My Models** and translate a greeting. The demo
+uses an [SSH tunnel](#connect-through-ssh) to reach a remote llama.cpp server
+with Qwen4-35B-A3B already warm.
 
 <div
   class="fa-terminal-demo"
+  role="group"
+  aria-label="Terminal recording: enter a llama.cpp URL, choose Qwen4 and translate a greeting"
+  data-fa-asciinema-autoplay="false"
   data-fa-asciinema-cast="../../../assets/models/llamacpp-local.cast"
-  data-fa-asciinema-cols="96"
-  data-fa-asciinema-rows="24"
-  data-fa-asciinema-poster="npt:0:05.49"
+  data-fa-asciinema-cols="100"
+  data-fa-asciinema-rows="20"
+  data-fa-asciinema-poster="npt:0:05.0"
   data-fa-asciinema-speed="1"
-  data-fa-asciinema-idle-time-limit="1.3"
+  data-fa-asciinema-idle-time-limit="3"
   data-fa-asciinema-fit="width"
 >
   <div class="fa-terminal-theme-switch" aria-label="Terminal theme">
@@ -52,10 +51,56 @@ a running llama.cpp server and sending a one-shot prompt to a local model.
 <!--
 Cast asset:
 - Source: docs/docs/assets/models/llamacpp-local.cast
+- Record: uv run scripts/docs.py cast-build llamacpp-local
 - Replay locally: asciinema play docs/docs/assets/models/llamacpp-local.cast
 -->
 
+Press **Tab** to open **My Models**.
+
+- **Local server:** Select **llama.cpp** and press **Enter** to list its models.
+  **Ctrl+R** refreshes the list. If the server isn't detected, press **Enter**
+  on its row to edit the suggested URL.
+- **Another server:** Press **+** and enter the server URL, or paste it directly
+  into the picker. Both `https://lab.example` and `https://lab.example/v1` work.
+  Press **Enter** to discover models.
+
+Select a model and press **Enter** to use it for this session, or **Ctrl+S**
+to save it. For example, save it as `qwen-lab` and reconnect with
+`fast-agent go --model qwen-lab`.
+
+![My Models showing a detected llama.cpp server with one model on localhost:9931](../../assets/models/picker/09-local-servers.png)
+
+### Connect through SSH
+
+To follow the recording, keep this tunnel open in another terminal. Replace
+`user@server` with your SSH destination. The remote server can stay bound to
+its own loopback address.
+
+```bash
+ssh -N -L 127.0.0.1:19931:127.0.0.1:9931 user@server
+```
+
+Enter `http://localhost:19931` in the picker. Leave **Authentication** set to
+**None** if the server doesn't require a key. To skip the picker, run:
+
+```bash
+fast-agent local --base-url http://localhost:19931
+```
+
+### Connect with an API key
+
+The picker requires HTTPS for credentials, even on localhost. Enter the HTTPS
+URL, press **Tab** to focus **Authentication**, then use **←** or **→** to
+choose **Environment variable**. Press **Tab** and enter the variable name
+(e.g. `LLAMA_CPP_TOKEN`), not the key itself. **Session bearer** accepts a
+temporary token, but you can't save that connection.
+
 ## Everyday usage
+
+Without an explicit URL, `fast-agent local` (or `fast-agent --local`) and
+`fast-agent model llamacpp` check `LLAMA_ARG_HOST`/`LLAMA_ARG_PORT`, then
+`http://localhost:9931/v1`, then `http://localhost:8080/v1`. `fast-agent local`
+uses the OpenResponses `/v1/responses` API.
 
 `fast-agent local` accepts the same flags as `fast-agent go`:
 

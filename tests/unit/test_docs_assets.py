@@ -116,6 +116,17 @@ def test_mcp_inspect_recorders_use_high_resolution_timelines() -> None:
     assert """wait_for_pane "$SESSION" 'Docs Legacy Remote'""" in legacy_script
 
 
+def test_llamacpp_replay_connects_by_url_and_gets_a_reply() -> None:
+    path = ROOT / "docs" / "docs" / "assets" / "models" / "llamacpp-local.cast"
+    plain = strip_ansi(_cast_output(path)).replace("\x1b(B", "")
+    connect = plain.index("Endpoint URL", plain.index("My Models"))
+    discover = plain.index("Discovered models", connect)
+    assert "localhost:19931" in plain[connect:discover]
+    prompt = plain.index("Good morning", discover)
+    assert "buongiorno" in plain[prompt:].lower()
+    assert " out · ctx" in plain[prompt:]
+
+
 def test_mcp_tool_schema_cast_shows_declared_output_schema() -> None:
     path = ROOT / "docs" / "docs" / "assets" / "tui" / "mcp-tool-schema.cast"
     output = _cast_output(path)
