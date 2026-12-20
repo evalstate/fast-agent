@@ -9,10 +9,50 @@ social:
 
 # llama.cpp
 
-With llama.cpp running locally, connect to the active model without a config file:
+## Start with `fast-agent local`
+
+If llama.cpp is already running, start a chat with one command:
 
 ```bash
 fast-agent local
+```
+
+fast-agent finds the server and connects to the active model. No config file
+or model name is needed. Here it finds Qwen4-35B-A3B on port `9931` and
+answers a question with the model already warm.
+
+<div
+  class="fa-terminal-demo"
+  role="group"
+  aria-label="Terminal recording: fast-agent local finds llama.cpp and opens a chat"
+  data-fa-asciinema-autoplay="false"
+  data-fa-asciinema-cast="../../../assets/models/llamacpp-quickstart.cast"
+  data-fa-asciinema-cols="90"
+  data-fa-asciinema-rows="18"
+  data-fa-asciinema-poster="npt:0:07.788999"
+  data-fa-asciinema-speed="1"
+  data-fa-asciinema-idle-time-limit="3"
+  data-fa-asciinema-fit="width"
+>
+  <div class="fa-terminal-theme-switch" aria-label="Terminal theme">
+    <button type="button" data-fa-terminal-theme="auto">Auto</button>
+    <button type="button" data-fa-terminal-theme="light">Light</button>
+    <button type="button" data-fa-terminal-theme="dark">Dark</button>
+  </div>
+  <div data-fa-asciinema-target></div>
+</div>
+
+<!--
+Cast asset:
+- Source: docs/docs/assets/models/llamacpp-quickstart.cast
+- Record: uv run scripts/docs.py cast-build llamacpp-quickstart
+- Replay locally: asciinema play docs/docs/assets/models/llamacpp-quickstart.cast
+-->
+
+To ask one question and exit, add `-m`:
+
+```bash
+fast-agent local -m "Name the capital of Italy. One word."
 ```
 
 Need to start a server first? Run `llama-server -m ./model.gguf --port 9931`
@@ -20,12 +60,15 @@ in a separate terminal, replacing `./model.gguf` with the path to your model.
 
 ## Choose a model or enter a URL
 
-Run `fast-agent go --model` to open the [model picker](../index.md#connect-to-llamacpp-or-vllm).
-In a chat, press **Ctrl+X** then **M** instead.
+To switch models without leaving the chat, press **Ctrl+X** then **M**.
+To start directly in the [model picker](../index.md#connect-to-llamacpp-or-vllm), run:
 
-Watch how to enter a URL in **My Models** and translate a greeting. The demo
-uses an [SSH tunnel](#connect-through-ssh) to reach a remote llama.cpp server
-with Qwen4-35B-A3B already warm.
+```bash
+fast-agent go --model
+```
+
+Press **Tab** to open **My Models**. This time, the demo connects to a
+remote llama.cpp server through an [SSH tunnel](#connect-through-ssh).
 
 <div
   class="fa-terminal-demo"
@@ -54,8 +97,6 @@ Cast asset:
 - Record: uv run scripts/docs.py cast-build llamacpp-local
 - Replay locally: asciinema play docs/docs/assets/models/llamacpp-local.cast
 -->
-
-Press **Tab** to open **My Models**.
 
 - **Local server:** Select **llama.cpp** and press **Enter** to list its models.
   **Ctrl+R** refreshes the list. If the server isn't detected, press **Enter**
@@ -105,9 +146,6 @@ uses the OpenResponses `/v1/responses` API.
 `fast-agent local` accepts the same flags as `fast-agent go`:
 
 ```bash
-# One-shot prompt
-fast-agent local -m "Summarize this repo"
-
 # Multimodal input (works automatically when llama-server has --mmproj loaded)
 fast-agent local --attach screenshot.png -m "What error is shown?"
 

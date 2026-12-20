@@ -89,6 +89,7 @@ account credentials. Choose the scenario by what you want to show:
 | --- | --- |
 | `tui-shell` | Review Git changes, check inference with **F4**, then copy shell output into a draft. |
 | `model-picker` | Open `fast-agent go --model`, switch providers, filter models and toggle long context with placeholder keys. |
+| `llamacpp-quickstart` | Start a chat with `fast-agent local`. Requires one active llama.cpp model on port `9931` or `8080`. The recorder warms up the model first. |
 | `llamacpp-local` | Connect through **My Models** and translate a greeting. Requires one model on `http://localhost:19931` (see [SSH forwarding](../models/providers/llamacpp.md#connect-through-ssh)). A separate prompt warms it up before capture. |
 | `skills-direct-install`, `skills-slash-commands` | Install and check for updates from a temporary Git repository using the CLI or fullscreen Live. |
 | `skills-over-mcp` | Browse and install from a local SEP-2640 server. The manifest digest checks integrity, not publisher identity. |

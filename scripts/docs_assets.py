@@ -84,6 +84,20 @@ def _model_picker_scenario() -> TerminalCastScenario:
     )
 
 
+def _llamacpp_quickstart_scenario() -> TerminalCastScenario:
+    return TerminalCastScenario(
+        name="llamacpp-quickstart",
+        title="Start a chat with fast-agent local",
+        output=ASSETS / "models" / "llamacpp-quickstart.cast",
+        cols=90,
+        rows=18,
+        idle_time_limit=3,
+        prompt="Name the capital of Italy. One word.",
+        shell_command="bash --noprofile --rcfile .demo-shell -i",
+        notes="Live inference. Warms up the active model on a locally discoverable llama.cpp server.",
+    )
+
+
 def _llamacpp_scenario() -> TerminalCastScenario:
     return TerminalCastScenario(
         name="llamacpp-local",
@@ -220,6 +234,7 @@ def _scenarios() -> dict[str, TerminalCastScenario]:
     scenarios = [
         _tui_shell_scenario(),
         _model_picker_scenario(),
+        _llamacpp_quickstart_scenario(),
         _llamacpp_scenario(),
         _skills_direct_install_scenario(),
         _skills_slash_commands_scenario(),
@@ -645,6 +660,37 @@ printf 'Published field-notes revision 2.\\n'
 SH
 chmod +x publish-revision
 """
+
+
+def _llamacpp_quickstart_record_script(scenario: TerminalCastScenario) -> str:
+    return _terminal_demo_record_script(
+        scenario,
+        workspace="llama.cpp",
+        setup=r"""printf '%s\n' "PS1='\$ '" "export CI=1" > .demo-shell
+demo_env fast-agent --no-update-check local --home "$demo/warmup" \
+  -m "Name the capital of France. One word." >"$demo/warmup.log" 2>&1 || {
+    cat "$demo/warmup.log" >&2
+    exit 1
+  }
+""",
+        prepare="""wait_for '$'
+"""
+        + _KEY_STRIP
+        + """
+caption 'fast-agent local' 'Connect to the active llama.cpp model'
+""",
+        steps=f"""sleep 0.4
+  type_line 'fast-agent local'
+  sleep 0.6
+  m send-keys -t "$SESSION" Enter
+  wait_for 'F3 view'
+  sleep 0.6
+  type_line {shlex.quote(scenario.prompt)}
+  sleep 0.4
+  m send-keys -t "$SESSION" Enter
+  wait_for ' out · ctx'
+""",
+    )
 
 
 def _llamacpp_record_script(scenario: TerminalCastScenario) -> str:
@@ -1239,6 +1285,8 @@ def build() -> int:
 def _record_script(scenario: TerminalCastScenario) -> str:
     if scenario.name == "model-picker":
         return _model_picker_record_script(scenario)
+    if scenario.name == "llamacpp-quickstart":
+        return _llamacpp_quickstart_record_script(scenario)
     if scenario.name == "llamacpp-local":
         return _llamacpp_record_script(scenario)
     if scenario.name == "skills-direct-install":
@@ -1389,7 +1437,7 @@ def record(name: str) -> int:
             rows=scenario.rows,
             idle_time_limit=scenario.idle_time_limit,
         )
-    if name == "llamacpp-local":
+    if name in {"llamacpp-quickstart", "llamacpp-local"}:
         _skip_demo_setup(scenario.output)
     print(f"Recorded {scenario.output.relative_to(ROOT)}")
     return 0

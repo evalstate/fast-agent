@@ -116,6 +116,15 @@ def test_mcp_inspect_recorders_use_high_resolution_timelines() -> None:
     assert """wait_for_pane "$SESSION" 'Docs Legacy Remote'""" in legacy_script
 
 
+def test_llamacpp_quickstart_discovers_a_model_without_the_picker() -> None:
+    path = ROOT / "docs" / "docs" / "assets" / "models" / "llamacpp-quickstart.cast"
+    plain = strip_ansi(_cast_output(path)).replace("\x1b(B", "")
+    discovered = plain.index("Local llama.cpp:", plain.index("fast-agent local"))
+    prompt = plain.index("capital of Italy", discovered)
+    assert "Rome" in plain[prompt:]
+    assert "My Models" not in plain
+
+
 def test_llamacpp_replay_connects_by_url_and_gets_a_reply() -> None:
     path = ROOT / "docs" / "docs" / "assets" / "models" / "llamacpp-local.cast"
     plain = strip_ansi(_cast_output(path)).replace("\x1b(B", "")

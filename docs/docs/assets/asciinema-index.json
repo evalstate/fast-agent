@@ -160,6 +160,32 @@
       "embedded": [
         {
           "autoplay": false,
+          "cols": 90,
+          "fit": "width",
+          "idle_time_limit": 3.0,
+          "page": "docs/docs/models/providers/llamacpp.md",
+          "poster": "npt:0:07.788999",
+          "reference": "../../../assets/models/llamacpp-quickstart.cast",
+          "rows": 18
+        }
+      ],
+      "height": 18,
+      "idle_time_limit": 3.0,
+      "line_count": 103,
+      "notes": "Live inference. Warms up the active model on a locally discoverable llama.cpp server.",
+      "path": "docs/docs/assets/models/llamacpp-quickstart.cast",
+      "present": true,
+      "problems": [],
+      "record_command": "uv run scripts/docs.py cast-build llamacpp-quickstart",
+      "recorder": "llamacpp-quickstart",
+      "timestamp": 1797791544,
+      "title": "Start a chat with fast-agent local",
+      "width": 90
+    },
+    {
+      "embedded": [
+        {
+          "autoplay": false,
           "cols": 104,
           "fit": "width",
           "idle_time_limit": 1.3,
