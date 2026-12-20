@@ -1363,15 +1363,23 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             return
         # One native step per attempt. History still holds all turns; never
         # attribute an earlier receipt to a later (possibly unmetered) response.
+        start_time = request.attempt_started_at
         for i, turn in enumerate(turns[start:-1]):
             trace.model_returned(
-                Prompt.assistant(""), model=request.model, response_id=response_id, usage=turn
+                Prompt.assistant(""),
+                model=request.model,
+                response_id=response_id,
+                start_time=start_time,
+                usage=turn,
             )
+            # Extra usage records have no separately observed dispatch time.
+            start_time = None
             response_id = f"{request.request_id}:{request.attempt}:{i + 1}"
         trace.model_returned(
             response,
             model=request.model,
             response_id=response_id,
+            start_time=start_time,
             failure=request.failure,
             usage=turns[-1] if start < len(turns) else request.pending,
             partial=request.partial,

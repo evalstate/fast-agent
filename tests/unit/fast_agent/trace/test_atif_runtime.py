@@ -171,6 +171,58 @@ async def test_recording_error_is_not_a_tool_error_or_retry(
     assert len(_rows(journal_path(output), "event")) == 1
 
 
+async def test_single_compaction_step_spans_the_inference_without_early_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = tmp_path / "compaction.atif.jsonl"
+    agent = _FakeAgent(_turn("one", "1") + _turn("two", "2") + _turn("three", "3"))
+    start = "2026-12-18T00:00:02+00:00"
+    end = "2026-12-18T00:00:57.571220+00:00"
+    now = "2026-12-18T00:00:00+00:00"
+    monkeypatch.setattr("fast_agent.trace.runtime._now", lambda: now)
+
+    class Summarizer(PassthroughLLM):
+        async def generate(self, *args: Any, **kwargs: Any):
+            nonlocal now
+            now = start  # The child opened before the request.
+            return await super().generate(*args, **kwargs)
+
+        async def _apply_prompt_provider_specific(self, *args: Any, **kwargs: Any):
+            nonlocal now
+            now = end  # No streaming: usage and the response arrive together.
+            self.usage_accumulator.add_turn(_usage(10))
+            return Prompt.assistant("checkpoint summary")
+
+    llm = Summarizer(name="summary")
+    agent.llm = llm
+    monkeypatch.setattr("fast_agent.history.compaction._archive_history", lambda *_: None)
+    monkeypatch.setattr(
+        "fast_agent.history.compaction._session_persistence_enabled", lambda _: False
+    )
+    async with trace.capture_run(output):
+        with trace.invocation("one", ["current"]):
+            await compact_conversation(agent, settings=CompactionSettings(keep_turns=1))
+
+    _, child = _rows(output, "trajectory")
+    assert child["final_metrics"]["total_duration_ms"] == pytest.approx(55_571.22)
+    assert (child["start_time"], child["end_time"]) == (start, end)
+    assert child["final_metrics"]["total_input_tokens"] == 10
+    steps = _rows(output, "step")
+    (summary,) = [s for s in steps if s["source"] == "agent"]
+    timing = llm.usage_accumulator.turns[-1].timing
+    assert timing is not None and summary["metrics"]["duration_ms"] == timing.duration_ms
+    (boundary,) = [s["compaction"] for s in steps if "compaction" in s]
+    child_id = boundary["compaction_trajectory_id"]
+    rows = map(json.loads, journal_path(output).read_text().splitlines())
+    (terminal,) = [
+        r["event"]["step"]
+        for r in rows
+        if r.get("trajectory_id") == child_id
+        and "stop_reason" in r.get("event", {}).get("step", {})
+    ]
+    assert (terminal["start_time"], terminal["end_time"]) == (start, end)
+
+
 @pytest.mark.parametrize("commit", [True, False])
 async def test_compaction_charges_child_even_if_archive_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commit: bool

@@ -87,6 +87,17 @@ files to close or adds the workers’ token counts to its own ATIF totals.
 Keep the entire tree private. A child does **not** inherit `--atif2-tool-errors`.
 If you kill a worker, its `.atif-e.jsonl` journal may be the only file it leaves.
 
+## Compare latency and elapsed time
+
+Use `step.metrics.duration_ms` for request latency when available. It can include
+earlier attempts and retry delays. The journal records each inference attempt’s
+own `start_time` and `end_time`; tool results may extend the consolidated step.
+
+`trajectory.final_metrics.total_duration_ms` measures elapsed time across the
+steps, including gaps and counting overlaps only once. A single compaction
+inference spans the call itself, not the preparation before it. Don’t add a
+child’s duration to a parent interval that already covers the same time.
+
 ## Account for interrupted requests
 
 Each provider attempt visible to fast-agent has its own `response_id`. ATIF

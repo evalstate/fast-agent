@@ -755,6 +755,7 @@ class RequestUsage:
     request_id: str = field(default_factory=lambda: uuid4().hex)
     attempt: int = 0
     response_id: str | None = None
+    attempt_started_at: str | None = None
     pending: TurnUsage | None = None
     failure: BaseException | None = None
     partial: bool = False
@@ -766,8 +767,9 @@ class RequestUsage:
         self.failure = None
         self.pending = None
         self.partial = False
-        if dispatch:
-            trace.model_progress(self.response_id, model=self.model)
+        self.attempt_started_at = trace.model_started(
+            self.response_id, model=self.model, dispatch=dispatch
+        )
 
     def observe(self, turn: TurnUsage, *, partial: bool) -> None:
         """Snapshots replace, never add. The final provider return takes precedence."""
@@ -775,7 +777,13 @@ class RequestUsage:
             return
         self.partial = partial
         self.pending = turn
-        trace.model_progress(self.response_id, model=self.model, usage=turn, partial=partial)
+        trace.model_progress(
+            self.response_id,
+            model=self.model,
+            usage=turn,
+            partial=partial,
+            start_time=self.attempt_started_at,
+        )
 
     def commit_pending(self) -> None:
         """Promote a final receipt even when normal finalization was interrupted.

@@ -424,8 +424,23 @@ def input_message(message: PromptMessageExtended | str) -> None:
         scope.trajectory.input_event_id = scope.run.last_event_id
 
 
+def model_started(response_id: str, *, model: str | None, dispatch: bool) -> str | None:
+    """Time even a local inference, without declaring a dispatch for a possible replay."""
+    if not enabled():
+        return None
+    start_time = _now()
+    if dispatch:
+        model_progress(response_id, model=model, start_time=start_time)
+    return start_time
+
+
 def model_progress(
-    response_id: str, *, model: str | None, usage: TurnUsage | None = None, partial: bool = False
+    response_id: str,
+    *,
+    model: str | None,
+    usage: TurnUsage | None = None,
+    partial: bool = False,
+    start_time: str | None = None,
 ) -> None:
     """Write a recoverable step before dispatch and on each provider receipt.
 
@@ -439,6 +454,8 @@ def model_progress(
         from fast_agent.trace.mapping import progress_step
 
         step = progress_step(response_id, model, usage, partial=partial)
+        if start_time is not None:
+            step["start_time"] = start_time
         scope.run.event(scope.trajectory, response_id=response_id, step=step)
 
 
@@ -447,6 +464,7 @@ def model_returned(
     *,
     model: str | None = None,
     response_id: str | None = None,
+    start_time: str | None = None,
     failure: BaseException | None = None,
     usage: TurnUsage | None = None,
     partial: bool = False,
@@ -460,6 +478,7 @@ def model_returned(
 
         if FAST_AGENT_SYNTHETIC_FINAL_CHANNEL in (message.channels or {}):
             return
+        end_time = _now()
         inference_id = response_id or uuid4().hex
         declarations = {
             call_id: f"{inference_id}:{i}" for i, call_id in enumerate(message.tool_calls or {})
@@ -473,6 +492,10 @@ def model_returned(
             partial=partial,
             failure=failure,
         )
+        # ATIF derives elapsed time from step bounds, not metrics.duration_ms.
+        # That metric covers the whole request and may include retries and backoff.
+        if start_time is not None:
+            step.update(start_time=start_time, end_time=end_time)
         scope.trajectory.declarations = declarations if step.get("actions") else {}
         scope.run.event(scope.trajectory, response_id=inference_id, step=step)
         if (

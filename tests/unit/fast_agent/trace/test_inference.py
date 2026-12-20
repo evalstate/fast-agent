@@ -159,17 +159,28 @@ async def test_transport_failure_is_an_attempt_even_without_a_receipt(
     assert "private diagnostic" not in journal_path(output).read_text()
 
 
-async def test_concurrent_requests_on_same_llm_do_not_share_usage(tmp_path: Path) -> None:
+async def test_concurrent_requests_on_same_llm_do_not_share_usage_or_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     started, resume = asyncio.Event(), asyncio.Event()
+    first_start = "2026-12-18T00:00:01+00:00"
+    second_start = "2026-12-18T00:00:02+00:00"
+    second_end = "2026-12-18T00:00:03+00:00"
+    first_end = "2026-12-18T00:00:04+00:00"
+    now = first_start
+    monkeypatch.setattr("fast_agent.trace.runtime._now", lambda: now)
 
     class Overlap(PassthroughLLM):
         async def _apply_prompt_provider_specific(self, multipart_messages, *args, **kwargs):
+            nonlocal now
             text = multipart_messages[-1].first_text()
             self._observe_stream_usage(_usage(int(text)), partial=True)
             self.usage_accumulator.add_turn(_usage(int(text)))
             if text == "1":
                 started.set()
                 await resume.wait()
+            else:
+                now = second_end
             return Prompt.assistant(text)
 
     output = tmp_path / "overlap.atif.jsonl"
@@ -177,15 +188,24 @@ async def test_concurrent_requests_on_same_llm_do_not_share_usage(tmp_path: Path
     async with capture_run(output):
         pending = asyncio.create_task(llm.generate([Prompt.user("1")]))
         await started.wait()
+        now = second_start
         second = await llm.generate([Prompt.user("2")])
+        now = first_end
         resume.set()
         first = await pending
 
     # Journal order is by first receipt, not completion order.
-    assert [
-        (step["content"][0]["text"], step["metrics"]["input_tokens"])
-        for step in _rows(output, "step")
-    ] == [("1", 1), ("2", 2)]
+    steps = _rows(output, "step")
+    assert [(step["content"][0]["text"], step["metrics"]["input_tokens"]) for step in steps] == [
+        ("1", 1),
+        ("2", 2),
+    ]
+    assert [(s["start_time"], s["end_time"]) for s in steps] == [
+        (first_start, first_end),
+        (second_start, second_end),
+    ]
+    (trajectory,) = _rows(output, "trajectory")
+    assert trajectory["final_metrics"]["total_duration_ms"] == 3_000
     for expected, reply in enumerate([first, second], 1):
         report = message_usage_report(reply)
         assert report
@@ -284,6 +304,55 @@ async def test_failed_warm_stream_never_changes_context(tmp_path: Path, partial:
     )
     for private in ("sensitive", "not-for-export"):
         assert private not in journal_path(output).read_text()
+
+
+async def test_stream_retry_bounds_exclude_backoff_but_trajectory_includes_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start = "2026-12-18T00:00:01+00:00"
+    failed = "2026-12-18T00:00:03+00:00"
+    retry = "2026-12-18T00:00:08+00:00"
+    end = "2026-12-18T00:00:11+00:00"
+    now = start
+    monkeypatch.setattr("fast_agent.trace.runtime._now", lambda: now)
+
+    class Stream(PassthroughLLM):
+        async def _apply_prompt_provider_specific(self, *args: Any, **kwargs: Any):
+            nonlocal now
+            if now == start:
+                now = "2026-12-18T00:00:02+00:00"
+                self._observe_stream_usage(_usage(7))
+                now = failed
+                raise httpx.ReadError("interrupted")
+            now = "2026-12-18T00:00:09+00:00"
+            self._observe_stream_usage(_usage(8), partial=True)
+            now = end
+            final = _usage(11)
+            self._observe_stream_usage(final)
+            self._finalize_turn_usage(final)
+            return Prompt.assistant("done")
+
+        async def _wait_before_retry(self, *args: Any, **kwargs: Any) -> None:
+            nonlocal now
+            now = retry
+
+    output = tmp_path / "stream.atif.jsonl"
+    llm = Stream(provider=Provider.OPENAI)
+    llm.retry_count = 1
+    async with capture_run(output):
+        await llm.generate([Prompt.user("hello")])
+
+    steps = _rows(output, "step")
+    assert [(s["start_time"], s["end_time"]) for s in steps] == [(start, failed), (retry, end)]
+    (trajectory,) = _rows(output, "trajectory")
+    assert trajectory["final_metrics"]["total_duration_ms"] == 10_000
+    assert trajectory["final_metrics"]["total_input_tokens"] == 18
+    terminal = [
+        e["step"]
+        for e in _rows(journal_path(output), "event")
+        if "stop_reason" in e.get("step", {})
+    ]
+    assert [(s["start_time"], s["end_time"]) for s in terminal] == [(start, failed), (retry, end)]
 
 
 async def test_receipts_replace_counters_and_never_leak_stale_subsets(tmp_path: Path) -> None:
