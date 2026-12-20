@@ -829,6 +829,22 @@ class TestCompactConversation:
         assert agent.message_history == history
         assert agent.llm.verb is None
 
+    @pytest.mark.parametrize("has_calls", [True, False])
+    async def test_summary_rejects_tool_use_even_with_text(self, has_calls):
+        from unittest.mock import AsyncMock
+
+        history = _turn("one", "1") + _turn("two", "2")
+        agent = _FakeAgent(history)
+        response = _assistant("not a checkpoint", tool_call=has_calls)
+        response.stop_reason = LlmStopReason.END_TURN if has_calls else LlmStopReason.TOOL_USE
+        agent.llm.generate = AsyncMock(return_value=response)
+
+        with pytest.raises(CompactionError, match="requested tool use"):
+            await compact_conversation(agent, settings=CompactionSettings(keep_turns=1))
+
+        assert agent.message_history == history
+        agent.llm.generate.assert_awaited_once()
+
     async def test_empty_summary_leaves_history_unchanged(self):
         from fast_agent.history.compaction import CompactionError
 

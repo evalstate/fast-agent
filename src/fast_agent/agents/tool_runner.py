@@ -179,6 +179,7 @@ class ToolRunner:
         self._turn_messages: list[PromptMessageExtended] = list(messages)
         self._request_params = request_params
         self._tools = tools
+        self._last_llm_tools: list[Tool] | None = None
         # Immutable sidecar of prepared definition tags for the advertised tool list.
         # Empty MappingProxyType means "model turn with no tag claims" (never invent live tags).
         self._prepared_tool_tags: Mapping[str, PreparedToolTagContext] = (
@@ -302,11 +303,13 @@ class ToolRunner:
     async def _call_llm(self) -> PromptMessageExtended:
         commit_count = self._agent._history_commit_count
         try:
+            tools = self._tools_for_next_llm_call()
             assistant_message = await self._agent._tool_runner_llm_step(
                 self._delta_messages,
                 request_params=self._request_params,
-                tools=self._tools_for_next_llm_call(),
+                tools=tools,
             )
+            self._last_llm_tools = tools
         finally:
             # Rendering can fail or be cancelled after the LLM step commits history.
             # Those inputs (including any tool response) already belong to history,
@@ -779,6 +782,11 @@ class ToolRunner:
     def agent(self) -> object:
         """Agent currently being driven by this tool runner."""
         return self._agent
+
+    @property
+    def last_llm_tools(self) -> list[Tool] | None:
+        """Tools advertised on the last model step, after structured-turn suppression."""
+        return self._last_llm_tools
 
     @property
     def request_params(self) -> RequestParams | None:

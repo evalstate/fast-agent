@@ -346,6 +346,9 @@ class OpenAILLM(
     config_section: str | None = None
     provider_profile: ClassVar[OpenAIProviderProfile | None] = None
 
+    # Chat Completions can retain the cached tool prefix with tool_choice="none".
+    supports_compaction_tool_schemas: ClassVar[bool] = True
+
     # OpenAI-specific parameter exclusions
     OPENAI_EXCLUDE_FIELDS: ClassVar[set[str]] = {
         FastAgentLLM.PARAM_MESSAGES,

@@ -49,6 +49,8 @@ from fast_agent.utils.count_display import format_bytes
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping
 
+    from mcp import Tool
+
     from fast_agent.config import CompactionSettings
     from fast_agent.context import Context
     from fast_agent.interfaces import FastAgentLLMProtocol
@@ -786,8 +788,11 @@ async def _client_summary(
     prompt_text: str,
     *,
     context_window: int | None = None,
+    tools: list[Tool] | None = None,
 ) -> _CheckpointContent:
-    """Summarize with a side-channel call to the agent's own model (no tools)."""
+    """Summarize with a side-channel call, never running tools."""
+    if not tools or not getattr(llm, "supports_compaction_tool_schemas", False):
+        tools = None
     summary_max_tokens = _resolve_summary_max_tokens(llm, context_window)
     prepared_source = _trim_summary_source_for_budget(
         summary_source,
@@ -795,12 +800,18 @@ async def _client_summary(
         context_window=context_window,
         summary_max_tokens=summary_max_tokens,
     )
-    summary_params = RequestParams(max_tokens=summary_max_tokens)
-    try:
+
+    async def generate(
+        source: list[PromptMessageExtended], max_tokens: int
+    ) -> PromptMessageExtended:
+        params = RequestParams(max_tokens=max_tokens)
+        if tools:
+            params.sampling_tool_choice = "none"
         with _compacting(llm):
-            response = await llm.generate(
-                prepared_source + [Prompt.user(request_text)], summary_params, tools=None
-            )
+            return await llm.generate(source + [Prompt.user(request_text)], params, tools=tools)
+
+    try:
+        response = await generate(prepared_source, summary_max_tokens)
     except Exception as exc:
         if not is_context_length_overflow_error(exc):
             raise
@@ -824,12 +835,9 @@ async def _client_summary(
             summary_max_tokens=retry_max_tokens,
             budget_scale=0.5,
         )
-        with _compacting(llm):
-            response = await llm.generate(
-                retry_source + [Prompt.user(request_text)],
-                RequestParams(max_tokens=retry_max_tokens),
-                tools=None,
-            )
+        response = await generate(retry_source, retry_max_tokens)
+    if response.tool_calls or response.stop_reason == LlmStopReason.TOOL_USE:
+        raise CompactionError("Compaction model requested tool use; history unchanged.")
     if response.stop_reason in {LlmStopReason.ERROR, LlmStopReason.CANCELLED}:
         raise CompactionError(
             f"Compaction model returned {response.stop_reason.value}; history unchanged."
@@ -906,14 +914,15 @@ async def compact_conversation(
     instructions: str | None = None,
     recent_tool_exchanges: int | None = None,
     pending_context_tokens: int = 0,
+    summary_tools: list[Tool] | None = None,
     on_start: Callable[[], None] | None = None,
     trigger: str | None = None,
 ) -> CompactionResult:
     """
     Compact the agent's history into a checkpoint summary plus recent turns.
 
-    The summarization request is a side-channel model call (no tools, history
-    untouched on failure). On success the agent history is replaced and the
+    The summarization request is a side-channel model call (no tool execution,
+    history untouched on failure). On success the agent history is replaced and the
     usage accumulator's context size is overridden with an estimate until the
     next turn reports server-observed usage.
     """
@@ -965,6 +974,7 @@ async def compact_conversation(
                 request_text,
                 prompt_text,
                 context_window=context_window,
+                tools=summary_tools,
             )
 
     archive_file = _archive_history(agent, history)

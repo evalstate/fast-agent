@@ -38,7 +38,10 @@ A compaction does three things:
 2. **Summarizes.** The compact region is sent to the agent's model with a
    summarization prompt asking for a handoff summary for "another LLM that will
    resume the work." This is a side-channel call — it does not add the request to
-   your history, and uses no tools.
+   your history or execute tools. On supported Chat Completions providers,
+   automatic summaries reuse the previous step's tool definitions with
+   `tool_choice: "none"` to preserve the prompt prefix for caching. If the
+   model requests a tool anyway, the summary is rejected.
 3. **Replaces.** History becomes `templates + summary + recent turns`. The
    summary is a clearly-marked message (it shows as `compacted` in `/history`),
    not an ordinary user message. The original pre-compaction history is archived
