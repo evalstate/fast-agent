@@ -2,6 +2,7 @@
 
 import asyncio
 import fnmatch
+import os
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import suppress
@@ -649,6 +650,20 @@ class McpPtcCoordinator:
                 unavailable[name] = "no functions loaded"
         return unavailable
 
+    def _sandbox_environment(self) -> dict[str, str]:
+        """Snapshot only model-visible values, never the shell's full environment."""
+        from fast_agent.integrations.hc_children import hc_terminal_id
+
+        assert self._context is not None and self._context.config is not None
+        config = self._context.config
+        names = ("USER", "LOGNAME", *config.ptc.inherit_env)
+        env = config.child_environment(
+            base={key: os.environ[key] for key in names if key in os.environ}
+        )
+        if terminal := hc_terminal_id():
+            env["HC_TERMINAL_ID"] = terminal
+        return env
+
     def build_model_tools(
         self,
         runtime: ProgrammaticToolRuntime,
@@ -696,6 +711,7 @@ class McpPtcCoordinator:
             events_sources=events_sources,
             skills_sources=skills_sources,
             routes=routes,
+            environment=self._sandbox_environment if shell_runtime_enabled else None,
             file_read=shell_runtime_enabled or READ_TEXT_FILE_TOOL_NAME in filesystem_tools,
             file_write=shell_runtime_enabled or WRITE_TEXT_FILE_TOOL_NAME in filesystem_tools,
             tool_format=runtime.resolve_tool_format(

@@ -200,8 +200,8 @@ def test_search_without_upfront_tool_functions() -> None:
     description = _description(runtime, [*GITHUB, *HF])
 
     assert runtime.catalog.search_active and not runtime.catalog.upfront
-    assert "call the function of the same name here" in description
-    assert "network, find them with `search_tools`" in description
+    assert "corresponding Python function" in description
+    assert "Find available functions with `search_tools`" in description
     for tool in [*GITHUB, *HF]:
         assert tool.name not in description
 

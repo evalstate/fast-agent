@@ -43,7 +43,10 @@ _WRITE_OPERATIONS = frozenset(
 class SandboxFilesystem(AbstractOS):
     """Forward Monty's file callbacks to local Python, without caches or deferred writes."""
 
-    def __init__(self, *, read: bool, write: bool) -> None:
+    def __init__(self, *, read: bool, write: bool, environ: dict[str, str] | None = None) -> None:
+        self._environ = dict(environ or {})
+        if read:
+            self._environ["HOME"] = Path.home().as_posix()  # os.path.expanduser("~")
         self._read = read
         self._write = write
         self._lock = asyncio.Lock()
@@ -58,12 +61,8 @@ class SandboxFilesystem(AbstractOS):
         is_async: bool,
         **_future_kwargs: Any,
     ) -> Any:
-        # Do not expose arbitrary host environment variables, clocks or other OS functionality.
-        # Allow read-only HOME lookup so os.path.expanduser("~") works when file reading is enabled.
-        if name == "os.getenv":
-            if self._read and args and args[0] == "HOME":
-                return self._run(name, args, kwargs)
-            return NOT_HANDLED
+        if name in {"os.getenv", "os.environ"}:
+            return self.dispatch(name, args, kwargs)
         if name != "open" and not name.startswith("Path."):
             return NOT_HANDLED
         return self._run(name, args, kwargs)
@@ -210,12 +209,10 @@ class SandboxFilesystem(AbstractOS):
 
     # AbstractOS supplies Monty's bounded walk/glob implementation using the methods above.
     def getenv(self, key: str, default: str | None = None) -> str | None:
-        if key == "HOME":
-            return Path.home().as_posix()
-        raise NotImplementedError
+        return self._environ.get(key, default)
 
     def get_environ(self) -> dict[str, str]:
-        raise NotImplementedError
+        return self._environ.copy()
 
 
 @contextmanager

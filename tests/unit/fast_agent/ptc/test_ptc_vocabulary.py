@@ -169,8 +169,10 @@ async def test_canonical_stubs_keep_enums_but_not_schema_bounds_or_shell_aliases
         command = surface.find("shell")
         assert command is not None and command.stub is not None
         assert "For longer work, omit timeout" in command.stub
-        assert "process(action='wait')" in command.stub
-        assert "background=true for servers or services" in command.stub
+        assert "wait action of `process`" in command.stub
+        assert "stop action of `process`" in command.stub
+        assert "background=True for servers or services" in command.stub
+        assert not re.search(r"background=(true|false)\b", command.stub)
         descriptions = [tool.description or "" for tool in (await agent.list_tools()).tools]
         assert any("await shell(" in text for text in descriptions)  # the code tool's text
         assert not any("Instructions may call the shell" in text for text in descriptions)

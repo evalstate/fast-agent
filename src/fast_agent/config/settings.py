@@ -413,6 +413,16 @@ class Settings(BaseSettings):
             else "path" in self.logger.model_fields_set
         )
 
+    def child_environment(self, *, base: dict[str, str]) -> dict[str, str]:
+        """Apply this configuration's home policy to an explicit child environment."""
+        from fast_agent.home import build_child_environment
+
+        return build_child_environment(
+            active_home=self._fast_agent_home,
+            no_home=self._fast_agent_no_home,
+            base=base,
+        )
+
     @field_validator("commands", mode="before")
     @classmethod
     def _validate_plugin_commands(cls, value: Any) -> dict[str, PluginCommandActionSpec] | None:

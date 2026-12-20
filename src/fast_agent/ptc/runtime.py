@@ -141,12 +141,12 @@ SearchObserver = Callable[[str, dict[str, Any], ToolSearchResult], None]
 # Sandbox errors from trying to do I/O directly instead of through tool functions.
 _DIRECT_IO_ERROR = re.compile(
     r"PermissionError|Module `os` has no member"
-    r"|Cannot resolve imported module `(?:subprocess|shutil|glob|io|socket|urllib|http|requests)"
+    r"|Cannot resolve imported module `(?:shutil|glob|io|socket|urllib|http|requests)"
 )
 # The same, when file operations are served by tools: only processes and other I/O are missing.
 _UNSUPPORTED_IO_ERROR = re.compile(
     r"Module `os` has no member"
-    r"|Cannot resolve imported module `(?:subprocess|shutil|glob|io|socket|urllib|http|requests)"
+    r"|Cannot resolve imported module `(?:shutil|glob|io|socket|urllib|http|requests)"
 )
 # Built-in methods and standard-library modules the sandbox lacks. Models otherwise work around
 # them in sandbox code (e.g. a hand-rolled str.maketrans) instead of using the system Python.
@@ -335,6 +335,7 @@ class ProgrammaticToolRuntime:
         self._pool: AsyncMonty | None = None
         self._pool_stack = AsyncExitStack()
         self._store = SandboxStore()
+        self._environment: Callable[[], dict[str, str]] | None = None
         self._file_read = False
         self._file_write = False
         self._lock = asyncio.Lock()
@@ -375,6 +376,7 @@ class ProgrammaticToolRuntime:
         tool_format: PtcToolFormat = "json",
         output_guidance: PtcOutputGuidance = "off",
         result_byte_limit: int | None = None,
+        environment: Callable[[], dict[str, str]] | None = None,
         file_read: bool = False,
         file_write: bool = False,
         sources: Mapping[str, str] | None = None,
@@ -417,6 +419,7 @@ class ProgrammaticToolRuntime:
         self._direct_shell_tool = next(
             (tool.name for tool in direct if _returns_shell_output(tool)), None
         )
+        self._environment = environment
         self._file_read = file_read
         self._file_write = file_write
         self._catalog = self._build_catalog(
@@ -636,7 +639,7 @@ class ProgrammaticToolRuntime:
         if not calls:
             return "No functions are available to do it."
         examples = ", ".join(f"`{call}`" for call in calls)
-        return f"Call the functions from this code instead, e.g. {examples}."
+        return f"Check for a suitable function. Available calls include {examples}."
 
     def _direct_io_hint(self, detail: str, catalog: PtcCatalog) -> str:
         """Point code that tried to do I/O itself at the tool functions that can."""
@@ -819,7 +822,11 @@ class ProgrammaticToolRuntime:
             )
             from fast_agent.ptc.files import SandboxFilesystem
 
-            files = SandboxFilesystem(read=self._file_read, write=self._file_write)
+            files = SandboxFilesystem(
+                read=self._file_read,
+                write=self._file_write,
+                environ=self._environment() if self._environment else None,
+            )
             dispatches = calls.tasks
             lookup: dict[str, Callable[..., Awaitable[Any]]] = {
                 name: self._host_function(function, calls)
@@ -896,6 +903,11 @@ class ProgrammaticToolRuntime:
         return report
 
     def _error_hints(self, detail: str, catalog: PtcCatalog) -> str:
+        if any(m[1].split(".")[0] == "subprocess" for m in _MISSING_MODULE.finditer(detail)):
+            hint = "\nHint: Remove the `subprocess` import and any other unused imports. "
+            if shell := catalog.shell_function:
+                return hint + f"Call `{shell.example_call()}` directly to run commands."
+            return hint + "Monty cannot launch processes itself. " + self._io_guidance(catalog)
         return self._direct_io_hint(detail, catalog) or _sandbox_gap_hint(detail, catalog)
 
     def _name_hints(self, undefined: set[str], catalog: PtcCatalog) -> str:
@@ -1227,25 +1239,33 @@ def _sandbox_gap_hint(detail: str, catalog: PtcCatalog) -> str:
             '\nHint: `open(..., "x")` is not supported in the sandbox; check '
             '`not os.path.exists(path)` and open with `"w"` instead.'
         )
-    shell_call = (
-        f'`await {catalog.shell_function.python_name}(command="python3 script.py")`'
-        if catalog.shell_function is not None
-        else "`python3` in `shell()`"
+    shell = catalog.shell_function
+    fallback = (
+        f' or run a script via `await {shell.python_name}(command="python3 script.py")`'
+        if shell is not None
+        else ""
     )
+    if "TypeError: first argument must be string or compiled pattern" in detail:
+        return (
+            "\nHint: Monty's `re` expects text. If using a bytes pattern, "
+            f"use `data.find(b'...')` for literal matches{fallback}."
+        )
+    if "LookupError: unknown encoding:" in detail:
+        return (
+            "\nHint: Monty's codec support is limited (no Latin-1). "
+            f"Check the encoding name{fallback}."
+        )
     syntax_match = _MONTY_UNSUPPORTED_SYNTAX.search(detail)
     if syntax_match is not None:
         construct = syntax_match.group(1).strip().rstrip(".")
-        return (
-            f"\nHint: Monty does not support {construct}; rewrite without it or run a script "
-            f"via {shell_call}."
-        )
+        return f"\nHint: Monty does not support {construct}; rewrite without it{fallback}."
     builtin_match = _MONTY_UNSUPPORTED_BUILTIN.search(detail)
     if builtin_match is not None:
         name = builtin_match.group(1) or builtin_match.group(2)
         if name == "super":
             return (
-                "\nHint: Monty does not support `super()`; call the base class method directly "
-                f"or run a script via {shell_call}."
+                "\nHint: Monty does not support `super()`; call the base class method "
+                f"directly{fallback}."
             )
         return (
             f"\nHint: Monty does not support `@{name}`; use a plain method or module-level "
@@ -1254,21 +1274,11 @@ def _sandbox_gap_hint(detail: str, catalog: PtcCatalog) -> str:
     if _MONTY_UNSUPPORTED_SUBCLASS.search(detail) is not None:
         return (
             "\nHint: Monty only supports inheriting from user-defined classes or `object`; "
-            f"use composition or run a script via {shell_call}."
+            f"use composition{fallback}."
         )
     mod_match = _MISSING_MODULE.search(detail)
     if mod_match is not None:
         mod_name = mod_match.group(1).split(".")[0]
-        if mod_name == "subprocess":
-            shell_name = (
-                catalog.shell_function.python_name
-                if catalog.shell_function is not None
-                else "shell"
-            )
-            return (
-                "\nHint: `subprocess` is unavailable in Monty; use "
-                f"`await {shell_name}(command=...)` instead."
-            )
         sources = {s.casefold(): s for s in catalog.sources.values()}
         if mod_name.casefold() in sources:
             src = sources[mod_name.casefold()]

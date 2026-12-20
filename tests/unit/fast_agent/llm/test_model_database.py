@@ -633,18 +633,28 @@ def test_deepseek_v4_flash_uses_learned_shell_contract() -> None:
     for model_name in (
         "deepseek-flash",
         "deepseek-v4-flash",
-        "deepseek-v4-pro",
         "deepseek-ai/DeepSeek-V4-Flash-0731",
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214",
     ):
         params = ModelDatabase.get_model_params(model_name)
 
         assert params is not None
+        assert params.ptc_enabled is True
         assert params.managed_process_poll_folding is True
         assert params.shell_tool_name == "Shell"
         assert params.shell_tool_requires_description is False
         assert params.shell_edit_tool == "write_text_file"
-        assert params.model_specific == ModelDatabase.MODEL_PREFERS_WRITER_EDITOR
+        assert params.model_specific == ModelDatabase.PYTHON_SANDBOX_REMINDER
+        assert "When using `exec_sandbox`" in params.model_specific
+        assert "Python, not JavaScript" in params.model_specific
+        assert "write_text_file" not in params.model_specific
         assert "heredoc" not in params.model_specific.casefold()
+
+    pro = ModelDatabase.get_model_params("deepseek-v4-pro")
+    assert pro is not None
+    assert pro.ptc_enabled is False
+    assert pro.model_specific == ModelDatabase.MODEL_PREFERS_WRITER_EDITOR
+    assert "write_text_file" in pro.model_specific
 
 
 def test_gemini_37_flash_uses_validated_shell_contract() -> None:

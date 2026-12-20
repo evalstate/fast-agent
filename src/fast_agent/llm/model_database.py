@@ -379,6 +379,10 @@ class ModelDatabase:
         "existing file, provide the exact current `old_string`. Do not serialize "
         "independent file-tool calls across turns when they can be issued together."
     )
+    PYTHON_SANDBOX_REMINDER = (
+        "When using `exec_sandbox`, write Python, not JavaScript: "
+        "use `r = await shell(...)`, not `const r = ...`."
+    )
 
     OPENAI_O_CLASS_REASONING = _effort_spec(["low", "medium", "high"], default="medium")
 
@@ -959,7 +963,12 @@ class ModelDatabase:
         shell_tool_name="Shell",
         shell_edit_tool="write_text_file",
     )
-    DEEPSEEK_V4_FLASH = _model_variant(DEEPSEEK_V4_PRO, ptc_enabled=True)
+    # Flash defaults to PTC, where the direct writer/editor contract does not apply.
+    DEEPSEEK_V4_FLASH = _model_variant(
+        DEEPSEEK_V4_PRO,
+        ptc_enabled=True,
+        model_specific=PYTHON_SANDBOX_REMINDER,
+    )
     DEEPSEEK_V41_FLASH = _model_variant(DEEPSEEK_V4_FLASH, tokenizes=[*OPENAI_VISION, "image/gif"])
 
     # Shared by the HF V4.1 Flash checkpoints. Combined schema+tools

@@ -578,9 +578,34 @@ def test_instructions_show_a_concrete_tool_call_for_io() -> None:
         },
     )
 
-    code_tool, *_ = runtime.model_tools([TOOLS[0], shell])
-
+    code_tool, *_ = runtime.model_tools([TOOLS[0], programmatic_shell_tool(shell)])
     assert "e.g. `r = await bash(command=...)`" in (code_tool.description or "")
+
+    # An arbitrary first function, even one named like a shell, isn't an I/O example.
+    code_tool, *_ = runtime.model_tools([TOOLS[0], shell])
+    prose = (code_tool.description or "").split("Available functions:")[0]
+    assert "await bash(" not in prose and "await orders__get_orders(" not in prose
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read,write", [(True, False), (False, True), (True, True), (False, False)])
+async def test_io_guidance_follows_file_access(tmp_path: Path, read: bool, write: bool) -> None:
+    runtime = ProgrammaticToolRuntime(ProgrammaticToolCallingSettings(enabled=True))
+    tool = runtime.model_tools([], file_read=read, file_write=write)[0]
+    prose = (tool.description or "").split("Available functions:")[0]
+    files = prose.partition("`os` for ")[2].partition(".")[0]
+    (tmp_path / "in").write_text("test")
+    try:
+        for code, advertised in [
+            ('open("in").read()', "reading" in files),
+            ('open("out", "w").write("ok")', "writing" in files),
+            ('slice_file("in")', "slice_file(" in prose),
+        ]:
+            result = await runtime.execute({"code": code}, RecordingDispatcher(), cwd=str(tmp_path))
+            assert advertised == (not result.is_error), (code, _text(result))
+        assert ("read(n)" in prose) is read
+    finally:
+        await runtime.close()
 
 
 def test_instructions_point_runs_at_the_store_for_shared_state() -> None:
@@ -2076,6 +2101,43 @@ async def test_nested_ptc_calls_record_start_offset_and_timing_ms(runtime) -> No
 
 
 @pytest.mark.asyncio
+async def test_error_hints_do_not_invent_a_shell(runtime) -> None:
+    runtime.model_tools([])
+    for code in ("import subprocess", "def f():\n    yield 1"):
+        result = await runtime.execute({"code": code}, RecordingDispatcher())
+        assert result.is_error
+        assert "Hint:" in _text(result)
+        assert "shell(" not in _text(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "hint"),
+    [
+        ("import re\nre.search(b'a', b'abc')", "bytes pattern"),
+        ("b'abc'.decode('latin1')", "Latin-1"),
+    ],
+)
+async def test_binary_data_errors_suggest_system_python_only_with_shell(
+    code: str, hint: str
+) -> None:
+    from fast_agent.tools.shell_tool_definitions import build_ptc_shell_tool
+
+    shell = programmatic_shell_tool(build_ptc_shell_tool(shell_name="bash"))
+    rt = ProgrammaticToolRuntime(ProgrammaticToolCallingSettings(enabled=True))
+    try:
+        for tools in ([], [shell]):
+            rt.model_tools(tools)
+            result = await rt.execute({"code": code}, RecordingDispatcher())
+            assert result.is_error
+            _, marker, guidance = _text(result).partition("Hint:")
+            assert marker and hint in guidance
+            assert ('await shell(command="python3 script.py")' in guidance) == bool(tools)
+    finally:
+        await rt.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("type_check", [True, False])
 async def test_monty_1_7_error_hints_for_unsupported_imports_and_syntax(
     type_check: bool,
@@ -2086,15 +2148,18 @@ async def test_monty_1_7_error_hints_for_unsupported_imports_and_syntax(
     rt = ProgrammaticToolRuntime(
         ProgrammaticToolCallingSettings(enabled=True, type_check=type_check)
     )
-    rt.model_tools([shell_tool])
+    rt.model_tools([shell_tool], file_read=True)
     dispatcher = RecordingDispatcher()
     try:
-        # subprocess import
-        sub_res = await rt.execute({"code": "import subprocess"}, dispatcher)
-        assert sub_res.is_error
+        # A pre-bound shell needs no subprocess import, even with file access enabled.
+        sub_res = await rt.execute(
+            {"code": 'import subprocess, textwrap\nawait shell(command="true")'}, dispatcher
+        )
+        assert sub_res.is_error and not dispatcher.calls
         sub_text = _text(sub_res)
-        assert "Hint:" in sub_text
+        assert "Remove the `subprocess` import" in sub_text
         assert "await shell(command=...)" in sub_text
+        assert "open()" not in sub_text
 
         # Unsupported stdlib modules
         for mod in ("io", "string", "difflib", "heapq", "struct"):

@@ -134,7 +134,7 @@ def test_export_preserves_deepseek_shell_contract() -> None:
     assert manifest.metadata.shell_tool_name == "Shell"
     assert manifest.metadata.shell_tool_requires_description is False
     assert manifest.metadata.shell_edit_tool == "write_text_file"
-    assert manifest.metadata.model_specific == ModelDatabase.MODEL_PREFERS_WRITER_EDITOR
+    assert manifest.metadata.model_specific == ModelDatabase.PYTHON_SANDBOX_REMINDER
 
 
 def test_export_preserves_hf_namespace_before_database_lookup() -> None:
