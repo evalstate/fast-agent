@@ -413,15 +413,22 @@ async def test_harness_mcp_connect_protects_host_execution_and_credentials() -> 
     agent = _SimulatedMcpAgent(shell=False)
     set_harness_tools(agent, True)
 
-    stdio = await agent.call_tool(
-        SLASH_COMMAND_TOOL_NAME,
-        {"command": "/mcp connect --name run sh -c 'echo unsafe'"},
-    )
-    stdio_text = get_text(stdio.content[0])
-    assert stdio.is_error
-    assert stdio_text is not None
-    assert "Shell access is required" in stdio_text
-    assert agent.attached_servers == []
+    for target in (
+        "sh -c 'echo unsafe'",
+        "npx -c 'echo unsafe'",
+        "npx -y demo-server",
+        "uvx demo-server",
+        "@scope/demo-server",
+    ):
+        stdio = await agent.call_tool(
+            SLASH_COMMAND_TOOL_NAME,
+            {"command": f"/mcp connect --name run {target}"},
+        )
+        stdio_text = get_text(stdio.content[0])
+        assert stdio.is_error
+        assert stdio_text is not None
+        assert "Shell access is required" in stdio_text
+        assert agent.attached_servers == []
 
     auth = await agent.call_tool(
         SLASH_COMMAND_TOOL_NAME,
