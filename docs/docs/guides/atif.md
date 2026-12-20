@@ -87,6 +87,26 @@ files to close or adds the workers’ token counts to its own ATIF totals.
 Keep the entire tree private. A child does **not** inherit `--atif2-tool-errors`.
 If you kill a worker, its `.atif-e.jsonl` journal may be the only file it leaves.
 
+## Compare latency and elapsed time
+
+If a request fails after two seconds, waits five seconds and succeeds in three,
+the two steps report **2,000 ms** and **3,000 ms** of inference. The request
+took **10,000 ms**. Choose the clock that answers your question:
+
+| Question | Field |
+| --- | --- |
+| How long did this attempt take? | `step.metrics.duration_ms` and, for streaming, `time_to_first_token_ms`. Both restart after backoff. |
+| How long did the caller wait, including retries? | `step.extensions["ai.fast-agent"].request_duration_ms` on the final response. |
+| How much time did the recorded work span? | `trajectory.final_metrics.total_duration_ms` spans steps and actions. Session totals span the session’s trajectories. Gaps count and overlaps count only once. |
+| How long was recording open? | `session.extensions["ai.fast-agent"].capture_duration_ms` includes idle time and interrupted waits. Written at capture close, before file consolidation. |
+
+Tool results can extend a consolidated step beyond the inference. A single
+compaction inference spans the call itself, not preparation before it. If
+several completions share one observed dispatch, fast-agent records the
+receipts without guessing individual inference latencies. In older traces,
+`step.metrics.extensions["ai.fast-agent"].timing_scope: request` identifies
+whole-request timings stored in the native metric.
+
 ## Account for interrupted requests
 
 Each provider attempt visible to fast-agent has its own `response_id`. ATIF
@@ -111,6 +131,11 @@ and retries inside an SDK or gateway may be invisible. Reconcile incomplete
 runs with provider billing before comparing harnesses.
 
 ## Diagnose a failed tool
+
+A known local execution that raises instead of returning gets an action
+`end_time` and `error.code: tool_exception`, without output or exception text.
+A cancelled wait or lost remote connection gets an `action.interrupted`
+extension instead. Neither proves that the remote tool stopped.
 
 When a tool returns an error, v2 records `errored: true` and the code
 `tool_error`. By default it marks withheld output in `modified_fields.output`
@@ -150,6 +175,43 @@ In v2, you can follow a tool call into a [subagent](subagents.md) or see
 how much a [compaction](compaction.md) summary cost in tokens. Updates from
 [MCP tasks](../mcp/tasks.md) and [events](../mcp/events.md) are distinct
 from your prompts. Token counts depend on what the provider reports.
+
+## fast-agent extensions in ATIF v2
+
+fast-agent uses one namespace, `ai.fast-agent`, with `version: 1` inside it.
+This is the extension version, not the ATIF schema version. Standard ATIF
+readers can ignore it. Fields are optional and appear on the object they
+describe, under `extensions["ai.fast-agent"]`:
+
+| Object | Additional fields |
+| --- | --- |
+| Session | `run_id`, `root_run_id`, `parent_run_id`, `capture_duration_ms` |
+| Session and trajectory | `provider_usage_complete`, `token_totals` for incomplete accounting |
+| Agent step | `usage_status`, `in_progress`, `receipt` (stream snapshot), `stop_reason`, `phase`, `empty_response`, `error_content_omitted`, `order_inferred`, `stream_events_received`, `timeout_seconds`, `request_duration_ms` |
+| Step metrics | `timing_scope`, `time_to_response_ms` (first non-reasoning activity), `usage_schema`, `upstream_provider`, `requested_service_tier`, `service_tier`, `tool_use_prompt_tokens`, `observed_cost_usd_lower_bound`, `excluded_subsets` (inconsistent cache or reasoning counts) |
+| Action | `provider_call_id` links the native, unique action ID to the original call |
+| Step compaction | `strategy`, `template_messages`, `compacted_messages`, `retained_prompt_index`, `retained_prompt_messages`, `tail_messages`, `tokens_after_estimate` |
+
+Standalone records have `type: "extension"` and
+`extension.namespace: "ai.fast-agent"`. Read `extension.data.kind` to identify
+them. The data includes a timestamp, session and trajectory IDs, and the action
+ID when applicable. These records do not add steps, tokens or elapsed time to
+ATIF totals.
+
+| What happened | Built-in kinds |
+| --- | --- |
+| Request, replay or resumed turn | `model.request`, `model.replay`, `turn.resumed` |
+| Rejection, interruption, nested or undeclared execution | `action.rejected`, `action.interrupted`, `action.dispatched`, `action.received`, `action.child` |
+| Tool loop, transformed observations and generated final messages | `interrupted_tool_repair`, `tool_loop_error`, `tool_observation`, `tool_media`, `structured_finalization`, `synthetic_final` |
+| herdr workers | `hc.launch`, `hc.worker`, `hc.message` |
+| MCP sampling | `mcp.sampling` |
+| MCP tasks (`mcp.task.` prefix) | `created`, `resumed`, `detached`, `pushed`, `polled`, `queued`, `delivered`, `acknowledged`, `cancel_requested`, `expired` |
+| MCP subscriptions (`mcp.subscription.` prefix) | `created`, `resumed`, `updated`, `switched`, `polled`, `unsubscribed`, `completed`, `terminated` |
+| MCP events (`mcp.event.` prefix) | `queued`, `dropped`, `delivered` |
+
+For example, `action.received` can carry a nested tool result that belongs to
+an outer tool call. It is not another model turn. Native tool calls normally
+use ATIF `actions` and `output`, not these extension records.
 
 ## Record from Python
 

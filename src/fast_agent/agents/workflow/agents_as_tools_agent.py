@@ -1069,7 +1069,7 @@ class AgentsAsToolsAgent(McpAgent):
 
         instance_name = f"{child.name}[{instance}]"
         with (
-            run_trace.action(correlation_id, tool_name) as receipt,
+            run_trace.action(correlation_id, tool_name, local=True) as receipt,
             run_trace.child(instance_name, call_id=correlation_id),
         ):
             return await self._execute_child_clone(

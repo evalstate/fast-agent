@@ -1992,7 +1992,11 @@ class McpAgent(ABC, ToolAgent):
                 reason="unavailable",
             )
         else:
-            with trace.action(call.correlation_id, call.execution_tool_name) as receipt:
+            with trace.action(
+                call.correlation_id,
+                call.execution_tool_name,
+                local=trace.enabled() and self._handles_tool_locally(call.execution_tool_name),
+            ) as receipt:
                 start_time = time.perf_counter()
                 result = await self.call_tool(
                     call.execution_tool_name,

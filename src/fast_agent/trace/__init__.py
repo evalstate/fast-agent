@@ -13,11 +13,13 @@ from fast_agent.trace.runtime import (
     invocation,
     model_progress,
     model_returned,
+    model_started,
     note,
     note_changed,
     observation,
     observation_snapshot,
     outcome,
+    timestamp,
     worker_output,
 )
 
@@ -34,10 +36,12 @@ __all__ = [
     "invocation",
     "model_progress",
     "model_returned",
+    "model_started",
     "note",
     "note_changed",
     "observation",
     "observation_snapshot",
     "outcome",
+    "timestamp",
     "worker_output",
 ]
