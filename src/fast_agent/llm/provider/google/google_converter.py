@@ -16,6 +16,7 @@ from mcp_types import (
     Tool,
 )
 
+from fast_agent.llm.provider.google.signed_parts import restore_signed_parts
 from fast_agent.mcp.helpers.content_helpers import (
     canonicalize_tool_result_content_for_llm,
     get_image_data,
@@ -66,6 +67,9 @@ class GoogleConverter:
                     )
                     for call_id, call in message.tool_calls.items()
                 )
+
+            if message.role == "assistant":
+                parts = restore_signed_parts(message, parts)
 
             if parts:
                 google_role = (
@@ -210,15 +214,14 @@ class GoogleConverter:
                 if tool_result.is_error
                 else {"result": output_text}
             )
-            fn_response_part = types.Part(
-                function_response=types.FunctionResponse(
+            parts.append(
+                types.Part.from_function_response(
                     name=tool_name,
                     id=tool_call_id,
                     response=function_response_payload,
                     parts=media_parts or None,
                 )
             )
-            parts.append(fn_response_part)
 
         return [types.Content(role="user", parts=parts)]
 

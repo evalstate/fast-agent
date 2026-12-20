@@ -23,6 +23,7 @@ from mcp_types import Tool as McpTool
 from fast_agent.constants import (
     DEFAULT_MAX_ITERATIONS,
     FAST_AGENT_SAFETY_DETAILS,
+    GOOGLE_SIGNED_PARTS,
     REASONING,
 )
 from fast_agent.core.exceptions import ModelConfigError, ProviderKeyError
@@ -38,6 +39,7 @@ from fast_agent.llm.provider.google._stream_capture import (
     stream_capture_filename,
 )
 from fast_agent.llm.provider.google.google_converter import GoogleConverter, GoogleToolResult
+from fast_agent.llm.provider.google.signed_parts import signed_layout
 from fast_agent.llm.provider.streaming_timeouts import (
     await_stream_start,
     with_stream_idle_timeout,
@@ -780,14 +782,16 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         *,
         capture_base,
     ) -> types.Candidate | None:
-        state.last_chunk = chunk
         candidate = chunk.candidates[0] if chunk.candidates else None
+        # A usage-only tail must not discard the candidate's finish reason or grounding.
+        if candidate is not None or state.last_chunk is None:
+            state.last_chunk = chunk
         finish_reason = getattr(candidate, "finish_reason", None)
         state.finish_reported |= finish_reason not in (
             None,
             types.FinishReason.FINISH_REASON_UNSPECIFIED,
         )
-        if getattr(chunk, "usage_metadata", None):
+        if chunk.usage_metadata is not None:
             state.usage_metadata = chunk.usage_metadata
             self._track_google_usage(
                 chunk,
@@ -1246,7 +1250,17 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
     ) -> PromptMessageExtended:
         assistant = Prompt.assistant(*responses, stop_reason=stop_reason, tool_calls=tool_calls)
         channels = dict(assistant.channels or {})
-        reasoning_blocks = GoogleNativeLLM._extract_reasoning_blocks(candidate_content)
+        parts = candidate_content.parts if candidate_content and candidate_content.parts else []
+        if any(part.thought_signature is not None for part in parts):
+            channels[GOOGLE_SIGNED_PARTS] = [signed_layout(parts)]
+            # Keep original boundaries and whitespace for signed reasoning.
+            reasoning_blocks = [
+                TextContent(type="text", text=part.text)
+                for part in parts
+                if part.thought and part.text
+            ]
+        else:
+            reasoning_blocks = GoogleNativeLLM._extract_reasoning_blocks(candidate_content)
         if reasoning_blocks:
             channels[REASONING] = reasoning_blocks
         if stop_reason == LlmStopReason.SAFETY:
@@ -1339,7 +1353,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         # Caller supplies the full set of messages to send (history + turn)
         conversation_history: list[types.Content] = list(message or [])
 
-        self.logger.debug(f"Google completion requested with messages: {conversation_history}")
+        self.logger.debug(f"Google completion requested with {len(conversation_history)} messages")
         self._log_chat_progress(self.chat_turn(), model=request_params.model)
 
         suppress_tools = self._google_suppress_tools(request_params, tools, suppress_tools)
@@ -1377,7 +1391,6 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
                 streaming_timeout=request_params.streaming_timeout,
                 requested_service_tier=service_tier,
             )
-            self.logger.debug("Google generate_content response:", data=api_response)
             self._track_google_usage(
                 api_response,
                 model_name,
@@ -1515,11 +1528,9 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         request_params: RequestParams,
     ) -> list[types.Content]:
         conversation_history: list[types.Content] = []
-        provider_history = self.history.get()
-        if request_params.use_history and provider_history and len(multipart_messages) > 1:
-            conversation_history.extend(provider_history)
-            conversation_history.extend(self._new_messages_since_last_assistant(multipart_messages))
-        elif request_params.use_history and len(multipart_messages) > 1:
+        # Provider memory is diagnostic only; a reload, edit or compaction can replace
+        # the supplied prefix independently of the last request.
+        if request_params.use_history and len(multipart_messages) > 1:
             conversation_history.extend(self._convert_to_provider_format(multipart_messages[:-1]))
         conversation_history.extend(
             self._google_turn_messages(
@@ -1529,20 +1540,6 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         )
         return conversation_history
 
-    def _new_messages_since_last_assistant(
-        self,
-        multipart_messages: list[PromptMessageExtended],
-    ) -> list[types.Content]:
-        last_assistant_index = -1
-        for idx, message in enumerate(multipart_messages):
-            if message.role == "assistant":
-                last_assistant_index = idx
-
-        new_messages = multipart_messages[last_assistant_index + 1 : -1]
-        if not new_messages:
-            return []
-        return self._convert_to_provider_format(new_messages)
-
     def _google_turn_messages(
         self,
         multipart_messages: list[PromptMessageExtended],
@@ -1550,7 +1547,17 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         model: str,
     ) -> list[types.Content]:
         last_message = multipart_messages[-1]
-        turn_messages = self._google_tool_result_messages(multipart_messages, last_message)
+        turn_messages: list[types.Content] = []
+        if last_message.tool_results:
+            calls = next(
+                (
+                    m.tool_calls
+                    for m in reversed(multipart_messages)
+                    if m.role == "assistant" and m.tool_calls
+                ),
+                {},
+            )
+            turn_messages = self._google_tool_result_messages(last_message, calls)
         if last_message.content:
             turn_messages.extend(self._converter.convert_to_google_content([last_message]))
         if not turn_messages:
@@ -1577,84 +1584,37 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
 
     def _google_tool_result_messages(
         self,
-        multipart_messages: list[PromptMessageExtended],
-        last_message: PromptMessageExtended,
+        message: PromptMessageExtended,
+        calls: Mapping[str, CallToolRequest],
     ) -> list[types.Content]:
-        if not last_message.tool_results:
-            return []
-
-        id_to_name = self._last_assistant_tool_names(multipart_messages)
-        tool_results_pairs: list[GoogleToolResult] = []
-        for call_id, result in last_message.tool_results.items():
-            tool_name = id_to_name.get(call_id)
-            if not tool_name:
+        results = message.tool_results or {}
+        for call_id in results:
+            if call_id not in calls:
                 raise ValueError(
                     f"Google FunctionResponse cannot resolve function name for call '{call_id}'."
                 )
-            tool_results_pairs.append((tool_name, call_id, result))
-        if not tool_results_pairs:
-            return []
-        return self._converter.convert_function_results_to_google(tool_results_pairs)
 
-    @staticmethod
-    def _last_assistant_tool_names(
-        multipart_messages: list[PromptMessageExtended],
-    ) -> dict[str, str]:
-        for message in reversed(multipart_messages):
-            if message.role != "assistant" or not message.tool_calls:
-                continue
-
-            id_to_name: dict[str, str] = {}
-            for call_id, call in message.tool_calls.items():
-                with suppress(Exception):
-                    id_to_name[call_id] = call.params.name
-            return id_to_name
-        return {}
+        # Parallel tools may finish out of order. Gemini expects the original call order.
+        pairs: list[GoogleToolResult] = [
+            (call.params.name, call_id, results[call_id])
+            for call_id, call in calls.items()
+            if call_id in results
+        ]
+        return self._converter.convert_function_results_to_google(pairs)
 
     def _convert_extended_messages_to_provider(
         self, messages: list[PromptMessageExtended]
     ) -> list[types.Content]:
-        """
-        Convert PromptMessageExtended list to Google types.Content format.
-        This is called fresh on every API call from _convert_to_provider_format().
-
-        Args:
-            messages: List of PromptMessageExtended objects
-
-        Returns:
-            List of Google types.Content objects
-        """
-        # Build mapping of tool call ID to tool name from all assistant messages in the history
-        id_to_name: dict[str, str] = {}
-        for msg in messages:
-            if msg.role == "assistant" and msg.tool_calls:
-                for call_id, call in msg.tool_calls.items():
-                    with suppress(Exception):
-                        id_to_name[call_id] = call.params.name
-
+        """Rebuild the native history from the supplied transcript, in order."""
+        calls: Mapping[str, CallToolRequest] = {}
         converted: list[types.Content] = []
-        for msg in messages:
-            if msg.tool_results:
-                tool_results_pairs: list[GoogleToolResult] = []
-                for call_id, result in msg.tool_results.items():
-                    tool_name = id_to_name.get(call_id)
-                    if not tool_name:
-                        raise ValueError(
-                            "Google FunctionResponse cannot resolve function name "
-                            f"for call '{call_id}'."
-                        )
-                    tool_results_pairs.append((tool_name, call_id, result))
-
-                if tool_results_pairs:
-                    converted.extend(
-                        self._converter.convert_function_results_to_google(tool_results_pairs)
-                    )
-                # If there is also direct content in this message, convert and append it
-                if msg.content:
-                    converted.extend(self._converter.convert_to_google_content([msg]))
-            else:
-                converted.extend(self._converter.convert_to_google_content([msg]))
-
+        for message in messages:
+            # Generated IDs may recur after a restart. Only use the preceding batch.
+            if message.role == "assistant" and message.tool_calls:
+                calls = message.tool_calls
+            if message.tool_results:
+                converted.extend(self._google_tool_result_messages(message, calls))
+            converted.extend(self._converter.convert_to_google_content([message]))
         return converted
 
     def _map_finish_reason(self, finish_reason: object) -> LlmStopReason:
@@ -1705,10 +1665,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         # distinct and match downstream SDK behavior.
         response_schema = model
 
-        # Convert the last user message to provider-native content for the current turn
-        turn_messages: list[types.Content] = []
-        if last_message:
-            turn_messages = self._converter.convert_to_google_content([last_message])
+        turn_messages = self._google_conversation_history(multipart_messages, request_params)
 
         # Delegate to unified completion with structured options enabled (no tools)
         assistant_msg = await self._google_completion(
@@ -1736,9 +1693,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
 
         request_params = self.get_request_params(request_params)
 
-        turn_messages: list[types.Content] = []
-        if last_message:
-            turn_messages = self._converter.convert_to_google_content([last_message])
+        turn_messages = self._google_conversation_history(multipart_messages, request_params)
 
         assistant_msg = await self._google_completion(
             turn_messages,

@@ -21,6 +21,7 @@ from mcp_types import (
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.tool_agent import ToolAgent
 from fast_agent.config import CompactionSettings, Settings, get_settings
+from fast_agent.constants import GOOGLE_SIGNED_PARTS
 from fast_agent.context import Context
 from fast_agent.event_progress import ProgressAction
 from fast_agent.history.compaction import (
@@ -487,6 +488,12 @@ class TestEstimateTokens:
             result, [ImageContent(type="image", data="AAAA" * 100_000, mime_type="image/png")]
         )
         assert estimate_tokens([msg]) == expected_chars // _CHARS_PER_TOKEN
+
+    def test_opaque_google_signatures_do_not_inflate_token_estimates(self):
+        history = _turn("hello there", "hi")
+        baseline = estimate_tokens(history)
+        history[-1].channels = {GOOGLE_SIGNED_PARTS: [TextContent(type="text", text="x" * 50_000)]}
+        assert estimate_tokens(history) == baseline
 
     def test_does_not_double_count_text(self):
         # Text is counted once via all_text(); the per-content loop must skip it

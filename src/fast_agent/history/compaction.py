@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 from mcp_types import ContentBlock, EmbeddedResource, ImageContent, ResourceLink, TextContent
 
 from fast_agent import trace
-from fast_agent.constants import FAST_AGENT_COMPACTION_CHANNEL, REASONING
+from fast_agent.constants import FAST_AGENT_COMPACTION_CHANNEL, GOOGLE_SIGNED_PARTS, REASONING
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.event_progress import ProgressAction
 from fast_agent.history.turns import is_user_prompt, total_user_turns, user_turn_starts
@@ -278,7 +278,9 @@ def estimate_tokens(messages: list[PromptMessageExtended]) -> int:
                 except Exception:
                     chars += 64
         if message.channels:
-            for blocks in message.channels.values():
+            for name, blocks in message.channels.items():
+                if name == GOOGLE_SIGNED_PARTS:
+                    continue  # Opaque replay metadata, not additional text.
                 for block in blocks:
                     if _is_image(block):
                         images += 1
@@ -904,7 +906,9 @@ def _without_channels(
 
 def _audit_response(response: PromptMessageExtended) -> dict[str, object]:
     """Serialize the call for exports; native content already excludes checkpoint payloads."""
-    return response.model_dump(by_alias=True, mode="json", exclude_none=True)
+    return response.model_dump(
+        by_alias=True, mode="json", exclude_none=True, exclude={"channels": {GOOGLE_SIGNED_PARTS}}
+    )
 
 
 async def compact_conversation(

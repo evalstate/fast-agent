@@ -557,6 +557,24 @@ def test_synthetic_usage_is_character_telemetry_not_turn_usage() -> None:
         TurnUsage.model_validate(usage.model_dump())
 
 
+@pytest.mark.parametrize(
+    ("tier", "traffic", "expected"),
+    [
+        ("flex", None, "flex"),
+        ("flex", "ON_DEMAND", "flex"),
+        ("unspecified", "ON_DEMAND_PRIORITY", "priority"),
+        ("unspecified", None, None),
+    ],
+)
+def test_google_reported_service_tier_precedes_traffic_type(
+    tier: str, traffic: str | None, expected: str | None
+) -> None:
+    usage = GenerateContentResponseUsageMetadata.model_validate(
+        {"serviceTier": tier, "trafficType": traffic}
+    )
+    assert usage_from_google_generate_content(usage, model="gemini-helium").service_tier == expected
+
+
 def test_google_generate_content_usage_tracks_flex_traffic_type() -> None:
     usage = GenerateContentResponseUsageMetadata(
         prompt_token_count=10,

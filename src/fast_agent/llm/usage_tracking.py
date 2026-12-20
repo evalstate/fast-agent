@@ -490,17 +490,24 @@ def _google_completion_total(
 
 
 def _usage_from_google(
+    usage: GenerateContentResponseUsageMetadata | UsageMetadata,
     *,
-    prompt: int | None,
     visible: int | None,
-    thoughts: int | None,
-    cached: int | None,
-    tool_use: int | None,
-    provider_total: int | None,
-    service_tier: str | None,
     model: str,
-    raw_usage: object,
 ) -> TurnUsage:
+    # Developer API reports serviceTier directly; Vertex may only report trafficType.
+    service_tier = usage.service_tier.value if usage.service_tier is not None else None
+    if service_tier in (None, "unspecified"):
+        service_tier = {
+            "ON_DEMAND_FLEX": "flex",
+            "ON_DEMAND_PRIORITY": "priority",
+            "ON_DEMAND": "standard",
+        }.get(usage.traffic_type.value if usage.traffic_type is not None else "")
+
+    prompt = usage.prompt_token_count
+    tool_use = usage.tool_use_prompt_token_count
+    thoughts = usage.thoughts_token_count
+    provider_total = usage.total_token_count
     # Google reports tool-use prompt tokens separately from prompt_token_count,
     # while total_token_count includes them. We have not observed a nonzero
     # value in captured responses yet; the synthetic contract test covers it.
@@ -524,12 +531,12 @@ def _usage_from_google(
         model=model,
         prompt=PromptTokenUsage(
             total=prompt_total,
-            cache_read=cached,
+            cache_read=usage.cached_content_token_count,
             tool_use=tool_use,
         ),
         completion=CompletionTokenUsage(total=completion_total, reasoning=thoughts),
         service_tier=service_tier,
-        raw_usage=snapshot_json_value(raw_usage),
+        raw_usage=snapshot_json_value(usage),
     )
 
 
@@ -538,24 +545,7 @@ def usage_from_google_generate_content(
     *,
     model: str,
 ) -> TurnUsage:
-    traffic_type = usage.traffic_type
-    traffic_value = traffic_type.value if traffic_type is not None else None
-    service_tier = {
-        "ON_DEMAND_FLEX": "flex",
-        "ON_DEMAND_PRIORITY": "priority",
-        "ON_DEMAND": "standard",
-    }.get(traffic_value or "")
-    return _usage_from_google(
-        prompt=usage.prompt_token_count,
-        visible=usage.candidates_token_count,
-        thoughts=usage.thoughts_token_count,
-        cached=usage.cached_content_token_count,
-        tool_use=usage.tool_use_prompt_token_count,
-        provider_total=usage.total_token_count,
-        service_tier=service_tier,
-        model=model,
-        raw_usage=usage,
-    )
+    return _usage_from_google(usage, visible=usage.candidates_token_count, model=model)
 
 
 def usage_from_google_usage_metadata(
@@ -563,18 +553,7 @@ def usage_from_google_usage_metadata(
     *,
     model: str,
 ) -> TurnUsage:
-    service_tier = usage.service_tier
-    return _usage_from_google(
-        prompt=usage.prompt_token_count,
-        visible=usage.response_token_count,
-        thoughts=usage.thoughts_token_count,
-        cached=usage.cached_content_token_count,
-        tool_use=usage.tool_use_prompt_token_count,
-        provider_total=usage.total_token_count,
-        service_tier=service_tier.value if service_tier is not None else None,
-        model=model,
-        raw_usage=usage,
-    )
+    return _usage_from_google(usage, visible=usage.response_token_count, model=model)
 
 
 def usage_from_openai_compatible(

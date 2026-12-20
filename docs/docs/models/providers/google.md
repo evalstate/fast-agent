@@ -74,6 +74,18 @@ Copilot routes have [separate credentials and capabilities](copilot.md).
 it skips SDK-level Google spans with SDK 3.4. fast-agent's agent and MCP spans do not
 depend on that instrumentor.
 
+## Resuming tool calls
+
+Native Google sessions and JSON history saves keep Gemini's opaque
+[thought signatures](https://aistudio.google.com/docs/thought-signatures?generate-content=true)
+with the original model parts. This lets Gemini accept a pending tool result after a reload
+or model switch, even before the next user prompt. Treat saved JSON as sensitive.
+ATIF traces are for diagnostics, not a substitute for resumable history.
+
+If an older transcript lacks signatures, or you edited the signed message, start a
+new user turn rather than continuing with just the tool result. Check whether the tool
+already ran before retrying it.
+
 ## Reasoning, search, and multimodal input
 
 Google models support model-dependent thinking controls, structured outputs, multimodal inputs, and

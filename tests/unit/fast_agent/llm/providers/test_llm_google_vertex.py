@@ -8,12 +8,13 @@ from mcp_types import CallToolRequest, CallToolRequestParams, CallToolResult, Te
 from pydantic import BaseModel
 
 from fast_agent.config import GoogleSettings, Settings
-from fast_agent.constants import REASONING
+from fast_agent.constants import GOOGLE_SIGNED_PARTS, REASONING
 from fast_agent.context import Context
 from fast_agent.core.exceptions import ModelConfigError
 from fast_agent.llm.provider.google.llm_google_native import GoogleNativeLLM
 from fast_agent.llm.provider_key_manager import ProviderKeyManager
 from fast_agent.mcp.prompt import Prompt
+from fast_agent.mcp.prompt_serialization import from_json, to_json
 from fast_agent.types import PromptMessageExtended, RequestParams
 from fast_agent.types.llm_stop_reason import LlmStopReason
 
@@ -613,7 +614,7 @@ async def test_structured_model_path_passes_pydantic_model_to_google_sdk() -> No
     llm = Harness(context=Context(config=Settings()), model="gemini-2.0-flash")
 
     parsed, response = await llm._apply_prompt_provider_specific_structured(
-        [Prompt.user("return json")],
+        [Prompt.user("remember Ada"), Prompt.assistant("OK"), Prompt.user("return json")],
         StructuredSample,
         RequestParams(model="gemini-2.0-flash"),
     )
@@ -621,6 +622,9 @@ async def test_structured_model_path_passes_pydantic_model_to_google_sdk() -> No
     config = cast("google_types.GenerateContentConfig", captured["config"])
     assert config.response_mime_type == "application/json"
     assert config.response_schema is StructuredSample
+    contents = cast("list[google_types.Content]", captured["contents"])
+    assert [c.role for c in contents[:3]] == ["user", "model", "user"]
+    assert contents[0].parts == [google_types.Part(text="remember Ada")]
     assert isinstance(parsed, StructuredSample)
     assert parsed.tags == {"role": "engineer"}
     assert response.last_text() == '{"name":"Ada","count":3,"tags":{"role":"engineer"}}'
@@ -677,52 +681,27 @@ async def test_structured_schema_in_generate_path_returns_google_tool_calls() ->
 async def test_tool_result_request_preserves_google_function_call_id_and_history() -> None:
     captured: dict[str, object] = {}
 
+    first_reply: list[dict[str, object]] = [
+        {"thought": True, "text": "thinking", "thought_signature": b"signature"},
+        {"function_call": {"id": "call_weather", "name": "weather", "args": {"city": "Paris"}}},
+    ]
+
     class Harness(GoogleNativeLLM):
         async def _stream_generate_content(self, **kwargs):
             return None
 
         def _initialize_google_client(self, **kwargs):
-            return _recording_google_client([{"text": "The weather is sunny."}], captured)
+            parts = [{"text": "The weather is sunny."}] if captured else first_reply
+            return _recording_google_client(parts, captured)
 
     llm = Harness(context=Context(config=Settings()), model="gemini-3.5-flash")
-    llm.history.set(
-        [
-            google_types.Content(role="user", parts=[google_types.Part.from_text(text="weather")]),
-            google_types.Content(
-                role="model",
-                parts=[
-                    google_types.Part(
-                        text="thinking",
-                        thought=True,
-                        thought_signature=b"signature",
-                    ),
-                    google_types.Part(
-                        function_call=google_types.FunctionCall(
-                            id="call_weather",
-                            name="weather",
-                            args={"city": "Paris"},
-                        )
-                    ),
-                ],
-            ),
-        ]
-    )
-
+    assistant = await llm._apply_prompt_provider_specific([Prompt.user("weather")])
+    # A side call or compaction can leave unrelated provider diagnostics in memory.
+    llm.history.set([google_types.Content(role="user", parts=[google_types.Part(text="stale")])])
     await llm._apply_prompt_provider_specific(
         [
             Prompt.user("weather"),
-            Prompt.assistant(
-                stop_reason=LlmStopReason.TOOL_USE,
-                tool_calls={
-                    "call_weather": CallToolRequest(
-                        method="tools/call",
-                        params=CallToolRequestParams(
-                            name="weather",
-                            arguments={"city": "Paris"},
-                        ),
-                    )
-                },
-            ),
+            assistant,
             PromptMessageExtended(
                 role="user",
                 content=[],
@@ -747,6 +726,7 @@ async def test_tool_result_request_preserves_google_function_call_id_and_history
     contents = cast("list[google_types.Content]", captured["contents"])
     assert [content.role for content in contents] == ["user", "model", "user", "model"]
 
+    assert contents[0].parts == [google_types.Part(text="weather")]
     model_parts = contents[1].parts or []
     assert model_parts[0].thought is True
     assert model_parts[0].thought_signature == b"signature"
@@ -784,3 +764,59 @@ async def test_google_thought_parts_are_preserved_as_reasoning_channel() -> None
     assert len(reasoning) == 1
     assert isinstance(reasoning[0], TextContent)
     assert reasoning[0].text == "private analysis"
+
+
+@pytest.mark.asyncio
+async def test_google_parallel_signed_calls_round_trip_and_reject_stale_replay() -> None:
+    # Include binary signatures, whitespace-sensitive thoughts, omitted arguments,
+    # a provider-generated ID, and both forms of empty signature parts.
+    parts: list[dict[str, object]] = [
+        {"text": " first ", "thought": True, "thought_signature": b"\xff\xfe"},
+        {"text": "next", "thought": True},
+        {"text": "Checking."},
+        {
+            "function_call": {"name": "weather", "args": {"city": "Paris"}, "id": "one"},
+            "thought_signature": b"\x80\x00",
+        },
+        {"function_call": {"name": "clock"}},
+        {"text": "", "thought": False, "thought_signature": b"empty"},
+        {"thought_signature": b"tail"},
+    ]
+
+    class Harness(GoogleNativeLLM):
+        async def _stream_generate_content(self, **kwargs):
+            return None
+
+        def _initialize_google_client(self, **kwargs):
+            return _recording_google_client(parts, {})
+
+    llm = Harness(context=Context(config=Settings()), model="gemini-helium")
+    message = await llm._apply_prompt_provider_specific([Prompt.user("Check both")])
+    original = llm.history.get()[-1]
+    [saved] = from_json(to_json([message]))
+    assert saved.all_text() == "Checking."
+    assert saved.tool_calls
+    first, second = saved.tool_calls
+    results = PromptMessageExtended(
+        role="user",
+        tool_results={second: CallToolResult(content=[]), first: CallToolResult(content=[])},
+    )
+    rebuilt, response = llm._convert_extended_messages_to_provider([saved, results])
+    assert rebuilt == original
+    assert response.parts
+    assert [p.function_response.id for p in response.parts if p.function_response] == [
+        first,
+        second,
+    ]
+
+    assert saved.channels
+    [layout] = saved.channels[GOOGLE_SIGNED_PARTS]
+    assert isinstance(layout, TextContent)
+    assert "Paris" not in layout.text
+    saved.tool_calls[first].params.arguments = {"city": "Rome"}
+    [edited] = llm._convert_extended_messages_to_provider([saved])
+    assert edited.parts and all(p.thought_signature is None for p in edited.parts)
+    assert edited.parts[1].function_call and edited.parts[1].function_call.args == {"city": "Rome"}
+
+    layout.text = "malformed"
+    assert llm._convert_extended_messages_to_provider([saved]) == [edited]
