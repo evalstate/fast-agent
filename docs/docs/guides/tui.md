@@ -37,6 +37,46 @@ Type `^` to attach a file or search for a model:
 - `^m:sol` searches for matching models. **Tab** inserts the model name into
   your prompt. To change the model you're chatting with, use `/model switch` instead.
 
+## Navigate history
+
+At an empty prompt, **↑** recalls your last message. **↓** moves forward again.
+Looking for something older? Press **Ctrl+R**, type a few words and press
+**Enter** to load a match for editing. It won't send until you submit it.
+
+Watch how typing `trail` finds the first of three prompts. The strip at the top
+shows the keys as they're pressed.
+
+<div
+  class="fa-terminal-demo"
+  role="group"
+  aria-label="Terminal recording: recall, search and edit an earlier prompt"
+  data-fa-asciinema-cast="../../assets/tui/tui-history.cast"
+  data-fa-asciinema-cols="88"
+  data-fa-asciinema-rows="23"
+  data-fa-asciinema-poster="npt:0:06.7"
+  data-fa-asciinema-speed="1"
+  data-fa-asciinema-idle-time-limit="2"
+  data-fa-asciinema-fit="width"
+  data-fa-asciinema-autoplay="false"
+>
+  <div class="fa-terminal-theme-switch" aria-label="Terminal theme">
+    <button type="button" data-fa-terminal-theme="auto">Auto</button>
+    <button type="button" data-fa-terminal-theme="light">Light</button>
+    <button type="button" data-fa-terminal-theme="dark">Dark</button>
+  </div>
+  <div data-fa-asciinema-target></div>
+</div>
+
+<!--
+Cast asset:
+- Source: docs/docs/assets/tui/tui-history.cast
+- Regenerate: uv run --no-sync scripts/docs.py cast-build tui-history
+- Replay locally: asciinema play docs/docs/assets/tui/tui-history.cast
+-->
+
+To inspect what the agent did instead, use **Shift+↑** to
+[move into the transcript](#inspect-an-mcp-call).
+
 ## Slash commands
 
 Type `/` to see commands, then keep typing to filter. Use **↑** and **↓** to
@@ -72,23 +112,45 @@ and sign in to Hugging Face if asked:
 /mcp connect https://huggingface.co/mcp?bouquet=ptc --name hf
 ```
 
-Ask **Who am I on Hugging Face?** In Minimal, you can see the `whoami` search,
-the tool call and the answer.
+Ask **Who am I on Hugging Face?** Watch the [Minimal view](../assets/tui/whoami-minimal.png)
+expand to show the Python behind `search_tools()` and `hf__hf_whoami()`.
 
-![Minimal shows one match for whoami and a successful hf.hf_whoami call](../assets/tui/whoami-minimal.png){ #inspect-sandbox-calls-in-fullscreen }
+<div
+  id="inspect-sandbox-calls-in-fullscreen"
+  class="fa-terminal-demo"
+  role="group"
+  aria-label="Terminal recording: expand a Hugging Face tool search and its Python call"
+  data-fa-asciinema-cast="../../assets/tui/tui-transcript.cast"
+  data-fa-asciinema-cols="88"
+  data-fa-asciinema-rows="27"
+  data-fa-asciinema-poster="npt:0:13.6"
+  data-fa-asciinema-speed="1"
+  data-fa-asciinema-idle-time-limit="2"
+  data-fa-asciinema-fit="width"
+  data-fa-asciinema-autoplay="false"
+>
+  <div class="fa-terminal-theme-switch" aria-label="Terminal theme">
+    <button type="button" data-fa-terminal-theme="auto">Auto</button>
+    <button type="button" data-fa-terminal-theme="light">Light</button>
+    <button type="button" data-fa-terminal-theme="dark">Dark</button>
+  </div>
+  <div data-fa-asciinema-target></div>
+</div>
 
-1. Press **Shift+↑** to focus the latest tool group. **↑** alone recalls a prompt.
-2. Press **Enter** to open the group.
-3. Press **↓** to select the search step, then **Enter** to see the code.
-   Keep pressing **↓** until you reach `hf.hf_whoami` and press **Enter** again.
-4. Press **Esc** to return to the prompt, leaving both steps open.
+<!--
+Cast asset:
+- Source: docs/docs/assets/tui/tui-transcript.cast
+- Regenerate: uv run --no-sync scripts/docs.py cast-build tui-transcript
+- Replay locally: asciinema play docs/docs/assets/tui/tui-transcript.cast
+-->
 
-![Expanded steps show the Python search_tools query, the hf__hf_whoami call and its JSON result](../assets/tui/whoami-expanded.png)
+1. Press **Shift+↑** to focus the latest tool group, then **Enter** to open it.
+2. Use **↓** to select the search step and **Enter** to see the code.
+   Continue down to `hf.hf_whoami` and press **Enter** again.
+3. Press **Esc** to return to the prompt with [both steps open](../assets/tui/whoami-expanded.png).
 
-Here the model used `search_tools()` to find the function, then called
-`hf__hf_whoami()` to get the profile. Your model may take different steps.
-
-*The screenshots show a scripted model calling a local MCP server with a fictional account.*
+*The replay uses a scripted model and a local MCP server with a fictional account.
+Your model may take different steps.*
 
 ## Generate an image with `/image-gen`
 

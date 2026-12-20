@@ -116,6 +116,23 @@ def test_mcp_inspect_recorders_use_high_resolution_timelines() -> None:
     assert """wait_for_pane "$SESSION" 'Docs Legacy Remote'""" in legacy_script
 
 
+def test_history_replay_loads_and_edits_an_earlier_prompt() -> None:
+    path = ROOT / "docs" / "docs" / "assets" / "tui" / "tui-history.cast"
+    plain = strip_ansi(_cast_output(path)).replace("\x1b(B", "")
+    search = plain.index("type to filter history")
+    match = plain.index("1 of 3", search)
+    assert "Suggest a title for a trail guide. Keep it under five words." in plain[match:]
+
+
+def test_transcript_replay_exposes_both_sandbox_steps() -> None:
+    path = ROOT / "docs" / "docs" / "assets" / "tui" / "tui-transcript.cast"
+    plain = strip_ansi(_cast_output(path)).replace("\x1b(B", "")
+    group = plain.index("2 steps")
+    search = plain.index('search_tools(query="whoami"', group)
+    profile = plain.index("await hf__hf_whoami()", search)
+    assert '"username": "docs-demo"' in plain[profile:]
+
+
 def test_mcp_tool_schema_cast_shows_declared_output_schema() -> None:
     path = ROOT / "docs" / "docs" / "assets" / "tui" / "mcp-tool-schema.cast"
     output = _cast_output(path)

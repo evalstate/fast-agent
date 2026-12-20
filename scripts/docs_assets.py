@@ -65,6 +65,23 @@ def _tui_shell_scenario() -> TerminalCastScenario:
     )
 
 
+def _navigation_scenario(name: str, title: str, rows: int) -> TerminalCastScenario:
+    return TerminalCastScenario(
+        name=name,
+        title=title,
+        output=ASSETS / "tui" / f"{name}.cast",
+        cols=88,
+        rows=rows,
+        idle_time_limit=2,
+        prompt="",
+        shell_command=(
+            "fast-agent --no-update-check go --model docs-demo --no-shell --no-subagents"
+            + (" --ptc-search" if name == "tui-transcript" else "")
+        ),
+        notes="Live with a scripted local model and a tmux caption showing each shortcut.",
+    )
+
+
 def _model_picker_scenario() -> TerminalCastScenario:
     command = os.environ.get(
         "FAST_AGENT_MODEL_PICKER_DEMO_COMMAND", "fast-agent --no-update-check go --model"
@@ -202,6 +219,8 @@ def _mcp_inspect_legacy_scenario() -> TerminalCastScenario:
 def _scenarios() -> dict[str, TerminalCastScenario]:
     scenarios = [
         _tui_shell_scenario(),
+        _navigation_scenario("tui-history", "Find and edit an earlier prompt", 23),
+        _navigation_scenario("tui-transcript", "Inspect a tool search and its Python code", 27),
         _model_picker_scenario(),
         _skills_direct_install_scenario(),
         _skills_slash_commands_scenario(),
@@ -499,7 +518,12 @@ def require_recording_tools(tools: tuple[str, ...] = ("asciinema", "tmux")) -> N
 
 
 def _terminal_demo_record_script(
-    scenario: TerminalCastScenario, *, workspace: str = "skills-demo", setup: str = "", steps: str
+    scenario: TerminalCastScenario,
+    *,
+    workspace: str = "skills-demo",
+    setup: str = "",
+    prepare: str = "",
+    steps: str,
 ) -> str:
     """Record in an isolated workspace and tmux server without user config or credentials."""
     session = f"fast_agent_docs_{scenario.name.replace('-', '_')}"
@@ -567,6 +591,7 @@ wait_for() {{
 
 m new-session -d -s "$SESSION" -x {scenario.cols} -y {scenario.rows} \\
   '{command}' \\; set-option status off
+{prepare}
 (
   trap 'm kill-session -t "$SESSION" 2>/dev/null || true' EXIT
   {steps}
@@ -700,12 +725,7 @@ done
     )
 
 
-def _mcp_tool_schema_record_script(scenario: TerminalCastScenario) -> str:
-    # Use Live's own transcript navigation: the alternate screen is not in tmux's history.
-    return _terminal_demo_record_script(
-        scenario,
-        workspace="tool-schemas",
-        setup="""env -i HOME="$demo/home" PATH="$PATH" LANG=C.UTF-8 \\
+_MCP_DEMO_SERVER = """env -i HOME="$demo/home" PATH="$PATH" LANG=C.UTF-8 \\
   python "$ROOT/scripts/docs_mcp_image_server.py" --port-file "$demo/port" \\
     >"$demo/server.log" 2>&1 &
 server_pid=$!
@@ -713,7 +733,110 @@ while [[ ! -s "$demo/port" ]]; do
   kill -0 "$server_pid" 2>/dev/null || { cat "$demo/server.log" >&2; exit 1; }
   sleep 0.05
 done
-""",
+"""
+
+
+def _navigation_record_script(scenario: TerminalCastScenario) -> str:
+    # The key strip is a tmux status line, outside the real Live screen.
+    setup = (
+        _MCP_DEMO_SERVER
+        + """
+mkdir -p .fast-agent/model-overlays
+cat > .fast-agent/model-overlays/docs-demo.yaml <<YAML
+name: docs-demo
+provider: openai
+model: docs-demo
+profile: gpt-4o-mini
+connection:
+  base_url: http://127.0.0.1:$(cat "$demo/port")/v1
+  auth: none
+YAML
+
+caption() {
+  m set-option -t "$SESSION" 'status-format[0]' \\
+    "#[bg=colour80,fg=colour16,bold]  $1  #[bg=colour24,fg=colour231,nobold]  $2"
+}
+
+press() {
+  caption "$1" "$2"
+  sleep 0.25
+  m send-keys -t "$SESSION" "$3"
+  sleep 1
+}
+"""
+    )
+    prepare = """wait_for 'F3 view'
+m set-option -t "$SESSION" status-position top
+m set-option -t "$SESSION" status-style 'bg=colour24,fg=colour231'
+m set-option -t "$SESSION" status on
+"""
+    if scenario.name == "tui-history":
+        prepare += """submit 'Suggest a title for a trail guide.'
+wait_for 'North Ridge on Foot'
+submit 'List three things to pack.'
+wait_for 'windbreaker'
+submit 'Write a one-line introduction.'
+wait_for 'above the pines'
+caption 'Prompt history' 'Reuse a previous question'
+"""
+        steps = """sleep 0.9
+  press '↑' 'Recall the last prompt' Up
+  press '↑' 'Go back one more prompt' Up
+  press '↓' 'Move forward' Down
+  press '↓' 'Return to the empty draft' Down
+  press 'Ctrl+R' 'Search prompt history' C-r
+  wait_for 'filter history'
+  caption 'trail' 'Filter by a word in the prompt'
+  for letter in t r a i l; do
+    m send-keys -l -t "$SESSION" "$letter"
+    sleep 0.14
+  done
+  wait_for '1 of 3'
+  sleep 1
+  press 'Enter' 'Load the match without sending' Enter
+  caption 'Edit' 'Add to the draft before sending'
+  type_line ' Keep it under five words.'
+  wait_for 'guide. Keep it under five words.'
+"""
+    else:
+        prepare += """submit "/mcp connect http://127.0.0.1:$(cat "$demo/port")/mcp?bouquet=ptc --name hf --no-oauth"
+wait_for 'hf connected'
+caption 'MCP' 'Ask the connected server about your account'
+type_line 'Who am I on Hugging Face?'
+"""
+        steps = """sleep 0.9
+  press 'Enter' 'Send the question' Enter
+  wait_for 'Free plan'
+  sleep 1.3
+  press 'Shift+↑' 'Focus the latest tool group' S-Up
+  press 'Enter' 'Show both steps' Enter
+  wait_for '2 steps'
+  press '↓' 'Select the search' Down
+  press 'Enter' 'See the generated search code' Enter
+  wait_for 'search_tools('
+  sleep 0.8
+  caption '↓ × 3' 'Move past the result and stdout to the profile call'
+  for i in 1 2 3; do
+    sleep 0.5
+    m send-keys -t "$SESSION" Down
+  done
+  sleep 0.7
+  press 'Enter' 'See the Python call and returned profile' Enter
+  wait_for 'profile = await hf__hf_whoami()'
+  sleep 0.8
+  press 'Esc' 'Return to the prompt, leaving both steps open' Escape
+"""
+    return _terminal_demo_record_script(
+        scenario, workspace="navigation", setup=setup, prepare=prepare, steps=steps
+    )
+
+
+def _mcp_tool_schema_record_script(scenario: TerminalCastScenario) -> str:
+    # Use Live's own transcript navigation: the alternate screen is not in tmux's history.
+    return _terminal_demo_record_script(
+        scenario,
+        workspace="tool-schemas",
+        setup=_MCP_DEMO_SERVER,
         steps="""wait_for 'F3 view'
   submit "/mcp connect http://127.0.0.1:$(cat "$demo/port")/mcp --name hf --no-oauth"
   wait_for 'hf connected'
@@ -1154,6 +1277,8 @@ def build() -> int:
 
 
 def _record_script(scenario: TerminalCastScenario) -> str:
+    if scenario.name in {"tui-history", "tui-transcript"}:
+        return _navigation_record_script(scenario)
     if scenario.name == "model-picker":
         return _model_picker_record_script(scenario)
     if scenario.name == "skills-direct-install":
@@ -1304,8 +1429,20 @@ def record(name: str) -> int:
             rows=scenario.rows,
             idle_time_limit=scenario.idle_time_limit,
         )
+    if name in {"tui-history", "tui-transcript"}:
+        _skip_demo_setup(scenario.output)
     print(f"Recorded {scenario.output.relative_to(ROOT)}")
     return 0
+
+
+def _skip_demo_setup(path: Path) -> None:
+    """Start the v2 replay at tmux attachment, not while seeding the conversation."""
+    header, *lines = path.read_text(encoding="utf-8").splitlines()
+    events = [json.loads(line) for line in lines]
+    start = events[0][0]
+    for event in events:
+        event[0] = round(event[0] - start, 6)
+    path.write_text(header + "\n" + "".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
 
 
 def record_asciinema_cast(

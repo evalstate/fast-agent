@@ -328,6 +328,32 @@
           "autoplay": false,
           "cols": 88,
           "fit": "width",
+          "idle_time_limit": 2.0,
+          "page": "docs/docs/guides/tui.md",
+          "poster": "npt:0:06.7",
+          "reference": "../../assets/tui/tui-history.cast",
+          "rows": 23
+        }
+      ],
+      "height": 23,
+      "idle_time_limit": 2.0,
+      "line_count": 59,
+      "notes": "Live with a scripted local model and a tmux caption showing each shortcut.",
+      "path": "docs/docs/assets/tui/tui-history.cast",
+      "present": true,
+      "problems": [],
+      "record_command": "uv run scripts/docs.py cast-build tui-history",
+      "recorder": "tui-history",
+      "timestamp": 1797781633,
+      "title": "Find and edit an earlier prompt",
+      "width": 88
+    },
+    {
+      "embedded": [
+        {
+          "autoplay": false,
+          "cols": 88,
+          "fit": "width",
           "idle_time_limit": 1.5,
           "page": "docs/docs/guides/tui.md",
           "poster": "npt:0:04.8",
@@ -346,6 +372,32 @@
       "recorder": "tui-shell",
       "timestamp": 1797639320,
       "title": "Review local changes in fast-agent Live",
+      "width": 88
+    },
+    {
+      "embedded": [
+        {
+          "autoplay": false,
+          "cols": 88,
+          "fit": "width",
+          "idle_time_limit": 2.0,
+          "page": "docs/docs/guides/tui.md",
+          "poster": "npt:0:13.6",
+          "reference": "../../assets/tui/tui-transcript.cast",
+          "rows": 27
+        }
+      ],
+      "height": 27,
+      "idle_time_limit": 2.0,
+      "line_count": 66,
+      "notes": "Live with a scripted local model and a tmux caption showing each shortcut.",
+      "path": "docs/docs/assets/tui/tui-transcript.cast",
+      "present": true,
+      "problems": [],
+      "record_command": "uv run scripts/docs.py cast-build tui-transcript",
+      "recorder": "tui-transcript",
+      "timestamp": 1797781633,
+      "title": "Inspect a tool search and its Python code",
       "width": 88
     }
   ],

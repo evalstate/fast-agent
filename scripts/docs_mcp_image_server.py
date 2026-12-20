@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local modern Streamable HTTP and scripted model for the image documentation demo."""
+"""Local modern Streamable HTTP and scripted model for the terminal documentation demos."""
 
 from __future__ import annotations
 
@@ -134,6 +134,39 @@ async def image_stream(envelope: dict[str, object], token: object) -> AsyncItera
     )
 
 
+def navigation_reply(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str]:
+    """Seed prompt history or walk through two real sandbox calls on the local fixture."""
+    replies = {
+        "Suggest a title for a trail guide.": "North Ridge on Foot",
+        "List three things to pack.": "Water, a map and a windbreaker.",
+        "Write a one-line introduction.": "Follow the creek to a lookout above the pines.",
+    }
+    last = messages[-1]
+    if last["role"] == "user":
+        for prompt, reply in replies.items():
+            if prompt in str(last["content"]):
+                return [{"content": reply}], "stop"
+        code = 'print(await search_tools(query="whoami", limit=1))'
+        call_id = "search"
+    elif last["tool_call_id"] == "search":
+        assert "async def hf__hf_whoami(" in str(last["content"])
+        code = "profile = await hf__hf_whoami()\nprint(profile)"
+        call_id = "profile"
+    else:
+        assert PROFILE["username"] in str(last["content"])
+        return [
+            {"content": "You’re signed in as **docs-demo** on Hugging Face (Free plan)."}
+        ], "stop"
+
+    call = {
+        "index": 0,
+        "id": call_id,
+        "type": "function",
+        "function": {"name": "exec_sandbox", "arguments": json.dumps({"code": code})},
+    }
+    return [{"tool_calls": [call]}], "tool_calls"
+
+
 async def scripted_model(request: Request) -> Response:
     """Return a tool call or a short follow-up using Chat Completions streaming."""
     payload = await request.json()
@@ -143,14 +176,17 @@ async def scripted_model(request: Request) -> Response:
     if last["role"] == "user" and isinstance(last["content"], list):
         if any(part["type"] == "image_url" for part in last["content"]):
             last = messages[-2]
-    if last["role"] == "tool":
+    deltas: list[dict[str, Any]]
+    if payload["model"] == "docs-demo":
+        deltas, finish = navigation_reply(messages)
+    elif last["role"] == "tool":
         profile_query = last["tool_call_id"] == "call_profile"
         text = (
             "The fixture profile is **docs-demo**."
             if profile_query
             else "**Alpine Sunrise** — warm light over the ridgeline, reflected in a still lake."
         )
-        deltas: list[dict[str, Any]] = [
+        deltas = [
             {"content": word if index == 0 else f" {word}"}
             for index, word in enumerate(text.split())
         ]
