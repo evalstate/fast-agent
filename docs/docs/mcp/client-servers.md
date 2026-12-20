@@ -188,6 +188,27 @@ In the terminal and ACP, bare `/mcp` is a shortcut for detailed status. Both
 surfaces expose `/mcp list` for inventory and top-level `/connect` for
 configured names and ad-hoc targets.
 
+### Inspect tools by server
+
+Run `/mcp`, select a server and press **Tab** until you reach **Tools**.
+This read-only list uses the local catalog. **[** and **]** switch servers.
+
+With [programmatic tool calling](../ref/config_file.md#programmatic-tool-calling-ptc)
+enabled, press **Ctrl+F** to cycle **All → In context → Not shown → Called**.
+Here's **Called** on a sample Hugging Face server:
+
+![Called shows two of 53 tools: collections search has an empty dot and daily papers has a filled dot. Both were called once.](../assets/tui/mcp-called.png)
+
+Both tools ran once (`×1`). Only `hf__hf_daily_papers` has a filled dot (`●`):
+the model has its current definition. The empty dot (`○`) beside
+`hf__hf_collections_search` means its definition isn't in context now.
+A tool marked **API + code** can be called directly or from Python.
+
+- **Enter** toggles details. **t** opens the [tool picker](../guides/tui.md#select-tool-definitions)
+  at that tool.
+- **Ctrl+R** rereads local state and keeps your selection. To fetch a fresh
+  catalog from the server, use the [Cache tab](../guides/tui.md#inspect-the-tool-cache).
+
 ### Tool catalog reuse
 
 By default, fast-agent calls `tools/list` once on connection and keeps the

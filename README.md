@@ -54,16 +54,25 @@ Attach MCP servers with `/mcp connect`, manage skills with `/skills`, and instal
 
 ## Programmatic Tool Calling & Tool Search (`pydantic-monty`)
 
-Instead of serializing dozens of tool round-trips through the context window, **`fast-agent`** lets models write concise async Python executed inside a fast [`pydantic-monty`](https://github.com/pydantic/monty) sandbox:
+With [programmatic tool calling (Code Mode)](https://fast-agent.ai/guides/ptc/), the model writes async Python that runs in [Monty](https://github.com/pydantic/monty), the default sandbox provider. It can run independent calls concurrently with `asyncio.gather(...)`, filter results before returning them to the conversation, and keep intermediate values across turns with `store()` and `load()`.
 
-- **Concurrent orchestration**: batch independent shell commands, file reads, and MCP calls with `asyncio.gather(...)`, then filter and aggregate before returning a compact summary.
-- **On-demand Tool Search (`search_tools`) & `/tools select`**: large MCP tool catalogs stay deferred behind deterministic BM25F lexical search (`--ptc`), keeping prompts lean while preserving full static type-checking inside the sandbox. Connect to a server like `fast-agent -x --url https://huggingface.co/mcp` and run `/tools select` to inspect typed Python stubs, check token budgets, and attach specific functions (`^tool:<name>`) on demand.
-- **Persistent cell state**: keep structured intermediate values across sandbox turns via `store()` / `load()`.
+For large tool catalogs, `search_tools()` uses BM25F to find matching functions without sending every definition upfront. The sandbox still type-checks calls to deferred functions by default. Try it with Hugging Face on macOS or Linux:
+
+```bash
+fast-agent --ptc-search --url 'https://huggingface.co/mcp?bouquet=ptc'
+```
+
+Open `/tools` to see what the model receives. **API** lists tools sent with the request, including `exec_sandbox`. **Upfront** functions are described inside that sandbox tool. **Searchable** functions stay callable by name, and the model can look up their definitions with `search_tools()`.
+
+To give the model a definition yourself, run `/tools select`. Press **Space** to check a function and **Enter** to add a `^tool:` mention to your draft. This doesn't run the function.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/readme/ptc-tool-select.png" alt="Live /tools select sheet staging two deferred MCP tools, with token estimates and a typed Python preview" width="880" />
+  <picture>
+    <source media="all" srcset="./docs/docs/assets/readme/ptc-tool-select.png" />
+    <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/readme/ptc-tool-select.png" alt="Two functions checked in /tools select. Dataset rows is already in context at +0 tokens; dataset structure would add 702 tokens." width="880" />
+  </picture>
   <br />
-  <sub>Staging two tools from a sample model-hub catalog.</sub>
+  <sub>Checkboxes select definitions for the next message. A filled dot means the model already has the definition, so only the second selection adds tokens.</sub>
 </p>
 
 See **[CLI Reference (`fast-agent go`)](https://fast-agent.ai/ref/go_command/)** and **[Configuration](https://fast-agent.ai/ref/config_file/)**.
@@ -114,7 +123,18 @@ Read the **[Herdr Guide](https://fast-agent.ai/guides/herdr/)** and **[Prompt-Ca
 
 `fast-agent` is a full-featured Model Context Protocol client and server runtime covering Streamable HTTP, STDIO, OAuth, Elicitations, Sampling with Tools, **Skills over MCP** (`io.modelcontextprotocol/skills` with SHA-256 manifest verification), and **MCP Events** (SEP-3415 poll and push streams).
 
-Open `/mcp` and select a server. The **Connection** tab shows the negotiated protocol era (`modern` or `legacy`), capabilities, and extensions. The **Activity** tab shows live `POST (JSON)` and `POST (SSE)` timelines:
+Open `/mcp`, select a server and press **Tab** to reach **Tools**. With PTC enabled, **Ctrl+F** cycles through **All → In context → Not shown → Called** here and in `/tools`. Press **t** to open the selected tool in `/tools`. Call counts (×N) come from the agent's retained history.
+
+<p align="center">
+  <picture>
+    <source media="all" srcset="./docs/docs/assets/tui/mcp-called.png" />
+    <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/tui/mcp-called.png" alt="The Hugging Face Tools tab filtered to Called. Both functions ran once, but only daily papers has a filled dot." width="880" />
+  </picture>
+  <br />
+  <sub>Both functions ran once (×1). Only daily papers has its definition in context (●).</sub>
+</p>
+
+The **Connection** tab shows the negotiated protocol era (`modern` or `legacy`), capabilities and extensions. The **Activity** tab shows live `POST (JSON)` and `POST (SSE)` timelines:
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/readme/mcp-transport.png" alt="Live MCP Activity tab showing a modern Streamable HTTP connection, POST JSON and SSE timelines, and per-method counts" width="880" />
@@ -179,6 +199,7 @@ Full guides, configuration references, and API docs live at **[fast-agent.ai](ht
 | Topic | Link |
 | --- | --- |
 | Getting Started & Installation | [fast-agent.ai/getting_started](https://fast-agent.ai/getting_started/installation/) |
+| Code Mode & Trace Export | [PTC (Code Mode)](https://fast-agent.ai/guides/ptc/) · [Agent Traces](https://fast-agent.ai/guides/agent-traces/) · [ATIF](https://fast-agent.ai/guides/atif/) |
 | Models, Providers & Local Overlays (`llama.cpp`, HF, Codex, Anthropic, OpenAI, Gemini, xAI) | [fast-agent.ai/models](https://fast-agent.ai/models/llm_providers/) |
 | Agents, Workflows & AgentCards | [fast-agent.ai/agents](https://fast-agent.ai/agents/) |
 | MCP Client, Server, OAuth, Events & Skills | [fast-agent.ai/mcp](https://fast-agent.ai/mcp/) |

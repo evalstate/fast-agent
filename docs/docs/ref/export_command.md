@@ -15,7 +15,7 @@ social:
 Use `fast-agent export` to export a persisted session as Codex-style JSONL or
 an [ATIF v1.8](https://github.com/harbor-framework/harbor/blob/main/rfcs/0001-trajectory-format.md)
 JSON trajectory. You can write the trace locally, upload it to a Hugging Face
-URL, or do both in one step.
+URL, or do both in one step. For a walkthrough, see [Agent Traces](../guides/agent-traces.md).
 
 To record events as the agent runs, use [`fast-agent go --atif2`](../guides/atif.md#record-a-new-run).
 `export --format atif` reads saved sessions and writes v1.8.

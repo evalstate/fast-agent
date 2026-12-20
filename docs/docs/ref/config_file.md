@@ -51,12 +51,13 @@ git_aware: false
 
 Set `session_history_window: 0` to disable automatic pruning.
 
-You can [export a saved session as ATIF](../guides/atif.md#export-a-saved-session).
+You can [export a saved session as an agent trace](../guides/agent-traces.md) or
+[an ATIF trajectory](../guides/atif.md#export-a-saved-session).
 Recording a new run with `--atif2` works even when session history is off.
 
 ### Programmatic tool calling (PTC)
 
-PTC is included in the core install from **0.10.53**, using the bundled
+[PTC (Code Mode)](../guides/ptc.md) is included in the core install from **0.10.53**, using the bundled
 `python-monty` engine (`pydantic-monty`). It exposes tools as async Python functions
 behind `exec_sandbox`, allowing the model to filter and aggregate results in code
 rather than sending every result back into its context.
@@ -116,9 +117,13 @@ conversation rather than in the tool description, so connecting a server with
 
 `/tools` shows upfront and searchable functions. To give the model a definition yourself,
 mention it in a prompt as `^tool:<name>`, use `/tools add <name>...`, or browse and pick
-functions with `/tools select`. A `[-]` checkbox means the model already has the
-signature, either upfront in the code tool description or in the retained conversation
-from a search result or a sent mention. You can still select these functions again.
+functions with `/tools select`.
+
+In the [Live tool picker](../guides/tui.md#select-tool-definitions), `☑` means you've
+selected a definition for your next message. The dot on the right shows whether
+the current stub is already in context (`●`) or not (`○`). The text picker uses
+`[-]` for a signature already in context. You can still select it again.
+
 Mentions work in interactive prompts (including
 `#agent` messages, resolved against that agent), ACP clients, and `go --message` /
 `--prompt-file`. A mention inside a sentence is sent as the function name in backticks;

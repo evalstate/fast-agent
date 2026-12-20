@@ -43,13 +43,13 @@ nav = [
     "guides/subagents.md",
     { "Herdr" = "guides/herdr.md" },
     "guides/tui.md",
-    "guides/codex.md",
-    "guides/hf-dev.md",
+    { "PTC (Code Mode)" = "guides/ptc.md" },
     { "Migrate Automations" = "guides/migrate-automations.md" },
     { "Agent Skills" = "guides/skills.md" },
     "guides/batch-processing.md",
     { "GEPA Optimization" = "guides/gepa.md" },
     "guides/structured-outputs.md",
+    { "Agent Traces" = "guides/agent-traces.md" },
     { "ATIF & Trajectories" = "guides/atif.md" },
     { "Privacy Filter" = "guides/privacy_filter.md" },
     { "Compaction" = "guides/compaction.md" },
@@ -245,6 +245,8 @@ alternate_style = true
 
 # Moved pages: keep old URLs working.
 [project.plugins.redirects.redirect_maps]
+"guides/codex.md" = "models/providers/openai.md#codex-oauth-responses"
+"guides/hf-dev.md" = "guides/agent-traces.md"
 "mcp/types.md" = "mcp/index.md#integration-with-mcp-types"
 "models/providers/aliyun.md" = "models/providers/additional.md#aliyun"
 "models/providers/generic.md" = "models/providers/additional.md#generic-openai-compatible-endpoints"
