@@ -37,7 +37,7 @@ PROVIDER_CONFIG_KEY_ALIASES: dict[str, tuple[str, ...]] = {
     "tencent-eval": ("tencent-eval", "tencent_eval"),
 }
 API_KEY_HINT_TEXT = "<your-api-key-here>"
-API_KEYLESS_PROVIDERS: frozenset[str] = frozenset({"anthropic-vertex"})
+API_KEYLESS_PROVIDERS: frozenset[str] = frozenset({"anthropic-vertex", "google-vertex"})
 
 
 @dataclass(frozen=True)
@@ -139,17 +139,9 @@ class ProviderKeyManager:
             return True
         if provider_name != "google":
             return False
-        return ProviderKeyManager._google_vertex_enabled(config)
+        from fast_agent.llm.provider.google.vertex_config import google_vertex_legacy_enabled
 
-    @staticmethod
-    def _google_vertex_enabled(config: Any) -> bool:
-        try:
-            cfg = config.model_dump() if isinstance(config, BaseModel) else config
-            return isinstance(cfg, dict) and bool(
-                (cfg.get("google") or {}).get("vertex_ai", {}).get("enabled")
-            )
-        except Exception:
-            return False
+        return google_vertex_legacy_enabled(config)
 
     @staticmethod
     def _request_scoped_api_key(provider_name: str) -> str | None:

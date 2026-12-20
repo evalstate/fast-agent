@@ -168,6 +168,7 @@ _PROVIDER_CLASS_PATHS: dict[Provider, tuple[str, str]] = {
     ),
     Provider.GENERIC: ("fast_agent.llm.provider.openai.llm_generic", "GenericLLM"),
     Provider.GOOGLE: ("fast_agent.llm.provider.google.llm_google_native", "GoogleNativeLLM"),
+    Provider.GOOGLE_VERTEX: ("fast_agent.llm.provider.google.llm_google_native", "GoogleVertexLLM"),
     Provider.HUGGINGFACE: (
         "fast_agent.llm.provider.openai.llm_huggingface",
         "HuggingFaceLLM",
@@ -883,6 +884,11 @@ def _resolve_provider_and_model_name(
 
     if provider == Provider.COPILOT:
         get_copilot_model(model_name)
+    elif provider == Provider.GOOGLE_VERTEX:
+        # Also resolve aliases in slash-prefixed routes and expanded user presets.
+        alias = BUILTIN_MODEL_ALIASES.get(f"google-vertex.{strip_casefold(model_name)}")
+        if alias is not None:
+            model_name = alias.removeprefix("google-vertex.")
 
     return provider, model_name
 
@@ -934,14 +940,20 @@ def _validate_service_tier_constraints(
             raise ModelConfigError("Copilot does not support service_tier selection; omit it.")
         return
 
-    if provider == Provider.GOOGLE and service_tier is not None:
+    if provider in {Provider.GOOGLE, Provider.GOOGLE_VERTEX}:
+        if service_tier is None:
+            return
         if service_tier != "flex":
             raise ModelConfigError(
-                "Provider 'google' supports only service_tier=flex or unset (standard)."
+                f"Provider '{provider.config_name}' supports only service_tier=flex "
+                "or unset (standard)."
             )
-        if not ModelDatabase.supports_google_service_tier(model_name, "flex"):
+        if not ModelDatabase.supports_google_service_tier(
+            model_name, "flex", vertex=provider == Provider.GOOGLE_VERTEX
+        ):
             raise ModelConfigError(
-                f"Model '{model_name}' does not support service_tier=flex with provider 'google'."
+                f"Model '{model_name}' does not support service_tier=flex "
+                f"with provider '{provider.config_name}'."
             )
         return
 
@@ -1119,7 +1131,8 @@ def _validation_model_name(
     model_name: str,
     effective_profile: str | None,
 ) -> str:
-    if provider != Provider.COPILOT and effective_profile:
+    # Copilot and Vertex tier support is determined by the actual wire model.
+    if provider not in {Provider.COPILOT, Provider.GOOGLE_VERTEX} and effective_profile:
         return ModelDatabase.normalize_model_name(effective_profile) or effective_profile
     return model_name
 

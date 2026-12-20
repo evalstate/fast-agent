@@ -1,4 +1,4 @@
-"""Offline Helium Flex tool replay and cache accounting through the real Google SDK."""
+"""Offline Gemini tool replay and cache accounting through the real Google SDK."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from atif import load
 from atif.v2 import AtifTrajectoriesDocument
 from google import genai
 from google.genai import types
+from google.oauth2.credentials import Credentials
 
 from fast_agent import FastAgent, trace
 from fast_agent.agents.tool_agent import ToolAgent
@@ -79,12 +80,23 @@ async def google_transport(
 ) -> AsyncIterator[Exchange]:
     replies: deque[Reply] = deque()
     requests: list[dict[str, Any]] = []
+    vertex = False
 
     def respond(request: httpx.Request) -> httpx.Response:
         model, chunks = replies.popleft()
         assert request.url.path.endswith(f"/models/{model}:streamGenerateContent")
         requests.append(json.loads(request.content))
-        assert requests[-1]["serviceTier"] == "flex"
+        if vertex:
+            assert request.url.host == "aiplatform.googleapis.com"
+            assert request.url.path.startswith("/v1beta1/projects/cloud-test/locations/global/")
+            assert "serviceTier" not in requests[-1]
+            assert "x-goog-api-key" not in request.headers
+            assert "x-developer-only" not in request.headers
+            assert "x-vertex-ai-llm-shared-request-type" not in request.headers
+            assert request.headers["authorization"] == "Bearer test-adc"
+        else:
+            assert request.url.host == "generativelanguage.googleapis.com"
+            assert requests[-1]["serviceTier"] == "flex"
         assert request.url.params["alt"] == "sse"
         return httpx.Response(
             200,
@@ -101,7 +113,12 @@ async def google_transport(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as transport:
 
-        def create_client(*, http_options: types.HttpOptions, **kwargs: Any) -> genai.Client:
+        def create_client(*, http_options: types.HttpOptions | None, **kwargs: Any) -> genai.Client:
+            nonlocal vertex
+            vertex = bool(kwargs.get("vertexai"))
+            if vertex:
+                assert "api_key" not in kwargs
+            http_options = http_options or types.HttpOptions()
             http_options.httpx_async_client = transport
             http_options.retry_options = types.HttpRetryOptions(attempts=1)
             return real_client(http_options=http_options, **kwargs)
@@ -112,6 +129,10 @@ async def google_transport(
             "GOOGLE_GENAI_HTTP_CLIENT",
         ):
             monkeypatch.delenv(variable, raising=False)
+        monkeypatch.setenv("GOOGLE_API_KEY", "developer-env-key")
+        monkeypatch.setattr(
+            "google.auth.default", lambda **_: (Credentials(token="test-adc"), "cloud-test")
+        )
         monkeypatch.setattr(genai, "Client", create_client)
         yield replies, requests
 
@@ -232,10 +253,24 @@ async def test_google_pending_tool_turn_resumes_after_reload(
     assert requests[1]["contents"] == tool_exchange(INTERLEAVED_PARTS)
 
 
+@pytest.mark.parametrize("vertex", [False, True], ids=["developer-flex", "vertex-standard"])
 async def test_google_stream_cache_accounting_in_atif_v2(
-    tmp_path: Path, google_transport: Exchange
+    tmp_path: Path, google_transport: Exchange, vertex: bool
 ) -> None:
     replies, requests = google_transport
+    if vertex:
+        # Both routes are configured. The explicit Vertex route must not inherit
+        # the Developer key, proxy headers, transport endpoint, or default tier.
+        (tmp_path / "fastagent.config.yaml").write_text(
+            "logger:\n  type: none\n"
+            "google:\n"
+            "  api_key: developer-only\n"
+            "  base_url: https://developer.invalid\n"
+            "  default_headers: {X-Developer-Only: private}\n"
+            "  service_tier: flex\n"
+            "  vertex_ai: {project_id: cloud-test, location: global}\n",
+            encoding="utf-8",
+        )
     fast = FastAgent(
         "Google cache test",
         config_path="fastagent.config.yaml",
@@ -245,7 +280,10 @@ async def test_google_stream_cache_accounting_in_atif_v2(
         isolated=True,
     )
 
-    @fast.agent(model=flex_route(MODEL), api_key="offline-test")
+    @fast.agent(
+        model="google-vertex.helium?ptc=false" if vertex else flex_route(MODEL),
+        api_key=None if vertex else "offline-test",
+    )
     async def summarize() -> None:
         pass
 
@@ -268,6 +306,7 @@ async def test_google_stream_cache_accounting_in_atif_v2(
         },
     )
     signature = "c2lnbmVkLWNhY2hlLW1hcmtlcg=="
+    tier = {"trafficType": "ON_DEMAND"} if vertex else {"serviceTier": "flex"}
     for answer, counts in zip(answers, usage, strict=True):
         # Usage arrives after the candidate, in a chunk without content.
         replies.append(
@@ -275,7 +314,7 @@ async def test_google_stream_cache_accounting_in_atif_v2(
                 MODEL,
                 [
                     candidate({"text": answer, "thoughtSignature": signature}),
-                    {"usageMetadata": {**counts, "serviceTier": "flex"}},
+                    {"usageMetadata": {**counts, **tier}},
                 ],
             )
         )
@@ -310,7 +349,11 @@ async def test_google_stream_cache_accounting_in_atif_v2(
         metrics = step.metrics
         assert metrics is not None
         assert metrics.extensions is not None
-        assert metrics.extensions["ai.fast-agent"]["service_tier"] == "flex"
+        assert step.model is not None
+        assert step.model.provider == ("google-vertex" if vertex else "google")
+        assert metrics.extensions["ai.fast-agent"]["service_tier"] == (
+            "standard" if vertex else "flex"
+        )
         # Cached input and reasoning output are subsets, not additional tokens.
         assert (
             metrics.input_tokens,

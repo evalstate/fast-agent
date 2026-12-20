@@ -1,13 +1,13 @@
 import json
 import logging
-import os
 import secrets
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Any, Literal, cast
+from typing import Any, ClassVar, Literal, cast
 
 from google import genai
+from google.auth.exceptions import DefaultCredentialsError, RefreshError
 from google.genai import (
     errors,
     types,
@@ -20,13 +20,14 @@ from mcp_types import (
 )
 from mcp_types import Tool as McpTool
 
+from fast_agent.config import GoogleSettings, GoogleVertexSettings
 from fast_agent.constants import (
     DEFAULT_MAX_ITERATIONS,
     FAST_AGENT_SAFETY_DETAILS,
     GOOGLE_SIGNED_PARTS,
     REASONING,
 )
-from fast_agent.core.exceptions import ModelConfigError, ProviderKeyError
+from fast_agent.core.exceptions import ModelConfigError, ProviderAccessError, ProviderKeyError
 from fast_agent.llm.fastagent_llm import FastAgentLLM
 from fast_agent.llm.model_database import ModelDatabase
 from fast_agent.llm.prompt_cache import (
@@ -40,6 +41,11 @@ from fast_agent.llm.provider.google._stream_capture import (
 )
 from fast_agent.llm.provider.google.google_converter import GoogleConverter, GoogleToolResult
 from fast_agent.llm.provider.google.signed_parts import signed_layout
+from fast_agent.llm.provider.google.vertex_config import (
+    google_vertex_settings,
+    vertex_location,
+    vertex_project,
+)
 from fast_agent.llm.provider.streaming_timeouts import (
     await_stream_start,
     with_stream_idle_timeout,
@@ -69,6 +75,18 @@ _GOOGLE_FLEX_VERTEX_MAX_TIMEOUT = 1800.0
 _GOOGLE_VERTEX_REQUEST_TYPE_HEADER = "X-Vertex-AI-LLM-Request-Type"
 _GOOGLE_VERTEX_SHARED_REQUEST_TYPE_HEADER = "X-Vertex-AI-LLM-Shared-Request-Type"
 _GOOGLE_VERTEX_PARTNER_MODEL_PREFIXES = ("claude",)
+_VERTEX_DOCTOR_HINT = "Run `fast-agent model doctor --provider google-vertex` to check your setup."
+_VERTEX_ACCESS_MESSAGES = {
+    401: (
+        "Google Vertex could not authenticate the request (401). "
+        "Check Application Default Credentials (ADC)."
+    ),
+    403: "Google Vertex denied access (403). Check IAM permissions and model access.",
+    404: (
+        "Google Vertex could not find the requested resource (404). "
+        "Check the model, location, and project access."
+    ),
+}
 GoogleServiceTier = Literal["flex"]
 _GOOGLE_FINISH_REASON_MAP: dict[str, LlmStopReason] = {
     "STOP": LlmStopReason.END_TURN,
@@ -164,10 +182,21 @@ GoogleTimelineEntry = (
 )
 
 
+def _vertex_credentials_error(exc: DefaultCredentialsError | RefreshError) -> ProviderAccessError:
+    action = "refresh" if isinstance(exc, RefreshError) else "load"
+    return ProviderAccessError(
+        f"Google Vertex could not {action} Application Default Credentials (ADC).",
+        _VERTEX_DOCTOR_HINT,
+    )
+
+
 class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
     """
     Google LLM provider using the native google.genai library.
     """
+
+    _google_provider: ClassVar[Provider] = Provider.GOOGLE
+    _google_default_model: ClassVar[str] = DEFAULT_GOOGLE_MODEL
 
     def __init__(self, **kwargs) -> None:
         kwargs.pop("provider", None)
@@ -175,7 +204,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         self._web_search_override: bool | None = (
             bool(web_search_override) if isinstance(web_search_override, bool) else None
         )
-        super().__init__(provider=Provider.GOOGLE, **kwargs)
+        super().__init__(provider=self._google_provider, **kwargs)
         # Initialize the converter
         self._converter = GoogleConverter()
         self._init_reasoning(kwargs)
@@ -218,7 +247,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         if not model:
             return ()
         model_id = model.rsplit("/models/", maxsplit=1)[-1]
-        return ModelDatabase.get_google_service_tiers(model_id)
+        return ModelDatabase.get_google_service_tiers(model_id, vertex=self._vertex_cfg()[0])
 
     def _ensure_google_service_tier(
         self,
@@ -234,12 +263,12 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
             return value
         allowed = ", ".join(available) or "none"
         raise ModelConfigError(
-            f"Google model '{model or 'unknown'}' does not support service tier '{value}' "
+            f"{self.provider.display_name} model '{model or 'unknown'}' does not support service tier '{value}' "
             f"from {source}. Allowed values: {allowed} or unset (standard)."
         )
 
     def _configure_service_tier(self) -> None:
-        config = self.context.config.google if self.context.config else None
+        config = self._google_request_settings()
         service_tier_configured = bool(
             self._init_request_params
             and "service_tier" in self._init_request_params.model_fields_set
@@ -304,7 +333,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
     def _init_reasoning(self, kwargs: dict) -> None:
         """Wire up reasoning/thinking from kwargs or config."""
         raw_setting = kwargs.get("reasoning_effort")
-        model_name = self.default_request_params.model or DEFAULT_GOOGLE_MODEL
+        model_name = self.default_request_params.model or self._google_default_model
 
         if raw_setting is None:
             google_cfg = getattr(getattr(self.context, "config", None), "google", None)
@@ -374,23 +403,14 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
                 thinking_budget, thinking_level = None, None
         return thinking_budget, thinking_level
 
+    def _google_request_settings(self) -> GoogleSettings | GoogleVertexSettings | None:
+        return self.context.config.google if self.context.config else None
+
     def _vertex_cfg(self) -> tuple[bool, str | None, str | None]:
-        """(enabled, project_id, location) for Vertex config; supports dict/mapping or object."""
-        google_cfg = getattr(getattr(self.context, "config", None), "google", None)
-        vertex = (
-            (google_cfg or {}).get("vertex_ai")
-            if isinstance(google_cfg, Mapping)
-            else getattr(google_cfg, "vertex_ai", None)
-        )
-        if not vertex:
-            return (False, None, None)
-        if isinstance(vertex, Mapping):
-            return (bool(vertex.get("enabled")), vertex.get("project_id"), vertex.get("location"))
-        return (
-            bool(getattr(vertex, "enabled", False)),
-            getattr(vertex, "project_id", None),
-            getattr(vertex, "location", None),
-        )
+        settings = google_vertex_settings(self.context.config)
+        if self.provider is not Provider.GOOGLE_VERTEX and not settings.enabled:
+            return False, None, None
+        return True, vertex_project(settings), vertex_location(settings)
 
     def _resolve_model_name(self, model: str) -> str:
         """Resolve model name; for Vertex, expand first-party short ids.
@@ -418,11 +438,11 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         return f"projects/{project_id}/locations/{location}/publishers/google/models/{model}"
 
     def _provider_base_url(self) -> str | None:
-        config = self.context.config.google if self.context.config else None
+        config = self._google_request_settings()
         return config.base_url if config else None
 
     def _provider_default_headers(self) -> dict[str, str] | None:
-        config = self.context.config.google if self.context.config else None
+        config = self._google_request_settings()
         return config.default_headers if config else None
 
     def _google_http_options(
@@ -434,11 +454,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
     ) -> types.HttpOptions | None:
         base_url = self._base_url()
         headers = self._default_headers()
-        # SDK 3 defaults to v1. Keep preview models and beta features working,
-        # but let the SDK interpret explicit overrides (including 'beta').
         api_version = None
-        if not vertex_enabled and not os.environ.get("GOOGLE_GENAI_API_VERSION"):
-            api_version = "v1beta"
         timeout: int | None = None
         if service_tier == "flex":
             timeout = round(
@@ -510,15 +526,20 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
             )
         except ModelConfigError:
             raise
+        except (DefaultCredentialsError, RefreshError) as e:
+            raise _vertex_credentials_error(e) from None
         except Exception as e:
-            # Catch potential initialization errors and raise ProviderKeyError
+            if vertex_enabled:
+                raise ProviderAccessError(
+                    "Failed to initialize the Google Vertex client.", _VERTEX_DOCTOR_HINT
+                ) from None
             raise ProviderKeyError("Failed to initialize Google GenAI client.", str(e)) from e
 
     def _initialize_default_params(self, kwargs: dict) -> RequestParams:
         """Initialize Google-specific default parameters."""
         chosen_model = (
-            self._resolve_default_model_name(kwargs.get("model"), DEFAULT_GOOGLE_MODEL)
-            or DEFAULT_GOOGLE_MODEL
+            self._resolve_default_model_name(kwargs.get("model"), self._google_default_model)
+            or self._google_default_model
         )
         # Gemini models have different max output token limits; for example,
         # gemini-2.0-flash only supports up to 8192 output tokens.
@@ -573,9 +594,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
                 timeout_seconds=timeout_seconds,
                 timeout_message=f"Google stream did not start within {timeout_seconds} seconds.",
             )
-        except TimeoutError:
-            raise
-        except errors.APIError:
+        except (TimeoutError, errors.APIError, DefaultCredentialsError, RefreshError):
             raise
         except Exception as exc:  # pragma: no cover - defensive fallback
             self.logger.warning(
@@ -1117,6 +1136,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
             turn_usage = usage_from_google_generate_content(
                 usage_metadata,
                 model=model_name,
+                provider=self.provider,
             )
             if partial is not None:
                 turn_usage.requested_service_tier = requested_service_tier
@@ -1239,8 +1259,8 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         self.logger.debug("Tool call results processed.")
         return tool_calls
 
-    @staticmethod
     def _google_assistant_with_reasoning(
+        self,
         responses: list[ContentBlock],
         *,
         stop_reason: LlmStopReason,
@@ -1268,7 +1288,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
             channels[FAST_AGENT_SAFETY_DETAILS] = [
                 TextContent(
                     type="text",
-                    text=json.dumps({"provider": "google", "reason": reason}),
+                    text=json.dumps({"provider": self.provider.config_name, "reason": reason}),
                 )
             ]
         if channels:
@@ -1379,7 +1399,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
             service_tier=service_tier,
             timeout_seconds=request_params.streaming_timeout,
         )
-        model_name = self._resolve_model_name(request_params.model or DEFAULT_GOOGLE_MODEL)
+        model_name = self._resolve_model_name(request_params.model or self._google_default_model)
         try:
             api_response = await self._call_google_generate_content(
                 client=client,
@@ -1396,8 +1416,16 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
                 model_name,
                 requested_service_tier=service_tier,
             )
+        except (DefaultCredentialsError, RefreshError) as e:
+            # The SDK can defer ADC lookup until the first request.
+            raise _vertex_credentials_error(e) from None
         except errors.APIError as e:
-            # Handle specific Google API errors
+            if vertex_enabled:
+                if access_message := _VERTEX_ACCESS_MESSAGES.get(e.code):
+                    raise ProviderAccessError(access_message, _VERTEX_DOCTOR_HINT) from None
+                raise ProviderAccessError(
+                    f"Google Vertex API error: {e.code}", e.message or ""
+                ) from e
             self.logger.error(f"Google API Error: {e.code} - {e.message}")
             raise ProviderKeyError(f"Google API Error: {e.code}", e.message or "") from e
         except Exception as e:
@@ -1767,3 +1795,13 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         if not uri:
             return None
         return f"[{index + 1}]({uri})"
+
+
+class GoogleVertexLLM(GoogleNativeLLM):
+    """Explicit ADC route, independent of Developer API credentials and request defaults."""
+
+    _google_provider = Provider.GOOGLE_VERTEX
+    _google_default_model = "gemini-4-neon"
+
+    def _google_request_settings(self) -> GoogleVertexSettings:
+        return google_vertex_settings(self.context.config)

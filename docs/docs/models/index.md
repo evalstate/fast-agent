@@ -326,6 +326,12 @@ feature. Older models fall back to the legacy `tool_use` flow.
 
 Use the native Google provider for Gemini models.
 
+On Vertex, `google-vertex.gemini` defaults to Neon (`google-vertex.neon`).
+Without verified enterprise access, choose `google-vertex.hydrogen` explicitly.
+See [Vertex AI setup](providers/google.md#google-cloud-vertex-ai) for ADC and
+project configuration. Bare `gemini` still uses the Developer API unless you've
+enabled the legacy Vertex redirect.
+
 ```bash
 fast-agent --model gemini
 fast-agent --model "gemini3?reasoning=auto"

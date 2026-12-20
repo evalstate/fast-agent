@@ -177,7 +177,7 @@ def build_attach_media(
     if (
         resource_source == "link"
         and model_info is not None
-        and model_info.provider == Provider.GOOGLE
+        and model_info.provider in {Provider.GOOGLE, Provider.GOOGLE_VERTEX}
         and source_info.mime_type == "application/pdf"
     ):
         raise ValueError(
@@ -261,7 +261,7 @@ def build_attach_media_link(
     )
     if (
         model_info is not None
-        and model_info.provider == Provider.GOOGLE
+        and model_info.provider in {Provider.GOOGLE, Provider.GOOGLE_VERTEX}
         and source_info.mime_type == "application/pdf"
     ):
         raise ValueError(

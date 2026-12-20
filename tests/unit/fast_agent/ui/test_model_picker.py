@@ -266,6 +266,27 @@ def test_codex_inactive_provider_is_shown_as_auth_on_select() -> None:
     assert "press Enter to authenticate" in status_line
 
 
+@pytest.mark.parametrize("active", [False, True])
+def test_google_vertex_split_picker_only_suggests_setup_when_unavailable(
+    active: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snapshot = _snapshot_with_single_provider(
+        provider=Provider.GOOGLE_VERTEX,
+        active=active,
+        curated_entries=(
+            CatalogModelEntry(alias="google-vertex.neon", model="google-vertex.gemini-4-neon"),
+        ),
+    )
+    monkeypatch.setattr("fast_agent.ui.model_picker.build_snapshot", lambda *_, **__: snapshot)
+    monkeypatch.setattr(_SplitListPicker, "_terminal_cols", lambda _: 64)
+    picker = _SplitListPicker(config_path=None, initial_provider="google-vertex")
+
+    status = "".join(text for _, text in picker._render_status_bar())
+    command = "fast-agent model doctor --provider google-vertex"
+    assert (command in status) is not active
+    assert "Enter/→ models" in status
+
+
 def test_codex_active_provider_shows_credential_source_label() -> None:
     picker = _SplitListPicker(config_path=None, initial_provider="codexresponses")
     picker.snapshot = ModelPickerSnapshot(

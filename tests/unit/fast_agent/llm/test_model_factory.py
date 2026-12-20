@@ -30,7 +30,7 @@ from fast_agent.llm.model_factory import ModelFactory, ParsedModelSpec, Provider
 from fast_agent.llm.model_selection import ModelSelectionCatalog
 from fast_agent.llm.provider.anthropic.llm_anthropic import AnthropicLLM
 from fast_agent.llm.provider.anthropic.llm_anthropic_vertex import AnthropicVertexLLM
-from fast_agent.llm.provider.google.llm_google_native import GoogleNativeLLM
+from fast_agent.llm.provider.google.llm_google_native import GoogleNativeLLM, GoogleVertexLLM
 from fast_agent.llm.provider.openai.llm_generic import GenericLLM
 from fast_agent.llm.provider.openai.llm_huggingface import HuggingFaceLLM
 from fast_agent.llm.provider.openai.llm_openai import OpenAILLM
@@ -468,6 +468,12 @@ def test_model_query_service_tier_normalizes_case_and_spacing():
         ("responses.gpt-5-mini?service_tier=%20TURBO%20", "service_tier query value: 'turbo'"),
         ("google.gemini-3.7-flash?service_tier=fast", "supports only service_tier=flex"),
         ("google.gemini-3.5-flash?service_tier=flex", "does not support service_tier=flex"),
+        ("google-vertex.gemini38?service_tier=fast", "supports only service_tier=flex"),
+        ("google-vertex.helium?service_tier=flex", "does not support service_tier=flex"),
+        (
+            "google-vertex.helium?profile=gemini-3.8-flash&service_tier=flex",
+            "does not support service_tier=flex",
+        ),
         ("codexresponses.gpt-5.4?service_tier=flex", "does not support service_tier=flex"),
         ("responses.gpt-5.3-chat-latest?service_tier=flex", "gpt-5.3-chat-latest"),
         ("chatgpt?service_tier=flex", "chat-latest"),
@@ -485,6 +491,16 @@ def test_google_gemini37_flex_service_tier_query() -> None:
     assert config.provider == Provider.GOOGLE
     assert config.model_name == "gemini-3.7-flash"
     assert config.service_tier == "flex"
+
+
+def test_google_vertex_flex_accepts_known_publisher_models() -> None:
+    model = "projects/example/locations/global/publishers/google/models/gemini-3.8-flash"
+    resolved = ModelFactory.resolve_model_spec(f"google-vertex.{model}?service_tier=flex")
+
+    assert resolved.provider == Provider.GOOGLE_VERTEX
+    assert resolved.wire_model_name == model
+    assert resolved.google_service_tiers == ("flex",)
+    assert resolved.model_config.service_tier == "flex"
 
 
 def test_model_query_streaming_timeout() -> None:
@@ -743,6 +759,18 @@ def test_factory_passes_google_flex_service_tier_to_native_llm() -> None:
     assert isinstance(llm, GoogleNativeLLM)
     assert llm.default_request_params.service_tier == "flex"
     assert llm.get_request_params().streaming_timeout == 900
+
+
+def test_factory_passes_vertex_options_to_google_vertex_llm() -> None:
+    factory = ModelFactory.create_factory(
+        "google-vertex.helium?reasoning=minimal&ptc=off&web_search=on"
+    )
+    llm = factory(LlmAgent(AgentConfig(name="Test Agent")), context=Context(config=Settings()))
+
+    assert isinstance(llm, GoogleVertexLLM)
+    assert llm.provider == Provider.GOOGLE_VERTEX
+    assert llm.default_request_params.model == "gemini-helium"
+    assert llm.web_search_enabled is True
 
 
 def test_factory_service_tier_query_does_not_override_explicit_request_params() -> None:
@@ -1034,6 +1062,30 @@ def test_gemini38_flash_aliases_resolve_to_current_google_flash(alias: str) -> N
 
     assert config.provider == Provider.GOOGLE
     assert config.model_name == "gemini-3.8-flash"
+
+
+@pytest.mark.parametrize(
+    ("alias", "model_name"),
+    [
+        ("helium", "gemini-helium"),
+        ("gemini-4-helium", "gemini-helium"),
+        ("hydrogen", "gemini-4-hydrogen"),
+        ("neon", "gemini-4-neon"),
+        ("argon", "gemini-4-argon"),
+        ("carbon", "gemini-4-carbon"),
+        ("gemini38flash", "gemini-3.8-flash"),
+    ],
+)
+def test_google_vertex_aliases_use_the_same_wire_ids_as_google(alias: str, model_name: str) -> None:
+    vertex = ModelFactory.resolve_model_spec(f"google-vertex.{alias}")
+    canonical = ModelFactory.resolve_model_spec(f"google-vertex.{model_name}")
+    developer = ModelFactory.resolve_model_spec(alias)
+
+    assert vertex.provider == canonical.provider == Provider.GOOGLE_VERTEX
+    assert developer.provider == Provider.GOOGLE
+    assert vertex.wire_model_name == model_name
+    assert canonical.wire_model_name == model_name
+    assert developer.wire_model_name == model_name
 
 
 @pytest.mark.parametrize(

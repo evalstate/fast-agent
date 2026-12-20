@@ -93,12 +93,26 @@ async def google_transport(
             assert async_client.is_closed
 
 
-@pytest.mark.parametrize("model", ["gemini-3-flash-preview", "gemini-flash-latest"])
+@pytest.mark.parametrize(
+    ("model", "override", "version"),
+    [
+        ("gemini-helium", None, "v1"),
+        ("gemini-3-flash-preview", "v1beta", "v1beta"),
+        ("gemini-flash-latest", "beta", "v1beta"),
+    ],
+)
 @pytest.mark.parametrize("structured", [False, True], ids=["stream", "structured"])
 @pytest.mark.asyncio
-async def test_developer_requests_preserve_beta_endpoint(
-    google_transport: list[httpx.Request], model: str, structured: bool
+async def test_developer_requests_use_sdk_version(
+    google_transport: list[httpx.Request],
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    override: str | None,
+    version: str,
+    structured: bool,
 ) -> None:
+    if override is not None:
+        monkeypatch.setenv("GOOGLE_GENAI_API_VERSION", override)
     llm = GoogleNativeLLM(
         context=Context(config=Settings(google=GoogleSettings(api_key="test-key"))),
         model=model,
@@ -128,7 +142,7 @@ async def test_developer_requests_preserve_beta_endpoint(
 
     assert len(google_transport) == 1
     method = "generateContent" if structured else "streamGenerateContent"
-    assert google_transport[0].url.path == f"/v1beta/models/{model}:{method}"
+    assert google_transport[0].url.path == f"/{version}/models/{model}:{method}"
 
 
 @pytest.mark.parametrize("vertex", [False, True], ids=["developer", "vertex"])
@@ -194,7 +208,7 @@ async def test_google_stream_preserves_endpoint_thinking_and_tool_signature(
 
     assert len(google_transport) == 1
     request = google_transport[0]
-    version = ("v1" if tier == "flex" else "v1beta1") if vertex else "v1beta"
+    version = "v1beta1" if vertex and tier is None else "v1"
     assert request.url.path.startswith(f"/{version}/")
     assert request.url.host == "proxy.example"
     assert request.headers["X-Proxy"] == "preserved"

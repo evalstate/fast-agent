@@ -7,6 +7,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from fast_agent.llm.provider.google.vertex_config import GoogleAdcStatus, detect_google_adc
 from fast_agent.utils.text import strip_str_to_none
 
 _VERTEX_PROJECT_ENV_VARS: tuple[str, ...] = (
@@ -23,7 +24,6 @@ _VERTEX_LOCATION_ENV_VARS: tuple[str, ...] = (
     "CLOUD_ML_REGION",
     "VERTEX_REGION",
 )
-_CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,14 +32,6 @@ class AnthropicVertexConfig:
     project_id: str | None = None
     location: str | None = None
     base_url: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class GoogleAdcStatus:
-    available: bool
-    project_id: str | None = None
-    error: Exception | None = None
-    credentials: object | None = None
 
 
 def _get_value(source: Any, key: str) -> Any:
@@ -105,21 +97,6 @@ def anthropic_vertex_intent(config: Any) -> bool:
         or cfg.base_url
         or _env_value(_VERTEX_PROJECT_ENV_VARS)
         or _env_value(_VERTEX_LOCATION_ENV_VARS)
-    )
-
-
-def detect_google_adc() -> GoogleAdcStatus:
-    try:
-        import google.auth
-
-        credentials, project_id = google.auth.default(scopes=[_CLOUD_PLATFORM_SCOPE])
-    except Exception as exc:  # pragma: no cover - exercised via callers
-        return GoogleAdcStatus(available=False, error=exc)
-
-    return GoogleAdcStatus(
-        available=True,
-        project_id=_clean_str(project_id),
-        credentials=credentials,
     )
 
 

@@ -37,6 +37,7 @@ def isolated_credentials(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
     def no_network(*_args: object, **_kwargs: object) -> None:
         pytest.fail("Model completion must not discover ADC, refresh credentials, or use HTTP")
 
+    monkeypatch.setattr("fast_agent.ui.model_picker_common.google_vertex_ready", no_network)
     monkeypatch.setattr("fast_agent.ui.model_picker_common.anthropic_vertex_ready", no_network)
     monkeypatch.setattr(
         "fast_agent.llm.model_selection.ModelSelectionCatalog.configured_providers", no_network
@@ -148,6 +149,15 @@ def test_custom_endpoint_and_vertex_routes_are_not_suggested(
         }
     )
     assert not load_model_mentions(settings, ["gpt62sol", "google.gemini-4-neon"])
+
+
+def test_vertex_settings_do_not_hide_google_key_route_or_trigger_discovery() -> None:
+    settings = Settings.model_validate(
+        {"google": {"api_key": "dummy-key", "vertex_ai": {"project_id": "test-project"}}}
+    )
+    mentions = load_model_mentions(settings, ["google-vertex.gemini-helium"])
+    assert any(row.spec == "google.gemini-helium" for row in mentions)
+    assert not any(row.spec.startswith("google-vertex.") for row in mentions)
 
 
 def test_overlay_alias_and_wire_name_do_not_surface(tmp_path: Path) -> None:

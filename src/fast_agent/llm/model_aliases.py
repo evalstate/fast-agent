@@ -77,6 +77,7 @@ BUILTIN_MODEL_ALIASES: Final[dict[str, str]] = {
     "deepseekpro": "deepseek.deepseek-v4-pro",
     "deepseekvision": "deepseek.deepseek-flash",
     "gemini": "gemini-helium",
+    "google-vertex.gemini": "google-vertex.gemini-4-neon",
     "neon": "gemini-4-neon",
     "gemini4neon": "gemini-4-neon",
     "argon": "gemini-4-argon",
@@ -232,3 +233,14 @@ BUILTIN_MODEL_ALIASES: Final[dict[str, str]] = {
     "passthrough": "passthrough",
     "playback": "playback",
 }
+
+# Vertex accepts the same Gemini aliases without changing their unqualified defaults.
+BUILTIN_MODEL_ALIASES.update(
+    {
+        f"google-vertex.{alias.removeprefix('google.')}": (
+            f"google-vertex.{target.removeprefix('google.')}"
+        )
+        for alias, target in BUILTIN_MODEL_ALIASES.items()
+        if alias != "gemini" and target.startswith(("gemini-", "google.gemini-"))
+    }
+)

@@ -27,6 +27,7 @@ from fast_agent.ui.model_picker_common import (
     ModelPickerSnapshot,
     ProviderOption,
     build_snapshot,
+    find_provider,
     format_catalog_model_entry_label,
     has_explicit_provider_prefix,
     infer_initial_picker_provider,
@@ -101,6 +102,34 @@ def test_google_picker_offers_helium_instead_of_hydrogen() -> None:
         specs = [option.spec for option in options]
         assert specs.count("google.gemini-helium") == 1
         assert "google.gemini-4-hydrogen" not in specs
+
+
+def test_google_vertex_picker_keeps_key_and_adc_routes_separate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "fast_agent.ui.model_picker_common.google_vertex_ready", lambda _: (True, None)
+    )
+    snapshot = build_snapshot(config_payload={"google": {"api_key": "test-key"}})
+    google = find_provider(snapshot, "google")
+    vertex = find_provider(snapshot, "google-vertex")
+    assert google.active and google.credential_label == "api key"
+    assert vertex.active and vertex.credential_label == "ADC"
+
+    for source in ("curated", "all"):
+        google_models = {
+            option.spec: option.label
+            for option in model_options_for_provider(snapshot, Provider.GOOGLE, source=source)
+        }
+        vertex_models = {
+            option.spec: option.label
+            for option in model_options_for_provider(
+                snapshot, Provider.GOOGLE_VERTEX, source=source
+            )
+        }
+        assert "google-vertex.gemini-4-hydrogen" in vertex_models
+        assert vertex_models["google-vertex.gemini-helium"].startswith("Gemini Helium · Vertex")
+        assert "Vertex" not in google_models["google.gemini-helium"]
 
 
 def test_picker_filters_legacy_presets_and_preserves_the_selected_route() -> None:

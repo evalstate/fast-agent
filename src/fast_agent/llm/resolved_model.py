@@ -134,6 +134,8 @@ class ResolvedModelSpec:
 
     @property
     def google_service_tiers(self) -> tuple[Literal["flex"], ...]:
+        if self.provider == Provider.GOOGLE_VERTEX:
+            return ModelDatabase.get_google_service_tiers(self.wire_model_name, vertex=True)
         model_params = self.model_params
         return model_params.google_service_tiers if model_params is not None else ()
 
@@ -251,6 +253,7 @@ class ResolvedModelSpec:
             Provider.META_AI,
             Provider.DEEPSEEK,
             Provider.GOOGLE,
+            Provider.GOOGLE_VERTEX,
         }:
             kwargs["web_search"] = config.web_search
         if config.x_search is not None and self.provider == Provider.XAI:

@@ -385,6 +385,42 @@ def test_gemini38_supports_documented_inputs_and_structured_output(mime: str) ->
     assert ModelDatabase.get_json_mode("gemini-3.8-flash") == "schema"
 
 
+def test_vertex_helium_has_native_gemini_capabilities() -> None:
+    params = ModelDatabase.get_model_params("google-vertex.helium")
+
+    assert params is not None
+    assert params.default_provider == Provider.GOOGLE_VERTEX
+    assert params.context_window == 1_048_576
+    assert params.max_output_tokens == 65_536
+    assert params.reasoning == "google_thinking"
+    assert params.reasoning_effort_spec is not None
+    assert params.reasoning_effort_spec.allowed_efforts == [
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+    ]
+    assert params.ptc_enabled
+    assert params.google_search_supported
+
+
+def test_google_flex_eligibility_depends_on_the_route() -> None:
+    for model in ("gemini-3.7-flash", "gemini-3.8-flash"):
+        assert ModelDatabase.get_google_service_tiers(model, vertex=True) == ("flex",)
+
+    for model in ("helium", "hydrogen", "argon", "carbon", "neon"):
+        assert ModelDatabase.get_google_service_tiers(model) == ("flex",)
+        assert ModelDatabase.get_google_service_tiers(model, vertex=True) == ()
+
+    assert ModelDatabase.get_google_service_tiers("google-vertex.gemini35flash") == ("flex",)
+    assert ModelDatabase.get_google_service_tiers("gemini-3.5-flash") == ()
+    assert (
+        ModelDatabase.get_google_service_tiers("gemini-3.1-flash-lite-preview", vertex=True) == ()
+    )
+    assert ModelDatabase.get_google_service_tiers("unknown-model", vertex=True) == ()
+
+
 def test_huggingface_qwen35_structured_output_uses_prompted_json_object_mode() -> None:
     schema = {
         "type": "object",

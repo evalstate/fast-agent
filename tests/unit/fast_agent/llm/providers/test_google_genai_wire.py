@@ -41,7 +41,7 @@ async def test_generate_content_serializes_gemini_request(monkeypatch, model, ef
     )
 
     def respond(request: httpx2.Request) -> httpx2.Response:
-        assert request.url.path == f"/v1beta/models/{model}:generateContent"
+        assert request.url.path == f"/v1/models/{model}:generateContent"
         body = json.loads(request.content)
         generation = body["generationConfig"]
         assert generation["thinkingConfig"]["thinking_level"] == effort.upper()
@@ -54,8 +54,7 @@ async def test_generate_content_serializes_gemini_request(monkeypatch, model, ef
             json={"candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}}]},
         )
 
-    options = llm._google_http_options()
-    assert options is not None
+    options = llm._google_http_options() or genai.types.HttpOptions()
     options.async_client_args = {"transport": httpx2.MockTransport(respond)}
     async with genai.Client(api_key="test-key", http_options=options).aio as client:
         result = await client.models.generate_content(model=model, contents="test", config=config)

@@ -283,6 +283,23 @@ def test_configured_providers_reads_anthropic_vertex_env_only_setup(
     assert Provider.ANTHROPIC_VERTEX in providers
 
 
+def test_configured_providers_distinguishes_google_key_from_vertex_adc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "fast_agent.llm.provider.google.vertex_config.google_vertex_ready",
+        lambda _: (True, None),
+    )
+    config = {"google": {"api_key": "test-google-key"}}
+
+    assert {Provider.GOOGLE, Provider.GOOGLE_VERTEX} <= set(
+        ModelSelectionCatalog.configured_providers(config)
+    )
+    assert Provider.GOOGLE_VERTEX not in ModelSelectionCatalog.configured_providers(
+        config, defer_adc=True
+    )
+
+
 def test_configured_providers_reads_environment_keys() -> None:
     original = os.environ.get("OPENAI_API_KEY")
 
@@ -355,6 +372,17 @@ def test_google_catalog_exposes_curated_and_fast_models() -> None:
     assert ModelSelectionCatalog.list_current_models(Provider.GOOGLE)
     assert ModelSelectionCatalog.list_fast_models(Provider.GOOGLE)
     assert ModelSelectionCatalog.list_all_models(Provider.GOOGLE)
+
+
+def test_vertex_default_is_neon_without_changing_developer_api() -> None:
+    first = ModelSelectionCatalog.list_entries(Provider.GOOGLE_VERTEX)[0]
+    assert first.alias == "google-vertex.neon"
+    assert first.model == "google-vertex.gemini-4-neon"
+    for alias in ("google-vertex.gemini", "google-vertex/gemini", first.alias):
+        resolved = ModelFactory.resolve_model_spec(alias)
+        assert resolved.provider is Provider.GOOGLE_VERTEX
+        assert resolved.wire_model_name == "gemini-4-neon"
+    assert ModelFactory.resolve_model_spec("gemini").wire_model_name == "gemini-helium"
 
 
 def test_google_picker_leads_with_the_gemini_short_aliases() -> None:

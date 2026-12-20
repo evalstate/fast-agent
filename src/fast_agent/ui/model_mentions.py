@@ -13,6 +13,7 @@ from fast_agent.core.exceptions import ModelConfigError, ProviderKeyError
 from fast_agent.llm.model_database import ModelDatabase
 from fast_agent.llm.model_factory import ModelFactory
 from fast_agent.llm.provider.copilot.oauth import get_copilot_token_status
+from fast_agent.llm.provider.google.vertex_config import google_vertex_legacy_enabled
 from fast_agent.llm.provider.openai.xai_oauth import XAI_OAUTH_ONLY_MODELS
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import format_reasoning_setting
@@ -50,6 +51,7 @@ _EXCLUDED_PROVIDERS = frozenset(
         Provider.GENERIC,
         Provider.OPENRESPONSES,
         Provider.ANTHROPIC_VERTEX,
+        Provider.GOOGLE_VERTEX,
     }
 )
 _DEFAULT_ENDPOINTS = {
@@ -190,8 +192,7 @@ def load_model_mentions(
         for option in snapshot.providers
         if option.provider is not None and option.provider not in _EXCLUDED_PROVIDERS
     }
-    google_vertex = (snapshot.config_payload.get("google") or {}).get("vertex_ai")
-    if (isinstance(google_vertex, dict) and google_vertex.get("enabled")) or os.getenv(
+    if google_vertex_legacy_enabled(snapshot.config_payload) or os.getenv(
         "GOOGLE_GENAI_USE_VERTEXAI", ""
     ).casefold() in {
         "true",

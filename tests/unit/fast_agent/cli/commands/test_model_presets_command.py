@@ -27,6 +27,21 @@ def test_model_presets_provider_filter_normalizes_aliases() -> None:
     assert model_command._model_presets_provider_filter("  HuggingFace  ") == Provider.HUGGINGFACE
 
 
+def test_google_vertex_presets_distinguish_adc_from_api_keys() -> None:
+    result = CliRunner().invoke(
+        model_command.app,
+        ["presets", "--provider", "googlevertex", "--json"],
+    )
+
+    assert result.exit_code == 0, result.output
+    rows = {row["alias"]: row for row in json.loads(result.output)}
+    hydrogen = rows["google-vertex.hydrogen"]
+    assert hydrogen["provider"] == "google-vertex"
+    assert hydrogen["expanded"] == "google-vertex.gemini-4-hydrogen"
+    assert hydrogen["key_status"] == "unchecked"
+    assert "ADC (not checked)" in hydrogen["key_status_text"]
+
+
 def test_model_presets_text_shows_downstream_model() -> None:
     result = CliRunner().invoke(
         model_command.app,

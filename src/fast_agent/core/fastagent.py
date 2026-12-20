@@ -44,6 +44,7 @@ from fast_agent.core.exceptions import (
     EnvironmentStartupError,
     ModelConfigError,
     PromptExitError,
+    ProviderAccessError,
     ProviderKeyError,
     ServerConfigError,
     ServerInitializationError,
@@ -1245,6 +1246,8 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
                 "Server Configuration Error",
                 "Please check your 'fast-agent.yaml' configuration file and add the missing server definitions.",
             )
+        elif isinstance(e, ProviderAccessError):
+            handle_error(e, "Provider Access Error")
         elif isinstance(e, ProviderKeyError):
             handle_error(
                 e,

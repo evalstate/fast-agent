@@ -553,9 +553,17 @@ behavior.
 
 ```yaml
 google:
-  api_key: "your_google_key"  # Can also use GOOGLE_API_KEY env var
-  base_url: "https://generativelanguage.googleapis.com/v1beta/openai"  # Optional
+  api_key: "your_google_key"  # Gemini Developer API; can also use GOOGLE_API_KEY
+  vertex_ai:                 # Optional settings for google-vertex.* models
+    project_id: "my-cloud-project"
+    location: global
 ```
+
+Omit `vertex_ai` if you only use the Developer API. The native Google provider
+doesn't use Google's `/openai` compatibility endpoint; leave `base_url` unset
+to use the SDK's default endpoint. Vertex uses ADC, not the API key above.
+See [Vertex AI setup](../models/providers/google.md#google-cloud-vertex-ai)
+for sign-in, configuration precedence, and troubleshooting.
 
 ### xAI (Grok)
 

@@ -31,6 +31,11 @@ from fast_agent.llm.model_overlays import (
     load_model_overlay_registry,
     write_model_overlay_manifest,
 )
+from fast_agent.llm.provider.google.vertex_config import (
+    google_vertex_settings,
+    vertex_location,
+    vertex_project,
+)
 from fast_agent.llm.provider_types import Provider
 from fast_agent.ui.live.model_connection import LocalServer, find_local_servers, local_choices
 from fast_agent.ui.live.sheet_host import (
@@ -49,6 +54,7 @@ from fast_agent.ui.live.sheet_host import (
 )
 from fast_agent.ui.live.styles import resolve_style
 from fast_agent.ui.model_picker_common import (
+    GOOGLE_VERTEX_DOCTOR_COMMAND,
     LLAMACPP_PROVIDER_KEY,
     ModelAvailability,
     ModelPickerSnapshot,
@@ -1043,6 +1049,8 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         if row.availability == "attention" and row.entered_spec:
             return "Access not checked", "muted"
         if row.availability != "active":
+            if row.provider_key == Provider.GOOGLE_VERTEX.config_name and row.disabled_reason:
+                return row.disabled_reason, "muted"
             return "Not configured", "muted"
         if row.is_overlay and row.inherited_provider is None:
             label = f" · {row.credential_label}" if row.credential_label else ""
@@ -1080,12 +1088,16 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         spec_line.append(row.option.spec if row.is_overlay else spec, style=strong_s)
         lines.append(spec_line)
 
+        is_vertex = row.provider_key == Provider.GOOGLE_VERTEX.config_name
         auth_line = Text()
         auth_line.append("auth        ", style=muted_s)
         if row.credential_pending:
             auth_line.append("checking credentials…", style=muted_s)
         elif row.option.activation_action is not None:
             auth_line.append(f"{row.glyph} sign in / activate on select", style=attn_s)
+        elif row.provider_available and is_vertex:
+            auth_line.append(f"{row.glyph} ADC found", style=ok_s)
+            auth_line.append(" · model access not checked", style=muted_s)
         elif self.controller.unified and row.provider_available:
             access, slot = self._access(row)
             auth_line.append(f"{row.glyph} ready", style=ok_s)
@@ -1100,6 +1112,22 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             reason = row.disabled_reason or "not configured"
             auth_line.append(f"{row.glyph} {reason}", style=muted_s)
         lines.append(auth_line)
+
+        if is_vertex:
+            settings = google_vertex_settings(self.controller.snapshot.config_payload)
+            project = vertex_project(settings)
+            if project:
+                lines.append(Text(f"project     {project}", style=muted_s))
+            lines.append(Text(f"location    {vertex_location(settings)}", style=muted_s))
+            if not row.provider_available:
+                lines.append(
+                    Text(
+                        "Needs a Cloud project and Application Default Credentials (ADC).",
+                        style=muted_s,
+                    )
+                )
+                lines.append(Text("The gcloud CLI is optional with existing ADC.", style=muted_s))
+                lines.append(Text(GOOGLE_VERTEX_DOCTOR_COMMAND, style=focus_s))
 
         if row.is_overlay:
             ov_line = Text()
@@ -1555,7 +1583,9 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
                 self._armed_inactive_spec = row.option.spec
                 reason = row.disabled_reason or "not configured"
                 self._status = (
-                    f"{row.provider_label} ({reason}) — press enter again to select anyway"
+                    "See details for Vertex setup · press enter again to select anyway"
+                    if row.provider_key == Provider.GOOGLE_VERTEX.config_name
+                    else f"{row.provider_label} ({reason}) — press enter again to select anyway"
                 )
                 self._status_kind = "warning"
                 return SheetStep()

@@ -11,8 +11,10 @@ from fast_agent.core.exceptions import ModelConfigError
 from fast_agent.llm.model_database import ModelDatabase
 from fast_agent.llm.model_overlays import load_model_overlay_registry
 from fast_agent.llm.model_selection import CatalogModelEntry, ModelSelectionCatalog
-from fast_agent.llm.provider.anthropic.vertex_config import (
-    anthropic_vertex_ready,
+from fast_agent.llm.provider.anthropic.vertex_config import anthropic_vertex_ready
+from fast_agent.llm.provider.google.vertex_config import (
+    google_vertex_legacy_enabled,
+    google_vertex_ready,
 )
 from fast_agent.llm.provider_key_manager import ProviderKeyManager
 from fast_agent.llm.provider_types import Provider
@@ -41,6 +43,7 @@ PICKER_PROVIDER_ORDER: tuple[Provider, ...] = (
     Provider.ANTHROPIC,
     Provider.HUGGINGFACE,
     Provider.GOOGLE,
+    Provider.GOOGLE_VERTEX,
     Provider.XAI,
     Provider.META_AI,
     Provider.DEEPSEEK,
@@ -64,6 +67,7 @@ REFER_TO_DOCS_PROVIDERS: tuple[Provider, ...] = (
 )
 
 GENERIC_CUSTOM_MODEL_SENTINEL = "generic.__custom__"
+GOOGLE_VERTEX_DOCTOR_COMMAND = "fast-agent model doctor --provider google-vertex"
 LLAMACPP_PROVIDER_KEY = "llamacpp"
 LLAMACPP_IMPORT_SENTINEL = "llamacpp.__import__"
 PROVIDER_PREFIX_DELIMITERS = ("/", ".")
@@ -139,14 +143,6 @@ class ModelPickerSnapshot:
     overlay_access: dict[str, OverlayPickerAccess] = field(default_factory=dict)
 
 
-def _google_vertex_is_active(config_payload: dict[str, Any]) -> bool:
-    google_cfg = config_payload.get("google")
-    if not isinstance(google_cfg, dict):
-        return False
-    vertex_cfg = google_cfg.get("vertex_ai")
-    return isinstance(vertex_cfg, dict) and bool(vertex_cfg.get("enabled"))
-
-
 def _azure_default_credential_is_active(config_payload: dict[str, Any]) -> bool:
     azure_cfg = config_payload.get("azure")
     if not isinstance(azure_cfg, dict):
@@ -167,6 +163,7 @@ def _huggingface_hub_is_active(_config_payload: dict[str, Any]) -> bool:
 class ProviderCredentialSummary:
     active: bool
     label: str | None = None
+    disabled_reason: str | None = None
 
 
 def provider_credential_summary(
@@ -186,9 +183,17 @@ def provider_credential_summary(
             else None,
         )
 
-    if provider == Provider.ANTHROPIC_VERTEX:
-        ready, _ = anthropic_vertex_ready(config_payload)
-        return ProviderCredentialSummary(active=ready, label="ADC" if ready else None)
+    if provider in {Provider.ANTHROPIC_VERTEX, Provider.GOOGLE_VERTEX}:
+        readiness = (
+            google_vertex_ready if provider is Provider.GOOGLE_VERTEX else anthropic_vertex_ready
+        )
+        ready, reason = readiness(config_payload)
+        return ProviderCredentialSummary(
+            active=ready, label="ADC" if ready else None, disabled_reason=reason
+        )
+
+    if provider == Provider.GOOGLE and google_vertex_legacy_enabled(config_payload):
+        return ProviderCredentialSummary(active=True, label="Vertex")
 
     if ProviderKeyManager.get_config_file_key(provider.config_name, config_payload):
         return ProviderCredentialSummary(active=True, label="api key")
@@ -203,9 +208,6 @@ def provider_credential_summary(
 
     if provider == Provider.HUGGINGFACE and _huggingface_hub_is_active(config_payload):
         return ProviderCredentialSummary(active=True, label="hf login")
-
-    if provider == Provider.GOOGLE and _google_vertex_is_active(config_payload):
-        return ProviderCredentialSummary(active=True, label="Vertex")
 
     if provider == Provider.AZURE and _azure_default_credential_is_active(config_payload):
         return ProviderCredentialSummary(active=True, label="Azure default")
@@ -403,8 +405,11 @@ def build_snapshot(
 
     credential_by_provider = {
         provider: (
-            ProviderCredentialSummary(False)
-            if defer_adc and provider == Provider.ANTHROPIC_VERTEX
+            ProviderCredentialSummary(
+                False,
+                disabled_reason="ADC not checked" if provider is Provider.GOOGLE_VERTEX else None,
+            )
+            if defer_adc and provider in {Provider.ANTHROPIC_VERTEX, Provider.GOOGLE_VERTEX}
             else provider_credential_summary(
                 provider,
                 config_payload,
@@ -419,10 +424,11 @@ def build_snapshot(
     }
     # Keep catalog-configured providers (env/config) even if they are not in the
     # picker order helper path above.
-    # The catalog fallback can refresh OAuth credentials or discover ADC via
-    # the cloud metadata service, so don't use it for deferred checks.
+    # The catalog fallback can refresh OAuth credentials. ADC is handled above.
     if not defer_oauth and not defer_adc:
-        active_providers.update(ModelSelectionCatalog.configured_providers(config_payload))
+        active_providers.update(
+            ModelSelectionCatalog.configured_providers(config_payload, defer_adc=True)
+        )
 
     providers: list[ProviderOption] = []
     overlay_registry = _load_overlay_registry_for_snapshot(
@@ -462,13 +468,7 @@ def build_snapshot(
                 active=provider in active_providers,
                 curated_entries=entries,
                 display_name=("Generic (ollama)" if provider == Provider.GENERIC else None),
-                disabled_reason=(
-                    anthropic_vertex_ready(config_payload)[1]
-                    if provider == Provider.ANTHROPIC_VERTEX
-                    and provider not in active_providers
-                    and not defer_adc
-                    else None
-                ),
+                disabled_reason=summary.disabled_reason,
                 credential_label=summary.label if provider in active_providers else None,
                 oauth_pending=defer_oauth
                 and (
@@ -775,21 +775,17 @@ def model_identity(model_spec: str) -> tuple[Provider, str] | None:
 
 
 def _static_provider_models(provider: Provider) -> list[str]:
-    models: list[str] = []
-    for model in ModelDatabase.list_models():
-        # Keep Hydrogen addressable by ID without reintroducing it in the All picker.
-        if provider == Provider.GOOGLE and model == "gemini-4-hydrogen":
-            continue
-        default_provider = ModelDatabase.get_default_provider(model)
-        if provider == Provider.ANTHROPIC_VERTEX:
-            if default_provider != Provider.ANTHROPIC:
-                continue
-            models.append(f"{provider.config_name}.{model}")
-            continue
-        if default_provider != provider:
-            continue
-        models.append(f"{provider.config_name}.{model}")
-    return models
+    base_provider = {
+        Provider.ANTHROPIC_VERTEX: Provider.ANTHROPIC,
+        Provider.GOOGLE_VERTEX: Provider.GOOGLE,
+    }.get(provider, provider)
+    return [
+        f"{provider.config_name}.{model}"
+        for model in ModelDatabase.list_models()
+        if ModelDatabase.get_default_provider(model) == base_provider
+        # Keep Hydrogen available on Vertex but out of the Developer API picker.
+        and (provider != Provider.GOOGLE or model != "gemini-4-hydrogen")
+    ]
 
 
 def model_options_for_provider(

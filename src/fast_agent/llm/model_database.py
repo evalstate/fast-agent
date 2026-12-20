@@ -1872,6 +1872,8 @@ class ModelDatabase:
             model_id = cls._model_name_without_explicit_prefix(cls._strip_model_query(model_spec))
             spec = get_copilot_model(model_id)
             return cls._PROVIDER_MODEL_OVERRIDES.get((Provider.COPILOT, spec.model_id))
+        if effective_provider == Provider.GOOGLE_VERTEX:
+            model = model.rsplit("publishers/google/models/", 1)[-1]
         normalized = cls.normalize_model_name(model)
         if normalized in cls.REMOVED_MODEL_NAMES:
             return None
@@ -2207,10 +2209,14 @@ class ModelDatabase:
         return params.response_service_tiers if params else None
 
     @classmethod
-    def get_google_service_tiers(cls, model: str) -> tuple[Literal["flex"], ...]:
-        """Get supported native Google service tiers for a model."""
-        params = cls.get_model_params(model)
-        return params.google_service_tiers if params else ()
+    def get_google_service_tiers(
+        cls, model: str, *, vertex: bool = False
+    ) -> tuple[Literal["flex"], ...]:
+        """Get native Google service tiers, using Vertex eligibility if requested."""
+        params = cls.get_model_params(model, provider=Provider.GOOGLE_VERTEX if vertex else None)
+        if params is None or (vertex and params.default_provider != Provider.GOOGLE_VERTEX):
+            return ()
+        return params.google_service_tiers
 
     @classmethod
     def supports_codex_responses_lite(cls, model: str, provider: Provider | None = None) -> bool:
@@ -2234,9 +2240,11 @@ class ModelDatabase:
         cls,
         model: str,
         service_tier: Literal["flex"],
+        *,
+        vertex: bool = False,
     ) -> bool:
         """Return native Google service-tier support for a model."""
-        return service_tier in cls.get_google_service_tiers(model)
+        return service_tier in cls.get_google_service_tiers(model, vertex=vertex)
 
     @classmethod
     def supports_response_transport(
@@ -2524,6 +2532,33 @@ ModelDatabase._PROVIDER_MODEL_OVERRIDES.update(
         )
         for model_name, params in ModelDatabase.MODELS.items()
         if params.default_provider == Provider.ANTHROPIC
+    }
+)
+
+
+# Exact catalog IDs listed for the global Vertex endpoint; preview and GA IDs can differ.
+# https://docs.cloud.google.com/gemini/platform/models/consumption-options/paygo/flex
+_VERTEX_FLEX_MODELS = frozenset(
+    {
+        "gemini-3.8-flash",
+        "gemini-3.7-flash",
+        "gemini-3.5-flash",
+        "gemini-3.1-pro-preview",
+        "gemini-3-flash-preview",
+    }
+)
+
+# Vertex shares the native Gemini model capabilities, but Flex is route-specific.
+ModelDatabase._PROVIDER_MODEL_OVERRIDES.update(
+    {
+        (Provider.GOOGLE_VERTEX, model_name): params.model_copy(
+            update={
+                "default_provider": Provider.GOOGLE_VERTEX,
+                "google_service_tiers": ("flex",) if model_name in _VERTEX_FLEX_MODELS else (),
+            }
+        )
+        for model_name, params in ModelDatabase.MODELS.items()
+        if params.default_provider == Provider.GOOGLE
     }
 )
 

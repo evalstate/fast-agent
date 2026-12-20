@@ -513,9 +513,26 @@ class TencentEvalSettings(_APIProviderSettingsBase):
     )
 
 
+class GoogleVertexSettings(BaseModel):
+    """Google Cloud settings for google-vertex and the legacy google route."""
+
+    model_config = ConfigDict(extra="forbid", from_attributes=True)
+
+    enabled: bool = Field(
+        default=False,
+        description="Also route google.* models through Vertex instead of the Developer API.",
+    )
+    project_id: str | None = None
+    location: str | None = None
+    base_url: str | None = None
+    default_headers: dict[str, str] | None = None
+    service_tier: Literal["flex"] | None = None
+
+
 class GoogleSettings(_APIProviderSettingsBase):
     """Settings for using Google models in the fast-agent application."""
 
+    vertex_ai: GoogleVertexSettings = Field(default_factory=GoogleVertexSettings)
     service_tier: Literal["flex"] | None = Field(
         default=None,
         description="Gemini service tier: flex or unset for standard.",

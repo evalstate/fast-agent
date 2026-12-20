@@ -495,6 +495,7 @@ def _usage_from_google(
     *,
     visible: int | None,
     model: str,
+    provider: Provider = Provider.GOOGLE,
 ) -> TurnUsage:
     # Developer API reports serviceTier directly; Vertex may only report trafficType.
     service_tier = usage.service_tier.value if usage.service_tier is not None else None
@@ -527,7 +528,7 @@ def _usage_from_google(
     ):
         raise ValueError("Google reported total does not equal prompt plus completion")
     return TurnUsage(
-        provider=Provider.GOOGLE,
+        provider=provider,
         usage_schema=UsageSchema.GOOGLE_GENERATE_CONTENT,
         model=model,
         prompt=PromptTokenUsage(
@@ -545,8 +546,11 @@ def usage_from_google_generate_content(
     usage: GenerateContentResponseUsageMetadata,
     *,
     model: str,
+    provider: Provider = Provider.GOOGLE,
 ) -> TurnUsage:
-    return _usage_from_google(usage, visible=usage.candidates_token_count, model=model)
+    return _usage_from_google(
+        usage, visible=usage.candidates_token_count, model=model, provider=provider
+    )
 
 
 def usage_from_google_usage_metadata(
