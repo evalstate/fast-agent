@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import base64
+from pathlib import Path
+from typing import TYPE_CHECKING
+from urllib.parse import urlparse
 
 from fastmcp.tools import ToolResult
 from mcp_types import (
     BlobResourceContents,
     ContentBlock,
-    ImageContent,
     ReadResourceResult,
     TextResourceContents,
 )
@@ -16,10 +18,18 @@ from mcp_types import (
 from fast_agent.agents.tool_agent import ToolAgent
 from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.core.internal_resources import read_internal_resource
-from fast_agent.mcp.helpers.content_helpers import get_text, text_content
-from fast_agent.mcp.mime_utils import is_image_mime_type
+from fast_agent.mcp.helpers.content_helpers import text_content
+from fast_agent.mcp.mime_utils import (
+    guess_mime_type,
+    is_text_mime_type,
+    is_utf8_text,
+    normalize_mime_type,
+)
 from fast_agent.ptc.vocabulary import PtcBuiltinNameReserver
 from fast_agent.tools.function_tool_loader import build_default_function_tool
+
+if TYPE_CHECKING:
+    from fast_agent.llm.model_info import ModelInfo
 
 SLASH_COMMAND_TOOL_NAME = "slash_command"
 GET_RESOURCE_TOOL_NAME = "get_resource"
@@ -55,48 +65,66 @@ def harness_tools_enabled(agent: object) -> bool:
     )
 
 
-def _resource_text(result: ReadResourceResult, *, max_chars: int = 4000) -> str:
+def _blob_mime_type(content: BlobResourceContents, data: bytes) -> str:
+    mime_type = normalize_mime_type(content.mime_type) or guess_mime_type(str(content.uri))
+    if mime_type == "application/octet-stream" and is_utf8_text(data):
+        return "text/plain"
+    return mime_type
+
+
+def _media_blocks(
+    uri: str, data: bytes, mime_type: str, model_info: ModelInfo | None
+) -> list[ContentBlock]:
+    """Return a labelled media block; raise ValueError if the model cannot take it."""
+    # Loads Pillow, so keep it off the startup path.
+    from fast_agent.tools.attach_media import (
+        build_attach_media_from_bytes,
+        is_provider_fetchable_uri,
+    )
+
+    # Some providers fetch a web URI themselves and ignore the data sent with it.
+    source = (
+        (Path(urlparse(uri).path).name or "resource") if is_provider_fetchable_uri(uri) else uri
+    )
+    attached = build_attach_media_from_bytes(
+        source=source, data=data, mime_type=mime_type, model_info=model_info
+    )
+    return [text_content(f"Media resource {uri} ({attached.mime_type}):"), attached.block]
+
+
+def _resource_content(
+    result: ReadResourceResult,
+    model_info: ModelInfo | None,
+    *,
+    max_chars: int = 4000,
+) -> list[ContentBlock]:
+    """Return a bounded text rendering, then the media the current model accepts."""
     lines: list[str] = []
+    media: list[ContentBlock] = []
     for index, content in enumerate(result.contents, start=1):
         if isinstance(content, TextResourceContents):
             lines.extend((f"[{index}] text ({content.mime_type or 'unknown'})", content.text))
-        elif isinstance(content, BlobResourceContents):
-            try:
-                decoded = base64.b64decode(content.blob)
-                preview = decoded[:400].decode("utf-8", errors="replace")
-            except (ValueError, TypeError):
-                preview = "<binary blob>"
-            lines.extend(
-                (
-                    f"[{index}] blob ({content.mime_type or 'unknown'}, {len(content.blob)} b64 chars)",
-                    preview,
-                )
-            )
-        elif text := get_text(content):
-            lines.extend((f"[{index}] content", text))
+            continue
+        mime_type = content.mime_type or "unknown"
+        size = f"{len(content.blob)} b64 chars"
+        try:
+            data = base64.b64decode(content.blob)
+            size = f"{len(data)} bytes"
+            mime_type = _blob_mime_type(content, data)
+            if is_text_mime_type(mime_type):
+                text = data.decode("utf-8", errors="replace")
+                lines.extend((f"[{index}] text ({mime_type})", text))
+            else:
+                media.extend(_media_blocks(str(content.uri), data, mime_type, model_info))
+        except ValueError as exc:
+            reason = str(exc).removeprefix("Error: ")
+            lines.extend((f"[{index}] blob ({mime_type}, {size})", f"Not shown: {reason}"))
+    if not lines:
+        return media
     rendered = "\n".join(lines).strip()
-    return rendered if len(rendered) <= max_chars else rendered[: max_chars - 1] + "…\n[truncated]"
-
-
-def _resource_content(result: ReadResourceResult) -> list[ContentBlock]:
-    """Return images as viewable media and everything else as a bounded text rendering."""
-    images: list[ContentBlock] = []
-    others: list[TextResourceContents | BlobResourceContents] = []
-    for content in result.contents:
-        mime_type = content.mime_type
-        if (
-            isinstance(content, BlobResourceContents)
-            and mime_type is not None
-            and is_image_mime_type(mime_type)
-        ):
-            images.append(text_content(f"Image resource {content.uri} ({mime_type}):"))
-            images.append(ImageContent(type="image", data=content.blob, mime_type=mime_type))
-        else:
-            others.append(content)
-    if not others:
-        return images
-    rest = result.model_copy(update={"contents": others})
-    return [text_content(_resource_text(rest)), *images]
+    if len(rendered) > max_chars:
+        rendered = rendered[: max_chars - 1] + "…\n[truncated]"
+    return [text_content(rendered), *media]
 
 
 async def _read_resource(
@@ -112,7 +140,7 @@ async def _read_resource(
         if isinstance(agent, McpAgent)
         else await agent.get_resource(resource_uri=uri, namespace=server_name)
     )
-    return _resource_content(result)
+    return _resource_content(result, agent.llm.model_info if agent.llm else None)
 
 
 def set_harness_tools(agent: object, enabled: bool | None = None) -> bool:
@@ -173,7 +201,8 @@ def set_harness_tools(agent: object, enabled: bool | None = None) -> bool:
                 name=GET_RESOURCE_TOOL_NAME,
                 description=(
                     "Read a bundled `internal://` resource or an attached MCP resource by URI. "
-                    "Image resources are returned as images."
+                    "Images, PDFs, audio and video are returned as media when the current model "
+                    "accepts them."
                 ),
                 metadata=HARNESS_TOOL_METADATA,
             )
