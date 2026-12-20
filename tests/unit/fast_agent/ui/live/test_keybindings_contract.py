@@ -154,6 +154,17 @@ def test_plugin_keymap_reserves_builtin_ctrl_x_second_keys() -> None:
     assert all("^X e" in c for c in km.conflicts)
 
 
+def test_shortcuts_card_shows_herdr_address_only_when_present() -> None:
+    world = SessionActivityStore().world
+    assert not any("herdr:" in row.plain for row in render_shortcuts_card(world, cols=80))
+
+    world.herdr_terminal_id = " t42 "
+    for mode in ("fullscreen", "scrollback"):
+        rows = render_shortcuts_card(world, cols=80, view_mode=mode, max_rows=12)
+        footer = " ".join(row.plain for row in rows).partition("env ")[2]
+        assert "herdr: t42" in footer
+
+
 def test_shortcuts_card_grouped_by_intent_and_macos_hints() -> None:
     """Shortcuts card renders a framed multi-column layout without truncating sections."""
     store = _make_store_with_cards()

@@ -40,6 +40,7 @@ from fast_agent.ui.live.styles import (
     resolve_glyph_set,
     resolve_style,
     resolve_world_context_pct,
+    sanitize_display_text,
     truncate_text_cells,
     width_tier,
 )
@@ -1540,6 +1541,10 @@ def render_shortcuts_card(
     short_cwd = _shorten_home_path(world.cwd)
     if short_cwd:
         env_pieces.append(Text(f"cwd: {short_cwd}", style=muted))
+
+    terminal = sanitize_display_text(world.herdr_terminal_id or "", preserve_newlines=False).strip()
+    if terminal:
+        env_pieces.append(Text(f"herdr: {terminal}", style=muted))
 
     if world.version:
         env_pieces.append(Text(f"fast-agent {world.version}", style=muted))
