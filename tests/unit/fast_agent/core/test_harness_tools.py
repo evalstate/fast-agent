@@ -594,7 +594,8 @@ async def test_get_resource_returns_images_as_media_and_slash_command_stays_dire
 class _BlobResourceAgent(McpAgent):
     def __init__(self, data: bytes, mime_type: str | None) -> None:
         super().__init__(
-            config=AgentConfig("dev", harness_tools=True), context=Context(config=Settings())
+            config=AgentConfig("dev", harness_tools=True),
+            context=Context(config=Settings(ptc=ProgrammaticToolCallingSettings(enabled=True))),
         )
         self._blob = base64.b64encode(data).decode("ascii")
         self._mime_type = mime_type
@@ -635,6 +636,30 @@ async def test_get_resource_returns_media_the_model_accepts(
     assert isinstance(block, EmbeddedResource)
     assert isinstance(block.resource, BlobResourceContents)
     assert block.resource.mime_type == (mime_type or "application/pdf")
+    assert base64.b64decode(block.resource.blob) == data
+    await agent.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mime_type", ["application/pdf", "audio/mpeg", "video/mp4"])
+async def test_get_resource_media_reaches_the_model_from_code(mime_type: str) -> None:
+    pytest.importorskip("pydantic_monty")
+    data = b"\x00\xffmedia"
+    agent = _BlobResourceAgent(data, mime_type)
+    agent._llm = GoogleNativeLLM(model="gemini-3.8-flash")
+    set_harness_tools(agent, True)
+
+    await agent.list_tools()  # Publishes the sandbox functions, as a turn does.
+    # Code sees a handle; returning it attaches the media to the sandbox result.
+    code = "label, handle = await get_resource(uri='res://file')\nhandle"
+    result = await agent.call_tool(PTC_TOOL_NAME, {"code": code})
+
+    assert not result.is_error, get_text(result.content[0])
+    text, block = result.content
+    assert "media_id" in (get_text(text) or "")
+    assert isinstance(block, EmbeddedResource)
+    assert isinstance(block.resource, BlobResourceContents)
+    assert block.resource.mime_type == mime_type
     assert base64.b64decode(block.resource.blob) == data
     await agent.shutdown()
 
