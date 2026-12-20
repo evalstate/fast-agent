@@ -31,6 +31,10 @@ from fast_agent.llm.model_overlays import (
     load_model_overlay_registry,
     write_model_overlay_manifest,
 )
+from fast_agent.llm.provider.anthropic.vertex_config import (
+    anthropic_vertex_project_setting,
+    resolve_anthropic_vertex_location,
+)
 from fast_agent.llm.provider.google.vertex_config import (
     google_vertex_settings,
     vertex_location,
@@ -54,8 +58,8 @@ from fast_agent.ui.live.sheet_host import (
 )
 from fast_agent.ui.live.styles import resolve_style
 from fast_agent.ui.model_picker_common import (
-    GOOGLE_VERTEX_DOCTOR_COMMAND,
     LLAMACPP_PROVIDER_KEY,
+    VERTEX_DOCTOR_COMMANDS,
     ModelAvailability,
     ModelPickerSnapshot,
     ProviderActivation,
@@ -1049,7 +1053,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         if row.availability == "attention" and row.entered_spec:
             return "Access not checked", "muted"
         if row.availability != "active":
-            if row.provider_key == Provider.GOOGLE_VERTEX.config_name and row.disabled_reason:
+            if row.provider_key in VERTEX_DOCTOR_COMMANDS and row.disabled_reason:
                 return row.disabled_reason, "muted"
             return "Not configured", "muted"
         if row.is_overlay and row.inherited_provider is None:
@@ -1088,14 +1092,14 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         spec_line.append(row.option.spec if row.is_overlay else spec, style=strong_s)
         lines.append(spec_line)
 
-        is_vertex = row.provider_key == Provider.GOOGLE_VERTEX.config_name
+        doctor_command = VERTEX_DOCTOR_COMMANDS.get(row.provider_key)
         auth_line = Text()
         auth_line.append("auth        ", style=muted_s)
         if row.credential_pending:
             auth_line.append("checking credentials…", style=muted_s)
         elif row.option.activation_action is not None:
             auth_line.append(f"{row.glyph} sign in / activate on select", style=attn_s)
-        elif row.provider_available and is_vertex:
+        elif row.provider_available and doctor_command:
             auth_line.append(f"{row.glyph} ADC found", style=ok_s)
             auth_line.append(" · model access not checked", style=muted_s)
         elif self.controller.unified and row.provider_available:
@@ -1113,12 +1117,20 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             auth_line.append(f"{row.glyph} {reason}", style=muted_s)
         lines.append(auth_line)
 
-        if is_vertex:
-            settings = google_vertex_settings(self.controller.snapshot.config_payload)
-            project = vertex_project(settings)
+        if doctor_command:
+            config = self.controller.snapshot.config_payload
+            if row.provider_key == Provider.ANTHROPIC_VERTEX.config_name:
+                # The detail pane only describes config/env; don't discover ADC here.
+                project, _ = anthropic_vertex_project_setting(config)
+                location = resolve_anthropic_vertex_location(config)
+            else:
+                settings = google_vertex_settings(config)
+                project = vertex_project(settings)
+                location = vertex_location(settings)
             if project:
                 lines.append(Text(f"project     {project}", style=muted_s))
-            lines.append(Text(f"location    {vertex_location(settings)}", style=muted_s))
+            if location:
+                lines.append(Text(f"location    {location}", style=muted_s))
             if not row.provider_available:
                 lines.append(
                     Text(
@@ -1127,7 +1139,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
                     )
                 )
                 lines.append(Text("The gcloud CLI is optional with existing ADC.", style=muted_s))
-                lines.append(Text(GOOGLE_VERTEX_DOCTOR_COMMAND, style=focus_s))
+                lines.append(Text(doctor_command, style=focus_s))
 
         if row.is_overlay:
             ov_line = Text()
@@ -1584,7 +1596,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
                 reason = row.disabled_reason or "not configured"
                 self._status = (
                     "See details for Vertex setup · press enter again to select anyway"
-                    if row.provider_key == Provider.GOOGLE_VERTEX.config_name
+                    if row.provider_key in VERTEX_DOCTOR_COMMANDS
                     else f"{row.provider_label} ({reason}) — press enter again to select anyway"
                 )
                 self._status_kind = "warning"

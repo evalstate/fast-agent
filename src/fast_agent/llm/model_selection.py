@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from pydantic import BaseModel
 
-from fast_agent.llm.model_aliases import BUILTIN_MODEL_ALIASES
+from fast_agent.llm.model_aliases import ANTHROPIC_VERTEX_MODEL_IDS, BUILTIN_MODEL_ALIASES
 from fast_agent.llm.model_database import ModelDatabase
 from fast_agent.llm.model_overlays import (
     ModelOverlayRegistry,
@@ -119,14 +119,14 @@ class ModelSelectionCatalog:
             _builtin_entry("haiku45", fast=True),
         ),
         Provider.ANTHROPIC_VERTEX: (
-            CatalogModelEntry(alias="opus", model="anthropic-vertex.claude-opus-4-7"),
-            CatalogModelEntry(alias="opus46", model="anthropic-vertex.claude-opus-4-6"),
-            CatalogModelEntry(alias="sonnet", model="anthropic-vertex.claude-sonnet-5"),
-            CatalogModelEntry(
-                alias="haiku",
-                model="anthropic-vertex.claude-haiku-4-5",
+            _builtin_entry("anthropic-vertex.sonnet", display_label="Claude Sonnet 5.5 · Vertex"),
+            _builtin_entry("anthropic-vertex.opus", display_label="Claude Opus 5.5 · Vertex"),
+            _builtin_entry(
+                "anthropic-vertex.haiku",
+                display_label="Claude Haiku 5.5 · Vertex",
                 fast=True,
             ),
+            _builtin_entry("anthropic-vertex.fable", display_label="Claude Fable 5.2 · Vertex"),
         ),
         Provider.GOOGLE: (
             CatalogModelEntry(
@@ -714,19 +714,20 @@ class ModelSelectionCatalog:
                 home=home,
             ).entries_for_provider(provider)
         ]
-        models = ModelDatabase.list_models()
-        base_provider = {
-            Provider.ANTHROPIC_VERTEX: Provider.ANTHROPIC,
-            Provider.GOOGLE_VERTEX: Provider.GOOGLE,
-        }.get(provider)
-        if base_provider is not None:
-            static_models = [
-                f"{provider.config_name}.{model}"
-                for model in models
-                if ModelDatabase.get_default_provider(model) == base_provider
-            ]
-            return unique_preserve_order([*overlay_models, *static_models])
-        static_models = [
-            model for model in models if ModelDatabase.get_default_provider(model) == provider
-        ]
+        static_models = ModelSelectionCatalog.static_model_ids(provider)
+        if provider in {Provider.ANTHROPIC_VERTEX, Provider.GOOGLE_VERTEX}:
+            static_models = [f"{provider.config_name}.{model}" for model in static_models]
         return unique_preserve_order([*overlay_models, *static_models])
+
+    @staticmethod
+    def static_model_ids(provider: Provider) -> list[str]:
+        """Unqualified IDs for the CLI and picker, without overlays or discovery."""
+        if provider is Provider.ANTHROPIC_VERTEX:
+            # Direct API snapshots aren't Google publisher IDs.
+            return list(ANTHROPIC_VERTEX_MODEL_IDS.values())
+        base_provider = Provider.GOOGLE if provider is Provider.GOOGLE_VERTEX else provider
+        return [
+            model
+            for model in ModelDatabase.list_models()
+            if ModelDatabase.get_default_provider(model) == base_provider
+        ]

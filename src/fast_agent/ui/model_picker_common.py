@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any, Literal
 from fast_agent.config import get_settings
 from fast_agent.constants import DEFAULT_HOME_DIR, FAST_AGENT_RUNTIME_HOME
 from fast_agent.core.exceptions import ModelConfigError
-from fast_agent.llm.model_database import ModelDatabase
 from fast_agent.llm.model_overlays import load_model_overlay_registry
 from fast_agent.llm.model_selection import CatalogModelEntry, ModelSelectionCatalog
 from fast_agent.llm.provider.anthropic.vertex_config import anthropic_vertex_ready
@@ -67,7 +66,10 @@ REFER_TO_DOCS_PROVIDERS: tuple[Provider, ...] = (
 )
 
 GENERIC_CUSTOM_MODEL_SENTINEL = "generic.__custom__"
-GOOGLE_VERTEX_DOCTOR_COMMAND = "fast-agent model doctor --provider google-vertex"
+VERTEX_DOCTOR_COMMANDS = {
+    provider.config_name: f"fast-agent model doctor --provider {provider.config_name}"
+    for provider in (Provider.GOOGLE_VERTEX, Provider.ANTHROPIC_VERTEX)
+}
 LLAMACPP_PROVIDER_KEY = "llamacpp"
 LLAMACPP_IMPORT_SENTINEL = "llamacpp.__import__"
 PROVIDER_PREFIX_DELIMITERS = ("/", ".")
@@ -405,11 +407,8 @@ def build_snapshot(
 
     credential_by_provider = {
         provider: (
-            ProviderCredentialSummary(
-                False,
-                disabled_reason="ADC not checked" if provider is Provider.GOOGLE_VERTEX else None,
-            )
-            if defer_adc and provider in {Provider.ANTHROPIC_VERTEX, Provider.GOOGLE_VERTEX}
+            ProviderCredentialSummary(False, disabled_reason="ADC not checked")
+            if defer_adc and provider.config_name in VERTEX_DOCTOR_COMMANDS
             else provider_credential_summary(
                 provider,
                 config_payload,
@@ -775,16 +774,11 @@ def model_identity(model_spec: str) -> tuple[Provider, str] | None:
 
 
 def _static_provider_models(provider: Provider) -> list[str]:
-    base_provider = {
-        Provider.ANTHROPIC_VERTEX: Provider.ANTHROPIC,
-        Provider.GOOGLE_VERTEX: Provider.GOOGLE,
-    }.get(provider, provider)
     return [
         f"{provider.config_name}.{model}"
-        for model in ModelDatabase.list_models()
-        if ModelDatabase.get_default_provider(model) == base_provider
+        for model in ModelSelectionCatalog.static_model_ids(provider)
         # Keep Hydrogen available on Vertex but out of the Developer API picker.
-        and (provider != Provider.GOOGLE or model != "gemini-4-hydrogen")
+        if provider != Provider.GOOGLE or model != "gemini-4-hydrogen"
     ]
 
 

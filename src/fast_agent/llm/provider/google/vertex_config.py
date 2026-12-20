@@ -4,14 +4,35 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from fast_agent.config import GoogleVertexSettings
+from fast_agent.llm.provider_types import Provider
+from fast_agent.utils.action_normalization import normalize_action_token
 from fast_agent.utils.text import strip_str_to_none
 
 _CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
+
+ANTHROPIC_VERTEX_MODEL_GARDEN_GUIDANCE = (
+    "Enable the Claude model you want to use in Google Cloud's Vertex AI Model Garden "
+    "for the selected project and use a supported location."
+)
+
+
+def vertex_provider_from_token(token: str) -> Provider | None:
+    normalized = normalize_action_token(token)
+    if normalized in {"google-vertex", "googlevertex"}:
+        return Provider.GOOGLE_VERTEX
+    if normalized in {"anthropic-vertex", "anthropicvertex"}:
+        return Provider.ANTHROPIC_VERTEX
+    return None
+
+
+def vertex_diagnostic_name(provider: Provider) -> str:
+    return "Google Vertex AI" if provider is Provider.GOOGLE_VERTEX else "Claude on Vertex AI"
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +52,7 @@ class GoogleVertexDiagnostics:
     adc_available: bool
     gcloud_available: bool
     guidance: str | None
+    gcloud_account_active: bool | None = None
 
     @property
     def ready(self) -> bool:
@@ -171,36 +193,84 @@ def _adc_guidance(gcloud_available: bool) -> str:
     if gcloud_available:
         return "No Google ADC found. For local login, run `gcloud auth application-default login`."
     return (
-        "No Google ADC found. For local login, install the Google Cloud CLI (gcloud), "
-        "or configure another ADC source."
+        "No Google ADC found. For local login, add gcloud to PATH or install the Google Cloud CLI. "
+        "Alternatively, configure another ADC source."
     )
 
 
-def diagnose_google_vertex(config: object) -> GoogleVertexDiagnostics:
+def _gcloud_account_active(gcloud: str) -> bool | None:
+    """Read only the local active-account marker, not an identity or an access token."""
+    try:
+        result = subprocess.run(
+            [gcloud, "auth", "list", "--filter=status:ACTIVE", "--format=value(status)", "--quiet"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    marker = result.stdout.strip()
+    if not marker:
+        return False
+    return True if marker in (b"*", b"ACTIVE") else None
+
+
+def diagnose_vertex(
+    config: object, *, provider: Provider, check_cli_account: bool = False
+) -> GoogleVertexDiagnostics:
     """Discover ADC and settings on explicit request, without testing Vertex access."""
-    settings = google_vertex_settings(config)
+    if provider is Provider.ANTHROPIC_VERTEX:
+        from fast_agent.llm.provider.anthropic.vertex_config import (
+            anthropic_vertex_location_setting,
+            anthropic_vertex_project_setting,
+        )
+
+        project, project_source = anthropic_vertex_project_setting(config)
+        location, location_source = anthropic_vertex_location_setting(config)
+        project_setup = "ANTHROPIC_VERTEX_PROJECT_ID or anthropic.vertex_ai.project_id"
+    else:
+        settings = google_vertex_settings(config)
+        project, project_source = _vertex_project(settings)
+        location, location_source = _vertex_location(settings)
+        project_setup = "GOOGLE_CLOUD_PROJECT or google.vertex_ai.project_id"
+
     # Scopes are not needed here. Leaving them unset avoids exchanging tokens to
     # resolve project IDs for external account credentials.
     adc = detect_google_adc(scoped=False)
-    project, project_source = _vertex_project(settings, adc.project_id)
-    location, location_source = _vertex_location(settings)
-    gcloud_available = shutil.which("gcloud") is not None
+    if project is None and adc.project_id is not None:
+        project, project_source = adc.project_id, "ADC"
+    gcloud = shutil.which("gcloud")
+    account_active = None
     guidance = None
     if not adc.available:
-        guidance = _adc_guidance(gcloud_available)
+        guidance = _adc_guidance(gcloud is not None)
+        if check_cli_account and gcloud:
+            account_active = _gcloud_account_active(gcloud)
+            if account_active:
+                guidance = "Your gcloud CLI login is separate from ADC. " + guidance
     elif project is None:
-        guidance = (
-            "No Google Cloud project detected. Set GOOGLE_CLOUD_PROJECT "
-            "or google.vertex_ai.project_id."
-        )
+        guidance = f"No Google Cloud project detected. Set {project_setup}."
+    if provider is Provider.ANTHROPIC_VERTEX:
+        guidance = " ".join(filter(None, (guidance, ANTHROPIC_VERTEX_MODEL_GARDEN_GUIDANCE)))
     return GoogleVertexDiagnostics(
         project_id=project,
         project_source=project_source,
         location=location,
         location_source=location_source,
         adc_available=adc.available,
-        gcloud_available=gcloud_available,
+        gcloud_available=gcloud is not None,
+        gcloud_account_active=account_active,
         guidance=guidance,
+    )
+
+
+def diagnose_google_vertex(
+    config: object, *, check_cli_account: bool = False
+) -> GoogleVertexDiagnostics:
+    return diagnose_vertex(
+        config, provider=Provider.GOOGLE_VERTEX, check_cli_account=check_cli_account
     )
 
 
@@ -210,11 +280,18 @@ def google_vertex_diagnostic_lines(status: GoogleVertexDiagnostics) -> list[str]
         if status.project_id is not None
         else "not detected"
     )
+    cli = "found" if status.gcloud_available else "not found on PATH"
+    if status.gcloud_account_active is not None:
+        cli += (
+            " · active account configured"
+            if status.gcloud_account_active
+            else " · no active account"
+        )
     lines = [
         f"Google Cloud project: {project}",
         f"Vertex location: {status.location} ({status.location_source})",
         f"Application Default Credentials (ADC): {'found' if status.adc_available else 'unavailable'}",
-        f"Google Cloud CLI (gcloud): {'found' if status.gcloud_available else 'not found on PATH'}",
+        f"Google Cloud CLI (gcloud): {cli}",
         "Vertex AI access was not checked.",
     ]
     if status.guidance:

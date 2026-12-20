@@ -348,7 +348,11 @@ For OpenAI this includes `web_search` as well as the [other connectors](https://
 
 ### Anthropic on Vertex
 
-Anthropic Models on Vertex do not support modern structured outputs, so use the legacy `tool_use` mode. To select this mode supply the mode on the model string e.g. `haiku?structured=tool_use`.
+On [Vertex AI](../models/providers/vertex.md#optional-claude-features), native JSON
+schema requires Google Cloud to allow `structured_outputs`. Sonnet and Opus 5.5
+and Fable 5.1/5.2 use JSON automatically because they reject forced tool calls.
+On Haiku 5.5, `auto` uses a non-strict tool. To request native JSON explicitly,
+use `anthropic-vertex.haiku?structured=json`.
 
 ### Capability Probe
 

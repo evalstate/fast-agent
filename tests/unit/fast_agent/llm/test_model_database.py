@@ -540,25 +540,16 @@ def test_model_database_anthropic_task_budget_support() -> None:
     assert ModelDatabase.supports_anthropic_task_budget("claude-opus-4-6") is False
 
 
+@pytest.mark.parametrize("alias", ["sonnet", "opus", "haiku", "fable", "sonnet46", "haiku45"])
+def test_anthropic_vertex_search_is_basic_only(alias: str) -> None:
+    model = ModelDatabase.get_model_params(f"anthropic-vertex.{alias}")
+    assert model is not None
+    assert model.anthropic_web_search_version == "web_search_20250305"
+    assert model.anthropic_web_fetch_version is None
+    assert model.anthropic_required_betas is None
+
+
 def test_model_database_anthropic_vertex_caps_are_provider_aware() -> None:
-    assert (
-        ModelDatabase.get_anthropic_web_search_version(
-            "claude-sonnet-4-6",
-            provider=Provider.ANTHROPIC_VERTEX,
-        )
-        == "web_search_20260209"
-    )
-    assert (
-        ModelDatabase.get_anthropic_web_fetch_version(
-            "claude-sonnet-4-6",
-            provider=Provider.ANTHROPIC_VERTEX,
-        )
-        is None
-    )
-    assert ModelDatabase.get_anthropic_required_betas(
-        "claude-sonnet-4-6",
-        provider=Provider.ANTHROPIC_VERTEX,
-    ) == ("code-execution-web-tools-2026-02-09",)
     assert (
         ModelDatabase.get_long_context_window(
             "claude-sonnet-4-5",

@@ -86,7 +86,9 @@ def test_model_doctor_rejects_an_unsupported_provider() -> None:
     result = CliRunner().invoke(app, ["model", "doctor", "--provider", "google"])
 
     assert result.exit_code == 2
-    assert "Only google-vertex is supported." in result.output
+    assert "Invalid value for --provider" in result.output
+    assert "google-vertex" in result.output
+    assert "anthropic-vertex" in result.output
 
 
 def test_unscoped_model_doctor_without_cloud_setup_does_not_probe_vertex(
@@ -111,3 +113,38 @@ def test_unscoped_model_doctor_without_cloud_setup_does_not_probe_vertex(
     assert result.exit_code == 0, result.output
     assert "model doctor" in result.output
     assert not calls
+
+
+def test_anthropic_vertex_doctor_uses_selected_home_and_recommends_sonnet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "fast-agent.yaml").write_text(
+        "anthropic:\n  vertex_ai:\n    project_id: fixture-project\n    location: us-east5\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr("google.auth.default", lambda **_: (object(), "adc-project"))
+
+    result = CliRunner().invoke(
+        app,
+        ["model", "doctor", "--home", str(workspace / ".fast-agent"), "-p", "anthropicvertex"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Claude on Vertex AI (local configuration)" in result.output
+    assert "fixture-project (anthropic.vertex_ai.project_id)" in result.output
+    assert "us-east5 (anthropic.vertex_ai.location)" in result.output
+    assert "ADC): found" in result.output
+    assert "Vertex AI access was not checked." in result.output
+    assert "Model Garden" in result.output
+    model_lines = [line.strip() for line in result.output.splitlines() if "--model" in line]
+    assert model_lines[0].startswith("Claude Sonnet 5.5 (recommended): ")
+    assert [line.split("--model ")[1] for line in model_lines] == [
+        "anthropic-vertex.sonnet",
+        "anthropic-vertex.opus",
+        "anthropic-vertex.haiku",
+        "anthropic-vertex.fable",
+    ]

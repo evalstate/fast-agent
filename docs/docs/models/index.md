@@ -252,6 +252,7 @@ Start with the native providers for common use, or use additional providers for 
 | OpenAI Responses     | `gpt55`, `gpt54`, `gpt52`, `gpt-5-mini`, `codex`         | GPT-5 class models, reasoning, text verbosity, structured outputs, `web_search`, SSE/WebSocket transports, service tiers, connectors            |
 | Anthropic            | `fable`, `sonnet`, `opus`, `opus5`, `opus48`, `haiku`    | Claude 4.x/5, prompt caching, adaptive reasoning/effort, structured outputs, `web_search`, `web_fetch` where supported, long context, task budget |
 | Google               | `gemini37flash`, `gemini`, `gemini35flash`               | Gemini native API, structured outputs, thinking controls, text/image/PDF/audio/video input, YouTube links through media attachments             |
+| [Vertex AI](providers/vertex.md) | `google-vertex.neon`, `google-vertex.hydrogen` | Gemini and Claude on Google Cloud using Application Default Credentials |
 | DeepSeek             | `deepseek`, `deepseekpro`                                | Native stateless Responses API, reasoning, function tools, JSON Schema structured output, and web search                                       |
 | xAI / Grok           | `grok`, `grok43`, `grok45`, `grok46`, `grok47`, `grok47fast` (OAuth required), `grok-4.3`, `grok-4.5`, `grok-4.6`, `grok-4.7` | Grok models, reasoning controls, `web_search`, `x_search`, SSE/WebSocket transports                                                      |
 | Hugging Face         | `kimi`, `kimi26instant`, `deepseek-hf`, `glm`            | Hugging Face Inference Providers routing, curated aliases, and HF MCP authentication                                                            |
@@ -328,7 +329,7 @@ Use the native Google provider for Gemini models.
 
 On Vertex, `google-vertex.gemini` defaults to Neon (`google-vertex.neon`).
 Without verified enterprise access, choose `google-vertex.hydrogen` explicitly.
-See [Vertex AI setup](providers/google.md#google-cloud-vertex-ai) for ADC and
+See [Vertex AI setup](providers/vertex.md) for ADC and
 project configuration. Bare `gemini` still uses the Developer API unless you've
 enabled the legacy Vertex redirect.
 

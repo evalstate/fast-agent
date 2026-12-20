@@ -15,6 +15,7 @@ from fast_agent.constants import (
     MAX_PROCESS_POLL_WAIT_SECONDS,
     MAX_TERMINAL_OUTPUT_BYTE_LIMIT,
 )
+from fast_agent.llm.model_aliases import ANTHROPIC_VERTEX_MODEL_IDS
 from fast_agent.llm.model_mime_support import (
     RESPONSES_AUDIO_MIME_TYPES,
     ResourceSource,
@@ -2526,14 +2527,27 @@ ModelDatabase._PROVIDER_MODEL_OVERRIDES.update(
     {
         (Provider.ANTHROPIC_VERTEX, model_name): params.model_copy(
             update={
+                "default_provider": Provider.ANTHROPIC_VERTEX,
                 "tokenizes": ModelDatabase.ANTHROPIC_VERTEX_MULTIMODAL,
+                # Vertex supports basic search, not dynamic filtering or web fetch.
+                "anthropic_web_search_version": (
+                    ModelDatabase.ANTHROPIC_WEB_SEARCH_LEGACY
+                    if params.anthropic_web_search_version
+                    else None
+                ),
                 "anthropic_web_fetch_version": None,
+                "anthropic_required_betas": None,
             }
         )
         for model_name, params in ModelDatabase.MODELS.items()
         if params.default_provider == Provider.ANTHROPIC
     }
 )
+for _name, _publisher_id in ANTHROPIC_VERTEX_MODEL_IDS.items():
+    if _publisher_id != _name:
+        ModelDatabase._PROVIDER_MODEL_OVERRIDES[Provider.ANTHROPIC_VERTEX, _publisher_id] = (
+            ModelDatabase._PROVIDER_MODEL_OVERRIDES[Provider.ANTHROPIC_VERTEX, _name]
+        )
 
 
 # Exact catalog IDs listed for the global Vertex endpoint; preview and GA IDs can differ.

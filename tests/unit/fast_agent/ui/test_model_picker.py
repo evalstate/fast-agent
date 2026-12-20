@@ -267,23 +267,33 @@ def test_codex_inactive_provider_is_shown_as_auth_on_select() -> None:
 
 
 @pytest.mark.parametrize("active", [False, True])
-def test_google_vertex_split_picker_only_suggests_setup_when_unavailable(
-    active: bool, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("provider", "alias", "model"),
+    [
+        (Provider.GOOGLE_VERTEX, "neon", "gemini-4-neon"),
+        (Provider.ANTHROPIC_VERTEX, "sonnet", "claude-sonnet-5-5"),
+    ],
+)
+def test_vertex_split_picker_only_suggests_setup_when_unavailable(
+    active: bool, provider: Provider, alias: str, model: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    provider_key = provider.config_name
     snapshot = _snapshot_with_single_provider(
-        provider=Provider.GOOGLE_VERTEX,
+        provider=provider,
         active=active,
         curated_entries=(
-            CatalogModelEntry(alias="google-vertex.neon", model="google-vertex.gemini-4-neon"),
+            CatalogModelEntry(alias=f"{provider_key}.{alias}", model=f"{provider_key}.{model}"),
         ),
     )
     monkeypatch.setattr("fast_agent.ui.model_picker.build_snapshot", lambda *_, **__: snapshot)
     monkeypatch.setattr(_SplitListPicker, "_terminal_cols", lambda _: 64)
-    picker = _SplitListPicker(config_path=None, initial_provider="google-vertex")
+    picker = _SplitListPicker(config_path=None, initial_provider=provider_key)
 
     status = "".join(fragment[1] for fragment in picker._render_status_bar())
-    command = "fast-agent model doctor --provider google-vertex"
+    command = f"fast-agent model doctor --provider {provider_key}"
     assert (command in status) is not active
+    if active and provider is Provider.ANTHROPIC_VERTEX:
+        assert "model access not checked" in status
     assert "Enter/→ models" in status
 
 

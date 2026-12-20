@@ -6,7 +6,9 @@ import google.auth
 import pytest
 from google.auth.exceptions import DefaultCredentialsError
 
+from fast_agent.llm.provider.anthropic.vertex_config import anthropic_vertex_ready
 from fast_agent.llm.provider.google import vertex_config
+from fast_agent.llm.provider_types import Provider
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -16,9 +18,16 @@ if TYPE_CHECKING:
 def isolate_adc(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     for name in (
         "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_PROJECT_ID",
         "GCLOUD_PROJECT",
+        "GCP_PROJECT",
         "GOOGLE_CLOUD_LOCATION",
+        "GOOGLE_CLOUD_REGION",
+        "CLOUD_ML_REGION",
+        "VERTEX_REGION",
         "GOOGLE_APPLICATION_CREDENTIALS",
+        "ANTHROPIC_VERTEX_PROJECT_ID",
+        "ANTHROPIC_VERTEX_LOCATION",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("CLOUDSDK_CONFIG", str(tmp_path))
@@ -142,3 +151,76 @@ def test_adc_failure_guidance_does_not_expose_credential_details(
     lines = "\n".join(vertex_config.google_vertex_diagnostic_lines(status))
     assert "private-" not in lines
     assert "ADC): unavailable" in lines
+
+
+def test_anthropic_vertex_adc_alone_does_not_signal_intent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adc_file = tmp_path / "application_default_credentials.json"
+    adc_file.touch()
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(adc_file))
+    config = {"anthropic": {"api_key": "direct-anthropic-key"}}
+
+    assert anthropic_vertex_ready(config) == (False, None)
+    assert anthropic_vertex_ready(
+        config, adc_status=vertex_config.GoogleAdcStatus(available=True, project_id="adc-project")
+    ) == (False, None)
+
+
+@pytest.mark.parametrize(
+    ("env", "expected_project", "expected_location"),
+    [
+        (
+            {
+                "ANTHROPIC_VERTEX_PROJECT_ID": " claude-project ",
+                "GOOGLE_CLOUD_PROJECT": "fallback-project",
+                "ANTHROPIC_VERTEX_LOCATION": " claude-region ",
+                "GOOGLE_CLOUD_LOCATION": "fallback-region",
+            },
+            ("claude-project", "ANTHROPIC_VERTEX_PROJECT_ID"),
+            ("claude-region", "ANTHROPIC_VERTEX_LOCATION"),
+        ),
+        (
+            {"GOOGLE_PROJECT_ID": "generic-project", "GOOGLE_CLOUD_REGION": "generic-region"},
+            ("generic-project", "GOOGLE_PROJECT_ID"),
+            ("generic-region", "GOOGLE_CLOUD_REGION"),
+        ),
+        ({}, ("adc-project", "ADC"), ("global", "default")),
+    ],
+)
+def test_anthropic_vertex_uses_runtime_env_and_adc_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+    expected_project: tuple[str, str],
+    expected_location: tuple[str, str],
+) -> None:
+    def discover(*, scopes: list[str] | None) -> tuple[object, str]:
+        assert scopes is None
+        return object(), "adc-project"
+
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(google.auth, "default", discover)
+    monkeypatch.setattr(vertex_config.shutil, "which", lambda _: None)
+
+    status = vertex_config.diagnose_vertex(
+        {"google": {"vertex_ai": {"project_id": "gemini-project", "location": "gemini-region"}}},
+        provider=Provider.ANTHROPIC_VERTEX,
+    )
+
+    assert status.ready
+    assert (status.project_id, status.project_source) == expected_project
+    assert (status.location, status.location_source) == expected_location
+
+
+def test_anthropic_vertex_missing_project_guidance(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(google.auth, "default", lambda **_: (object(), None))
+    monkeypatch.setattr(vertex_config.shutil, "which", lambda _: None)
+
+    status = vertex_config.diagnose_vertex({}, provider=Provider.ANTHROPIC_VERTEX)
+
+    assert status.adc_available and not status.ready
+    assert status.guidance is not None
+    assert "ANTHROPIC_VERTEX_PROJECT_ID" in status.guidance
+    assert "anthropic.vertex_ai.project_id" in status.guidance
+    assert "Model Garden" in status.guidance

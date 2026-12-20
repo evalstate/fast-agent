@@ -26,9 +26,9 @@ from fast_agent.core.keyring_utils import maybe_print_keyring_access_notice
 from fast_agent.llm.provider_types import Provider
 from fast_agent.ui.model_picker_common import (
     GENERIC_CUSTOM_MODEL_SENTINEL,
-    GOOGLE_VERTEX_DOCTOR_COMMAND,
     LLAMACPP_PROVIDER_KEY,
     REFER_TO_DOCS_PROVIDERS,
+    VERTEX_DOCTOR_COMMANDS,
     ModelAvailability,
     ModelOption,
     ModelSource,
@@ -504,11 +504,14 @@ class _SplitListPicker:
         model_count = len(models)
         model_position = self.state.model_index + 1 if model_count > 0 else 0
 
+        doctor_command = VERTEX_DOCTOR_COMMANDS.get(provider.option_key)
         vertex_hint = (
-            f"{GOOGLE_VERTEX_DOCTOR_COMMAND} · {provider.disabled_reason or status}"
-            if provider.provider is Provider.GOOGLE_VERTEX and not provider.active
+            f"{doctor_command} · {provider.disabled_reason or status}"
+            if doctor_command and not provider.active
             else None
         )
+        if provider.provider is Provider.ANTHROPIC_VERTEX and provider.active:
+            status = "ADC found · model access not checked"
 
         if self._is_narrow():
             width = self._terminal_cols()

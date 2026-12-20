@@ -374,6 +374,27 @@ def test_google_catalog_exposes_curated_and_fast_models() -> None:
     assert ModelSelectionCatalog.list_all_models(Provider.GOOGLE)
 
 
+def test_anthropic_vertex_catalog_recommends_sonnet_first() -> None:
+    entries = ModelSelectionCatalog.list_current_entries(Provider.ANTHROPIC_VERTEX)
+
+    assert entries[0].alias == "anthropic-vertex.sonnet"
+    assert entries[0].display_label == "Claude Sonnet 5.5 · Vertex"
+    assert entries[0].model == "anthropic-vertex.claude-sonnet-5-5"
+    assert [entry.alias for entry in entries if entry.fast] == ["anthropic-vertex.haiku"]
+    for entry in entries:
+        resolved = ModelFactory.resolve_model_spec(entry.alias)
+        assert resolved.provider is Provider.ANTHROPIC_VERTEX
+        assert f"anthropic-vertex.{resolved.wire_model_name}" == entry.model
+
+
+def test_anthropic_vertex_catalog_lists_publisher_ids_not_direct_snapshots() -> None:
+    models = ModelSelectionCatalog.list_all_models(Provider.ANTHROPIC_VERTEX)
+    assert "anthropic-vertex.claude-haiku-4-5@20251001" in models
+    assert "anthropic-vertex.claude-haiku-4-5-20251001" not in models
+    for entry in ModelSelectionCatalog.list_current_entries(Provider.ANTHROPIC_VERTEX):
+        assert entry.model in models
+
+
 def test_vertex_default_is_neon_without_changing_developer_api() -> None:
     first = ModelSelectionCatalog.list_entries(Provider.GOOGLE_VERTEX)[0]
     assert first.alias == "google-vertex.neon"

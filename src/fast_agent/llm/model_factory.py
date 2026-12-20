@@ -884,11 +884,12 @@ def _resolve_provider_and_model_name(
 
     if provider == Provider.COPILOT:
         get_copilot_model(model_name)
-    elif provider == Provider.GOOGLE_VERTEX:
+    elif provider in {Provider.ANTHROPIC_VERTEX, Provider.GOOGLE_VERTEX}:
         # Also resolve aliases in slash-prefixed routes and expanded user presets.
-        alias = BUILTIN_MODEL_ALIASES.get(f"google-vertex.{strip_casefold(model_name)}")
+        prefix = f"{provider.config_name}."
+        alias = BUILTIN_MODEL_ALIASES.get(f"{prefix}{strip_casefold(model_name)}")
         if alias is not None:
-            model_name = alias.removeprefix("google-vertex.")
+            model_name = alias.removeprefix(prefix)
 
     return provider, model_name
 

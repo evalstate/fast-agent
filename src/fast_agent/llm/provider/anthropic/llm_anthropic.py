@@ -1068,6 +1068,16 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             args["max_tokens"] = current_max
         return args, True
 
+    def _supports_forced_tool_use(self, model: str | None) -> bool:
+        return self._normalize_model_name(model) not in {
+            "claude-fable-5-1",
+            "claude-fable-5-2",
+            "claude-opus-5-5",
+            "claude-opus-5.5",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5.5",
+        }
+
     def _supports_native_json_schema(self, model: str) -> bool:
         return self.supports_direct_anthropic_beta("structured_output")
 
@@ -1160,7 +1170,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             )
             for tool in tools or []
         ]
-        if self._eager_tool_input_streaming():
+        if self._eager_tool_input_streaming(model):
             for tool_param in regular_tools:
                 tool_param["eager_input_streaming"] = True
         if (structured_model or structured_schema) and structured_mode == "tool_use":
@@ -1182,19 +1192,20 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                 )
             else:
                 schema = cast("dict[str, object]", _transform_anthropic_schema({"type": "object"}))
-            return [
-                BetaToolParam(
-                    name=STRUCTURED_OUTPUT_TOOL_NAME,
-                    description="Return the response in the required JSON format",
-                    input_schema=schema,
-                    strict=True,
-                )
-            ]
+            tool = BetaToolParam(
+                name=STRUCTURED_OUTPUT_TOOL_NAME,
+                description="Return the response in the required JSON format",
+                input_schema=schema,
+            )
+            # Vertex gates strict tools behind the same org policy as native JSON.
+            if self.provider_identity() != Provider.ANTHROPIC_VERTEX:
+                tool["strict"] = True
+            return [tool]
         if structured_model or structured_schema:
             return regular_tools
         return regular_tools
 
-    def _eager_tool_input_streaming(self) -> bool:
+    def _eager_tool_input_streaming(self, model: str) -> bool:
         """Stream client tool inputs as generated via the per-tool ``eager_input_streaming``.
 
         Routes that cannot accept the field fall back to the fine-grained streaming beta.
@@ -2151,14 +2162,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
     ) -> dict:
         arguments = super().prepare_provider_arguments(base_args, request_params, exclude_fields)
         model = self._normalize_model_name(str(arguments.get("model", "")))
-        if model in {
-            "claude-fable-5-1",
-            "claude-fable-5-2",
-            "claude-opus-5-5",
-            "claude-opus-5.5",
-            "claude-sonnet-5-5",
-            "claude-sonnet-5.5",
-        }:
+        if not self._supports_forced_tool_use(model):
             extra_body = arguments.get("extra_body") or {}
             tool_choice = extra_body.get("tool_choice", arguments.get("tool_choice"))
             if isinstance(tool_choice, dict) and tool_choice.get("type") in {"any", "tool"}:
@@ -2285,8 +2289,8 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         if self._long_context and self.supports_direct_anthropic_beta("long_context"):
             beta_flags.append(LONG_CONTEXT_BETA)
         if (
-            request_tools
-            and not self._eager_tool_input_streaming()
+            any("input_schema" in tool for tool in request_tools)
+            and not self._eager_tool_input_streaming(model)
             and self.supports_direct_anthropic_beta("fine_grained_tool_streaming")
         ):
             beta_flags.append(FINE_GRAINED_TOOL_STREAMING_BETA)

@@ -39,81 +39,9 @@ Gemini 3.8 Flash capabilities were verified against the official [Gemini model p
 
 ## Google Cloud Vertex AI
 
-On Vertex, `google-vertex.gemini` defaults to [Gemini 4 Neon](https://docs.cloud.google.com/gemini/platform/models/gemini/4-neon).
-Use `google-vertex.neon` to select Neon explicitly. Neon and
-[Helium](https://docs.cloud.google.com/gemini/platform/models/gemini/helium)
-require verified enterprise access on Vertex. If your project doesn't have that
-access, choose the publicly available
-[`google-vertex.hydrogen`](https://docs.cloud.google.com/gemini/platform/models/gemini/4-hydrogen)
-explicitly; fast-agent doesn't switch models for you.
-
-Bare `gemini` still selects Helium on the Developer API. You can configure both
-routes without switching one to the other; leave the legacy
-`google.vertex_ai.enabled` setting unset. An existing `enabled: true` still
-redirects `google.*` to Vertex.
-
-### Set up Vertex
-
-In the project you want to use, enable billing and the Vertex AI API, and grant
-your calling identity permission to use Vertex AI (typically the **Vertex AI User**
-role, `roles/aiplatform.user`). See [Google Cloud authentication and setup](https://docs.cloud.google.com/gemini/platform/models/start/gcp-auth).
-
-Vertex uses **Application Default Credentials (ADC)**, not `GOOGLE_API_KEY` or
-the credentials from `gcloud auth login`. If you already have ADC (for example,
-an attached service account on Google Cloud or a credential configuration set
-with `GOOGLE_APPLICATION_CREDENTIALS`), you don't need `gcloud`. For local
-interactive setup with the [Google Cloud CLI](https://docs.cloud.google.com/sdk/docs/install), run:
-
-```bash
-fast-agent auth provider login google-vertex
-```
-
-With no existing ADC, this runs `gcloud auth application-default login` in an
-interactive terminal. If the CLI isn't installed, install it for interactive
-login or configure ADC separately. You don't need the CLI to use the Developer
-API.
-
-Set the request project and check your setup:
-
-```bash
-export GOOGLE_CLOUD_PROJECT=my-cloud-project
-fast-agent auth provider show google-vertex
-fast-agent model doctor --provider google-vertex
-```
-
-Alternatively, set the project (and optionally the location) in `fastagent.config.yaml`:
-
-```yaml
-google:
-  vertex_ai:
-    project_id: "my-cloud-project"
-    location: global
-```
-
-The project is resolved from `google.vertex_ai.project_id`, then
-`GOOGLE_CLOUD_PROJECT`, then `GCLOUD_PROJECT`, then a project supplied by ADC
-when available. fast-agent doesn't run `gcloud` to look up a project or use the
-ADC quota project as the request project. Set the project explicitly to avoid
-depending on ADC's project discovery.
-The location is resolved from `google.vertex_ai.location`, then
-`GOOGLE_CLOUD_LOCATION`, then `global`. Explicit `google-vertex.*` models read
-`base_url`, `default_headers` and `service_tier` from `google.vertex_ai`.
-
-### Check access and troubleshoot
-
-The status commands check setup, not whether Google will accept an inference
-request. For missing ADC, check which credentials are available to your process.
-For a missing project, set it explicitly as shown above. If inference is denied
-or the model isn't found, check the API, billing, IAM permissions, and whether
-the model is available to your project in the selected location.
-
-Start with Standard (omit `service_tier`). Google may apply implicit caching on
-eligible requests; cache hits and savings aren't guaranteed. Use `/usage` to
-see reported cache reads. To test inference, send a small prompt (this can incur charges):
-
-```bash
-fast-agent go --model google-vertex.neon --message "Say hello."
-```
+To use Gemini with Google Cloud credentials, see the [Vertex AI provider guide](vertex.md).
+`google-vertex.gemini` defaults to Neon, while bare `gemini` selects Helium on
+the Developer API unless you enable the legacy Vertex redirect.
 
 ## Gemini Helium and Gemini 4 (native API)
 
@@ -220,11 +148,8 @@ Flex targets latency-tolerant work and may take 1–15 minutes. Fast-agent uses 
 stream/request timeout by default while Flex is selected; an explicit `streaming_timeout` query
 still takes precedence. Capacity errors such as HTTP 503 remain retryable.
 
-Developer API requests use Google's native `serviceTier: flex` field. Vertex Flex requires the
-`global` location and uses the documented Vertex shared/Flex routing headers with API version `v1`.
-fast-agent supports [Vertex Flex](https://docs.cloud.google.com/gemini/platform/models/consumption-options/paygo/flex)
-on selected Gemini 3.x models, for example `google-vertex.gemini38flash?service_tier=flex`.
-Vertex Flex is not available for Gemini 4 or Helium.
+Developer API requests use Google's native `serviceTier: flex` field. For Google Cloud,
+see [Vertex service tiers and caching](vertex.md#service-tiers-and-caching).
 
 | Period | Input | Output including thinking | Cached input | Cache storage |
 | --- | ---: | ---: | ---: | ---: |

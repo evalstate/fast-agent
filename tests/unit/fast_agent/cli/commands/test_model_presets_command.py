@@ -73,3 +73,28 @@ def test_model_presets_json_preserves_query_defaults(monkeypatch: pytest.MonkeyP
     assert rows[0]["provider"] == "responses"
     assert rows[0]["model"] == "gpt-5.5"
     assert rows[0]["expanded"] == "responses.gpt-5.5?reasoning=medium"
+
+
+@pytest.mark.parametrize("provider_args", [(), ("--provider", "anthropicvertex")])
+def test_anthropic_vertex_presets_report_unchecked_adc_without_probing(
+    monkeypatch: pytest.MonkeyPatch, provider_args: tuple[str, ...]
+) -> None:
+    def unexpected_probe(*args: object, **kwargs: object) -> None:
+        pytest.fail("Listing presets must not probe ADC or gcloud")
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "direct-api-key-not-for-vertex")
+    monkeypatch.setenv("ANTHROPIC_VERTEX_PROJECT_ID", "project")
+    monkeypatch.setattr("google.auth.default", unexpected_probe)
+    monkeypatch.setattr("shutil.which", unexpected_probe)
+
+    result = CliRunner().invoke(model_command.app, ["presets", *provider_args, "--json"])
+
+    assert result.exit_code == 0, result.output
+    rows = json.loads(result.output)
+    if provider_args:
+        assert {row["provider"] for row in rows} == {"anthropic-vertex"}
+    sonnet = next(row for row in rows if row["alias"] == "anthropic-vertex.sonnet")
+    assert sonnet["provider"] == "anthropic-vertex"
+    assert sonnet["key_status"] == "unchecked"
+    assert "ADC (not checked)" in sonnet["key_status_text"]
+    assert "direct-api-key-not-for-vertex" not in result.output

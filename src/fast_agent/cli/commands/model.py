@@ -712,16 +712,27 @@ async def _run_model_doctor_command(*, settings: Settings) -> None:
         await io.emit(message)
 
 
-def _run_google_vertex_doctor(*, settings: Settings) -> None:
+def _run_vertex_doctor(*, settings: Settings, provider: Provider) -> None:
     from fast_agent.llm.provider.google.vertex_config import (
-        diagnose_google_vertex,
+        diagnose_vertex,
         google_vertex_diagnostic_lines,
+        vertex_diagnostic_name,
     )
 
-    status = diagnose_google_vertex(settings)
-    typer.echo("Google Vertex AI (local configuration)")
+    status = diagnose_vertex(settings, provider=provider, check_cli_account=True)
+    typer.echo(f"{vertex_diagnostic_name(provider)} (local configuration)")
     for line in google_vertex_diagnostic_lines(status):
         typer.echo(line)
+    if provider is Provider.ANTHROPIC_VERTEX:
+        from fast_agent.llm.model_selection import ModelSelectionCatalog
+
+        typer.echo("Once the model is enabled and local setup is complete, try:")
+        for index, entry in enumerate(ModelSelectionCatalog.CATALOG_ENTRIES_BY_PROVIDER[provider]):
+            label = (entry.display_label or entry.model).removesuffix(" · Vertex")
+            recommendation = " (recommended)" if index == 0 else ""
+            typer.echo(f"  {label}{recommendation}: fast-agent go --model {entry.alias}")
+        return
+
     typer.echo("Try a model:" if status.ready else "Once configured, try a model:")
     typer.echo(
         "  Neon (requires verified enterprise access): fast-agent go --model google-vertex.neon"
@@ -1701,13 +1712,16 @@ def _model_presets_provider_filter(raw_provider: str | None) -> Provider | None:
     if raw_provider is None:
         return None
 
+    from fast_agent.llm.provider.google.vertex_config import vertex_provider_from_token
+
+    if (vertex_provider := vertex_provider_from_token(raw_provider)) is not None:
+        return vertex_provider
+
     normalized = normalize_action_token(raw_provider)
     aliases = {
         "codex-responses": "codexresponses",
         "codex_responses": "codexresponses",
         "huggingface": "hf",
-        "anthropicvertex": "anthropic-vertex",
-        "googlevertex": "google-vertex",
     }
     provider_name = aliases.get(normalized, normalized)
     try:
@@ -1724,9 +1738,9 @@ def _model_presets_key_status(
     api_keys: dict[str, dict[str, str]],
 ) -> tuple[str, str]:
     provider_name = provider.config_name
-    if provider is Provider.GOOGLE_VERTEX:
+    if provider in {Provider.GOOGLE_VERTEX, Provider.ANTHROPIC_VERTEX}:
         return ("unchecked", "[dim]ADC (not checked)[/dim]")
-    if provider in {Provider.FAST_AGENT, Provider.GENERIC, Provider.ANTHROPIC_VERTEX}:
+    if provider in {Provider.FAST_AGENT, Provider.GENERIC}:
         return ("available", "[green]keyless[/green]")
 
     provider_status = api_keys.get(provider_name, {})
@@ -1852,7 +1866,7 @@ def model_presets(
     rows = _model_preset_rows(provider_filter=provider_filter, home=resolved_home)
 
     if json_output:
-        console.print(json.dumps(rows, indent=2, sort_keys=True))
+        console.print(json.dumps(rows, indent=2, sort_keys=True), soft_wrap=True)
         return
 
     if not rows:
@@ -1916,18 +1930,20 @@ def model_doctor(
         None,
         "--provider",
         "-p",
-        help="Show a local configuration report for google-vertex.",
+        help="Show a local configuration report for google-vertex or anthropic-vertex.",
     ),
 ) -> None:
     """Inspect model onboarding readiness and reference resolution."""
-    if provider is not None and normalize_action_token(provider) not in {
-        "google-vertex",
-        "googlevertex",
-    }:
-        raise typer.BadParameter(
-            "Only google-vertex is supported.",
-            param_hint="--provider",
-        )
+    from fast_agent.llm.provider.google.vertex_config import vertex_provider_from_token
+
+    vertex_provider = None
+    if provider is not None:
+        vertex_provider = vertex_provider_from_token(provider)
+        if vertex_provider is None:
+            raise typer.BadParameter(
+                "Only google-vertex and anthropic-vertex are supported.",
+                param_hint="--provider",
+            )
 
     resolved_home = resolve_home_option(
         ctx,
@@ -1939,8 +1955,8 @@ def model_doctor(
     )
 
     try:
-        if provider is not None:
-            _run_google_vertex_doctor(settings=settings)
+        if vertex_provider is not None:
+            _run_vertex_doctor(settings=settings, provider=vertex_provider)
             return
         run_coroutine(
             _run_model_doctor_command(

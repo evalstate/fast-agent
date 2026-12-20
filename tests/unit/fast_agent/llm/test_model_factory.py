@@ -211,11 +211,53 @@ def test_unknown_model_query_reports_invalid_keys(spec: str, message: str) -> No
         ModelFactory.parse_model_string(spec)
 
 
-def test_explicit_anthropic_vertex_provider_namespace() -> None:
-    config = ModelFactory.parse_model_string("anthropic-vertex.claude-sonnet-4-6")
+@pytest.mark.parametrize(
+    "model_name",
+    [
+        "claude-sonnet-4-6",
+        "claude-sonnet-5",
+        "claude-opus-4-7",
+        "claude-opus-4-6",
+        "claude-haiku-4-5",
+        "claude-haiku-4-5@20251001",
+    ],
+)
+def test_explicit_anthropic_vertex_provider_preserves_model_name(model_name: str) -> None:
+    config = ModelFactory.parse_model_string(f"anthropic-vertex.{model_name}")
 
     assert config.provider == Provider.ANTHROPIC_VERTEX
-    assert config.model_name == "claude-sonnet-4-6"
+    assert config.model_name == model_name
+
+
+@pytest.mark.parametrize(
+    ("alias", "wire_id"),
+    [
+        ("sonnet", "claude-sonnet-5-5"),
+        ("opus55", "claude-opus-5-5"),
+        ("haiku55", "claude-haiku-5-5"),
+        ("fable52", "claude-fable-5-2"),
+        ("sonnet5", "claude-sonnet-5"),
+        ("opus5", "claude-opus-5"),
+        ("opus48", "claude-opus-4-8"),
+        ("opus47", "claude-opus-4-7"),
+        ("opus46", "claude-opus-4-6"),
+        ("haiku45", "claude-haiku-4-5@20251001"),
+        ("fable51", "claude-fable-5-1"),
+        ("fable5", "claude-fable-5"),
+    ],
+)
+def test_anthropic_vertex_aliases_resolve_for_dot_and_slash(alias: str, wire_id: str) -> None:
+    for separator in (".", "/"):
+        resolved = ModelFactory.resolve_model_spec(f"anthropic-vertex{separator}{alias}")
+        assert resolved.provider is Provider.ANTHROPIC_VERTEX
+        assert resolved.wire_model_name == wire_id
+
+
+def test_native_haiku45_keeps_its_unqualified_wire_id() -> None:
+    resolved = ModelFactory.resolve_model_spec("haiku45")
+
+    assert resolved.provider is Provider.ANTHROPIC
+    assert resolved.wire_model_name == "claude-haiku-4-5"
 
 
 def test_model_query_poll_period_overrides_catalog_default() -> None:
