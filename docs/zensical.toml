@@ -142,6 +142,7 @@ nav = [
   ] },
   { "Reference" = [
     { "fast-agent go" = "ref/go_command.md" },
+    { "Terminal reference" = "ref/terminal.md" },
     { "Export Command" = "ref/export_command.md" },
     { "Batch Processing" = "ref/batch.md" },
     { "Config File" = "ref/config_file.md" },

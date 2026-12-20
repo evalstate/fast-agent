@@ -189,8 +189,8 @@
           "cols": 106,
           "fit": "width",
           "idle_time_limit": 2.5,
-          "page": "docs/docs/guides/tui.md",
-          "poster": "npt:0:09.7",
+          "page": "docs/docs/mcp/mcp-inspect-transport.md",
+          "poster": "npt:0:15.8",
           "reference": "../../assets/tui/hf-image-generation.cast",
           "rows": 32
         },
@@ -199,8 +199,8 @@
           "cols": 106,
           "fit": "width",
           "idle_time_limit": 2.5,
-          "page": "docs/docs/mcp/mcp-inspect-transport.md",
-          "poster": "npt:0:15.8",
+          "page": "docs/docs/ref/terminal.md",
+          "poster": "npt:0:09.7",
           "reference": "../../assets/tui/hf-image-generation.cast",
           "rows": 32
         }
@@ -225,7 +225,7 @@
           "cols": 88,
           "fit": "width",
           "idle_time_limit": 3.0,
-          "page": "docs/docs/guides/tui.md",
+          "page": "docs/docs/ref/terminal.md",
           "poster": "npt:0:06",
           "reference": "../../assets/tui/mcp-tool-schema.cast",
           "rows": 28
