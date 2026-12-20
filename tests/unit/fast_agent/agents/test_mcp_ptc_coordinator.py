@@ -5,13 +5,14 @@ import inspect
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, get_type_hints
 
 import pytest
 from fastmcp.tools import FunctionTool
-from mcp_types import CallToolResult, TextContent, Tool
+from mcp_types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent, Tool
 
-from fast_agent.agents import mcp_ptc_coordinator
+from fast_agent.agents import mcp_agent, mcp_ptc_coordinator
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.mcp_agent import McpAgent
 from fast_agent.agents.mcp_ptc_coordinator import (
@@ -20,6 +21,7 @@ from fast_agent.agents.mcp_ptc_coordinator import (
     PtcSelection,
 )
 from fast_agent.config import ProgrammaticToolCallingSettings, Settings
+from fast_agent.constants import FAST_AGENT_PTC_CALLS
 from fast_agent.context import Context
 from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.core.logging.logger import get_logger
@@ -27,8 +29,9 @@ from fast_agent.interfaces import FastAgentLLMProtocol
 from fast_agent.llm.model_factory import ModelFactory
 from fast_agent.mcp.common import McpDestination
 from fast_agent.ptc import PTC_TOOL_NAME
+from fast_agent.ptc import runtime as ptc_runtime
 from fast_agent.ptc.catalog import PtcBindings, ToolRoute
-from fast_agent.types import RequestParams
+from fast_agent.types import PromptMessageExtended, RequestParams
 
 
 def _ok_result(text: str = "ok") -> CallToolResult:
@@ -361,6 +364,66 @@ async def test_mcp_agent_ptc_facade_delegates_to_coordinator(tmp_path: Path) -> 
         assert agent.ptc_enabled is True
     finally:
         await agent.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_planned_ptc_offsets_include_setup_before_call_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("pydantic_monty")
+    clock = 10.0
+    fake_time = SimpleNamespace(perf_counter=lambda: clock)
+    monkeypatch.setattr(mcp_agent, "time", fake_time)
+    monkeypatch.setattr(ptc_runtime, "time", fake_time)
+
+    class AgentWithSetup(McpAgent):
+        async def call_tool(
+            self,
+            name: str,
+            arguments: dict[str, Any] | None = None,
+            tool_use_id: str | None = None,
+            *,
+            request_params: RequestParams | None = None,
+        ) -> CallToolResult:
+            nonlocal clock
+            clock += 0.125
+            return await super().call_tool(
+                name, arguments, tool_use_id, request_params=request_params
+            )
+
+    def echo_local(text: str) -> str:
+        return text
+
+    agent = AgentWithSetup(
+        config=AgentConfig(name="ptc-timing", servers=[], shell=False, cwd=tmp_path),
+        tools=[echo_local],
+        context=Context(config=Settings(), ptc_enabled=True, ptc_search_forced=True),
+    )
+    arguments = {"code": "await search_tools(query='echo_local')"}
+    request = PromptMessageExtended(
+        role="assistant",
+        content=[],
+        tool_calls={
+            "outer": CallToolRequest(
+                params=CallToolRequestParams(name=PTC_TOOL_NAME, arguments=arguments)
+            )
+        },
+    )
+    try:
+        response = await agent.run_tools(request)
+        assert response.tool_results is not None
+        planned = response.tool_results["outer"]
+        direct = await agent.call_tool(PTC_TOOL_NAME, arguments, "outer")
+    finally:
+        await agent.shutdown()
+
+    for result, offset in ((planned, 125.0), (direct, 0.0)):
+        assert not result.is_error, result.content
+        [receipt] = (result.meta or {})[FAST_AGENT_PTC_CALLS]
+        assert receipt["tool"] == "search_tools"
+        assert receipt["start_offset_ms"] == offset
+        assert isinstance(result.content[0], TextContent)
+        assert result.content[0].text.startswith("Script completed in 0.00s")
 
 
 @pytest.mark.asyncio

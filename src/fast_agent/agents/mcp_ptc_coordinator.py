@@ -856,6 +856,7 @@ class McpPtcCoordinator:
         tool_use_id: str | None,
         *,
         request_params: RequestParams | None = None,
+        parent_call_started_at: float | None = None,
     ) -> CallToolResult:
         """Run the code tool, reporting it to ACP as the parent of its nested calls."""
         # Local import: the fast_agent.acp package is only needed on this path.
@@ -976,6 +977,7 @@ class McpPtcCoordinator:
                 dispatch,
                 catalog=catalog,
                 parent_call_id=tool_use_id,
+                parent_call_started_at=parent_call_started_at,
                 cwd=self._working_directory_provider(),
                 on_search=on_search,
             )

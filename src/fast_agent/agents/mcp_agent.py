@@ -13,6 +13,7 @@ import time
 from abc import ABC
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -290,6 +291,10 @@ class McpAgent(ABC, ToolAgent):
             shell_environment=shell_environment,
         )
         self._codex_web_search = CodexWebSearchAdapter(self)
+        # A task-local clock preserves call_tool overrides and isolates parallel invocations.
+        self._planned_tool_start: ContextVar[tuple[str, float] | None] = ContextVar(
+            "planned_tool_start", default=None
+        )
         self._ptc = McpPtcCoordinator(
             name=self._name,
             config=self.config,
@@ -1134,8 +1139,17 @@ class McpAgent(ABC, ToolAgent):
         """
         ptc_runtime = self._ptc.runtime()
         if ptc_runtime is not None and name == ptc_runtime.tool_name:
+            invocation_start = self._planned_tool_start.get()
             return await self._ptc.call_tool(
-                ptc_runtime, arguments or {}, tool_use_id, request_params=request_params
+                ptc_runtime,
+                arguments or {},
+                tool_use_id,
+                request_params=request_params,
+                parent_call_started_at=(
+                    invocation_start[1]
+                    if invocation_start is not None and invocation_start[0] == tool_use_id
+                    else None
+                ),
             )
         return await self._dispatch_tool_call(
             name, arguments, tool_use_id, request_params=request_params
@@ -2007,13 +2021,17 @@ class McpAgent(ABC, ToolAgent):
                 else nullcontext(),
             ):
                 start_time = time.perf_counter()
-                result = await self.call_tool(
-                    call.execution_tool_name,
-                    call.tool_args,
-                    call.correlation_id,
-                    request_params=request_params,
-                )
-                end_time = time.perf_counter()
+                token = self._planned_tool_start.set((call.correlation_id, start_time))
+                try:
+                    result = await self.call_tool(
+                        call.execution_tool_name,
+                        call.tool_args,
+                        call.correlation_id,
+                        request_params=request_params,
+                    )
+                    end_time = time.perf_counter()
+                finally:
+                    self._planned_tool_start.reset(token)
                 receipt(result)
         return call.correlation_id, result, round((end_time - start_time) * 1000, 2)
 
