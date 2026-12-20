@@ -9,7 +9,12 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import typer
 
-from fast_agent.a2a.connect import normalize_a2a_transport, normalize_a2a_url
+from fast_agent.a2a.connect import (
+    CardHeaders,
+    normalize_a2a_transport,
+    normalize_a2a_url,
+    startup_card_headers,
+)
 from fast_agent.cli.command_support import ensure_context_object
 from fast_agent.cli.constants import MODEL_PICKER_SENTINEL
 from fast_agent.cli.home_helpers import resolve_workspace_and_home_options
@@ -109,7 +114,7 @@ def _materialize_a2a_agent_cards(
     transport: str | None,
     oauth: bool | None = None,
     auth_token: str | None = None,
-) -> tuple[tempfile.TemporaryDirectory[str], list[str]]:
+) -> tuple[tempfile.TemporaryDirectory[str], list[str], CardHeaders]:
     normalized_transport = None
     if transport:
         normalized_transport = normalize_a2a_transport(transport)
@@ -121,12 +126,14 @@ def _materialize_a2a_agent_cards(
 
     tempdir = tempfile.TemporaryDirectory(prefix="fast-agent-a2a-")
     paths: list[str] = []
+    credentials: CardHeaders = {}
     for index, raw_url in enumerate(urls, start=1):
         url, card_path, error = normalize_a2a_url(raw_url)
         if error:
             tempdir.cleanup()
             raise typer.BadParameter(error, param_hint="--a2a")
         name = "a2a_remote" if index == 1 else f"a2a_remote_{index}"
+        path = Path(tempdir.name) / f"{name}.yaml"
         lines = [
             "type: a2a",
             f"name: {name}",
@@ -139,10 +146,9 @@ def _materialize_a2a_agent_cards(
             if not normalized_token:
                 tempdir.cleanup()
                 raise typer.BadParameter("Auth token cannot be empty", param_hint="--auth")
-            headers = add_explicit_bearer_auth_header(url, None, normalized_token)
-            lines.append("headers:")
-            for key, value in headers.items():
-                lines.append(f"  {key}: {value!r}")
+            credentials[path.resolve(), url] = add_explicit_bearer_auth_header(
+                url, None, normalized_token
+            )
         if normalized_transport:
             lines.append(f"transport: {normalized_transport}")
         if oauth is not None:
@@ -154,10 +160,9 @@ def _materialize_a2a_agent_cards(
             )
         if card_path:
             lines.append(f"relative_card_path: {card_path}")
-        path = Path(tempdir.name) / f"{name}.yaml"
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         paths.append(str(path))
-    return tempdir, paths
+    return tempdir, paths, credentials
 
 
 def _resolve_effective_home(
@@ -1092,8 +1097,9 @@ def go(
         card_tools = _merge_pack_card_sources(card_tools, home_paths.tool_cards)
 
     a2a_tempdir: tempfile.TemporaryDirectory[str] | None = None
+    credentials: CardHeaders = {}
     if a2a:
-        a2a_tempdir, a2a_cards = _materialize_a2a_agent_cards(
+        a2a_tempdir, a2a_cards, credentials = _materialize_a2a_agent_cards(
             a2a,
             transport=a2a_transport,
             oauth=a2a_oauth,
@@ -1208,11 +1214,13 @@ def go(
 
     from fast_agent.trace import TraceError
 
+    token = startup_card_headers.set(credentials)
     try:
         run_request(request)
     except (AgentConfigError, EnvironmentStartupError, TraceError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
     finally:
+        startup_card_headers.reset(token)
         if a2a_tempdir is not None:
             a2a_tempdir.cleanup()
