@@ -8,7 +8,7 @@ the rest. Everything else stays dark.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
@@ -93,6 +93,9 @@ class _Art:
     home: tuple[tuple[int, int], ...]
     start: tuple[float, ...]
     drift: tuple[tuple[int, int], ...]
+    # Resting lines can outlive the raster cache. Keep a unique token, not a
+    # recyclable id or a strong reference to the full raster.
+    cache_token: object = field(default_factory=object, init=False, repr=False, compare=False)
 
 
 @lru_cache(maxsize=32)
@@ -428,7 +431,7 @@ class MinimalVariant:
         tone = _choice(ctx, "tone", TONE_CHOICES)
         ink = {"ink": INK, "accent": ACCENT, "muted": MUTED}[tone]
         shimmer = _choice(ctx, "idle", IDLE_CHOICES) == "shimmer" and params.motion and q >= 1
-        key = (id(art), ink, ctx.palette.name, avail)
+        key = (art.cache_token, ink, ctx.palette.name, avail)
         if q >= 1 and not shimmer and key in self._rest:
             return self._rest[key]
         # Canvas is wider than the lettering so dots can arrive from the right.

@@ -123,6 +123,17 @@ def test_layout_does_not_shift_between_phases(size: tuple[int, int]) -> None:
                     assert ch == final
 
 
+def test_resting_layout_survives_art_cache_eviction() -> None:
+    params = _params(idle=3.0)
+    expected = _frame(80, 24, 4.0, params)
+    _frame(116, 52, 4.0, params)
+    # Render enough distinct entrances to evict both rasters without replacing
+    # their resting frames. Neither old frame should leak into a new layout.
+    for seed in range(24):
+        _frame(62, 18, 0.5, _params(seed=float(seed)))
+    assert _frame(80, 24, 4.0, params) == expected
+
+
 def test_motion_off_is_one_static_frame() -> None:
     for idle in (0.0, 1.0, 2.0, 3.0):
         params = _params(motion=0.0, idle=idle)
