@@ -21,6 +21,8 @@ from fast_agent.tools.environment_registry import UnknownEnvironmentError
 from fast_agent.ui.usage_display import collect_agents_from_provider, finalize_usage_report
 from fast_agent.utils.text import strip_to_none
 
+from .one_shot import cli_runtime_quiet
+
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from contextlib import AbstractAsyncContextManager
@@ -352,7 +354,7 @@ async def _run_harness_session(
                     await _run_flow_with_usage_report(
                         invoke_flow(session),
                         agent_app=session.agent_app,
-                        quiet=request.quiet,
+                        quiet=cli_runtime_quiet(request),
                         session_manager=session.env.session_manager,
                     )
                 except PromptExitError:

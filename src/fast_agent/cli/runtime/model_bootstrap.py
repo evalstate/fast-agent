@@ -584,11 +584,7 @@ async def _select_model_from_picker(
     # inline for both classic sessions and the live scrollback renderer.
     tui = TUISettings.model_validate(config_payload.get("tui", {}))
     recents_path = None
-    live = request.live
-    if live is None:
-        live = tui.live and os.environ.get("TERM", "").lower() != "dumb"
-    mode = request.live_mode or tui.live_mode
-    if live and mode == "fullscreen":
+    if request.repl_live_mode(tui) == "fullscreen" and os.environ.get("TERM", "").lower() != "dumb":
         from fast_agent.ui.live.startup_model_picker import run_startup_model_picker
 
         # Keep the renderer chosen here even if persisting $system.last_used

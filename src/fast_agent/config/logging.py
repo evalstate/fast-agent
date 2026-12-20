@@ -129,8 +129,8 @@ class TUISettings(BaseModel):
         description="Prompt-toolkit lines reserved below the input for completion menus.",
     )
     live: bool = Field(
-        default=False,
-        description="Use the live interactive TUI renderer by default for interactive sessions.",
+        default=True,
+        description="Use the live renderer for interactive sessions. Set false to keep the legacy TUI in 0.11.x.",
     )
     live_mode: LiveUIMode = Field(
         default="fullscreen",

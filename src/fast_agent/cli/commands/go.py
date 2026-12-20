@@ -361,6 +361,7 @@ def _resolve_local_llamacpp_model(
     base_url: str | None,
     requested_model: str | None,
     quiet: bool,
+    allow_model_picker: bool,
     explicit_profile: str | None = None,
 ) -> str:
     import asyncio
@@ -385,7 +386,8 @@ def _resolve_local_llamacpp_model(
         catalog = await discover_local_llamacpp_catalog(url=base_url)
         selected = None
         if (
-            selector is None
+            allow_model_picker
+            and selector is None
             and len(catalog.models) > 1
             and sum(1 for item in catalog.models if item.status == "loaded") != 1
             and sys.stdin.isatty()
@@ -891,8 +893,10 @@ def go(
         help="Enable manual AgentCard reloads (/reload)",
     ),
     watch: bool = CommonAgentOptions.watch(),
-    live: bool | None = CommonAgentOptions.live(),
+    live: bool = CommonAgentOptions.live(),
     live_mode: str | None = CommonAgentOptions.live_mode(),
+    tui: bool = CommonAgentOptions.tui(),
+    no_live: bool = typer.Option(False, "--no-live", hidden=True),
     quiet: bool = typer.Option(
         False,
         "--quiet",
@@ -916,6 +920,19 @@ def go(
         )
         raise typer.Exit(1)
 
+    one_shot = message is not None or prompt_file is not None
+    if tui:
+        if live or live_mode is not None:
+            raise typer.BadParameter(
+                "Cannot combine --tui with --live or --live-mode.", param_hint="--tui"
+            )
+        if one_shot:
+            raise typer.BadParameter(
+                "Cannot combine --tui with --message or --prompt-file.", param_hint="--tui"
+            )
+    if live and no_live:
+        raise typer.BadParameter("Cannot combine --no-live with --live.", param_hint="--no-live")
+
     if herdr_worker_parent is not None:
         herdr_worker_parent = herdr_worker_parent.strip()
         if not herdr_worker_parent:
@@ -923,7 +940,7 @@ def go(
 
     validate_isolated_conflicts(
         isolated=isolated,
-        one_shot=message is not None or prompt_file is not None,
+        one_shot=one_shot,
         conflicts={
             "--no-home": no_home,
             "--shell": shell,
@@ -1061,8 +1078,9 @@ def go(
         )
 
         status = "Installed" if ensured_pack.installed else "Using installed"
-        typer.echo(f"{status} card pack: {ensured_pack.name}")
-        typer.echo(f"Launching fast-agent go with home: {effective_home}")
+        if not (quiet or one_shot):
+            typer.echo(f"{status} card pack: {ensured_pack.name}")
+            typer.echo(f"Launching fast-agent go with home: {effective_home}")
         _maybe_queue_pack_readme_notice(
             pack_name=ensured_pack.name,
             readme=pack_readme,
@@ -1094,7 +1112,8 @@ def go(
         model = _resolve_local_llamacpp_model(
             base_url=base_url,
             requested_model=model,
-            quiet=quiet,
+            quiet=quiet or one_shot,
+            allow_model_picker=not one_shot,
             explicit_profile=model_profile,
         )
         base_url = None
@@ -1105,7 +1124,7 @@ def go(
             model_api_key_env=model_api_key_env,
             requested_model=model,
             config_path=config_path,
-            quiet=quiet,
+            quiet=quiet or one_shot,
             explicit_profile=model_profile,
         )
 
@@ -1165,7 +1184,7 @@ def go(
         watch=watch,
         quiet=quiet,
         timeout_seconds=timeout,
-        live=live,
+        live=False if tui or no_live else (True if live else None),
         live_mode=live_mode,
     )
 

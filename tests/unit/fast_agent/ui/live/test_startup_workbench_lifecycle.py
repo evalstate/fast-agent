@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from fast_agent.cli.runtime.agent_setup import _early_workbench_status
+from fast_agent.config import LoggerSettings, Settings, TUISettings
 from fast_agent.config.mcp import MCPServerSettings
 from fast_agent.ui.console import console, error_console
 from fast_agent.ui.live.startup_workbench import startup_workbench
@@ -133,11 +134,16 @@ def headless(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.asyncio
 async def test_startup_workbench_handoff_lifecycle(headless: None) -> None:
+    settings = Settings(
+        tui=TUISettings(detail="calm"), logger=LoggerSettings(code_theme="ansi_dark")
+    )
     with startup_screen_scope():
         initial_stdout = sys.stdout
         loop = asyncio.get_running_loop()
         original_factory = loop.get_task_factory()
-        async with startup_workbench(default_agent="main") as wb:
+        async with startup_workbench(default_agent="main", settings=settings) as wb:
+            assert wb.app.disclosure == "calm"
+            assert wb.app.theme == "ansi-dark"
             # Textual must not change task scheduling for the agent and MCP runtime.
             assert loop.get_task_factory() is original_factory
             assert wb.stdout is initial_stdout

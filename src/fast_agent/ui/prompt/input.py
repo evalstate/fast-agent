@@ -774,7 +774,7 @@ async def _show_input_startup(
             agent_provider=agent_provider,
         )
         _sync_startup_output()
-        input_startup.show_live_tui_hint()
+        input_startup.show_legacy_tui_notice()
     if agent_provider and _startup_notices:
         _render_startup_notices(agent_name=agent_name, agent_provider=agent_provider)
     rich_print()

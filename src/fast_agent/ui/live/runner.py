@@ -528,8 +528,9 @@ async def run_live_interactive(
     session_manager: Any | None = None,
     harness_session: Any | None = None,
     live_mode: Literal["fullscreen", "scrollback"] = "fullscreen",
+    settings: Settings | None = None,
 ) -> str:
-    """Run an interactive `--live` TUI session (`workbench` or `stream`)."""
+    """Run an interactive live TUI session (fullscreen or scrollback)."""
     from fast_agent.human_input.elicitation_handler import use_live_elicitation_prompt
     from fast_agent.mcp.tasks_manager import use_interactive_task_detach
 
@@ -543,7 +544,8 @@ async def run_live_interactive(
     if unwrap_tty_stream(output) is None or os.environ.get("TERM", "").lower() == "dumb":
         raise ValueError("live interactive mode requires a non-dumb TTY stdout")
 
-    settings = get_settings()
+    if settings is None:
+        settings = get_settings()
     tui_settings = settings.tui
 
     if startup is None:
@@ -893,8 +895,8 @@ async def run_live_interactive(
                             settings=settings,
                             **controller.build_shortcut_callbacks(),
                         )
+                        app.disclosure = handoff.detail
                     handoff.handoff_turn_task = None
-                    app.disclosure = handoff.detail
 
                     wake_task = asyncio.create_task(
                         background_wake_pump(

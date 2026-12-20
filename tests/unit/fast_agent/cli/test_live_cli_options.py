@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import sys
 from typing import TYPE_CHECKING, Any
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import typer
@@ -149,7 +149,7 @@ def test_tui_settings_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) ->
     ):
         monkeypatch.delenv(env_key, raising=False)
     settings = Settings()
-    assert settings.tui.live is False
+    assert settings.tui.live is True
     assert settings.tui.live_mode == "fullscreen"
     assert settings.tui.detail == "minimal"
     assert settings.tui.reasoning == "collapse"
@@ -166,6 +166,99 @@ def test_tui_settings_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) ->
 
     fullscreen = Settings(tui={"live": True, "live_mode": "fullscreen"})
     assert fullscreen.tui.live_mode == "fullscreen"
+
+
+@pytest.mark.parametrize("command", ["go", "local"])
+def test_legacy_tui_is_visible_and_old_flag_is_hidden(command: str) -> None:
+    result = CliRunner().invoke(cli_main.app, ["--no-update-check", command, "--help"])
+
+    assert result.exit_code == 0, result.output
+    assert "--tui" in result.output
+    assert "--live" in result.output
+    assert "--no-live" not in result.output
+    assert "0.12.0" in result.output
+
+
+@pytest.mark.parametrize("command_args", [[], ["go"], ["local"]])
+def test_tui_routes_to_interactive_legacy_mode(
+    command_args: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = Mock()
+    monkeypatch.setattr("fast_agent.cli.commands.go.run_request", run)
+    monkeypatch.setattr(
+        "fast_agent.cli.commands.go._resolve_local_llamacpp_model", lambda **_: "passthrough"
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["fast-agent", "--no-update-check", *command_args, "--tui", "--no-home"]
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main.main()
+
+    assert exc_info.value.code == 0
+    request = run.call_args.args[0]
+    assert request.is_repl
+    assert request.live is False
+    assert request.live_mode is None
+
+
+@pytest.mark.parametrize(
+    ("flag", "message"),
+    [
+        (["--live"], "--live"),
+        (["--live-mode", "stream"], "--live-mode"),
+        (["--message", "hi"], "--message"),
+        (["--prompt-file", "prompt.txt"], "--prompt-file"),
+    ],
+)
+def test_tui_rejects_conflicting_options(flag: list[str], message: str) -> None:
+    result = CliRunner().invoke(
+        cli_main.app,
+        ["--no-update-check", "go", "--tui", *flag],
+        color=False,
+    )
+    assert result.exit_code == 2
+    assert "Cannot combine --tui" in result.output
+    assert message in result.output
+
+
+@pytest.mark.asyncio
+async def test_quiet_repl_explicitly_disables_live_renderer() -> None:
+    from fast_agent.cli.runtime.agent_setup import _run_interactive_with_interrupt_recovery
+
+    request = build_command_run_request(**_base_request_kwargs(quiet=True))
+    agent_app = Mock(interactive=AsyncMock())
+    await _run_interactive_with_interrupt_recovery(
+        agent_app, request, session_manager=None, harness_session=None
+    )
+    assert agent_app.interactive.call_args.kwargs["live"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("term", ["xterm-256color", "dumb"])
+async def test_explicit_live_requires_supported_tty(
+    term: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from fast_agent.cli.runtime.agent_setup import run_agent_request
+
+    monkeypatch.setenv("TERM", term)
+    # In one case stdout is redirected; in the other both streams are TTYs but TERM is dumb.
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: term == "dumb")
+    request = build_command_run_request(**_base_request_kwargs(live=True))
+    with pytest.raises(SystemExit) as exc_info:
+        await run_agent_request(request)
+
+    assert exc_info.value.code == 1
+    assert "--live requires an interactive TTY" in capsys.readouterr().err
+
+
+def test_program_resume_preserves_tui_opt_in(tmp_path: Path) -> None:
+    req = build_command_run_request(**_base_request_kwargs(live=False))
+    cmd = build_cli_resume_command(req, "sess-123", raw_argv=["fast-agent", "--tui"], cwd=tmp_path)
+
+    assert cmd is not None
+    assert cmd.argv[-4:] == ("go", "--tui", "--resume", "sess-123")
 
 
 def test_program_resume_preserves_live_flags(tmp_path: Path) -> None:
@@ -342,6 +435,8 @@ def test_resume_and_model_normalizers_skip_option_values_and_double_dash() -> No
         (["fast-agent", "--message", "--resume", "--no-home"], "--resume", None),
         (["fast-agent", "--message", "--model", "--no-home"], "--model", None),
         (["fast-agent", "--message", "--serve", "--no-home"], "--serve", None),
+        (["fast-agent", "--message", "--tui", "--no-home"], "--tui", None),
+        (["fast-agent", "--message", "--no-live", "--no-home"], "--no-live", None),
     ],
 )
 def test_cli_main_preserves_flag_like_option_values_end_to_end(

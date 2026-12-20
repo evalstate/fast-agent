@@ -309,6 +309,11 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
             action="store_true",
             help="Disable progress display, tool and message logging for cleaner output",
         )
+        parser.add_argument(
+            "--tui",
+            action="store_true",
+            help="Use the legacy interactive TUI (removed in 0.12.0)",
+        )
         parser.add_argument("--version", action="store_true", help="Show version and exit")
         parser.add_argument(
             "--transport",
@@ -450,6 +455,9 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
         return instance_settings
 
     def _apply_constructor_config_overrides(self, settings: config.Settings) -> None:
+        if getattr(self.args, "tui", False) or getattr(self.args, "quiet", False):
+            settings.tui.live = False
+
         if self._programmatic_quiet:
             settings.logger.progress_display = False
             settings.logger.show_chat = False

@@ -321,10 +321,12 @@ async def test_early_workbench_dispatch_waits_for_session_and_live_prompts(
 
     async def drive() -> None:
         async with app.run_test(size=(100, 28)) as pilot:
-            await pilot.press("a", "enter")
+            await pilot.press("f3", "a", "enter")
+            assert app.disclosure == "calm"
             assert not app.store.turns
             submitted.set()
             first = await asyncio.wait_for(sent.get(), timeout=3)
+            assert app.disclosure == "calm"
             await pilot.press("b", "enter")
             second = await asyncio.wait_for(sent.get(), timeout=3)
             assert first == ("a", "resumed", 2, True)

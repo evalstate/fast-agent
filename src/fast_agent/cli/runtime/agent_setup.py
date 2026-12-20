@@ -75,6 +75,7 @@ from .model_bootstrap import (
 from .model_bootstrap import (
     system_default_reference_is_missing as _system_default_reference_is_missing,
 )
+from .one_shot import cli_runtime_quiet, run_fanout_one_shot_payload
 from .one_shot import run_one_shot_payload as _run_one_shot_payload
 from .output_paths import (
     build_fan_out_result_paths as _build_fan_out_result_paths,
@@ -82,7 +83,7 @@ from .output_paths import (
 from .output_paths import (
     build_result_file_with_suffix as _build_result_file_with_suffix,
 )
-from .output_paths import split_requested_models as _split_requested_models
+from .output_paths import split_requested_models
 from .request_builders import resolve_default_instruction
 from .runner import consume_runner_ctrl_c_cancel
 from .session_resume import (
@@ -694,6 +695,7 @@ async def _run_one_shot_with_failed_atif(
             prompt_payload,
             request,
             structured_source,
+            agent_app=agent_app,
             harness_session=harness_session,
         )
     except BaseException as exc:
@@ -781,6 +783,20 @@ async def _export_requested_outputs(
         raise failures[0]
 
 
+async def _build_one_shot_prompt_payload(
+    agent_obj: Any, request: AgentRunRequest
+) -> str | PromptMessageExtended | list[PromptMessageExtended]:
+    if request.message is not None:
+        return await _build_cli_message_payload(agent_obj, request.message, request.attachments)
+
+    from fast_agent.mcp.prompts.prompt_load import load_prompt
+
+    assert request.prompt_file is not None
+    return await _build_cli_prompt_file_payload(
+        agent_obj, load_prompt(request.prompt_file), request.attachments
+    )
+
+
 async def _run_single_one_shot(
     agent_app: Any,
     request: AgentRunRequest,
@@ -789,19 +805,9 @@ async def _run_single_one_shot(
     session_manager: SessionManager | None,
     harness_session: HarnessSession | None,
 ) -> tuple[PromptMessageExtended, dict[str, list[PromptMessageExtended]] | None]:
-    from fast_agent.mcp.prompts.prompt_load import load_prompt
-
     agent_obj = agent_app._agent(request.target_agent_name)
     history_before = [message.model_copy(deep=True) for message in agent_obj.message_history]
-    if request.message is not None:
-        prompt_payload = await _build_cli_message_payload(
-            agent_obj, request.message, request.attachments
-        )
-    else:
-        assert request.prompt_file is not None
-        prompt_payload = await _build_cli_prompt_file_payload(
-            agent_obj, load_prompt(request.prompt_file), request.attachments
-        )
+    prompt_payload = await _build_one_shot_prompt_payload(agent_obj, request)
     response = await _run_one_shot_with_failed_atif(
         agent_app,
         agent_obj,
@@ -889,12 +895,7 @@ async def _run_cli_flow(
                         parallel=fan_out_agent_names is not None,
                     )
             elif fan_out_agent_names is not None:
-                if request.message is not None:
-                    transient_messages_by_agent = await _run_parallel_message(agent_app, request)
-                else:
-                    transient_messages_by_agent = await _run_parallel_prompt_file(
-                        agent_app, request
-                    )
+                transient_messages_by_agent = await _run_parallel_one_shot(agent_app, request)
             else:
                 one_shot_response, transient_messages_by_agent = await _run_single_one_shot(
                     agent_app,
@@ -960,7 +961,9 @@ async def _run_interactive_with_interrupt_recovery(
             live_kwargs: dict[str, Any] = {}
             if parallel:
                 live_kwargs["pretty_print_parallel"] = True
-            if request.live is not None:
+            if request.quiet:
+                live_kwargs["live"] = False
+            elif request.live is not None:
                 live_kwargs["live"] = request.live
             if request.live_mode is not None:
                 live_kwargs["live_mode"] = request.live_mode
@@ -1226,12 +1229,13 @@ def _build_fast_agent(request: AgentRunRequest):
     from fast_agent import FastAgent
     from fast_agent.constants import NONINTERACTIVE_ENVIRONMENT_INSTRUCTION
 
+    runtime_quiet = request.mode == "serve" or cli_runtime_quiet(request)
     fast = FastAgent(
         name=request.name,
         config_path=request.config_path,
         ignore_unknown_args=True,
         parse_cli_args=False,
-        quiet=request.mode == "serve" or request.quiet,
+        quiet=runtime_quiet,
         skills_directory=request.skills_directory,
         home=request.home,
         workspace=request.workspace,
@@ -1246,22 +1250,22 @@ def _build_fast_agent(request: AgentRunRequest):
         fast._settings._herdr_override = request.herdr if request.is_repl else bool(request.herdr)
         fast._settings._herdr_worker_parent = request.herdr_worker_parent
 
+    if not request.is_repl and not runtime_quiet and fast._settings.logger.show_chat:
+        # Scrollback installs its own event-bus listener. Prevent the Rich dock
+        # from painting during Core.initialize before scrollback owns stdout.
+        fast._settings.logger.progress_display = False
+
     # --resume and explicit models skip the picker. Resolve the display before
     # Core.initialize starts Rich progress, using the instance's actual config.
     screen = startup_screen.get()
     if (
         screen is not None
-        and request.mode == "interactive"
-        and request.is_repl
+        and request.repl_live_mode(fast._settings.tui) == "fullscreen"
         and sys.stdin.isatty()
         and sys.stdout.isatty()
         and os.environ.get("TERM", "").lower() != "dumb"
     ):
-        tui = fast.config["tui"]
-        live = request.live if request.live is not None else tui["live"]
-        screen.expecting_workbench = (
-            live and (request.live_mode or tui["live_mode"]) == "fullscreen"
-        )
+        screen.expecting_workbench = True
 
     if request.execution_mode in {"one_shot_message", "one_shot_prompt_file"}:
         fast.set_prompt_context({"env:noninteractive": NONINTERACTIVE_ENVIRONMENT_INSTRUCTION})
@@ -1502,13 +1506,15 @@ def _define_parallel_agent(fast: Any, fan_out_agents: list[str]) -> None:
 
 
 async def _run_parallel_target_one_shot(
+    agent_app: Any,
     agent_obj: Any,
     request: AgentRunRequest,
     prompt_payload: Any,
 ) -> dict[str, list["PromptMessageExtended"]] | None:
     history_before = [message.model_copy(deep=True) for message in agent_obj.message_history]
-    response = await agent_obj.generate(prompt_payload)
-    print(response.last_text() or "")
+    response = await _run_one_shot_payload(
+        agent_obj, prompt_payload, request, None, agent_app=agent_app
+    )
     if request.result_file and not _response_was_persisted(
         history_before,
         agent_obj.message_history,
@@ -1523,58 +1529,18 @@ async def _run_parallel_target_one_shot(
     return None
 
 
-async def _run_parallel_message(
+async def _run_parallel_one_shot(
     agent_app: Any,
     request: AgentRunRequest,
 ) -> dict[str, list["PromptMessageExtended"]] | None:
-    assert request.message is not None
     if request.target_agent_name:
         agent_obj = agent_app._agent(request.target_agent_name)
-        prompt_payload = await _build_cli_message_payload(
-            agent_obj,
-            request.message,
-            request.attachments,
-        )
-        return await _run_parallel_target_one_shot(agent_obj, request, prompt_payload)
+        prompt_payload = await _build_one_shot_prompt_payload(agent_obj, request)
+        return await _run_parallel_target_one_shot(agent_app, agent_obj, request, prompt_payload)
 
-    from fast_agent.ui.console_display import ConsoleDisplay
-
-    prompt_payload = await _build_cli_message_payload(
-        agent_app.parallel,
-        request.message,
-        request.attachments,
-    )
-    await agent_app.parallel.send(prompt_payload)
-    ConsoleDisplay(config=None).show_parallel_results(agent_app.parallel)
-    return None
-
-
-async def _run_parallel_prompt_file(
-    agent_app: Any,
-    request: AgentRunRequest,
-) -> dict[str, list["PromptMessageExtended"]] | None:
-    assert request.prompt_file is not None
-    from fast_agent.mcp.prompts.prompt_load import load_prompt
-
-    prompt = load_prompt(request.prompt_file)
-    if request.target_agent_name:
-        agent_obj = agent_app._agent(request.target_agent_name)
-        prompt_payload = await _build_cli_prompt_file_payload(
-            agent_obj,
-            prompt,
-            request.attachments,
-        )
-        return await _run_parallel_target_one_shot(agent_obj, request, prompt_payload)
-
-    from fast_agent.ui.console_display import ConsoleDisplay
-
-    prompt_payload = await _build_cli_prompt_file_payload(
-        agent_app.parallel,
-        prompt,
-        request.attachments,
-    )
-    await agent_app.parallel.generate(prompt_payload)
-    ConsoleDisplay(config=None).show_parallel_results(agent_app.parallel)
+    parallel_agent = agent_app.parallel
+    prompt_payload = await _build_one_shot_prompt_payload(parallel_agent, request)
+    await run_fanout_one_shot_payload(agent_app, parallel_agent, prompt_payload, request)
     return None
 
 
@@ -1586,7 +1552,7 @@ def _build_multi_model_cli_agent(
     assert request.model is not None
     fan_out_agents = _define_model_fanout_agents(
         fast,
-        _split_requested_models(request.model),
+        split_requested_models(request.model),
         request,
         instruction,
     )
@@ -1672,7 +1638,7 @@ async def _run_initialized_agent_request(
         if not model and not request.agent_cards:
             model = fast.config.get("default_model")
         async with startup_workbench(
-            default_agent=fast.args.agent, status=status, model=model
+            default_agent=fast.args.agent, status=status, model=model, settings=fast._settings
         ) as startup:
             # The agent imports the MCP SDK even without configured servers. Keep
             # cold imports off the input loop, but create clients in the owning task.

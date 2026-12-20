@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING, Any, Literal
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from fast_agent.config import MCPServerSettings
+    from fast_agent.config import MCPServerSettings, TUISettings
+    from fast_agent.config.logging import LiveUIMode
     from fast_agent.llm.request_params import StructuredToolPolicy
     from fast_agent.trace.propagation import TraceContext
 
@@ -223,6 +224,14 @@ class AgentRunRequest:
     @property
     def is_repl(self) -> bool:
         return self.execution_mode == "repl"
+
+    def repl_live_mode(self, tui: TUISettings) -> LiveUIMode | None:
+        """Choose the configured REPL layout before checking terminal capabilities."""
+        if self.mode != "interactive" or not self.is_repl or self.quiet:
+            return None
+        if not (tui.live if self.live is None else self.live):
+            return None
+        return self.live_mode or tui.live_mode
 
     def to_agent_setup_kwargs(self) -> dict[str, Any]:
         """Convert to the legacy kwargs shape used by `_run_agent` wrappers."""

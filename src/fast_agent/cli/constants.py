@@ -189,6 +189,7 @@ GO_SPECIFIC_OPTIONS = {
     "--live",
     "--no-live",
     "--live-mode",
+    "--tui",
 }
 
 _OPTIONS_WITHOUT_VALUES = frozenset(
@@ -214,6 +215,7 @@ _OPTIONS_WITHOUT_VALUES = frozenset(
         "--ptc-search",
         "--live",
         "--no-live",
+        "--tui",
         "-x",
     }
 )

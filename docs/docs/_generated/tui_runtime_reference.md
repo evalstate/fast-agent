@@ -43,4 +43,6 @@
 | `shell_execution.process_poll_max_wait_seconds` | `SHELL_EXECUTION__PROCESS_POLL_MAX_WAIT_SECONDS` | `int` | `260` | Maximum managed-process wait. |
 | `shell_execution.foreground_auto_await_max_seconds` | `SHELL_EXECUTION__FOREGROUND_AUTO_AWAIT_MAX_SECONDS` | `int` | `30` | Maximum total foreground runtime before returning a live process. |
 | `shell_execution.managed_process_poll_history_folding` | `SHELL_EXECUTION__MANAGED_PROCESS_POLL_HISTORY_FOLDING` | `Literal['auto', 'on', 'off']` | `auto` | Fold repetitive quiet managed-process polling. |
+| `tui.live_mode` | `TUI__LIVE_MODE` | `LiveUIMode` | `fullscreen` | Starting Live view for interactive sessions: alternate screen or native scrollback. |
+| `tui.detail` | `TUI__DETAIL` | `LiveDetailLevel` | `minimal` | Default progressive disclosure level in live mode ('minimal', 'calm', or 'detail'). |
 | `tui.completion_menu_reserved_lines` | `TUI__COMPLETION_MENU_RESERVED_LINES` | `int` | `6` | Prompt-toolkit lines reserved below the input for completion menus. |
