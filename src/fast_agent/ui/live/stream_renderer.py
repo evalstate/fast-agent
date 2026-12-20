@@ -201,6 +201,7 @@ class PrimaryStreamRenderer:
         glyph_mode: GlyphMode = "auto",
         no_color: bool | None = None,
         disclosure: DisclosureLevel = "minimal",
+        interactive: bool = True,
     ) -> None:
         # Rich's stdout proxy treats ANSI frame bytes as printable console output.
         self._stream = unwrap_tty_stream(stream) or stream
@@ -210,6 +211,7 @@ class PrimaryStreamRenderer:
         self._glyphs: GlyphSet = resolve_glyph_set(glyph_mode)
         self._no_color: bool = no_color_enabled() if no_color is None else no_color
         self._disclosure: DisclosureLevel = disclosure
+        self._interactive = interactive
 
         # Mutable tail geometry tracking (1 logical tail line == 1 physical row under ?7l)
         self._tail_line_count: int = 0
@@ -379,9 +381,9 @@ class PrimaryStreamRenderer:
             lines_img: list[str] = []
             if self._needs_gap():
                 lines_img.append("")
-            rendered_img = self._render_image_scrollback_lines(item)
-            if rendered_img:
-                lines_img.extend(rendered_img)
+            # Graphics capability probes may read stdin. An output-only host cannot probe.
+            if self._interactive:
+                lines_img.extend(self._render_image_scrollback_lines(item))
             parts = render_item_parts(
                 item,
                 cols=self._last_cols,
@@ -1248,6 +1250,7 @@ class PrimaryStreamRenderer:
             glyphs=self._glyphs,
             no_color=self._no_color,
             active_elicitation=store.active_elicitation,
+            show_interrupt_hint=self._interactive,
         )
         if ribbon is None:
             if self._status_toast and not self._last_status_lines:

@@ -397,6 +397,7 @@ def render_phase_ribbon(
     glyphs: GlyphSet | None = None,
     no_color: bool | None = None,
     active_elicitation: ElicitationSheetRequest | None = None,
+    show_interrupt_hint: bool = True,
 ) -> Text | None:
     """Render the active phase line framed by vertical spinner bars + elapsed time, or ``None`` when idle."""
     is_no_color = no_color_enabled() if no_color is None else no_color
@@ -433,10 +434,11 @@ def render_phase_ribbon(
     elapsed_str = _fmt_live_seconds(max(0.0, time.monotonic() - started))
 
     right = Text()
-    if safe_cols >= 76:
-        right.append("esc to interrupt", style=muted)
-    elif safe_cols >= 56:
-        right.append("esc to stop", style=muted)
+    if show_interrupt_hint:
+        if safe_cols >= 76:
+            right.append("esc to interrupt", style=muted)
+        elif safe_cols >= 56:
+            right.append("esc to stop", style=muted)
     right_len = cell_len(right.plain)
 
     line = Text()
