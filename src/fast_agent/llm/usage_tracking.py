@@ -33,6 +33,8 @@ if TYPE_CHECKING:
     from openai.types.completion_usage import CompletionUsage
     from openai.types.responses.response_usage import ResponseUsage
 
+    from fast_agent.llm.provider.request_images import ImageFitReport
+
 
 TokenCount = Annotated[int, Field(ge=0)]
 CostUsd = Annotated[float, Field(ge=0)]
@@ -748,9 +750,14 @@ class RequestUsage:
     failure: BaseException | None = None
     partial: bool = False
 
+    input_images: dict[str, int] | None = None
+    image_fit: "ImageFitReport | None" = None
+
     def begin_attempt(self, *, dispatch: bool = True) -> None:
         """One identity across all snapshots and the terminal ATIF step."""
         self.attempt += 1
+        self.input_images = None
+        self.image_fit = None
         self.response_id = f"{self.request_id}:{self.attempt}"
         self.failure = None
         self.pending = None

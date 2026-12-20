@@ -17,6 +17,7 @@ from fast_agent.constants import (
 )
 from fast_agent.core.exceptions import ModelConfigError, ProviderKeyError
 from fast_agent.llm.provider import stream_capture
+from fast_agent.llm.provider.image_observations import responses_image_rewrites
 from fast_agent.llm.provider.openai.responses import ResponsesLLM
 from fast_agent.llm.provider.openai.responses_websocket import (
     ManagedWebSocketConnection,
@@ -232,9 +233,12 @@ class XAIResponsesLLM(ResponsesLLM):
         model = request_params.model or self.default_request_params.model or DEFAULT_XAI_MODEL
         capture = stream_capture.stream_capture_filename(self.chat_turn(), label="compact_")
         async with self._responses_client() as client:
-            input_items = await self._normalize_request_files(
-                client, self._convert_to_provider_format(messages), display_model=model
+            original = self._convert_to_provider_format(messages)
+            input_items, _ = await self._normalize_request_files(
+                client, original, display_model=model
             )
+            if report := responses_image_rewrites(original, input_items):
+                self._record_image_fit(report, wire_format="responses", trigger="compaction")
             stream_capture.save_stream_request(
                 capture, {"model": model, "input": input_items}, logger_name=__name__
             )

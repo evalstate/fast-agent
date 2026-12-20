@@ -374,18 +374,21 @@ class CopilotChatCompletionsLLM(broker.CopilotProviderMixin, OpenAILLM):
             fitted_request
         )
         agent_initiated = preserve_agent_initiator or self.verb == ProgressAction.WARMING_CACHE
-        pre_policy_arguments = dict(recovered_request.arguments)
-        recovered_request.arguments = apply_policy(
-            recovered_request.arguments,
-            spec,
-            endpoint.headers,
-            agent_initiated=agent_initiated,
+        pre_policy_arguments = recovered_request.arguments
+        current_request = replace(
+            recovered_request,
+            arguments=apply_policy(
+                dict(pre_policy_arguments),
+                spec,
+                endpoint.headers,
+                agent_initiated=agent_initiated,
+            ),
         )
         from openai import APIStatusError
 
         state = self._copilot_recovery_state.get()
-        current_request = recovered_request
         retried_413 = False
+        self._record_image_fit(image_report, wire_format="chat_completions")
         while True:
             try:
                 return await super()._run_openai_completion_request(current_request)
@@ -398,9 +401,8 @@ class CopilotChatCompletionsLLM(broker.CopilotProviderMixin, OpenAILLM):
                     self._413_retry_budget(sent),
                     update_watermark=False,
                 )
-                if not retry_report.changed:
+                if not retry_report.changed or retry_report.request_bytes_after >= sent:
                     raise
-                self._image_fitter.record_extra_evictions(retry_report.omitted)
                 current_request = replace(
                     recovered_request,
                     arguments=apply_policy(
@@ -410,7 +412,7 @@ class CopilotChatCompletionsLLM(broker.CopilotProviderMixin, OpenAILLM):
                         agent_initiated=agent_initiated,
                     ),
                 )
-                self._record_provider_retry(error)
+                self._image_fitter.record_retry(retry_report)
                 retried_413 = True
                 self.logger.warning(
                     "Copilot rejected the Chat Completions request as too large (413); "
@@ -418,9 +420,16 @@ class CopilotChatCompletionsLLM(broker.CopilotProviderMixin, OpenAILLM):
                     data={
                         "model": request.model_name,
                         "request_bytes": sent,
-                        "retry_request_bytes": request_bytes(retry_args),
+                        "retry_request_bytes": retry_report.request_bytes_after,
                         "omitted": retry_report.omitted,
                     },
+                )
+                self._record_provider_retry(error)
+                self._record_image_fit(
+                    retry_report,
+                    wire_format="chat_completions",
+                    trigger="http_413",
+                    previous=image_report,
                 )
             except EmptyStreamError:
                 if state is not None:

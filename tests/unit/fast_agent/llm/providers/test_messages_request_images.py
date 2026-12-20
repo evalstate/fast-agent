@@ -14,11 +14,13 @@ import pytest
 from anthropic import AsyncAnthropic
 from PIL import Image
 
+from fast_agent import trace
 from fast_agent.context import Context
 from fast_agent.llm.provider.anthropic.llm_anthropic import AnthropicLLM
 from fast_agent.llm.provider.copilot import broker, images
 from fast_agent.llm.provider.copilot.broker import CopilotEndpoint
 from fast_agent.llm.provider.copilot.messages import CopilotMessagesLLM
+from fast_agent.llm.provider.image_observations import finish_image_uploads
 from fast_agent.llm.provider.request_images import (
     IMAGE_OMITTED_PLACEHOLDER,
     ImageBudget,
@@ -550,8 +552,10 @@ def test_fitter_cache_is_bounded_and_gpt6_astra_caps_total_images() -> None:
 
 
 @pytest.mark.asyncio
-async def test_copilot_messages_413_resend_claims_freed_url_slots(
+@pytest.mark.parametrize("upload_failures", [0, 1, 2])
+async def test_copilot_messages_413_rechecks_actual_uploads(
     monkeypatch: pytest.MonkeyPatch,
+    upload_failures: int,
 ) -> None:
     endpoint = CopilotEndpoint(
         model_id="claude-fable-5.2",
@@ -566,8 +570,9 @@ async def test_copilot_messages_413_resend_claims_freed_url_slots(
             return endpoint
 
     monkeypatch.setattr(broker, "get_copilot_broker", lambda _ctx: _Broker())
-    monkeypatch.setattr(images, "MAX_MESSAGES_URL_IMAGES", 1)
-    monkeypatch.setattr("fast_agent.llm.provider.copilot.messages.MAX_MESSAGES_URL_IMAGES", 1)
+    slots = 2 if upload_failures else 1
+    monkeypatch.setattr(images, "MAX_MESSAGES_URL_IMAGES", slots)
+    monkeypatch.setattr("fast_agent.llm.provider.copilot.messages.MAX_MESSAGES_URL_IMAGES", slots)
 
     uploaded_count = 0
     original_http_client = httpx.AsyncClient
@@ -575,6 +580,8 @@ async def test_copilot_messages_413_resend_claims_freed_url_slots(
     def upload_handler(_request: httpx.Request) -> httpx.Response:
         nonlocal uploaded_count
         uploaded_count += 1
+        if uploaded_count <= upload_failures:
+            return httpx.Response(503, text="Unavailable")
         return httpx.Response(201, json={"url": f"https://attachment.example/u-{uploaded_count}"})
 
     monkeypatch.setattr(
@@ -613,7 +620,11 @@ async def test_copilot_messages_413_resend_claims_freed_url_slots(
         "role": "user",
         "content": [
             _messages_image(_png_bytes(600, 600, noisy=True)),
-            _messages_image(_png_bytes(600, 600, noisy=True)),
+            _messages_image(
+                _png_bytes(
+                    96 if upload_failures else 600, 96 if upload_failures else 600, noisy=True
+                )
+            ),
         ],
     }
     res = await llm._anthropic_completion(
@@ -621,11 +632,27 @@ async def test_copilot_messages_413_resend_claims_freed_url_slots(
     )
     assert res.stop_reason == LlmStopReason.END_TURN
     assert len(sent_bodies) == 2
-    # Attempt 1 had 1 URL + 1 inline; 413 omitted image 0, freeing the single URL slot for image 1.
-    retry_content = sent_bodies[1]["messages"][-1]["content"]
-    assert retry_content[0]["type"] == "text"
-    assert retry_content[1]["type"] == "image"
-    assert retry_content[1]["source"]["type"] == "url"
+    assert request_bytes(sent_bodies[1]) < request_bytes(sent_bodies[0])
+    first = sent_bodies[0]["messages"][-1]["content"]
+    retry = sent_bodies[1]["messages"][-1]["content"]
+    if not upload_failures:
+        # Omitting the older URL frees a slot for the inline image.
+        assert [b["source"]["type"] for b in first] == ["url", "base64"]
+        assert retry[0]["type"] == "text"
+        assert retry[1]["source"]["type"] == "url"
+    else:
+        assert [b["source"]["type"] for b in first] == ["base64", "base64"]
+        if upload_failures == 1:
+            assert [b["source"]["type"] for b in retry] == ["url", "url"]
+        else:
+            assert retry[0]["type"] == "text"
+            assert retry[1]["source"]["type"] == "base64"
+            # An upload outage must not evict the older image on the next turn.
+            await llm._anthropic_completion(
+                msg, RequestParams(model="claude-fable-5.2", max_tokens=64)
+            )
+            recovered = sent_bodies[2]["messages"][-1]["content"]
+            assert [b["source"]["type"] for b in recovered] == ["url", "url"]
 
 
 def test_combined_url_cap_and_byte_budget_eviction_keeps_watermark_aligned() -> None:
@@ -704,7 +731,7 @@ async def test_copilot_responses_handles_omit_in_extra_body_and_codex_inlines_fi
         model="gpt-6-astra",
         metadata={"extra_body": {"temperature": openai.omit}},
     )
-    normalized = await copilot_llm._normalize_request_files(
+    normalized, report = await copilot_llm._normalize_request_files(
         copilot_llm._responses_client(),
         [
             {
@@ -717,6 +744,7 @@ async def test_copilot_responses_handles_omit_in_extra_body_and_codex_inlines_fi
         request_params=params_with_omit,
     )
     assert normalized[0]["content"][0]["image_url"] == "https://attachment.example/ok"
+    assert report.request_bytes_after == request_bytes({"input": normalized})
 
     # CodexResponsesLLM inlines even extensionless file:// input_image URLs (no /files API)
     # by sniffing image bytes rather than emitting application/octet-stream, and fits oversized PNGs.
@@ -737,16 +765,61 @@ async def test_copilot_responses_handles_omit_in_extra_body_and_codex_inlines_fi
         }
     ]
     codex_snapshot = deepcopy(codex_input)
-    codex_out = await codex_llm._normalize_request_files(
+    codex_out, codex_report = await codex_llm._normalize_request_files(
         cast("AsyncOpenAI", _NoFilesClient()),
         codex_input,
         display_model="gpt-6.2-sol",
         request_params=RequestParams(model="gpt-6.2-sol"),
     )
     assert codex_input == codex_snapshot
+    assert codex_report is not None and codex_report.resized == 1
     out_part = codex_out[0]["content"][0]
     assert out_part["detail"] == "high"
     assert out_part["image_url"].startswith("data:image/jpeg;base64,")
     raw_out = base64.b64decode(out_part["image_url"].split(",", 1)[1])
     with Image.open(io.BytesIO(raw_out)) as opened:
         assert max(opened.size) == 2048
+
+
+def test_partial_upload_fallback_tracks_original_slots(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(trace, "enabled", lambda: True)
+    fitter = MessagesRequestImageFitter()
+    budget = ImageBudget(
+        max_dimension=64,
+        reencode_min_bytes=None,
+        max_request_bytes=2000,
+        max_images=2,
+        url_image_slots=2,
+    )
+    content = [_messages_image(_png_bytes(96, 96, noisy=True)) for _ in range(3)]
+    payload, report = fitter.fit({"messages": [{"role": "user", "content": content}]}, budget)
+    # Only the first of two surviving images uploads successfully.
+    payload["messages"][0]["content"][1]["source"] = {
+        "type": "url",
+        "url": "https://private.example/image?token=SECRET",
+    }
+    final, report = finish_image_uploads(payload, report, fitter, budget, "messages")
+    assert [b["type"] for b in final["messages"][0]["content"]] == ["text", "image", "text"]
+    assert report.request_bytes_after == request_bytes(final) <= 2000
+    assert report.upload_fallback and report.over_budget is False
+    assert report.omitted == 2 and report.resized == 1
+    assert report.dimensions == ["96x96->64x64"]
+    assert [d["action"] for d in report.decisions] == ["omitted", "resized", "omitted"]
+    assert report.decisions[1]["delivery"] == "url"
+    assert "output_sha256" not in report.decisions[2]
+    assert "SECRET" not in json.dumps(report.decisions)
+
+
+def test_actual_upload_size_supersedes_conservative_url_estimate() -> None:
+    fitter = MessagesRequestImageFitter()
+    budget = ImageBudget(
+        max_dimension=None, reencode_min_bytes=None, max_request_bytes=160, url_image_slots=1
+    )
+    image = _messages_image(_png_bytes(32, 32, noisy=True))
+    payload, report = fitter.fit({"messages": [{"role": "user", "content": [image]}]}, budget)
+    assert report.over_budget is True
+    payload["messages"][0]["content"][0]["source"] = {"type": "url", "url": "https://example.org/i"}
+    final, report = finish_image_uploads(payload, report, fitter, budget, "messages")
+    assert request_bytes(final) <= 160
+    assert report.over_budget is False
+    assert not report.upload_fallback

@@ -1299,6 +1299,14 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         full_history.extend(sanitized_messages)
         full_history = self._merge_trailing_tool_result_turn(full_history)
 
+        if summary is not None:
+            run_trace.note(
+                "model.input_transform",
+                stage="capability",
+                reason="unsupported_content",
+                removed_counts=summary.counts,
+            )
+
         return _CallContext(
             full_history=full_history,
             call_params=call_params,

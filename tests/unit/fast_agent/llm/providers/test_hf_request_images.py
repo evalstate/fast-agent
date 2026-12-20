@@ -7,6 +7,7 @@ import random
 from collections.abc import Callable
 from io import BytesIO
 from typing import Any
+from unittest.mock import ANY, Mock, call
 
 import httpx2
 import pytest
@@ -222,16 +223,66 @@ def _fake_router(
 async def test_413_with_images_is_recovered_by_one_smaller_resend(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The budget is off, so only the router (a 2 MB limit here) can reject the request.
-    llm = _llm(_UNLIMITED)
+    # Normalize on the first attempt, but only evict on the retry.
+    llm = _llm(HuggingFaceSettings(image_reencode_min_bytes=1, max_request_bytes=None))
+    request = _request(llm, _image((220, 220)), _image((220, 220), seed=1), _image((160, 160)))
+    events = Mock()
+    monkeypatch.setattr(llm, "_record_image_fit", events.fit)
+    monkeypatch.setattr(llm, "_record_provider_retry", events.retry)
     sent: list[dict[str, Any]] = []
-    monkeypatch.setattr(OpenAILLM, "_run_openai_completion_request", _fake_router(2_000_000, sent))
-    request = _request(llm, *[_image((600, 600), seed=i) for i in range(3)])
+
+    async def run(self: OpenAILLM, request: _OpenAICompletionRequest) -> _OpenAICompletionResponse:
+        events.dispatch()
+        sent.append(request.arguments)
+        if len(sent) == 1:
+            raise _too_large()
+        return _OpenAICompletionResponse(response=None, streamed_reasoning=[])
+
+    monkeypatch.setattr(OpenAILLM, "_run_openai_completion_request", run)
+
     await llm._run_openai_completion_request(request)
+
     assert len(sent) == 2
+    originals = _image_urls(sent[0])
+    assert all(url.startswith("data:image/jpeg;base64,") for url in originals)
     assert request_bytes(sent[1]) <= request_bytes(sent[0]) // 2
-    assert _placeholders(sent[1]) > 0
-    assert _image_urls(sent[1]), "the newest image is kept"
+    assert _placeholders(sent[1]) == 2
+    assert _image_urls(sent[1]) == originals[-1:]
+    first_report = events.fit.call_args_list[0].args[0]
+    assert events.mock_calls == [
+        call.fit(ANY, wire_format="chat_completions"),
+        call.dispatch(),
+        call.retry(ANY),
+        call.fit(ANY, wire_format="chat_completions", trigger="http_413", previous=first_report),
+        call.dispatch(),
+    ]
+
+    await llm._run_openai_completion_request(request)
+    assert _image_urls(sent[-1]) == originals[-1:]
+
+    llm.clear()
+    await llm._run_openai_completion_request(request)
+    assert _image_urls(sent[-1]) == originals
+
+
+@pytest.mark.asyncio
+async def test_413_does_not_resend_when_omission_cannot_shrink_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm = _llm(_UNLIMITED)
+    request = _request(llm, _image((1, 1), noisy=False))
+    sent: list[dict[str, Any]] = []
+    monkeypatch.setattr(OpenAILLM, "_run_openai_completion_request", _fake_router(10, sent))
+
+    with pytest.raises(APIStatusError) as caught:
+        await llm._run_openai_completion_request(request)
+
+    assert caught.value.status_code == 413
+    assert sent == [request.arguments]
+
+    monkeypatch.setattr(OpenAILLM, "_run_openai_completion_request", _fake_router(10_000, sent))
+    await llm._run_openai_completion_request(request)
+    assert sent == [request.arguments, request.arguments]
 
 
 @pytest.mark.asyncio

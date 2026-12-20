@@ -187,7 +187,7 @@ describe, under `extensions["ai.fast-agent"]`:
 | --- | --- |
 | Session | `run_id`, `root_run_id`, `parent_run_id`, `capture_duration_ms` |
 | Session and trajectory | `provider_usage_complete`, `token_totals` for incomplete accounting |
-| Agent step | `usage_status`, `in_progress`, `receipt` (stream snapshot), `stop_reason`, `phase`, `empty_response`, `error_content_omitted`, `order_inferred`, `stream_events_received`, `timeout_seconds`, `request_duration_ms` |
+| Agent step | `usage_status`, `input_images`, `in_progress`, `receipt` (stream snapshot), `stop_reason`, `phase`, `empty_response`, `error_content_omitted`, `order_inferred`, `stream_events_received`, `timeout_seconds`, `request_duration_ms` |
 | Step metrics | `timing_scope`, `time_to_response_ms` (first non-reasoning activity), `usage_schema`, `upstream_provider`, `requested_service_tier`, `service_tier`, `tool_use_prompt_tokens`, `observed_cost_usd_lower_bound`, `excluded_subsets` (inconsistent cache or reasoning counts) |
 | Action | `provider_call_id` links the native, unique action ID to the original call |
 | Step compaction | `strategy`, `template_messages`, `compacted_messages`, `retained_prompt_index`, `retained_prompt_messages`, `tail_messages`, `tokens_after_estimate` |
@@ -200,7 +200,7 @@ ATIF totals.
 
 | What happened | Built-in kinds |
 | --- | --- |
-| Request, replay or resumed turn | `model.request`, `model.replay`, `turn.resumed` |
+| Request, replay or resumed turn | `model.request`, `model.input_transform`, `model.replay`, `turn.resumed` |
 | Rejection, interruption, nested or undeclared execution | `action.rejected`, `action.interrupted`, `action.dispatched`, `action.received`, `action.child` |
 | Tool loop, transformed observations and generated final messages | `interrupted_tool_repair`, `tool_loop_error`, `tool_observation`, `tool_media`, `structured_finalization`, `synthetic_final` |
 | herdr workers | `hc.launch`, `hc.worker`, `hc.message` |
@@ -212,6 +212,33 @@ ATIF totals.
 For example, `action.received` can carry a nested tool result that belongs to
 an outer tool call. It is not another model turn. Native tool calls normally
 use ATIF `actions` and `output`, not these extension records.
+
+## Check what happened to an image
+
+A tool returning an image does not guarantee that the model received it.
+In a native capture, `tool_media` describes media staged for a later model
+call. Look for `model.input_transform` records to follow request preparation:
+
+- `stage: tool_result` describes a text preview or file page, with byte counts.
+- `stage: capability` counts content removed for an unsupported input type.
+- `stage: provider` describes image preparation on instrumented routes. Match
+  `response_id` to `step.metrics.response_id` for that attempt. A 413 retry
+  has the same `request_id` but a new `response_id` and its own decisions.
+
+Provider decisions follow image occurrences in input order. `images_after`
+counts retained images; `wire_images` can be smaller when a stateful WebSocket
+sends only the new suffix. `fit_bytes_before` and `fit_bytes_after`, when
+present, measure the part of the request being fitted, not necessarily the
+full HTTP body. The agent step's `input_images` extension summarizes the
+attempt. These records describe preparation, not provider acceptance. Missing
+records do not prove that no transformation took place.
+
+Request-only changes leave the original trace content intact. When the recorder
+itself omits media, it marks `modified_fields` on the owning `content` or
+`output` array, as required by [ATIF v2 field modifications](https://github.com/harbor-framework/atif/blob/python-v2.0.0/spec/v2.0/SPEC.md#field-modifications).
+The new observations use metadata such as byte counts and SHA-256 digests,
+not image bytes or signed URLs. The original trace can still contain sensitive
+content, including inline images.
 
 ## Record from Python
 

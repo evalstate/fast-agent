@@ -127,6 +127,7 @@ _RETRYABLE_CLIENT_ERROR_STATUSES = frozenset({408, 409, 429})
 # Forward reference for type annotations
 if TYPE_CHECKING:
     from fast_agent.context import Context
+    from fast_agent.llm.provider.request_images import ImageFitReport, WireImageFormat
     from fast_agent.llm.resolved_model import ResolvedModelSpec
     from fast_agent.llm.usage_tracking import RequestUsage
 
@@ -1341,6 +1342,61 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             self._record_inference(request, Prompt.assistant("", stop_reason=LlmStopReason.ERROR))
         return request
 
+    def _record_image_fit(
+        self,
+        report: "ImageFitReport",
+        *,
+        wire_format: "WireImageFormat",
+        trigger: str = "budget",
+        previous: "ImageFitReport | None" = None,
+        transmitted_images: int | None = None,
+    ) -> None:
+        """Record preparation for the current attempt, not proof of provider acceptance."""
+        if not trace.enabled() or not report.images:
+            return
+        request = self.usage_accumulator.current_request()
+        if request is None or request.response_id is None:
+            return
+
+        if previous is not None:
+            from fast_agent.llm.provider.image_observations import combine_image_fits
+
+            if previous.images - previous.omitted != report.images:
+                return  # Cannot correlate slots across this retry.
+            report = combine_image_fits(previous, report)
+        summary = {
+            "before": report.images,
+            "after": report.images - report.omitted,
+            "omitted": report.omitted,
+            "resized": report.resized,
+            "reencoded": report.reencoded,
+            "uploaded": sum(d.get("delivery") == "url" for d in report.decisions),
+        }
+        if transmitted_images is not None:
+            # A stateful websocket may send only the suffix of the fitted input.
+            summary["wire"] = transmitted_images
+        request.input_images = summary
+        request.image_fit = report
+        trace.note(
+            "model.input_transform",
+            stage="provider",
+            request_id=request.request_id,
+            attempt=request.attempt,
+            response_id=request.response_id,
+            trigger="upload_fallback"
+            if report.upload_fallback and trigger == "budget"
+            else trigger,
+            upload_fallback=report.upload_fallback,
+            wire_format=wire_format,
+            images_before=summary["before"],
+            images_after=summary["after"],
+            wire_images=summary.get("wire", summary["after"]),
+            fit_bytes_before=report.request_bytes_before or None,
+            fit_bytes_after=report.request_bytes_after or None,
+            over_budget=report.over_budget,
+            decisions=report.decisions,
+        )
+
     def _record_provider_retry(self, error: BaseException | None = None) -> None:
         """A provider-local replacement (e.g. a stream falling back to nonstreaming)."""
         if request := self._close_failed_attempt(error):
@@ -1389,6 +1445,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                 response_id=response_id,
                 start_time=start_time,
                 end_time=request.receipt_times[i],
+                input_images=request.input_images if i == 0 else None,
                 usage=turn,
             )
             # Extra usage records have no separately observed dispatch time.
@@ -1402,6 +1459,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             attempt_timing=attempt_timing,
             request_duration_ms=request_duration_ms,
             failure=request.failure,
+            input_images=request.input_images if len(turns) - start <= 1 else None,
             usage=turns[-1] if start < len(turns) else request.pending,
             partial=request.partial,
         )

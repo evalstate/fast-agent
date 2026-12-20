@@ -7,6 +7,8 @@ this boundary. In particular, replay channels are not a source of content.
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import math
 import re
 from typing import TYPE_CHECKING, Any
@@ -15,6 +17,7 @@ from mcp_types import (
     AudioContent,
     EmbeddedResource,
     ImageContent,
+    ResourceLink,
     TextContent,
     TextResourceContents,
 )
@@ -62,6 +65,45 @@ _SECRET_KEY = re.compile(
     re.IGNORECASE,
 )
 
+_MIME_TYPE = re.compile(
+    r"(?:application|audio|font|haptics|image|message|model|multipart|text|video)"
+    r"/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def media_observation(block: object) -> dict[str, object] | None:
+    """Describe a media occurrence without serializing its URI, name, or contents."""
+    if isinstance(block, ResourceLink):
+        fields: dict[str, object] = {"source_kind": "url"}
+        mime = block.mime_type
+        if block.size is not None and block.size >= 0:
+            fields["size_bytes"] = block.size
+    else:
+        fields = {"source_kind": "inline"}
+        try:
+            if isinstance(block, (ImageContent, AudioContent)):
+                mime = block.mime_type
+                raw = base64.b64decode(block.data, validate=True)
+            elif isinstance(block, EmbeddedResource):
+                resource = block.resource
+                if isinstance(resource, TextResourceContents):
+                    mime = resource.mime_type or "text/plain"
+                    raw = resource.text.encode()
+                else:
+                    mime = resource.mime_type or "application/octet-stream"
+                    raw = base64.b64decode(resource.blob, validate=True)
+            else:
+                return None
+        except ValueError:
+            # Malformed media is still an occurrence, but has no decoded digest or size.
+            pass
+        else:
+            fields.update(sha256=hashlib.sha256(raw).hexdigest(), size_bytes=len(raw))
+    if mime and _MIME_TYPE.fullmatch(mime):
+        fields["mime_type"] = mime
+    return fields
+
 
 def _extensions(**fields: object) -> dict[str, Any]:
     return {"ai.fast-agent": {"version": 1, **compact_dict(fields)}}
@@ -84,7 +126,12 @@ def tool_json(value: object) -> object:
 
 def content_parts(blocks: Iterable[object]) -> list[dict[str, Any]]:
     """Preserve MCP block order without forwarding metadata or resource URLs."""
+    return _project_content(blocks)[0]
+
+
+def _project_content(blocks: Iterable[object]) -> tuple[list[dict[str, Any]], int]:
     parts: list[dict[str, Any]] = []
+    omitted = 0
     for block in blocks:
         if isinstance(block, TextContent):
             parts.append({"type": "text", "text": block.text})
@@ -97,6 +144,8 @@ def content_parts(blocks: Iterable[object]) -> list[dict[str, Any]]:
                         "source": {"media_type": mime, "uri": base64_data_url(mime, block.data)},
                     }
                 )
+            else:
+                omitted += 1
         elif isinstance(block, EmbeddedResource):
             resource = block.resource
             if isinstance(resource, TextResourceContents):
@@ -109,14 +158,25 @@ def content_parts(blocks: Iterable[object]) -> list[dict[str, Any]]:
                         "source": {"media_type": mime, "uri": base64_data_url(mime, resource.blob)},
                     }
                 )
-    return parts
+        elif isinstance(block, ResourceLink):
+            omitted += 1
+    return parts, omitted
+
+
+def _omissions(key: str, count: int | None = None) -> dict[str, Any]:
+    redaction = compact_dict({"strategy": "omitted", "reason": "policy", "count": count})
+    return {key: {"redactions": [redaction]}}
 
 
 def user_step(message: PromptMessageExtended | str) -> dict[str, Any]:
     """A newly delivered user input, never history, tool results or channels."""
     if isinstance(message, str):
         return {"source": "user", "content": [{"type": "text", "text": message}]}
-    return {"source": "user", "content": content_parts(message.content)}
+    parts, omitted = _project_content(message.content)
+    step: dict[str, Any] = {"source": "user", "content": parts}
+    if omitted:
+        step["modified_fields"] = _omissions("content", omitted)
+    return step
 
 
 def action_result(result: CallToolResult, *, include_tool_errors: bool = False) -> dict[str, Any]:
@@ -126,12 +186,10 @@ def action_result(result: CallToolResult, *, include_tool_errors: bool = False) 
         patch["error"] = {"code": "tool_error"}
         if not include_tool_errors:
             if result.content or result.structured_content is not None:
-                patch["modified_fields"] = {
-                    "output": {"redactions": [{"strategy": "omitted", "reason": "policy"}]}
-                }
+                patch["modified_fields"] = _omissions("output")
             return patch
 
-    output = content_parts(result.content)
+    output, omitted = _project_content(result.content)
     if result.structured_content is not None:
         data = tool_json(result.structured_content)
         if data is not None:
@@ -139,6 +197,8 @@ def action_result(result: CallToolResult, *, include_tool_errors: bool = False) 
                 {"type": "data", "data": data if isinstance(data, dict) else {"value": data}}
             )
     patch["output"] = output
+    if omitted:
+        patch["modified_fields"] = _omissions("output", omitted)
     return patch
 
 
@@ -298,9 +358,13 @@ def agent_step(
         error_code = "cancelled"
     elif failure is not None:
         reason = LlmStopReason.ERROR
-        error_code = "provider_error"
+        error_code = (
+            "request_too_large"
+            if getattr(failure, "status_code", None) == 413
+            else "provider_error"
+        )
     thoughts = [] if failed else channel_texts(message, REASONING)
-    parts = [] if failed else content_parts(message.content)
+    parts, omitted = ([], 0) if failed else _project_content(message.content)
     content: list[dict[str, Any]] = []
     for text in thoughts:
         reasoning: dict[str, Any] = {"text": text}
@@ -335,6 +399,7 @@ def agent_step(
             "source": "agent",
             "model": model_info or None,
             "content": content,
+            "modified_fields": _omissions("content", omitted) if omitted else None,
             "actions": actions or None,
             "metrics": metrics or None,
             "stop_reason": stop,

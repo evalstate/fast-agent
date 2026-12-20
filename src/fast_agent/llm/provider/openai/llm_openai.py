@@ -1557,7 +1557,13 @@ class OpenAILLM(
                     timeout_seconds=timeout,
                 )
                 raise
+            usage = self.usage_accumulator.current_request()
+            image_fit = usage.image_fit if usage else None
             self._record_provider_retry(exc)
+            if image_fit is not None:
+                self._record_image_fit(
+                    image_fit, wire_format="chat_completions", trigger="non_streaming"
+                )
             streamed = False
             self.logger.error(
                 "OpenAI stream returned no usable completion; retrying without streaming",

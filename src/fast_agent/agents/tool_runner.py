@@ -830,7 +830,17 @@ class ToolRunner:
         channels = tool_message.channels
         if channels and FAST_AGENT_PENDING_MEDIA_ATTACHMENTS in channels:
             pending_media = channels[FAST_AGENT_PENDING_MEDIA_ATTACHMENTS]
-            trace.note("tool_media", count=len(pending_media))
+            if trace.enabled():
+                from fast_agent.trace.mapping import media_observation
+
+                media = [
+                    {"index": index, **observation}
+                    for index, block in enumerate(pending_media)
+                    if (observation := media_observation(block)) is not None
+                ]
+                # The channel belongs to the batch; it doesn't identify producers per block.
+                call_ids = list(tool_message.tool_results or {})
+                trace.note("tool_media", count=len(pending_media), media=media, call_ids=call_ids)
             visible_channels = dict(channels)
             del visible_channels[FAST_AGENT_PENDING_MEDIA_ATTACHMENTS]
             staged_messages = [

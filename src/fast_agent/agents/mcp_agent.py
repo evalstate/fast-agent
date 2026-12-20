@@ -82,6 +82,7 @@ from fast_agent.mcp.common import (
     matches_server_filter,
 )
 from fast_agent.mcp.definition_tags import has_prepared_tool_catalog
+from fast_agent.mcp.helpers.content_helpers import canonicalize_tool_result_content_for_llm
 from fast_agent.mcp.mcp_aggregator import (
     MCPAggregator,
     MCPAttachOptions,
@@ -106,6 +107,7 @@ from fast_agent.mcp.tool_result_spool import spool_tool_result
 from fast_agent.mcp.tool_result_truncation import (
     bound_tool_result_for_llm,
     page_read_text_file_result,
+    tool_result_budget_text,
 )
 from fast_agent.plugins.models import PluginToolContext, PluginToolSpec
 from fast_agent.ptc.catalog import (
@@ -2059,17 +2061,47 @@ class McpAgent(ABC, ToolAgent):
                 if self._is_runtime_read_text_file_call(call)
                 else None
             )
-            result = paged or await bound_tool_result_for_llm(
-                result,
-                byte_limit=byte_limit,
-                retain=lambda: self._retain_full_tool_result(call, result),
-            )
+            original = result
+            recovery: dict[str, str] = {}
+
+            async def retain() -> str | None:
+                guidance = await self._retain_full_tool_result(call, original)
+                if guidance:
+                    recovery["recovery_kind"] = "retained_result"
+                return guidance
+
+            if paged is not None:
+                result = paged
+                recovery["recovery_kind"] = "file_line"
+            else:
+                result = await bound_tool_result_for_llm(
+                    original, byte_limit=byte_limit, retain=retain
+                )
+
+            if result is not original and trace.enabled():
+                trace.note(
+                    "model.input_transform",
+                    stage="tool_result",
+                    call_id=call.correlation_id,
+                    reason="file_paging" if paged is not None else "text_truncation",
+                    before_bytes=self._canonical_tool_result_text_bytes(original),
+                    after_bytes=self._canonical_tool_result_text_bytes(result),
+                    **recovery,
+                )
         attach_read_text_file_display_metadata(
             result,
             display_tool_name=call.display_tool_name,
             tool_args=call.tool_args,
         )
         return result, tool_result_display_metadata(result)
+
+    @staticmethod
+    def _canonical_tool_result_text_bytes(result: CallToolResult) -> int:
+        canonical = canonicalize_tool_result_content_for_llm(result)
+        text = "\n".join(
+            text for block in canonical if (text := tool_result_budget_text(block)) is not None
+        )
+        return len(text.encode("utf-8"))
 
     def _is_local_process_call(self, call: PlannedMcpToolCall) -> bool:
         # Primary execution already owns its per-command budget. Lifecycle tools

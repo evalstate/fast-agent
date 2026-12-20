@@ -224,7 +224,7 @@ class _AnthropicWireRequest:
     params: RequestParams
     structured: _AnthropicStructuredMode
     cache_diagnostics_enabled: bool
-    has_images: bool = False
+    image_report: ImageFitReport
 
 
 @dataclass(slots=True)
@@ -517,10 +517,10 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         self,
         arguments: dict[str, Any],
         retry_budget: ImageBudget,
-        omitted: int,
-    ) -> tuple[dict[str, Any], int]:
+        report: ImageFitReport,
+    ) -> tuple[dict[str, Any], ImageFitReport]:
         del retry_budget
-        return arguments, omitted
+        return arguments, report
 
     def _configure_anthropic_reasoning(
         self,
@@ -3078,7 +3078,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             params=request.params,
             structured=structured,
             cache_diagnostics_enabled=cache_diagnostics_enabled,
-            has_images=bool(image_report.images),
+            image_report=image_report,
         )
 
     async def _anthropic_completion(
@@ -3115,6 +3115,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         # Generate stream capture filename once (before streaming starts)
         capture_filename = _stream_capture_filename(self.chat_turn())
         _save_stream_request(capture_filename, arguments)
+        self._record_image_fit(request.image_report, wire_format="messages")
 
         try:
             (
@@ -3129,7 +3130,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                 timeout_seconds=request.params.streaming_timeout,
             )
         except RequestTooLargeError as error:
-            if not request.has_images:
+            if not request.image_report.images:
                 raise
             sent = request_bytes(arguments)
             retry_budget = self._anthropic_413_retry_budget(sent)
@@ -3138,14 +3139,14 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                 retry_budget,
                 update_watermark=False,
             )
-            if not retry_report.changed:
-                raise
-            arguments, total_omitted = await self._prepare_anthropic_413_retry_arguments(
-                retry_args,
-                retry_budget,
-                retry_report.omitted,
+            # An upload can shrink the request even if the projected fit omitted nothing.
+            arguments, retry_report = await self._prepare_anthropic_413_retry_arguments(
+                retry_args, retry_budget, retry_report
             )
-            self._image_fitter.record_extra_evictions(total_omitted)
+            if request_bytes(arguments) >= sent:
+                raise
+            if not request.image_report.upload_fallback and not retry_report.upload_fallback:
+                self._image_fitter.record_retry(retry_report)
             request.messages = cast("list[BetaMessageParam]", arguments["messages"])
             logger.warning(
                 "Provider rejected the Messages request as too large (413); resending with fewer images",
@@ -3153,10 +3154,16 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                     "model": model,
                     "request_bytes": sent,
                     "retry_request_bytes": request_bytes(arguments),
-                    "omitted": total_omitted,
+                    "omitted": retry_report.omitted,
                 },
             )
             self._record_provider_retry(error)
+            self._record_image_fit(
+                retry_report,
+                wire_format="messages",
+                trigger="http_413",
+                previous=request.image_report,
+            )
             _save_stream_request(capture_filename, arguments)
             (
                 response,

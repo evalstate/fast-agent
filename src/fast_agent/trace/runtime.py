@@ -480,6 +480,7 @@ def model_returned(
     attempt_timing: InferenceTiming | None = None,
     request_duration_ms: float | None = None,
     failure: BaseException | None = None,
+    input_images: dict[str, int] | None = None,
     usage: TurnUsage | None = None,
     partial: bool = False,
 ) -> None:
@@ -507,6 +508,8 @@ def model_returned(
             partial=partial,
             failure=failure,
         )
+        if input_images is not None:
+            step["extensions"]["ai.fast-agent"]["input_images"] = input_images
         # ATIF derives elapsed time from step bounds, not metrics.duration_ms.
         if start_time is not None:
             step.update(start_time=start_time, end_time=end_time or _now())
