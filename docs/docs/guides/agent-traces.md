@@ -1,6 +1,6 @@
 ---
 title: Agent Traces
-description: Review a saved fast-agent session locally or share it with the Hugging Face Agent Trace Viewer.
+description: Export a saved session as Codex JSONL or ATIF v1.8, record a live ATIF v2 trajectory, or share a trace on Hugging Face.
 social:
   title: Agent Traces
   tagline: Review a session locally or share it on Hugging Face.
@@ -12,6 +12,10 @@ social:
 An agent trace lets you follow a session from the first prompt to the
 final answer. You can check which tools the model called, what came back
 and how it responded, without running the tools again.
+
+Use **Codex-style JSONL** for the [Hugging Face Agent Trace Viewer](#export-agent-traces-to-hugging-face-urls),
+[ATIF v1.8](#export-atif-v18) for Harbor, or [ATIF v2](#record-atif-v2) to
+capture events as the agent runs.
 
 ## Export a saved session
 
@@ -37,15 +41,54 @@ add `--agent NAME` to select one.
 Export reads [saved session history](../ref/config_file.md#session-history).
 A run started with `--no-home` leaves no session to export.
 
+## Export ATIF v1.8
+
+For Harbor and other readers of the Agent Trajectory Interchange Format
+(ATIF), export a saved session as a single JSON document:
+
+```bash
+fast-agent export latest --format atif --output run.json
+```
+
+`--format atif` writes **v1.8**, including recorded subagents. With
+[PTC (Code Mode)](ptc.md), the export can include the Python program and
+[the calls it made](../ref/export_command.md#ptc-tool-call-metadata-in-atif)
+without every intermediate result.
+
+## Record ATIF v2
+
+Start recording **before** the run. You can't reconstruct a v2 event log
+by exporting a saved session. Choose a fresh filename:
+
+```bash
+fast-agent go --atif2 run.atif.jsonl
+```
+
+- `run.atif-e.jsonl` is the append-only event log. If the run is interrupted,
+  keep this file to see what happened before it stopped.
+- `run.atif.jsonl` is the finished trajectory. Open it after you exit the chat.
+
+Need both versions from the same run? Add `--trajectory-output` to a
+one-shot command:
+
+```bash
+fast-agent go -m "What is the capital of Italy?" \
+  --trajectory-output italy.json --atif2 italy.atif.jsonl
+```
+
+See [ATIF & Trajectories](atif.md) for examples of inspecting tool calls,
+comparing inference times and following subagents.
+
 ## Review before sharing
 
-Open `trace.jsonl` locally. Check prompts, tool arguments and results for
+Open the trace locally. Check prompts, tool arguments and results for
 credentials, private text and file paths. If you enabled `git_aware: true`,
 also check the repository and branch information in the trace metadata.
 
 The optional [privacy filter](privacy_filter.md) can redact sensitive text
-before export. It can miss secrets and doesn't redact structured Git metadata.
-Review the filtered file too.
+when exporting a saved session. It can miss secrets and doesn't redact
+structured Git metadata. **It doesn't apply to live ATIF v2 recordings.**
+Review both the event log and the finished trajectory before sharing either.
 
 ## Export agent traces to Hugging Face URLs
 
@@ -91,16 +134,3 @@ fast-agent writes a local file before uploading. Without `--output`, the
 default filename is `{session_id}__{agent_name}__codex.jsonl`. A URL ending
 in `/` uses that local filename. Dataset repositories are created if missing.
 Open the uploaded file on the Hub to inspect the trace.
-
-## Other trace formats
-
-For evaluation tools that expect **ATIF**, export a saved session with
-`fast-agent export latest --format atif --output run.json`. To record a new
-run as it happens, start with `fast-agent go --atif2 run.atif.jsonl`.
-See [ATIF & Trajectories](atif.md) for the differences.
-
-With [PTC (Code Mode)](ptc.md), the model can filter large results inside
-the sandbox. An ATIF export can include the Python program and
-[the calls it made](../ref/export_command.md#ptc-tool-call-metadata-in-atif)
-without every intermediate result. See the [export reference](../ref/export_command.md)
-for all options.
