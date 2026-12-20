@@ -831,7 +831,7 @@ class InteractivePrompt:
                 default=default,
                 show_default=(default != ""),
                 show_stop_hint=True,
-                multiline=False,
+                multiline=enhanced_prompt.in_multiline_mode,
                 available_agent_names=agent_state.available_agents,
                 agent_types=self.agent_types,
                 agent_provider=prompt_provider,
@@ -1544,6 +1544,7 @@ class InteractivePrompt:
         result: PromptLoopResult = ""
         buffer_prefill = ""  # One-off buffer content for # command results
         ctrl_c_exit_window_seconds = 2.0
+        enhanced_prompt.in_multiline_mode = False
         runtime_state = PromptLoopRuntimeState(session_manager=session_manager)
         configured_shell_cwd_policy = get_settings().shell_execution.missing_cwd_policy
         resolved_shell_cwd_policy = resolve_missing_shell_cwd_policy(

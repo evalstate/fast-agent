@@ -18,6 +18,7 @@ import shutil
 import socket
 import subprocess
 import sys
+from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
@@ -26,6 +27,7 @@ import pytest
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from typing import Literal
 
 pytestmark = [
     pytest.mark.integration,
@@ -84,7 +86,7 @@ class HerdrScenario:
         assert isinstance(value, dict), value
         return value
 
-    def start(self, *, quiet: bool = True) -> str:
+    def start(self, *, mode: Literal["quiet", "scrollback", "raw-history"] = "quiet") -> str:
         result = self.hc(
             "run",
             "--bg",
@@ -98,7 +100,7 @@ class HerdrScenario:
             sys.executable,
             str(Path(__file__).with_name("hc_input_agent.py")),
             str(self.listener.getsockname()[1]),
-            "quiet" if quiet else "progress",
+            mode,
         )
         address = result["address"]
         self.terminals.append(address)
@@ -146,20 +148,31 @@ class HerdrScenario:
         assert result["exit_code"] == 0, result
 
     def close(self) -> None:
-        for address in reversed(self.terminals):
-            subprocess.run(
-                ["hc", "kill", address], env=self.env, capture_output=True, timeout=10, check=False
-            )
-            subprocess.run(
-                ["hc", "rm", address], env=self.env, capture_output=True, timeout=10, check=False
-            )
-        subprocess.run(
-            ["hc", "server", "stop"], env=self.env, capture_output=True, timeout=10, check=False
-        )
-        if self.connection is not None:
-            self.events.close()
-            self.connection.close()
-        self.listener.close()
+        try:
+            for address in reversed(self.terminals):
+                for command in ("kill", "rm"):
+                    with suppress(subprocess.TimeoutExpired):
+                        subprocess.run(
+                            ["hc", command, address],
+                            env=self.env,
+                            capture_output=True,
+                            timeout=10,
+                            check=False,
+                        )
+        finally:
+            try:
+                subprocess.run(
+                    ["hc", "server", "stop"],
+                    env=self.env,
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+            finally:
+                if self.connection is not None:
+                    self.events.close()
+                    self.connection.close()
+                self.listener.close()
 
 
 @pytest.fixture
@@ -171,18 +184,24 @@ def scenario(tmp_path: Path) -> Iterator[HerdrScenario]:
         try:
             yield scenario
         finally:
-            (tmp_path / "events.json").write_text(json.dumps(scenario.audit, indent=2))
-            for address in scenario.terminals:
-                result = subprocess.run(
-                    ["hc", "read", address, "--lines", "150"],
-                    env=scenario.env,
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                    check=False,
-                )
-                (tmp_path / f"{address}.txt").write_text(result.stdout + result.stderr)
-            scenario.close()
+            try:
+                (tmp_path / "events.json").write_text(json.dumps(scenario.audit, indent=2))
+                for address in scenario.terminals:
+                    try:
+                        result = subprocess.run(
+                            ["hc", "read", address, "--lines", "150"],
+                            env=scenario.env,
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                            check=False,
+                        )
+                        text = result.stdout + result.stderr
+                    except subprocess.TimeoutExpired as exc:
+                        text = f"{exc}\n"
+                    (tmp_path / f"{address}.txt").write_text(text)
+            finally:
+                scenario.close()
 
 
 def test_reports_are_seen_before_final_response(scenario: HerdrScenario) -> None:
@@ -262,7 +281,7 @@ def test_wait_delivery_without_a_test_gate(scenario: HerdrScenario, _attempt: in
 
 
 def test_send_with_progress_rendering(scenario: HerdrScenario) -> None:
-    agent = scenario.start(quiet=False)
+    agent = scenario.start(mode="scrollback")
     scenario.hc("send", agent, "scenario progress")
     scenario.receive("initial")
     scenario.receive("tool_waiting")
@@ -322,7 +341,8 @@ def test_interrupt_preserves_queued_report(scenario: HerdrScenario) -> None:
 
 
 def test_read_retains_history_without_interrupting_the_agent(scenario: HerdrScenario) -> None:
-    agent = scenario.start(quiet=False)
+    # This contract observes raw tool stdout while the tool is still running.
+    agent = scenario.start(mode="raw-history")
     scenario.hc("send", agent, "scenario read")
     scenario.receive("initial")
     scenario.receive("tool_waiting")
@@ -381,6 +401,7 @@ def test_cli_system_includes_herdr_guidance_in_fresh_and_new_session(
         "--home",
         str(home),
         "go",
+        "--tui",  # This assertion delimits the result using the classic prompt echo.
         "--config-path",
         str(config),
         "--model",

@@ -504,9 +504,9 @@ def render_composer_rule(
     if multiline and safe_cols >= 40:
         sep = " . " if ascii_mode else " · "
         mlt_label = (
-            f"multiline{sep}alt+enter send{sep}ctrl+t"
+            f"multiline{sep}ctrl+j send{sep}ctrl+t"
             if safe_cols >= 64
-            else f"multiline{sep}alt+enter"
+            else f"multiline{sep}ctrl+j send"
         )
         right_mlt.append(mlt_label, style=muted)
 

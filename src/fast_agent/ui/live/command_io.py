@@ -1033,6 +1033,7 @@ def _live_help_markdown(
     plugin_keymap: Any | None = None,
 ) -> str:
     common_cmds = (
+        "- Input (`Ctrl+T` toggles multiline): in normal mode, `Enter` sends and `Ctrl+J` inserts a newline; in multiline mode, `Enter` inserts a newline and `Ctrl+J` sends.\n"
         "- `/clear` clear transcript · `/inspector` or `F4` toggle inspector · `/minimal` / `/calm` / `/detail` or `F3` disclosure · `/copy` or `Ctrl+Y` copy latest · `/queue` or `Alt+Q` mid-turn queue · `/exit` quit\n"
         "- Model references: `^m:` / `^model:` or `Ctrl+Space` after “model ” · `^delegate:` Herdr snippet · `Ctrl+X i` insert a model · `Ctrl+X m` switch chat model\n"
         "- Composer & search: `Alt+T` stage `^tool:` functions · `Ctrl+P` find file · `Ctrl+R` history search · `Ctrl+E` external editor · `Tab` / `Ctrl+Space` complete · `Ctrl+A` attach file as `^file:` · `Ctrl+W` pop path segment · `F10` clear attachments\n"
@@ -1051,7 +1052,7 @@ def _live_help_markdown(
         return (
             "Live stream commands & keys:\n"
             + common_cmds
-            + "- Keys: `Ctrl+O` full-screen view · `Ctrl+T` multiline · `Shift+Enter` newline · `Ctrl+Z` undo · `Alt+R` reflow · `Ctrl+L` redraw · `Esc` stop/close"
+            + "- Keys: `Ctrl+O` full-screen view · `Shift+Enter` newline · `Ctrl+Z` undo · `Alt+R` reflow · `Ctrl+L` redraw · `Esc` stop/close"
             + plugin_line
         )
     return (

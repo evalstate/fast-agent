@@ -857,10 +857,12 @@ def hold_turn_input(
     if _active is None and turn_input_enabled():
         from prompt_toolkit.application.current import get_app_session
 
+        from fast_agent.ui import enhanced_prompt
         from fast_agent.ui.prompt import input as prompt_input
 
         def _sync_multiline(enabled: bool) -> None:
             prompt_input.in_multiline_mode = enabled
+            enhanced_prompt.in_multiline_mode = enabled
 
         input = get_app_session().input
         candidate = TurnInputReader(

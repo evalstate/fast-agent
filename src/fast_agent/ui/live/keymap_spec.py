@@ -613,9 +613,8 @@ def build_shortcuts_card_rows(
         (
             "send",
             [
-                ("enter", "send", None),
-                # The splash uses the first shortcut; Herdr can bind Alt+Enter to split.
-                ("ctrl+j/alt+enter", "newline", None),
+                ("ctrl+j" if multiline else "enter", "send", None),
+                ("enter" if multiline else "ctrl+j", "newline", None),
                 ("ctrl+t", "multiline", "on" if multiline else "off"),
                 ("^X e", "editor", None),
             ],

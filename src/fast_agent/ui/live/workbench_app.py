@@ -1329,6 +1329,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
             world.version,
             world.latest_version,
             world.update_command,
+            world.exec_cwd or world.cwd,
+            world.herdr_terminal_id,
+            self.multiline_mode,
             no_color,
             ascii_only,
         )
@@ -1336,11 +1339,14 @@ class WorkbenchApp(FullscreenApp[str | None]):
             return
 
         lines = render_startup_lines(
+            multiline=self.multiline_mode,
             cols=cols,
             max_rows=avail_rows,
             version=world.version,
             latest_version=world.latest_version,
             update_command=world.update_command,
+            cwd=world.exec_cwd or world.cwd,
+            herdr_terminal_id=world.herdr_terminal_id,
             no_color=no_color,
             ascii_only=ascii_only,
         )
@@ -3484,7 +3490,8 @@ class WorkbenchApp(FullscreenApp[str | None]):
 
     def action_toggle_multiline(self) -> None:
         self.multiline_mode = not self.multiline_mode
-        mode_lbl = "multiline (Alt+Enter submits)" if self.multiline_mode else "normal"
+        self._sync_startup_screen()
+        mode_lbl = "multiline (Ctrl+J submits)" if self.multiline_mode else "normal"
         self.set_toast(f"input: {mode_lbl}")
         self._refresh_header_and_phase()
 

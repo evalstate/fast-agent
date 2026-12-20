@@ -168,6 +168,17 @@ def test_shortcuts_card_grouped_by_intent_and_macos_hints() -> None:
     assert "0-9 = F-keys" in plain
     assert "fast-agent 0.10.82" in plain
 
+    normal_card = " ".join(plain.split())
+    assert "enter send" in normal_card
+    assert "ctrl+j newline" in normal_card
+
+    multiline_card = " ".join(
+        " ".join(row.plain.split())
+        for row in render_shortcuts_card(store.world, cols=110, multiline=True)
+    )
+    assert "ctrl+j send" in multiline_card
+    assert "enter newline" in multiline_card
+
     # Tight vertical budget still preserves the frame and stays within max_rows.
     capped = render_shortcuts_card(store.world, cols=80, view_mode="scrollback", max_rows=12)
     assert len(capped) <= 12

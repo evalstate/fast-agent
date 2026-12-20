@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
-from rich.cells import cell_len
+from rich.cells import cell_len, split_text
 from rich.text import Text
 
 from fast_agent.ui.live.splash.canvas import ACCENT, INK, MUTED, BrailleCanvas, DotMask
@@ -28,6 +28,7 @@ from fast_agent.ui.live.splash.core import (
 )
 from fast_agent.ui.live.splash.hints import pick_pairs
 from fast_agent.ui.live.splash.variants._minimal_data import FACES
+from fast_agent.ui.live.styles import sanitize_display_text
 
 if TYPE_CHECKING:
     from fast_agent.ui.live.splash.core import Palette
@@ -169,12 +170,15 @@ def _column(pairs: list[tuple[str, str]], palette: Palette) -> list[Text]:
     return [_pair_line(k, w, key_w, palette) for k, w in pairs]
 
 
-def _key_list(palette: Palette, avail: int) -> list[Text]:
+def _key_list(palette: Palette, avail: int, *, multiline: bool = False) -> list[Text]:
     """Two columns (work | discover); one essential column when the pane is narrow."""
-    left, right = _column(pick_pairs(_WORK), palette), _column(pick_pairs(_DISCOVER), palette)
+    left, right = (
+        _column(pick_pairs(_WORK, multiline=multiline), palette),
+        _column(pick_pairs(_DISCOVER), palette),
+    )
     left_w = max(cell_len(line.plain) for line in left)
     if left_w + 4 + max(cell_len(line.plain) for line in right) > avail:
-        return _column(pick_pairs(_ESSENTIAL), palette)
+        return _column(pick_pairs(_ESSENTIAL, multiline=multiline), palette)
     out: list[Text] = []
     for i in range(max(len(left), len(right))):
         line = left[i].copy() if i < len(left) else Text("")
@@ -185,10 +189,10 @@ def _key_list(palette: Palette, avail: int) -> list[Text]:
     return out
 
 
-def _key_strip(palette: Palette, avail: int) -> list[Text]:
+def _key_strip(palette: Palette, avail: int, *, multiline: bool = False) -> list[Text]:
     """Essential keys on one line, wrapping to a second when the pane is narrow."""
     lines = [Text()]
-    for key, wording in pick_pairs(_STRIP):
+    for key, wording in pick_pairs(_STRIP, multiline=multiline):
         piece = Text()
         piece.append(key, style=_key_style(palette))
         piece.append(f" {wording}", style=palette.muted)
@@ -250,10 +254,13 @@ def render_startup_lines(
     version: str = "",
     latest_version: str = "",
     update_command: str = "",
+    cwd: str = "",
+    herdr_terminal_id: str | None = None,
     no_color: bool = False,
     ascii_only: bool = False,
+    multiline: bool = False,
 ) -> list[Text]:
-    """Render the minimal text-only live startup screen (version + essential shortcuts)."""
+    """Render the minimal text-only live startup screen (version, shortcuts and working directory)."""
     if max_rows is not None and max_rows <= 0:
         return []
     margin = 2 if cols >= 40 else 1
@@ -269,15 +276,28 @@ def render_startup_lines(
         named=True,
         ascii_only=ascii_only,
     )
-    keys = _key_list(palette, avail)
+    keys = _key_list(palette, avail, multiline=multiline)
     if max_rows is not None and 2 + len(keys) > max_rows:
-        keys = _key_strip(palette, avail)
+        keys = _key_strip(palette, avail, multiline=multiline)
     if max_rows is not None and 2 + len(keys) > max_rows:
         keys = []
 
     raw_lines: list[Text] = [header, Text(""), *keys] if keys else [header]
-    if max_rows is not None:
-        raw_lines = raw_lines[:max_rows]
+    if cwd and (max_rows is None or len(raw_lines) < max_rows):
+        path = sanitize_display_text(cwd, preserve_newlines=False)
+        terminal = sanitize_display_text(herdr_terminal_id or "", preserve_newlines=False).strip()
+        suffix = f"   herdr: {terminal}" if terminal else ""
+        # Keep the directory name and terminal ID visible when the path is long.
+        if cell_len(f"cwd: ...{suffix}") > avail:
+            suffix = ""
+        overflow = cell_len(f"cwd: {path}{suffix}") - avail
+        if overflow > 0:
+            marker = "..." if ascii_only else "…"
+            _, tail = split_text(path, overflow + len(marker))
+            path = marker + tail
+        if keys and (max_rows is None or len(raw_lines) + 2 <= max_rows):
+            raw_lines.append(Text(""))
+        raw_lines.append(Text(f"cwd: {path}{suffix}", style=palette.muted))
 
     pad = " " * margin
     out: list[Text] = []

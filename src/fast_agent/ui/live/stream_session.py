@@ -1442,7 +1442,7 @@ class StreamSession:
                 self.store.world,
                 cols=safe_cols,
                 disclosure=self.renderer.disclosure,
-                multiline=is_mlt,
+                multiline=self._multiline_mode,
                 view_mode="scrollback",
                 glyphs=self._glyphs,
                 no_color=self._no_color,
@@ -1641,11 +1641,14 @@ class StreamSession:
 
         world = self.store.world
         lines = render_startup_lines(
+            multiline=self._multiline_mode,
             cols=self.renderer.cols,
             max_rows=max_rows,
             version=world.version,
             latest_version=world.latest_version,
             update_command=world.update_command,
+            cwd=world.exec_cwd or world.cwd,
+            herdr_terminal_id=world.herdr_terminal_id,
             no_color=self.renderer._no_color,
             ascii_only=self.renderer._glyphs is ASCII_GLYPHS,
         )
@@ -3089,7 +3092,7 @@ class StreamSession:
         if name == "ctrl_t":
             self._multiline_mode = not self._multiline_mode
             self.renderer.set_multiline(self._multiline_mode)
-            mode_label = "multiline (Alt+Enter submits)" if self._multiline_mode else "normal"
+            mode_label = "multiline (Ctrl+J submits)" if self._multiline_mode else "normal"
             self._flash_toast(f"input: {mode_label}")
             self._redraw()
             return True
