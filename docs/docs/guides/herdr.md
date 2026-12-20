@@ -67,7 +67,7 @@ fast-agent check terminal --image
 
 Check **Herdr core terminal** for the ID. Here, **Reported Kitty / Sixel**
 is `True / False`. You can read the small text and see the fine stripes.
-If the chart is missing, check the [image settings](../ref/terminal.md#images-and-documents)
+If the chart is missing, check the [image settings](tui.md#terminal-images)
 for your outer terminal.
 
 ## Follow a worker
@@ -184,7 +184,7 @@ the clipboard on the machine running fast-agent.
 
 With `herdr-core` 0.1.23 or later, run `hc keep t2` to keep a terminal
 across restarts. Replace `t2` with your terminal ID. Herdr can
-[reopen the saved session](../ref/terminal.md#terminal-program-resume-osc-7577).
+[reopen the saved session](tui.md#terminal-program-resume-osc-7577).
 It won't replay an interrupted model call or restart workers you didn't keep.
 
 If you get a shell instead, start fast-agent in the same terminal.
