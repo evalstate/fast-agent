@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import base64
-from pathlib import Path
+import mimetypes
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
-from urllib.parse import urlparse
+from urllib.parse import quote, unquote, urlsplit
 
 from fastmcp.tools import ToolResult
 from mcp_types import (
@@ -21,6 +22,7 @@ from fast_agent.core.internal_resources import read_internal_resource
 from fast_agent.mcp.helpers.content_helpers import text_content
 from fast_agent.mcp.mime_utils import (
     guess_mime_type,
+    is_document_mime_type,
     is_text_mime_type,
     is_utf8_text,
     normalize_mime_type,
@@ -29,7 +31,7 @@ from fast_agent.ptc.vocabulary import PtcBuiltinNameReserver
 from fast_agent.tools.function_tool_loader import build_default_function_tool
 
 if TYPE_CHECKING:
-    from fast_agent.llm.model_info import ModelInfo
+    from fast_agent.interfaces import FastAgentLLMProtocol
 
 SLASH_COMMAND_TOOL_NAME = "slash_command"
 GET_RESOURCE_TOOL_NAME = "get_resource"
@@ -66,40 +68,71 @@ def harness_tools_enabled(agent: object) -> bool:
 
 
 def _blob_mime_type(content: BlobResourceContents, data: bytes) -> str:
-    mime_type = normalize_mime_type(content.mime_type) or guess_mime_type(str(content.uri))
-    if mime_type == "application/octet-stream" and is_utf8_text(data):
+    mime_type = normalize_mime_type(content.mime_type)
+    if mime_type is None:
+        guessed, encoding = mimetypes.guess_type(str(content.uri))
+        mime_type = guessed if guessed and not encoding else "application/octet-stream"
+    if is_text_mime_type(mime_type) or mime_type == "application/pdf":
+        return mime_type
+    if not mime_type.startswith(("image/", "audio/", "video/")) and is_utf8_text(data):
         return "text/plain"
     return mime_type
 
 
-def _media_blocks(
-    uri: str, data: bytes, mime_type: str, model_info: ModelInfo | None
-) -> list[ContentBlock]:
-    """Return a labelled media block; raise ValueError if the model cannot take it."""
-    # Loads Pillow, so keep it off the startup path.
-    from fast_agent.tools.attach_media import (
-        build_attach_media_from_bytes,
-        is_provider_fetchable_uri,
-    )
+def _media_uri(uri: str, mime_type: str) -> str:
+    """Return a URI that only names the media.
 
-    # Some providers fetch a web URI themselves and ignore the data sent with it.
-    source = (
-        (Path(urlparse(uri).path).name or "resource") if is_provider_fetchable_uri(uri) else uri
-    )
+    Providers may fetch a web URI, or read a local one, in place of the data sent with it,
+    and take the file type from its extension.
+    """
+    name = PurePosixPath(unquote(urlsplit(uri).path)).name or "resource"
+    if guess_mime_type(name) != mime_type:
+        name += mimetypes.guess_extension(mime_type) or ""
+    return f"resource:///{quote(name, safe='')}"
+
+
+def _check_tool_result_media(mime_type: str, llm: FastAgentLLMProtocol | None) -> None:
+    """Raise ValueError for media a provider takes in user messages but not in tool results."""
+    from fast_agent.llm.provider.openai.responses_content import ResponsesContentMixin
+    from fast_agent.llm.provider_types import Provider
+
+    if (isinstance(llm, ResponsesContentMixin) and mime_type.startswith(("audio/", "video/"))) or (
+        llm is not None
+        and llm.provider in {Provider.ANTHROPIC, Provider.ANTHROPIC_VERTEX}
+        and is_document_mime_type(mime_type)
+        and mime_type != "application/pdf"
+    ):
+        raise ValueError(f"current provider does not take '{mime_type}' in tool results")
+
+
+def _media_blocks(
+    uri: str, data: bytes, mime_type: str, llm: FastAgentLLMProtocol | None
+) -> list[ContentBlock]:
+    """Return a labelled media block; raise if the model cannot take it."""
+    # Loads Pillow, so keep it off the startup path.
+    from fast_agent.tools.attach_media import build_attach_media_from_bytes
+
+    if not data:
+        raise ValueError("the resource is empty")
+    _check_tool_result_media(mime_type, llm)
     attached = build_attach_media_from_bytes(
-        source=source, data=data, mime_type=mime_type, model_info=model_info
+        source=_media_uri(uri, mime_type),
+        data=data,
+        mime_type=mime_type,
+        model_info=llm.model_info if llm else None,
     )
     return [text_content(f"Media resource {uri} ({attached.mime_type}):"), attached.block]
 
 
 def _resource_content(
     result: ReadResourceResult,
-    model_info: ModelInfo | None,
+    llm: FastAgentLLMProtocol | None,
     *,
     max_chars: int = 4000,
 ) -> list[ContentBlock]:
-    """Return a bounded text rendering, then the media the current model accepts."""
+    """Return bounded text, a note for each blob not shown, then the media."""
     lines: list[str] = []
+    notes: list[str] = []
     media: list[ContentBlock] = []
     for index, content in enumerate(result.contents, start=1):
         if isinstance(content, TextResourceContents):
@@ -113,18 +146,21 @@ def _resource_content(
             mime_type = _blob_mime_type(content, data)
             if is_text_mime_type(mime_type):
                 text = data.decode("utf-8", errors="replace")
-                lines.extend((f"[{index}] text ({mime_type})", text))
+                lines.extend((f"[{index}] text ({content.mime_type or mime_type})", text))
             else:
-                media.extend(_media_blocks(str(content.uri), data, mime_type, model_info))
-        except ValueError as exc:
+                media.extend(_media_blocks(str(content.uri), data, mime_type, llm))
+        except Exception as exc:
             reason = str(exc).removeprefix("Error: ")
-            lines.extend((f"[{index}] blob ({mime_type}, {size})", f"Not shown: {reason}"))
-    if not lines:
-        return media
-    rendered = "\n".join(lines).strip()
-    if len(rendered) > max_chars:
-        rendered = rendered[: max_chars - 1] + "…\n[truncated]"
-    return [text_content(rendered), *media]
+            notes.append(f"[{index}] blob ({mime_type}, {size}) not shown: {reason}")
+    blocks: list[ContentBlock] = []
+    if lines:
+        rendered = "\n".join(lines).strip()
+        if len(rendered) > max_chars:
+            rendered = rendered[: max_chars - 1] + "…\n[truncated]"
+        blocks.append(text_content(rendered))
+    if notes:
+        blocks.append(text_content("\n".join(notes)))
+    return [*blocks, *media]
 
 
 async def _read_resource(
@@ -140,7 +176,7 @@ async def _read_resource(
         if isinstance(agent, McpAgent)
         else await agent.get_resource(resource_uri=uri, namespace=server_name)
     )
-    return _resource_content(result, agent.llm.model_info if agent.llm else None)
+    return _resource_content(result, agent.llm)
 
 
 def set_harness_tools(agent: object, enabled: bool | None = None) -> bool:
