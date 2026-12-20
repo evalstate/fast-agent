@@ -65,6 +65,23 @@ def _tui_shell_scenario() -> TerminalCastScenario:
     )
 
 
+def _navigation_scenario(name: str, title: str, rows: int) -> TerminalCastScenario:
+    return TerminalCastScenario(
+        name=name,
+        title=title,
+        output=ASSETS / "tui" / f"{name}.cast",
+        cols=100 if name == "tui-tools" else 88,
+        rows=rows,
+        idle_time_limit=2,
+        prompt="",
+        shell_command=(
+            "fast-agent --no-update-check go --model docs-demo --no-shell --no-subagents"
+            + (" --ptc-search" if name != "tui-history" else "")
+        ),
+        notes="Live with a scripted local model and a tmux caption showing each shortcut.",
+    )
+
+
 def _model_picker_scenario() -> TerminalCastScenario:
     command = os.environ.get(
         "FAST_AGENT_MODEL_PICKER_DEMO_COMMAND", "fast-agent --no-update-check go --model"
@@ -233,6 +250,9 @@ def _mcp_inspect_legacy_scenario() -> TerminalCastScenario:
 def _scenarios() -> dict[str, TerminalCastScenario]:
     scenarios = [
         _tui_shell_scenario(),
+        _navigation_scenario("tui-history", "Find and edit an earlier prompt", 23),
+        _navigation_scenario("tui-tools", "Select tool definitions for the next prompt", 24),
+        _navigation_scenario("tui-transcript", "Inspect a tool search and its Python code", 27),
         _model_picker_scenario(),
         _llamacpp_quickstart_scenario(),
         _llamacpp_scenario(),
@@ -483,7 +503,7 @@ DEMO="$(mktemp -d)"
 mkdir "$DEMO/home" "$DEMO/workspace"
 
 # Use an isolated PTY and inert keys to show the picker's "ready" state.
-mux() {{
+m() {{
   env -i HOME="$DEMO/home" PATH="$PATH" LANG=C.UTF-8 SHELL=/bin/bash \\
     TERM=xterm-256color COLORTERM=truecolor FAST_AGENT_KEYRING_NOTICE=0 \\
     OPENAI_API_KEY=fixture-openai ANTHROPIC_API_KEY=fixture-anthropic HF_TOKEN=fixture-huggingface \\
@@ -491,16 +511,18 @@ mux() {{
 }}
 
 cleanup() {{
-  mux kill-server 2>/dev/null || true
+  m kill-server 2>/dev/null || true
   rm -rf "$DEMO"
 }}
 trap cleanup EXIT
 
-mux new-session -d -s demo -c "$DEMO/workspace" -x {scenario.cols} -y {scenario.rows} '{command}'
-mux set-option -t demo status off >/dev/null
+m new-session -d -s demo -c "$DEMO/workspace" -x {scenario.cols} -y {scenario.rows} '{command}'
+SESSION=demo
+{_KEY_STRIP}
+caption 'Model picker' 'Save a custom model without starting a chat'
 
 for ((attempt = 0; attempt < 60; attempt++)); do
-  if [[ "$(mux capture-pane -pt demo)" == *"Choose a model to start."* ]]; then
+  if [[ "$(m capture-pane -pt demo)" == *"Choose a model to start."* ]]; then
     break
   fi
   sleep 0.1
@@ -513,27 +535,37 @@ fi
 
 (
   sleep {navigation_wait}
-  mux send-keys -lt demo sol
+  caption 'sol' 'Filter ready models'
+  m send-keys -lt demo sol
   sleep {navigation_wait}
-  mux send-keys -t demo F3
+  caption 'F3' 'Tune the selected model'
+  m send-keys -t demo F3
   sleep {navigation_wait}
-  mux send-keys -t demo Right Right Down
-  mux send-keys -lt demo 128k
+  caption '→ →' 'Raise reasoning effort to xhigh'
+  m send-keys -t demo Right Right
   sleep {navigation_wait}
-  mux send-keys -t demo Down
-  mux send-keys -lt demo 70
+  caption '↓  128k' 'Set the context window'
+  m send-keys -t demo Down
+  m send-keys -lt demo 128k
   sleep {navigation_wait}
-  mux send-keys -t demo C-s
+  caption '↓  70' 'Compact at 70% of the window'
+  m send-keys -t demo Down
+  m send-keys -lt demo 70
   sleep {navigation_wait}
-  mux send-keys -t demo C-u
-  mux send-keys -lt demo sol-focus
+  caption 'Ctrl+S' 'Save a copy with these defaults'
+  m send-keys -t demo C-s
   sleep {navigation_wait}
-  mux send-keys -t demo Enter
+  caption 'Ctrl+U' 'Clear the suggested name and type sol-focus'
+  m send-keys -t demo C-u
+  m send-keys -lt demo sol-focus
+  sleep {navigation_wait}
+  caption 'Enter' 'Save sol-focus in My Models'
+  m send-keys -t demo Enter
   sleep {final_wait}
-  mux detach-client -s demo
+  m detach-client -s demo
 ) &
 
-mux attach-session -t demo
+m attach-session -t demo
 """
 
 
@@ -829,12 +861,7 @@ done
     )
 
 
-def _mcp_tool_schema_record_script(scenario: TerminalCastScenario) -> str:
-    # Use Live's own transcript navigation: the alternate screen is not in tmux's history.
-    return _terminal_demo_record_script(
-        scenario,
-        workspace="tool-schemas",
-        setup="""env -i HOME="$demo/home" PATH="$PATH" LANG=C.UTF-8 \\
+_MCP_DEMO_SERVER = """env -i HOME="$demo/home" PATH="$PATH" LANG=C.UTF-8 \\
   python "$ROOT/scripts/docs_mcp_image_server.py" --port-file "$demo/port" \\
     >"$demo/server.log" 2>&1 &
 server_pid=$!
@@ -842,29 +869,149 @@ while [[ ! -s "$demo/port" ]]; do
   kill -0 "$server_pid" 2>/dev/null || { cat "$demo/server.log" >&2; exit 1; }
   sleep 0.05
 done
-""",
-        steps="""wait_for 'F3 view'
-  submit "/mcp connect http://127.0.0.1:$(cat "$demo/port")/mcp --name hf --no-oauth"
-  wait_for 'hf connected'
-  sleep 0.7
-  submit '/tools'
-  wait_for 'hf__hf_whoami'
-  sleep 2
-  m send-keys -t "$SESSION" Down
-  sleep 1.5
-  m send-keys -t "$SESSION" Up
+"""
+
+
+def _navigation_record_script(scenario: TerminalCastScenario) -> str:
+    setup = (
+        _MCP_DEMO_SERVER
+        + """
+mkdir -p .fast-agent/model-overlays
+cat > .fast-agent/model-overlays/docs-demo.yaml <<YAML
+name: docs-demo
+provider: openai
+model: docs-demo
+profile: gpt-4o-mini
+connection:
+  base_url: http://127.0.0.1:$(cat "$demo/port")/v1
+  auth: none
+YAML
+"""
+    )
+    prepare = "wait_for 'F3 view'\n" + _KEY_STRIP
+    if scenario.name != "tui-history":
+        prepare += """submit "/mcp connect http://127.0.0.1:$(cat "$demo/port")/mcp?bouquet=ptc --name hf --no-oauth"
+wait_for 'hf connected'
+"""
+    if scenario.name == "tui-history":
+        prepare += """submit 'Suggest a title for a trail guide.'
+wait_for 'North Ridge on Foot'
+submit 'List three things to pack.'
+wait_for 'windbreaker'
+submit 'Write a one-line introduction.'
+wait_for 'above the pines'
+caption 'Prompt history' 'Reuse a previous question'
+"""
+        steps = """sleep 0.9
+  press '↑' 'Recall the last prompt' Up
+  press '↑' 'Go back one more prompt' Up
+  press '↓' 'Move forward' Down
+  press '↓' 'Return to the empty draft' Down
+  press 'Ctrl+R' 'Search prompt history' C-r
+  wait_for 'filter history'
+  caption 'trail' 'Filter by a word in the prompt'
+  for letter in t r a i l; do
+    m send-keys -l -t "$SESSION" "$letter"
+    sleep 0.14
+  done
+  wait_for '1 of 3'
   sleep 1
-  m send-keys -t "$SESSION" Escape
-  sleep 0.4
-  submit '/tools hf__hf_whoami'
+  press 'Enter' 'Load the match without sending' Enter
+  caption 'Edit' 'Add to the draft before sending'
+  type_line ' Keep it under five words.'
+  wait_for 'guide. Keep it under five words.'
+"""
+    elif scenario.name == "tui-tools":
+        prepare += """submit 'Who am I on Hugging Face?'
+wait_for 'Free plan'
+caption '/tools select' 'Choose definitions for the next message'
+type_line '/tools select'
+"""
+        steps = """sleep 1
+  press 'Enter' 'Open the tool picker' Enter
+  wait_for 'searchable'
+  press 'Ctrl+F' 'In context: the model has this definition' C-f
+  wait_for 'state: in context'
+  sleep 0.7
+  press 'Ctrl+F' 'Not shown: the model has not seen this definition' C-f
+  wait_for 'state: not shown'
+  press 'Space' 'Select the image tool without running it' Space
+  wait_for 'staged 1'
+  sleep 0.7
+  press 'Ctrl+F' 'Called: only the profile tool has run' C-f
+  wait_for 'state: called'
+  sleep 0.7
+  press 'Ctrl+F' 'All: the checkmark stays on the image tool' C-f
+  press 'Enter' 'Add the tool mention to the draft' Enter
+  wait_for '^tool:hf__gr1_z_image_turbo_generate'
+  caption 'Draft' 'Edit the message before sending'
+  type_line ' Paint a lake at sunrise.'
+  wait_for 'Paint a lake at sunrise.'
+"""
+    else:
+        prepare += """caption 'MCP' 'Ask the connected server about your account'
+type_line 'Who am I on Hugging Face?'
+"""
+        steps = """sleep 0.9
+  press 'Enter' 'Send the question' Enter
+  wait_for 'Free plan'
+  sleep 1.3
+  press 'Shift+↑' 'Focus the latest tool group' S-Up
+  press 'Enter' 'Show both steps' Enter
+  wait_for '2 steps'
+  press '↓' 'Select the search' Down
+  press 'Enter' 'See the generated search code' Enter
+  wait_for 'search_tools('
+  sleep 0.8
+  caption '↓ × 3' 'Move past the result and stdout to the profile call'
+  for i in 1 2 3; do
+    sleep 0.5
+    m send-keys -t "$SESSION" Down
+  done
+  sleep 0.7
+  press 'Enter' 'See the Python call and returned profile' Enter
+  wait_for 'profile = await hf__hf_whoami()'
+  sleep 0.8
+  press 'Esc' 'Return to the prompt, leaving both steps open' Escape
+"""
+    return _terminal_demo_record_script(
+        scenario, workspace="navigation", setup=setup, prepare=prepare, steps=steps
+    )
+
+
+def _mcp_tool_schema_record_script(scenario: TerminalCastScenario) -> str:
+    # Use Live's own transcript navigation: the alternate screen is not in tmux's history.
+    return _terminal_demo_record_script(
+        scenario,
+        workspace="tool-schemas",
+        setup=_MCP_DEMO_SERVER,
+        prepare="wait_for 'F3 view'\n"
+        + _KEY_STRIP
+        + """
+submit "/mcp connect http://127.0.0.1:$(cat "$demo/port")/mcp --name hf --no-oauth"
+wait_for 'hf connected'
+caption '/tools' 'Browse the tools on the connected server'
+type_line '/tools'
+""",
+        steps="""sleep 1
+  press 'Enter' 'Open the tool list' Enter
+  wait_for 'hf__hf_whoami'
+  press '↓' 'Preview the image tool' Down
+  sleep 0.6
+  press '↑' 'Return to the profile tool' Up
+  sleep 1
+  press 'Esc' 'Return to the prompt without running a tool' Escape
+  caption '/tools NAME' 'Inspect one tool by name'
+  type_line '/tools hf__hf_whoami'
+  press 'Enter' 'Show the declared schema' Enter
   wait_for '0 calls in retained history'
-  m send-keys -t "$SESSION" PageUp
+  press 'Page Up' 'Compare the input and structured output schemas' PageUp
   wait_for 'Input schema'
-  sleep 3
-  m send-keys -t "$SESSION" PageDown
+  sleep 2
+  press 'Page Down' 'Read the profile fields and their types' PageDown
   wait_for 'Account plan'
-  sleep 3
-  m send-keys -t "$SESSION" PageUp
+  sleep 2
+  press 'Page Up' 'Inspecting a definition does not call the tool' PageUp
   wait_for 'Structured output schema'
 """,
     )
@@ -1283,6 +1430,8 @@ def build() -> int:
 
 
 def _record_script(scenario: TerminalCastScenario) -> str:
+    if scenario.name in {"tui-history", "tui-transcript", "tui-tools"}:
+        return _navigation_record_script(scenario)
     if scenario.name == "model-picker":
         return _model_picker_record_script(scenario)
     if scenario.name == "llamacpp-quickstart":
@@ -1437,7 +1586,15 @@ def record(name: str) -> int:
             rows=scenario.rows,
             idle_time_limit=scenario.idle_time_limit,
         )
-    if name in {"llamacpp-quickstart", "llamacpp-local"}:
+    if name in {
+        "tui-history",
+        "tui-transcript",
+        "tui-tools",
+        "model-picker",
+        "mcp-tool-schema",
+        "llamacpp-quickstart",
+        "llamacpp-local",
+    }:
         _skip_demo_setup(scenario.output)
     print(f"Recorded {scenario.output.relative_to(ROOT)}")
     return 0

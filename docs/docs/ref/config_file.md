@@ -119,7 +119,7 @@ conversation rather than in the tool description, so connecting a server with
 mention it in a prompt as `^tool:<name>`, use `/tools add <name>...`, or browse and pick
 functions with `/tools select`.
 
-In the [Live tool picker](../guides/tui.md#select-tool-definitions), `☑` means you've
+In the [Live tool picker](terminal.md#select-tool-definitions), `☑` means you've
 selected a definition for your next message. The dot on the right shows whether
 the current stub is already in context (`●`) or not (`○`). The text picker uses
 `[-]` for a signature already in context. You can still select it again.

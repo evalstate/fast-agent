@@ -9,159 +9,71 @@ social:
 
 ## Selecting a model
 
-Open the fullscreen picker with `fast-agent go --model`. In a chat, press
-**Ctrl+X** then **M** to switch, or **Ctrl+X** then **I** to insert a model
-name into your draft without switching.
+`fast-agent go` opens the picker if you haven't set a model. To choose a
+different one, run `fast-agent go --model`. Already in a chat? Press
+**Ctrl+X** then **M** to switch, or **Ctrl+X** then **I** to insert a name
+without switching.
 
-Type to filter. **Tab** changes tabs without clearing the filter. Use **↑** and
-**↓** to select a row and **Enter** to choose it.
+Type `sol` to filter, use **↑** and **↓** to highlight a model and **Enter**
+to start. **Tab** keeps the filter as you move between **Ready**, **My Models**
+and **Not ready**.
 
-### Log in to Codex
+Check the label before choosing. **Plan** uses your subscription.
+**$ Metered · API key** bills your API account, even if you're signed in to
+both. **Ready** checks local configuration, not your remaining quota.
 
-If you already use the Codex CLI, look for **Codex** on **Ready**. If it's
-missing, switch to **Not ready**, type `sol` and press **Enter** on the
-**Codex** row. Follow the sign-in instructions.
+=== "API key"
 
-![Not ready filtered to sol. The highlighted Codex row says Sign in.](../assets/models/picker/01-not-ready-codex.png)
+    ![Ready filtered to sol, highlighting OpenAI gpt-6.2-sol with metered API access](../assets/models/picker/02-ready-openai-api.png)
 
-To sign in from the terminal, run:
+    Set your [provider's environment variable](llm_providers.md#provider-quick-reference)
+    in the same shell. For example, in Bash:
 
-```bash
-fast-agent auth provider login codex
-```
+    ```bash
+    read -rsp "OpenAI API key: " OPENAI_API_KEY
+    export OPENAI_API_KEY
+    fast-agent go --model
+    ```
 
-If your account doesn't allow device login, add `--method browser`. After
-signing in, choose the **Codex** row marked **Plan** to use your subscription.
+    If the provider still appears under **Not ready**, run `fast-agent check`.
 
-### Use an API key
+=== "Codex plan"
 
-Set your provider's [environment variable](llm_providers.md#provider-quick-reference)
-in the shell where you run fast-agent. For example, to use the OpenAI API in Bash:
+    ![Not ready filtered to sol, with Sign in on the Codex row](../assets/models/picker/01-not-ready-codex.png)
 
-```bash
-read -rsp "OpenAI API key: " OPENAI_API_KEY
-export OPENAI_API_KEY
-fast-agent go --model
-```
+    Look for **Codex** on **Ready**. If it's missing, open **Not ready**,
+    press **Enter** on the Codex row and follow the sign-in instructions.
+    You can also run `fast-agent auth provider login codex`.
+    Add `--method browser` if your account doesn't allow device login.
 
-On **Ready**, type `sol` again. The **OpenAI** row says **$ Metered · API key**.
-Selecting it bills your API account, even if you're also signed in to Codex.
+=== "Exact name"
 
-![Ready filtered to sol. OpenAI gpt-6.2-sol is highlighted with the metered API key label.](../assets/models/picker/02-ready-openai-api.png)
+    ![Use this model previews the OpenAI route and high reasoning effort](../assets/models/picker/08-exact-model.png)
 
-If the provider still appears under **Not ready**, run `fast-agent check` in
-the same shell to see which credentials fast-agent found.
+    Paste `responses.gpt-6.2-sol?reasoning=high` to preview the exact model
+    and settings. For a short name like `sol`, press **Ctrl+G** to use it
+    as a preset rather than a filter. **Esc** restores the filter.
+    For an unrecognised name, include the provider, for example `generic.my-model`.
 
-### Enter a model by name
-
-Type `sol` to compare matching models, or paste a complete model string such as
-`responses.gpt-6.2-sol?reasoning=high` into the filter. **Use this model**
-shows the provider and settings you'll use. Press **Enter** to choose it,
-**F3** to adjust it, or **Ctrl+S** to save it under a new name.
-
-![An exact model string in the filter selects the metered OpenAI route with high reasoning.](../assets/models/picker/08-exact-model.png)
-
-To use a short name exactly as you would with `--model`, press **Ctrl+G**.
-For example, `sol` now selects the preset rather than filtering the list.
-Saved names work here too. **Esc** returns to your previous filter. If a
-name isn't recognised, specify the provider, for example `generic.my-model`.
-
-### Connect to llama.cpp or vLLM
-
-From **Ready**, press **Tab** once to open **My Models**. With the filter
-empty, you’ll see local servers and their model counts as the picker finds them.
-Select **llama.cpp** or **vLLM** and press **Enter** to see its models.
-Press **Ctrl+R** to refresh after starting or stopping a server.
-
-![My Models showing one model at localhost:9931 on llama.cpp and a vLLM connection shortcut.](../assets/models/picker/09-local-servers.png)
-
-**Not detected?** Press **Enter** on the **llama.cpp** or **vLLM** row
-to edit the suggested URL. The picker checks localhost
-ports **9931** and **8080** for llama.cpp, **8000** for vLLM, and configured
-loopback addresses. These checks send no credentials or prompts.
-
-**Connect by URL.** For a remote server or custom address, choose
-**+ Connect to endpoint…**, press **+** on any tab, or paste a URL directly
-into the picker. Leave **Authentication** on **None** for an open server.
-Press **Enter** to list its models.
-
-![Connect an endpoint with authentication set to None and Ctrl+R to find local servers.](../assets/models/picker/04-connect-local-endpoint.png)
-
-For a protected server, use HTTPS, even on localhost. Press **Tab** to move
-to **Authentication**, then **←** or **→** to choose:
-
-- **Environment variable**: enter the variable's name, not its value. A saved model stores just the name.
-- **Session bearer**: paste a token for this session only. You can't save a model with this token.
-
-**Choose a model.** Here, llama.cpp is serving Gemma 4 with a 16,384-token
-context window. Press **Enter** to use the selected model for this session.
-
-![Discovered models shows gemma-4-26B-A4B-it on llama.cpp with a 16,384-token context window.](../assets/models/picker/05-discovered-models.png)
-
-For vLLM, the picker uses the served model ID and context limit. An adapter
-can inherit the limit from its base model. For llama.cpp, the picker prefers
-the running slot's context window. **Configured** and **training** limits
-are estimates, not measurements.
-Browsing a router doesn't request that it load stopped models.
-
-Press **F3** to check the settings. The endpoint's reported reasoning levels
-take precedence over the model profile and are preserved when you save.
-A model can still reason even if it offers no adjustable effort levels.
-
-To keep the connection, press **Ctrl+S** on the model row. Name it
-`gemma-local` and press **Enter** to save. Press **Esc** to see it under **My Models → Saved**.
-Next time the server is running, start it with `fast-agent go --model gemma-local`.
-
-![My Models with gemma-local highlighted under Saved, below Connect to endpoint.](../assets/models/picker/03-my-models.png)
-
-Unsaved connections appear under **My Models → This session**. Save a model
-before restarting or passing its name to a worker. The worker needs the same
-saved model and access to the server.
-
-Local search also checks `LLAMA_CPP_URL`, `LLAMA_ARG_HOST`/`LLAMA_ARG_PORT`,
-`VLLM_BASE_URL`, and the `base_url` settings for `generic`, `openresponses`
-and `openai` (including their `*_BASE_URL` environment variables). Only
-`localhost`, `127.0.0.1` and `::1` are eligible. Other hosts require an
-explicit URL.
-
-For a local [llama.cpp server](providers/llamacpp.md), `fast-agent local`
-skips the picker and connects to the active model.
+For a local server, go straight to [My Models](#connect-to-llamacpp-or-vllm).
 
 ### Customise and save a model
 
-Highlight a model and press **F3**. Use **Tab** to move between fields and
-**←** or **→** to change reasoning effort. In this example a `128k` context
-window and a compaction point of `70` start compaction at 89,600 tokens.
+Press **F3** on a model to tune it. **Enter** applies the settings for this
+session. **Ctrl+S** saves a new copy without changing the original.
 
-![Tune model with xhigh reasoning, a 128k context window and the compaction preview at 70 percent.](../assets/models/picker/06-tune-sol.png)
-
-For a one-off change, press **Enter** to apply the settings to the row, then
-**Enter** again to use it. **Esc** in Tune discards your edits.
-
-To keep the settings, press **Ctrl+S** in Tune or on the model row. Enter a
-new name such as `sol-focus`, check the settings and press **Enter** to save.
-**Save as…** always creates a copy. It never replaces the original.
-
-![Save as with the name sol-focus and a preview of the settings to save.](../assets/models/picker/07-save-as.png)
-
-Press **Enter** again to use the copy. You'll find it under **My Models → Saved**
-and, when configured, under **Ready**. You can also start it by name:
-
-```bash
-fast-agent go --model sol-focus
-```
-
-The default file location is `.fast-agent/model-overlays/sol-focus.yaml`.
-See [Model overlays](model_overlays.md) for the file format.
-
-Watch the steps from filtering for `sol` to saving `sol-focus`:
+Watch how to turn `sol` into `sol-focus`. The replay uses placeholder credentials
+and doesn't send a prompt.
 
 <div
   class="fa-terminal-demo"
+  role="group"
+  aria-label="Terminal recording: tune a model and save it as sol-focus"
+  data-fa-asciinema-autoplay="false"
   data-fa-asciinema-cast="../../assets/models/model-picker.cast"
   data-fa-asciinema-cols="104"
   data-fa-asciinema-rows="22"
-  data-fa-asciinema-poster="npt:0:01.5"
+  data-fa-asciinema-poster="npt:0:06.3"
   data-fa-asciinema-speed="1"
   data-fa-asciinema-idle-time-limit="1.3"
   data-fa-asciinema-fit="width"
@@ -181,11 +93,50 @@ Cast asset:
 - Replay locally: asciinema play docs/docs/assets/models/model-picker.cast
 -->
 
+1. Use **←** or **→** to change reasoning effort. Move between fields with **Tab**.
+2. Set the context window to `128k` and the compaction point to `70`.
+   The [preview](../assets/models/picker/06-tune-sol.png) shows compaction at 89,600 tokens.
+3. Press **Ctrl+S**, name the copy `sol-focus` and press **Enter** to save.
+   Press **Enter** again to start it.
+
+![Save as previews the provider, context window and defaults for sol-focus](../assets/models/picker/07-save-as.png)
+
+Next time, choose **My Models → Saved** or run `fast-agent go --model sol-focus`.
+The [model overlay](model_overlays.md) defaults to `.fast-agent/model-overlays/sol-focus.yaml`.
+
+### Connect to llama.cpp or vLLM
+
+Open **My Models** with an empty filter. Select a detected server and press
+**Enter** to list its models. **Ctrl+R** refreshes the list.
+
+![My Models finds one llama.cpp model at localhost:9931. vLLM is not detected.](../assets/models/picker/09-local-servers.png)
+
+**Not detected?** Press **Enter** on the server to edit its URL.
+For another address, press **+** or paste the URL into the picker.
+
+![Connect an endpoint with Authentication set to None](../assets/models/picker/04-connect-local-endpoint.png)
+
+Leave **Authentication** on **None** for an open server. For a protected server,
+use HTTPS even on localhost. Press **Tab**, then **←** or **→** to choose
+**Environment variable** (enter the variable name, not its value) or **Session
+bearer** (a temporary token you can't save). Press **Enter** to connect.
+
+![Discovered models lists Gemma 4 with a 16,384-token window on llama.cpp](../assets/models/picker/05-discovered-models.png)
+
+Press **Enter** to use the selected model for this session, or **Ctrl+S** to save it as
+`gemma-local`. After saving, press **Esc** to see it under **Saved**.
+
+![My Models with gemma-local selected under Saved](../assets/models/picker/03-my-models.png)
+
+With the server running, use `fast-agent go --model gemma-local` to reconnect.
+For [llama.cpp](providers/llamacpp.md), `fast-agent local` starts the active
+model without opening the picker.
+
 ### Model picker and defaults
 
-The fullscreen picker opens automatically when no AgentCard, `--model`,
-`default_model` or `FAST_AGENT_MODEL` selects a model. **Ready** lists recent
-choices first. `fast-agent go --resume` restores the session's own model.
+An AgentCard, `--model`, `default_model` or `FAST_AGENT_MODEL` can select a
+model at startup. `fast-agent go --resume` restores the session's own model.
+**Ready** lists recent choices first.
 
 | To… | In the fullscreen picker |
 | --- | --- |
@@ -200,6 +151,20 @@ choices first. `fast-agent go --resume` restores the session's own model.
 In scrollback mode (`--live-mode scrollback`) and the classic interface
 (`--tui`), the startup picker opens inline. **Tab** switches between providers
 and models, **Enter** selects, and **q** cancels.
+
+#### Local discovery
+
+- **Addresses.** The picker checks llama.cpp on ports **9931** and **8080** and
+  vLLM on **8000**. It also checks `LLAMA_CPP_URL`, `LLAMA_ARG_HOST`/`LLAMA_ARG_PORT`,
+  `VLLM_BASE_URL` and `base_url` settings for `generic`, `openresponses` and `openai`
+  (including `*_BASE_URL`). Only `localhost`, `127.0.0.1` and `::1` are eligible.
+  Automatic checks send no credentials or prompts and don't load stopped models.
+- **Settings.** vLLM supplies the served model ID and context limit. An adapter can
+  inherit its base model's limit. For llama.cpp the running slot takes priority;
+  configured and training limits are estimates. Reported reasoning levels override
+  profile defaults and survive saving. Models can still reason without an effort selector.
+- **Reuse.** Unsaved models appear under **My Models → This session**. A worker
+  needs the same saved name and access to the server.
 
 ### Using presets
 

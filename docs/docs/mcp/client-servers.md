@@ -204,10 +204,10 @@ the model has its current definition. The empty dot (`○`) beside
 `hf__hf_collections_search` means its definition isn't in context now.
 A tool marked **API + code** can be called directly or from Python.
 
-- **Enter** toggles details. **t** opens the [tool picker](../guides/tui.md#select-tool-definitions)
+- **Enter** toggles details. **t** opens the [tool picker](../ref/terminal.md#select-tool-definitions)
   at that tool.
 - **Ctrl+R** rereads local state and keeps your selection. To fetch a fresh
-  catalog from the server, use the [Cache tab](../guides/tui.md#inspect-the-tool-cache).
+  catalog from the server, use the [Cache tab](../ref/terminal.md#inspect-the-tool-cache).
 
 ### Tool catalog reuse
 

@@ -22,6 +22,12 @@
   --term-color-15: #1c1a16;
 }
 
+/* Live highlights the focused tool with ANSI black behind white text.
+   In the light palette both map to ink, so give the row a pale background. */
+.fa-terminal-demo .asciinema-player-theme-fast-agent-light .bg-0 {
+  --bg: #d6e8e5;
+}
+
 .asciinema-player-theme-fast-agent-dark {
   --term-color-foreground: #f0ece2;
   --term-color-background: #0b0c0f;

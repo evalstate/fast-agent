@@ -116,6 +116,46 @@ def test_mcp_inspect_recorders_use_high_resolution_timelines() -> None:
     assert """wait_for_pane "$SESSION" 'Docs Legacy Remote'""" in legacy_script
 
 
+def test_history_replay_loads_and_edits_an_earlier_prompt() -> None:
+    path = ROOT / "docs" / "docs" / "assets" / "tui" / "tui-history.cast"
+    plain = strip_ansi(_cast_output(path)).replace("\x1b(B", "")
+    search = plain.index("type to filter history")
+    match = plain.index("1 of 3", search)
+    assert "Suggest a title for a trail guide. Keep it under five words." in plain[match:]
+
+
+def test_transcript_replay_exposes_both_sandbox_steps() -> None:
+    path = ROOT / "docs" / "docs" / "assets" / "tui" / "tui-transcript.cast"
+    plain = strip_ansi(_cast_output(path)).replace("\x1b(B", "")
+    group = plain.index("2 steps")
+    search = plain.index('search_tools(query="whoami"', group)
+    profile = plain.index("await hf__hf_whoami()", search)
+    assert '"username": "docs-demo"' in plain[profile:]
+
+
+def test_tool_picker_replay_ends_with_a_draft_not_a_tool_call() -> None:
+    path = ROOT / "docs" / "docs" / "assets" / "tui" / "tui-tools.cast"
+    plain = strip_ansi(_cast_output(path)).replace("\x1b(B", "")
+    shown = plain.index("filter · in context")
+    hidden = plain.index("filter · not shown", shown)
+    called = plain.index("filter · called", hidden)
+    assert "hf__hf_whoami" in plain[shown:hidden]
+    assert "staged 1" in plain[hidden:called]
+    assert "hf__hf_whoami" in plain[called:]
+    assert plain.rstrip().endswith("^tool:hf__gr1_z_image_turbo_generate Paint a lake at sunrise.")
+
+
+def test_model_picker_replay_saves_the_tuned_model() -> None:
+    path = ROOT / "docs" / "docs" / "assets" / "models" / "model-picker.cast"
+    plain = strip_ansi(_cast_output(path)).replace("\x1b(B", "")
+    tune = plain.index("tune model")
+    save = plain.index("Save as", tune)
+    assert "89,600 tokens" in plain[tune:save]
+    assert "1 saved" in plain[save:]
+    assert "sol-focus" in plain[save:]
+    assert "reasoning=xhigh&context_window=128000&compact_at=0.7" in plain[save:]
+
+
 def test_llamacpp_quickstart_discovers_a_model_without_the_picker() -> None:
     path = ROOT / "docs" / "docs" / "assets" / "models" / "llamacpp-quickstart.cast"
     plain = strip_ansi(_cast_output(path)).replace("\x1b(B", "")
