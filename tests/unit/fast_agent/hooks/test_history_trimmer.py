@@ -183,7 +183,8 @@ class TestTrimToolLoopHistory:
     """Tests for the full trim_tool_loop_history hook."""
 
     @pytest.mark.asyncio
-    async def test_trims_history_when_turn_complete(self):
+    @pytest.mark.parametrize("prompts", [["hello"], ["plan a trip", "stay under $500"]])
+    async def test_trims_history_when_turn_complete(self, prompts: list[str]):
         """Test that history is trimmed when turn is complete."""
 
         # Create a mock agent with message history
@@ -197,7 +198,7 @@ class TestTrimToolLoopHistory:
 
             def __init__(self):
                 self._history = [
-                    _make_user_msg("hello"),
+                    *[_make_user_msg(prompt) for prompt in prompts],
                     _make_assistant_msg("tool 1", True),
                     _make_user_msg("result 1", True),
                     _make_assistant_msg("tool 2", True),
@@ -233,12 +234,12 @@ class TestTrimToolLoopHistory:
 
         await trim_tool_loop_history(ctx)
 
-        # History should be trimmed
-        assert len(agent.message_history) == 4
-        assert _first_text(agent.message_history[0]) == "hello"
-        assert _first_text(agent.message_history[1]) == "tool 2"
-        assert _first_text(agent.message_history[2]) == "result 2"
-        assert _first_text(agent.message_history[3]) == "done"
+        assert [_first_text(msg) for msg in agent.message_history] == [
+            *prompts,
+            "tool 2",
+            "result 2",
+            "done",
+        ]
 
     @pytest.mark.asyncio
     async def test_does_not_trim_when_turn_not_complete(self):
