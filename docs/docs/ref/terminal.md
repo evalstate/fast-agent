@@ -241,67 +241,23 @@ heading. `/history rewind` and the `/history` turn table count turns the same wa
 
 ## Inspecting tool schemas
 
-Use `/tools` to list tools available to the active agent. Use `/tools <name>`
-to inspect a tool declaration (in Code/PTC mode, `/tools select` opens an
-interactive picker to attach `^tool:` function definitions to your next message,
-and `/tools ptc` shows the verbatim code tool description sent to the model):
+Open `/tools`, then use **↑** and **↓** to preview a tool without running it.
+To see its full input schema and any declared output schema, press **Esc**
+and run `/tools <name>`.
 
-- the input JSON Schema is always shown;
-- when an MCP tool declares an `outputSchema`, fast-agent identifies it as a
-  structured output schema and shows the complete schema.
-
-```text
-/tools
-/tools hf__hf_whoami
-```
-
-For on-demand and late functions, `seen` means the current definition is in
-the model’s context. `changed` means an older definition is in context and
-the next model step will receive the update. Neither badge means the tool ran.
-Invocation counts come from the
-agent’s retained history, including calls inside `exec_sandbox`. For example,
-searching for `hf_job_run` and then running `hf jobs run` via `shell()` counts
-as a search and a shell call, not an MCP tool call. `catalog 15m` shows the age
-of the local catalog snapshot, not a guarantee that the next listing is cached.
-The `stale` badge means the catalog has expired or been invalidated, not that
-a previous call reported a stale definition.
-
-To inspect one server, open `/mcp`, select the server and tab to **Tools**.
-This read-only list shows tools available to the agent from the local catalog.
-A **sent + code** badge means the model can call the tool both directly and
-from code. Use **[** and **]** to switch servers, **Enter** to toggle details,
-or **t** to open `/tools` at the selected tool. **Ctrl+R** rereads local state
-and keeps your selection; use **Cache** to refresh the catalog from the server.
-
-Open **`/mcp cache`** or select a server in `/mcp` and tab to **Cache**.
-Use **[** and **]** to switch servers. Opening the tab reads local state only.
-It shows the [effective policy](../mcp/client-servers.md#tool-catalog-reuse),
-catalog age and lifetime, disk entry, reuse counts and tag activity.
-
-**Model context** counts reachable tools. **Current** means the model has the
-current definition, **changed** means it has an older one, and **unseen** means
-the definition hasn't been disclosed in the retained conversation. **Upfront**
-tools are included automatically rather than loaded on demand.
-
-| Key in Cache | Action for the selected server |
-|---|---|
-| **Ctrl+R** | Fetch a fresh catalog. In Connection and Activity this only refreshes status. |
-| **Ctrl+D** | Clear the disk entry without changing the active catalog or model context. |
-| **m** | Choose **t** (TTL), **o** (optimistic), or **b** (bypass). **Esc** cancels. |
-
-During a turn, you can inspect the cache but not change it.
-
-Try `/tools` to browse the two tools on the demo server, then press **Esc**
-and run `/tools hf__hf_whoami`. **Page Up** shows the input and output schemas
-together. This recording uses a local Hugging Face fixture; inspecting its
-declaration doesn't call the tool.
+For example, after [connecting Hugging Face as `hf`](../guides/tui.md#inspect-an-mcp-call),
+try `/tools hf__hf_whoami`. **Page Up** shows the two schemas together.
+The recording uses a local example server.
 
 <div
   class="fa-terminal-demo"
+  role="group"
+  aria-label="Terminal recording: browse tools and inspect a profile schema"
+  data-fa-asciinema-autoplay="false"
   data-fa-asciinema-cast="../../assets/tui/mcp-tool-schema.cast"
   data-fa-asciinema-cols="88"
   data-fa-asciinema-rows="28"
-  data-fa-asciinema-poster="npt:0:06"
+  data-fa-asciinema-poster="npt:0:10.7"
   data-fa-asciinema-speed="1"
   data-fa-asciinema-idle-time-limit="3"
   data-fa-asciinema-fit="width"
@@ -320,6 +276,70 @@ Cast asset:
 - Regenerate: uv run scripts/docs.py cast-build mcp-tool-schema
 - Replay locally: asciinema play docs/docs/assets/tui/mcp-tool-schema.cast
 -->
+
+### Select tool definitions
+
+With [programmatic tool calling](config_file.md#programmatic-tool-calling-ptc)
+enabled, open `/tools select`. **Space** checks a function. **Enter** adds
+the selected `^tool:` mentions to your draft.
+[Watch the steps](../guides/tui.md#choose-tools-for-a-prompt).
+
+![Two checked Hugging Face functions: dataset rows is already in context at +0; dataset structure would add 702 tokens](../assets/readme/ptc-tool-select.png)
+
+Both functions are checked, but only **dataset structure** adds tokens.
+The model already has the definition for **dataset rows**.
+
+| Mark | What it tells you |
+| --- | --- |
+| `☑` / `☐` | Whether you've selected the definition for the next message. |
+| `●` / `○` | Whether the model already has the current definition in context. |
+| `+702` | Estimated extra tokens for the definition, not the cost of running the tool. |
+| `×1` | One call in retained history, including calls from inside `exec_sandbox`. |
+| `changed` | The model has an older definition. It gets the update on the next step. |
+
+Checking a box doesn't fill the dot. The model gets the definition when you
+send the mention or when `search_tools()` returns it.
+
+Press **Ctrl+F** to cycle **All → In context → Not shown → Called**.
+This works alongside text search. To inspect a single server, use
+[the Tools tab in `/mcp`](../mcp/client-servers.md#inspect-tools-by-server).
+
+### What the model receives
+
+- **API** lists tools sent with the request, including `exec_sandbox`.
+- **Upfront** lists Python functions described in `exec_sandbox`. Use
+  `/tools ptc` to read the exact description.
+- **Searchable** functions can be called by name even without a definition
+  in context. That's how a tool can show both `×1` and `○`.
+
+Only the tool that ran gets a call count. Searching for `hf_job_run` and then
+running `hf jobs run` via `shell()` counts as a search and a shell call,
+not an MCP tool call.
+
+### Inspect the tool cache
+
+`catalog 15m` shows the age of the local catalog snapshot, not a guarantee
+that the next listing is cached.
+The `stale` badge means the catalog has expired or been invalidated, not that
+a previous call reported a stale definition.
+
+Open **`/mcp cache`** or select a server in `/mcp` and tab to **Cache**.
+Use **[** and **]** to switch servers. Opening the tab reads local state only.
+It shows the [effective policy](../mcp/client-servers.md#tool-catalog-reuse),
+catalog age and lifetime, disk entry, reuse counts and tag activity.
+
+**Model context** counts reachable tools. **Current** means the model has the
+current definition, **changed** means it has an older one, and **unseen** means
+the definition hasn't been disclosed in the retained conversation. **Upfront**
+tools are included automatically rather than loaded on demand.
+
+| Key in Cache | Action for the selected server |
+|---|---|
+| **Ctrl+R** | Fetch a fresh catalog. In Connection and Activity this only refreshes status. |
+| **Ctrl+D** | Clear the disk entry without changing the active catalog or model context. |
+| **m** | Choose **t** (TTL), **o** (optimistic), or **b** (bypass). **Esc** cancels. |
+
+During a turn, you can inspect the cache but not change it.
 
 ## Shell integration
 

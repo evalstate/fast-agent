@@ -89,8 +89,9 @@ account credentials. Choose the scenario by what you want to show:
 | --- | --- |
 | `tui-history` | Recall a prompt, filter history with **Ctrl+R** and edit the match without sending it. |
 | `tui-transcript` | Focus the transcript with **Shift+↑** and open the search and Python call for a local Hugging Face fixture. |
+| `tui-tools` | Filter the local catalog with **Ctrl+F** and add a tool definition to the draft without invoking the tool. |
 | `tui-shell` | Review Git changes, check inference with **F4**, then copy shell output into a draft. |
-| `model-picker` | Open `fast-agent go --model`, switch providers, filter models and toggle long context with placeholder keys. |
+| `model-picker` | Filter for `sol`, tune reasoning, context and compaction, then save `sol-focus` with placeholder credentials. |
 | `skills-direct-install`, `skills-slash-commands` | Install and check for updates from a temporary Git repository using the CLI or fullscreen Live. |
 | `skills-over-mcp` | Browse and install from a local SEP-2640 server. The manifest digest checks integrity, not publisher identity. |
 | `mcp-tool-schema` | Browse `/tools` and inspect the input and output schemas of `hf__hf_whoami`. |

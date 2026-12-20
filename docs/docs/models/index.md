@@ -7,51 +7,73 @@ social:
   alt: fast-agent social card — Getting Started with Models
 ---
 
-**`fast-agent`** has native support for **OpenAI Responses** and **Chat Completions**, **Anthropic Messages**, **Google GenAI**, **DeepSeek Responses**, and **Amazon Bedrock** APIs.
+## Selecting a model
 
-OpenAI Codex users can use their subscription with **`fast-agent`**, using their existing installation or logging in with `fast-agent auth provider login codex`.
+`fast-agent go` opens the picker if you haven't set a model. To choose a
+different one, run `fast-agent go --model`. Already in a chat? Press
+**Ctrl+X** then **M** to switch, or **Ctrl+X** then **I** to insert a name
+without switching.
 
-Chat Completions models are also available via **Microsoft Azure**, and supported Anthropic models are available on **Google Vertex**.
+Type `sol` to filter, use **↑** and **↓** to highlight a model and **Enter**
+to start. **Tab** keeps the filter as you move between **Ready**, **My Models**
+and **Not ready**.
 
-Local models with [**llama.cpp**](providers/llamacpp.md) are directly supported, with automatic configuration and connection with the Responses API.
+Check the label before choosing. **Plan** uses your subscription.
+**$ Metered · API key** bills your API account, even if you're signed in to
+both. **Ready** checks local configuration, not your remaining quota.
 
-## Selecting a Model
+=== "API key"
 
-#### Model Picker and Defaults
+    ![Ready filtered to sol, highlighting OpenAI gpt-6.2-sol with metered API access](../assets/models/picker/02-ready-openai-api.png)
 
-In an interactive, non-resumed run, **`fast-agent`** opens the model picker
-when no model resolves from an AgentCard, `--model`, `default_model`, or
-`FAST_AGENT_MODEL`. The picker is not used for `--resume`; the saved session
-model is restored.
+    Set your [provider's environment variable](llm_providers.md#provider-quick-reference)
+    in the same shell. For example, in Bash:
 
-Use `fast-agent go --model` to open the picker explicitly.
+    ```bash
+    read -rsp "OpenAI API key: " OPENAI_API_KEY
+    export OPENAI_API_KEY
+    fast-agent go --model
+    ```
 
-- In Live fullscreen (the interactive default), the picker opens as the
-  same bottom sheet as `Ctrl+X m`. Switch providers with `←`/`→` or `Tab`,
-  type to filter models, and press `Enter` to select. `?` toggles details,
-  `Ctrl+G` opens custom model entry, and `Esc` clears the filter or cancels.
-  Each model shows its active context window when known. On supported models,
-  `Alt+C` toggles long context before selection. Details show the larger window
-  available; using it may increase costs.
-  The last-used model starts selected. If a previous session is available,
-  press `↑` from the first model with an empty filter, then `Enter` to resume it,
-  or press `Ctrl+R` directly. `↓` or `Esc` returns from Resume to the model list.
-  Resuming restores the session's saved model, not the highlighted model.
-- In Live scrollback (`--live-mode scrollback`) or the classic interface (`--tui`),
-  the picker opens inline,
-  preserving terminal history. Use `Tab` to switch between providers and
-  models, `↑`/`↓` to move, `Enter` to select, and `q` to cancel.
+    If the provider still appears under **Not ready**, run `fast-agent check`.
 
-The fullscreen picker in action: switch providers, filter their catalogs, and
-enable long context before starting a session. The recording uses placeholder
-keys and does not send any model requests.
+=== "Codex plan"
+
+    ![Not ready filtered to sol, with Sign in on the Codex row](../assets/models/picker/01-not-ready-codex.png)
+
+    Look for **Codex** on **Ready**. If it's missing, open **Not ready**,
+    press **Enter** on the Codex row and follow the sign-in instructions.
+    You can also run `fast-agent auth provider login codex`.
+    Add `--method browser` if your account doesn't allow device login.
+
+=== "Exact name"
+
+    ![Use this model previews the OpenAI route and high reasoning effort](../assets/models/picker/08-exact-model.png)
+
+    Paste `responses.gpt-6.2-sol?reasoning=high` to preview the exact model
+    and settings. For a short name like `sol`, press **Ctrl+G** to use it
+    as a preset rather than a filter. **Esc** restores the filter.
+    For an unrecognised name, include the provider, for example `generic.my-model`.
+
+For a local server, go straight to [My Models](#connect-to-llamacpp-or-vllm).
+
+### Customise and save a model
+
+Press **F3** on a model to tune it. **Enter** applies the settings for this
+session. **Ctrl+S** saves a new copy without changing the original.
+
+Watch how to turn `sol` into `sol-focus`. The replay uses placeholder credentials
+and doesn't send a prompt.
 
 <div
   class="fa-terminal-demo"
+  role="group"
+  aria-label="Terminal recording: tune a model and save it as sol-focus"
+  data-fa-asciinema-autoplay="false"
   data-fa-asciinema-cast="../../assets/models/model-picker.cast"
   data-fa-asciinema-cols="104"
-  data-fa-asciinema-rows="18"
-  data-fa-asciinema-poster="npt:0:01.5"
+  data-fa-asciinema-rows="22"
+  data-fa-asciinema-poster="npt:0:06.3"
   data-fa-asciinema-speed="1"
   data-fa-asciinema-idle-time-limit="1.3"
   data-fa-asciinema-fit="width"
@@ -71,16 +93,83 @@ Cast asset:
 - Replay locally: asciinema play docs/docs/assets/models/model-picker.cast
 -->
 
-### Using Presets
+1. Use **←** or **→** to change reasoning effort. Move between fields with **Tab**.
+2. Set the context window to `128k` and the compaction point to `70`.
+   The [preview](../assets/models/picker/06-tune-sol.png) shows compaction at 89,600 tokens.
+3. Press **Ctrl+S**, name the copy `sol-focus` and press **Enter** to save.
+   Press **Enter** again to start it.
 
-The quickest way to get started is to use the convenience presets for popular models, for example:
+![Save as previews the provider, context window and defaults for sol-focus](../assets/models/picker/07-save-as.png)
 
-```bash
-fast-agent --model opus      # Use the most recent opus model
-fast-agent --model codexplan # Use the latest supported Codex Subscription Model
-```
+Next time, choose **My Models → Saved** or run `fast-agent go --model sol-focus`.
+The [model overlay](model_overlays.md) defaults to `.fast-agent/model-overlays/sol-focus.yaml`.
 
-Use `fast-agent model presets` to see the current shortcuts.
+### Connect to llama.cpp or vLLM
+
+Open **My Models** with an empty filter. Select a detected server and press
+**Enter** to list its models. **Ctrl+R** refreshes the list.
+
+![My Models finds one llama.cpp model at localhost:9931. vLLM is not detected.](../assets/models/picker/09-local-servers.png)
+
+**Not detected?** Press **Enter** on the server to edit its URL.
+For another address, press **+** or paste the URL into the picker.
+
+![Connect an endpoint with Authentication set to None](../assets/models/picker/04-connect-local-endpoint.png)
+
+Leave **Authentication** on **None** for an open server. For a protected server,
+use HTTPS even on localhost. Press **Tab**, then **←** or **→** to choose
+**Environment variable** (enter the variable name, not its value) or **Session
+bearer** (a temporary token you can't save). Press **Enter** to connect.
+
+![Discovered models lists Gemma 4 with a 16,384-token window on llama.cpp](../assets/models/picker/05-discovered-models.png)
+
+Press **Enter** to use the selected model for this session, or **Ctrl+S** to save it as
+`gemma-local`. After saving, press **Esc** to see it under **Saved**.
+
+![My Models with gemma-local selected under Saved](../assets/models/picker/03-my-models.png)
+
+With the server running, use `fast-agent go --model gemma-local` to reconnect.
+For [llama.cpp](providers/llamacpp.md), `fast-agent local` starts the active
+model without opening the picker.
+
+### Model picker and defaults
+
+An AgentCard, `--model`, `default_model` or `FAST_AGENT_MODEL` can select a
+model at startup. `fast-agent go --resume` restores the session's own model.
+**Ready** lists recent choices first.
+
+| To… | In the fullscreen picker |
+| --- | --- |
+| Use a name exactly as with `--model` | **Ctrl+G**; **Esc** restores the filter |
+| Find local servers | Open **My Models**. **Ctrl+R** refreshes the list. |
+| Inspect the selected model | **F2** |
+| Change reasoning effort | **F6** or **Shift+F6** |
+| Toggle long context, where supported | **Alt+C**. A larger window can increase cost. |
+| Change tabs while filtering | **Tab** or **F4**. **←** and **→** move the text cursor. |
+| Resume at startup | **Ctrl+R** on unfiltered **Ready** for the last session, or **Ctrl+O** for the session list |
+
+In scrollback mode (`--live-mode scrollback`) and the classic interface
+(`--tui`), the startup picker opens inline. **Tab** switches between providers
+and models, **Enter** selects, and **q** cancels.
+
+#### Local discovery
+
+- **Addresses.** The picker checks llama.cpp on ports **9931** and **8080** and
+  vLLM on **8000**. It also checks `LLAMA_CPP_URL`, `LLAMA_ARG_HOST`/`LLAMA_ARG_PORT`,
+  `VLLM_BASE_URL` and `base_url` settings for `generic`, `openresponses` and `openai`
+  (including `*_BASE_URL`). Only `localhost`, `127.0.0.1` and `::1` are eligible.
+  Automatic checks send no credentials or prompts and don't load stopped models.
+- **Settings.** vLLM supplies the served model ID and context limit. An adapter can
+  inherit its base model's limit. For llama.cpp the running slot takes priority;
+  configured and training limits are estimates. Reported reasoning levels override
+  profile defaults and survive saving. Models can still reason without an effort selector.
+- **Reuse.** Unsaved models appear under **My Models → This session**. A worker
+  needs the same saved name and access to the server.
+
+### Using presets
+
+Run `fast-agent model presets` to list the built-in names. To skip the picker,
+pass a name directly, for example `fast-agent go --model codexplan`.
 
 ### Interactive Model Commands
 
@@ -291,8 +380,9 @@ provider.model_name[?reasoning=value][&query=value...]
 `ptc=on|true|off|false` (any provider) enables or disables
 [programmatic tool calling](../ref/config_file.md#programmatic-tool-calling-ptc).
 For example, `glm53flash?ptc=off` disables PTC, while `glm53?ptc=on` enables it.
-The CLI flags `--ptc` / `--ptc-all` / `--no-ptc` take precedence over the model string.
-`--ptc-all` enables PTC with all function stubs upfront.
+The CLI flags `--ptc`, `--ptc-search`, `--ptc-all` and `--no-ptc` take precedence over the model string.
+`--ptc-search` enables PTC and forces [tool search](../ref/config_file.md#tool-search)
+even for small catalogs. `--ptc-all` enables PTC with all function stubs upfront.
 
 --8<-- "_generated/ptc_model_defaults.md"
 

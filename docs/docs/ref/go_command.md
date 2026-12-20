@@ -98,7 +98,8 @@ not need to inspect Fast-Agent session files or private message channels.
 - `-xx`: Enable both local shell access and built-in subagents
 - `--no-shell`: Disable local shell/filesystem tools, even when skills or agent config request them
 - `--ptc` / `--no-ptc`: Enable or disable [programmatic tool calling](config_file.md#programmatic-tool-calling-ptc), overriding the model string, YAML configuration and model default. Local POSIX environments only.
-- `--ptc-all`: Enable programmatic tool calling with all function stubs upfront instead of deferring them behind `search_tools()`. Cannot be combined with `--no-ptc`.
+- `--ptc-search`: Enable PTC and force [tool search](config_file.md#tool-search) for eligible functions even when their stubs total 32 KiB or less. Cannot be combined with `--ptc-all` or `--no-ptc`.
+- `--ptc-all`: Enable PTC with all function stubs upfront. Cannot be combined with `--ptc-search` or `--no-ptc`.
 - `--reload`: Enable manual AgentCard reloads with `/reload`
 - `--watch`: Watch AgentCard paths and reload automatically
 - `--live`: Explicitly request Live mode. Requires interactive TTY stdin and stdout and a non-dumb terminal; cannot be combined with `--quiet` or one-shot options.

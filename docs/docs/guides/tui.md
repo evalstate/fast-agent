@@ -86,9 +86,9 @@ choose a match and **Tab** to complete it.
 
 | Try | What it does |
 | --- | --- |
-| `/model` | Show the current [model and its settings](../models/index.md). |
+| `/model` | Check the current model. Use `/model switch` to [choose another](../models/index.md#selecting-a-model). |
 | `/mcp` | Check connections or [connect a server](#inspect-an-mcp-call). |
-| `/tools` | Browse [tool definitions](../ref/terminal.md#inspecting-tool-schemas) without calling them. |
+| `/tools` | Inspect a tool or [add its definition to a prompt](#choose-tools-for-a-prompt). |
 | `/skills` | Browse [skills](skills.md) available to your agent. |
 | `/history review` | Read the last turn, including output shortened in the transcript. |
 | `/copy` | Copy the latest response or code. |
@@ -149,8 +149,48 @@ Cast asset:
    Continue down to `hf.hf_whoami` and press **Enter** again.
 3. Press **Esc** to return to the prompt with [both steps open](../assets/tui/whoami-expanded.png).
 
-*The replay uses a scripted model and a local MCP server with a fictional account.
-Your model may take different steps.*
+## Choose tools for a prompt
+
+Know which tool you want? In the same session, run `/tools select` to give the
+model its definition. This doesn't run the tool.
+
+1. Press **Ctrl+F** to see definitions **in context**. The profile tool has a
+   filled dot (`●`) and `×1` because the model found it and called it once.
+2. Press **Ctrl+F** again for **not shown**. Select a tool with **Space**.
+3. Press **Enter** to put a `^tool:` mention in your draft. Add your instructions
+   before sending.
+
+<div
+  class="fa-terminal-demo"
+  role="group"
+  aria-label="Terminal recording: filter tool definitions and add an image tool to a draft"
+  data-fa-asciinema-cast="../../assets/tui/tui-tools.cast"
+  data-fa-asciinema-cols="100"
+  data-fa-asciinema-rows="24"
+  data-fa-asciinema-poster="npt:0:10.2"
+  data-fa-asciinema-speed="1"
+  data-fa-asciinema-idle-time-limit="2"
+  data-fa-asciinema-fit="width"
+  data-fa-asciinema-autoplay="false"
+>
+  <div class="fa-terminal-theme-switch" aria-label="Terminal theme">
+    <button type="button" data-fa-terminal-theme="auto">Auto</button>
+    <button type="button" data-fa-terminal-theme="light">Light</button>
+    <button type="button" data-fa-terminal-theme="dark">Dark</button>
+  </div>
+  <div data-fa-asciinema-target></div>
+</div>
+
+<!--
+Cast asset:
+- Source: docs/docs/assets/tui/tui-tools.cast
+- Regenerate: uv run --no-sync scripts/docs.py cast-build tui-tools
+- Replay locally: asciinema play docs/docs/assets/tui/tui-tools.cast
+-->
+
+*Both MCP replays use a scripted model and a local server with two example tools.
+[Read the tool picker](../ref/terminal.md#select-tool-definitions) for more on
+checkmarks, dots and token estimates.*
 
 ## Generate an image with `/image-gen`
 

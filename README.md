@@ -61,9 +61,9 @@ Instead of serializing dozens of tool round-trips through the context window, **
 - **Persistent cell state**: keep structured intermediate values across sandbox turns via `store()` / `load()`.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/readme/ptc-tool-select.png" alt="Live /tools select sheet staging two deferred MCP tools, with token estimates and a typed Python preview" width="880" />
+  <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/readme/ptc-tool-select.png" alt="Live /tools select with two Hugging Face functions checked. The filled dot marks the stub already in context; the other adds 702 tokens." width="880" />
   <br />
-  <sub>Staging two tools from a sample model-hub catalog.</sub>
+  <sub>Staging two Hugging Face functions. Checkboxes select definitions for the next message; filled dots show which are already in context.</sub>
 </p>
 
 See **[CLI Reference (`fast-agent go`)](https://fast-agent.ai/ref/go_command/)** and **[Configuration](https://fast-agent.ai/ref/config_file/)**.

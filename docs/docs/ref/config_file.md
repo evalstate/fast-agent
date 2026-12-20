@@ -60,7 +60,7 @@ rather than sending every result back into its context.
 
 Enablement precedence (highest first):
 
-1. CLI `--ptc` / `--ptc-all` to enable, or `--no-ptc` to disable.
+1. CLI `--ptc`, `--ptc-search` or `--ptc-all` to enable, or `--no-ptc` to disable.
 2. Model query `ptc=on|true|off|false`, for example `glm53flash?ptc=off`.
 3. YAML `ptc.enabled: true` or `false`.
 4. Model database default (see [PTC model defaults](#ptc-model-defaults)).
@@ -70,26 +70,48 @@ exposure settings are independent of enablement:
 
 --8<-- "_generated/ptc_config_snippet.md"
 
-By default, when there are more than three non-built-in sandbox functions, their stubs
-are deferred and the model can find them with `search_tools()`. Set `ptc.search: false`
-to include all function stubs upfront without changing whether PTC is enabled.
-`--ptc-all` both enables PTC and disables search for the run.
+#### Tool search
 
-Deferred functions remain callable: built-in functions (shell, files, `subagent`, ...) and
-tools also exposed directly stay listed in `exec_sandbox`, and the model is told which
-sources are searchable (for example `github: 91 functions`) in the conversation rather than
-in the tool description, so connecting a server with `/mcp connect` does not rewrite it.
+With the default `canonical` function names and `ptc.search: true`, built-ins and tools
+also exposed directly stay listed in `exec_sandbox`. If the **combined size** of the
+remaining Python stubs exceeds **32 KiB** (32,768 UTF-8 bytes), fast-agent defers all
+of those stubs, not just the ones over the limit. The number of tools doesn't matter.
+
+Deferred functions remain callable and are still type-checked by default. The model
+can print the result of `search_tools()` in `exec_sandbox` to discover them:
+
+| Call | Result |
+| --- | --- |
+| `await search_tools()` | Searchable sources and function counts |
+| `await search_tools(server="github")` | One-line signatures for that source |
+| `await search_tools(query="list issues")` | Ranked Python stubs with documentation when available; additional matches may appear as signatures to fit the result budget |
+
+Set `ptc.search: false` to include all stubs upfront without changing whether PTC is
+enabled. For a single run, `--ptc-search` enables PTC and forces deferral even for
+small catalogs, while `--ptc-all` enables PTC with all stubs upfront. The temporary
+`profile` naming mode does not support tool search.
+
+The model sees searchable sources (for example `github: 91 functions`) in the
+conversation rather than in the tool description, so connecting a server with
+`/mcp connect` does not rewrite it.
+
 `/tools` shows upfront and searchable functions. To give the model a definition yourself,
 mention it in a prompt as `^tool:<name>`, use `/tools add <name>...`, or browse and pick
-functions with `/tools select`. A `[-]` checkbox means the model already has the
-signature, either upfront in the code tool description or in the retained conversation
-from a search result or a sent mention. You can still select these functions again.
+functions with `/tools select`.
+
+In the [Live tool picker](terminal.md#select-tool-definitions), `☑` means you've
+selected a definition for your next message. The dot on the right shows whether
+the current stub is already in context (`●`) or not (`○`). The text picker uses
+`[-]` for a signature already in context. You can still select it again.
+
 Mentions work in interactive prompts (including
 `#agent` messages, resolved against that agent), ACP clients, and `go --message` /
 `--prompt-file`. A mention inside a sentence is sent as the function name in backticks;
 mentions at the end of the prompt are removed from the text. Either way the definitions
 are added to the message, and an unknown name stops the prompt from being sent. Agents
 without PTC treat `^tool:` as ordinary text (or as a resource of an MCP server named `tool`).
+
+#### PTC function names and tool exposure
 
 Canonical PTC function names are saved with the session. If a tool disconnects or a
 built-in is disabled, calling its old function raises a catchable `RuntimeError`.
@@ -180,7 +202,7 @@ once for `shell`; hooks still see the outer code tool. MCP tools merely named
     PTC does not yet support Docker, remote, ACP-owned terminal/filesystem, custom
     execution environments or non-POSIX hosts (including native Windows, even
     when using `pwsh`). A model default falls back to direct tools there; an
-    explicit `--ptc`, `--ptc-all`, `ptc=on` or
+    explicit `--ptc`, `--ptc-search`, `--ptc-all`, `ptc=on` or
     `ptc.enabled: true` is rejected. With local shell/filesystem access
     enabled, sandbox file operations access the host working directory directly,
     without tool permission prompts; this is not a filesystem sandbox.
