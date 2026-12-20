@@ -8,6 +8,7 @@ from unittest.mock import patch
 from typer.testing import CliRunner
 
 from fast_agent.cli.main import app
+from fast_agent.ui.live.stream_renderer import strip_ansi
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -86,9 +87,10 @@ def test_model_doctor_rejects_an_unsupported_provider() -> None:
     result = CliRunner().invoke(app, ["model", "doctor", "--provider", "google"])
 
     assert result.exit_code == 2
-    assert "Invalid value for --provider" in result.output
-    assert "google-vertex" in result.output
-    assert "anthropic-vertex" in result.output
+    error = strip_ansi(result.output)
+    assert "Invalid value for --provider" in error
+    assert "google-vertex" in error
+    assert "anthropic-vertex" in error
 
 
 def test_unscoped_model_doctor_without_cloud_setup_does_not_probe_vertex(
