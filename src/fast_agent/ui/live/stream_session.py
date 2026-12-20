@@ -25,6 +25,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TextIO, cast
 
+from rich.cells import chop_cells
 from rich.text import Text
 
 from fast_agent.command_actions.models import TerminalInteractionUnavailable
@@ -123,6 +124,7 @@ from fast_agent.ui.live.styles import (
 from fast_agent.ui.live.terminal_interaction import terminal_app_session
 from fast_agent.ui.live.turn_supervisor import TurnOwner
 from fast_agent.ui.prompt.completion_adapter import (
+    COMPLETION_DRAFT_ROWS,
     CompletionAdapter,
     CompletionCandidate,
     CompletionQuery,
@@ -489,6 +491,25 @@ class _LiveStderrCapture:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._real, name)
+
+
+def _completion_draft_window(lines: list[str], cursor: int, width: int) -> tuple[list[str], int]:
+    """Window the display only, counting soft wraps as rows just like the fullscreen editor."""
+    rows: list[str] = []
+    caret_row = caret_col = 0
+    offset = 0
+    for line in lines:
+        for row in chop_cells(line, width) or [""]:
+            if offset <= cursor:
+                caret_row, caret_col = len(rows), cursor - offset
+            rows.append(row)
+            offset += len(row)
+        offset += 1  # Real newline, not a soft wrap.
+
+    start = max(0, min(caret_row - COMPLETION_DRAFT_ROWS // 2, len(rows) - COMPLETION_DRAFT_ROWS))
+    # Rendering treats each visible row as a separate line.
+    local_cursor = sum(len(row) + 1 for row in rows[start:caret_row]) + caret_col
+    return rows[start : start + COMPLETION_DRAFT_ROWS], local_cursor
 
 
 class StreamSession:
@@ -1277,11 +1298,9 @@ class StreamSession:
         safe_cols = max(2, self.renderer.cols - 1)
         clamped_cursor = max(0, min(self._cursor, len(buf)))
         ghost: str | None = None
+        candidates, hint = completions if completions is not None else self._query_completions()
         if buf and clamped_cursor == len(buf) and "\n" not in buf:
-            if completions is not None:
-                ghost = completions[1]
-            else:
-                _, ghost = self._query_completions()
+            ghost = hint
 
         cache_key = (
             buf,
@@ -1291,6 +1310,7 @@ class StreamSession:
             self._multiline_mode,
             external_wake_idle,
             self._missing_file_refs,
+            bool(candidates),
             ghost,
             self._no_color,
             ascii_mode,
@@ -1371,6 +1391,10 @@ class StreamSession:
                     ),
                     True,
                 )
+            )
+        if candidates:
+            raw_lines, clamped_cursor = _completion_draft_window(
+                raw_lines, clamped_cursor, max(1, safe_cols - 2)
             )
         char_offset = 0
         marker_placed = False

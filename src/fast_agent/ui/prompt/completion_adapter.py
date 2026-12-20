@@ -53,6 +53,10 @@ if TYPE_CHECKING:
     from fast_agent.config import Settings
 
 
+# The menu docks above the draft. Keep the caret nearby even on a tall terminal.
+COMPLETION_DRAFT_ROWS = 3
+
+
 def _format_at_path_whisper(tok: str) -> str:
     return f'no agent "{tok}" · tab → #files'
 

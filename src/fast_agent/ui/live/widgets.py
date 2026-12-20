@@ -116,6 +116,7 @@ from fast_agent.ui.live.styles import (
     width_tier,
 )
 from fast_agent.ui.prompt.completion_adapter import (
+    COMPLETION_DRAFT_ROWS,
     CompletionAdapter,
     CompletionCandidate,
     CompletionQuery,
@@ -5466,6 +5467,10 @@ class LiveComposer(Widget):
             hint = self.query_one("#composer-hint", ChromeStatic)
         except NoMatches:
             return
+        if bool(cands) != bool(self._completion_menu_rows):
+            editor = self.query_one("#composer-input", _ComposerTextArea)
+            editor.styles.max_height = COMPLETION_DRAFT_ROWS if cands else None
+            self.call_after_refresh(editor.scroll_cursor_visible)
         cols = max(32, self._effective_width())
         if cands:
             natural_rows = min(7, len(cands) + 1 + (1 if len(cands) > 6 else 0))
