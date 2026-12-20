@@ -152,12 +152,7 @@ def _materialize_a2a_agent_cards(
         if normalized_transport:
             lines.append(f"transport: {normalized_transport}")
         if oauth is not None:
-            lines.extend(
-                [
-                    "auth:",
-                    f"  oauth: {str(oauth).lower()}",
-                ]
-            )
+            lines.extend(["auth:", "  oauth: true" if oauth else "  oauth: false"])
         if card_path:
             lines.append(f"relative_card_path: {card_path}")
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")

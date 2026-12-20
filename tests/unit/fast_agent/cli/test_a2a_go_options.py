@@ -12,11 +12,12 @@ from fast_agent.cli.runtime.run_request import AgentRunRequest
 from fast_agent.core.agent_card_loader import load_agent_cards
 
 
-def test_materialize_a2a_agent_card() -> None:
+@pytest.mark.parametrize("oauth", [True, False, None])
+def test_materialize_a2a_agent_card(oauth: bool | None) -> None:
     tempdir, paths, credentials = _materialize_a2a_agent_cards(
         ["http://127.0.0.1:41241/.well-known/agent-card.json"],
         transport="rest",
-        oauth=True,
+        oauth=oauth,
     )
     try:
         assert not credentials
@@ -26,8 +27,11 @@ def test_materialize_a2a_agent_card() -> None:
         assert "name: a2a_remote" in text
         assert "url: http://127.0.0.1:41241" in text
         assert "transport: HTTP+JSON" in text
-        assert "auth:" in text
-        assert "  oauth: true" in text
+        auth = load_agent_cards(Path(paths[0]))[0].agent_data["a2a"].auth
+        if oauth is None:
+            assert auth is None
+        else:
+            assert auth is not None and auth.oauth is oauth
         assert "relative_card_path: /.well-known/agent-card.json" in text
     finally:
         tempdir.cleanup()
