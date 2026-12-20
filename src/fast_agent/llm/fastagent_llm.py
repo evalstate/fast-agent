@@ -1290,7 +1290,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
 
             def finish(response: PromptMessageExtended) -> TurnUsage | None:
                 request.commit_pending()
-                self._record_request_timing(response, capture, request)
+                elapsed = self._record_request_timing(response, capture, request)
                 if history and response is history[-1]:
                     # Providers may simply return a supplied assistant message.
                     trace.note("model.replay")
@@ -1299,7 +1299,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                 if turn is not None:
                     turn.tool_calls = len(response.tool_calls or {})
                 append_usage_channel(response, request.usage, start_index=0)
-                self._record_inference(request, response)
+                self._record_inference(request, response, request_duration_ms=elapsed)
                 if response.stop_reason == LlmStopReason.CANCELLED:
                     trace.outcome("cancelled")
                 elif request.failure is not None or response.stop_reason in (
@@ -1354,22 +1354,41 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             request.begin_attempt()
 
     @staticmethod
-    def _record_inference(request: "RequestUsage", response: PromptMessageExtended) -> None:
+    def _record_inference(
+        request: "RequestUsage",
+        response: PromptMessageExtended,
+        *,
+        request_duration_ms: float | None = None,
+    ) -> None:
         turns = request.usage.turns
         start = request.attempt_start
         request.attempt_start = len(turns)
         response_id, request.response_id = request.response_id, None
+        clock, request.attempt_clock = request.attempt_clock, None
         if response_id is None or not trace.enabled():
             return
         # One native step per attempt. History still holds all turns; never
         # attribute an earlier receipt to a later (possibly unmetered) response.
         start_time = request.attempt_started_at
+        attempt_timing = None
+        if clock is not None and len(turns) - start <= 1:
+            duration = (
+                request_duration_ms
+                if request.attempt == 1 and request_duration_ms is not None
+                else round((time.perf_counter() - clock.start_time) * 1000, 2)
+            )
+            attempt_timing = InferenceTiming(
+                duration_ms=duration,
+                ttft_ms=clock.ttft_ms,
+                time_to_response_ms=clock.time_to_response_ms,
+            )
         for i, turn in enumerate(turns[start:-1]):
             trace.model_returned(
                 Prompt.assistant(""),
                 model=request.model,
                 response_id=response_id,
                 start_time=start_time,
+                end_time=request.receipt_times[i],
                 usage=turn,
             )
             # Extra usage records have no separately observed dispatch time.
@@ -1380,6 +1399,8 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             model=request.model,
             response_id=response_id,
             start_time=start_time,
+            attempt_timing=attempt_timing,
+            request_duration_ms=request_duration_ms,
             failure=request.failure,
             usage=turns[-1] if start < len(turns) else request.pending,
             partial=request.partial,
@@ -1487,7 +1508,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         response: PromptMessageExtended,
         capture: RequestTimingCapture,
         request: "RequestUsage",
-    ) -> None:
+    ) -> float:
         end_time = time.perf_counter()
         self._add_timing_channel(
             response,
@@ -1496,14 +1517,13 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             ttft_ms=capture.ttft_ms,
             time_to_response_ms=capture.time_to_response_ms,
         )
-        request.usage.record_timing(
-            InferenceTiming(
-                duration_ms=round((end_time - capture.start_time) * 1000, 2),
-                ttft_ms=capture.ttft_ms,
-                time_to_response_ms=capture.time_to_response_ms,
-            ),
-            start_index=request.attempt_start,
+        timing = InferenceTiming(
+            duration_ms=round((end_time - capture.start_time) * 1000, 2),
+            ttft_ms=capture.ttft_ms,
+            time_to_response_ms=capture.time_to_response_ms,
         )
+        request.usage.record_timing(timing, start_index=request.attempt_start)
+        return timing.duration_ms
 
     def _start_request_timing_capture(self) -> tuple[RequestTimingCapture, Callable[[], None]]:
         return start_request_timing_capture(self)
@@ -1967,6 +1987,11 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         """Notify registered listeners with a streaming chunk."""
         if self._stream_listeners_muted or (chunk.event == "delta" and not chunk.text):
             return
+        # Unlike the UI listeners, trace clocks belong to a single task and
+        # restart after a retry, even if the first attempt emitted tokens.
+        request = self._usage_accumulator.current_request()
+        if request and request.attempt_clock:
+            request.attempt_clock.observe_stream_chunk(chunk)
         for listener in list(self._stream_listeners):
             try:
                 listener(chunk)
@@ -2000,6 +2025,9 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         if self._stream_listeners_muted:
             return
         data = payload or {}
+        request = self._usage_accumulator.current_request()
+        if request and request.attempt_clock:
+            request.attempt_clock.observe_tool_event(event_type, data)
         for listener in list(self._tool_stream_listeners):
             try:
                 listener(event_type, data)

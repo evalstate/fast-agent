@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -25,7 +26,7 @@ if TYPE_CHECKING:
     from mcp_types import CallToolResult
 
     from fast_agent.history.compaction import CompactionPlan
-    from fast_agent.llm.usage_tracking import TurnUsage
+    from fast_agent.llm.usage_tracking import InferenceTiming, TurnUsage
     from fast_agent.trace.writer import Journal
     from fast_agent.types import PromptMessageExtended
 
@@ -112,6 +113,7 @@ class Capture:
         self.changed: dict[tuple[str, str], dict[str, object]] = {}
         self.roots: list[_Trajectory] = []
         self.context = new_context(journal.output, parent)
+        self._capture_start = time.perf_counter()
         self._session_extension: dict[str, object] = {
             "version": 1,
             "run_id": self.context.run_id,
@@ -185,6 +187,12 @@ class Capture:
     def seal(self, default: _Trajectory, failure: BaseException | None) -> None:
         with self.lock:
             try:
+                # Session timing includes idle time and interrupted waits. ATIF's
+                # native duration is derived from the trajectories, not this clock.
+                self._session_extension["capture_duration_ms"] = round(
+                    (time.perf_counter() - self._capture_start) * 1000, 2
+                )
+                self.session()
                 if not self.roots:
                     self.roots.append(default)
                 for root in self.roots:
@@ -424,12 +432,15 @@ def input_message(message: PromptMessageExtended | str) -> None:
         scope.trajectory.input_event_id = scope.run.last_event_id
 
 
+def timestamp() -> str | None:
+    """Sample the journal clock at a provider boundary, before deferred serialization."""
+    return _now() if enabled() else None
+
+
 def model_started(response_id: str, *, model: str | None, dispatch: bool) -> str | None:
     """Time even a local inference, without declaring a dispatch for a possible replay."""
-    if not enabled():
-        return None
-    start_time = _now()
-    if dispatch:
+    start_time = timestamp()
+    if dispatch and start_time is not None:
         model_progress(response_id, model=model, start_time=start_time)
     return start_time
 
@@ -465,6 +476,9 @@ def model_returned(
     model: str | None = None,
     response_id: str | None = None,
     start_time: str | None = None,
+    end_time: str | None = None,
+    attempt_timing: InferenceTiming | None = None,
+    request_duration_ms: float | None = None,
     failure: BaseException | None = None,
     usage: TurnUsage | None = None,
     partial: bool = False,
@@ -478,7 +492,6 @@ def model_returned(
 
         if FAST_AGENT_SYNTHETIC_FINAL_CHANNEL in (message.channels or {}):
             return
-        end_time = _now()
         inference_id = response_id or uuid4().hex
         declarations = {
             call_id: f"{inference_id}:{i}" for i, call_id in enumerate(message.tool_calls or {})
@@ -488,14 +501,18 @@ def model_returned(
             declarations,
             model,
             live=response_id is not None,
+            attempt_timing=attempt_timing,
+            request_duration_ms=request_duration_ms,
             turn=usage,
             partial=partial,
             failure=failure,
         )
         # ATIF derives elapsed time from step bounds, not metrics.duration_ms.
-        # That metric covers the whole request and may include retries and backoff.
         if start_time is not None:
-            step.update(start_time=start_time, end_time=end_time)
+            step.update(start_time=start_time, end_time=end_time or _now())
+        elif end_time is not None:
+            # Additional receipts without a dispatch are point observations.
+            step.update(start_time=end_time, end_time=end_time)
         scope.trajectory.declarations = declarations if step.get("actions") else {}
         scope.run.event(scope.trajectory, response_id=inference_id, step=step)
         if (
@@ -611,7 +628,11 @@ def _ignore_result(result: CallToolResult) -> None:
 
 @contextmanager
 def action(
-    call_id: str, name: str, *, arguments: dict[str, Any] | None = None
+    call_id: str,
+    name: str,
+    *,
+    arguments: dict[str, Any] | None = None,
+    local: bool = False,
 ) -> Generator[Callable[[CallToolResult], None], None, None]:
     """Bind a dispatch to its declaration before yielding to the execution task."""
     parent = _active()
@@ -665,7 +686,20 @@ def action(
             yield receipt
         except BaseException as exc:
             if not received:
-                note("action.interrupted", status=_failure(exc))
+                # A local executor raised; R2 can close the action without a
+                # fabricated result. A cancelled or remote wait proves no such end.
+                if native and local and isinstance(exc, Exception):
+                    with _record(scope):
+                        run.event(
+                            trajectory,
+                            action={
+                                "action_id": uid,
+                                "end_time": _now(),
+                                "error": {"code": "tool_exception"},
+                            },
+                        )
+                else:
+                    note("action.interrupted", status=_failure(exc))
             raise
 
 

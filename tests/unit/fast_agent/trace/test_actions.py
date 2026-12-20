@@ -150,13 +150,43 @@ async def test_raised_dispatch_is_not_the_error_result_synthesized_by_mcp(
     agent = _agent(McpAgent, local)
     output = tmp_path / "raised.atif.jsonl"
     request = _request(call="local")
-    monkeypatch.setattr(agent, "call_tool", AsyncMock(side_effect=RuntimeError("private detail")))
+
+    async def fail(*args: Any, **kwargs: Any) -> None:
+        nonlocal now
+        now = "2026-12-18T00:00:12+00:00"
+        raise RuntimeError("private detail")
+
+    now = "2026-12-18T00:00:00+00:00"
+    monkeypatch.setattr("fast_agent.trace.runtime._now", lambda: now)
+    monkeypatch.setattr(agent, "call_tool", fail)
     async with _turn(agent, request, output):
         result = await agent.run_tools(request)
 
     assert result.tool_results and result.tool_results["call"].is_error
     actions, notes = _events(output)
+    dispatch, failure = actions
+    assert failure["action_id"] == dispatch["action_id"]
+    assert failure["end_time"] == now and failure["error"]["code"] == "tool_exception"
+    assert "output" not in failure
+    assert not any(n["kind"] == "action.interrupted" for n in notes)
+    rows = [json.loads(line) for line in output.read_text().splitlines()]
+    (step,) = [r["step"] for r in rows if r["type"] == "step"]
+    assert step["end_time"] == now
+    assert step["actions"][0]["errored"] and not step["actions"][0].get("output")
+    assert "private detail" not in journal_path(output).read_text()
+
+
+async def test_lost_remote_connection_does_not_claim_tool_completion(tmp_path: Path) -> None:
+    output = tmp_path / "lost.atif.jsonl"
+    async with trace.capture_run(output):
+        trace.model_returned(_request(call="remote"))
+        with pytest.raises(ConnectionError):
+            with trace.action("call", "remote"):
+                raise ConnectionError("private detail")
+
+    actions, notes = _events(output)
     (dispatch,) = actions
+    assert "end_time" not in dispatch
     (interrupted,) = [n for n in notes if n["kind"] == "action.interrupted"]
     assert interrupted["action_id"] == dispatch["action_id"]
     assert interrupted["status"] == "failed"

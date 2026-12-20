@@ -24,6 +24,7 @@ import fast_agent.trace as trace
 from fast_agent.core.logging.json_serializer import JsonValue, snapshot_json_value
 from fast_agent.llm.model_database import ModelDatabase
 from fast_agent.llm.provider_types import Provider
+from fast_agent.llm.response_telemetry import RequestTimingCapture
 
 if TYPE_CHECKING:
     from anthropic.types.beta import BetaCompactionIterationUsage, BetaIterationsUsage
@@ -685,6 +686,8 @@ class UsageAccumulator(BaseModel):
         if request := self.current_request():
             if request.pending is None and request.current_turn is None:
                 request.observe(turn, partial=False)
+            if request.attempt_clock is not None:
+                request.receipt_times.append(trace.timestamp())
             request.usage.turns.append(turn)
             request.pending = None
             request.partial = False
@@ -756,6 +759,8 @@ class RequestUsage:
     attempt: int = 0
     response_id: str | None = None
     attempt_started_at: str | None = None
+    attempt_clock: RequestTimingCapture | None = None
+    receipt_times: list[str | None] = field(default_factory=list)
     pending: TurnUsage | None = None
     failure: BaseException | None = None
     partial: bool = False
@@ -770,6 +775,9 @@ class RequestUsage:
         self.attempt_started_at = trace.model_started(
             self.response_id, model=self.model, dispatch=dispatch
         )
+        self.receipt_times.clear()
+        if self.attempt_started_at is not None:
+            self.attempt_clock = RequestTimingCapture(start_time=time.perf_counter())
 
     def observe(self, turn: TurnUsage, *, partial: bool) -> None:
         """Snapshots replace, never add. The final provider return takes precedence."""

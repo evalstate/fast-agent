@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 
     from mcp_types import CallToolResult
 
-    from fast_agent.llm.usage_tracking import TurnUsage
+    from fast_agent.llm.usage_tracking import InferenceTiming, TurnUsage
     from fast_agent.types import PromptMessageExtended
 
 
@@ -153,15 +153,12 @@ def usage_status(turn: TurnUsage | None, *, partial: bool) -> str:
 def usage_metrics(turn: TurnUsage, *, partial: bool) -> dict[str, Any]:
     """The normalized totals already include cache and reasoning tokens."""
     prompt, completion = turn.prompt, turn.completion
-    timing = turn.timing
     metrics: dict[str, Any] = compact_dict(
         {
             "input_tokens": prompt.total,
             "output_tokens": completion.total,
             "cost_usd": turn.cost_usd if not partial else None,
             "cost_source": "reported" if turn.cost_usd is not None and not partial else None,
-            "duration_ms": timing.duration_ms if timing else None,
-            "time_to_first_token_ms": timing.ttft_ms if timing else None,
         }
     )
     cache = compact_dict(
@@ -196,8 +193,6 @@ def usage_metrics(turn: TurnUsage, *, partial: bool) -> dict[str, Any]:
         service_tier=turn.service_tier,
         tool_use_prompt_tokens=prompt.tool_use,
         excluded_subsets=excluded or None,
-        timing_scope="request" if timing else None,
-        time_to_response_ms=timing.time_to_response_ms if timing else None,
     )
     return metrics
 
@@ -261,6 +256,8 @@ def agent_step(
     model: str | None,
     *,
     live: bool = False,
+    attempt_timing: InferenceTiming | None = None,
+    request_duration_ms: float | None = None,
     turn: TurnUsage | None = None,
     partial: bool = False,
     failure: BaseException | None = None,
@@ -269,7 +266,16 @@ def agent_step(
     if not live:
         report = message_usage_report(message, require_last_payload_object=True)
         turn = report.final_attempt if report else None
+        request_duration_ms = turn.timing.duration_ms if turn and turn.timing else None
     metrics = usage_metrics(turn, partial=partial) if turn else {}
+    if attempt_timing is not None:
+        metrics["duration_ms"] = attempt_timing.duration_ms
+        if attempt_timing.ttft_ms is not None:
+            metrics["time_to_first_token_ms"] = attempt_timing.ttft_ms
+        timing = metrics.setdefault("extensions", _extensions())["ai.fast-agent"]
+        timing["timing_scope"] = "attempt"
+        if attempt_timing.time_to_response_ms is not None:
+            timing["time_to_response_ms"] = attempt_timing.time_to_response_ms
     if not live and (retries := _transport_retries(message)) is not None:
         metrics["retry_count"] = retries
     model_info = compact_dict(
@@ -336,6 +342,7 @@ def agent_step(
             "extensions": _extensions(
                 stop_reason=reason.value if reason else None,
                 phase=message.phase,
+                request_duration_ms=request_duration_ms,
                 stream_events_received=failure.events_received if idle else None,
                 timeout_seconds=failure.timeout_seconds if idle else None,
                 usage_status=usage_status(turn, partial=partial),

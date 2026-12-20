@@ -94,7 +94,7 @@ async def execute_planned_tool_call(
     execute_tool: ToolCallExecutor,
     request_params: RequestParams | None,
 ) -> PlannedToolCallResult:
-    with trace.action(planned_call.correlation_id, planned_call.name) as receipt:
+    with trace.action(planned_call.correlation_id, planned_call.name, local=True) as receipt:
         start_time = time.perf_counter()
         result = await execute_tool(planned_call, request_params)
         duration_ms = round((time.perf_counter() - start_time) * 1000, 2)

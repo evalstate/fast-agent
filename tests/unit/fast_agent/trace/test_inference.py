@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -17,6 +18,7 @@ from fast_agent.llm.prompt_cache import CACHE_KEEP_WARM_MESSAGE
 from fast_agent.llm.provider.openai.llm_openai import OpenAILLM
 from fast_agent.llm.provider.openai.responses import ResponsesLLM
 from fast_agent.llm.provider_types import Provider
+from fast_agent.llm.stream_types import StreamChunk
 from fast_agent.llm.usage_tracking import (
     CompletionTokenUsage,
     PromptTokenUsage,
@@ -181,6 +183,7 @@ async def test_concurrent_requests_on_same_llm_do_not_share_usage_or_time(
                 await resume.wait()
             else:
                 now = second_end
+                self._notify_tool_stream_listeners("start")
             return Prompt.assistant(text)
 
     output = tmp_path / "overlap.atif.jsonl"
@@ -206,6 +209,8 @@ async def test_concurrent_requests_on_same_llm_do_not_share_usage_or_time(
     ]
     (trajectory,) = _rows(output, "trajectory")
     assert trajectory["final_metrics"]["total_duration_ms"] == 3_000
+    assert "time_to_first_token_ms" not in steps[0]["metrics"]
+    assert "time_to_first_token_ms" in steps[1]["metrics"]
     for expected, reply in enumerate([first, second], 1):
         report = message_usage_report(reply)
         assert report
@@ -263,10 +268,21 @@ async def test_raised_failure_keeps_charges_but_never_exception_text(
     assert "private exception detail" not in journal_path(output).read_text()
 
 
-async def test_multiple_reported_turns_only_declare_the_final_intent_once(tmp_path: Path) -> None:
+async def test_multiple_reported_turns_only_declare_the_final_intent_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start = "2026-12-18T00:00:00+00:00"
+    first = "2026-12-18T00:00:02+00:00"
+    last = "2026-12-18T00:00:10+00:00"
+    now = start
+    monkeypatch.setattr("fast_agent.trace.runtime._now", lambda: now)
+
     class Multi(PassthroughLLM):
         async def _apply_prompt_provider_specific(self, *args, **kwargs):
+            nonlocal now
+            now = first
             self._finalize_turn_usage(_usage(3))
+            now = last
             self._finalize_turn_usage(_usage(5))
             return await super()._apply_prompt_provider_specific(*args, **kwargs)
 
@@ -278,6 +294,10 @@ async def test_multiple_reported_turns_only_declare_the_final_intent_once(tmp_pa
     assert prior["metrics"]["input_tokens"] == 3
     assert final["metrics"]["input_tokens"] == 5
     assert len(final["actions"]) == 1
+    assert (prior["start_time"], prior["end_time"]) == (start, first)
+    assert final["start_time"] == final["end_time"] == last
+    assert all("duration_ms" not in step["metrics"] for step in (prior, final))
+    assert "request_duration_ms" in final["extensions"]["ai.fast-agent"]
 
 
 @pytest.mark.parametrize("partial", [True, False])
@@ -315,17 +335,21 @@ async def test_stream_retry_bounds_exclude_backoff_but_trajectory_includes_it(
     end = "2026-12-18T00:00:11+00:00"
     now = start
     monkeypatch.setattr("fast_agent.trace.runtime._now", lambda: now)
+    monkeypatch.setattr("time.perf_counter", lambda: datetime.fromisoformat(now).second)
 
     class Stream(PassthroughLLM):
         async def _apply_prompt_provider_specific(self, *args: Any, **kwargs: Any):
             nonlocal now
             if now == start:
                 now = "2026-12-18T00:00:02+00:00"
+                self._notify_stream_listeners(StreamChunk(text="partial"))
                 self._observe_stream_usage(_usage(7))
                 now = failed
                 raise httpx.ReadError("interrupted")
             now = "2026-12-18T00:00:09+00:00"
             self._observe_stream_usage(_usage(8), partial=True)
+            now = "2026-12-18T00:00:10+00:00"
+            self._notify_stream_listeners(StreamChunk(text="done"))
             now = end
             final = _usage(11)
             self._observe_stream_usage(final)
@@ -341,9 +365,20 @@ async def test_stream_retry_bounds_exclude_backoff_but_trajectory_includes_it(
     llm.retry_count = 1
     async with capture_run(output):
         await llm.generate([Prompt.user("hello")])
+        now = "2026-12-18T00:00:16+00:00"  # idle time after the response
 
     steps = _rows(output, "step")
     assert [(s["start_time"], s["end_time"]) for s in steps] == [(start, failed), (retry, end)]
+    assert [s["metrics"]["duration_ms"] for s in steps] == [2_000, 3_000]
+    assert [s["metrics"]["time_to_first_token_ms"] for s in steps] == [1_000, 2_000]
+    assert "request_duration_ms" not in steps[0]["extensions"]["ai.fast-agent"]
+    final = steps[1]["extensions"]["ai.fast-agent"]
+    assert final["request_duration_ms"] == 10_000
+    timing = llm.usage_accumulator.turns[-1].timing
+    assert timing is not None and timing.duration_ms == 10_000 and timing.ttft_ms == 1_000
+    (session,) = _rows(output, "session")
+    assert session["extensions"]["ai.fast-agent"]["capture_duration_ms"] == 15_000
+    assert session["final_metrics"]["total_duration_ms"] == 10_000
     (trajectory,) = _rows(output, "trajectory")
     assert trajectory["final_metrics"]["total_duration_ms"] == 10_000
     assert trajectory["final_metrics"]["total_input_tokens"] == 18
