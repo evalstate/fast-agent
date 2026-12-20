@@ -619,8 +619,10 @@ it builds each request; the conversation history is never changed:
 2. If the request is still larger than `max_request_bytes` (default 10 MiB, or
    `HF_MAX_REQUEST_BYTES`), the oldest images are replaced with a short text placeholder
    until it fits.
-3. If the router still answers 413, the request is resent once with the images trimmed
-   to half its size.
+3. If the router still answers 413, fast-agent removes older images, aiming for
+   half the previous request size. It retries once if the body is smaller, even
+   when the text alone exceeds that target. See the
+   [ATIF retry example](../../guides/atif-examples.md#retry-after-http-413).
 
 This applies to the Hugging Face router only; requests to a custom `hf.base_url`
 endpoint are sent unchanged. You can also set `HF_MAX_REQUEST_BYTES` in the environment

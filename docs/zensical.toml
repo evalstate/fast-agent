@@ -49,6 +49,7 @@ nav = [
     "guides/structured-outputs.md",
     { "Agent Traces" = "guides/agent-traces.md" },
     { "ATIF v2" = "guides/atif.md" },
+    { "ATIF trace examples" = "guides/atif-examples.md" },
     { "Privacy Filter" = "guides/privacy_filter.md" },
     { "Compaction" = "guides/compaction.md" },
     { "Prompt-cache warming" = "guides/cache_warming.md" },

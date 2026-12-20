@@ -16,6 +16,9 @@ social:
 trajectories when recording ends. A trajectory groups the steps and tool
 actions of one agent. A single run can contain several trajectories.
 
+See [ATIF trace examples](atif-examples.md) for worked comparisons with
+v1.8, including file paging, image fitting, retries and compaction.
+
 <a id="export-a-saved-session"></a>
 
 Recording a resumed session captures only new work. To export previously
@@ -121,8 +124,8 @@ jq -r 'select(.type == "trajectory" and .trajectory.parent_reason == "subagent")
 1. Find the parent trajectory by `parent_trajectory_id`. Within it, locate
    the step whose `step.step_id` matches `parent_step_id`.
 2. Match `parent_action_id` to `step.actions[].action_id`. The action's
-   `output` is what the parent received. The child's own steps contain the
-   delegated input, model calls and tool results.
+   `output` records the tool result before [preview limits or hook edits](atif-examples.md#tool-output-limits-and-file-paging).
+   The child's steps contain the delegated input, model calls and tool results.
 3. Check the child's `trajectory.status` separately. A failed spawn can
    produce a child trajectory even if the child made no model calls.
 
