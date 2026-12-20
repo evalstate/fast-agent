@@ -103,6 +103,24 @@ def test_all_requests_are_blind_matched_and_scoreable() -> None:
             assert index[original["id"]]["key"] == index[compact["id"]]["key"]
 
 
+def test_compact_retest_covers_only_real_references_and_has_no_pairs() -> None:
+    manifest, requests, index = panel.compile_plan(["route"], "compact", 2)
+    assert len(manifest["cases"]) == 83
+    assert len(requests) == len(index) == 166
+    refs = panel.contracts()
+    replies = []
+    for row in requests:
+        meta = index[row["id"]]
+        arm = "pwsh" if meta["case"].startswith("pwsh-") else "compact"
+        assert row["system"] == panel.HEADER + refs[arm] + panel.FOOTER
+        replies.append({"id": row["id"], "text": json.dumps(meta["key"])})
+    report = panel.score(index, replies[::-1])
+    assert report["coverage_complete"]
+    assert not report["format_valid_pair_comparison"]
+    assert not report["control_comparison"]
+    assert sum(s["passed"] for s in report["summaries"]) == 166
+
+
 def test_options_rotate_and_stay_bound_to_the_answer() -> None:
     for row in panel.load_pack():
         first, second = (panel.render(row, n) for n in (1, 2))

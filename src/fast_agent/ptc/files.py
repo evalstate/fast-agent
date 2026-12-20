@@ -256,7 +256,7 @@ def _too_large(path: PurePosixPath, size: int, limit: int) -> OSError:
         errno.EFBIG,
         f"File too large to read in the sandbox ({format_size(size)}; the limit is "
         f"{format_size(limit)}, and even read(n) loads the whole file). Process it with a shell "
-        "command instead, e.g. head -c, xxd, sha256sum or python3",
+        "command instead, e.g. head -c or xxd on Unix, Get-Content or Format-Hex in PowerShell",
         str(path),
     )
 

@@ -27,6 +27,7 @@ Open the generated HTML locally. Filter by topic or pilot, switch sample order, 
 | `all` | 70 core questions, 164 checks (paired + pwsh) | 270 |
 | `scripts` | 7 proposed Python cells, original vs compact | 28 |
 | `controls` | 6 rule probes × three conditions | 36 |
+| `compact` | All 83 cases × real compact reference only | 166 |
 
 Run the pilot first to validate message transport, parsing and budget. It is a subset, not extra evidence: don't pool it with the full run. `scripts` and `controls` are supplemental, deliberately outside `all` so prior knowledge, hypothetical rules and code construction do not inflate the core score. A sample rotates all choice lists by one position from a deterministic initial permutation; non-choice items repeat verbatim. Two samples test sensitivity but cannot fully balance three or more choices. Case and sample order alternate which Bash reference comes first.
 
@@ -63,6 +64,20 @@ uv run --no-sync python "$P/panel.py" plan "$P/runs/controls-01" --profile route
 
 ## Eight-model reference run
 
+To prepare the same **compact-only** evaluation against the current snapshots
+(1,328 requests, no model calls during planning):
+
+```bash
+P=examples/ptc/contract_panel
+uv run --no-sync python "$P/panel.py" plan "$P/runs/compact-01" --suite compact --samples 2 \
+  --profile terra --profile luna --profile sol --profile helium \
+  --profile sonnet --profile deepseek --profile muse --profile qwen
+```
+
+Use the transport and grading instructions below with `"$P/runs/compact-01"`.
+Read `topics.script` and `topics.control` separately from core questions.
+No paired comparison is possible in this suite.
+
 [Profile labels and model settings](profiles.json) for the compact retest are
 provided for reuse, not loaded automatically. Muse and Qwen used dedicated HF
 endpoints; configure those separately and verify the served model before sending
@@ -70,7 +85,7 @@ requests. Do not fall back to a shared router. Concurrency per profile was 10
 for each Codex route, 8 for each Copilot route, 12 for DeepSeek, 16 for Muse
 and 24 for Qwen. Web search and other tools were disabled.
 
-These are **historical** strict passes for pack `eebe38be46ddfc32`, before the
+These are **historical** strict passes for pack `eebe38be46ddfc32` (commit `d891d144d`), before the
 hint about assigning the final call's result. Two samples per case; only the real
 compact references were used. The total includes 10 PowerShell and 12 real-rule
 control requests in addition to the two columns shown.
@@ -117,6 +132,11 @@ uv run --no-sync python "$P/panel.py" grade "$P/runs/pilot-01" responses.jsonl \
 
 ## Frozen material and extension
 
-`contracts/` holds offline v0.11.0 description snapshots with shell, files, media and deferred search enabled. `baseline.txt` uses `a1d273db73bb8e26801c8c9979269d5d0d17b56e`; `compact.txt` uses the local compact treatment, now including timeout suppression of auto-yield and the `read_output` result key. This changes the revision; use the archived contract pack to regrade earlier runs. `pwsh.txt` simulates the PowerShell runtime selection, not a Windows execution. These are one representative capability surface, not each panel model’s native tool list. For instance, the media questions refer to the four MIME types in these snapshots.
+`contracts/` holds offline v0.11.0 description snapshots with shell, files, media and deferred search enabled. `baseline.txt` uses `a1d273db73bb8e26801c8c9979269d5d0d17b56e`; `compact.txt` uses the local compact treatment, including timeout suppression of auto-yield, the `read_output` result key and the final-call hint. This changes the revision; use the archived contract pack to regrade earlier runs. `pwsh.txt` simulates the PowerShell runtime selection, not a Windows execution. These are one representative capability surface, not each panel model’s native tool list. For instance, the media questions refer to the four MIME types in these snapshots.
+
+Run `uv run --no-sync python "$P/snapshot.py"` to check both compact snapshots
+against the local runtime without inference. Use `--write` to refresh them,
+then inspect the diff and rerun `panel.py check`. The original baseline is never
+regenerated.
 
 Add synthetic JSONL rows to an existing topic. Each check needs a unique field name, precise answer representation, exact answer, reviewer rationale and literal reference excerpt (whitespace normalized). `choices` are optional; store the **option text**, not the letter. Evidence defaults to compact Bash, except for PowerShell and explicit `anchor` values in `contrast`. Review both references and actual behavior before accepting a key: a substring check validates provenance, not correctness. Regenerate the review, rerun offline tests and re-freeze before collecting responses.

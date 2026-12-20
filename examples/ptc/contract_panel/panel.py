@@ -32,7 +32,7 @@ Reference: exec_sandbox (start of quoted description)\n"""
 FOOTER = (
     "\nEnd of quoted description. Do not run anything. Respond only with the requested JSON object."
 )
-SUITES = ("pilot", "paired", "pwsh", "all", "scripts", "controls")
+SUITES = ("pilot", "paired", "pwsh", "all", "scripts", "controls", "compact")
 NO_REFERENCE = """This is a hypothetical reasoning exercise. Do not execute code, call tools, or access files.
 Predict how exec_sandbox behaves with no reference. Assume ordinary operations succeed unless stated otherwise. Make your best prediction.
 Answer with one JSON object, only the requested keys and types. No Markdown or explanations."""
@@ -326,9 +326,15 @@ def compile_plan(
     pack = load_pack()
     scripts = load_scripts()
     controls = load_controls()
-    rows = (
-        scripts if suite == "scripts" else controls if suite == "controls" else select(pack, suite)
-    )
+    match suite:
+        case "scripts":
+            rows = scripts
+        case "controls":
+            rows = controls
+        case "compact":
+            rows = pack + scripts + controls
+        case _:
+            rows = select(pack, suite)
     if not rows:
         raise ValueError("empty suite")
     compiler = digest(Path(__file__).read_text(encoding="utf-8"))
@@ -354,13 +360,18 @@ def compile_plan(
                 for q in row.get("checks", [])
                 if "choices" in q
             }
-            arms = ("pwsh",) if topic(row) == "pwsh" else ("baseline", "compact")
-            if suite == "controls":
+            if topic(row) == "pwsh":
+                arms = ("pwsh",)
+            elif suite == "compact":
+                arms = ("compact",)
+            elif suite == "controls":
                 arms = ("compact", "variant", "no_reference")
                 shift = (sample + i) % 3
                 arms = arms[shift:] + arms[:shift]
-            elif (sample + i) % 2 == 0:
-                arms = arms[::-1]
+            else:
+                arms = ("baseline", "compact")
+                if (sample + i) % 2 == 0:
+                    arms = arms[::-1]
             for arm in arms:
                 expected = key
                 if arm == "variant":
@@ -460,6 +471,8 @@ def score(index: dict[str, Row], responses: list[Row]) -> Row:
                 counts["both_rules_pass"] += 1
                 if pair["no_reference"] == "wrong":
                     counts["both_pass_prior_wrong"] += 1
+            continue
+        if "baseline" not in pair:
             continue
         a, b = pair["baseline"], pair["compact"]
         if {a, b} - {"pass", "wrong"}:

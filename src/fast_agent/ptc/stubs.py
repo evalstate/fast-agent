@@ -20,6 +20,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
+from fast_agent.ptc.builtin_docs import compact_builtin_docs
 from fast_agent.ptc.catalog import ToolRoute
 from fast_agent.ptc.store import STORE_FUNCTION_NAMES, STORE_STUBS
 from fast_agent.ptc.vocabulary import function_order, is_builtin_tool
@@ -259,6 +260,8 @@ def build_functions(
         if profile_names:
             returns = "Any" if function.returns == UNSTRUCTURED_RETURNS else function.returns
             function = replace(function, builtin=False, returns=returns)
+        elif function.builtin and tool_source(tool) == SHELL_TOOL_SOURCE:
+            function = compact_builtin_docs(function, tool)
         functions[python_name] = function
     renamed = {
         f.tool_name: f.python_name

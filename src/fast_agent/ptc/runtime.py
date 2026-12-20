@@ -62,6 +62,7 @@ from fast_agent.ptc.prompt import (
     PTC_BATCHING_INSTRUCTION_TEMPLATE,
     PTC_TOOL_NAME,
     SEARCH_EXAMPLE_CALL,
+    python_example,
     render_instructions,
     render_tool_description,
 )
@@ -633,6 +634,7 @@ class ProgrammaticToolRuntime:
     def _instructions(self) -> str:
         return render_instructions(
             self._catalog,
+            canonical=self.vocabulary == 1,
             output_guidance=self._output_guidance,
             result_byte_limit=self._result_byte_limit,
             file_read=self._file_read,
@@ -1255,11 +1257,7 @@ def _sandbox_gap_hint(detail: str, catalog: PtcCatalog) -> str:
             '`not os.path.exists(path)` and open with `"w"` instead.'
         )
     shell = catalog.shell_function
-    fallback = (
-        f' or run a script via `await {shell.python_name}(command="python3 script.py")`'
-        if shell is not None
-        else ""
-    )
+    fallback = f" or run a script via `{python_example(catalog)}`" if shell is not None else ""
     if "TypeError: first argument must be string or compiled pattern" in detail:
         return (
             "\nHint: Monty's `re` expects text. If using a bytes pattern, "
@@ -1316,7 +1314,7 @@ def _sandbox_gap_hint(detail: str, catalog: PtcCatalog) -> str:
     if catalog.shell_function is not None:
         hint += (
             " Run code that needs it with the system Python: write it to a file and run "
-            f'`await {catalog.shell_function.python_name}(command="python3 script.py")`.'
+            f"`{python_example(catalog)}`."
         )
     return hint
 

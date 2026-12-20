@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from fast_agent.ptc.builtin_docs import MEDIA_FORMATS_META, SHELL_NAME_META, shell_dialect
 from fast_agent.ptc.output import SLICE_FILE_NOTE, PtcOutputGuidance, shell_output_note
 from fast_agent.utils.tool_names import POLL_PROCESS_TOOL_NAME, PROCESS_TOOL_NAME
 
@@ -72,7 +73,7 @@ _INSTRUCTIONS = """\
 Run a Python script in a sandbox: a restricted Python 3.14 interpreter (Monty), separate from \
 the machine's Python. Use `print()` or the final expression for text output \
 (capped at about {output_limit}; longer output loses its middle): compute counts, sorts, \
-filters, and compact per-item summaries in code rather than printing raw dumps.
+filters, and compact per-item summaries in code rather than printing raw dumps.{final_call_note}
 {input_note}\
 - Sandbox Python: the only importable modules are annotationlib, asyncio, base64, binascii, bisect, \
 collections, colorsys, copy, csv, dataclasses, datetime, decimal, fnmatch, functools, hashlib, \
@@ -166,9 +167,7 @@ _READ_LIMITS_NOTE = (
     "- A read loads the whole file (at most {binary} binary or {text} text), even for `read(n)` "
     "or `seek()`.{advice}\n"
 )
-_READ_LIMITS_ADVICE = (
-    " For larger or binary files, use commands such as `head -c` or `xxd` via `{shell}`."
-)
+_READ_LIMITS_ADVICE = " For larger or binary files, use {commands} via `{shell}`."
 _COMMANDS_NOTE = " Use functions for commands and network access."
 _TYPE_CHECK_NOTE = " Type-check failures prevent execution."
 # Each run gets a fresh sandbox; the store is the only state that carries between runs.
@@ -222,11 +221,23 @@ def _shell_output_note(
     )
 
 
+def _shell_dialect(catalog: PtcCatalog) -> str | None:
+    if shell := catalog.shell_function:
+        name = (catalog.tools[shell.tool_name].meta or {}).get(SHELL_NAME_META)
+        return shell_dialect(name) if isinstance(name, str) else None
+    return None
+
+
+def python_example(catalog: PtcCatalog) -> str:
+    shell = catalog.shell_function
+    assert shell is not None
+    python = "python" if _shell_dialect(catalog) in {"pwsh", "powershell", "cmd"} else "python3"
+    return f'await {shell.python_name}(command="{python} script.py")'
+
+
 def _shell_python_note(catalog: PtcCatalog, *, direct_shell_tool: str | None) -> str:
     if catalog.shell_function is not None:
-        return _SHELL_PYTHON_NOTE.format(
-            call_python=f'await {catalog.shell_function.python_name}(command="python3 script.py")'
-        )
+        return _SHELL_PYTHON_NOTE.format(call_python=python_example(catalog))
     if direct_shell_tool is not None:
         return _DIRECT_SHELL_PYTHON_NOTE.format(tool=direct_shell_tool)
     return ""
@@ -259,10 +270,19 @@ def _io_note(catalog: PtcCatalog, *, file_read: bool, file_write: bool) -> str:
 
     from fast_agent.ptc.files import MAX_BINARY_READ_BYTES, MAX_TEXT_READ_BYTES, format_size
 
+    match _shell_dialect(catalog):
+        case "pwsh" | "powershell":
+            commands = "`Get-Content -TotalCount` or `Format-Hex`"
+        case "cmd":
+            commands = "a Python script"
+        case _:
+            commands = "commands such as `head -c` or `xxd`"
     return note + _READ_LIMITS_NOTE.format(
         binary=format_size(MAX_BINARY_READ_BYTES),
         text=format_size(MAX_TEXT_READ_BYTES),
-        advice=_READ_LIMITS_ADVICE.format(shell=shell.python_name) if shell else "",
+        advice=_READ_LIMITS_ADVICE.format(shell=shell.python_name, commands=commands)
+        if shell
+        else "",
     )
 
 
@@ -274,6 +294,7 @@ def render_instructions(
     file_read: bool,
     file_write: bool,
     freeform: bool,
+    canonical: bool,
     direct_shell_tool: str | None,
     type_check: bool,
 ) -> str:
@@ -283,11 +304,18 @@ def render_instructions(
     shell = catalog.shell_function
     attach = catalog.attach_media_function
     return _INSTRUCTIONS.format(
+        final_call_note=(
+            " Assign the final call's result to a variable to suppress its output."
+            if canonical
+            else ""
+        ),
         attach_media_note=(
             f"- Inside `{PTC_TOOL_NAME}`, `await {attach}(source=...)` automatically stages media "
             "for your next turn. It returns a receipt, not a media handle. No need to print or "
             "return it.\n"
             if attach in upfront_names
+            and MEDIA_FORMATS_META
+            not in (catalog.tools[catalog.functions[attach].tool_name].meta or {})
             else ""
         ),
         output_limit=f"{max(1, round(result_byte_limit / 1000))} KB",

@@ -496,6 +496,11 @@ class ShellRuntime:
                     extended_guidance=False,
                 ),
             )
+            if canonical_ptc:
+                set_poll_process_tool_default_wait_seconds(
+                    self._poll_process_tool,
+                    default_wait_seconds=self._minimal_process_wait_seconds(),
+                )
             self._terminate_process_tool = None
         elif self._minimal_process_profile:
             self._build_minimal_profile_tools(shell_name=shell_name)
