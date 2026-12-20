@@ -227,6 +227,23 @@ def test_go_startup_picker_hands_off_to_default_fullscreen_repl(cli: _Cli) -> No
         tty.send(b"\x04")
         tty.finish()
         assert tty.output.count(ALT_ENTER) == tty.output.count(ALT_LEAVE) == 1, tty.tail()
+        assert tty.output.split(ALT_LEAVE)[1].count(ANSWER.encode()) == 1, tty.tail()
+
+
+def test_fullscreen_exit_prints_reply_before_resume_command(cli: _Cli) -> None:
+    with cli.terminal("go", session_home=cli.cwd / ".fast-agent") as tty:
+        ready = b"\x1b]7501;state=idle"
+        tty.expect(ready)
+        start = len(tty.output)
+        tty.send(MARKDOWN_FIXED.encode() + b"\r")
+        tty.expect(b"\x1b]7501;state=working", start=start)
+        tty.expect(ready, start=start)
+        tty.send(b"/exit\r")
+        tty.finish()
+        after_exit = strip_ansi(tty.output.rsplit(ALT_LEAVE, 1)[1].decode())
+        assert after_exit.count(ANSWER) == 1, after_exit
+        assert "**" not in after_exit
+        assert after_exit.index(ANSWER) < after_exit.index("fast-agent --resume ")
 
 
 @pytest.mark.parametrize(

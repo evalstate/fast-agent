@@ -23,6 +23,7 @@ from fast_agent.llm.response_telemetry import observe_requests
 from fast_agent.mcp.oauth_prompt import use_live_oauth_callback_prompt
 from fast_agent.types.llm_stop_reason import LlmStopReason
 from fast_agent.ui.console import capture_console_for_live, ensure_blocking_console
+from fast_agent.ui.display_suppression import display_chat_enabled
 from fast_agent.ui.live.command_io import (
     LIVE_EXTRA_COMMANDS,
     LiveCommandIO,
@@ -45,6 +46,8 @@ from fast_agent.ui.live.display_adapter import LiveDisplay, LiveProgressBusListe
 from fast_agent.ui.live.model import SessionActivityStore
 from fast_agent.ui.live.reducer import ActivityReducer
 from fast_agent.ui.live.stream_renderer import PrimaryStreamRenderer
+from fast_agent.ui.live.styles import sanitize_display_text
+from fast_agent.ui.markdown.renderables import build_markdown_renderable
 from fast_agent.ui.progress_display import progress_display
 from fast_agent.ui.startup_screen import startup_screen
 from fast_agent.ui.terminal_streams import (
@@ -515,6 +518,25 @@ def prepare_workbench_size() -> None:
                     os.environ.pop(key)
 
 
+def _print_exit_reply(response: str, settings: Settings) -> None:
+    from fast_agent.ui.console import rich_print
+
+    text = sanitize_display_text(response).strip("\n")
+    if not text.strip():
+        return
+    rich_print(
+        build_markdown_renderable(
+            text,
+            code_theme=settings.logger.code_theme,
+            escape_xml=True,
+            render_fences_with_syntax=settings.logger.render_fences_with_syntax,
+            code_word_wrap=settings.logger.code_word_wrap,
+        ),
+        soft_wrap=True,
+    )
+    rich_print()
+
+
 async def run_live_interactive(
     *,
     prompt_provider: Any,
@@ -719,6 +741,7 @@ async def run_live_interactive(
     )
 
     final_exit_reason: str | None = None
+    scrollback_reply_id: str | None = None
     with ExitStack() as stack:
         # Register display restoration before swapping any agent/LLM display so
         # startup failures always recover original displays.
@@ -855,6 +878,7 @@ async def run_live_interactive(
                     pending_prompt = ""
                     handoff.handoff_turn_task = None
                     if stream_handoff.reason == "switch_to_workbench":
+                        scrollback_reply_id = controller.last_response_turn_id
                         handoff = stream_handoff
                         active_mode = "fullscreen"
                         continue
@@ -966,6 +990,18 @@ async def run_live_interactive(
             release_agent()
 
     if final_exit_reason != "terminal_hangup":
+        # The alternate screen is gone. Don't repeat a reply already in scrollback
+        # or bring back text from a cleared or replaced transcript.
+        reply_id = controller.last_response_turn_id
+        if (
+            active_mode == "fullscreen"
+            and reply_id != scrollback_reply_id
+            and settings.logger.show_chat
+            and display_chat_enabled()
+            and any(turn.turn_id == reply_id for turn in reversed(store.turns))
+        ):
+            _print_exit_reply(controller.last_response, settings)
+
         if final_exit_reason == "ctrl_d":
             exit_lead: str | None = "Ctrl+D received; "
         elif final_exit_reason == "ctrl_c":

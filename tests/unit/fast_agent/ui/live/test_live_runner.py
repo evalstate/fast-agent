@@ -288,6 +288,67 @@ async def test_stream_mode_runner_executes_ptc_and_elicitation_end_to_end(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario", ["normal", "empty", "cleared", "hangup", "scrollback", "round_trip"]
+)
+async def test_only_unseen_fullscreen_reply_survives_exit(
+    monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    from rich.console import Console
+
+    from fast_agent.ui.live import runner
+    from fast_agent.ui.live.workbench_app import WorkbenchApp
+
+    tty = io.StringIO()
+    monkeypatch.setattr(tty, "isatty", lambda: True)
+    monkeypatch.setattr(sys, "stdout", tty)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    output = io.StringIO()
+    monkeypatch.setattr("fast_agent.ui.console.rich_print", Console(file=output, width=80).print)
+    agent = _make_fake_agent()
+    provider = SimpleNamespace(registered_agents=lambda: {"coder": agent}, _agent=lambda n: agent)
+    answer = "**Next step**\n\n```sh\nuv run pytest\n```\n\x1b[2J"
+
+    async def send(message: str, name: str) -> str:
+        return "Earlier reply" if message == "first" else answer
+
+    async def drive(app: WorkbenchApp, **kwargs: Any) -> str:
+        if scenario == "empty" or app.controller.last_response:
+            return "ctrl_d"
+        for prompt in ("first", "second"):
+            await app.controller.execute_turn(prompt, mode="fullscreen", command_io=app.command_io)
+        assert not output.getvalue()
+        if scenario == "cleared":
+            app.reducer.clear_transcript()
+        if scenario in ("scrollback", "round_trip"):
+            return "switch_to_stream"
+        return "terminal_hangup" if scenario == "hangup" else "ctrl_d"
+
+    async def scrollback(**kwargs: Any) -> runner.HostHandoff:
+        assert not output.getvalue()
+        reason = "switch_to_workbench" if scenario == "round_trip" else "ctrl_d"
+        return runner.HostHandoff(reason=reason)
+
+    monkeypatch.setattr(WorkbenchApp, "run_async", drive)
+    monkeypatch.setattr(runner, "_run_stream_mode", scrollback)
+    result = await runner.run_live_interactive(
+        prompt_provider=provider,
+        send_func=send,
+        default_agent="coder",
+        available_agents=["coder"],
+    )
+    assert result == ("" if scenario == "empty" else answer)
+    printed = output.getvalue()
+    assert "Earlier reply" not in printed
+    if scenario == "normal":
+        assert printed.count("Next step") == 1
+        assert "**" not in printed and "```" not in printed and "\x1b[2J" not in printed
+        assert printed.index("uv run pytest") < printed.index("Ctrl+D")
+    else:
+        assert "Next step" not in printed
+
+
+@pytest.mark.asyncio
 async def test_early_workbench_dispatch_waits_for_session_and_live_prompts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
