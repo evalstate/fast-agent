@@ -12,14 +12,28 @@ social:
 
 ## `fast-agent go` command
 
-The `go` command allows you to run an interactive agent directly from the command line without
-creating a dedicated agent.py file.
+The `go` command runs an interactive agent or a one-shot prompt without creating
+an `agent.py` file.
 
 ### Usage
 
 ```bash
 fast-agent go [OPTIONS]
 ```
+
+### Terminal display
+
+On a capable interactive terminal, Live fullscreen is the default with minimal
+detail. Use `--live-mode scrollback` to start in native terminal history, or
+press **Ctrl+O** during a Live session to switch views. `--tui` selects the
+classic interactive interface in 0.11.x; it will be removed in 0.12.0. Quiet
+or non-TTY interactive sessions keep their compatibility fallback.
+
+With `--message` or `--prompt-file`, a capable stdout TTY gets output-only Live
+scrollback, even if stdin is redirected. If stdout is redirected, `TERM=dumb`,
+or `--quiet` is set, the final text is printed once without the Live display.
+Structured output still writes only JSON to stdout. See
+[Migrating to 0.11](../guides/migrating-to-0-11.md) for the mode matrix.
 
 ### Options
 
@@ -86,9 +100,13 @@ not need to inspect Fast-Agent session files or private message channels.
 - `-xx`: Enable both local shell access and built-in subagents
 - `--no-shell`: Disable local shell/filesystem tools, even when skills or agent config request them
 - `--ptc` / `--no-ptc`: Enable or disable [programmatic tool calling](config_file.md#programmatic-tool-calling-ptc), overriding the model string, YAML configuration and model default. Local POSIX environments only.
-- `--ptc-all`: Enable programmatic tool calling with all function stubs upfront instead of deferring them behind `search_tools()`. Cannot be combined with `--no-ptc`.
+- `--ptc-search`: Enable PTC and force [tool search](config_file.md#tool-search) for eligible functions even when their stubs total 32 KiB or less. Cannot be combined with `--ptc-all` or `--no-ptc`.
+- `--ptc-all`: Enable PTC with all function stubs upfront. Cannot be combined with `--ptc-search` or `--no-ptc`.
 - `--reload`: Enable manual AgentCard reloads with `/reload`
 - `--watch`: Watch AgentCard paths and reload automatically
+- `--live`: Explicitly request Live mode. Requires interactive TTY stdin and stdout and a non-dumb terminal; cannot be combined with `--quiet` or one-shot options.
+- `--live-mode <fullscreen|scrollback>`: Choose the starting Live view; implies `--live` and has the same constraints.
+- `--tui`: Use the classic interactive interface (deprecated; removed in 0.12.0). Cannot be combined with Live or one-shot options.
 - `--timeout`, `-t <seconds>`: Maximum one-shot execution duration for `--message` or `--prompt-file` runs
 
 --8<-- "_generated/ptc_model_defaults.md"

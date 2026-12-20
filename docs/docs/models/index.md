@@ -9,7 +9,7 @@ social:
 
 ## Selecting a model
 
-Open the fullscreen picker with `fast-agent go --live --model`. In a chat, press
+Open the fullscreen picker with `fast-agent go --model`. In a chat, press
 **Ctrl+X** then **M** to switch, or **Ctrl+X** then **I** to insert a model
 name into your draft without switching.
 
@@ -68,15 +68,15 @@ name isn't recognised, specify the provider, for example `generic.my-model`.
 
 ### Connect to llama.cpp or vLLM
 
-Open **My Models** with an empty filter. The picker checks for local servers
-in the background and shows each address and model count under **Connect**.
+From **Ready**, press **Tab** once to open **My Models**. With the filter
+empty, you’ll see local servers and their model counts as the picker finds them.
 Select **llama.cpp** or **vLLM** and press **Enter** to see its models.
 Press **Ctrl+R** to refresh after starting or stopping a server.
 
 ![My Models showing one model at localhost:9931 on llama.cpp and a vLLM connection shortcut.](../assets/models/picker/09-local-servers.png)
 
-**Not detected?** Press **Enter** on **Connect to llama.cpp…** or
-**Connect to vLLM…** to edit the suggested URL. The picker checks localhost
+**Not detected?** Press **Enter** on the **llama.cpp** or **vLLM** row
+to edit the suggested URL. The picker checks localhost
 ports **9931** and **8080** for llama.cpp, **8000** for vLLM, and configured
 loopback addresses. These checks send no credentials or prompts.
 
@@ -198,7 +198,7 @@ choices first. `fast-agent go --resume` restores the session's own model.
 | Resume at startup | **Ctrl+R** on unfiltered **Ready** for the last session, or **Ctrl+O** for the session list |
 
 In scrollback mode (`--live-mode scrollback`) and the classic interface
-(`--no-live`), the startup picker opens inline. **Tab** switches between providers
+(`--tui`), the startup picker opens inline. **Tab** switches between providers
 and models, **Enter** selects, and **q** cancels.
 
 ### Using presets
@@ -415,8 +415,9 @@ provider.model_name[?reasoning=value][&query=value...]
 `ptc=on|true|off|false` (any provider) enables or disables
 [programmatic tool calling](../ref/config_file.md#programmatic-tool-calling-ptc).
 For example, `glm53flash?ptc=off` disables PTC, while `glm53?ptc=on` enables it.
-The CLI flags `--ptc` / `--ptc-all` / `--no-ptc` take precedence over the model string.
-`--ptc-all` enables PTC with all function stubs upfront.
+The CLI flags `--ptc`, `--ptc-search`, `--ptc-all` and `--no-ptc` take precedence over the model string.
+`--ptc-search` enables PTC and forces [tool search](../ref/config_file.md#tool-search)
+even for small catalogs. `--ptc-all` enables PTC with all function stubs upfront.
 
 --8<-- "_generated/ptc_model_defaults.md"
 

@@ -81,6 +81,7 @@
 | `deepseek-ai/deepseek-v3.2` | `hf` | Text | `json` (schema) | — | — | — |
 | `deepseek-ai/deepseek-v4-flash-0731` | `hf` | Text | `json` (schema) | effort: `none`, `low`, `high`, `max`, `off`<br>Example: `deepseek-ai/deepseek-v4-flash-0731?reasoning=max` | — | — |
 | `deepseek-ai/deepseek-v4-pro` | `hf` | Text | `json` (schema) | — | — | — |
+| `deepseek-ai/deepseek-v4.1-flash-1017` | `hf` | Text, Vision | `json` (schema) | effort: `none`, `low`, `high`, `max`, `off`<br>Example: `deepseek-ai/deepseek-v4.1-flash-1017?reasoning=max` | — | — |
 | `deepseek-hf` | `hf` | Text, Vision | `json` (schema) | effort: `none`, `low`, `high`, `max`, `off`<br>Example: `deepseek-hf?reasoning=max` | — | — |
 | `deepseek41-hf` | `hf` | Text, Vision | `json` (schema) | effort: `low`, `high`, `max`<br>Example: `deepseek41-hf?reasoning=max` | — | — |
 | `ergo` | `hf` | Text | `json` (schema) | — | — | — |

@@ -26,18 +26,20 @@ In the [fullscreen model picker](../index.md#connect-to-llamacpp-or-vllm),
 open **My Models**, select the detected **llama.cpp** server and press
 **Enter**. Choose a model and press **Enter** to use it or **Ctrl+S** to
 save it. **Ctrl+R** refreshes the list. If the server isn't detected,
-select **Connect to llama.cpp…** to edit the suggested URL.
+press **Enter** on the **llama.cpp** row to edit the suggested URL.
+
+This recording from an earlier release shows `fast-agent local -m` discovering
+a running llama.cpp server and sending a one-shot prompt to a local model.
 
 <div
   class="fa-terminal-demo"
   data-fa-asciinema-cast="../../../assets/models/llamacpp-local.cast"
   data-fa-asciinema-cols="96"
   data-fa-asciinema-rows="24"
-  data-fa-asciinema-poster="npt:0:04"
+  data-fa-asciinema-poster="npt:0:05.49"
   data-fa-asciinema-speed="1"
   data-fa-asciinema-idle-time-limit="1.3"
   data-fa-asciinema-fit="width"
-  data-fa-asciinema-autoplay="true"
 >
   <div class="fa-terminal-theme-switch" aria-label="Terminal theme">
     <button type="button" data-fa-terminal-theme="auto">Auto</button>

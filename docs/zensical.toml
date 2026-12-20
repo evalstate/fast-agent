@@ -38,6 +38,7 @@ nav = [
   ] },
   { "Guides" = [
     { "Core Concepts" = "guides/core-concepts.md" },
+    { "Migrating to 0.11" = "guides/migrating-to-0-11.md" },
     { "Migrating to 0.10" = "guides/migrating-to-0-10.md" },
     "guides/subagents.md",
     { "Herdr" = "guides/herdr.md" },

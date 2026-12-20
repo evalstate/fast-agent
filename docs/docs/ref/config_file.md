@@ -67,7 +67,7 @@ fast-agent appends the guidance instead.
 
 Enablement precedence (highest first):
 
-1. CLI `--ptc` / `--ptc-all` to enable, or `--no-ptc` to disable.
+1. CLI `--ptc`, `--ptc-search` or `--ptc-all` to enable, or `--no-ptc` to disable.
 2. Model query `ptc=on|true|off|false`, for example `glm53flash?ptc=off`.
 3. YAML `ptc.enabled: true` or `false`.
 4. Model database default (see [PTC model defaults](#ptc-model-defaults)).
@@ -77,15 +77,43 @@ exposure settings are independent of enablement:
 
 --8<-- "_generated/ptc_config_snippet.md"
 
-By default, when there are more than three non-built-in sandbox functions, their stubs
-are deferred and the model can find them with `search_tools()`. Set `ptc.search: false`
-to include all function stubs upfront without changing whether PTC is enabled.
-`--ptc-all` both enables PTC and disables search for the run.
+#### Sandbox environment
 
-Deferred functions remain callable: built-in functions (shell, files, `subagent`, ...) and
-tools also exposed directly stay listed in `exec_sandbox`, and the model is told which
-sources are searchable (for example `github: 91 functions`) in the conversation rather than
-in the tool description, so connecting a server with `/mcp connect` does not rewrite it.
+`os.environ` and `os.getenv()` see the same filtered snapshot on each `exec_sandbox`
+call. File-read access provides `HOME` for `os.path.expanduser()`. With a local shell,
+the snapshot also includes `USER` and `LOGNAME` when set, `FAST_AGENT_RUNTIME_HOME`
+for the active home, and `HC_TERMINAL_ID` inside Herdr.
+
+To include additional non-secret values for shell-enabled agents, set
+`ptc.inherit_env: [PROJECT_NAME, BUILD_ID]`. Names are exact, not glob patterns.
+Anything included is visible to the model. This does not restrict what a shell
+command can access or change the environment of MCP servers.
+
+#### Tool search
+
+With the default `canonical` function names and `ptc.search: true`, built-ins and tools
+also exposed directly stay listed in `exec_sandbox`. If the **combined size** of the
+remaining Python stubs exceeds **32 KiB** (32,768 UTF-8 bytes), fast-agent defers all
+of those stubs, not just the ones over the limit. The number of tools doesn't matter.
+
+Deferred functions remain callable and are still type-checked by default. The model
+can print the result of `search_tools()` in `exec_sandbox` to discover them:
+
+| Call | Result |
+| --- | --- |
+| `await search_tools()` | Searchable sources and function counts |
+| `await search_tools(server="github")` | One-line signatures for that source |
+| `await search_tools(query="list issues")` | Ranked Python stubs with documentation when available; additional matches may appear as signatures to fit the result budget |
+
+Set `ptc.search: false` to include all stubs upfront without changing whether PTC is
+enabled. For a single run, `--ptc-search` enables PTC and forces deferral even for
+small catalogs, while `--ptc-all` enables PTC with all stubs upfront. The temporary
+`profile` naming mode does not support tool search.
+
+The model sees searchable sources (for example `github: 91 functions`) in the
+conversation rather than in the tool description, so connecting a server with
+`/mcp connect` does not rewrite it.
+
 `/tools` shows upfront and searchable functions. To give the model a definition yourself,
 mention it in a prompt as `^tool:<name>`, use `/tools add <name>...`, or browse and pick
 functions with `/tools select`. A `[-]` checkbox means the model already has the
@@ -97,6 +125,8 @@ Mentions work in interactive prompts (including
 mentions at the end of the prompt are removed from the text. Either way the definitions
 are added to the message, and an unknown name stops the prompt from being sent. Agents
 without PTC treat `^tool:` as ordinary text (or as a resource of an MCP server named `tool`).
+
+#### PTC function names and tool exposure
 
 Canonical PTC function names are saved with the session. If a tool disconnects or a
 built-in is disabled, calling its old function raises a catchable `RuntimeError`.
@@ -187,7 +217,7 @@ once for `shell`; hooks still see the outer code tool. MCP tools merely named
     PTC does not yet support Docker, remote, ACP-owned terminal/filesystem, custom
     execution environments or non-POSIX hosts (including native Windows, even
     when using `pwsh`). A model default falls back to direct tools there; an
-    explicit `--ptc`, `--ptc-all`, `ptc=on` or
+    explicit `--ptc`, `--ptc-search`, `--ptc-all`, `ptc=on` or
     `ptc.enabled: true` is rejected. With local shell/filesystem access
     enabled, sandbox file operations access the host working directory directly,
     without tool permission prompts; this is not a filesystem sandbox.
@@ -927,6 +957,25 @@ otel:
   console_debug: false  # Log spans to console
   sample_rate: 1.0  # Sample rate (0.0-1.0)
 ```
+
+## Terminal Display Settings
+
+```yaml
+tui:
+  live_mode: fullscreen  # Or scrollback for native terminal history
+  detail: minimal       # Or calm or detail
+```
+
+These settings select the starting view and detail level for interactive Live
+sessions. `TUI__LIVE_MODE` and `TUI__DETAIL` supply values for settings not
+explicitly set in the loaded YAML. The CLI `--live-mode` option overrides the
+configured view. One-shot prompts use
+the [one-shot display rules](go_command.md#terminal-display), not the interactive
+view setting.
+
+The existing `tui.live: false` opt-out still works for interactive runs in 0.11.x.
+Remove it before 0.12.0, when the classic interactive interface is retired. See
+[Migrating to 0.11](../guides/migrating-to-0-11.md).
 
 ## Logging Settings
 
