@@ -1467,6 +1467,9 @@ def test_overlay_profile_resolves_literal_google_gemma_4_models(gemma_profile: s
     params = overlay.build_model_parameters()
     assert params is not None
     assert params.context_window > 0
+    assert params.reasoning_effort_spec is not None
+    assert params.reasoning_effort_spec.kind == "toggle"
+    assert "reasoning_effort_spec" not in serialize_model_overlay_manifest(manifest)
 
 
 def test_openresponses_no_auth_overlay_omits_authorization_header(

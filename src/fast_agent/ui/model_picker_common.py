@@ -23,8 +23,10 @@ from fast_agent.utils.huggingface_hub import get_huggingface_hub_token
 from fast_agent.utils.text import strip_str_to_none
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
+    from fast_agent.llm.compaction_support import CompactAt
     from fast_agent.llm.model_overlays import LoadedModelOverlay
 
 ModelSource = Literal["curated", "all"]
@@ -119,6 +121,7 @@ class ModelCapabilities:
     long_context_enabled: bool
     long_context_window: int | None
     cache_ttl_default: str | None
+    compact_at: CompactAt | None = None
 
 
 @dataclass(frozen=True)
@@ -126,6 +129,7 @@ class OverlayPickerAccess:
     inherited_provider: Provider | None = None
     credential_label: str | None = None
     disabled_reason: str | None = None
+    session_bearer: bool = False
 
 
 @dataclass(frozen=True)
@@ -426,29 +430,7 @@ def build_snapshot(
         config_payload=config_payload,
         start_path=start_path,
     )
-    overlay_entries = tuple(
-        CatalogModelEntry(
-            alias=overlay.name,
-            model=overlay.compiled_model_spec,
-            current=overlay.current,
-            fast=overlay.fast,
-            local=True,
-            display_label=overlay.display_label,
-            description=overlay.description,
-        )
-        for overlay in overlay_registry.overlays
-    )
-    overlay_group_active = bool(overlay_entries)
-    providers.append(
-        ProviderOption(
-            provider=None,
-            active=overlay_group_active,
-            curated_entries=overlay_entries,
-            key="overlays",
-            display_name="Overlays",
-            overlay_group=True,
-        )
-    )
+    providers.append(_overlay_group(overlay_registry.overlays))
     for provider in PICKER_PROVIDER_ORDER:
         entries = tuple(
             entry
@@ -512,6 +494,50 @@ def build_snapshot(
     )
 
 
+def _overlay_group(overlays: Sequence[LoadedModelOverlay]) -> ProviderOption:
+    overlay_entries = tuple(
+        CatalogModelEntry(
+            alias=overlay.name,
+            model=overlay.compiled_model_spec,
+            current=overlay.current,
+            fast=overlay.fast,
+            local=True,
+            display_label=overlay.display_label,
+            description=overlay.description,
+        )
+        for overlay in overlays
+    )
+    overlay_group_active = bool(overlay_entries)
+    return ProviderOption(
+        provider=None,
+        active=overlay_group_active,
+        curated_entries=overlay_entries,
+        key="overlays",
+        display_name="Overlays",
+        overlay_group=True,
+    )
+
+
+def snapshot_with_saved_model(
+    snapshot: ModelPickerSnapshot, overlay: LoadedModelOverlay
+) -> ModelPickerSnapshot:
+    """Publish a newly saved entry without rerunning provider credential checks."""
+    added = _overlay_group([overlay])
+    others = []
+    for option in snapshot.providers:
+        if option.overlay_group:
+            added = replace(
+                added, curated_entries=(*added.curated_entries, *option.curated_entries)
+            )
+        else:
+            others.append(option)
+    return replace(
+        snapshot,
+        providers=(added, *others),
+        overlay_access={**snapshot.overlay_access, overlay.name: _overlay_picker_access(overlay)},
+    )
+
+
 def _overlay_picker_access(overlay: LoadedModelOverlay) -> OverlayPickerAccess:
     auth = overlay.manifest.connection.auth_mode()
     if auth is None and overlay.override_api_key is None:
@@ -521,11 +547,12 @@ def _overlay_picker_access(overlay: LoadedModelOverlay) -> OverlayPickerAccess:
     except ModelConfigError as exc:
         return OverlayPickerAccess(disabled_reason=str(exc))
     return OverlayPickerAccess(
+        session_bearer=overlay.override_api_key is not None,
         credential_label={
             "none": "no auth",
             "env": "env",
             "secret_ref": "secret",
-        }.get(auth, "token")
+        }.get(auth, "token"),
     )
 
 
@@ -837,6 +864,7 @@ def model_capabilities(model_spec: str) -> ModelCapabilities:
             )
         ),
         context_window=resolved.context_window,
+        compact_at=parsed.compact_at,
         supports_long_context=long_context_window is not None and parsed.context_window is None,
         long_context_enabled=parsed.long_context,
         long_context_window=long_context_window,

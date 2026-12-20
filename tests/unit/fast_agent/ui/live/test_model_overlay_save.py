@@ -64,22 +64,34 @@ def test_saving_requires_confirmation_and_preserves_tuning(isolated_home: Path) 
     sheet = ModelOverlaySave(spec)
     frame = sheet.frame()
     rendered = "\n".join(text.plain for text, _ in layout_frame(frame, cols=80, max_rows=18))
-    assert "Save overlay" in rendered
+    assert "Save as…" in rendered
     assert "reasoning=xhigh" in rendered
     assert "compact_at=0.75" in rendered
     assert not isolated_home.exists()
 
     _alias(sheet, "review-tune")
     saved = _confirm(sheet)
-    assert saved == "review-tune?context_window=64k&compact_at=0.75"
+    assert saved == "review-tune"
     overlay = load_model_overlay_registry(home=isolated_home).by_name()["review-tune"]
     assert overlay.manifest.defaults.reasoning == "xhigh"
     assert overlay.manifest.defaults.temperature == 0.15
-    assert overlay.manifest.metadata.context_window == 64000
+    assert overlay.manifest.defaults.context_window == 64000
     before, after = (ModelFactory.resolve_model_spec(item) for item in (spec, saved))
     assert after.provider == before.provider
     assert after.wire_model_name == before.wire_model_name
     assert after.model_config == before.model_config
+    assert after.context_window == 64_000
+    point = after.model_config.compact_at
+    assert point and point.trigger_tokens(after.context_window) == 48_000
+
+    # A saved copy with different overrides leaves the first model unchanged.
+    copy = ModelOverlaySave(f"{saved}?context_window=128k&compact_at=0.6")
+    _alias(copy, "review-wide")
+    wide = ModelFactory.resolve_model_spec(_confirm(copy))
+    assert wide.context_window == 128_000
+    point = wide.model_config.compact_at
+    assert point and point.trigger_tokens(wide.context_window) == 76_800
+    assert ModelFactory.resolve_model_spec(saved).model_config == before.model_config
 
 
 def test_escape_never_creates_files(isolated_home: Path) -> None:
@@ -102,7 +114,7 @@ def test_saves_discovered_overlay_with_environment_reference(
     )
     _alias(sheet, "llama-lab")
     saved = _confirm(sheet)
-    assert saved == "llama-lab?compact_at=0.7"
+    assert saved == "llama-lab"
     text = (isolated_home / "model-overlays" / "llama-lab.yaml").read_text()
     assert "a-fake-credential" not in text
     persisted = load_model_overlay_registry(home=isolated_home).by_name()["llama-lab"]

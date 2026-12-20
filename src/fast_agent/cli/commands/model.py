@@ -1152,6 +1152,11 @@ def _llamacpp_catalog_json_payload(catalog: LlamaCppDiscoveryCatalog) -> dict[st
                     if model.runtime_context_window is not None
                     else {}
                 ),
+                **(
+                    {"configured_context_window": model.configured_context_window}
+                    if model.configured_context_window is not None
+                    else {}
+                ),
                 "training_context_window": model.training_context_window,
             }
             for model in catalog.models

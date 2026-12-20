@@ -373,7 +373,7 @@ fast-agent --model-url http://localhost:8000 --model "?reasoning=medium" --url h
 
 How `--model-url` resolves the endpoint:
 
-- **URL normalization and backend detection:** Accepts a bare origin or `.../v1` (schemeless `*.endpoints.huggingface.cloud` defaults to `https://`; embedded URL userinfo is rejected), probes `GET <base_url>/models`, and auto-detects **llama.cpp** (`owned_by == "llamacpp"` or `GET /props`), **vLLM** (`owned_by == "vllm"` or `max_model_len`, plus optional `GET /version`), or a **generic OpenAI-compatible** endpoint.
+- **URL normalization and backend detection:** Accepts a bare origin or `.../v1` (schemeless `*.endpoints.huggingface.cloud` defaults to `https://`; embedded URL userinfo is rejected), probes `GET <base_url>/models`, and auto-detects **llama.cpp** (`owned_by == "llamacpp"` or `GET /props`), **vLLM** (`owned_by == "vllm"`, plus optional `GET /version`), or a **generic OpenAI-compatible** endpoint.
 - **Multi-model selection:** When an endpoint serves multiple models, `--model-url` defaults to the first model marked `loaded`, or otherwise the first listed model. Pass `--model <model-id>` (or `--model "<model-id>?reasoning=medium"`) to choose a specific served model.
 - **Model metadata and live limits:** Matches `(id, root, aliases)` against the built-in `ModelDatabase` while preserving the exact discovered wire model ID, and overrides `context_window` (and clamps live `max_output_tokens`) using live server truth (`max_model_len` on vLLM, `n_ctx` / `n_predict` on llama.cpp) inside an ephemeral in-memory overlay.
 - **Fail-closed authentication precedence:**

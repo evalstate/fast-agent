@@ -2,21 +2,42 @@ from __future__ import annotations
 
 import json
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import pytest
 
 from fast_agent.llm.llamacpp_discovery import (
+    LlamaCppChatTemplateCaps,
     LlamaCppDiscoveredModel,
+    LlamaCppDiscoveryError,
     LlamaCppModelListing,
+    build_ephemeral_llamacpp_overlay,
     build_llamacpp_overlay_manifest,
+    build_llamacpp_runtime_model_parameters,
     default_overlay_name_for_model,
     discover_llamacpp_models,
     interrogate_llamacpp_model,
     normalize_llamacpp_url,
 )
+from fast_agent.llm.model_overlays import (
+    load_model_overlay_registry,
+    write_model_overlay_manifest,
+)
+from fast_agent.llm.model_url_discovery import (
+    build_ephemeral_model_url_overlay,
+    discover_model_url_catalog,
+    interrogate_model_url_model,
+)
+from fast_agent.llm.reasoning_effort import ReasoningEffortSetting
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
+    from pathlib import Path
 
 
 def test_normalize_llamacpp_url_accepts_root_and_v1_urls() -> None:
@@ -117,144 +138,94 @@ def test_build_llamacpp_overlay_manifest_can_include_sampling_defaults() -> None
     assert payload["defaults"]["min_p"] == 0.05
 
 
+_ROUTER_MODEL_ID = "unsloth/Qwen3.5-9B-GGUF:Q4_K_M"
+_QUALIFIED_PROPS = "/props?model=unsloth%2FQwen3.5-9B-GGUF%3AQ4_K_M"
+
+
 @dataclass
 class _RouterState:
-    child_port: int
-    loaded: bool = True
-    request_paths: list[str] = field(default_factory=list)
+    loaded: bool
+    requests: list[tuple[str, str | None]] = field(default_factory=list)
 
 
-@dataclass
-class _RouterServer:
-    server: ThreadingHTTPServer
-    thread: threading.Thread
-    state: _RouterState
-
-    @property
-    def base_url(self) -> str:
-        host = str(self.server.server_address[0])
-        port = int(self.server.server_address[1])
-        return f"http://{host}:{port}"
-
-    def close(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=5)
-
-
-def _start_child_server() -> _RouterServer:
-    state = _RouterState(child_port=0)
-
-    class _Handler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            if self.path in {"/v1/models", "/models"}:
-                payload = {
-                    "data": [
-                        {
-                            "id": "unsloth/Qwen3.5-9B-GGUF:Q4_K_M",
-                            "owned_by": "llamacpp",
-                            "meta": {"n_ctx_train": 262144},
-                        }
-                    ]
-                }
-                self._write_json(payload)
-                return
-
-            if self.path == "/props":
-                payload = {
-                    "default_generation_settings": {
-                        "n_ctx": 77056,
-                        "params": {"n_predict": 2048},
-                    },
-                    "model_alias": "unsloth/Qwen3.5-9B-GGUF:Q4_K_M",
-                    "modalities": {"vision": True, "audio": False},
-                }
-                self._write_json(payload)
-                return
-
-            self.send_response(404)
-            self.end_headers()
-
-        def log_message(self, format: str, *args: object) -> None:
-            del format, args
-
-        def _write_json(self, payload: object) -> None:
-            body = json.dumps(payload).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    state.child_port = int(server.server_address[1])
-    thread = threading.Thread(
-        target=server.serve_forever,
-        kwargs={"poll_interval": 0.01},
-        daemon=True,
-    )
-    thread.start()
-    return _RouterServer(server=server, thread=thread, state=state)
-
-
-def _start_router_server(
+@contextmanager
+def _router_server(
     *,
-    child_port: int,
     initially_loaded: bool,
-) -> _RouterServer:
-    state = _RouterState(child_port=child_port, loaded=initially_loaded)
+    default_autoload: bool = True,
+    replace_card_after_load: bool = False,
+    props_context: int = 77056,
+) -> Generator[tuple[str, _RouterState]]:
+    state = _RouterState(loaded=initially_loaded)
 
     class _Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             parsed = urlsplit(self.path)
-            state.request_paths.append(self.path)
+            state.requests.append((self.path, self.headers.get("Authorization")))
 
-            if parsed.path in {"/v1/models", "/models"}:
-                status = {
-                    "value": "loaded" if state.loaded else "unloaded",
-                    "args": [
-                        "llama-server",
-                        "--host",
-                        "127.0.0.1",
-                        "--port",
-                        str(state.child_port if state.loaded else 0),
-                    ],
+            if parsed.path == "/v1/models":
+                primary = {
+                    "id": (
+                        "unrelated-model"
+                        if state.loaded and replace_card_after_load
+                        else _ROUTER_MODEL_ID
+                    ),
+                    "owned_by": "llamacpp",
+                    "status": {"value": "loaded" if state.loaded else "unloaded"},
+                    "context_length": 72000 if state.loaded else 65536,
+                    "meta": {"n_ctx": 73000, "n_ctx_train": 262144} if state.loaded else {},
                 }
-                payload = {
-                    "data": [
-                        {
-                            "id": "unsloth/Qwen3.5-9B-GGUF:Q4_K_M",
-                            "owned_by": "llamacpp",
-                            "status": status,
-                        }
-                    ]
-                }
-                self._write_json(payload)
+                self._write_json(
+                    {
+                        "data": [
+                            primary,
+                            {
+                                "id": "loaded-legacy",
+                                "status": {
+                                    "value": "loaded",
+                                    # Another advertised origin, but the same local
+                                    # listener so a regression can never contact a remote host.
+                                    "args": [
+                                        "--host",
+                                        "localhost",
+                                        "--port",
+                                        str(server.server_address[1]),
+                                    ],
+                                },
+                                "context_length": 32768,
+                            },
+                            {
+                                "id": "stopped-preset",
+                                "status": "unloaded",
+                                "context_length": 16384,
+                                "meta": {"n_ctx": 34567, "n_ctx_train": 131072},
+                            },
+                            {"id": "training-only", "meta": {"n_ctx_train": 4096}},
+                        ]
+                    }
+                )
                 return
 
             if parsed.path == "/props":
-                selected_model = parse_qs(parsed.query).get("model", [""])[0]
-                if selected_model == "unsloth/Qwen3.5-9B-GGUF:Q4_K_M":
+                query = parse_qs(parsed.query)
+                if not query:
+                    # An unqualified request succeeds but reports the router, not the model.
+                    self._write_json({"role": "router", "model_alias": "llama-server"})
+                    return
+                autoload = query.get("autoload", [str(default_autoload).lower()])[0]
+                if query.get("model") == [_ROUTER_MODEL_ID] and (
+                    state.loaded or autoload == "true"
+                ):
                     state.loaded = True
-                    payload = {
-                        "default_generation_settings": {
-                            "n_ctx": 77056,
-                            "params": {"n_predict": 2048},
-                        },
-                        "model_alias": "unsloth/Qwen3.5-9B-GGUF:Q4_K_M",
-                        "modalities": {"vision": True, "audio": False},
-                    }
-                else:
-                    payload = {
-                        "role": "router",
-                        "default_generation_settings": {"n_ctx": 0, "params": None},
-                    }
-                self._write_json(payload)
-                return
-
-            if parsed.path == "/slots":
-                self._write_json([])
-                return
+                    self._write_json(
+                        {
+                            "default_generation_settings": {
+                                "n_ctx": props_context,
+                                "params": {"n_predict": 2048},
+                            }
+                        }
+                    )
+                    return
 
             self.send_response(404)
             self.end_headers()
@@ -272,48 +243,94 @@ def _start_router_server(
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     thread = threading.Thread(
-        target=server.serve_forever,
-        kwargs={"poll_interval": 0.01},
-        daemon=True,
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
     )
     thread.start()
-    return _RouterServer(server=server, thread=thread, state=state)
-
-
-@pytest.mark.asyncio
-async def test_discover_llamacpp_models_enriches_router_loaded_model_metadata() -> None:
-    child = _start_child_server()
-    router = _start_router_server(child_port=child.state.child_port, initially_loaded=True)
-
     try:
-        catalog = await discover_llamacpp_models(url=router.base_url)
+        yield f"http://127.0.0.1:{server.server_address[1]}", state
     finally:
-        router.close()
-        child.close()
-
-    assert catalog.router_mode is True
-    assert catalog.models[0].training_context_window == 262144
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
 
 
 @pytest.mark.asyncio
-async def test_interrogate_llamacpp_model_refreshes_router_metadata_after_autoload() -> None:
-    child = _start_child_server()
-    router = _start_router_server(child_port=child.state.child_port, initially_loaded=False)
+async def test_discover_llamacpp_router_context_uses_only_the_router_catalog() -> None:
+    with _router_server(initially_loaded=True) as (url, state):
+        catalog = await discover_llamacpp_models(url=url, api_key="test-token")
+        assert state.requests == [("/v1/models", "Bearer test-token")]
 
-    try:
-        catalog = await discover_llamacpp_models(url=router.base_url)
+    assert catalog.router_mode
+    primary, loaded_legacy, stopped, training_only = catalog.models
+
+    assert primary.runtime_context_window == primary.effective_context_window == 73000
+    assert primary.training_context_window == 262144
+    assert primary.configured_context_window is None
+
+    assert loaded_legacy.runtime_context_window == loaded_legacy.effective_context_window == 32768
+    assert loaded_legacy.training_context_window is None
+
+    assert stopped.configured_context_window == stopped.effective_context_window == 16384
+    assert stopped.training_context_window == 131072
+    assert stopped.runtime_context_window is None
+
+    assert training_only.effective_context_window == 4096
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("autoload", "server_default", "loads"),
+    [(None, True, True), (True, False, True), (False, True, False), (None, False, False)],
+)
+async def test_interrogate_llamacpp_router_respects_autoload(
+    autoload: bool | None, server_default: bool, loads: bool
+) -> None:
+    with _router_server(initially_loaded=False, default_autoload=server_default) as (url, state):
+        catalog = await discover_llamacpp_models(url=url)
+        assert not state.loaded
+        assert catalog.models[0].effective_context_window == 65536
+        assert catalog.models[0].runtime_context_window is None
         assert catalog.models[0].training_context_window is None
 
-        discovered = await interrogate_llamacpp_model(
-            catalog=catalog,
-            model_id="unsloth/Qwen3.5-9B-GGUF:Q4_K_M",
-        )
-    finally:
-        router.close()
-        child.close()
+        if loads:
+            discovered = await interrogate_llamacpp_model(
+                catalog=catalog, model_id=_ROUTER_MODEL_ID, autoload=autoload
+            )
+            assert discovered.listing.training_context_window == 262144
+            assert discovered.listing.runtime_context_window == 73000
+            assert discovered.effective_context_window == 77056
+            assert discovered.context_window_source == "runtime"
+        else:
+            with pytest.raises(LlamaCppDiscoveryError, match="HTTP 404"):
+                await interrogate_llamacpp_model(
+                    catalog=catalog, model_id=_ROUTER_MODEL_ID, autoload=autoload
+                )
 
-    assert discovered.listing.training_context_window == 262144
-    assert discovered.runtime_context_window == 77056
+        assert state.loaded is loads
+        props = (
+            _QUALIFIED_PROPS
+            if autoload is None
+            else (f"{_QUALIFIED_PROPS}&autoload={str(autoload).lower()}")
+        )
+        assert [path for path, _ in state.requests] == [
+            "/v1/models",
+            props,
+            *(["/v1/models"] if loads else []),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_interrogate_llamacpp_router_never_uses_an_unrelated_refreshed_card() -> None:
+    with _router_server(initially_loaded=False, replace_card_after_load=True, props_context=0) as (
+        url,
+        _,
+    ):
+        catalog = await discover_llamacpp_models(url=url)
+        discovered = await interrogate_llamacpp_model(catalog=catalog, model_id=_ROUTER_MODEL_ID)
+
+    assert discovered.listing == catalog.models[0]
+    assert discovered.effective_context_window == 65536
+    assert discovered.context_window_source == "catalog"
 
 
 def test_candidate_local_llamacpp_urls_defaults_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -374,17 +391,11 @@ def test_match_llamacpp_model_database_entry(raw_name: str, expected_key: str) -
     assert matched[0] == expected_key
 
 
-def test_build_llamacpp_runtime_model_parameters_merges_db_and_live_server() -> None:
-    from fast_agent.llm.llamacpp_discovery import (
-        LlamaCppChatTemplateCaps,
-        LlamaCppDiscoveredModel,
-        LlamaCppModelListing,
-        build_ephemeral_llamacpp_overlay,
-        build_llamacpp_runtime_model_parameters,
-    )
+def test_build_llamacpp_runtime_model_parameters_merges_db_and_live_server(
+    tmp_path: Path,
+) -> None:
     from fast_agent.llm.model_overlays import (
         clear_ephemeral_model_overlays,
-        load_model_overlay_registry,
         register_ephemeral_model_overlay,
     )
 
@@ -434,6 +445,132 @@ def test_build_llamacpp_runtime_model_parameters_merges_db_and_live_server() -> 
         assert loaded.build_model_parameters() == params
     finally:
         clear_ephemeral_model_overlays()
+
+    # The local llama.cpp import path uses this same manifest without the live override.
+    write_model_overlay_manifest(overlay.manifest, home=tmp_path)
+    imported = load_model_overlay_registry(home=tmp_path).by_name()[overlay.name]
+    imported_params = imported.build_model_parameters()
+    assert imported_params is not None
+    assert imported_params.reasoning_effort_spec == params.reasoning_effort_spec
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caps", "selectable"),
+    [
+        pytest.param(
+            {
+                "supports_reasoning_effort": False,
+                "reasoning_effort_levels": [],
+                "reasoning_effort_rejected": [],
+                "supports_preserve_reasoning": False,
+            },
+            None,
+            id="real-gemma-no-effort-selector",
+        ),
+        pytest.param(
+            {
+                "supports_reasoning_effort": True,
+                "reasoning_effort_levels": ["low", "medium", "max"],
+                "reasoning_effort_rejected": ["high"],
+                "supports_preserve_reasoning": True,
+            },
+            "effort",
+            id="live-effort-levels",
+        ),
+        pytest.param(
+            {"supports_preserve_reasoning": True},
+            "toggle",
+            id="preserve-only-is-unknown-effort",
+        ),
+        pytest.param(None, "toggle", id="old-endpoint-profile-fallback"),
+    ],
+)
+async def test_model_url_overlay_reopen_keeps_live_reasoning_capabilities(
+    tmp_path: Path,
+    caps: dict[str, object] | None,
+    selectable: str | None,
+) -> None:
+    model_id = "gemma-4-26B-A4B-it"
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": model_id, "owned_by": "llamacpp"}]})
+        if request.url.path == "/props":
+            props: dict[str, object] = {
+                "default_generation_settings": {"n_ctx": 65536},
+                "chat_template": "{% set enable_thinking = enable_thinking | default(false) %}",
+            }
+            if caps is not None:
+                props["chat_template_caps"] = caps
+            return httpx.Response(200, json=props)
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(reply)
+    catalog = await discover_model_url_catalog(
+        "http://localhost:9931",
+        allow_implicit_auth=False,
+        transport=transport,
+    )
+    discovered = await interrogate_model_url_model(
+        catalog=catalog,
+        model_id=model_id,
+        transport=transport,
+    )
+    assert discovered.matched_database_model == "google/gemma-4-26b-a4b-it"
+    live = build_ephemeral_model_url_overlay(discovered=discovered, catalog=catalog)
+    live_params = live.build_model_parameters()
+    assert live_params is not None
+    live_spec = live_params.reasoning_effort_spec
+    if selectable is None:
+        assert live_spec is None
+    else:
+        assert live_spec is not None
+        assert live_spec.kind == selectable
+        if selectable == "effort":
+            assert live_spec.allowed_efforts == ["low", "medium", "max"]
+            assert live_spec.default == ReasoningEffortSetting(kind="effort", value="medium")
+
+    saved_manifest = live.manifest.model_copy(update={"name": "my-gemma"})
+    saved_path = write_model_overlay_manifest(saved_manifest, home=tmp_path)
+    if caps is None or "supports_reasoning_effort" not in caps:
+        assert "reasoning_effort_spec" not in saved_path.read_text()
+    reopened = load_model_overlay_registry(home=tmp_path).by_name()["my-gemma"]
+    reopened_params = reopened.build_model_parameters()
+    assert reopened_params is not None
+    assert reopened_params.reasoning == live_params.reasoning == "reasoning_content"
+    assert reopened_params.reasoning_effort_spec == live_spec
+
+
+def test_llamacpp_preserve_reasoning_is_not_a_reasoning_selector(tmp_path: Path) -> None:
+    discovered = LlamaCppDiscoveredModel(
+        listing=LlamaCppModelListing(
+            model_id="unmatched-local-template",
+            owned_by=None,
+            training_context_window=None,
+        ),
+        props_url="http://localhost:9931/props",
+        runtime_context_window=32768,
+        max_output_tokens=2048,
+        temperature=None,
+        top_k=None,
+        top_p=None,
+        min_p=None,
+        tokenizes=("text/plain",),
+        model_alias=None,
+        chat_template_caps=LlamaCppChatTemplateCaps(supports_preserve_reasoning=True),
+    )
+    overlay = build_ephemeral_llamacpp_overlay(
+        discovered_model=discovered,
+        base_url="http://localhost:9931/v1",
+    )
+    write_model_overlay_manifest(overlay.manifest, home=tmp_path)
+    reopened = load_model_overlay_registry(home=tmp_path).by_name()[overlay.name]
+    for candidate in (overlay, reopened):
+        params = candidate.build_model_parameters()
+        assert params is not None
+        assert params.reasoning_effort_spec is None
+        assert params.reasoning is None
 
 
 @pytest.mark.asyncio

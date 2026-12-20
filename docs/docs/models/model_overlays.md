@@ -11,22 +11,14 @@ social:
 
 # Model Overlays
 
-**Model overlays** let you create local, named model entries that behave like built-in model presets, but carry extra runtime configuration with them.
+A model overlay is a YAML file that gives a model a local name. For example,
+`qwen-local` can select a model on your laptop, while `qwen-remote` uses the
+same model on a different server.
 
-They are useful when you want a short token such as `qwen-local` or `sonnet-lab` to stand for:
-
-- a specific provider and model
-- a custom `base_url`
-- authentication rules for that endpoint
-- default request settings such as `temperature`, `top_p`, or `max_tokens`
-- local metadata used by the model picker and status displays
-
-In practice, overlays are the easiest way to work with:
-
-- local OpenAI-compatible servers
-- self-hosted `llama.cpp` endpoints
-- alternate gateways for the same wire model
-- multiple differently-tuned variants of the same underlying model
+To create one without editing YAML, [open the model picker](index.md#customise-and-save-a-model),
+highlight a model and press **Ctrl+S**. **Save as…** writes a new file. To
+make a second version, select the saved model under **My Models**, press
+**F3** to adjust it, then **Ctrl+S** to save it under a different name.
 
 ## What an overlay does
 
@@ -216,6 +208,8 @@ Common examples:
 - `min_p`
 - `max_tokens`
 - `reasoning`
+- `context_window`: active token budget, for example `128000`. This leaves the server's capacity in `metadata.context_window` unchanged.
+- `compact_at`: when to compact, for example `0.7` for 70% of the active window, or `90000` for a fixed token count.
 - `streaming_timeout`: positive seconds between provider stream events, or `none` to disable
 - `transport`
 - `service_tier`
@@ -233,6 +227,11 @@ Common fields:
 - `context_window`
 - `max_output_tokens`
 - `tokenizes`
+- `reasoning_effort_spec`: discovery stores the effort levels reported by
+  llama.cpp here, or `false` when the endpoint explicitly reports no effort
+  selector. Omit this field to inherit the profile's controls. This is distinct
+  from `defaults.reasoning`, which selects a value, and does not turn the
+  model's thinking on or off.
 - `managed_process_poll_folding`: whether automatic folding of repetitive
   quiet `poll_process` exchanges has been validated for this model. This is
   consulted when `shell_execution.managed_process_poll_history_folding` is
@@ -424,7 +423,9 @@ If `auth: secret_ref`, make sure the referenced entry exists in `model-overlays.
 
 ### The model picker does not show my overlay
 
-Make sure the overlay file loads cleanly and includes valid YAML. Invalid overlay manifests are skipped with a warning.
+Check **My Models → Saved** first. **Ready** only lists models with the
+required credentials. If the name is missing from both tabs, check the active
+home directory and look for a YAML warning at startup.
 
 ### I want different endpoints for the same model
 

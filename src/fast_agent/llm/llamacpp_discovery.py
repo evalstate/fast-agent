@@ -35,6 +35,7 @@ DEFAULT_LLAMA_CPP_URL: Final[str] = "http://localhost:9931/v1"
 LEGACY_LLAMA_CPP_URL: Final[str] = "http://localhost:8080/v1"
 DEFAULT_DISCOVERY_TIMEOUT_SECONDS: Final[float] = 10.0
 DEFAULT_LOCAL_PROBE_TIMEOUT_SECONDS: Final[float] = 2.0
+LLAMA_CPP_READY_STATES: Final[frozenset[str]] = frozenset({"loaded", "sleeping"})
 _TEXT_TOKENIZES: Final[tuple[str, ...]] = ("text/plain",)
 _VISION_TOKENIZES: Final[tuple[str, ...]] = (
     "image/jpeg",
@@ -97,7 +98,7 @@ class LlamaCppServerEndpoints:
 
     def models_urls(self) -> tuple[str, ...]:
         """Return candidate model-listing URLs in preferred order."""
-        return _dedupe_urls((_join_url(self.request_base_url, "/models"),))
+        return (_join_url(self.request_base_url, "/models"), _join_url(self.server_url, "/models"))
 
     def props_urls(
         self,
@@ -110,11 +111,9 @@ class LlamaCppServerEndpoints:
         normalized_model_id = strip_to_none(model_id)
         if normalized_model_id is not None:
             query = f"model={quote(normalized_model_id, safe='')}"
-            if autoload is False:
-                return (f"{props_base}?{query}&autoload=false",)
-            if autoload is True:
-                query = f"{query}&autoload=true"
-            return _dedupe_urls((f"{props_base}?{query}", props_base))
+            if autoload is not None:
+                query = f"{query}&autoload={'true' if autoload else 'false'}"
+            return (f"{props_base}?{query}",)
         return (props_base,)
 
 
@@ -126,8 +125,57 @@ class LlamaCppChatTemplateCaps:
     supports_parallel_tool_calls: bool | None = None
     supports_preserve_reasoning: bool | None = None
     supports_reasoning_effort: bool | None = None
-    reasoning_effort_levels: tuple[str, ...] = ()
+    reasoning_effort_levels: tuple[str, ...] | None = None
     reasoning_effort_rejected: tuple[str, ...] = ()
+
+    def reasoning_effort_override(
+        self, base_spec: ReasoningEffortSpec | None
+    ) -> ReasoningEffortSpec | Literal[False] | None:
+        """Return the live selector, false for none, or None when not advertised."""
+        # This capability is about distinct effort levels. The history-preservation
+        # flag and llama.cpp's separately detected enable_thinking aren't selectors.
+        if self.supports_reasoning_effort is False:
+            return False
+        if self.reasoning_effort_levels is None:
+            return None
+
+        valid_levels: dict[str, ReasoningEffortLevel] = {
+            "none": "none",
+            "minimal": "minimal",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "max",
+        }
+        rejected = set(self.reasoning_effort_rejected)
+        allowed: list[ReasoningEffortLevel] = []
+        for level in self.reasoning_effort_levels:
+            mapped = valid_levels.get(level)
+            if mapped is not None and mapped not in allowed and level not in rejected:
+                allowed.append(mapped)
+        if not allowed:
+            return False
+
+        default_setting: ReasoningEffortSetting | None = None
+        if (
+            base_spec is not None
+            and base_spec.default is not None
+            and base_spec.default.kind == "effort"
+            and str(base_spec.default.value) in allowed
+        ):
+            default_setting = base_spec.default
+        elif "medium" in allowed:
+            default_setting = ReasoningEffortSetting(kind="effort", value="medium")
+        else:
+            default_setting = ReasoningEffortSetting(kind="effort", value=allowed[0])
+
+        return ReasoningEffortSpec(
+            kind="effort",
+            allowed_efforts=allowed,
+            allow_auto=False,
+            default=default_setting,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +191,7 @@ class LlamaCppPropsDetails:
     tokenizes: tuple[str, ...]
     model_alias: str | None
     chat_template_caps: LlamaCppChatTemplateCaps | None
+    has_modalities: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,14 +202,18 @@ class LlamaCppModelListing:
     owned_by: str | None
     training_context_window: int | None
     runtime_context_window: int | None = None
-    child_server_url: str | None = None
+    configured_context_window: int | None = None
     status: str | None = None
     aliases: tuple[str, ...] = ()
     input_modalities: tuple[str, ...] = ()
 
     @property
     def effective_context_window(self) -> int | None:
-        return self.runtime_context_window or self.training_context_window
+        return (
+            self.runtime_context_window
+            or self.configured_context_window
+            or self.training_context_window
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,11 +245,7 @@ class LlamaCppDiscoveredModel:
 
     @property
     def effective_context_window(self) -> int | None:
-        return (
-            self.runtime_context_window
-            or self.listing.runtime_context_window
-            or self.listing.training_context_window
-        )
+        return self.runtime_context_window or self.listing.effective_context_window
 
     @property
     def context_window_source(self) -> Literal["runtime", "catalog"] | None:
@@ -205,7 +254,7 @@ class LlamaCppDiscoveredModel:
             or self.listing.runtime_context_window is not None
         ):
             return "runtime"
-        if self.listing.training_context_window is not None:
+        if self.listing.effective_context_window is not None:
             return "catalog"
         return None
 
@@ -223,6 +272,12 @@ class _LlamaCppModelArchitecturePayload(BaseModel):
     input_modalities: list[str] = Field(default_factory=list)
 
 
+class _LlamaCppModelStatusPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    value: str | None = None
+
+
 class _LlamaCppModelPayload(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -232,13 +287,7 @@ class _LlamaCppModelPayload(BaseModel):
     context_length: int | None = None
     aliases: list[str] = Field(default_factory=list)
     architecture: _LlamaCppModelArchitecturePayload | None = None
-
-
-class _LlamaCppModelStatusPayload(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    value: str | None = None
-    args: list[str] = Field(default_factory=list)
+    status: _LlamaCppModelStatusPayload | str | None = None
 
 
 class _LlamaCppGenerationParamsPayload(BaseModel):
@@ -274,7 +323,7 @@ class _LlamaCppChatTemplateCapsPayload(BaseModel):
     supports_parallel_tool_calls: bool | None = None
     supports_preserve_reasoning: bool | None = None
     supports_reasoning_effort: bool | None = None
-    reasoning_effort_levels: list[str] = Field(default_factory=list)
+    reasoning_effort_levels: list[str] | None = None
     reasoning_effort_rejected: list[str] = Field(default_factory=list)
 
 
@@ -304,7 +353,8 @@ def normalize_llamacpp_url(url: str) -> LlamaCppServerEndpoints:
     if not parsed.scheme or not parsed.netloc:
         raise ValueError(f"Invalid llama.cpp URL: {url!r}")
 
-    path = parsed.path.rstrip("/")
+    # A pasted listing URL may include a reverse-proxy prefix.
+    path = parsed.path.rstrip("/").removesuffix("/models")
     if path.endswith("/v1"):
         server_path = path[: -len("/v1")]
         request_path = path
@@ -315,7 +365,7 @@ def normalize_llamacpp_url(url: str) -> LlamaCppServerEndpoints:
     server_url = _compose_base_url(parsed.scheme, parsed.netloc, server_path)
     request_base_url = _compose_base_url(parsed.scheme, parsed.netloc, request_path)
     return LlamaCppServerEndpoints(
-        requested_url=raw_url,
+        requested_url=parsed._replace(query="", fragment="").geturl(),
         server_url=server_url,
         request_base_url=request_base_url,
     )
@@ -386,13 +436,7 @@ async def discover_llamacpp_models(
             headers=headers,
             endpoint_name="llama.cpp model discovery",
         )
-        models, router_mode = _parse_models_payload(payload)
-        if router_mode:
-            models = await _enrich_router_models_with_child_metadata(
-                client=client,
-                headers=headers,
-                models=models,
-            )
+    models, router_mode = _parse_models_payload(payload)
     if not models:
         raise LlamaCppDiscoveryError(
             f"No models were returned by llama.cpp discovery at {resolved_url}."
@@ -423,20 +467,28 @@ async def interrogate_llamacpp_model(
         )
 
     headers = _discovery_headers(api_key)
+    props_urls = catalog.endpoints.props_urls(model_id=model_id, autoload=autoload)
+    if not catalog.router_mode and len(catalog.models) == 1 and autoload is None:
+        # Some older single-model servers only serve /props without a query.
+        props_urls += catalog.endpoints.props_urls()
     async with httpx.AsyncClient(timeout=timeout_seconds) as client:
         payload, resolved_url = await _get_json_from_candidates(
             client,
-            catalog.endpoints.props_urls(model_id=model_id, autoload=autoload),
+            props_urls,
             headers=headers,
             endpoint_name="llama.cpp props discovery",
         )
-        props = _parse_props_payload(payload)
-        generation = props.default_generation_settings
-        params = generation.params or _LlamaCppGenerationParamsPayload()
-        max_output_tokens = positive_int_or_none(params.n_predict)
-        if max_output_tokens is None:
-            max_output_tokens = positive_int_or_none(params.max_tokens)
-        if catalog.router_mode and listing.training_context_window is None:
+        props = parse_llamacpp_props_details(payload)
+        if catalog.router_mode and (
+            (isinstance(payload, dict) and payload.get("role") == "router")
+            or (props.model_alias and props.model_alias not in (model_id, *listing.aliases))
+        ):
+            raise LlamaCppDiscoveryError("The router did not return props for the selected model.")
+        runtime_context_window = props.runtime_context_window
+        if catalog.router_mode and (
+            listing.training_context_window is None
+            or (runtime_context_window is None and listing.status not in LLAMA_CPP_READY_STATES)
+        ):
             listing = await _refresh_router_model_listing(
                 client=client,
                 catalog=catalog,
@@ -444,28 +496,27 @@ async def interrogate_llamacpp_model(
                 listing=listing,
             )
 
-    model_alias = _normalize_text(props.model_alias)
     matched = match_llamacpp_model_database_entry(
         listing.model_id,
-        model_alias=model_alias,
+        model_alias=props.model_alias,
         aliases=listing.aliases,
     )
-    caps = _parse_chat_template_caps(props.chat_template_caps)
+    tokenizes = props.tokenizes
+    if not props.has_modalities and listing.input_modalities:
+        tokenizes = llamacpp_input_tokenizes(listing.input_modalities)
 
     return LlamaCppDiscoveredModel(
         listing=listing,
         props_url=resolved_url,
-        runtime_context_window=(
-            positive_int_or_none(generation.n_ctx) or listing.runtime_context_window
-        ),
-        max_output_tokens=max_output_tokens,
-        temperature=_normalize_llamacpp_float(params.temperature),
-        top_k=positive_int_or_none(params.top_k),
-        top_p=_normalize_llamacpp_float(params.top_p),
-        min_p=_normalize_llamacpp_float(params.min_p),
-        tokenizes=_derive_tokenizes(props.modalities),
-        model_alias=model_alias,
-        chat_template_caps=caps,
+        runtime_context_window=runtime_context_window or listing.runtime_context_window,
+        max_output_tokens=props.max_output_tokens,
+        temperature=props.temperature,
+        top_k=props.top_k,
+        top_p=props.top_p,
+        min_p=props.min_p,
+        tokenizes=tokenizes,
+        model_alias=props.model_alias,
+        chat_template_caps=props.chat_template_caps,
         matched_database_model=matched[0] if matched is not None else None,
     )
 
@@ -581,6 +632,7 @@ def parse_llamacpp_props_details(payload: object) -> LlamaCppPropsDetails:
         top_p=_normalize_llamacpp_float(params.top_p),
         min_p=_normalize_llamacpp_float(params.min_p),
         tokenizes=_derive_tokenizes(props.modalities),
+        has_modalities=bool(props.modalities.model_fields_set),
         model_alias=_normalize_text(props.model_alias),
         chat_template_caps=_parse_chat_template_caps(props.chat_template_caps),
     )
@@ -591,61 +643,18 @@ def resolve_live_reasoning_effort_spec(
     base_spec: ReasoningEffortSpec | None,
     caps: LlamaCppChatTemplateCaps | None,
 ) -> ReasoningEffortSpec | None:
-    if caps is None:
+    override = caps.reasoning_effort_override(base_spec) if caps is not None else None
+    if override is None:
         return base_spec
-    if caps.supports_reasoning_effort is False:
-        return None
-    if not caps.reasoning_effort_levels:
-        return base_spec
-
-    valid_levels: dict[str, ReasoningEffortLevel] = {
-        "none": "none",
-        "minimal": "minimal",
-        "low": "low",
-        "medium": "medium",
-        "high": "high",
-        "xhigh": "xhigh",
-        "max": "max",
-    }
-    allowed: list[ReasoningEffortLevel] = []
-    for level in caps.reasoning_effort_levels:
-        mapped = valid_levels.get(level.strip().lower())
-        if mapped is not None and mapped not in allowed:
-            allowed.append(mapped)
-    if not allowed:
-        return base_spec
-
-    default_setting: ReasoningEffortSetting | None = None
-    if (
-        base_spec is not None
-        and base_spec.default is not None
-        and base_spec.default.kind == "effort"
-        and str(base_spec.default.value) in allowed
-    ):
-        default_setting = base_spec.default
-    elif "medium" in allowed:
-        default_setting = ReasoningEffortSetting(kind="effort", value="medium")
-    else:
-        default_setting = ReasoningEffortSetting(kind="effort", value=allowed[0])
-
-    return ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=allowed,
-        allow_auto=False,
-        default=default_setting,
-    )
+    return None if override is False else override
 
 
 def build_llamacpp_runtime_model_parameters(
     discovered_model: LlamaCppDiscoveredModel,
 ) -> ModelParameters:
     """Merge matched ModelDatabase preferences with live llama.cpp server truth."""
-    matched = match_llamacpp_model_database_entry(
-        discovered_model.listing.model_id,
-        model_alias=discovered_model.model_alias,
-        aliases=discovered_model.listing.aliases,
-    )
-    base_params = matched[1] if matched is not None else None
+    profile = _llamacpp_discovered_profile(discovered_model)
+    base_params = ModelDatabase.MODELS[profile] if profile is not None else None
 
     context_window = (
         discovered_model.effective_context_window
@@ -653,7 +662,7 @@ def build_llamacpp_runtime_model_parameters(
         or 32768
     )
     if discovered_model.max_output_tokens is not None:
-        max_output_tokens = discovered_model.max_output_tokens
+        max_output_tokens = min(context_window, discovered_model.max_output_tokens)
     elif base_params is not None:
         max_output_tokens = min(base_params.max_output_tokens, context_window)
     else:
@@ -679,10 +688,7 @@ def build_llamacpp_runtime_model_parameters(
         "reasoning_content"
         if (
             discovered_model.chat_template_caps is not None
-            and (
-                discovered_model.chat_template_caps.supports_reasoning_effort
-                or discovered_model.chat_template_caps.supports_preserve_reasoning
-            )
+            and discovered_model.chat_template_caps.supports_reasoning_effort
         )
         else None
     )
@@ -738,15 +744,32 @@ def build_llamacpp_overlay_manifest(
 ) -> ModelOverlayManifest:
     """Build a runnable model overlay manifest from llama.cpp discovery data."""
 
-    matched_profile = discovered_model.matched_database_model
-    if matched_profile is None:
-        matched = match_llamacpp_model_database_entry(
-            discovered_model.listing.model_id,
-            model_alias=discovered_model.model_alias,
-            aliases=discovered_model.listing.aliases,
+    matched_profile = _llamacpp_discovered_profile(discovered_model)
+    base_params = ModelDatabase.MODELS[matched_profile] if matched_profile is not None else None
+    caps = discovered_model.chat_template_caps
+    effort_override = (
+        caps.reasoning_effort_override(
+            base_params.reasoning_effort_spec if base_params is not None else None
         )
-        if matched is not None:
-            matched_profile = matched[0]
+        if caps is not None
+        else None
+    )
+    context_window = discovered_model.effective_context_window
+    max_output_tokens = discovered_model.max_output_tokens
+    if matched_profile is None and effort_override is not None:
+        # Without a profile, retain enough metadata to use the saved live capability.
+        context_window = context_window or 32768
+        max_output_tokens = max_output_tokens or min(context_window, 16384)
+    if context_window is not None and max_output_tokens is not None:
+        max_output_tokens = min(context_window, max_output_tokens)
+    metadata = ModelOverlayMetadata(
+        context_window=context_window,
+        max_output_tokens=max_output_tokens,
+        tokenizes=list(discovered_model.tokenizes),
+        reasoning_effort_spec=effort_override,
+    )
+    if matched_profile is None and caps is not None and caps.supports_reasoning_effort:
+        metadata.reasoning = "reasoning_content"
 
     return ModelOverlayManifest(
         name=overlay_name,
@@ -778,17 +801,24 @@ def build_llamacpp_overlay_manifest(
             ),
             max_tokens=discovered_model.max_output_tokens,
         ),
-        metadata=ModelOverlayMetadata(
-            context_window=discovered_model.effective_context_window,
-            max_output_tokens=discovered_model.max_output_tokens,
-            tokenizes=list(discovered_model.tokenizes),
-        ),
+        metadata=metadata,
         picker=ModelOverlayPicker(
             label=_picker_label(discovered_model),
             description="Imported from llama.cpp",
             current=current,
         ),
     )
+
+
+def _llamacpp_discovered_profile(discovered_model: LlamaCppDiscoveredModel) -> str | None:
+    if discovered_model.matched_database_model is not None:
+        return discovered_model.matched_database_model
+    matched = match_llamacpp_model_database_entry(
+        discovered_model.listing.model_id,
+        model_alias=discovered_model.model_alias,
+        aliases=discovered_model.listing.aliases,
+    )
+    return matched[0] if matched is not None else None
 
 
 def default_overlay_name_for_model(model_id: str) -> str:
@@ -856,27 +886,28 @@ async def _get_json_from_candidates(
         try:
             response = await client.get(url, headers=headers)
         except httpx.HTTPError as exc:
-            errors.append(f"{url}: {exc}")
-            continue
+            errors.append(f"{url}: {type(exc).__name__}")
+            break
 
         if response.status_code in {401, 403}:
             raise LlamaCppDiscoveryError(
                 f"{endpoint_name} at {url} rejected the supplied credentials."
             )
-        if response.status_code == 404:
-            errors.append(f"{url}: HTTP 404")
+        if response.status_code in {404, 405}:
+            errors.append(f"{url}: HTTP {response.status_code}")
             continue
 
         try:
             response.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            errors.append(f"{url}: HTTP {response.status_code} ({exc})")
-            continue
+        except httpx.HTTPStatusError:
+            errors.append(f"{url}: HTTP {response.status_code}")
+            break
 
         try:
             return response.json(), url
-        except ValueError as exc:
-            errors.append(f"{url}: invalid JSON ({exc})")
+        except (ValueError, RecursionError):
+            errors.append(f"{url}: invalid JSON")
+            break
 
     attempted = ", ".join(urls)
     details = "; ".join(errors) if errors else "no responses"
@@ -899,26 +930,32 @@ def _parse_models_payload(payload: object) -> tuple[tuple[LlamaCppModelListing, 
     for raw_item in raw_items:
         if not isinstance(raw_item, dict):
             continue
-        raw_payload = _string_keyed_payload(raw_item)
         try:
             parsed = _LlamaCppModelPayload.model_validate(raw_item)
         except ValidationError as exc:
             raise LlamaCppDiscoveryError("Unexpected llama.cpp models payload shape.") from exc
-        raw_status = raw_payload.get("status")
-        if isinstance(raw_status, dict):
+        if parsed.status is not None:
             router_mode = True
         model_id = parsed.id.strip()
         if not model_id:
             continue
-        status = None
-        if isinstance(raw_status, dict):
-            status = _LlamaCppModelStatusPayload.model_validate(raw_status)
-        runtime_ctx = positive_int_or_none(parsed.meta.n_ctx) if parsed.meta is not None else None
+        raw_status = (
+            parsed.status.value
+            if isinstance(parsed.status, _LlamaCppModelStatusPayload)
+            else parsed.status
+        )
+        status = strip_casefold(raw_status) if raw_status is not None else None
+        context_length = positive_int_or_none(parsed.context_length)
         training_ctx = (
             positive_int_or_none(parsed.meta.n_ctx_train) if parsed.meta is not None else None
         )
-        if training_ctx is None:
-            training_ctx = positive_int_or_none(parsed.context_length)
+        runtime_ctx = configured_ctx = None
+        if status and status not in LLAMA_CPP_READY_STATES:
+            # An unloaded router card shows its configured slot limit, not the trained maximum.
+            configured_ctx = context_length
+        else:
+            slot_ctx = positive_int_or_none(parsed.meta.n_ctx) if parsed.meta is not None else None
+            runtime_ctx = slot_ctx or context_length
         input_modalities = (
             tuple(m.strip().lower() for m in parsed.architecture.input_modalities if m.strip())
             if parsed.architecture is not None
@@ -930,8 +967,8 @@ def _parse_models_payload(payload: object) -> tuple[tuple[LlamaCppModelListing, 
                 owned_by=_normalize_text(parsed.owned_by),
                 training_context_window=training_ctx,
                 runtime_context_window=runtime_ctx,
-                child_server_url=_child_server_url_from_status(status),
-                status=_normalize_text(status.value) if status is not None else None,
+                configured_context_window=configured_ctx,
+                status=status,
                 aliases=tuple(a.strip() for a in parsed.aliases if a.strip()),
                 input_modalities=input_modalities,
             )
@@ -958,12 +995,25 @@ def _parse_chat_template_caps(
         supports_parallel_tool_calls=payload.supports_parallel_tool_calls,
         supports_preserve_reasoning=payload.supports_preserve_reasoning,
         supports_reasoning_effort=payload.supports_reasoning_effort,
-        reasoning_effort_levels=tuple(
-            level.strip().lower() for level in payload.reasoning_effort_levels if level.strip()
+        reasoning_effort_levels=(
+            tuple(
+                level.strip().lower() for level in payload.reasoning_effort_levels if level.strip()
+            )
+            if payload.reasoning_effort_levels is not None
+            else None
         ),
         reasoning_effort_rejected=tuple(
             level.strip().lower() for level in payload.reasoning_effort_rejected if level.strip()
         ),
+    )
+
+
+def llamacpp_input_tokenizes(modalities: tuple[str, ...]) -> tuple[str, ...]:
+    """Map a router model card's input modalities to the same MIME types as /props."""
+    return _derive_tokenizes(
+        _LlamaCppModalitiesPayload(
+            vision="image" in modalities, audio="audio" in modalities, video="video" in modalities
+        )
     )
 
 
@@ -982,54 +1032,6 @@ def _normalize_text(value: str | None) -> str | None:
     return strip_to_none(value)
 
 
-def _child_server_url_from_status(status: _LlamaCppModelStatusPayload | None) -> str | None:
-    if status is None or _normalize_text(status.value) != "loaded":
-        return None
-
-    host: str | None = None
-    port: int | None = None
-    args = status.args
-    for index, arg in enumerate(args):
-        if arg == "--host" and index + 1 < len(args):
-            host = _normalize_text(args[index + 1])
-        if arg == "--port" and index + 1 < len(args):
-            port = positive_int_or_none(_parse_int_or_none(args[index + 1]))
-
-    if host is None or port is None:
-        return None
-    return f"http://{host}:{port}"
-
-
-def _parse_int_or_none(value: str | None) -> int | None:
-    if value is None:
-        return None
-    try:
-        return int(value)
-    except ValueError:
-        return None
-
-
-async def _enrich_router_models_with_child_metadata(
-    *,
-    client: httpx.AsyncClient,
-    headers: dict[str, str],
-    models: tuple[LlamaCppModelListing, ...],
-) -> tuple[LlamaCppModelListing, ...]:
-    enriched: list[LlamaCppModelListing] = []
-    for model in models:
-        if model.training_context_window is not None or model.child_server_url is None:
-            enriched.append(model)
-            continue
-        enriched.append(
-            await _refresh_model_listing_from_child(
-                client=client,
-                headers=headers,
-                listing=model,
-            )
-        )
-    return tuple(enriched)
-
-
 async def _refresh_router_model_listing(
     *,
     client: httpx.AsyncClient,
@@ -1044,51 +1046,16 @@ async def _refresh_router_model_listing(
         endpoint_name="llama.cpp model discovery",
     )
     models, _router_mode = _parse_models_payload(payload)
+    # New routers embed the running child's metadata in this exact model card.
     updated = next((item for item in models if item.model_id == listing.model_id), None)
     if updated is None:
         return listing
-    if updated.training_context_window is not None or updated.child_server_url is None:
-        return updated
-    return await _refresh_model_listing_from_child(
-        client=client,
-        headers=headers,
-        listing=updated,
-    )
-
-
-async def _refresh_model_listing_from_child(
-    *,
-    client: httpx.AsyncClient,
-    headers: dict[str, str],
-    listing: LlamaCppModelListing,
-) -> LlamaCppModelListing:
-    child_server_url = listing.child_server_url
-    if child_server_url is None:
-        return listing
-
-    payload, _resolved_url = await _get_json_from_candidates(
-        client,
-        (_join_url(child_server_url, "/v1/models"), _join_url(child_server_url, "/models")),
-        headers=headers,
-        endpoint_name="llama.cpp child model discovery",
-    )
-    child_models, _router_mode = _parse_models_payload(payload)
-    child_listing = next((item for item in child_models if item.model_id == listing.model_id), None)
-    if child_listing is None and child_models:
-        child_listing = child_models[0]
-    if child_listing is None or (
-        child_listing.training_context_window is None
-        and child_listing.runtime_context_window is None
-    ):
-        return listing
     return replace(
-        listing,
-        training_context_window=(
-            child_listing.training_context_window or listing.training_context_window
+        updated,
+        configured_context_window=(
+            updated.configured_context_window or listing.configured_context_window
         ),
-        runtime_context_window=(
-            child_listing.runtime_context_window or listing.runtime_context_window
-        ),
+        training_context_window=updated.training_context_window or listing.training_context_window,
     )
 
 

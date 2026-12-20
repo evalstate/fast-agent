@@ -22,6 +22,12 @@ probe `LLAMA_ARG_HOST`/`LLAMA_ARG_PORT`, `http://localhost:9931/v1`, and
 selects the active model and connects over the OpenResponses `/v1/responses` API with no
 config file needed.
 
+In the [fullscreen model picker](../index.md#connect-to-llamacpp-or-vllm),
+open **My Models**, select the detected **llama.cpp** server and press
+**Enter**. Choose a model and press **Enter** to use it or **Ctrl+S** to
+save it. **Ctrl+R** refreshes the list. If the server isn't detected,
+select **Connect to llama.cpp…** to edit the suggested URL.
+
 <div
   class="fa-terminal-demo"
   data-fa-asciinema-cast="../../../assets/models/llamacpp-local.cast"

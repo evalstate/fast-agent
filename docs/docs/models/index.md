@@ -7,65 +7,164 @@ social:
   alt: fast-agent social card — Getting Started with Models
 ---
 
-**`fast-agent`** has native support for **OpenAI Responses** and **Chat Completions**, **Anthropic Messages**, **Google GenAI**, **DeepSeek Responses**, and **Amazon Bedrock** APIs.
+## Selecting a model
 
-OpenAI Codex users can use their subscription with **`fast-agent`**, using their existing installation or logging in with `fast-agent auth provider login codex`.
+Open the fullscreen picker with `fast-agent go --live --model`. In a chat, press
+**Ctrl+X** then **M** to switch, or **Ctrl+X** then **I** to insert a model
+name into your draft without switching.
 
-Chat Completions models are also available via **Microsoft Azure**, and supported Anthropic models are available on **Google Vertex**.
+Type to filter. **Tab** changes tabs without clearing the filter. Use **↑** and
+**↓** to select a row and **Enter** to choose it.
 
-Local models with [**llama.cpp**](providers/llamacpp.md) are directly supported, with automatic configuration and connection with the Responses API.
+### Log in to Codex
 
-## Selecting a Model
+If you already use the Codex CLI, look for **Codex** on **Ready**. If it's
+missing, switch to **Not ready**, type `sol` and press **Enter** on the
+**Codex** row. Follow the sign-in instructions.
 
-#### Model Picker and Defaults
+![Not ready filtered to sol. The highlighted Codex row says Sign in.](../assets/models/picker/01-not-ready-codex.png)
 
-In an interactive, non-resumed run, **`fast-agent`** opens the model picker
-when no model resolves from an AgentCard, `--model`, `default_model`, or
-`FAST_AGENT_MODEL`. The picker is not used for `--resume`; the saved session
-model is restored.
+To sign in from the terminal, run:
 
-Use `fast-agent go --model` to open the picker explicitly.
+```bash
+fast-agent auth provider login codex
+```
 
-- In Live fullscreen (`--live-mode fullscreen`), startup uses the same picker as
-  **Ctrl+X M** (switch model) and **Ctrl+X I** (insert a model into your draft).
-  **Ready** groups recent choices above available models. **Not ready** shows
-  routes that need setup or sign-in. Check the provider and access label: a model
-  may be available on both a plan and a metered API.
-- Type to filter and use **↑**/**↓** to choose a row. **Tab** or **F4** changes
-  tabs without discarding the filter. **←**/**→** edits the filter, or changes
-  tabs when the filter is empty. **Ctrl+G** opens custom model entry.
-- **F2** shows details. **F6** cycles reasoning effort; **Shift+F6** steps back.
-  **F3** opens tuning for effort, context window and compaction. **Enter** in
-  tuning applies the draft to the row; **Esc** discards it. **Alt+C** toggles
-  long context on supported models. A larger window can increase costs.
-- **Ctrl+S** opens a preview for saving a named overlay. **Enter** saves the
-  alias; press **Enter** again to start, switch or insert it. Workers need the
-  same overlay and access to its endpoint.
-- At startup, press **↑** from the first unfiltered Ready row and **Enter** to
-  resume the previous session, or use **Ctrl+R** directly. **Ctrl+O** lists
-  sessions. Resume restores the session's own model, not the highlighted row.
-  **↓** or **Esc** returns from Resume to the model list.
-- With `--no-live` or `--live-mode scrollback`, the picker opens inline,
-  preserving terminal history. Use `Tab` to switch between providers and
-  models, `↑`/`↓` to move, `Enter` to select, and `q` to cancel.
+If your account doesn't allow device login, add `--method browser`. After
+signing in, choose the **Codex** row marked **Plan** to use your subscription.
 
-To try an OpenAI-compatible endpoint, paste its base URL in the live picker or
-press **+**. Review the URL and authentication before pressing **Enter** to
-discover models. Authentication defaults to **None**; credentials require HTTPS.
-An environment variable can be saved by name, but a pasted bearer token stays
-in memory. A temporary route cannot be resumed in a new process or inserted
-for a worker. Save a named overlay first if you need either.
+### Use an API key
+
+Set your provider's [environment variable](llm_providers.md#provider-quick-reference)
+in the shell where you run fast-agent. For example, to use the OpenAI API in Bash:
+
+```bash
+read -rsp "OpenAI API key: " OPENAI_API_KEY
+export OPENAI_API_KEY
+fast-agent go --model
+```
+
+On **Ready**, type `sol` again. The **OpenAI** row says **$ Metered · API key**.
+Selecting it bills your API account, even if you're also signed in to Codex.
+
+![Ready filtered to sol. OpenAI gpt-6.2-sol is highlighted with the metered API key label.](../assets/models/picker/02-ready-openai-api.png)
+
+If the provider still appears under **Not ready**, run `fast-agent check` in
+the same shell to see which credentials fast-agent found.
+
+### Enter a model by name
+
+Type `sol` to compare matching models, or paste a complete model string such as
+`responses.gpt-6.2-sol?reasoning=high` into the filter. **Use this model**
+shows the provider and settings you'll use. Press **Enter** to choose it,
+**F3** to adjust it, or **Ctrl+S** to save it under a new name.
+
+![An exact model string in the filter selects the metered OpenAI route with high reasoning.](../assets/models/picker/08-exact-model.png)
+
+To use a short name exactly as you would with `--model`, press **Ctrl+G**.
+For example, `sol` now selects the preset rather than filtering the list.
+Saved names work here too. **Esc** returns to your previous filter. If a
+name isn't recognised, specify the provider, for example `generic.my-model`.
+
+### Connect to llama.cpp or vLLM
+
+Open **My Models** with an empty filter. The picker checks for local servers
+in the background and shows each address and model count under **Connect**.
+Select **llama.cpp** or **vLLM** and press **Enter** to see its models.
+Press **Ctrl+R** to refresh after starting or stopping a server.
+
+![My Models showing one model at localhost:9931 on llama.cpp and a vLLM connection shortcut.](../assets/models/picker/09-local-servers.png)
+
+**Not detected?** Press **Enter** on **Connect to llama.cpp…** or
+**Connect to vLLM…** to edit the suggested URL. The picker checks localhost
+ports **9931** and **8080** for llama.cpp, **8000** for vLLM, and configured
+loopback addresses. These checks send no credentials or prompts.
+
+**Connect by URL.** For a remote server or custom address, choose
+**+ Connect to endpoint…**, press **+** on any tab, or paste a URL directly
+into the picker. Leave **Authentication** on **None** for an open server.
+Press **Enter** to list its models.
+
+![Connect an endpoint with authentication set to None and Ctrl+R to find local servers.](../assets/models/picker/04-connect-local-endpoint.png)
+
+For a protected server, use HTTPS, even on localhost. Press **Tab** to move
+to **Authentication**, then **←** or **→** to choose:
+
+- **Environment variable**: enter the variable's name, not its value. A saved model stores just the name.
+- **Session bearer**: paste a token for this session only. You can't save a model with this token.
+
+**Choose a model.** Here, llama.cpp is serving Gemma 4 with a 16,384-token
+context window. Press **Enter** to use the selected model for this session.
+
+![Discovered models shows gemma-4-26B-A4B-it on llama.cpp with a 16,384-token context window.](../assets/models/picker/05-discovered-models.png)
+
+For vLLM, the picker uses the served model ID and context limit. An adapter
+can inherit the limit from its base model. For llama.cpp, the picker prefers
+the running slot's context window. **Configured** and **training** limits
+are estimates, not measurements.
+Browsing a router doesn't request that it load stopped models.
+
+Press **F3** to check the settings. The endpoint's reported reasoning levels
+take precedence over the model profile and are preserved when you save.
+A model can still reason even if it offers no adjustable effort levels.
+
+To keep the connection, press **Ctrl+S** on the model row. Name it
+`gemma-local` and press **Enter** to save. Press **Esc** to see it under **My Models → Saved**.
+Next time the server is running, start it with `fast-agent go --model gemma-local`.
+
+![My Models with gemma-local highlighted under Saved, below Connect to endpoint.](../assets/models/picker/03-my-models.png)
+
+Unsaved connections appear under **My Models → This session**. Save a model
+before restarting or passing its name to a worker. The worker needs the same
+saved model and access to the server.
+
+Local search also checks `LLAMA_CPP_URL`, `LLAMA_ARG_HOST`/`LLAMA_ARG_PORT`,
+`VLLM_BASE_URL`, and the `base_url` settings for `generic`, `openresponses`
+and `openai` (including their `*_BASE_URL` environment variables). Only
+`localhost`, `127.0.0.1` and `::1` are eligible. Other hosts require an
+explicit URL.
+
+For a local [llama.cpp server](providers/llamacpp.md), `fast-agent local`
+skips the picker and connects to the active model.
+
+### Customise and save a model
+
+Highlight a model and press **F3**. Use **Tab** to move between fields and
+**←** or **→** to change reasoning effort. In this example a `128k` context
+window and a compaction point of `70` start compaction at 89,600 tokens.
+
+![Tune model with xhigh reasoning, a 128k context window and the compaction preview at 70 percent.](../assets/models/picker/06-tune-sol.png)
+
+For a one-off change, press **Enter** to apply the settings to the row, then
+**Enter** again to use it. **Esc** in Tune discards your edits.
+
+To keep the settings, press **Ctrl+S** in Tune or on the model row. Enter a
+new name such as `sol-focus`, check the settings and press **Enter** to save.
+**Save as…** always creates a copy. It never replaces the original.
+
+![Save as with the name sol-focus and a preview of the settings to save.](../assets/models/picker/07-save-as.png)
+
+Press **Enter** again to use the copy. You'll find it under **My Models → Saved**
+and, when configured, under **Ready**. You can also start it by name:
+
+```bash
+fast-agent go --model sol-focus
+```
+
+The default file location is `.fast-agent/model-overlays/sol-focus.yaml`.
+See [Model overlays](model_overlays.md) for the file format.
+
+Watch the steps from filtering for `sol` to saving `sol-focus`:
 
 <div
   class="fa-terminal-demo"
   data-fa-asciinema-cast="../../assets/models/model-picker.cast"
-  data-fa-asciinema-cols="96"
-  data-fa-asciinema-rows="21"
-  data-fa-asciinema-poster="npt:0:03"
+  data-fa-asciinema-cols="104"
+  data-fa-asciinema-rows="22"
+  data-fa-asciinema-poster="npt:0:01.5"
   data-fa-asciinema-speed="1"
   data-fa-asciinema-idle-time-limit="1.3"
   data-fa-asciinema-fit="width"
-  data-fa-asciinema-autoplay="true"
 >
   <div class="fa-terminal-theme-switch" aria-label="Terminal theme">
     <button type="button" data-fa-terminal-theme="auto">Auto</button>
@@ -82,16 +181,30 @@ Cast asset:
 - Replay locally: asciinema play docs/docs/assets/models/model-picker.cast
 -->
 
-### Using Presets
+### Model picker and defaults
 
-The quickest way to get started is to use the convenience presets for popular models, for example:
+The fullscreen picker opens automatically when no AgentCard, `--model`,
+`default_model` or `FAST_AGENT_MODEL` selects a model. **Ready** lists recent
+choices first. `fast-agent go --resume` restores the session's own model.
 
-```bash
-fast-agent --model opus      # Use the most recent opus model
-fast-agent --model codexplan # Use the latest supported Codex Subscription Model
-```
+| To… | In the fullscreen picker |
+| --- | --- |
+| Use a name exactly as with `--model` | **Ctrl+G**; **Esc** restores the filter |
+| Find local servers | Open **My Models**. **Ctrl+R** refreshes the list. |
+| Inspect the selected model | **F2** |
+| Change reasoning effort | **F6** or **Shift+F6** |
+| Toggle long context, where supported | **Alt+C**. A larger window can increase cost. |
+| Change tabs while filtering | **Tab** or **F4**. **←** and **→** move the text cursor. |
+| Resume at startup | **Ctrl+R** on unfiltered **Ready** for the last session, or **Ctrl+O** for the session list |
 
-Use `fast-agent model presets` to see the current shortcuts.
+In scrollback mode (`--live-mode scrollback`) and the classic interface
+(`--no-live`), the startup picker opens inline. **Tab** switches between providers
+and models, **Enter** selects, and **q** cancels.
+
+### Using presets
+
+Run `fast-agent model presets` to list the built-in names. To skip the picker,
+pass a name directly, for example `fast-agent go --model codexplan`.
 
 ### Interactive Model Commands
 

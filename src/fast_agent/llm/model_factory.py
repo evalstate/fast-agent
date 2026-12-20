@@ -26,6 +26,7 @@ from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import (
     ReasoningEffortSetting,
     parse_reasoning_setting,
+    validate_reasoning_setting,
 )
 from fast_agent.llm.request_params import is_structured_tool_policy
 from fast_agent.llm.resolved_model import ResolvedModelSpec, resolve_base_model_params
@@ -1326,6 +1327,23 @@ class ModelFactory:
 
         model_config = parsed.to_model_config()
         if selected_overlay is not None:
+            contract = selected_overlay.manifest.metadata.reasoning_effort_spec
+            if model_config.reasoning_effort is not None and contract is not None:
+                if contract is False:
+                    raise ModelConfigError(
+                        f"'{selected_overlay.name}' does not advertise adjustable reasoning effort."
+                    )
+                try:
+                    validated = validate_reasoning_setting(model_config.reasoning_effort, contract)
+                except ValueError as exc:
+                    raise ModelConfigError(str(exc)) from exc
+                # Profile aliases (e.g. medium → high) must not silently replace
+                # an exact request for a level the server does not advertise.
+                if contract.kind == "effort" and validated != model_config.reasoning_effort:
+                    raise ModelConfigError(
+                        f"Unsupported reasoning effort. Choose from: {', '.join(contract.allowed_efforts or [])}."
+                    )
+                model_config.reasoning_effort = validated
             _validate_max_tokens_constraints(
                 parsed.provider,
                 selected_overlay.manifest.defaults.max_tokens,

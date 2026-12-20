@@ -39,7 +39,7 @@ from fast_agent.utils.async_utils import run_in_daemon_thread
 from fast_agent.utils.time import format_duration
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
     from pathlib import Path
 
     from textual import events
@@ -167,6 +167,7 @@ class _StartupSheet:
         return (
             self._all_sessions is None
             and self.models.mode == "browse"
+            and not self.models.controller.exact_entry
             and not self.models.inspecting
         )
 
@@ -179,6 +180,9 @@ class _StartupSheet:
         if controller.unified and (controller.active_tab.key != READY_TAB_KEY or controller.query):
             return None
         return self.session
+
+    def initial_effect(self) -> Callable[[], Awaitable[None]] | None:
+        return self.models.initial_effect()
 
     def set_finish_callback(self, finish: Callable[[StartupChoice], None]) -> None:
         self.models.set_finish_callback(finish)

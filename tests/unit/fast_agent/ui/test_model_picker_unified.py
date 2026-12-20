@@ -60,7 +60,7 @@ def test_unified_ready_keeps_recent_order_exact_tuning_and_initial_cursor() -> N
     )
 
     assert controller.unified
-    assert [tab.key for tab in controller.tabs[:4]] == ["ready", "not-ready", "overlays", "connect"]
+    assert [tab.label for tab in controller.tabs[:3]] == ["Ready", "Not ready", "My Models"]
     assert all(tab.key != "recent" for tab in controller.tabs)
     assert controller.active_tab.key == "ready"
     assert [row.is_recent for row in controller.visible_rows()] == [True, True]
@@ -73,8 +73,7 @@ def test_unified_ready_keeps_recent_order_exact_tuning_and_initial_cursor() -> N
     assert not controller.widened_all_providers
     assert controller.select_tab("not-ready")
     assert [row.provider_key for row in controller.visible_rows()] == ["google"]
-    assert controller.select_tab("connect")
-    assert not controller.visible_rows()
+    assert not controller.select_tab("connect")
 
 
 def test_unified_provider_filter_is_qualified_and_ready_search_ranks_plan_first() -> None:
@@ -235,7 +234,7 @@ def test_unified_copilot_probe_keeps_same_route_when_status_group_changes() -> N
     assert after.activation_action is not None
 
 
-def test_unified_llamacpp_discovery_and_paths_remain_available(tmp_path: Path) -> None:
+def test_unified_local_shortcuts_open_my_models_and_preserve_paths(tmp_path: Path) -> None:
     config_path = tmp_path / "fastagent.config.yaml"
     controller = ModelPickerController(
         _snapshot(ProviderOption(None, False, (), key=LLAMACPP_PROVIDER_KEY)),
@@ -245,10 +244,21 @@ def test_unified_llamacpp_discovery_and_paths_remain_available(tmp_path: Path) -
     )
     assert controller.config_path == config_path
     assert controller.start_path == tmp_path
+    assert "local" not in {tab.key for tab in controller.tabs}
+    for shortcut in ("local", "llamacpp", "generic"):
+        assert controller.select_tab("ready")
+        assert controller.select_tab(shortcut)
+        assert controller.active_tab.label == "My Models"
+
+
+def test_non_unified_picker_keeps_llamacpp_discovery_on_local_tab() -> None:
+    controller = ModelPickerController(
+        _snapshot(ProviderOption(None, False, (), key=LLAMACPP_PROVIDER_KEY)),
+        unified=False,
+    )
     assert controller.select_tab("llamacpp")
+    assert controller.active_tab.key == "local"
     assert "Discover local llama.cpp" in controller.visible_rows()[0].option.label
     model = LocalLlamaCppModel("Qwen", "openresponses.Qwen", status="loaded")
     controller.set_llamacpp_models([model])
     assert any(row.llamacpp_model == model for row in controller.visible_rows())
-    assert controller.select_tab("ready")
-    assert controller.visible_rows()[0].llamacpp_model == model

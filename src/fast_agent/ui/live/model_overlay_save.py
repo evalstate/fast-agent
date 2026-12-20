@@ -6,6 +6,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from rich.text import Text
@@ -34,6 +35,9 @@ from fast_agent.ui.live.sheet_host import (
     apply_single_line_edit_key,
 )
 from fast_agent.ui.sheet_primitives import SheetDetail, SheetFrame, SheetHint
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _ALIAS = re.compile(r"[a-z][a-z0-9-]{0,39}")
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -66,7 +70,7 @@ class _SavePlan:
 
 def _active_home(start_path: Path | None, config_path: Path | None) -> Path:
     if getattr(config._settings, "_fast_agent_no_home", False):
-        raise _SaveError("Saving overlays is disabled when running without a home.")
+        raise _SaveError("Saving models is disabled when running without a home.")
     home = os.getenv(FAST_AGENT_RUNTIME_HOME) or os.getenv("FAST_AGENT_HOME")
     if config_path is not None:
         config_path = config_path.expanduser().resolve()
@@ -148,9 +152,7 @@ def _save_plan(spec: str, home: Path, source: LoadedModelOverlay | None) -> _Sav
         source = load_model_overlay_registry(home=home).resolve_model_string(base)
     if source is not None:
         if source.name != base or not _safe_model_id(source.model_name):
-            raise _SaveError(
-                "The selected model does not match the overlay, or its route is ambiguous."
-            )
+            raise _SaveError("The model name is ambiguous. Select a specific model first.")
         auth = _auth_label(source)
         manifest = source.manifest.model_copy(deep=True)
         if source.isolate_origin_headers:
@@ -171,7 +173,7 @@ def _save_plan(spec: str, home: Path, source: LoadedModelOverlay | None) -> _Sav
     if source is not None and (
         parsed.provider != source.provider or parsed.model_name != source.model_name
     ):
-        raise _SaveError("This discovered model ID cannot be represented by a saved overlay.")
+        raise _SaveError("This discovered model ID cannot be represented by a saved model.")
     if source is None:
         manifest = ModelOverlayManifest(
             name=base, provider=parsed.provider, model=parsed.model_name
@@ -182,8 +184,13 @@ def _save_plan(spec: str, home: Path, source: LoadedModelOverlay | None) -> _Sav
     # that round-trip through the manifest, leaving harness overrides on the alias.
     defaults = manifest.defaults.model_dump(exclude_unset=True)
     for name in ModelOverlayDefaults.model_fields:
-        if name not in {"reasoning", "max_tokens"} and (value := getattr(tuning, name)) is not None:
+        if (
+            name not in {"reasoning", "max_tokens", "compact_at"}
+            and (value := getattr(tuning, name)) is not None
+        ):
             defaults[name] = value
+    if point := tuning.compact_at:
+        defaults["compact_at"] = point.tokens if point.tokens is not None else point.fraction
     if tuning.reasoning_effort is not None:
         defaults["reasoning"] = tuning.reasoning_effort.value
     if tuning.streaming_timeout_configured and tuning.streaming_timeout is None:
@@ -205,14 +212,8 @@ def _save_plan(spec: str, home: Path, source: LoadedModelOverlay | None) -> _Sav
     runtime_params = source.override_model_parameters if source else None
     if runtime_params is not None and manifest.metadata.max_output_tokens is None:
         manifest.metadata.max_output_tokens = runtime_params.max_output_tokens
-    if tuning.context_window is not None:
-        manifest.metadata.context_window = tuning.context_window
-        if manifest.metadata.max_output_tokens is not None:
-            manifest.metadata.max_output_tokens = min(
-                manifest.metadata.max_output_tokens, tuning.context_window
-            )
-        # Keep the explicit query as well: some providers probe their runtime window
-        # unless it was explicitly set on the model spec.
+    # Tuning selects an active window, not a new server capacity. Keep the
+    # endpoint metadata intact so a later copy can use a larger window.
     inherited_pairs = [
         (key, value)
         for key, value in parse_qsl(inherited_query, keep_blank_values=True)
@@ -233,7 +234,7 @@ def _save_plan(spec: str, home: Path, source: LoadedModelOverlay | None) -> _Sav
         result, presets={base: candidate.compiled_model_spec}, default_profile=manifest.profile
     )
     if (persisted.provider, persisted.model_name) != (parsed.provider, parsed.model_name):
-        raise _SaveError("This model route cannot be represented by a saved overlay.")
+        raise _SaveError("This model route cannot be represented by a saved model.")
 
     stem = re.sub(r"[^a-z0-9]+", "-", manifest.model.rsplit("/", 1)[-1].lower()).strip("-")
     if not stem or not stem[0].isalpha():
@@ -241,7 +242,11 @@ def _save_plan(spec: str, home: Path, source: LoadedModelOverlay | None) -> _Sav
     suffix = "-lab" if manifest.connection.base_url else "-custom"
     suggestion = stem[: 40 - len(suffix)].rstrip("-") + suffix
     params = candidate.build_model_parameters(profile_override=persisted.query_overrides.profile)
-    context = manifest.metadata.context_window or (params.context_window if params else None)
+    context = (
+        manifest.defaults.context_window
+        or manifest.metadata.context_window
+        or (params.context_window if params else None)
+    )
     saved_defaults = ", ".join(
         f"{key}={value}" for key, value in manifest.defaults.to_query_pairs()
     )
@@ -260,7 +265,7 @@ def _save_plan(spec: str, home: Path, source: LoadedModelOverlay | None) -> _Sav
     return _SavePlan(manifest, suggestion, remaining, tuple(Text(line) for line in lines))
 
 
-def _write_new_overlay(plan: _SavePlan, alias: str, home: Path) -> None:
+def _write_new_overlay(plan: _SavePlan, alias: str, home: Path) -> LoadedModelOverlay:
     paths = resolve_model_overlay_paths(home=home)
     registry = load_model_overlay_registry(home=home)
     taken = {
@@ -292,9 +297,15 @@ def _write_new_overlay(plan: _SavePlan, alias: str, home: Path) -> None:
     assert staged is not None  # This write has no cancellation token.
     try:
         # link publishes a complete manifest, failing if another writer won the race.
-        os.link(staged, paths.overlays_dir / f"{alias}.yaml")
+        destination = paths.overlays_dir / f"{alias}.yaml"
+        os.link(staged, destination)
     finally:
         staged.unlink(missing_ok=True)
+    return LoadedModelOverlay(
+        manifest,
+        destination,
+        isolate_origin_headers=bool(manifest.connection.isolate_origin_headers),
+    )
 
 
 class ModelOverlaySave:
@@ -305,9 +316,11 @@ class ModelOverlaySave:
         spec: str,
         *,
         overlay: LoadedModelOverlay | None = None,
+        on_saved: Callable[[LoadedModelOverlay, str], None] | None = None,
         start_path: Path | None = None,
         config_path: Path | None = None,
     ) -> None:
+        self._on_saved = on_saved
         self._plan: _SavePlan | None = None
         self._error = ""
         self._alias = ""
@@ -327,14 +340,14 @@ class ModelOverlaySave:
         back = SheetHint("esc", "back")
         if self._plan is None:
             return SheetFrame(
-                title="Save overlay",
+                title="Save as…",
                 status=self._error,
                 status_kind="error",
                 hints=(back,),
             )
         return SheetFrame(
-            title="Save overlay",
-            summary="Overlay name",
+            title="Save as…",
+            summary="New model name",
             input_value=(self._alias, self._caret),
             input_placeholder="lowercase letters, digits or hyphens",
             detail=SheetDetail(lines=self._plan.preview, keep_at_narrow=True),
@@ -344,7 +357,7 @@ class ModelOverlaySave:
                 else self._alias
             ),
             status=self._error
-            or "No secrets are stored. Workers need the same overlay and endpoint access.",
+            or "Creates a new entry in My Models. Workers need the same name and access.",
             status_kind="error" if self._error else "info",
             hints=(SheetHint("enter", "save"), back),
             min_rows=9,
@@ -370,14 +383,17 @@ class ModelOverlaySave:
                 )
                 return SheetStep()
             try:
-                _write_new_overlay(self._plan, alias, self._home)
+                saved = _write_new_overlay(self._plan, alias, self._home)
             except FileExistsError:
-                self._error = "Choose an overlay name that isn't already in use."
+                self._error = "That name is already in use. Choose a new name."
             except (ConfigFileError, OSError):
-                self._error = "Could not write the overlay to the active home."
+                self._error = "Could not save the model in the active home."
             else:
                 query = self._plan.remaining_query
-                return SheetStep(done=True, result=f"{alias}?{query}" if query else alias)
+                spec = f"{alias}?{query}" if query else alias
+                if self._on_saved:
+                    self._on_saved(saved, spec)
+                return SheetStep(done=True, result=spec)
             return SheetStep()
         edited = apply_single_line_edit_key(self._alias, self._caret, event.name)
         if edited is None:

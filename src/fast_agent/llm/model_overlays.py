@@ -22,8 +22,10 @@ from fast_agent.constants import (
 from fast_agent.core.exceptions import ModelConfigError
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.home import resolve_fast_agent_home
+from fast_agent.llm.compaction_support import CompactAt
 from fast_agent.llm.model_database import ModelDatabase, ModelParameters
 from fast_agent.llm.provider_types import Provider
+from fast_agent.llm.reasoning_effort import ReasoningEffortSpec  # noqa: TC001 - Pydantic field
 from fast_agent.paths import resolve_settings_start_path
 from fast_agent.utils.action_normalization import normalize_action_token, on_off_label
 from fast_agent.utils.text import starts_with_casefold, strip_casefold, strip_to_none
@@ -199,6 +201,8 @@ class ModelOverlayDefaults(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     reasoning: str | bool | int | None = None
+    context_window: int | None = Field(default=None, ge=1000)
+    compact_at: str | None = None
     temperature: float | None = None
     top_p: float | None = None
     top_k: int | None = None
@@ -229,6 +233,14 @@ class ModelOverlayDefaults(BaseModel):
     def _reject_bool_numeric_values(cls, value: object) -> object:
         return _reject_bool_numeric_overlay_value(value)
 
+    @field_validator("compact_at", mode="before")
+    @classmethod
+    def _validate_compact_at(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        point = CompactAt.parse(str(value))
+        return str(point.tokens if point.tokens is not None else point.fraction)
+
     @field_validator("streaming_timeout", mode="before")
     @classmethod
     def _validate_streaming_timeout(cls, value: object) -> object:
@@ -256,6 +268,8 @@ class ModelOverlayDefaults(BaseModel):
             pairs.append(("reasoning", reasoning))
 
         scalar_values: tuple[tuple[str, object | None], ...] = (
+            ("context_window", self.context_window),
+            ("compact_at", self.compact_at),
             ("temperature", self.temperature),
             ("top_p", self.top_p),
             ("top_k", self.top_k),
@@ -304,6 +318,8 @@ class ModelOverlayMetadata(BaseModel):
         ]
         | None
     ) = None
+    # None inherits the profile; false is an explicit lack of user-selectable reasoning.
+    reasoning_effort_spec: ReasoningEffortSpec | Literal[False] | None = None
     structured_tool_policy: Literal["always", "defer", "no_tools"] | None = None
     managed_process_poll_folding: bool | None = None
     process_poll_default_wait_seconds: int | None = Field(
@@ -578,6 +594,7 @@ class LoadedModelOverlay:
             tokenizes=self.manifest.metadata.tokenizes or list(ModelDatabase.TEXT_ONLY),
             json_mode=self._new_model_json_mode(),
             reasoning=self._new_model_reasoning_mode(),
+            reasoning_effort_spec=self._reasoning_effort_override(),
             structured_tool_policy=self.manifest.metadata.structured_tool_policy,
             managed_process_poll_folding=(self.manifest.metadata.managed_process_poll_folding),
             process_poll_default_wait_seconds=(
@@ -639,6 +656,8 @@ class LoadedModelOverlay:
             update_payload["reasoning"] = (
                 None if metadata.reasoning == "off" else metadata.reasoning
             )
+        if metadata.reasoning_effort_spec is not None:
+            update_payload["reasoning_effort_spec"] = self._reasoning_effort_override()
         if metadata.structured_tool_policy is not None:
             update_payload["structured_tool_policy"] = metadata.structured_tool_policy
         if metadata.managed_process_poll_folding is not None:
@@ -666,6 +685,10 @@ class LoadedModelOverlay:
         if metadata.fast is not None:
             update_payload["fast"] = metadata.fast
         return update_payload
+
+    def _reasoning_effort_override(self) -> ReasoningEffortSpec | None:
+        override = self.manifest.metadata.reasoning_effort_spec
+        return None if override is False else override
 
     def _new_model_reasoning_mode(self) -> str | None:
         metadata = self.manifest.metadata

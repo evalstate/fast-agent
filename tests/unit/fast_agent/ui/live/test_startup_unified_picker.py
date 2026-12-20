@@ -7,6 +7,7 @@ import threading
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
+import httpx
 import pytest
 
 from fast_agent.llm.model_selection import CatalogModelEntry
@@ -148,3 +149,35 @@ async def test_startup_uses_connection_child_async_result(monkeypatch: pytest.Mo
         await pilot.press("ctrl+r", "enter")
     assert isinstance(app.return_value, ModelPickerOutcome)
     assert app.return_value.resolved_model == spec
+
+
+@pytest.mark.asyncio
+async def test_find_local_inside_connect_does_not_resume_previous_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.port == 8000 and request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "local-demo", "owned_by": "vllm"}]})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **_: httpx.MockTransport(respond))
+    previous = _session()
+    app = StartupModelPickerApp(_controller(), load_session=lambda: previous)
+    async with app.run_test(size=(96, 18)) as pilot:
+        await app.workers.wait_for_complete()
+        assert not requests
+        await pilot.press("f4", "f4")
+        await pilot.pause()
+        assert requests
+        await pilot.press("ctrl+r", "down", "down", "enter")
+        assert app.sheet.frame().rows[0].label == "local-demo"
+        await pilot.press("escape", "home", "enter", "ctrl+r")
+        await pilot.pause()
+        assert app.sheet.frame().title == "Local servers"
+        await pilot.press("enter")
+        assert app.sheet.frame().rows[0].label == "local-demo"
+        await pilot.press("escape", "escape", "escape", "left", "left", "ctrl+r")
+    assert app.return_value == previous

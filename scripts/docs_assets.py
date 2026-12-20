@@ -65,18 +65,21 @@ def _tui_shell_scenario() -> TerminalCastScenario:
 
 
 def _model_picker_scenario() -> TerminalCastScenario:
-    command = os.environ.get("FAST_AGENT_MODEL_PICKER_DEMO_COMMAND", "fast-agent go --live --model")
+    command = os.environ.get(
+        "FAST_AGENT_MODEL_PICKER_DEMO_COMMAND", "fast-agent --no-update-check go --live --model"
+    )
     return TerminalCastScenario(
         name="model-picker",
         title="fast-agent model picker",
         output=ASSETS / "models" / "model-picker.cast",
-        cols=int(os.environ.get("FAST_AGENT_MODEL_PICKER_DEMO_COLS", "96")),
-        rows=int(os.environ.get("FAST_AGENT_MODEL_PICKER_DEMO_ROWS", "21")),
+        cols=int(os.environ.get("FAST_AGENT_MODEL_PICKER_DEMO_COLS", "104")),
+        rows=int(os.environ.get("FAST_AGENT_MODEL_PICKER_DEMO_ROWS", "22")),
         idle_time_limit=float(
             os.environ.get("FAST_AGENT_MODEL_PICKER_DEMO_IDLE_TIME_LIMIT", "1.3")
         ),
         prompt="",
         shell_command=command,
+        notes="Fullscreen picker with placeholder environment keys; no inference requests.",
     )
 
 
@@ -432,53 +435,67 @@ def asciinema_index_problems() -> list[str]:
 
 
 def _model_picker_record_script(scenario: TerminalCastScenario) -> str:
-    startup_wait = os.environ.get("FAST_AGENT_MODEL_PICKER_DEMO_STARTUP_WAIT", "5")
-    navigation_wait = os.environ.get("FAST_AGENT_MODEL_PICKER_DEMO_NAVIGATION_WAIT", "0.55")
-    final_wait = os.environ.get("FAST_AGENT_MODEL_PICKER_DEMO_FINAL_WAIT", "1.2")
-    session = f"fast_agent_docs_{scenario.name.replace('-', '_')}"
+    navigation_wait = os.environ.get("FAST_AGENT_MODEL_PICKER_DEMO_NAVIGATION_WAIT", "1.15")
+    final_wait = os.environ.get("FAST_AGENT_MODEL_PICKER_DEMO_FINAL_WAIT", "1.3")
     command = scenario.shell_command.replace("'", "'\"'\"'")
     return f"""#!/usr/bin/env bash
 set -euo pipefail
 
-SESSION='{session}'
-ROOT='{ROOT}'
+DEMO="$(mktemp -d)"
+mkdir "$DEMO/home" "$DEMO/workspace"
 
-type_slow() {{
-  local target="$1"
-  local text="$2"
-  local delay="$3"
-  local i char
-  for (( i=0; i<${{#text}}; i++ )); do
-    char="${{text:i:1}}"
-    tmux send-keys -l -t "$target" "$char"
-    sleep "$delay"
-  done
+# Use an isolated PTY and inert keys to show the picker's "ready" state.
+mux() {{
+  env -i HOME="$DEMO/home" PATH="$PATH" LANG=C.UTF-8 SHELL=/bin/bash \\
+    TERM=xterm-256color COLORTERM=truecolor FAST_AGENT_KEYRING_NOTICE=0 \\
+    OPENAI_API_KEY=fixture-openai ANTHROPIC_API_KEY=fixture-anthropic HF_TOKEN=fixture-huggingface \\
+    tmux -S "$DEMO/tmux.sock" -f /dev/null "$@"
 }}
 
-tmux kill-session -t "$SESSION" 2>/dev/null || true
-tmux new-session -d -s "$SESSION" -x {scenario.cols} -y {scenario.rows} \\
-  "DEMO_FAST_AGENT_HOME=\\$(mktemp -d) && printf '{{}}\\n' > \\\"\\$DEMO_FAST_AGENT_HOME/fast-agent.yaml\\\" && export FAST_AGENT_HOME=\\\"\\$DEMO_FAST_AGENT_HOME\\\" && DEMO_WORKDIR=\\$(mktemp -d -t fast-agent-model-picker.XXXXXX) && cd \\\"\\$DEMO_WORKDIR\\\" && unset ENVIRONMENT_DIR FAST_AGENT_RUNTIME_ENVIRONMENT VIRTUAL_ENV FAST_AGENT_MODEL NO_COLOR && TERM=xterm-256color COLORTERM=truecolor FORCE_COLOR=1 FAST_AGENT_KEYRING_NOTICE=0 bash --noprofile --norc"
-tmux set-option -t "$SESSION" status off >/dev/null
+cleanup() {{
+  mux kill-server 2>/dev/null || true
+  rm -rf "$DEMO"
+}}
+trap cleanup EXIT
+
+mux new-session -d -s demo -c "$DEMO/workspace" -x {scenario.cols} -y {scenario.rows} '{command}'
+mux set-option -t demo status off >/dev/null
+
+for ((attempt = 0; attempt < 60; attempt++)); do
+  if [[ "$(mux capture-pane -pt demo)" == *"Choose a model to start."* ]]; then
+    break
+  fi
+  sleep 0.1
+done
+
+if ((attempt == 60)); then
+  echo "The model picker did not open." >&2
+  exit 1
+fi
 
 (
-  sleep 1
-  type_slow "$SESSION" '{command}' 0.035
-  tmux send-keys -t "$SESSION" Enter
-  sleep {startup_wait}
-  tmux send-keys -t "$SESSION" Down
   sleep {navigation_wait}
-  tmux send-keys -t "$SESSION" Down
+  mux send-keys -lt demo sol
   sleep {navigation_wait}
-  tmux send-keys -t "$SESSION" Right
+  mux send-keys -t demo F3
   sleep {navigation_wait}
-  tmux send-keys -t "$SESSION" Down
+  mux send-keys -t demo Right Right Down
+  mux send-keys -lt demo 128k
   sleep {navigation_wait}
-  tmux send-keys -t "$SESSION" Down
+  mux send-keys -t demo Down
+  mux send-keys -lt demo 70
+  sleep {navigation_wait}
+  mux send-keys -t demo C-s
+  sleep {navigation_wait}
+  mux send-keys -t demo C-u
+  mux send-keys -lt demo sol-focus
+  sleep {navigation_wait}
+  mux send-keys -t demo Enter
   sleep {final_wait}
-  tmux kill-session -t "$SESSION" 2>/dev/null || true
+  mux detach-client -s demo
 ) &
 
-tmux attach-session -t "$SESSION" || true
+mux attach-session -t demo
 """
 
 
@@ -1263,7 +1280,10 @@ def record(name: str) -> int:
             cols=scenario.cols,
             rows=scenario.rows,
             idle_time_limit=scenario.idle_time_limit,
-            cleanup_session=f"fast_agent_docs_{name.replace('-', '_')}",
+            # The picker driver owns a private tmux socket and cleans it up itself.
+            cleanup_session=None
+            if name == "model-picker"
+            else f"fast_agent_docs_{name.replace('-', '_')}",
         )
     print(f"Recorded {scenario.output.relative_to(ROOT)}")
     return 0

@@ -186,9 +186,17 @@ class ModelTuning(InteractiveSheet[str | None]):
     """Edit a model spec in a nested sheet and return it only on Apply."""
 
     def __init__(
-        self, spec: str, caps: ModelCapabilities | None, *, allow_profile: bool = False
+        self,
+        spec: str,
+        caps: ModelCapabilities | None,
+        *,
+        allow_profile: bool = False,
+        inherited_profile: str | None = None,
+        allow_save: bool = False,
     ) -> None:
         self._spec = spec
+        self._inherited_profile = inherited_profile
+        self._allow_save = allow_save
         self._caps = caps
         provider = caps.provider if caps is not None else None
         self._endpoint = provider if provider in _ENDPOINT_PROVIDERS else None
@@ -215,7 +223,11 @@ class ModelTuning(InteractiveSheet[str | None]):
             names += ("profile",)
         self._inputs = {name: _Field.starting(options.get(name, "")) for name in names}
         compact_at = initial.model_config.compact_at if initial is not None else None
-        if compact_at is not None and compact_at.fraction is not None and "compact_at" in options:
+        if initial and initial.model_config.context_window and "context_window" not in options:
+            self._inputs["context_window"] = _Field.starting(
+                str(initial.model_config.context_window)
+            )
+        if compact_at is not None and compact_at.fraction is not None:
             percent = Decimal(str(compact_at.fraction)) * 100
             self._inputs["compact_at"] = _Field.starting(format(percent.normalize(), "f"))
         self._rows = ("reasoning", *names)
@@ -323,6 +335,7 @@ class ModelTuning(InteractiveSheet[str | None]):
                     meta = meta or "Auto"
                 else:
                     inherited = resolved.profile_name if resolved is not None else None
+                    inherited = inherited or self._inherited_profile
                     meta = meta or (f"Auto · {inherited}" if inherited else "Auto")
                     trail = "profile ID"
                 if idx == self._cursor:
@@ -349,6 +362,7 @@ class ModelTuning(InteractiveSheet[str | None]):
                 action_hint("←→", "effort")
                 if self._cursor == 0
                 else action_hint("ctrl+u", "clear"),
+                *((action_hint("ctrl+s", "save as…"),) if self._allow_save else ()),
                 enter_hint("apply"),
                 esc_hint("cancel"),
             ),
@@ -361,7 +375,7 @@ class ModelTuning(InteractiveSheet[str | None]):
             key = event.name
             if key in {"escape", "ctrl_c"}:
                 return SheetStep(done=True)
-            if key == "enter":
+            if key == "enter" or (key == "ctrl_s" and self._allow_save):
                 spec = self._preview.spec
                 return SheetStep(done=spec is not None, result=spec)
             if key in {"up", "down", "tab", "shift_tab"}:
