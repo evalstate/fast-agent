@@ -26,7 +26,7 @@ uv tool install -U fast-agent-mcp
 # Verify providers, OAuth, and terminal capabilities
 fast-agent check
 
-# Start an interactive coding session with shell + programmatic tool calling
+# Start an interactive coding session with shell access
 fast-agent -x
 ```
 
@@ -46,7 +46,7 @@ fast-agent --image-gen
 fast-agent model llamacpp
 ```
 
-[Watch a quick Git review in Live fullscreen](https://fast-agent.ai/guides/tui/#choose-a-terminal-view) or try it yourself with `! git status`.
+[Watch a quick Git review in Live fullscreen](https://fast-agent.ai/guides/tui/#shell-integration) or try it yourself with `! git status`.
 
 Attach MCP servers with `/mcp connect`, manage skills with `/skills`, and install plugins with `/plugins add`. See the **[Installation & Quick Start Guide](https://fast-agent.ai/getting_started/installation/)**.
 
@@ -95,11 +95,22 @@ Explore interactive leaderboards, model comparisons, and raw trial traces at **[
 
 ## Built for Real Terminals
 
-`fast-agent go` opens in Live fullscreen with minimal detail by default. Press **Ctrl+O** to switch to native terminal scrollback, or start there with `fast-agent --live-mode scrollback`. One-shot prompts use scrollback automatically when printing to a capable terminal. See [Migrating to 0.11](https://fast-agent.ai/guides/migrating-to-0-11/) for the display changes.
+`fast-agent go` opens **Live fullscreen** on supported terminals. Press **?** at an empty prompt for shortcuts, or type `/` to browse commands. **F3** cycles through **Minimal → Calm → Detail**. **F4** opens the inspector for timing, token usage, costs and MCP activity.
 
-- **Native scrollback & copy-paste**: the scrollback view preserves output in your terminal history and supports native mouse selection.
-- **Modern terminal protocols**: **OSC 133** prompt marks (jump between turns in Kitty, Ghostty, WezTerm, iTerm2), **OSC 7501** live lifecycle status, and **DEC Mode 2026** synchronized output for a flicker-free inline prompt and completion menu.
-- **Fast terminal diagnostics**: verify color depth, protocol support, and inline image capabilities anytime with `fast-agent check terminal`.
+You can inspect a single call without leaving **Minimal**. Press **Shift+↑** to focus the latest tool group, then **Enter** to open it. Use the arrow keys and **Enter** to expand a step. Press **Esc** to return to the prompt.
+
+<p align="center">
+  <picture>
+    <source media="all" srcset="./docs/docs/assets/tui/whoami-expanded.png" />
+    <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/tui/whoami-expanded.png" alt="Live transcript expanded to show Python searching for the Hugging Face profile tool, calling it and printing the result." width="740" />
+  </picture>
+  <br />
+  <sub>One question, two steps: find the profile tool, then call it. <a href="https://fast-agent.ai/guides/tui/#inspect-an-mcp-call">Watch the walkthrough</a>.</sub>
+</p>
+
+Prefer your terminal's native history and mouse selection? Press **Ctrl+O** to switch between fullscreen and scrollback, or start with `fast-agent go --live-mode scrollback`. One-shot prompts use scrollback automatically on capable terminals.
+
+Live supports **OSC 133** prompt marks, **OSC 7501** lifecycle status and **DEC Mode 2026** synchronized output. Run `fast-agent check terminal` to check graphics and status support. See the [terminal guide](https://fast-agent.ai/guides/tui/) or [Migrating to 0.11](https://fast-agent.ai/guides/migrating-to-0-11/).
 
 ---
 
@@ -199,6 +210,7 @@ Full guides, configuration references, and API docs live at **[fast-agent.ai](ht
 | Topic | Link |
 | --- | --- |
 | Getting Started & Installation | [fast-agent.ai/getting_started](https://fast-agent.ai/getting_started/installation/) |
+| Live Terminal & Tool Inspection | [Terminal guide](https://fast-agent.ai/guides/tui/) · [Terminal reference](https://fast-agent.ai/ref/terminal/) |
 | Code Mode & Trace Export | [PTC (Code Mode)](https://fast-agent.ai/guides/ptc/) · [Agent Traces](https://fast-agent.ai/guides/agent-traces/) · [ATIF](https://fast-agent.ai/guides/atif/) |
 | Models, Providers & Local Overlays (`llama.cpp`, HF, Codex, Anthropic, OpenAI, Gemini, xAI) | [fast-agent.ai/models](https://fast-agent.ai/models/llm_providers/) |
 | Agents, Workflows & AgentCards | [fast-agent.ai/agents](https://fast-agent.ai/agents/) |

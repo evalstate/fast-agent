@@ -38,8 +38,6 @@ nav = [
   ] },
   { "Guides" = [
     { "Core Concepts" = "guides/core-concepts.md" },
-    { "Migrating to 0.11" = "guides/migrating-to-0-11.md" },
-    { "Migrating to 0.10" = "guides/migrating-to-0-10.md" },
     "guides/subagents.md",
     { "Herdr" = "guides/herdr.md" },
     "guides/tui.md",
@@ -55,6 +53,8 @@ nav = [
     { "Compaction" = "guides/compaction.md" },
     { "Prompt-cache warming" = "guides/cache_warming.md" },
     { "Responses prompt caching" = "guides/responses-caching.md" },
+    { "Migrating to 0.11" = "guides/migrating-to-0-11.md" },
+    { "Migrating to 0.10" = "guides/migrating-to-0-10.md" },
   ] },
   { "Agents" = [
     { "Defining Agents" = [
@@ -86,6 +86,7 @@ nav = [
       { "Tencent Eval" = "models/providers/tencent-eval.md" },
       { "Hugging Face" = "models/providers/huggingface.md" },
       { "Google" = "models/providers/google.md" },
+      { "Vertex AI" = "models/providers/vertex.md" },
       { "llama.cpp" = "models/providers/llamacpp.md" },
       { "Azure" = "models/providers/azure.md" },
       { "Bedrock" = "models/providers/bedrock.md" },
@@ -143,6 +144,7 @@ nav = [
   ] },
   { "Reference" = [
     { "fast-agent go" = "ref/go_command.md" },
+    { "Terminal reference" = "ref/terminal.md" },
     { "Export Command" = "ref/export_command.md" },
     { "Batch Processing" = "ref/batch.md" },
     { "Config File" = "ref/config_file.md" },
