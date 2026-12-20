@@ -92,9 +92,10 @@ type _SheetMode = Literal["browse", "custom_spec", "llamacpp", "tune", "connect"
 _RECONNECT = "Session bearer. Press + to reconnect using an environment variable."
 _CONNECT_ACTION = SheetRow(
     key="connect",
-    section="Connect",
-    label="+ Connect to endpoint…",
-    trail="+ or paste URL",
+    state_glyph="+",
+    state_slot="focus",
+    label="Connect to endpoint…",
+    trail="paste URL",
     trail_slot="focus",
 )
 
@@ -675,9 +676,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
 
         sheet_rows = [_CONNECT_ACTION] if mine else []
         if mine and not self.controller.query:
-            sheet_rows.extend(
-                s.picker_row(checking=self._checking_local) for s in self._local_choices
-            )
+            sheet_rows.extend(self._server_row(s) for s in self._local_choices)
         grouped = (
             unified
             and not self._compact
@@ -862,6 +861,8 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             query_label="model" if exact else "filter",
             query_placeholder="e.g. responses.gpt-6.2-sol?reasoning=high"
             if exact
+            else "model, provider or URL…"
+            if mine or (unified and self._cols < 48)
             else "model, provider or URL…  ·  + connect"
             if unified
             else "type to filter…"
@@ -981,6 +982,24 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             effort = dict(parse_qsl(row.option.spec.partition("?")[2])).get("reasoning", "")
         return effort
 
+    def _route_label(self, provider: str, value: str) -> str:
+        """Share the provider column across model, alias and local server rows."""
+        if self._cols < 48:
+            return f"{provider:<9} {value}"
+        width = 15 if self._cols >= 56 else 11
+        return f"{provider:<{width}}  {value}"
+
+    def _server_row(self, server: LocalServer) -> SheetRow:
+        ready = server.catalog is not None
+        address = server.url.removeprefix("http://").removesuffix("/v1")
+        return SheetRow(
+            key=f"local:{server.name}:{server.url}",
+            label=self._route_label(server.name, address),
+            state_glyph="●" if ready else "○",
+            state_slot="state.ok_tick" if ready else "muted",
+            trail="Checking…" if self._checking_local else server.status,
+        )
+
     def _route_row(
         self, row: ModelPickerRow, index: int, spec: str, badge: str, badge_slot: str
     ) -> SheetRow:
@@ -1001,12 +1020,9 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         # Reserve the trailing cells for the route, even on a narrow terminal.
         if self._cols < 66:
             access = access.partition(" · ")[0]
-        gap = " · " if self._cols < 80 else "  "
-        if self._cols >= 80 and len(provider) < 15:
-            provider = provider.ljust(15)
         return SheetRow(
             key=f"{row.provider_key}:{row.option.spec}:{index}",
-            label=f"{provider}{gap}{label}",
+            label=self._route_label(provider, label),
             meta=badge,
             meta_slot=badge_slot,
             badge=effort,

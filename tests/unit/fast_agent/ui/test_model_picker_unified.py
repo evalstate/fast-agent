@@ -60,7 +60,7 @@ def test_unified_ready_keeps_recent_order_exact_tuning_and_initial_cursor() -> N
     )
 
     assert controller.unified
-    assert [tab.label for tab in controller.tabs[:3]] == ["Ready", "Not ready", "My Models"]
+    assert [tab.label for tab in controller.tabs[:3]] == ["Ready", "My Models", "Not ready"]
     assert all(tab.key != "recent" for tab in controller.tabs)
     assert controller.active_tab.key == "ready"
     assert [row.is_recent for row in controller.visible_rows()] == [True, True]

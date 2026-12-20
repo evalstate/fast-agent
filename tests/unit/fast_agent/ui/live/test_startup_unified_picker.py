@@ -44,7 +44,10 @@ def _session(session_id: str = "session-new", *, hours_ago: int = 1) -> StartupS
 
 
 @pytest.mark.asyncio
-async def test_resume_is_pinned_only_in_unfiltered_ready() -> None:
+async def test_resume_is_pinned_only_in_unfiltered_ready(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        httpx, "AsyncHTTPTransport", lambda **_: httpx.MockTransport(lambda _: httpx.Response(404))
+    )
     controller = _controller()
     previous = _session()
     app = StartupModelPickerApp(controller, load_session=lambda: previous)
@@ -169,7 +172,7 @@ async def test_find_local_inside_connect_does_not_resume_previous_session(
     async with app.run_test(size=(96, 18)) as pilot:
         await app.workers.wait_for_complete()
         assert not requests
-        await pilot.press("f4", "f4")
+        await pilot.press("f4")
         await pilot.pause()
         assert requests
         await pilot.press("ctrl+r", "down", "down", "enter")
@@ -179,5 +182,5 @@ async def test_find_local_inside_connect_does_not_resume_previous_session(
         assert app.sheet.frame().title == "Local servers"
         await pilot.press("enter")
         assert app.sheet.frame().rows[0].label == "local-demo"
-        await pilot.press("escape", "escape", "escape", "left", "left", "ctrl+r")
+        await pilot.press("escape", "escape", "escape", "left", "ctrl+r")
     assert app.return_value == previous

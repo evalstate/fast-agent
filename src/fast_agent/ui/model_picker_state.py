@@ -51,6 +51,7 @@ if TYPE_CHECKING:
 RECENT_TAB_KEY = "recent"
 READY_TAB_KEY = "ready"
 NOT_READY_TAB_KEY = "not-ready"
+_STATUS_TAB_KEYS = (READY_TAB_KEY, NOT_READY_TAB_KEY)
 OVERLAYS_TAB_KEY = "overlays"
 
 # A route includes its provider/profile or overlay alias, but not last-used tuning.
@@ -1132,7 +1133,7 @@ class ModelPickerController:
 
         routes: dict[_PickerRoute, ModelPickerRow] = {}
         for tab in self._tabs:
-            if tab.key in (READY_TAB_KEY, NOT_READY_TAB_KEY):
+            if tab.key in _STATUS_TAB_KEYS:
                 continue
             for row in self._rows_for_tab(tab):
                 if (
@@ -1221,7 +1222,9 @@ class ModelPickerController:
         parsed = self._unified_spec(target) if target else None
         if parsed is not None:
             route, exact = parsed
-            for idx, tab in enumerate(self._tabs[:2]):
+            for idx, tab in enumerate(self._tabs):
+                if tab.key not in _STATUS_TAB_KEYS:
+                    continue
                 for cursor, row in enumerate(self._rows_for_tab(tab)):
                     if self._unified_row_route(row) == route:
                         self._active_tab_index = idx
@@ -1239,8 +1242,10 @@ class ModelPickerController:
         route = self._unified_row_route(selected)
         origin = self._active_tab_index
         candidates = [origin]
-        if self.active_tab.key in (READY_TAB_KEY, NOT_READY_TAB_KEY):
-            candidates.append(1 - origin)
+        if self.active_tab.key in _STATUS_TAB_KEYS:
+            candidates.extend(
+                i for i, tab in enumerate(self._tabs) if i != origin and tab.key in _STATUS_TAB_KEYS
+            )
         for idx in candidates:
             self._active_tab_index = idx
             for cursor, row in enumerate(self.visible_rows()):
@@ -1279,10 +1284,10 @@ class ModelPickerController:
             tabs.extend(
                 (
                     ModelPickerTab(READY_TAB_KEY, "Ready", "active", "●", synthetic=True),
+                    ModelPickerTab(OVERLAYS_TAB_KEY, "My Models", "active", "", synthetic=True),
                     ModelPickerTab(
                         NOT_READY_TAB_KEY, "Not ready", "attention", "○", synthetic=True
                     ),
-                    ModelPickerTab(OVERLAYS_TAB_KEY, "My Models", "active", "", synthetic=True),
                 )
             )
         elif self._recent_models:
@@ -1367,7 +1372,11 @@ class ModelPickerController:
                     return
 
         if self.unified:
-            self._active_tab_index = 0 if self._rows_for_tab(self._tabs[0]) else 1
+            ready, _ = self._rows_for_unified_status()
+            initial_key = READY_TAB_KEY if ready else NOT_READY_TAB_KEY
+            self._active_tab_index = next(
+                i for i, tab in enumerate(self._tabs) if tab.key == initial_key
+            )
             return
 
         # Prefer the recent tab when recent models exist and no explicit provider/current match overrides it.
@@ -1713,7 +1722,7 @@ class ModelPickerController:
         if cached is not None:
             return cached
 
-        if tab.key in (READY_TAB_KEY, NOT_READY_TAB_KEY):
+        if tab.key in _STATUS_TAB_KEYS:
             ready, not_ready = self._rows_for_unified_status()
             rows = ready if tab.key == READY_TAB_KEY else not_ready
         elif tab.key == OVERLAYS_TAB_KEY and self.unified:

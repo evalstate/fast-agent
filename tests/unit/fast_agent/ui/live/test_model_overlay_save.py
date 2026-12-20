@@ -65,6 +65,13 @@ def test_saving_requires_confirmation_and_preserves_tuning(isolated_home: Path) 
     frame = sheet.frame()
     rendered = "\n".join(text.plain for text, _ in layout_frame(frame, cols=80, max_rows=18))
     assert "Save as…" in rendered
+    preview = [
+        line
+        for line in rendered.splitlines()
+        if line.strip().startswith(("Route:", "Auth:", "Context:", "Defaults:"))
+    ]
+    assert len(preview) == 4
+    assert len({len(line) - len(line.partition(":")[2].lstrip()) for line in preview}) == 1
     assert "reasoning=xhigh" in rendered
     assert "compact_at=0.75" in rendered
     assert not isolated_home.exists()

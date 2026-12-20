@@ -179,17 +179,6 @@ class LocalServer:
     status: str
     catalog: ModelUrlDiscoveryCatalog | None = None
 
-    def picker_row(self, *, checking: bool) -> SheetRow:
-        ready = self.catalog is not None
-        address = self.url.removeprefix("http://").removesuffix("/v1")
-        return SheetRow(
-            key=f"local:{self.name}:{self.url}",
-            label=f"{self.name}  {address}" if ready else f"Connect to {self.name}…  {address}",
-            state_glyph="●" if ready else "○",
-            state_slot="state.ok_tick" if ready else "muted",
-            trail="Checking…" if checking else self.status,
-        )
-
 
 def local_choices(servers: tuple[LocalServer, ...]) -> tuple[LocalServer, ...]:
     """Keep each provider accessible even when it hasn't started yet."""

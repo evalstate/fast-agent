@@ -529,7 +529,7 @@ async def test_unified_local_entry_opens_my_models_and_keeps_configured_servers(
         ModelPickerController(snapshot, unified=True, initial_provider="llamacpp"), insert=insert
     )
     frame = picker.frame()
-    assert [tab.label for tab in frame.tabs] == ["Ready", "Not ready", "My Models"]
+    assert [tab.label for tab in frame.tabs] == ["Ready", "My Models", "Not ready"]
     assert frame.tabs[frame.active_tab].label == "My Models"
     assert not local_catalogs
     discover = picker.initial_effect()
@@ -564,7 +564,6 @@ async def test_my_models_inline_discovery_and_refresh(
         ModelPickerController(snapshot, unified=True, initial_provider="ready")
     )
     assert picker.initial_effect() is None
-    picker.handle(KeyEvent("tab"))
     assert not local_catalogs
     step = picker.handle(KeyEvent("tab"))
     assert step and step.effect
@@ -605,7 +604,6 @@ async def test_missing_local_server_prefills_editable_url(
     picker = ModelPickerSheet(
         ModelPickerController(snapshot, unified=True, initial_provider="ready")
     )
-    picker.handle(KeyEvent("f4"))
     step = picker.handle(KeyEvent("f4"))
     assert step and step.effect
     await step.effect()

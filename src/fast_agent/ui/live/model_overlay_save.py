@@ -250,19 +250,20 @@ def _save_plan(spec: str, home: Path, source: LoadedModelOverlay | None) -> _Sav
     saved_defaults = ", ".join(
         f"{key}={value}" for key, value in manifest.defaults.to_query_pairs()
     )
-    lines = [f"Route: {manifest.provider.value} · {manifest.model}"]
+    fields = [("Route", f"{manifest.provider.value} · {manifest.model}")]
     if manifest.connection.base_url:
-        lines.append(f"Endpoint: {manifest.connection.base_url}")
-    lines.append(f"Auth: {auth}")
+        fields.append(("Endpoint", manifest.connection.base_url))
+    fields.append(("Auth", auth))
     if context is not None:
-        lines.append(f"Context: {context:,} tokens")
+        fields.append(("Context", f"{context:,} tokens"))
     if manifest.profile:
-        lines.append(f"Profile: {manifest.profile}")
+        fields.append(("Profile", manifest.profile))
     if saved_defaults:
-        lines.append(f"Defaults: {saved_defaults}")
+        fields.append(("Defaults", saved_defaults))
+    lines = [Text(f"{label + ':':<11}{value}") for label, value in fields]
     if remaining:
-        lines.append(f"Kept on model string: ?{remaining}")
-    return _SavePlan(manifest, suggestion, remaining, tuple(Text(line) for line in lines))
+        lines.append(Text(f"Kept on model string: ?{remaining}"))
+    return _SavePlan(manifest, suggestion, remaining, tuple(lines))
 
 
 def _write_new_overlay(plan: _SavePlan, alias: str, home: Path) -> LoadedModelOverlay:
@@ -350,7 +351,7 @@ class ModelOverlaySave:
             summary="New model name",
             input_value=(self._alias, self._caret),
             input_placeholder="lowercase letters, digits or hyphens",
-            detail=SheetDetail(lines=self._plan.preview, keep_at_narrow=True),
+            detail=SheetDetail(title="Preview", lines=self._plan.preview, keep_at_narrow=True),
             echo=(
                 f"{self._alias}?{self._plan.remaining_query}"
                 if self._plan.remaining_query

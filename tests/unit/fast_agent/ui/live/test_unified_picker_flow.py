@@ -50,7 +50,8 @@ def test_filter_preserves_route_while_editing_and_tuning() -> None:
     assert sheet.frame().query == "sol" and sheet.frame().query_caret == 2
     assert sheet.frame().echo == PLAN
     sheet.handle(KeyEvent("f4"))
-    assert sheet.frame().query == "sol" and sheet.frame().active_tab == 1
+    assert sheet.frame().query == "sol"
+    assert sheet.controller.active_tab.label == "My Models"
     sheet.handle(KeyEvent("shift_tab"))
     sheet.handle(KeyEvent("f2"))
     assert "[high]" in _screen(sheet)
@@ -128,15 +129,15 @@ def test_confirm_save_is_not_confirm_insert(
 
 def test_my_models_actions_work_without_saved_models_and_stay_during_search() -> None:
     sheet = _sheet()
-    for key in ("tab", "tab"):
-        sheet.handle(KeyEvent(key))
+    sheet.handle(KeyEvent("tab"))
     assert "Ctrl+S" in _screen(sheet)
     assert sheet.frame().cursor == 0
     sheet.handle(KeyEvent("enter"))
     assert "Endpoint URL" in _screen(sheet)
     sheet.handle(KeyEvent("escape"))
     sheet.handle(TextEvent("missing"))
-    assert [r.label for r in sheet.frame().rows] == ["+ Connect to endpoint…"]
+    assert len(sheet.frame().rows) == 1
+    assert "+ Connect to endpoint…" in _screen(sheet)
     step = sheet.handle(KeyEvent("enter"))
     assert not (step and step.done) and "Endpoint URL" not in _screen(sheet)
     sheet.handle(KeyEvent("ctrl_u"))
@@ -192,7 +193,6 @@ def test_tune_save_as_focuses_a_new_copy_without_changing_the_original(
     sheet.handle(KeyEvent("down"))
     assert sheet.frame().echo == "review-one"
     sheet.handle(KeyEvent("shift_tab"))
-    sheet.handle(KeyEvent("shift_tab"))
     assert "review-one" in _screen(sheet)
 
 
@@ -218,9 +218,16 @@ def test_saved_and_session_models_have_distinct_sections_and_hit_targets(
     )
     controller = ModelPickerController(ModelPickerSnapshot((group,), {}), unified=True)
     sheet = ModelPickerSheet(controller, show_detail=False)
+    sheet.handle(KeyEvent("tab"))
+    screen = _screen(sheet)
+    columns = [
+        line.index(value)
+        for line in screen.splitlines()
+        for value in ("localhost:9931", "lab-saved", "lab-now")
+        if value in line
+    ]
+    assert len(columns) == 3 and len(set(columns)) == 1
     sheet.handle(TextEvent("lab"))
-    sheet.handle(KeyEvent("tab"))
-    sheet.handle(KeyEvent("tab"))
     frame = sheet.frame()
     assert [r.section for r in frame.rows[1:]] == ["Saved", "This session"]
     assert frame.cursor == 1 and frame.echo == "lab-saved"
@@ -303,3 +310,23 @@ def test_cli_provider_without_a_curated_tab_is_still_selectable() -> None:
     sheet.handle(KeyEvent("escape"))
     step = sheet.handle(KeyEvent("enter"))
     assert step and step.done and step.result and step.result.resolved_model == spec
+
+
+@pytest.mark.parametrize("cols", [40, 60, 76, 96])
+def test_my_models_aligns_endpoint_shortcuts(cols: int) -> None:
+    sheet = _sheet()
+    sheet.set_viewport(cols, 24)
+    sheet.handle(KeyEvent("tab"))
+    frame = sheet.frame()
+    assert frame.tabs[frame.active_tab].label == "My Models"
+    lines = [line.plain.rstrip() for line, _ in layout_frame(frame, cols, 24)]
+    assert not any(line.strip() == "Connect" for line in lines)
+    connect = next(line for line in lines if "Connect to endpoint" in line)
+    llama = next(line for line in lines if "llama.cpp" in line)
+    vllm = next(line for line in lines if "vLLM" in line)
+    assert connect.startswith("+ Connect to endpoint…")
+    assert llama.startswith("○ llama.cpp") and vllm.startswith("○ vLLM")
+    assert llama.index("localhost:9931") == vllm.index("localhost:8000")
+    assert "paste URL" in connect and "+ connect" not in "\n".join(lines)
+    sheet.handle(KeyEvent("tab"))
+    assert sheet.controller.active_tab.label == "Not ready"
