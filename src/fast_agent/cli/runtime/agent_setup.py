@@ -463,7 +463,14 @@ def _live_atif_session_dir(
 
 
 async def _live_atif_tool_definitions(agent_obj: Any) -> list[dict[str, object]] | None:
-    listed = await agent_obj.list_tools()
+    from fast_agent.agents.llm_decorator import LlmDecorator
+
+    # Export the in-memory model tool catalog without recontacting attached MCP servers.
+    # The cached listing also composes local/runtime tools and workflow child tools.
+    if isinstance(agent_obj, LlmDecorator):
+        listed = await agent_obj._list_cached_tools()
+    else:
+        listed = await agent_obj.list_tools()
     definitions: list[dict[str, object]] = [
         {
             "type": "function",
