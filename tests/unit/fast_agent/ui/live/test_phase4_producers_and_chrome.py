@@ -1456,6 +1456,7 @@ async def test_streaming_web_footer_chips_and_legacy_compaction_hook(
         hook_type="after_turn_complete",
         is_turn_complete=True,
         agent=fake_agent,
+        runner=SimpleNamespace(last_llm_tools=None),
         context=SimpleNamespace(config=Settings(compaction=CompactionSettings(auto=True))),
         request_params=None,
         usage=SimpleNamespace(current_context_tokens=90000, context_window_size=100000),
