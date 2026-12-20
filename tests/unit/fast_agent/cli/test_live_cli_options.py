@@ -28,6 +28,7 @@ from fast_agent.human_input.elicitation_handler import (
 from fast_agent.human_input.types import HumanInputRequest
 from fast_agent.integrations import program_status
 from fast_agent.ui import prompt_marks
+from fast_agent.ui.live.stream_renderer import strip_ansi
 from fast_agent.ui.terminal_streams import (
     emit_tty_control,
     unwrap_tty_stream,
@@ -173,10 +174,11 @@ def test_legacy_tui_is_visible_and_old_flag_is_hidden(command: str) -> None:
     result = CliRunner().invoke(cli_main.app, ["--no-update-check", command, "--help"])
 
     assert result.exit_code == 0, result.output
-    assert "--tui" in result.output
-    assert "--live" in result.output
-    assert "--no-live" not in result.output
-    assert "0.12.0" in result.output
+    help_text = strip_ansi(result.output)
+    assert "--tui" in help_text
+    assert "--live" in help_text
+    assert "--no-live" not in help_text
+    assert "0.12.0" in help_text
 
 
 @pytest.mark.parametrize("command_args", [[], ["go"], ["local"]])
@@ -218,8 +220,9 @@ def test_tui_rejects_conflicting_options(flag: list[str], message: str) -> None:
         color=False,
     )
     assert result.exit_code == 2
-    assert "Cannot combine --tui" in result.output
-    assert message in result.output
+    error = strip_ansi(result.output)
+    assert "Cannot combine --tui" in error
+    assert message in error
 
 
 @pytest.mark.asyncio
@@ -467,8 +470,6 @@ def test_cli_main_preserves_flag_like_option_values_end_to_end(
 def test_cli_main_normalizes_real_live_option_after_flag_like_message(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from fast_agent.ui.live.stream_renderer import strip_ansi
-
     result = CliRunner().invoke(
         cli_main.app,
         ["go", "--message", "--live=off", "--live=stream", "--no-home"],

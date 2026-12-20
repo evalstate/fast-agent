@@ -281,7 +281,7 @@ def test_google_vertex_split_picker_only_suggests_setup_when_unavailable(
     monkeypatch.setattr(_SplitListPicker, "_terminal_cols", lambda _: 64)
     picker = _SplitListPicker(config_path=None, initial_provider="google-vertex")
 
-    status = "".join(text for _, text in picker._render_status_bar())
+    status = "".join(fragment[1] for fragment in picker._render_status_bar())
     command = "fast-agent model doctor --provider google-vertex"
     assert (command in status) is not active
     assert "Enter/→ models" in status
