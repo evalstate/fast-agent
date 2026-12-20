@@ -714,7 +714,7 @@ class McpAgent(ABC, ToolAgent):
             tool_filters=self.config.tools,
             skill_manifests=resolve_instruction_skill_manifests(self, self._skill_manifests),
             skill_read_access=self.skill_read_access,
-            context=self._instruction_context,
+            context={**self._instruction_context, "ptcInstructions": self.ptc_instructions},
             source=self._name,
             include_tool_names=not self.ptc_search_enabled,
         )
@@ -1264,6 +1264,11 @@ class McpAgent(ABC, ToolAgent):
     def ptc_mention_names(self) -> frozenset[str] | None:
         """Names ``^tool:`` mentions resolve, from the latest catalogue (see ``ToolMentionNamesProvider``)."""
         return self._ptc.mention_names
+
+    @property
+    def ptc_instructions(self) -> str:
+        """Resolve {{ptcInstructions}} against the current session's PTC policy."""
+        return self._ptc.batching_instruction
 
     @property
     def ptc_search_enabled(self) -> bool:

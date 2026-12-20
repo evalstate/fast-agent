@@ -11,6 +11,7 @@ from fast_agent.core.instruction_refresh import (
     RenderedInstructionProcessor,
     build_instruction,
     lists_server_tools,
+    ptc_instructions_for,
     resolve_instruction_skill_manifests,
 )
 from fast_agent.core.prompt_templates import herdr_instructions
@@ -153,6 +154,7 @@ def build_agent_instruction_context(
         context["modelName"] = agent.llm.model_name or ""
         context["modelProvider"] = agent.llm.provider.config_name
     context["model_specific"] = _resolve_model_specific(agent)
+    context["ptcInstructions"] = ptc_instructions_for(agent)
     # Never reuse a coordinator's instructions for another agent or a detached clone.
     context["herdrInstructions"] = ""
     if context.get("executionEnvironmentKind") == "local" and isinstance(

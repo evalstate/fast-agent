@@ -61,6 +61,10 @@ PTC is included in the core install from **0.10.53**, using the bundled
 behind `exec_sandbox`, allowing the model to filter and aggregate results in code
 rather than sending every result back into its context.
 
+When PTC is enabled, `{{ptcInstructions}}` places batching guidance in the
+[system prompt](../agents/instructions.md). If the template omits this variable,
+fast-agent appends the guidance instead.
+
 Enablement precedence (highest first):
 
 1. CLI `--ptc` / `--ptc-all` to enable, or `--no-ptc` to disable.

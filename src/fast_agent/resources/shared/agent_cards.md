@@ -149,6 +149,7 @@ You can insert these in the **body** or `instruction:`.
 | `\{{modelProvider}}` | Active provider route (config name, e.g. `responses` or `copilot`) |
 | `\{{modelReferences}}` | Configured model references, including `$system.default` when resolved |
 | `\{{model_specific}}` | Model-specific prompt guidance from the resolved model catalog entry or model overlay |
+| `\{{ptcInstructions}}` | Batching guidance when programmatic tool calling is enabled. If omitted, the guidance is appended. |
 | `\{{serverInstructions}}` | MCP server instructions (if any) |
 | `\{{agentSkills}}` | Formatted skill descriptions |
 | `\{{agentInternalResources}}` | Bundled internal resource index |
@@ -179,8 +180,12 @@ You are a concise assistant.
 
 \{{env}}
 \{{herdrInstructions}}
-\{{currentDate}}
 \{{file:docs/house-style.md}}
+
+\{{model_specific}}
+\{{ptcInstructions}}
+
+The current date is \{{currentDate}}.
 ```
 
 ---

@@ -108,6 +108,16 @@ class ConfiguredMcpInstructionCapable(McpInstructionCapable, Protocol):
 
 
 @runtime_checkable
+class PtcInstructionAgent(Protocol):
+    @property
+    def ptc_instructions(self) -> str: ...
+
+
+def ptc_instructions_for(agent: object) -> str:
+    return agent.ptc_instructions if isinstance(agent, PtcInstructionAgent) else ""
+
+
+@runtime_checkable
 class PtcSearchAware(Protocol):
     """Agent whose PTC tool search may defer function definitions."""
 
@@ -263,8 +273,9 @@ async def build_instruction(
         The fully resolved instruction string
     """
     builder = InstructionBuilder(template, source=source)
-    # No terminal guidance until the harness supplies a compatible environment.
+    # Runtime guidance is empty unless the agent supplies it.
     builder.set("herdrInstructions", "")
+    builder.set("ptcInstructions", "")
 
     # Set up server instructions resolver
     if aggregator is not None:
@@ -394,8 +405,11 @@ async def rebuild_agent_instruction(
                 updated_context=updated_context,
             )
 
-        # Use agent's stored context (which may have just been updated)
-        build_context = agent.instruction_context
+        # Session overrides can change independently of the stored context.
+        build_context = {
+            **agent.instruction_context,
+            "ptcInstructions": ptc_instructions_for(agent),
+        }
         configured_agent = cast("ConfiguredMcpInstructionCapable", agent)
 
         new_instruction = await build_instruction(

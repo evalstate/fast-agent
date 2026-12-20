@@ -186,6 +186,7 @@ DEFAULT_AGENT_INSTRUCTION = """You are a helpful AI Agent.
 Mermaid diagrams between code fences are supported.
 
 {{model_specific}}
+{{ptcInstructions}}
 
 The current date is {{currentDate}}."""
 

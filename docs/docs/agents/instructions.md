@@ -35,7 +35,9 @@ The following variables are available in System Prompt templates:
 | <nobr>`{{hostPlatform}}`</nobr> | Host platform information |  |
 | <nobr>`{{pythonVer}}`</nobr> | Python version |  |
 | <nobr>`{{env}}`</nobr> | Formatted environment block with all environment details |  |
+| <nobr>`{{env:noninteractive}}`</nobr> | Guidance for non-interactive runs | Empty in interactive sessions |
 | <nobr>`{{herdrInstructions}}`</nobr> | Built-in fast-agent/herdr-core guidance plus optional `~/.fast-agent/AGENTS.herdr.md` (or `$FAST_AGENT_HOME/AGENTS.herdr.md`) | Empty when native Herdr tools are disabled or unavailable |
+| <nobr>`{{ptcInstructions}}`</nobr> | Batching guidance for [programmatic tool calling (PTC)](../ref/config_file.md#programmatic-tool-calling-ptc) | Empty when PTC is disabled |
 | <nobr>`{{currentDate}}`</nobr> | Current date in long format |  |
 
 **Example `{{env}}` output:**
@@ -60,11 +62,20 @@ You are a helpful AI Agent.
 {{agentSkills}}
 {{file_silent:AGENTS.md}}
 {{env}}
+{{env:noninteractive}}
 {{herdrInstructions}}
+
+Mermaid diagrams between code fences are supported.
+
 {{model_specific}}
+{{ptcInstructions}}
 
 The current date is {{currentDate}}.
 ```
+
+The default prompt groups `{{model_specific}}` and `{{ptcInstructions}}` before the date.
+In a custom prompt, use `{{ptcInstructions}}` to choose where the batching guidance appears.
+If you omit it, fast-agent appends the guidance when PTC is enabled.
 
 `{{herdrInstructions}}` is included in the default prompt; custom AgentCards can include or
 omit it explicitly. The prompt follows the [Herdr tools](../guides/herdr.md#built-in-worker-tools):

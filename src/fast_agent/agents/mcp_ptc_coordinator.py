@@ -431,10 +431,16 @@ class McpPtcCoordinator:
             return None
         return SandboxFileReads(code_tool=PTC_TOOL_NAME)
 
-    def with_batching_instruction(self, instruction: str) -> str:
+    @property
+    def batching_instruction(self) -> str:
         runtime = self.runtime()
-        if runtime is not None and runtime.batching_instruction not in instruction:
-            return "\n\n".join(filter(None, (instruction, runtime.batching_instruction)))
+        return runtime.batching_instruction if runtime is not None else ""
+
+    def with_batching_instruction(self, instruction: str) -> str:
+        """Keep guidance for templates that omit {{ptcInstructions}}."""
+        guidance = self.batching_instruction
+        if guidance and guidance not in instruction:
+            return "\n\n".join(filter(None, (instruction, guidance)))
         return instruction
 
     def owns_tool(self, tool_name: str) -> bool:
