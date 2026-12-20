@@ -15,8 +15,8 @@ classifiers = [
 requires-python = ">=3.12,<3.16"
 dependencies = [
     "fastmcp-slim[server]==4.2.7",
-    "mcp==2.3.0",
-    "mcp-types==2.3.0",
+    "mcp[skills]==2.4.0",
+    "mcp-types==2.4.0",
     "pydantic-settings==2.16.4",
     "pydantic==2.14.4",
     "atif[pydantic]==2.0.0",

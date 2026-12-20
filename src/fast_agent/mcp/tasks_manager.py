@@ -43,6 +43,10 @@ from fast_agent.mcp.background_wake import (
 )
 from fast_agent.mcp.elicitation_handlers import display_url_elicitations_now
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+from fast_agent.mcp.tasks_context import interactive_task_detach_enabled
+from fast_agent.mcp.tasks_context import (
+    use_interactive_task_detach as use_interactive_task_detach,
+)
 from fast_agent.mcp.tasks_extension import (
     CANCEL_TASK_RESULT_ADAPTER,
     GET_TASK_RESULT_ADAPTER,
@@ -97,25 +101,11 @@ mcp_task_call_mode: ContextVar[TaskCallMode] = ContextVar(
     "fast_agent_mcp_task_call_mode", default="detach_on_timeout"
 )
 
-_interactive_detach_aggregator: ContextVar[object | None] = ContextVar(
-    "fast_agent_interactive_task_detach_aggregator", default=None
-)
-
 type TaskProgressCallback = Callable[[float, float | None, str | None], Awaitable[None]]
 
 _mcp_task_progress_callback: ContextVar[TaskProgressCallback | None] = ContextVar(
     "fast_agent_mcp_task_progress_callback", default=None
 )
-
-
-@contextmanager
-def use_interactive_task_detach(aggregator: object | None) -> Generator[None]:
-    """Opt ``aggregator`` into detaching long-running MCP tasks during an interactive turn."""
-    token = _interactive_detach_aggregator.set(aggregator)
-    try:
-        yield
-    finally:
-        _interactive_detach_aggregator.reset(token)
 
 
 @contextmanager
@@ -1864,7 +1854,7 @@ class TasksClientExtension(ClientExtension):
         can_detach = (
             aggregator is not None
             and mcp_task_call_mode.get() == "detach_on_timeout"
-            and _interactive_detach_aggregator.get() is aggregator
+            and interactive_task_detach_enabled(aggregator)
             and raw_server_name is not None
             and aggregator.holds_persistent_connection(raw_server_name)
         )
@@ -1882,7 +1872,7 @@ class TasksClientExtension(ClientExtension):
             if (
                 not entry.is_terminal
                 and aggregator is not None
-                and _interactive_detach_aggregator.get() is aggregator
+                and interactive_task_detach_enabled(aggregator)
                 and raw_server_name is not None
                 and aggregator.holds_persistent_connection(raw_server_name)
             ):

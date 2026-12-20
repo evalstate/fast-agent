@@ -21,6 +21,7 @@ from fast_agent.human_input.tool_review_prompt import use_tool_review_prompt
 from fast_agent.integrations.herdr_lifecycle import release_agent
 from fast_agent.llm.response_telemetry import observe_requests
 from fast_agent.mcp.oauth_prompt import use_live_oauth_callback_prompt
+from fast_agent.mcp.tasks_context import use_interactive_task_detach
 from fast_agent.types.llm_stop_reason import LlmStopReason
 from fast_agent.ui.console import capture_console_for_live, ensure_blocking_console
 from fast_agent.ui.display_suppression import display_chat_enabled
@@ -556,7 +557,6 @@ async def run_live_interactive(
 ) -> str:
     """Run an interactive live TUI session (fullscreen or scrollback)."""
     from fast_agent.human_input.elicitation_handler import use_live_elicitation_prompt
-    from fast_agent.mcp.tasks_manager import use_interactive_task_detach
 
     del agent_types, pinned_agent
 

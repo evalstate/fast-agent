@@ -35,16 +35,13 @@ from mcp.client.auth.utils import (
     create_client_info_from_metadata_url,
     create_client_registration_request,
     create_oauth_metadata_request,
-    credentials_match_issuer,
     extract_field_from_www_auth,
     extract_resource_metadata_from_www_auth,
     extract_scope_from_www_auth,
     get_client_metadata_scopes,
-    handle_auth_metadata_response,
     handle_protected_resource_response,
     handle_registration_response,
     should_use_client_metadata_url,
-    validate_metadata_issuer,
 )
 from mcp.shared.auth import (
     OAuthClientInformationFull,
@@ -648,23 +645,6 @@ class _ProtectedResourceDiscoveryOAuthClientProvider(_BaseOAuthClientProvider):
         self.context.auth_server_url = str(prm.authorization_servers[0])
         return True
 
-    async def _handle_asm_discovery_response(
-        self,
-        oauth_metadata_response: httpx.Response,
-        *,
-        url: str,
-    ) -> Literal["stop", "found", "continue"]:
-        ok, asm = await handle_auth_metadata_response(oauth_metadata_response)
-        if not ok:
-            return "stop"
-        if asm:
-            if self.context.auth_server_url is not None:
-                validate_metadata_issuer(asm, self.context.auth_server_url)
-            self.context.oauth_metadata = asm
-            return "found"
-        logger.debug(f"OAuth metadata discovery failed: {_trace_url(url)}")
-        return "continue"
-
     def _update_client_metadata_scope(self, response: httpx.Response) -> None:
         self.context.client_metadata.scope = get_client_metadata_scopes(
             extract_scope_from_www_auth(response),
@@ -704,7 +684,7 @@ class _ProtectedResourceDiscoveryOAuthClientProvider(_BaseOAuthClientProvider):
         )
 
     async def _refresh_request_if_needed(self) -> httpx.Request | None:
-        if self.context.is_token_valid() or not self.context.can_refresh_token():
+        if self.context.is_token_valid() or not self._may_refresh():
             return None
         return await self._refresh_token()  # pragma: no cover
 
@@ -741,21 +721,8 @@ class _ProtectedResourceDiscoveryOAuthClientProvider(_BaseOAuthClientProvider):
                 ):
                     break
 
-            if (
-                self.context.client_info is not None
-                and self.context.auth_server_url is not None
-                and not credentials_match_issuer(
-                    self.context.client_info,
-                    self.context.auth_server_url,
-                    self.context.client_metadata_url,
-                )
-            ):
-                logger.debug(
-                    "Authorization server changed; discarding bound credentials and re-registering"
-                )
-                self.context.client_info = None
-                self.context.clear_tokens()
-                self.context.oauth_metadata = None
+            expected_issuer = self._expected_issuer()
+            self._discard_credentials_not_for(expected_issuer)
 
             asm_discovery_urls = build_oauth_authorization_server_metadata_discovery_urls(
                 self.context.auth_server_url,
@@ -772,34 +739,29 @@ class _ProtectedResourceDiscoveryOAuthClientProvider(_BaseOAuthClientProvider):
                     oauth_metadata_response,
                 )
 
-                result = await self._handle_asm_discovery_response(
-                    oauth_metadata_response,
-                    url=url,
-                )
-                if result in {"stop", "found"}:
+                if await self._read_oauth_metadata(oauth_metadata_response, expected_issuer):
                     break
+
+            # A stored token may outlive the discovered metadata. On a 401,
+            # refresh only after confirming its issuer and client, before login.
+            if "refresh_token" in self.context.client_metadata.grant_types and self._may_refresh():
+                refresh_request = await self._refresh_token()
+                _trace_oauth_http("refresh request", refresh_request)
+                refresh_response = yield refresh_request
+                _trace_oauth_http("refresh response", refresh_request, refresh_response)
+                if await self._handle_refresh_response(refresh_response):
+                    self._add_auth_header(request)
+                    response = yield request
+                    if response.status_code != 401 and not self._requires_scope_step_up(response):
+                        return
+                else:
+                    self._initialized = False
 
             discovered_issuer = self.context.auth_server_url or (
                 str(self.context.oauth_metadata.issuer)
                 if self.context.oauth_metadata is not None
                 else None
             )
-            if (
-                self.context.client_info is not None
-                and self.context.auth_server_url is None
-                and discovered_issuer is not None
-                and not credentials_match_issuer(
-                    self.context.client_info,
-                    discovered_issuer,
-                    self.context.client_metadata_url,
-                )
-            ):
-                logger.debug(
-                    "Authorization server changed; discarding bound credentials and re-registering"
-                )
-                self.context.client_info = None
-                self.context.clear_tokens()
-
             self._update_client_metadata_scope(response)
             registration_request = await self._client_registration_request_if_needed(
                 discovered_issuer
@@ -831,6 +793,8 @@ class _ProtectedResourceDiscoveryOAuthClientProvider(_BaseOAuthClientProvider):
             token_response = yield token_request
             _trace_oauth_http("token response", token_request, token_response)
             await self._handle_token_response(token_response)
+            # A failed refresh requested a reload, but login just replaced the tokens.
+            self._initialized = True
         except Exception as exc:
             # SDK exceptions can include authorization URLs or response contents.
             logger.error("OAuth flow error", error_type=type(exc).__name__)
@@ -852,6 +816,7 @@ class _ProtectedResourceDiscoveryOAuthClientProvider(_BaseOAuthClientProvider):
             token_response = yield token_request
             _trace_oauth_http("step-up token response", token_request, token_response)
             await self._handle_token_response(token_response)
+            self._initialized = True
 
             self._add_auth_header(request)
             yield request

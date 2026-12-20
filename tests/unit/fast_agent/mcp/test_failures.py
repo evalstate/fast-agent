@@ -1,6 +1,12 @@
 import httpx2
 import pytest
 from mcp.client.auth import OAuthFlowError, OAuthRegistrationError
+from mcp.shared.exceptions import (
+    ConnectionClosedError,
+    MCPError,
+    RequestTimeoutError,
+    SessionNotFoundError,
+)
 
 from fast_agent.core.exceptions import ServerInitializationError
 from fast_agent.mcp.failures import (
@@ -154,3 +160,24 @@ def test_failure_text_redacts_serialized_headers() -> None:
     assert "top-secret" not in redacted
     assert "also-secret" not in redacted
     assert redacted.count("[REDACTED]") == 2
+
+
+@pytest.mark.parametrize(
+    ("cause", "kind"),
+    [
+        (SessionNotFoundError(-32000, "Lease expired"), "session_lost"),
+        (ConnectionClosedError(-32000, "Closed"), "transport"),
+        (RequestTimeoutError(-32001, "No reply"), "timeout"),
+        (MCPError(-32600, "Session terminated"), "protocol"),
+    ],
+)
+def test_sdk_transport_failures_are_distinct_from_peer_errors(cause: MCPError, kind: str) -> None:
+    failure = classify_mcp_failure(
+        cause,
+        server_name="docs",
+        origin="session",
+        surface="terminal_connect",
+        input_ref="docs",
+    )
+    assert failure.kind == kind
+    assert failure.detail and cause.message in failure.detail

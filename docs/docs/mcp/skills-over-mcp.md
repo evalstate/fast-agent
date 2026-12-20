@@ -9,8 +9,8 @@ social:
 
 ## Compatibility
 
-`fast-agent` implements the stable
-[Skills Extension](https://github.com/modelcontextprotocol/ext-skills/blob/main/specification/stable/skills.mdx)
+`fast-agent` implements the provisional
+[Skills Extension](https://github.com/modelcontextprotocol/ext-skills/blob/main/specification/beta/skills.mdx)
 (`io.modelcontextprotocol/skills`) for **live runtime MCP skills** as well as
 optional local-copy installation.
 
@@ -24,6 +24,11 @@ an MCP-backed skills registry. Opening `/skills registry` calls the paginated
 `resources/read`, and requires each downloaded file to match its declared
 byte size and SHA-256 digest before writing the local copy. Sidecar metadata
 records the host-assigned MCP server identity, skill URI, and resource manifest.
+
+The MCP Python SDK verifies `SKILL.md` against the advertised frontmatter
+using YAML 1.2. Quote ambiguous strings such as `yes` for compatibility with
+local YAML 1.1 readers. Avoid duplicate keys, aliases and tags. The SDK limits
+the YAML header to 65,536 characters and 32 levels of nesting.
 
 !!! warning "Integrity is not trust"
 
@@ -51,7 +56,7 @@ revisions.
 
 ## Trying it
 
-Run or connect to a server using the stable Skills wire format described above.
+Run or connect to a server using the Skills wire format described above.
 This example uses the hosted Hugging Face MCP Server:
 
 ```text

@@ -4,7 +4,7 @@ from urllib.parse import urlencode
 import httpx2 as httpx
 import pytest
 from mcp.client.auth import OAuthFlowError, OAuthRegistrationError
-from mcp.shared.auth import OAuthClientInformationFull, ProtectedResourceMetadata
+from mcp.shared.auth import OAuthClientInformationFull, OAuthToken, ProtectedResourceMetadata
 from pydantic import AnyHttpUrl
 
 from fast_agent.config import MCPServerAuthSettings, MCPServerSettings
@@ -228,7 +228,10 @@ async def test_oauth_metadata_issuer_must_match_protected_resource_metadata() ->
 
 
 @pytest.mark.asyncio
-async def test_legacy_oauth_discovery_discards_credentials_bound_to_another_issuer() -> None:
+@pytest.mark.parametrize("issuer", ["https://resource.example", "https://new-auth.example.com"])
+async def test_legacy_oauth_discovery_discards_credentials_bound_to_another_issuer(
+    issuer: str,
+) -> None:
     config = MCPServerSettings(
         name="test",
         transport="http",
@@ -253,22 +256,126 @@ async def test_legacy_oauth_discovery_discards_credentials_bound_to_another_issu
         next_request = await flow.asend(httpx.Response(404, request=discovery_request))
         discovery_request = next_request
 
-    registration_request = await flow.asend(
-        httpx.Response(
-            200,
-            request=discovery_request,
-            json={
-                "issuer": "https://new-auth.example.com",
-                "authorization_endpoint": "https://new-auth.example.com/authorize",
-                "token_endpoint": "https://new-auth.example.com/token",
-                "registration_endpoint": "https://new-auth.example.com/register",
-            },
+    metadata = httpx.Response(
+        200,
+        request=discovery_request,
+        json={
+            "issuer": issuer,
+            "authorization_endpoint": f"{issuer}/authorize",
+            "token_endpoint": f"{issuer}/token",
+            "registration_endpoint": f"{issuer}/register",
+        },
+    )
+    # Without protected-resource metadata the issuer must be the resource origin.
+    if issuer == "https://resource.example":
+        registration_request = await flow.asend(metadata)
+        assert str(registration_request.url) == f"{issuer}/register"
+    else:
+        with pytest.raises(OAuthFlowError, match="issuer mismatch"):
+            await flow.asend(metadata)
+    assert provider.context.client_info is None
+    await flow.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("bound_issuer", "bound_client_id", "refresh_status"),
+    [
+        ("https://auth.example", "client", 200),
+        ("https://auth.example", "client", 400),
+        ("https://other.example", "client", None),
+        ("https://auth.example", "other", None),
+        (None, None, None),
+    ],
+)
+async def test_stored_refresh_requires_rediscovered_issuer_and_client(
+    bound_issuer: str | None,
+    bound_client_id: str | None,
+    refresh_status: int | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    resource = "https://resource.example/mcp"
+    issuer = "https://auth.example"
+    provider = build_oauth_provider(
+        MCPServerSettings(
+            name="test",
+            transport="http",
+            url=resource,
+            auth=MCPServerAuthSettings(persist="memory"),
+        ),
+        emit_console_output=False,
+    )
+    assert provider is not None
+    await provider.context.storage.set_client_info(
+        OAuthClientInformationFull(client_id="client", issuer=issuer)
+    )
+    await provider.context.storage.set_tokens(
+        OAuthToken(
+            access_token="expired",
+            token_type="Bearer",
+            refresh_token="stored-refresh",
+            bound_issuer=bound_issuer,
+            bound_client_id=bound_client_id,
         )
     )
 
-    assert str(registration_request.url) == "https://new-auth.example.com/register"
-    assert provider.context.client_info is None
-    await flow.aclose()
+    async def login() -> httpx.Request:
+        if refresh_status == 400:
+            return httpx.Request(
+                "POST", f"{issuer}/token", data={"grant_type": "authorization_code"}
+            )
+        raise OAuthFlowError("interactive login required")
+
+    monkeypatch.setattr(provider, "_perform_authorization", login)
+    provider.context.token_expiry_time = 1
+    request = httpx.Request("GET", resource)
+    flow = provider.async_auth_flow(request)
+    assert await anext(flow) is request
+    discovery = await flow.asend(httpx.Response(401, request=request))
+    metadata = await flow.asend(
+        httpx.Response(
+            200,
+            request=discovery,
+            json={"resource": resource, "authorization_servers": [issuer]},
+        )
+    )
+    response = httpx.Response(
+        200,
+        request=metadata,
+        json={
+            "issuer": issuer,
+            "authorization_endpoint": f"{issuer}/authorize",
+            "token_endpoint": f"{issuer}/token",
+        },
+    )
+    if refresh_status is None:
+        with pytest.raises(OAuthFlowError, match="interactive login required"):
+            await flow.asend(response)
+        return
+    refresh = await flow.asend(response)
+    assert str(refresh.url) == f"{issuer}/token"
+    assert b"refresh_token=stored-refresh" in refresh.content
+    token_request = refresh
+    if refresh_status == 400:
+        token_request = await flow.asend(httpx.Response(400, request=refresh))
+        assert b"grant_type=authorization_code" in token_request.content
+    retried = await flow.asend(
+        httpx.Response(
+            200, request=token_request, json={"access_token": "new", "token_type": "Bearer"}
+        )
+    )
+    assert retried.headers["authorization"] == "Bearer new"
+    with pytest.raises(StopAsyncIteration):
+        await flow.asend(httpx.Response(200, request=retried))
+
+    # A transient store may not return the new credentials on a second read.
+    async def no_tokens() -> None:
+        return None
+
+    monkeypatch.setattr(provider.context.storage, "get_tokens", no_tokens)
+    next_flow = provider.async_auth_flow(httpx.Request("GET", resource))
+    assert (await anext(next_flow)).headers["authorization"] == "Bearer new"
+    await next_flow.aclose()
 
 
 @pytest.mark.asyncio

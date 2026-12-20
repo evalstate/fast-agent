@@ -11,6 +11,7 @@ from typing import Any, Final, NoReturn, Protocol, cast, runtime_checkable
 from pydantic import BaseModel
 
 from fast_agent.core.exceptions import ProviderKeyError
+from fast_agent.mcp.auth.serve_oauth import normalize_serve_oauth_provider
 from fast_agent.utils.text import strip_casefold
 
 PROVIDER_ENVIRONMENT_MAP: dict[str, str] = {
@@ -176,8 +177,6 @@ class ProviderKeyManager:
             return None
 
         oauth_provider, _ = resolved
-        from fast_agent.mcp.server.common import normalize_serve_oauth_provider
-
         configured_provider = normalize_serve_oauth_provider(os.getenv("FAST_AGENT_SERVE_OAUTH"))
         return resolved if configured_provider == oauth_provider else None
 

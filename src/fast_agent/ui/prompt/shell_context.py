@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from fast_agent.mcp.types import McpAgentProtocol
-from fast_agent.ui.prompt.agent_info import collect_tool_children
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -43,6 +42,8 @@ def _shell_agent_for_input(
 
 
 def _sub_agent_shells(shell_agent: McpAgentProtocol) -> list[McpAgentProtocol]:
+    from fast_agent.ui.prompt.agent_info import collect_tool_children
+
     return [
         child
         for child in collect_tool_children(shell_agent)

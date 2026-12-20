@@ -8,12 +8,11 @@ from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 import anyio
-from mcp.client import CacheConfig, CacheMode, Client, Transport
-from mcp.client.extension import advertise
-from mcp.shared.exceptions import MCPError
+from mcp import Method
+from mcp.client import CacheConfig, CacheMode, Client, NotificationFilter, Transport
+from mcp.shared.exceptions import MCPError, SessionNotFoundError
 from mcp.shared.inbound import MCP_NAME_HEADER, encode_header_value, find_invalid_x_mcp_header
 from mcp_types import (
-    INVALID_REQUEST,
     CallToolResult,
     CompleteResult,
     ContentBlock,
@@ -31,7 +30,7 @@ from mcp_types import (
     TextContent,
     Tool,
 )
-from mcp_types.version import LATEST_MODERN_VERSION, MODERN_PROTOCOL_VERSIONS
+from mcp_types.version import LATEST_MODERN_VERSION
 
 import fast_agent.trace as trace
 from fast_agent.core.exceptions import ServerSessionTerminatedError
@@ -51,15 +50,8 @@ from fast_agent.mcp.events_extension import (
 )
 from fast_agent.mcp.events_stream import EventStream, EventStreamRouter
 from fast_agent.mcp.skills_extension import (
-    SKILLS_EXTENSION,
-    GetSkillRequest,
-    GetSkillRequestParams,
     GetSkillResult,
-    ListSkillsRequest,
-    ListSkillsRequestParams,
     ListSkillsResult,
-    ReadResourceDirectoryRequest,
-    ReadResourceDirectoryRequestParams,
     ReadResourceDirectoryResult,
 )
 from fast_agent.mcp.tasks_extension import (
@@ -102,9 +94,10 @@ from fast_agent.mcp.url_elicitation_required import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
     from types import TracebackType
 
+    from mcp.client import MCPMessage
     from mcp.client.session import ClientSession
     from mcp.shared.dispatcher import CallOptions, ProgressFnT
     from mcp.shared.message import SessionMessage
@@ -179,18 +172,7 @@ def _signal_end_of_stream(transport: Transport, closed: asyncio.Event) -> Transp
 
 
 class _FastAgentMcpClient(Client):
-    """SDK Client subclass that wires wire-order MCP Events & Tasks notification interception."""
-
-    def __init__(
-        self,
-        *args: Any,
-        event_streams: EventStreamRouter,
-        tasks_extension: TasksClientExtension,
-        **kwargs: Any,
-    ) -> None:
-        self._event_streams = event_streams
-        self._tasks_extension = tasks_extension
-        super().__init__(*args, **kwargs)
+    """SDK Client subclass that preserves stale markers across input rounds."""
 
     async def _drive_input_required(
         self,
@@ -215,22 +197,6 @@ class _FastAgentMcpClient(Client):
         if stale and isinstance(result, CallToolResult):
             result.meta = {**(result.meta or {}), META_STALE_KEY: True}
         return result
-
-    async def _build_session(self, exit_stack: AsyncExitStack) -> ClientSession:
-        session = await super()._build_session(exit_stack)
-        orig_intercept = session._intercept_notification
-        event_streams = self._event_streams
-        tasks_extension = self._tasks_extension
-
-        def _chained_intercept(method: str, params: Mapping[str, Any] | None) -> bool:
-            if event_streams.intercept_notification(method, params):
-                return True
-            if tasks_extension.intercept_notification(method, params):
-                return True
-            return orig_intercept(method, params)
-
-        session._intercept_notification = _chained_intercept  # type: ignore[method-assign]
-        return session
 
 
 class _ForcedModernClient(_FastAgentMcpClient):
@@ -273,6 +239,9 @@ class MCPClientConnection:
         cache: bool = True,
         protocol_mode: Literal["auto", "modern", "legacy"] = "auto",
     ) -> None:
+        # Loading the SDK's Skills models is unnecessary for an agent without connections.
+        from mcp.extensions.skills.client import SkillsClientExtension
+
         # Identify this negotiated client, not the underlying HTTP socket.
         self.connection_token = object()
         self.callbacks = callbacks
@@ -281,6 +250,17 @@ class MCPClientConnection:
         )
         self._tasks_extension = TasksClientExtension(callbacks)
         self._transport_closed = asyncio.Event()
+
+        def route_notification(
+            message: MCPMessage[ClientSession],
+        ) -> MCPMessage[ClientSession] | None:
+            # Dispatch before the next wire frame, which may be the stream's reply.
+            if self._event_streams.intercept_notification(message.method, message.params):
+                return None
+            if self._tasks_extension.intercept_notification(message.method, message.params):
+                return None
+            return message
+
         client_type = _ForcedModernClient if protocol_mode == "modern" else _FastAgentMcpClient
         self.client: Client = client_type(
             _signal_end_of_stream(transport, self._transport_closed),
@@ -293,9 +273,8 @@ class MCPClientConnection:
             message_handler=callbacks.message_handler,
             client_info=callbacks.client_info,
             cache=CacheConfig() if cache else None,
-            extensions=[self._event_streams, self._tasks_extension, advertise(SKILLS_EXTENSION)],
-            event_streams=self._event_streams,
-            tasks_extension=self._tasks_extension,
+            extensions=[self._event_streams, self._tasks_extension, SkillsClientExtension()],
+            middleware=[NotificationFilter(route_notification)],
         )
 
     async def __aenter__(self) -> MCPClientConnection:
@@ -502,14 +481,22 @@ class MCPClientConnection:
         return await self._request(self.client.complete(ref, argument, context_arguments))
 
     async def list_skills(self, *, cursor: str | None = None) -> ListSkillsResult:
-        """List skills published under the stable MCP Skills extension."""
-        request = ListSkillsRequest(params=ListSkillsRequestParams(cursor=cursor))
-        return await self._request(self.client.session.send_request(request, ListSkillsResult))
+        """Fetch a single page, including the server's original cache hints."""
+        from mcp.extensions.skills.types import LIST_SKILLS
+
+        # SkillsClient.list_skills() merges pages before the registry can enforce
+        # its budgets and drop ambiguous URIs. Keep our strict result models.
+        method = Method(LIST_SKILLS.name, LIST_SKILLS.params_type, ListSkillsResult)
+        return await self._request(self.client.request(method, method.params_type(cursor=cursor)))
 
     async def get_skill(self, uri: str) -> GetSkillResult:
-        """Get a single skill entry under the stable MCP Skills extension."""
-        request = GetSkillRequest(params=GetSkillRequestParams(uri=uri))
-        return await self._request(self.client.session.send_request(request, GetSkillResult))
+        from mcp.extensions.skills.types import GET_SKILL
+
+        method = Method(GET_SKILL.name, GET_SKILL.params_type, GetSkillResult)
+        result = await self._request(self.client.request(method, method.params_type(uri=uri)))
+        if result.skill.uri != uri:
+            raise ValueError(f"skills/get returned {result.skill.uri!r}, not requested URI {uri!r}")
+        return result
 
     async def read_directory(
         self,
@@ -517,11 +504,16 @@ class MCPClientConnection:
         *,
         cursor: str | None = None,
     ) -> ReadResourceDirectoryResult:
-        """List a directory's direct children under the stable MCP Skills extension."""
-        request = ReadResourceDirectoryRequest(
-            params=ReadResourceDirectoryRequestParams(uri=uri, cursor=cursor)
+        """Fetch one page of direct children under SEP-2640."""
+        from mcp.extensions.skills.types import READ_RESOURCE_DIRECTORY
+
+        method = Method(
+            READ_RESOURCE_DIRECTORY.name,
+            READ_RESOURCE_DIRECTORY.params_type,
+            ReadResourceDirectoryResult,
         )
-        return await self.request(request, ReadResourceDirectoryResult)
+        params = method.params_type(uri=uri, cursor=cursor)
+        return await self._request(self.client.request(method, params))
 
     async def list_events(self, *, cursor: str | None = None) -> ListEventsResult:
         """List event types published under the MCP Events extension.
@@ -612,17 +604,13 @@ class MCPClientConnection:
     async def _request(self, operation: Awaitable[T]) -> T:
         try:
             return await operation
-        except MCPError as exc:
-            if (
-                exc.code == INVALID_REQUEST
-                and exc.message == "Session terminated"
-                and self.protocol_version not in MODERN_PROTOCOL_VERSIONS
-            ):
-                raise ServerSessionTerminatedError(
-                    server_name=self.callbacks.display_server_name,
-                    details="Server returned 404 - runtime may need replacement",
-                ) from exc
-            raise
+        except SessionNotFoundError as exc:
+            # Only the transport knows whether this was a stateful HTTP 404.
+            # A peer's error text alone must never trigger a reconnect and replay.
+            raise ServerSessionTerminatedError(
+                server_name=self.callbacks.display_server_name,
+                details="Server returned 404 - runtime may need replacement",
+            ) from exc
 
     async def get_task(self, task_id: str) -> GetTaskResult:
         """Fetch the current detailed state of one SEP-2663 task."""
