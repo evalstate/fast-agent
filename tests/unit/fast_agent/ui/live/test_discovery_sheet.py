@@ -158,7 +158,7 @@ async def test_sheet_opens_before_network_and_streams_without_cursor_jump() -> N
     sheet.set_redraw_callback(lambda: redraws.append(1))
 
     frame = sheet.frame()  # before any network byte
-    assert "example.com" in frame.title
+    assert frame.title == "discover · example.com"
     assert "section:mcp" in sheet.row_keys()  # fixed skeleton while probing
 
     effect = sheet.initial_effect()
@@ -247,7 +247,7 @@ async def test_registry_hit_matching_featured_item_is_merged() -> None:
     assert "hit:reg-other" in keys
     row = next(r for r in sheet.frame().rows if r.key == "item:pdf-skill")
     assert "also in registry" in row.trail
-    assert "example.com" in sheet.contacted_origins
+    assert sheet.contacted_origins == ("example.com",)
 
 
 # ---------------------------------------------------------------------------
