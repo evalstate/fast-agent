@@ -12,10 +12,11 @@ from typing import TYPE_CHECKING, Any
 
 from rich.cells import cell_len
 from rich.text import Text
-from textual.widgets import Static
 
 from fast_agent.core.keyring_utils import maybe_print_keyring_access_notice
 from fast_agent.llm.provider_types import Provider
+from fast_agent.ui.live.chrome import ChromeStatic
+from fast_agent.ui.live.clipboard import copy_text_pure
 from fast_agent.ui.live.fullscreen import FullscreenApp
 from fast_agent.ui.live.model_picker_sheet import ModelPickerOutcome, ModelPickerSheet
 from fast_agent.ui.live.sheet_host import (
@@ -341,10 +342,14 @@ class StartupModelPickerApp(FullscreenApp[StartupChoice]):
             on_redraw=self._refresh_layout,
             on_finish=self.exit,
         )
-        self.startup = Static(id="startup-screen")
+        self.startup = ChromeStatic(id="startup-screen")
         yield self.startup
         self.picker = WorkbenchSheetWidget(self.host, reserved_rows=3)
         yield self.picker
+
+    def on_text_selected(self, _event: events.TextSelected) -> None:
+        if selected := self.screen.get_selected_text():
+            copy_text_pure(selected, try_system_clipboard=False)
 
     def on_click(self, event: events.Click) -> None:
         if event.button == 1 and event.style.meta.get("resume") and self.sheet.previous_session:

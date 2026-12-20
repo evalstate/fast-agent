@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -690,6 +691,52 @@ async def test_plugin_toggle_and_mcp_cache_refresh_effects() -> None:
     assert notes_row3.folded is False
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("width", [120, 72])
+async def test_tool_detail_drag_copies_only_selected_python(
+    monkeypatch: pytest.MonkeyPatch, width: int
+) -> None:
+    from fast_agent.ui.live.model import SessionActivityStore
+    from fast_agent.ui.live.sheets import WorkbenchSheetWidget
+    from fast_agent.ui.live.workbench_app import WorkbenchApp
+
+    model = _make_sample_model()
+    entry = next(e for g in model.groups for e in g.entries if e.python_name == "list_repo_files")
+    sheet = ToolCapabilitySheet(model)
+    sheet.focus_tool(entry)
+    copied: list[str] = []
+
+    def copy(text: str, **kwargs: object) -> bool:
+        copied.append(text)
+        return True
+
+    monkeypatch.setattr("fast_agent.ui.live.workbench_app.copy_text_pure", copy)
+    monkeypatch.setattr("fast_agent.ui.live.clipboard.copy_text_pure", copy)
+    app = WorkbenchApp(store=SessionActivityStore(), default_agent="dev")
+    async with app.run_test(size=(width, 36)) as pilot:
+        task = asyncio.create_task(app.run_sheet(sheet))
+        await pilot.pause()
+        widget = app.query_one(WorkbenchSheetWidget)
+        detail = widget.query_one(".wb-sheet-detail")
+        lines = [detail.render_line(y).text for y in range(detail.size.height)]
+        start = next(i for i, line in enumerate(lines) if "async def" in line)
+        end = lines[start + 2].index("str") + 2
+        await pilot.mouse_down(detail, offset=(6, start))
+        await pilot.hover(detail, offset=(end, start + 2))
+        await pilot.mouse_up(detail, offset=(end, start + 2))
+        await pilot.pause()
+        assert copied == ["def list_repo_files(\n    *,\n    repo_id: str"]
+        if width == 120:
+            await pilot.press("ctrl+y")
+            assert copied[1:] == [entry.stub]
+            assert not task.done()
+            await pilot.press("down")
+            assert not app.screen.get_selected_text()
+        await pilot.press("escape")
+        assert await task is None
+        assert not app.screen.get_selected_text()
+
+
 def test_layout_frame_responsive_120_72_40_honest_folds_and_ansi16() -> None:
     """ToolCapabilitySheet renders cleanly at 120 (split), 72 (drawer), and 40 cols with honest folds and ANSI-16."""
     g = resolve_glyph_set("unicode")
@@ -857,8 +904,6 @@ def test_tool_sheet_tab_key_stability_mid_turn_gating_and_refresh_error() -> Non
     turn_active = False
     step_r = sheet.handle(KeyEvent("ctrl_r"))
     assert step_r.effect is not None
-    import asyncio
-
     eff = step_r.effect
 
     async def _run_refresh() -> None:

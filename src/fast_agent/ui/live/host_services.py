@@ -83,30 +83,6 @@ def make_wake_queued_input(queue_id: str, payload: Any) -> QueuedInputMessage:
     )
 
 
-def open_external_url(
-    url: str,
-    *,
-    open_url_fn: Callable[[str], Any] | None = None,
-) -> bool:
-    """Validate an HTTP(S) URL and open it via ``open_url_fn`` or ``webbrowser.open``."""
-    from fast_agent.mcp.oauth_callback_parse import parse_safe_http_url
-
-    info = parse_safe_http_url(url)
-    if info is None:
-        return False
-    if open_url_fn is not None:
-        try:
-            return bool(open_url_fn(info.url))
-        except Exception:
-            return False
-    import webbrowser
-
-    try:
-        return bool(webbrowser.open(info.url))
-    except Exception:
-        return False
-
-
 def copy_text_value(
     text: str,
     *,
@@ -489,14 +465,12 @@ class LiveHostServices:
         is_stopping: Callable[[], bool],
         notify_toast: Callable[[str], None],
         on_draft_state_changed: Callable[[], None],
-        open_url_fn: Callable[[str], Any] | None = None,
         copy_fn: Callable[[str], Any] | None = None,
         allow_sync_attachment_fallback: bool = False,
         settings: Settings | None = None,
     ) -> None:
         self.store = store
         self.completion_adapter = completion_adapter
-        self.open_url_fn = open_url_fn
         self.copy_fn = copy_fn
         self._settings = settings
         self.missing_files = MissingFileRefTracker(
@@ -515,9 +489,6 @@ class LiveHostServices:
             allow_sync_fallback=allow_sync_attachment_fallback,
         )
         self.completion_warmup = CompletionWarmupTracker(completion_adapter)
-
-    def open_external_url(self, url: str) -> bool:
-        return open_external_url(url, open_url_fn=self.open_url_fn)
 
     async def pick_model(
         self,
@@ -578,6 +549,5 @@ __all__ = [
     "flush_expired_chord",
     "invoke_editor_callable",
     "normalize_editor_outcome",
-    "open_external_url",
     "text_cache_key",
 ]

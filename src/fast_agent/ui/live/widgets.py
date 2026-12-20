@@ -23,6 +23,7 @@ from fast_agent.integrations.hc_children import (
     is_hc_message,
     unwrap_hc_message,
 )
+from fast_agent.ui.live.chrome import ChromeStatic, DetailStatic
 from fast_agent.ui.live.command_io import (
     LIVE_EXTRA_COMMANDS,
     draft_token_style_slot,
@@ -233,20 +234,6 @@ def _widget_ready(widget: Widget, required_selector: str) -> bool:
     return bool(widget.query(required_selector))
 
 
-def _maybe_open_clicked_link(widget: Widget, event: events.Click) -> bool:
-    """Open external/local ``http(s)://`` or ``file://`` links on click when no drag selection is active."""
-    link = getattr(event.style, "link", None)
-    if not isinstance(link, str) or not link.startswith(("http://", "https://", "file://")):
-        return False
-    with suppress(Exception):
-        if getattr(widget.screen, "selections", None):
-            return False
-    with suppress(Exception):
-        widget.app.open_url(link)
-        return True
-    return False
-
-
 def _fmt_duration(seconds: float | None, *, omit_tiny: bool = False) -> str:
     if seconds is None:
         return ""
@@ -268,32 +255,6 @@ class CopyArtifactRequested(Message):
     def __init__(self, artifact: CopyArtifact) -> None:
         super().__init__()
         self.artifact = artifact
-
-
-class ChromeStatic(Static):
-    """Non-selectable structural chrome (headers, chips, footers, receipts, hints)."""
-
-    ALLOW_SELECT = False
-
-    DEFAULT_CSS = """
-    ChromeStatic {
-        width: 100%;
-        height: auto;
-        padding: 0;
-        margin: 0;
-        background: ansi_default;
-        text-wrap: nowrap;
-        text-overflow: ellipsis;
-    }
-    ChromeStatic.multiline-chrome {
-        text-wrap: wrap;
-        text-overflow: fold;
-    }
-    """
-
-    def on_click(self, event: events.Click) -> None:
-        if _maybe_open_clicked_link(self, event):
-            event.stop()
 
 
 def _apply_hover_state(
@@ -521,10 +482,6 @@ class PayloadStatic(Static):
         background: ansi_default;
     }
     """
-
-    def on_click(self, event: events.Click) -> None:
-        if _maybe_open_clicked_link(self, event):
-            event.stop()
 
 
 _USER_BLOCKQUOTE_RE = re.compile(r"^\s*(>+)\s?(.*)$")
@@ -4236,7 +4193,7 @@ class InspectorPanel(Widget):
     def compose(self) -> ComposeResult:
         yield ChromeStatic("", id="inspector-tabs", classes="inspector-tabs")
         with VerticalScroll(id="inspector-scroll", can_focus=False):
-            yield ChromeStatic("", id="inspector-body")
+            yield DetailStatic("", id="inspector-body")
         yield ChromeStatic("", id="inspector-footer", classes="inspector-footer")
 
     def on_resize(self, _event: events.Resize) -> None:
@@ -4287,7 +4244,7 @@ class InspectorPanel(Widget):
             glyphs=resolve_glyph_set(),
         )
         self.query_one("#inspector-tabs", ChromeStatic).update(tabs)
-        self.query_one("#inspector-body", ChromeStatic).update(Text("\n").join(body))
+        self.query_one("#inspector-body", DetailStatic).update_detail(Text("\n").join(body))
         self.query_one("#inspector-footer", ChromeStatic).update(self._render_footer())
 
     def _selected_turn(self) -> TurnRecord | None:
@@ -4867,11 +4824,14 @@ class LiveComposer(Widget):
         self._last_prompt_key = (prompt_t.plain, str(prompt_t.style))
         with Horizontal(classes="composer-row"):
             yield ChromeStatic(prompt_t, id="composer-prompt", classes="composer-prompt")
-            yield _ComposerTextArea(
+            editor = _ComposerTextArea(
                 soft_wrap=True,
                 show_line_numbers=False,
                 id="composer-input",
             )
+            # A steady cursor keeps a ready terminal silent until input arrives.
+            editor.cursor_blink = False
+            yield editor
 
     def _refresh_top_rule(self) -> None:
         rule_t = self._render_top_rule()

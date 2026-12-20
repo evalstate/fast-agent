@@ -523,7 +523,6 @@ class StreamSession:
         editor_fn: Callable[[str], str] | None = None,
         enable_clipboard_image_paste: bool = True,
         copy_fn: Callable[[str], bool] | None = None,
-        open_url_fn: Callable[[str], object] | None = None,
         plugin_keymap: PluginKeymap | None = None,
         on_plugin_shortcut: Callable[[PluginKeyBinding], Awaitable[None]] | None = None,
         prompt_mark_fn: Callable[[str], None] | None = None,
@@ -595,7 +594,6 @@ class StreamSession:
         self._editor_fn = editor_fn
         self._enable_clipboard_image_paste = enable_clipboard_image_paste
         self._copy_fn = copy_fn
-        self._open_url_fn = open_url_fn
         self._plugin_keymap: PluginKeymap | None = plugin_keymap
         self._chord_matcher: ChordMatcher | None = (
             ChordMatcher(plugin_keymap) if (plugin_keymap and plugin_keymap.bindings) else None
@@ -642,7 +640,6 @@ class StreamSession:
             is_stopping=lambda: self._stopping,
             notify_toast=self._flash_toast,
             on_draft_state_changed=lambda: self._redraw(),
-            open_url_fn=open_url_fn,
             copy_fn=copy_fn,
             settings=settings,
         )
@@ -1678,9 +1675,6 @@ class StreamSession:
     # Unified Sheet & Elicitation API
     # ------------------------------------------------------------------
 
-    def open_external_url(self, url: str) -> bool:
-        return self._host_services.open_external_url(url)
-
     def copy_text(self, text: str) -> bool:
         return self._host_services.copy_text(text)
 
@@ -1749,7 +1743,6 @@ class StreamSession:
         try:
             sheet = ElicitationInteractiveSheet(
                 request,
-                open_url_fn=self.open_external_url,
                 copy_fn=self.copy_text,
                 edit_fn=self.edit_text_externally,
             )

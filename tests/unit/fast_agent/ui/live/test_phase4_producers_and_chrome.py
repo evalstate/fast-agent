@@ -452,8 +452,13 @@ async def test_web_sources_fold_independently_and_keep_links(
         assert "collapse" in header.render_line(0).text
         assert "[1] Source 1" in body.render_line(0).text
         assert "https://example.com/52" in body.render_line(52).text
-        await pilot.click(body, offset=(20, 0))
-        assert opened == ["https://example.com/0"]
+        # The terminal owns link activation. The link remains styled at the
+        # click target, and clicking the selectable body does not fold the card.
+        assert app.screen.get_style_at(body.region.x + 20, body.region.y).link == (
+            "https://example.com/0"
+        )
+        assert await pilot.click(body, offset=(20, 0))
+        assert opened == []
         assert body.display
         await pilot.click(header)
         assert not body.display

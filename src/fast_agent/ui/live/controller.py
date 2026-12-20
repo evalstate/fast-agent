@@ -104,7 +104,6 @@ class LiveFrontendView(Protocol):
         on_receipt: Callable[[str], None] | None = None,
         kind: Literal["user", "blocking"] = "user",
     ) -> Any: ...
-    def open_external_url(self, url: str) -> bool: ...
     def copy_text(self, text: str) -> bool: ...
     async def edit_text_externally(
         self,
@@ -746,7 +745,6 @@ class LiveSessionController:
             try:
                 sheet = OAuthCallbackSheet(
                     request,
-                    open_url_fn=view.open_external_url,
                     copy_fn=view.copy_text,
                 )
                 result = await view.run_sheet(sheet, kind="blocking")

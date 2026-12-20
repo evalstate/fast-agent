@@ -67,6 +67,7 @@ class SheetDetail:
     meta: str = ""
     scroll: int = 0
     keep_at_narrow: bool = False
+    selectable: bool = True  # Disable for sensitive content such as authorization prompts.
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +101,7 @@ class SheetFrame:
     compact_controls: bool = False  # Full-row targets and tappable navigation / action bars
     compact_actions: Sequence[SheetHint] = ()
     enter_inspects: bool = False  # Enter opens the inspector instead of applying a change.
+    link_line: Text | None = None  # Terminal hyperlink; unlike a preview, keep on compact screens.
     preview_selectable: bool = True
     query_caret: int | None = None
 

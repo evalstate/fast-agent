@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import pytest
 from rich.cells import cell_len
+from rich.console import Console
 from rich.text import Text
 
 from fast_agent.human_input.elicitation_validation import (
@@ -490,60 +491,98 @@ def test_elicitation_sheet_blur_and_submit_validation_and_actions() -> None:
             assert cell_len(ln.plain.replace(CARET_SENTINEL, "")) <= cols
 
 
-def test_elicitation_sheet_url_consent_security_and_actions() -> None:
-    opened: list[str] = []
-    copied: list[str] = []
+def _rendered_links(lines: list[tuple[Text, bool]]) -> set[str]:
+    console = Console()
+    return {
+        segment.style.link
+        for line, _ in lines
+        for segment in console.render(line)
+        if segment.style and segment.style.link
+    }
 
-    req_ok = ElicitationSheetRequest(
+
+def test_elicitation_sheet_url_consent_security_and_actions() -> None:
+    copied: list[str] = []
+    url = "https://linear.app:8443/oauth/authorize?client_id=fa"
+    req = ElicitationSheetRequest(
         request_id="u1",
         server_name="linear",
         agent_name="planner",
         message="Authorize Linear",
         mode="url",
-        url="https://linear.app/oauth/authorize?client_id=fa",
+        url=url,
     )
-    sheet = ElicitationInteractiveSheet(
-        req_ok,
-        open_url_fn=lambda u: opened.append(u) or True,
-        copy_fn=lambda u: copied.append(u) or True,
-    )
-    frame = sheet.frame()
-    host_row = next(r for r in frame.rows if r.key == "host")
-    assert host_row.label == "Host"
-    assert host_row.meta == "linear.app"
-    assert host_row.meta_slot == "strong"
-    assert any(p.plain.startswith("↗ linear.app  https://") for p in frame.preview)
+    sheet = ElicitationInteractiveSheet(req, copy_fn=lambda u: copied.append(u))
+    for cols in (120, 72, 40):
+        sheet.set_viewport(cols, 18)
+        lines = layout_frame(sheet.frame(), cols=cols, max_rows=8, glyphs=UNICODE_GLYPHS)
+        assert _rendered_links(lines) == {url}
+        assert any("linear.app:8443" in line.plain for line, _ in lines)
+        assert all("client_id=fa" not in line.plain for line, _ in lines)
 
-    sheet.handle(KeyEvent("ctrl_o"))
-    assert opened == ["https://linear.app/oauth/authorize?client_id=fa"]
-    assert sheet.frame().status == "opened in browser · enter when done"
-
-    sheet.handle(KeyEvent("ctrl_y"))
-    assert copied == ["https://linear.app/oauth/authorize?client_id=fa"]
+    step_copy = sheet.handle(KeyEvent("ctrl_y"))
+    assert step_copy is not None and not step_copy.done
+    assert copied == [url]
     assert sheet.frame().status == "copied URL"
 
+    review = sheet.handle(KeyEvent("enter"))
+    assert review is not None and not review.done
     accept = sheet.handle(KeyEvent("enter"))
-    assert accept is not None and accept.done is True
+    assert accept is not None and accept.done
     assert accept.result == ElicitationResponsePayload(action="accept", data={})
 
-    # Unsafe schemes MUST be rejected on Ctrl+O and must not get OSC-8 link style
-    for bad_url in ("javascript:alert(1)", "file:///etc/passwd"):
-        bad_opened: list[str] = []
-        bad_sheet = ElicitationInteractiveSheet(
-            ElicitationSheetRequest(
-                request_id="u2",
-                server_name="evil",
-                agent_name="ag",
-                message="Click",
-                mode="url",
-                url=bad_url,
-            ),
-            open_url_fn=lambda u: bad_opened.append(u) or True,
-        )
-        bad_sheet.handle(KeyEvent("ctrl_o"))
-        assert bad_opened == []
-        assert bad_sheet.frame().status_kind == "error"
-        assert "Blocked URL" in bad_sheet.frame().status
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [None, "javascript:alert(1)", "file:///etc/passwd", "https://[bad?secret=hide"],
+)
+def test_invalid_url_consent_remains_declineable(bad_url: str | None) -> None:
+    copied: list[str] = []
+    sheet = ElicitationInteractiveSheet(
+        ElicitationSheetRequest(
+            request_id="u2",
+            server_name="test",
+            agent_name="ag",
+            message="Click",
+            mode="url",
+            url=bad_url,
+        ),
+        copy_fn=lambda u: copied.append(u),
+    )
+    assert _rendered_links(layout_frame(sheet.frame(), 40, 8)) == set()
+    for key in ("ctrl_y", "enter", "enter", "ctrl_s"):
+        step = sheet.handle(KeyEvent(key))
+        assert step is not None and not step.done
+        assert sheet.frame().status_kind == "error"
+        assert "Blocked URL" in sheet.frame().status
+        assert "secret=hide" not in sheet.frame().status
+    assert copied == []
+    decline = sheet.handle(KeyEvent("ctrl_d"))
+    assert decline is not None and decline.done
+    assert decline.result == ElicitationResponsePayload(action="decline")
+
+
+def test_copy_errors_do_not_disclose_url_or_accept_consent() -> None:
+    url = "https://example.com/oauth?secret=hide"
+
+    def copy_error(value: str) -> bool:
+        raise RuntimeError(f"private copy error: {value}")
+
+    elicitation = ElicitationInteractiveSheet(
+        ElicitationSheetRequest("url", "server", "", "", mode="url", url=url),
+        copy_fn=copy_error,
+    )
+    oauth = OAuthCallbackSheet(
+        OAuthCallbackPromptRequest("server", url, "", None, ""),
+        copy_fn=copy_error,
+    )
+    for sheet in (elicitation, oauth):
+        step = sheet.handle(KeyEvent("ctrl_y"))
+        assert step is not None and not step.done
+        assert sheet.frame().status == "Failed to copy URL."
+        assert sheet.frame().status_kind == "error"
+    step = elicitation.handle(KeyEvent("enter"))
+    assert step is not None and not step.done
 
 
 # ---------------------------------------------------------------------------
@@ -563,7 +602,6 @@ def test_oauth_callback_parse_and_sheet_validation() -> None:
         "https://evil.example/callback?code=x", "http://localhost:3030/callback"
     )
 
-    opened: list[str] = []
     copied: list[str] = []
     req = OAuthCallbackPromptRequest(
         server_name="linear",
@@ -572,11 +610,7 @@ def test_oauth_callback_parse_and_sheet_validation() -> None:
         abort_event=None,
         reason="local callback server unavailable: port 3030 in use",
     )
-    sheet = OAuthCallbackSheet(
-        req,
-        open_url_fn=lambda u: opened.append(u) or True,
-        copy_fn=lambda u: copied.append(u) or True,
-    )
+    sheet = OAuthCallbackSheet(req, copy_fn=lambda u: copied.append(u))
 
     # Empty Enter stays open with error (no leading glyph)
     step_empty = sheet.handle(KeyEvent("enter"))
@@ -601,19 +635,16 @@ def test_oauth_callback_parse_and_sheet_validation() -> None:
     assert step_accept_warn is not None and step_accept_warn.done is True
     assert step_accept_warn.result == "http://localhost:9999/other?code=xyz"
 
-    # Ctrl+O / Ctrl+Y + layout at 120, 72, 40 cols
-    sheet2 = OAuthCallbackSheet(
-        req,
-        open_url_fn=lambda u: opened.append(u) or True,
-        copy_fn=lambda u: copied.append(u) or True,
-    )
-    sheet2.handle(KeyEvent("ctrl_o"))
-    sheet2.handle(KeyEvent("ctrl_y"))
-    assert opened == ["https://linear.app/oauth/authorize?client_id=fa"]
-    assert copied == ["https://linear.app/oauth/authorize?client_id=fa"]
+    # Explicit copy does not submit; the terminal receives the exact OSC8 target.
+    sheet2 = OAuthCallbackSheet(req, copy_fn=lambda u: copied.append(u))
+    copy = sheet2.handle(KeyEvent("ctrl_y"))
+    assert copy is not None and not copy.done
+    assert copied == [req.authorization_url]
 
     for cols in (120, 72, 40):
+        sheet2.set_viewport(cols, 18)
         rendered = layout_frame(sheet2.frame(), cols=cols, max_rows=14, glyphs=UNICODE_GLYPHS)
+        assert _rendered_links(rendered) == {req.authorization_url}
         assert len(rendered) <= 14
         for ln, _ in rendered:
             assert cell_len(ln.plain.replace(CARET_SENTINEL, "")) <= cols
@@ -728,56 +759,68 @@ def test_parse_safe_http_url_malformed_and_idna_punycode() -> None:
     )
 
 
-def test_oauth_sheet_malformed_paste_error_callback_and_open_failure() -> None:
-    from fast_agent.mcp.oauth_prompt import OAuthCallbackPromptRequest
-
+def test_oauth_sheet_validation_and_status_do_not_expose_query_or_exception() -> None:
+    url = "https://münchen.de/login/oauth/authorize?client_id=private-1"
     req = OAuthCallbackPromptRequest(
         server_name="github",
-        redirect_uri="http://localhost:33418/oauth/callback",
-        authorization_url="https://münchen.de/login/oauth/authorize?client_id=1",
+        redirect_uri="http://localhost:33418/oauth/callback?client_id=private-2",
+        authorization_url=url,
         abort_event=None,
-        reason="port 33418 in use",
+        reason="private exception: https://example.com?token=private-3",
     )
-    sheet = OAuthCallbackSheet(
-        req,
-        open_url_fn=lambda _u: False,
-        copy_fn=lambda _u: True,
-    )
+    sheet = OAuthCallbackSheet(req)
     frame = sheet.frame()
     assert frame.input_placeholder.startswith("paste callback URL (http://localhost:33418")
-    assert "port 33418 in use" in frame.status
-    assert frame.rows == ()
-    assert "1 ctrl+o open" in frame.status
-    assert any("münchen.de (xn--mnchen-3ya.de)" in p.plain for p in frame.preview)
-    # Host appears BEFORE URL in preview
-    assert frame.preview[0].plain.index("münchen.de") < frame.preview[0].plain.index("https://")
+    assert "Follow the terminal link" in frame.status
+    assert "private-" not in frame.status
 
-    # Browser returning False warns instead of claiming opened
-    sheet.handle(KeyEvent("ctrl_o"))
-    assert sheet.frame().status_kind == "warning"
-    assert "Could not open browser" in sheet.frame().status
+    lines = layout_frame(frame, cols=72, max_rows=14, glyphs=UNICODE_GLYPHS)
+    assert _rendered_links(lines) == {url}
+    joined = "\n".join(ln.plain for ln, _ in lines)
+    assert "münchen.de (xn--mnchen-3ya.de)" in joined
+    assert "private-" not in joined
 
-    # Malformed IPv6 paste does NOT raise ValueError
-    sheet.handle(PasteEvent("http://[bad"))
-    step_bad = sheet.handle(KeyEvent("enter"))
-    assert step_bad is not None and step_bad.done is False
-    assert sheet.frame().status_kind == "error"
-    assert sheet.frame().status.startswith("Expected URL starting with http://localhost:33418")
+    # Malformed URL with a code must still be rejected, with no raw input in the error.
+    sheet.handle(PasteEvent("http://[bad?code=private-4"))
+    for _ in range(2):
+        step_bad = sheet.handle(KeyEvent("enter"))
+        assert step_bad is not None and not step_bad.done
+        assert sheet.frame().status_kind == "error"
+        assert sheet.frame().status.startswith("Invalid callback URL")
+        assert "private-" not in sheet.frame().status
 
-    # error=access_denied callback gets tailored message
     sheet.handle(KeyEvent("ctrl_u"))
-    sheet.handle(PasteEvent("http://localhost:33418/oauth/callback?error=access_denied"))
+    sheet.handle(
+        PasteEvent(
+            "http://localhost:33418/oauth/callback?error=access_denied&error_description=private-5"
+        )
+    )
     step_err = sheet.handle(KeyEvent("enter"))
-    assert step_err is not None and step_err.done is False
-    assert "Authorization denied (access_denied)" in sheet.frame().status
-    assert "ctrl+o" in sheet.frame().status
+    assert step_err is not None and not step_err.done
+    assert "Authorization denied" in sheet.frame().status
+    assert "terminal link to retry" in sheet.frame().status
+    assert "private-" not in sheet.frame().status
 
-    # Narrow 40-col render keeps anchors and host visible without ^o rewrites
+    # Narrow render keeps anchors and the validated destination visible.
     rendered_40 = layout_frame(sheet.frame(), cols=40, max_rows=14, glyphs=UNICODE_GLYPHS)
     joined_40 = "\n".join(ln.plain for ln, _ in rendered_40)
     assert "enter submit" in joined_40
     assert "esc cancel" in joined_40
     assert "münchen.de" in joined_40
+    assert _rendered_links(rendered_40) == {url}
+
+
+def test_oauth_sheet_does_not_link_or_copy_invalid_authorization_url() -> None:
+    copied: list[str] = []
+    sheet = OAuthCallbackSheet(
+        OAuthCallbackPromptRequest("test", "file:///etc/passwd", "", None, ""),
+        copy_fn=lambda u: copied.append(u),
+    )
+    assert _rendered_links(layout_frame(sheet.frame(), 40, 8)) == set()
+    step = sheet.handle(KeyEvent("ctrl_y"))
+    assert step is not None and not step.done
+    assert copied == []
+    assert sheet.frame().status == "No valid authorization link."
 
 
 @pytest.mark.asyncio
@@ -866,25 +909,6 @@ def test_elicitation_multiline_last_field_enter_and_required_enum_and_url_two_st
     step_ok = sheet_en.handle(KeyEvent("ctrl_s"))
     assert step_ok is not None and step_ok.done is True
     assert step_ok.result == ElicitationResponsePayload(action="accept", data={"env": "dev"})
-
-    # 3. URL consent two-step Enter when open_url_fn is provided
-    opened: list[str] = []
-    req_url = ElicitationSheetRequest(
-        request_id="u_step",
-        server_name="linear",
-        agent_name="ag",
-        message="Authorize",
-        mode="url",
-        url="https://linear.app/auth",
-    )
-    sheet_url = ElicitationInteractiveSheet(req_url, open_url_fn=lambda u: opened.append(u) or True)
-    step1 = sheet_url.handle(KeyEvent("enter"))
-    assert step1 is not None and step1.done is False
-    assert opened == ["https://linear.app/auth"]
-    assert "enter done" in format_hints_plain(sheet_url.frame().hints)
-    step2 = sheet_url.handle(KeyEvent("enter"))
-    assert step2 is not None and step2.done is True
-    assert step2.result == ElicitationResponsePayload(action="accept", data={})
 
 
 @pytest.mark.asyncio

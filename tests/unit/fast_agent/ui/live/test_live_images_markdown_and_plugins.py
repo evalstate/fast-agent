@@ -153,6 +153,20 @@ def test_local_image_caption_links_even_when_path_is_clipped(tmp_path: Path, mon
     assert f";{image.as_uri()}\x1b\\PNG" in ansi
 
 
+def test_transcript_publishes_local_artifacts_but_auth_links_are_http_only() -> None:
+    from fast_agent.mcp.oauth_callback_parse import parse_safe_http_url
+
+    uri = "file:///tmp/preview%20one.html"
+    rendered = _render_markdown_prose_text(f"[Preview]({uri})", cols=100, no_color=True)
+    monochrome = render_text_ansi16(rendered, no_color=True)
+    assert f";{uri}\x1b\\" in monochrome
+    assert "\x1b[" not in monochrome
+    assert parse_safe_http_url(uri) is None
+    assert parse_safe_http_url("https://ex ample.org/auth") is None
+    assert parse_safe_http_url("https://example.org/\nlogin") is None
+    assert parse_safe_http_url(r"https://example.org\@other.invalid/") is None
+
+
 @pytest.mark.asyncio
 async def test_markdown_links_images_and_formatting_render_in_stream_and_workbench() -> None:
     """Markdown links `[label](url)` and images `![alt](url)` must emit OSC-8 links, not raw syntax."""

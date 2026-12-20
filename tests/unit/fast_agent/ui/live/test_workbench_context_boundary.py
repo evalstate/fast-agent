@@ -334,7 +334,6 @@ async def test_live_frontend_view_contract_from_empty_context() -> None:
         store=store,
         default_agent="dev",
         editor_fn=fake_editor,
-        open_url_fn=lambda _url: True,
         copy_fn=lambda _txt: True,
     )
 
@@ -365,8 +364,6 @@ async def test_live_frontend_view_contract_from_empty_context() -> None:
                 app.toggle_inspector()
             elif name == "cancel_active_turn":
                 return app.cancel_active_turn()
-            elif name == "open_external_url":
-                return app.open_external_url("https://example.com")
             elif name == "copy_text":
                 return app.copy_text("copied")
             elif name == "set_plugin_keymap":

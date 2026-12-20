@@ -911,6 +911,25 @@ def _last_session() -> StartupSession:
 
 
 @pytest.mark.asyncio
+async def test_startup_resume_detail_copies_selected_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    copied: list[str] = []
+    monkeypatch.setattr(
+        "fast_agent.ui.live.startup_model_picker.copy_text_pure",
+        lambda text, **_: copied.append(text) is None,
+    )
+    app = StartupModelPickerApp(_astra_picker("astra"), load_session=_last_session)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.press("home", "up")
+        detail = app.picker.query_one(".wb-sheet-detail")
+        await pilot.mouse_down(detail, offset=(0, 0))
+        await pilot.hover(detail, offset=(11, 0))
+        await pilot.mouse_up(detail, offset=(11, 0))
+        await pilot.pause()
+        assert copied == ["Model picker"]
+
+
+@pytest.mark.asyncio
 async def test_startup_resume_sits_above_last_used_without_stealing_enter() -> None:
     controller = ModelPickerController(
         _make_snapshot(copilot_active=True),

@@ -712,6 +712,8 @@ class ToolCapabilitySheet(FilterListNavMixin):
             )
         actions: list[SheetHint] = []
         if cur is not None:
+            if cur.entry is not None:
+                actions.append(action_hint("ctrl+y", "copy definition"))
             if cur.group.kind == "plugin":
                 enabled = cur.group.plugin.enabled if cur.group.plugin is not None else True
                 actions.append(
@@ -884,6 +886,18 @@ class ToolCapabilitySheet(FilterListNavMixin):
         if handled:
             if mutated:
                 self._cursor = self._first_leaf_index(self._visible_rows())
+            return SheetStep()
+
+        if name == "ctrl_y":
+            from fast_agent.ui.live.clipboard import copy_text_with_fallback_file
+
+            cur = self._current_display_row(visible)
+            if cur is not None and cur.entry is not None:
+                ok, msg = copy_text_with_fallback_file(
+                    cur.entry.stub or cur.entry.name, label="tool definition"
+                )
+                self._status = msg
+                self._status_kind = "info" if ok or msg.startswith("saved to ") else "error"
             return SheetStep()
 
         if name == "ctrl_e":

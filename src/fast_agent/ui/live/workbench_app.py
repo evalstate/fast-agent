@@ -612,7 +612,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
         on_cycle_web_fetch: Callable[[], str | None] | None = None,
         completion_adapter: Any | None = None,
         editor_fn: Callable[..., Any] | None = None,
-        open_url_fn: Callable[[str], object] | None = None,
         copy_fn: Callable[[str], bool] | None = None,
         plugin_keymap: PluginKeymap | None = None,
         on_plugin_shortcut: Callable[[PluginKeyBinding], Awaitable[None]] | None = None,
@@ -667,7 +666,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
                 available_agents=self.available_agents,
             )
 
-        self._open_url_fn = open_url_fn
         self._copy_fn = copy_fn
         self._plugin_keymap: PluginKeymap | None = plugin_keymap
         self._chord_matcher: ChordMatcher | None = (
@@ -793,7 +791,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
             is_stopping=lambda: self._stopping,
             notify_toast=self.set_toast,
             on_draft_state_changed=self._refresh_header_and_phase,
-            open_url_fn=open_url_fn,
             copy_fn=copy_fn,
             allow_sync_attachment_fallback=True,
             settings=settings,
@@ -2430,11 +2427,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._cancel_pending_chord()
         self._chord_matcher = ChordMatcher(keymap) if keymap.bindings else None
 
-    def open_external_url(self, url: str) -> bool:
-        if not self._in_app_context() and self._app_context is not None:
-            return self._run_in_app_context(self.open_external_url, url)
-        return self._host_services.open_external_url(url)
-
     def copy_text(self, text: str) -> bool:
         if not self._in_app_context() and self._app_context is not None:
             return self._run_in_app_context(self.copy_text, text)
@@ -2525,7 +2517,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
         try:
             sheet = ElicitationInteractiveSheet(
                 request,
-                open_url_fn=self.open_external_url,
                 copy_fn=self.copy_text,
                 edit_fn=self.edit_text_externally,
             )

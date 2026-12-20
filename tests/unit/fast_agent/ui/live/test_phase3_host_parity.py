@@ -2,7 +2,7 @@
 
 Covers:
 1. Unified ElicitationInteractiveSheet (zero legacy widgets) — validation, multi_enum, multiline,
-   Ctrl+S submit, Ctrl+X disable_server, URL-mode Ctrl+O/Ctrl+Y sheet-first routing, blocking
+   Ctrl+S submit, Ctrl+X disable_server, URL-mode copy and explicit consent, blocking
    sheet stacking over user pickers, and LiveDisplay.show_url_elicitation leak fix.
 2. Live OAuthCallbackSheet E2E via `_capture_pasted_oauth_callback` + `use_live_oauth_callback_prompt`.
 3. Interactive ToolReviewSheet E2E via `PluginToolCallReviewContext.request_review` + session rules
@@ -108,7 +108,6 @@ def _multi_field_request() -> ElicitationSheetRequest:
 
 def _make_stream_controller_and_session(
     *,
-    open_url_fn: Any = None,
     copy_fn: Any = None,
     plugin_keymap: Any = None,
     on_plugin_shortcut: Any = None,
@@ -128,7 +127,6 @@ def _make_stream_controller_and_session(
         reducer=reducer,
         renderer=renderer,
         output_stream=buf,
-        open_url_fn=open_url_fn,
         copy_fn=copy_fn,
         plugin_keymap=plugin_keymap,
         on_plugin_shortcut=on_plugin_shortcut,
@@ -172,13 +170,14 @@ def test_legacy_elicitation_widgets_deleted_and_url_notice_no_leak() -> None:
 
 
 @pytest.mark.asyncio
-async def test_unified_elicitation_parity_stream_and_workbench() -> None:
-    """Multi-field validation, Ctrl+S submit, Ctrl+X disable_server, and URL Ctrl+O/Ctrl+Y in both hosts."""
+async def test_unified_elicitation_parity_stream_and_workbench(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-field validation, Ctrl+S submit, Ctrl+X disable_server, and URL copy and consent in both hosts."""
+    monkeypatch.setattr("webbrowser.open", lambda *_a, **_kw: pytest.fail("host browser launch"))
     # --- A. StreamSession ---
-    opened_stream: list[str] = []
     copied_stream: list[str] = []
     store_s, _red_s, _ctrl_s, session = _make_stream_controller_and_session(
-        open_url_fn=lambda u: opened_stream.append(u) or True,
         copy_fn=lambda t: copied_stream.append(t) or True,
     )
 
@@ -237,12 +236,15 @@ async def test_unified_elicitation_parity_stream_and_workbench() -> None:
     )
     url_task_s = asyncio.create_task(session.request_elicitation(url_req))
     await asyncio.sleep(0)
+    lines = session._build_active_sheet_lines()
+    assert lines and any(f";{url_req.url}\x1b\\" in line for line, _ in lines)
     await session.handle_event(KeyEvent("ctrl_o"))
     await session.handle_event(KeyEvent("ctrl_y"))
     await session.handle_event(KeyEvent("enter"))
+    assert not url_task_s.done()
+    await session.handle_event(KeyEvent("enter"))
     url_res_s = await asyncio.wait_for(url_task_s, timeout=2.0)
     assert url_res_s.action == "accept"
-    assert opened_stream == ["https://github.com/login/device"]
     assert copied_stream == ["https://github.com/login/device"]
     # Picker underneath is still alive!
     assert not picker_task.done()
@@ -250,14 +252,12 @@ async def test_unified_elicitation_parity_stream_and_workbench() -> None:
     assert await asyncio.wait_for(picker_task, timeout=2.0) == "alpha"
 
     # --- B. WorkbenchApp Pilot ---
-    opened_wb: list[str] = []
     copied_wb: list[str] = []
     store_wb = SessionActivityStore()
     app = WorkbenchApp(
         store=store_wb,
         default_agent="dev",
         allow_mode_switch=True,
-        open_url_fn=lambda u: opened_wb.append(u) or True,
         copy_fn=lambda t: copied_wb.append(t) or True,
     )
     async with app.run_test(size=(100, 30)) as pilot:
@@ -296,7 +296,7 @@ async def test_unified_elicitation_parity_stream_and_workbench() -> None:
         dis_wb = await asyncio.wait_for(task_dis_wb, timeout=2.0)
         assert dis_wb.action == "disable_server"
 
-        # URL-mode Ctrl+O opens browser (not mode-switch!) and Ctrl+Y copies URL
+        # The former open shortcut must not dismiss the prompt or switch modes.
         url_task_wb = asyncio.create_task(app.request_elicitation(url_req))
         await pilot.pause(0.05)
         await pilot.press("ctrl+o")
@@ -304,8 +304,9 @@ async def test_unified_elicitation_parity_stream_and_workbench() -> None:
         await pilot.press("ctrl+y")
         await pilot.pause(0.05)
         assert app.return_value is None
-        assert opened_wb == ["https://github.com/login/device"]
         assert copied_wb == ["https://github.com/login/device"]
+        await pilot.press("enter")
+        assert not url_task_wb.done()
         await pilot.press("enter")
         url_res_wb = await asyncio.wait_for(url_task_wb, timeout=2.0)
         assert url_res_wb.action == "accept"
@@ -796,10 +797,7 @@ async def test_real_sdk_url_elicitation_handler_routes_to_live_sheet() -> None:
     from fast_agent.human_input.elicitation_state import elicitation_state
     from fast_agent.mcp.elicitation_handlers import make_forms_elicitation_handler
 
-    opened: list[str] = []
-    _store, _reducer, controller, session = _make_stream_controller_and_session(
-        open_url_fn=lambda u: opened.append(u) or True,
-    )
+    _store, _reducer, controller, session = _make_stream_controller_and_session()
     server_name = "test-url-mcp-server"
     elicitation_state.disabled_servers.discard(server_name)
     handler = make_forms_elicitation_handler(
@@ -825,13 +823,14 @@ async def test_real_sdk_url_elicitation_handler_routes_to_live_sheet() -> None:
         assert isinstance(res1, ElicitResult)
         assert res1.action in ("cancel", "decline")
 
-        # 2. Accept via Enter (handles both 1-step open&accept and 2-step open->done)
+        # 2. Review then accept without opening or copying the URL.
         t2 = asyncio.create_task(handler(cast("Any", None), params))
         await asyncio.sleep(0)
         assert session._active_sheet is not None
         await session.handle_event(KeyEvent("enter"))
-        if not t2.done():
-            await session.handle_event(KeyEvent("enter"))
+        assert session._active_sheet is not None
+        assert not t2.done()
+        await session.handle_event(KeyEvent("enter"))
         res2 = await t2
         assert isinstance(res2, ElicitResult)
         assert res2.action == "accept"
