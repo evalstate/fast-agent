@@ -5,14 +5,20 @@ from google.genai import types
 from mcp import Tool
 from mcp_types import (
     BlobResourceContents,
+    CallToolRequest,
+    CallToolRequestParams,
     CallToolResult,
     EmbeddedResource,
     TextContent,
     TextResourceContents,
 )
 
+from fast_agent.config import GoogleSettings, Settings
+from fast_agent.context import Context
 from fast_agent.llm.provider.google.google_converter import GoogleConverter
+from fast_agent.llm.provider.google.llm_google_native import GoogleNativeLLM
 from fast_agent.types import (
+    LlmStopReason,
     PromptMessageExtended,
     RequestParams,
     audio_link,
@@ -541,6 +547,58 @@ def test_convert_multiple_function_results_into_single_content():
     assert part2.id == "id_2"
     assert isinstance(part2.response, dict)
     assert part2.response.get("result") == "Output 2"
+
+
+@pytest.mark.asyncio
+async def test_rebuilt_history_keeps_function_calls_before_their_responses() -> None:
+    """A reloaded transcript must replay each model function call before its response."""
+    llm = GoogleNativeLLM(
+        context=Context(config=Settings(google=GoogleSettings(api_key="test-key"))),
+        model="gemini-2.5-flash",
+    )
+    history = [
+        PromptMessageExtended(role="user", content=[TextContent(type="text", text="Weather?")]),
+        PromptMessageExtended(
+            role="assistant",
+            content=[TextContent(type="text", text="Checking.")],
+            tool_calls={
+                "call_paris": CallToolRequest(
+                    method="tools/call",
+                    params=CallToolRequestParams(name="weather", arguments={"city": "Paris"}),
+                ),
+                "call_rome": CallToolRequest(
+                    method="tools/call",
+                    params=CallToolRequestParams(name="weather", arguments={"city": "Rome"}),
+                ),
+            },
+            stop_reason=LlmStopReason.TOOL_USE,
+        ),
+        PromptMessageExtended(
+            role="user",
+            tool_results={
+                "call_paris": CallToolResult(content=[TextContent(type="text", text="sunny")]),
+                "call_rome": CallToolResult(content=[TextContent(type="text", text="rain")]),
+            },
+        ),
+    ]
+
+    contents = llm._convert_extended_messages_to_provider(history)
+
+    assert [content.role for content in contents] == ["user", "model", "user"]
+    model_parts = contents[1].parts
+    assert model_parts is not None
+    assert model_parts[0].text == "Checking."
+    calls = [part.function_call for part in model_parts[1:]]
+    assert [(call.id, call.name, call.args) for call in calls if call is not None] == [
+        ("call_paris", "weather", {"city": "Paris"}),
+        ("call_rome", "weather", {"city": "Rome"}),
+    ]
+    response_parts = contents[2].parts
+    assert response_parts is not None
+    assert [part.function_response.id for part in response_parts if part.function_response] == [
+        "call_paris",
+        "call_rome",
+    ]
 
 
 @pytest.mark.parametrize(

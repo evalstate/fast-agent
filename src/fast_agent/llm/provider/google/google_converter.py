@@ -55,6 +55,17 @@ class GoogleConverter:
                 for part_content in message.content
                 if (google_part := self._content_block_to_google_part(part_content)) is not None
             ]
+            if message.role == "assistant" and message.tool_calls:
+                parts.extend(
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            id=call_id,
+                            name=call.params.name,
+                            args=call.params.arguments or {},
+                        )
+                    )
+                    for call_id, call in message.tool_calls.items()
+                )
 
             if parts:
                 google_role = (
