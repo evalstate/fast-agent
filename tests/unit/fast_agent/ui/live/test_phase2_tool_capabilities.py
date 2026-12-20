@@ -349,16 +349,16 @@ async def test_live_tools_separate_signatures_and_calls_in_restored_history(tmp_
         _agent=lambda _name: SimpleNamespace(message_history=load_messages(path))
     )
 
-    for name, badge, detail_lines in (
-        ("search_tools", "Called ×1 · search", ("Called ×1 in retained history", "direct: search")),
+    for name, activity, detail_lines in (
+        ("search_tools", "×1", ("Called ×1 in retained history", "direct: search")),
         (
             "get_repo_file",
-            "Called ×2",
+            "×2  ○",
             ("Called ×2 in retained history", "Not in context: model lacks the signature"),
         ),
         (
             "repo_files_diff",
-            "In context",
+            "●",
             ("Called ×0 in retained history", "In context: model has the signature"),
         ),
     ):
@@ -367,12 +367,10 @@ async def test_live_tools_separate_signatures_and_calls_in_restored_history(tmp_
         sheet.handle(TextEvent(name))
         frame = sheet.frame()
         assert frame.rows[frame.cursor].label == name
-        assert frame.rows[frame.cursor].badge == badge
         assert frame.detail is not None
         assert set(detail_lines) <= {line.plain for line in frame.detail.lines}
         rows = layout_frame(frame, 96, max_rows=20, glyphs=resolve_glyph_set(), no_color=True)
         # At split-pane width the routing reason may clip, but the activity must fit.
-        activity = badge.partition(" · ")[0]
         assert any(name in line.plain and activity in line.plain for line, _ in rows)
 
 
@@ -383,13 +381,41 @@ def test_tool_activity_remains_visible_in_detail_when_row_badges_clip() -> None:
     model = build_tool_capability_model(listing, surface, discovered={"repo_files_diff"})
     sheet = ToolCapabilitySheet(model, initial_query="repo_files_diff")
     frame = sheet.frame()
-    assert frame.rows[frame.cursor].badge == "Discovered · In context · Called ×2"
 
     rows = layout_frame(frame, 96, max_rows=20, glyphs=resolve_glyph_set(), no_color=True)
     rendered = "\n".join(line.plain for line, _ in rows)
+    assert "×2  ●" in rendered
     assert "Discovered: search_tools returned the definition" in rendered
     assert "In context: model has the signature" in rendered
     assert "Called ×2 in retained history" in rendered
+
+
+def test_staging_is_independent_of_stub_visibility_and_state_filter() -> None:
+    sheet = ToolCapabilitySheet(_make_sample_model(draft=""))
+    assert [tab.label for tab in sheet.frame().tabs][:3] == ["all", "API", "upfront"]
+
+    def row_text(name: str) -> str:
+        lines = layout_frame(sheet.frame(), 120, max_rows=32, no_color=True)
+        return next(
+            line.plain.split("│")[0]
+            for line, _ in lines
+            if "│" in line.plain and name in line.plain.split("│")[0]
+        )
+
+    assert "●" in row_text("read_text")  # Upfront, not a discovery event.
+    sheet.handle(TextEvent("get_repo_file"))
+    assert "☐" in row_text("get_repo_file") and "○" in row_text("get_repo_file")
+    sheet.handle(KeyEvent("ctrl_space"))
+    assert "☑" in row_text("get_repo_file") and "○" in row_text("get_repo_file")
+    sheet.handle(KeyEvent("ctrl_f"))  # In context
+    assert not sheet.frame().rows
+    sheet.handle(KeyEvent("ctrl_f"))  # Not shown
+    assert "☑" in row_text("get_repo_file")
+    assert sheet.frame().query == "get_repo_file"
+    sheet.handle(KeyEvent("ctrl_f"))  # Called
+    assert not sheet.frame().rows
+    sheet.handle(KeyEvent("ctrl_f"))  # All
+    assert "☑" in row_text("get_repo_file")
 
 
 def test_tool_capabilities_module_is_toolkit_neutral() -> None:
@@ -981,16 +1007,21 @@ def test_changed_ptc_tool_shows_changed_badge_and_signature_in_live_sheet() -> N
         assert by_py["read_text"].changed is True
         assert by_py["list_repo_files"].changed is False
 
-    for name, expected_badge in (
-        ("get_repo_file", "changed · Called ×2"),
-        ("repo_files_diff", "changed"),
-        ("read_text", "changed"),
-    ):
+    for name in ("get_repo_file", "repo_files_diff", "read_text"):
         sheet = ToolCapabilitySheet(model_from_listing)
         sheet.handle(TextEvent(name))
         frame = sheet.frame()
         assert frame.rows[frame.cursor].label == name
-        assert frame.rows[frame.cursor].badge == expected_badge
+        assert frame.rows[frame.cursor].badge == "changed"
+        rendered = layout_frame(frame, 128, max_rows=20)
+        row = next(
+            line.plain.split("│")[0]
+            for line, _ in rendered
+            if "│" in line.plain and name in line.plain.split("│")[0]
+        )
+        assert "○" in row
+        if name == "get_repo_file":
+            assert "×2" in row
         assert frame.detail is not None
         detail_lines = {line.plain for line in frame.detail.lines}
         assert "Definition changed since it was shown to the model" in detail_lines

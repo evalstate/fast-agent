@@ -32,6 +32,9 @@ class SheetRow:
     trail: str = ""
     trail_slot: str = "muted"
     section: str = ""  # Optional non-selectable heading before this row.
+    square_mark: bool = False
+    # (text, style slot) pairs before the right-aligned trail.
+    trail_prefix: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

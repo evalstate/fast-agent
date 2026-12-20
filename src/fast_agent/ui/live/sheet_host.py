@@ -253,6 +253,14 @@ def _build_sheet_header_rule(
     return truncate_text_cells(line, max(1, cols), ellipsis=glyphs.ellipsis)
 
 
+def _row_mark(row: SheetRow, glyphs: GlyphSet) -> str:
+    if row.square_mark:
+        if glyphs.rail == "|":
+            return "[x]" if row.marked else "[ ]"
+        return "☑" if row.marked else "☐"
+    return glyphs.done_dot if row.marked else glyphs.idle
+
+
 def _row_prefix_width(row: SheetRow, *, glyphs: GlyphSet) -> int:
     """Measure a row's leading indent + glyph prefix width from column 0."""
     w = 2 * max(0, row.depth)
@@ -265,10 +273,8 @@ def _row_prefix_width(row: SheetRow, *, glyphs: GlyphSet) -> int:
         w += cell_len(f"{row.state_glyph} ")
     else:
         w += 2
-    if row.marked is True:
-        w += cell_len(f"{glyphs.done_dot} ")
-    elif row.marked is False:
-        w += cell_len(f"{glyphs.idle} ")
+    if row.marked is not None:
+        w += cell_len(_row_mark(row, glyphs)) + 1
     if row.state_glyph and not inline_leaf_state:
         w += cell_len(f"{row.state_glyph} ")
     return w
@@ -308,11 +314,9 @@ def _format_sheet_row(
         lead = f"{glyphs.menu_cursor} " if (selected and no_color) else "  "
         line.append(lead, style=cursor_s if selected else text_s)
 
-    if row.marked is True:
-        mark_s = cursor_s if selected else resolve_style("role.user_strong", no_color=no_color)
-        line.append(f"{glyphs.done_dot} ", style=mark_s)
-    elif row.marked is False:
-        line.append(f"{glyphs.idle} ", style=cursor_s if selected else muted_s)
+    if row.marked is not None:
+        mark_s = resolve_style("role.user_strong", no_color=no_color) if row.marked else muted_s
+        line.append(f"{_row_mark(row, glyphs)} ", style=cursor_s if selected else mark_s)
 
     if row.state_glyph and not inline_leaf_state:
         st_s = cursor_s if selected else resolve_style(row.state_slot, no_color=no_color)
@@ -332,11 +336,17 @@ def _format_sheet_row(
         line.append(f"{row.badge}  ", style=b_s)
 
     trail = row.trail
-    trail_w = cell_len(trail) if trail else 0
+    trail_w = cell_len(trail) + sum(cell_len(text) for text, _ in row.trail_prefix)
     show_trail = bool(trail) and content_cols >= trail_w + 6
     if show_trail and CARET_SENTINEL in row.meta and content_cols - trail_w < content_cols // 2 + 8:
         show_trail = False
-    if show_trail and cols < 48 and not selected and row.trail_slot == "muted":
+    if (
+        show_trail
+        and cols < 48
+        and not selected
+        and row.trail_slot == "muted"
+        and not row.trail_prefix
+    ):
         show_trail = False
     left_limit = (content_cols - trail_w - 2) if show_trail else content_cols
 
@@ -368,6 +378,10 @@ def _format_sheet_row(
         cur_w = cell_len(fitted.plain.replace(CARET_SENTINEL, ""))
         gap = max(2, content_cols - cur_w - trail_w)
         fitted.append(" " * gap, style=cursor_s if selected else "")
+        for text, slot in row.trail_prefix:
+            fitted.append(
+                text, style=cursor_s if selected else resolve_style(slot, no_color=no_color)
+            )
         trail_s = cursor_s if selected else resolve_style(row.trail_slot, no_color=no_color)
         fitted.append(trail, style=trail_s)
         final_w = cell_len(fitted.plain.replace(CARET_SENTINEL, ""))
