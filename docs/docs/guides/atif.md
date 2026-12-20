@@ -16,8 +16,8 @@ social:
 trajectories when recording ends. A trajectory groups the steps and tool
 actions of one agent. A single run can contain several trajectories.
 
-See [ATIF trace examples](atif-examples.md) for worked comparisons with
-v1.8, including file paging, image fitting, retries and compaction.
+[Download example recordings](#example-recordings) or
+[record a new run](#record-a-new-run).
 
 <a id="export-a-saved-session"></a>
 
@@ -48,6 +48,27 @@ an existing file.
 arguments, results and inline media. The [privacy filter](privacy_filter.md)
 for saved-session exports does not apply to live capture. Review the journal,
 the trajectory and any worker files separately before sharing them.
+
+## Example recordings
+
+The [ATIF examples bucket](https://huggingface.co/buckets/evalstate/atif-v2-demo) contains unmodified fast-agent output
+from offline tests. The inputs and provider responses are synthetic.
+The bucket README links each example to its files and includes the
+commands to inspect and reproduce them.
+
+| Example | Compare |
+| --- | --- |
+| [File paging](https://huggingface.co/buckets/evalstate/atif-v2-demo#1-tool-output-limits-and-file-paging) | The original tool result in v2 and the page saved in v1.8 from the same run. |
+| [Image fitting](https://huggingface.co/buckets/evalstate/atif-v2-demo#2-images-in-a-provider-request) | Staged attachments, capability filtering and the images prepared for each request. |
+| [Streaming retries](https://huggingface.co/buckets/evalstate/atif-v2-demo#3-streaming-failures-and-usage) | A failed attempt with reported usage and one with unknown usage. |
+| [Compaction](https://huggingface.co/buckets/evalstate/atif-v2-demo#4-context-compaction) | Summary calls with and without a committed context replacement. |
+| [Interrupted tools](https://huggingface.co/buckets/evalstate/atif-v2-demo#5-interrupted-tool-batches) | The same two calls on completion, Ctrl-C and `SIGKILL`. |
+| [Subagents](https://huggingface.co/buckets/evalstate/atif-v2-demo#6-in-process-subagents) and [Herdr](https://huggingface.co/buckets/evalstate/atif-v2-demo#7-herdr-workers) | In-process child trajectories and independent worker recordings. |
+| [Code Mode](https://huggingface.co/buckets/evalstate/atif-v2-demo#8-code-mode) and [MCP events](https://huggingface.co/buckets/evalstate/atif-v2-demo#9-mcp-events-tasks-and-sampling) | Nested dispatches, task resumption and event delivery. |
+
+```bash
+hf buckets sync hf://buckets/evalstate/atif-v2-demo ./atif-v2-demo
+```
 
 ## Inspect a trajectory
 
@@ -124,7 +145,8 @@ jq -r 'select(.type == "trajectory" and .trajectory.parent_reason == "subagent")
 1. Find the parent trajectory by `parent_trajectory_id`. Within it, locate
    the step whose `step.step_id` matches `parent_step_id`.
 2. Match `parent_action_id` to `step.actions[].action_id`. The action's
-   `output` records the tool result before [preview limits or hook edits](atif-examples.md#tool-output-limits-and-file-paging).
+   `output` records the tool result before
+   [preview limits or hook edits](#tool-output-and-model-input).
    The child's steps contain the delegated input, model calls and tool results.
 3. Check the child's `trajectory.status` separately. A failed spawn can
    produce a child trajectory even if the child made no model calls.
@@ -316,6 +338,14 @@ identifies changes at three stages:
 | `tool_result` | Text preview or file page, with byte counts. |
 | `capability` | Content removed because the model does not accept that input type. |
 | `provider` | Image fitting on instrumented routes. Match `response_id` to `step.metrics.response_id`. A retry after HTTP 413 has the same `request_id` but a new `response_id`. |
+
+For `stage: tool_result`, match `call_id` to the action's
+`extensions["ai.fast-agent"].provider_call_id` within that batch.
+`before_bytes` and `after_bytes` measure UTF-8 text, excluding attachments.
+The preview size includes any recovery notice. A `file_paging` preview
+keeps whole lines and identifies the next line to read. `text_truncation`
+keeps a head and tail. The byte counts alone cannot reconstruct the preview.
+A `tool_observation` can also record an edit by an `after_tool_call` hook.
 
 Provider decisions follow image occurrences in input order. `images_after`
 counts retained images. `wire_images` can be smaller when a stateful WebSocket

@@ -622,7 +622,7 @@ it builds each request; the conversation history is never changed:
 3. If the router still answers 413, fast-agent removes older images, aiming for
    half the previous request size. It retries once if the body is smaller, even
    when the text alone exceeds that target. See the
-   [ATIF retry example](../../guides/atif-examples.md#retry-after-http-413).
+   [ATIF retry example](https://huggingface.co/buckets/evalstate/atif-v2-demo#retry-after-http-413).
 
 This applies to the Hugging Face router only; requests to a custom `hf.base_url`
 endpoint are sent unchanged. You can also set `HF_MAX_REQUEST_BYTES` in the environment
