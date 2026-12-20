@@ -97,6 +97,10 @@ class HuggingFaceLLM(OpenAICompatibleLLM):
             # default during request shaping.
             self.set_reasoning_effort(None)
 
+    def clear(self, *, clear_prompts: bool = False) -> None:
+        super().clear(clear_prompts=clear_prompts)
+        self._image_fitter.reset_watermark()
+
     def set_reasoning_effort(self, setting: ReasoningEffortSetting | None) -> None:
         spec = self.reasoning_effort_spec
         if (
@@ -236,26 +240,39 @@ class HuggingFaceLLM(OpenAICompatibleLLM):
             return await super()._run_openai_completion_request(request)
         budget = self._image_budget()
         fitted, report = self._fit_request_images(request, budget)
+        self._record_image_fit(report, wire_format="chat_completions")
         try:
             return await super()._run_openai_completion_request(fitted)
         except APIStatusError as error:
             if error.status_code != 413 or not report.images:
                 raise
-            # The router's limit is on the body (~5 MB): shrink the image share and resend once.
+            # Shrink the body by dropping older images, without re-encoding survivors.
             sent = request_bytes(fitted.arguments)
-            retry_budget = replace(budget, max_request_bytes=sent // 2)
-            retry, retry_report = self._fit_request_images(fitted, retry_budget)
-            if not retry_report.changed:
+            retry_budget = ImageBudget(
+                max_dimension=None,
+                reencode_min_bytes=None,
+                max_request_bytes=sent // 2,
+                soft_request_limit=True,
+            )
+            retry_args, retry_report = self._image_fitter.fit(
+                fitted.arguments, retry_budget, update_watermark=False
+            )
+            if not retry_report.changed or retry_report.request_bytes_after >= sent:
                 raise
+            self._image_fitter.record_retry(retry_report)
+            retry = replace(fitted, arguments=retry_args)
             self.logger.warning(
-                "HuggingFace rejected the request as too large (413); resending with fewer "
-                "or smaller images",
+                "HuggingFace rejected the request as too large (413); resending with fewer images",
                 data={
                     "model": request.model_name,
                     "request_bytes": sent,
                     "retry_request_bytes": retry_report.request_bytes_after,
                     "omitted": retry_report.omitted,
                 },
+            )
+            self._record_provider_retry(error)
+            self._record_image_fit(
+                retry_report, wire_format="chat_completions", trigger="http_413", previous=report
             )
             return await super()._run_openai_completion_request(retry)
 

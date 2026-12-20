@@ -45,17 +45,20 @@ callers.
 
 ## Card Recording
 
-This recording shows the expected shape when a wildcard-bound server is fetched
-through a routable hostname. The JSON-RPC and HTTP+JSON interfaces use the
-request hostname in the served card.
+This recording starts a real fast-agent server on loopback with the offline
+`passthrough` model. It fetches the AgentCard and selects the name and advertised
+interfaces with `jq`: JSON-RPC and HTTP+JSON, both using protocol version `1.0`.
 
 <div
   class="fa-terminal-demo"
+  role="group"
+  aria-label="Local A2A server AgentCard with JSON-RPC and HTTP+JSON interfaces"
   data-fa-asciinema-cast="../../assets/a2a/a2a-server-card.cast"
-  data-fa-asciinema-cols="104"
-  data-fa-asciinema-rows="20"
+  data-fa-asciinema-cols="82"
+  data-fa-asciinema-rows="22"
   data-fa-asciinema-speed="1"
-  data-fa-asciinema-idle-time-limit="1"
+  data-fa-asciinema-idle-time-limit="2.5"
+  data-fa-asciinema-poster="npt:0:04.5"
   data-fa-asciinema-fit="width"
 >
   <div class="fa-terminal-theme-switch" aria-label="Terminal theme">

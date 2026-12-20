@@ -5,9 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import replace
+from io import StringIO
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+from rich.console import Console
 
 from fast_agent.commands.context import CommandContext, StaticAgentProvider
 from fast_agent.commands.handlers import discover as discover_handler
@@ -27,6 +30,7 @@ from fast_agent.discovery.models import (
     ProbeStartedEvent,
     SnapshotUpdatedEvent,
 )
+from fast_agent.ui.live import discovery_sheet
 from fast_agent.ui.live.discovery_sheet import (
     DiscoveryActionOutcome,
     DiscoveryActions,
@@ -34,7 +38,7 @@ from fast_agent.ui.live.discovery_sheet import (
     DiscoverySheet,
     DiscoverySheetResult,
 )
-from fast_agent.ui.live.sheet_host import KeyEvent, SheetHost, TextEvent, layout_frame
+from fast_agent.ui.live.sheet_host import KeyEvent, PasteEvent, SheetHost, TextEvent, layout_frame
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -154,7 +158,7 @@ async def test_sheet_opens_before_network_and_streams_without_cursor_jump() -> N
     sheet.set_redraw_callback(lambda: redraws.append(1))
 
     frame = sheet.frame()  # before any network byte
-    assert "example.com" in frame.title
+    assert frame.title == "discover · example.com"
     assert "section:mcp" in sheet.row_keys()  # fixed skeleton while probing
 
     effect = sheet.initial_effect()
@@ -243,7 +247,7 @@ async def test_registry_hit_matching_featured_item_is_merged() -> None:
     assert "hit:reg-other" in keys
     row = next(r for r in sheet.frame().rows if r.key == "item:pdf-skill")
     assert "also in registry" in row.trail
-    assert "example.com" in sheet.contacted_origins
+    assert sheet.contacted_origins == ("example.com",)
 
 
 # ---------------------------------------------------------------------------
@@ -941,23 +945,113 @@ def test_filtered_markdown_uses_local_match_language_and_distinct_metadata_parag
     assert "No local matches" in empty and "Nothing advertised" not in empty
 
 
-@pytest.mark.asyncio
-async def test_in_sheet_oauth_connect_open_copy_and_esc_cancel():
-    from fast_agent.ui.live.sheet_host import PasteEvent
+def _render_host(
+    host: SheetHost[DiscoverySheetResult | None], cols: int = 120, rows: int = 28
+) -> str:
+    stream = StringIO()
+    console = Console(file=stream, color_system="standard", force_terminal=True, width=cols)
+    for line, _ in layout_frame(host.frame(), cols, rows):
+        console.print(line, soft_wrap=True)
+    return stream.getvalue()
 
+
+@pytest.mark.parametrize(
+    ("resource", "destination"),
+    [
+        (
+            replace(MCP, metadata={"endpoint_url": f"{SITE}/api?name=x&version=2"}),
+            f"{SITE}/api?name=x&version=2",
+        ),
+        (DOC, DOC.artifact.url),
+        (_res("registry", "registry"), f"{SITE}/registry/search"),
+        (replace(MCP, metadata={"endpoint_url": "file:///etc/hosts"}), None),
+        (replace(MCP, metadata={"endpoint_url": "https://[broken"}), None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_resource_link_renders_and_copies_only_same_validated_destination(
+    resource, destination
+):
+    copies = []
+    sheet = DiscoverySheet(
+        target_url=SITE,
+        stream_site_fn=_stream_from([SnapshotUpdatedEvent("complete", _snap(resource))]),
+        copy_link_fn=lambda url: copies.append(url) is None,
+    )
+    host = SheetHost(sheet)
+    await asyncio.sleep(0)
+    if resource.kind == "registry":
+        registry_row = next(
+            i for i, row in enumerate(host.frame().rows) if row.key.startswith("search:")
+        )
+        host.handle_event(KeyEvent("focus_row", row_index=registry_row))
+    frame = host.frame()
+    assert any(h.key == "ctrl+y" for h in frame.hints) == (destination is not None)
+    assert all(h.key != "ctrl+o" for h in frame.hints)
+    rendered = _render_host(host)
+    host.handle_event(_key("ctrl_o"))
+    assert copies == []
+    host.handle_event(_key("ctrl_y"))
+    if destination is not None:
+        assert f";{destination}\x1b\\" in rendered
+        assert copies == [destination]
+    else:
+        assert "\x1b]8;" not in rendered
+        assert copies == []
+        assert "no valid HTTP(S) link" in host.frame().status
+
+
+@pytest.mark.asyncio
+async def test_narrow_resource_link_is_visible_and_has_no_copy_file_fallback(monkeypatch):
+    destination = f"{SITE}/doc?token=test-secret"
+    resource = replace(DOC, artifact=replace(DOC.artifact, url=destination))
+    clipboard_attempts: list[str] = []
+    fallback_files: list[str] = []
+
+    def clipboard(text: str) -> bool:
+        clipboard_attempts.append(text)
+        return False
+
+    def fallback(text: str, **_kwargs) -> tuple[bool, str]:
+        fallback_files.append(text)
+        return False, "saved to mock file"
+
+    monkeypatch.setattr(discovery_sheet, "copy_text_pure", clipboard)
+    monkeypatch.setattr(discovery_sheet, "copy_text_with_fallback_file", fallback)
+    sheet = DiscoverySheet(
+        target_url=SITE,
+        stream_site_fn=_stream_from([SnapshotUpdatedEvent("complete", _snap(resource))]),
+    )
+    host = SheetHost(sheet)
+    host.set_viewport(38, 18)
+    await asyncio.sleep(0)
+
+    assert any(h.key == "ctrl+y" for h in host.frame().compact_actions)
+    host.handle_event(_key("ctrl_y"))
+    assert clipboard_attempts == [destination]
+    assert fallback_files == []
+    assert "could not copy link" in host.frame().status
+    assert "test-secret" not in host.frame().status
+
+    assert f";{destination}\x1b\\" in _render_host(host, 38, 18)
+
+
+@pytest.mark.parametrize("copy_result", [True, False, RuntimeError("secret from copy failure")])
+@pytest.mark.asyncio
+async def test_in_sheet_oauth_narrow_link_copy_and_esc_cancel(monkeypatch, copy_result):
     gate = asyncio.Event()
     cancelled = False
-    opened_urls: list[str] = []
-    copied_items: list[tuple[str, str]] = []
-    auth_url = "https://mcp.cloudflare.com/authorize?response_type=code&state=xyz"
+    copied: list[str] = []
+    reader_copies: list[str] = []
+    fallback_files: list[str] = []
+    auth_url = "https://mcp.cloudflare.com/authorize?response_type=code&state=secret-state"
+    expected = "http://127.0.0.1:3030/callback"
 
-    async def connect_fn(res, edited_url, reporter):
+    async def connect_fn(_res, _edited_url, reporter):
         nonlocal cancelled
         reporter.on_oauth_url(auth_url)
-        reporter.on_callback_wait(
-            "http://127.0.0.1:3030/callback",
-            "Waiting for OAuth callback at http://127.0.0.1:3030/callback…",
-        )
+        reporter.on_callback_wait(expected)
+        reporter.on_status(f"raw provider error with {auth_url}")
         try:
             await gate.wait()
         except asyncio.CancelledError:
@@ -965,51 +1059,187 @@ async def test_in_sheet_oauth_connect_open_copy_and_esc_cancel():
             raise
         return DiscoveryActionOutcome(ok=True, name="cf-mcp", tool_count=5)
 
-    card_mcp = replace(
-        MCP,
-        first_party=False,
-        auth_hint="oauth",
-        metadata={"endpoint_url": "https://mcp.cloudflare.com/mcp"},
+    def copy_link(url: str) -> bool:
+        copied.append(url)
+        if isinstance(copy_result, Exception):
+            raise copy_result
+        return copy_result
+
+    monkeypatch.setattr(
+        discovery_sheet,
+        "copy_text_with_fallback_file",
+        lambda text, **_kw: (fallback_files.append(text), "saved to mock file"),
     )
     sheet = DiscoverySheet(
         target_url=SITE,
-        stream_site_fn=_stream_from([SnapshotUpdatedEvent("complete", _snap(card_mcp, SKILL))]),
+        stream_site_fn=_stream_from([SnapshotUpdatedEvent("complete", _snap(MCP, SKILL))]),
         connect_mcp_fn=connect_fn,
-        open_url_fn=lambda url: (opened_urls.append(url), True)[1],
-        copy_fn=lambda text, label: (copied_items.append((text, label)), (True, "copied link"))[1],
+        copy_fn=lambda text, _label: (reader_copies.append(text) is None, "saved to fake file"),
+        copy_link_fn=copy_link,
     )
     host = SheetHost(sheet)
-    host.set_viewport(120, 28)
-    await asyncio.sleep(0.02)
-
-    # Start OAuth connect with 'c'
+    host.set_viewport(38, 18)
+    await asyncio.sleep(0)
+    # Hide the ordinary details before connection; the auth link must still be accessible.
+    sheet.handle(_key("f1"))
     host.handle_event(TextEvent("c"))
-    await asyncio.sleep(0.02)
-    frame = sheet.frame()
-    assert "authorize" in frame.status.lower()
+    await asyncio.sleep(0)
+    frame = host.frame()
     assert frame.status_kind == "warning"
-    detail_plain = "\n".join(line.plain for line in (frame.detail.lines if frame.detail else ()))
-    assert "Authorize Hugging Face MCP in browser" in detail_plain
-    assert "mcp.cloudflare.com" in detail_plain
-    assert "https://mcp.cloudflare.com/mcp" in detail_plain
+    assert frame.detail is not None
+    assert not frame.detail.selectable
+    detail_plain = "\n".join(line.plain for line in frame.detail.lines)
+    assert "mcp.cloudflare.com · Authorize" in detail_plain
+    assert "paste the redirect URL" in detail_plain.replace("\n", " ")
+    assert "secret-state" not in frame.status + detail_plain
+    assert any(h.key == "ctrl+y" for h in frame.compact_actions)
+    assert all(h.key != "ctrl+o" for h in (*frame.hints, *frame.compact_actions))
+    assert f";{auth_url}\x1b\\" in _render_host(host, 38, 18)
 
-    # ctrl+o opens browser; ctrl+y copies full unbroken OAuth URL
     host.handle_event(_key("ctrl_o"))
-    assert opened_urls == [auth_url]
+    assert copied == []
     host.handle_event(_key("ctrl_y"))
-    assert copied_items == [(auth_url, "OAuth authorization URL")]
+    assert copied == [auth_url]
+    assert reader_copies == fallback_files == []
+    status = host.frame().status
+    if copy_result is True:
+        assert status == "copied link"
+    else:
+        assert "could not copy link" in status
+    assert "secret" not in status and "saved" not in status
 
-    # Invalid callback paste stays inside sheet with an error rather than mutating filter query
-    host.handle_event(PasteEvent("http://127.0.0.1:3030/callback?error=access_denied"))
-    assert "invalid OAuth callback URL" in sheet.frame().status
-    assert sheet.frame().query == ""
-
-    # Esc cancels only the pending connect and keeps the storefront sheet open
     host.handle_event(_key("escape"))
-    await asyncio.sleep(0.02)
-    assert cancelled is True
+    await asyncio.sleep(0)
+    assert cancelled
     assert not host.closed
-    assert "cancelled connection" in sheet.frame().status
+    assert "cancelled connection" in host.frame().status
+    assert f";{auth_url}" not in _render_host(host, 38, 18)
+
+
+@pytest.mark.asyncio
+async def test_discover_handler_oauth_paste_only_delivers_expected_callback(tmp_path, monkeypatch):
+    from fast_agent import discovery
+    from fast_agent.commands.handlers import mcp_runtime
+    from fast_agent.mcp import server_card
+
+    authorize_ready = asyncio.Event()
+    listener_ready = asyncio.Event()
+    callback_received = asyncio.Event()
+    finished = asyncio.Event()
+    auth_link = "https://login.example.org/authorize?state=secret-state"
+    expected = "http://127.0.0.1:3030/callback"
+    callback = "http://localhost:3030/callback?code=a%2Bb&state=secret-state"
+    delivered: list[tuple[str, str]] = []
+
+    async def fake_connect(*_args, on_progress, on_oauth_event, **_kwargs):
+        await on_progress("Preparing connection for test server")
+        await authorize_ready.wait()
+        await on_oauth_event(SimpleNamespace(event_type="authorization_url", url=auth_link))
+        await listener_ready.wait()
+        await on_oauth_event(
+            SimpleNamespace(
+                event_type="wait_start",
+                message=f"Waiting for OAuth callback at {expected} (startup timer paused)…",
+            )
+        )
+        await callback_received.wait()
+        await on_oauth_event(SimpleNamespace(event_type="callback_received"))
+        await on_oauth_event(SimpleNamespace(event_type="wait_end"))
+        await on_progress("sensitive progress after callback")
+        await finished.wait()
+        return discover_handler._error("sensitive provider error")
+
+    async def fake_policy(**_kwargs):
+        return object(), None
+
+    async def fake_stream(_url, **_kwargs):
+        yield SnapshotUpdatedEvent("complete", _snap(MCP))
+
+    def deliver(uri: str, query: str) -> bool:
+        delivered.append((uri, query))
+        if len(delivered) == 1:
+            raise OSError(f"could not deliver {query}")
+        return True
+
+    monkeypatch.setattr(discovery_sheet, "_deliver_loopback_callback", deliver)
+    monkeypatch.setattr(discovery, "build_discovery_policy", fake_policy)
+    monkeypatch.setattr(discovery, "inspect_site_stream", fake_stream)
+    monkeypatch.setattr(
+        server_card,
+        "resolve_direct_mcp_endpoint",
+        lambda *_args, **_kwargs: SimpleNamespace(server_name="test", settings=None, warnings=()),
+    )
+    monkeypatch.setattr(mcp_runtime, "handle_mcp_connect_settings", fake_connect)
+    io = _IO(sheet_host=True)
+    await discover_handler.handle_discover_command(
+        _ctx(tmp_path, io),
+        agent_name="main",
+        argument=f"{SITE} Hugging",
+        authority="human_interactive",
+        manager=SimpleNamespace(attach_mcp_server=lambda: None),
+    )
+    sheet = io.sheets[0]
+    assert isinstance(sheet, DiscoverySheet)
+    host = SheetHost(sheet)
+    await asyncio.sleep(0)
+    host.handle_event(TextEvent("c"))
+    # The first paste arrives before even an authorization URL has been announced.
+    host.handle_event(PasteEvent(callback))
+    assert "not ready" in host.frame().status
+    await asyncio.sleep(0)
+    assert "Preparing connection for test server" in host.frame().status
+    authorize_ready.set()
+    await asyncio.sleep(0)
+    host.handle_event(PasteEvent(callback))
+    assert "not ready" in host.frame().status
+    assert delivered == []
+    assert host.frame().query == "Hugging"
+
+    listener_ready.set()
+    await asyncio.sleep(0)
+    for invalid in (
+        "https://other.example.org/callback?code=secret-code",
+        "http://localhost:3031/callback?code=secret-code",
+        "http://localhost:3030/not-callback?code=secret-code",
+        "http://localhost:3030/callback;params?code=secret-code",
+        "http://localhost:3030/callback?error=denied&error_description=secret-code",
+        "http://localhost:3030/callback?state=secret-state",
+    ):
+        host.handle_event(PasteEvent(invalid))
+        frame = host.frame()
+        assert frame.status_kind == "error"
+        assert frame.query == "Hugging"
+        assert "secret" not in frame.status
+    assert delivered == []
+
+    host.handle_event(PasteEvent(callback))
+    host.handle_event(PasteEvent(callback))  # No duplicate while the first is in flight.
+    for _ in range(100):
+        await asyncio.sleep(0.001)
+        if "paste again" in host.frame().status:
+            break
+    assert "paste again" in host.frame().status
+    assert "secret" not in host.frame().status
+    expected_delivery = (expected, "code=a%2Bb&state=secret-state")
+    assert delivered == [expected_delivery]
+
+    host.handle_event(PasteEvent(callback + "\n"))
+    for _ in range(100):
+        await asyncio.sleep(0.001)
+        if "callback sent" in host.frame().status:
+            break
+    assert "callback sent" in host.frame().status
+    assert delivered == [expected_delivery, expected_delivery]
+    assert host.frame().query == "Hugging"
+    callback_received.set()
+    await asyncio.sleep(0)
+    assert "completing token exchange" in host.frame().status
+    assert f";{auth_link}" not in _render_host(host)
+    assert not any(h.key == "ctrl+y" for h in host.frame().hints)
+    finished.set()
+    await asyncio.sleep(0)
+    assert "failed to connect" in host.frame().status
+    assert "sensitive" not in host.frame().status
 
 
 @pytest.mark.asyncio

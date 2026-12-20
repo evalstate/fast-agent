@@ -286,7 +286,7 @@ def main() -> int:
     elif command == "cast-build":
         return assets_record(sys.argv[2:])
     elif command == "cast-check":
-        return assets(sys.argv[2:])
+        return assets(["check", *sys.argv[2:]])
     elif command == "serve":
         return serve()
     elif command == "build":

@@ -90,17 +90,50 @@ def test_a2a_input_required_cast_contains_ansi_escape_sequences() -> None:
     assert "\\u001b[" in asset.read_text(encoding="utf-8")
 
 
-def test_a2a_input_required_cast_uses_compact_rows() -> None:
-    asset = ROOT / "docs" / "docs" / "assets" / "a2a" / "a2a-client-input-required.cast"
-    first_line = asset.read_text(encoding="utf-8").splitlines()[0]
-    assert '"height": 18' in first_line
-
-
-def test_a2a_turn_continuation_cast_uses_terminal_colours() -> None:
-    asset = ROOT / "docs" / "docs" / "assets" / "a2a" / "a2a-client-input-required.cast"
-    output = "".join(
+def _cast_output(filename: str) -> str:
+    asset = ROOT / "docs" / "docs" / "assets" / "a2a" / filename
+    return "".join(
         event[2]
         for line in asset.read_text(encoding="utf-8").splitlines()[1:]
         if (event := json.loads(line))[1] == "o"
     )
+
+
+def test_a2a_turn_continuation_cast_shows_pending_then_completed_task() -> None:
+    output = _cast_output("a2a-client-input-required.cast")
+    plain = re.sub(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\(B)", "", output)
+    pending = plain.index("0 finished, 1 pending")
+    continuation = plain.index("input received: blue", pending)
+    completed = plain.index("1 finished, 0 pending", continuation)
+
+    pending_details = plain[pending:continuation]
+    completed_details = plain[completed:]
+    assert "TASK_STATE_INPUT_REQUIRED" in pending_details
+    assert "TASK_STATE_COMPLETED" in completed_details
+    context_pattern = r"context +([0-9a-f-]{36})"
+    pending_context = re.search(context_pattern, pending_details)
+    completed_context = re.search(context_pattern, completed_details)
+    assert pending_context is not None
+    assert completed_context is not None
+    assert pending_context[1] == completed_context[1]
+    assert re.search(r"task +[0-9a-f-]{36}", pending_details)
+    assert re.search(r"task +-", completed_details)
+
+
+def test_a2a_turn_continuation_cast_uses_terminal_colours() -> None:
+    output = _cast_output("a2a-client-input-required.cast")
     assert re.search(r"\x1b\[(?:[0-9;]*;)?3[0-7]m", output)
+
+
+def test_a2a_server_cast_shows_loopback_transports() -> None:
+    output = _cast_output("a2a-server-card.cast")
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", output)
+    card = json.loads(plain[plain.index("\r\n{") + 2 :])
+    interfaces = {
+        (interface["protocolBinding"], interface["protocolVersion"]): interface["url"]
+        for interface in card["supportedInterfaces"]
+    }
+    assert interfaces == {
+        ("JSONRPC", "1.0"): "http://127.0.0.1:41241/a2a/jsonrpc",
+        ("HTTP+JSON", "1.0"): "http://127.0.0.1:41241/a2a/rest",
+    }

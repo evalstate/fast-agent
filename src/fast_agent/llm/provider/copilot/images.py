@@ -218,8 +218,10 @@ class CopilotImageUploads:
         with Image.open(BytesIO(data)) as image:
             if max(image.size) <= 2000:
                 return data, mime
-            # Small animations pass through unchanged; resizing flattens to the
-            # first frame. Preserve JPEG compression; use PNG for other formats.
+            # Match the request fitter: never turn an animation into a single frame.
+            if getattr(image, "is_animated", False):
+                return data, mime
+            # Preserve JPEG compression; use PNG for other formats.
             format = "JPEG" if image.format == "JPEG" else "PNG"
             image.thumbnail((2000, 2000), Image.Resampling.LANCZOS)
             output = BytesIO()

@@ -15,6 +15,7 @@ from fast_agent.constants import (
     MAX_PROCESS_POLL_WAIT_SECONDS,
     MAX_TERMINAL_OUTPUT_BYTE_LIMIT,
 )
+from fast_agent.llm.model_aliases import ANTHROPIC_VERTEX_MODEL_IDS
 from fast_agent.llm.model_mime_support import (
     RESPONSES_AUDIO_MIME_TYPES,
     ResourceSource,
@@ -379,6 +380,10 @@ class ModelDatabase:
         "existing file, provide the exact current `old_string`. Do not serialize "
         "independent file-tool calls across turns when they can be issued together."
     )
+    PYTHON_SANDBOX_REMINDER = (
+        "When using `exec_sandbox`, write Python, not JavaScript: "
+        "use `r = await shell(...)`, not `const r = ...`."
+    )
 
     OPENAI_O_CLASS_REASONING = _effort_spec(["low", "medium", "high"], default="medium")
 
@@ -511,6 +516,10 @@ class ModelDatabase:
 
     # https://aistudio.google.com/docs/thinking
     GOOGLE_GEMINI_4_THINKING_LEVEL_SPEC = _effort_spec(["low", "medium", "high"], default="medium")
+
+    GOOGLE_GEMINI_HELIUM_THINKING_LEVEL_SPEC = _effort_spec(
+        ["minimal", "low", "medium", "high", "xhigh"], default="high"
+    )
 
     GOOGLE_GEMINI_4_HYDROGEN_THINKING_LEVEL_SPEC = _effort_spec(
         ["low", "medium", "high", "xhigh"], default="high"
@@ -955,7 +964,12 @@ class ModelDatabase:
         shell_tool_name="Shell",
         shell_edit_tool="write_text_file",
     )
-    DEEPSEEK_V4_FLASH = _model_variant(DEEPSEEK_V4_PRO, ptc_enabled=True)
+    # Flash defaults to PTC, where the direct writer/editor contract does not apply.
+    DEEPSEEK_V4_FLASH = _model_variant(
+        DEEPSEEK_V4_PRO,
+        ptc_enabled=True,
+        model_specific=PYTHON_SANDBOX_REMINDER,
+    )
     DEEPSEEK_V41_FLASH = _model_variant(DEEPSEEK_V4_FLASH, tokenizes=[*OPENAI_VISION, "image/gif"])
 
     # Shared by the HF V4.1 Flash checkpoints. Combined schema+tools
@@ -1035,6 +1049,10 @@ class ModelDatabase:
     # https://aistudio.google.com/docs/models/gemini-4-argon
     GEMINI_4_STANDARD = GEMINI_38_FLASH.model_copy(
         update={"reasoning_effort_spec": GOOGLE_GEMINI_4_THINKING_LEVEL_SPEC, "ptc_enabled": True}
+    )
+    # https://aistudio.google.com/docs/models/gemini-helium
+    GEMINI_HELIUM = GEMINI_4_STANDARD.model_copy(
+        update={"reasoning_effort_spec": GOOGLE_GEMINI_HELIUM_THINKING_LEVEL_SPEC}
     )
     GEMINI_4_HYDROGEN = GEMINI_4_STANDARD.model_copy(
         update={"reasoning_effort_spec": GOOGLE_GEMINI_4_HYDROGEN_THINKING_LEVEL_SPEC}
@@ -1122,6 +1140,19 @@ class ModelDatabase:
     # K3.1 keeps K3's API limits and reasoning contract; PTC is validated on both routes.
     KIMI_K31 = _model_variant(KIMI_K3, ptc_enabled=True)
     KIMI_K31_HF = _model_variant(KIMI_K3_HF, ptc_enabled=True)
+
+    # Glimmer 1.5 has a 1M context and defaults to xhigh. Do not inherit
+    # the original Glimmer's Together-specific streaming workaround.
+    MUSE_GLIMMER_15 = ModelParameters(
+        context_window=1_048_576,
+        max_output_tokens=131_072,  # Client budget, not a separate limit in the model card.
+        tokenizes=[*OPENAI_VISION, "video/mp4", "video/webm"],
+        json_mode=None,
+        reasoning="reasoning_content",
+        reasoning_effort_spec=_effort_spec(["low", "medium", "high", "xhigh"], default="xhigh"),
+        default_provider=Provider.HUGGINGFACE,
+        default_temperature=1.0,
+    )
 
     MUSE_GLIMMER_HF = ModelParameters(
         context_window=131_072,
@@ -1626,6 +1657,7 @@ class ModelDatabase:
         "amazon-fmr/ergo": AMAZON_ERGO_HF,
         # Google Gemini Models (vanilla aliases and versioned)
         "gemini-4-argon": GEMINI_4_STANDARD,
+        "gemini-helium": _with_fast(GEMINI_HELIUM),
         "gemini-4-hydrogen": _with_fast(GEMINI_4_HYDROGEN),
         "gemini-4-carbon": GEMINI_4_STANDARD,
         "gemini-4-neon": GEMINI_4_NEON,
@@ -1659,6 +1691,8 @@ class ModelDatabase:
         "moonshotai/kimi-k3": KIMI_K3_HF,
         "moonshotai/kimi-k3.1-pro": KIMI_K31_HF,
         "meta-models/muse-glimmer-30b": MUSE_GLIMMER_HF,
+        "meta-models/muse-glimmer-1.5-30b": MUSE_GLIMMER_15,
+        "meta-models/muse-glimmer-1.5-30b-nvfp4": MUSE_GLIMMER_15,
         "reflection/beam-1.0-501b-a23b": BEAM_1_HF,
         "thinkingmachines/inkling-2-small": INKLING_2_SMALL_HF,
         "thinkingmachines/inkling-2-mini": INKLING_2_SMALL_HF,
@@ -1801,6 +1835,13 @@ class ModelDatabase:
         ),
         (Provider.HUGGINGFACE, "qwen/qwen3.8-27b"): "Qwen/Qwen3.8-27B",
         (Provider.HUGGINGFACE, "qwen/qwen3.8-2.4t-a95b"): "Qwen/Qwen3.8-2.4T-A95B",
+        (
+            Provider.HUGGINGFACE,
+            "meta-models/muse-glimmer-1.5-30b",
+        ): "meta-models/Muse-Glimmer-1.5-30B",
+        (Provider.HUGGINGFACE, "meta-models/muse-glimmer-1.5-30b-nvfp4"): (
+            "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
+        ),
         (Provider.HUGGINGFACE, "qwen/qwen4-35b-a3b"): "Qwen/Qwen4-35B-A3B",
         (Provider.HUGGINGFACE, "qwen/qwen4-35b-a3b-fp8"): "Qwen/Qwen4-35B-A3B-FP8",
         (Provider.HUGGINGFACE, "thinkingmachines/inkling-2-mini"): (
@@ -1832,6 +1873,8 @@ class ModelDatabase:
             model_id = cls._model_name_without_explicit_prefix(cls._strip_model_query(model_spec))
             spec = get_copilot_model(model_id)
             return cls._PROVIDER_MODEL_OVERRIDES.get((Provider.COPILOT, spec.model_id))
+        if effective_provider == Provider.GOOGLE_VERTEX:
+            model = model.rsplit("publishers/google/models/", 1)[-1]
         normalized = cls.normalize_model_name(model)
         if normalized in cls.REMOVED_MODEL_NAMES:
             return None
@@ -2167,10 +2210,14 @@ class ModelDatabase:
         return params.response_service_tiers if params else None
 
     @classmethod
-    def get_google_service_tiers(cls, model: str) -> tuple[Literal["flex"], ...]:
-        """Get supported native Google service tiers for a model."""
-        params = cls.get_model_params(model)
-        return params.google_service_tiers if params else ()
+    def get_google_service_tiers(
+        cls, model: str, *, vertex: bool = False
+    ) -> tuple[Literal["flex"], ...]:
+        """Get native Google service tiers, using Vertex eligibility if requested."""
+        params = cls.get_model_params(model, provider=Provider.GOOGLE_VERTEX if vertex else None)
+        if params is None or (vertex and params.default_provider != Provider.GOOGLE_VERTEX):
+            return ()
+        return params.google_service_tiers
 
     @classmethod
     def supports_codex_responses_lite(cls, model: str, provider: Provider | None = None) -> bool:
@@ -2194,9 +2241,11 @@ class ModelDatabase:
         cls,
         model: str,
         service_tier: Literal["flex"],
+        *,
+        vertex: bool = False,
     ) -> bool:
         """Return native Google service-tier support for a model."""
-        return service_tier in cls.get_google_service_tiers(model)
+        return service_tier in cls.get_google_service_tiers(model, vertex=vertex)
 
     @classmethod
     def supports_response_transport(
@@ -2478,12 +2527,52 @@ ModelDatabase._PROVIDER_MODEL_OVERRIDES.update(
     {
         (Provider.ANTHROPIC_VERTEX, model_name): params.model_copy(
             update={
+                "default_provider": Provider.ANTHROPIC_VERTEX,
                 "tokenizes": ModelDatabase.ANTHROPIC_VERTEX_MULTIMODAL,
+                # Vertex supports basic search, not dynamic filtering or web fetch.
+                "anthropic_web_search_version": (
+                    ModelDatabase.ANTHROPIC_WEB_SEARCH_LEGACY
+                    if params.anthropic_web_search_version
+                    else None
+                ),
                 "anthropic_web_fetch_version": None,
+                "anthropic_required_betas": None,
             }
         )
         for model_name, params in ModelDatabase.MODELS.items()
         if params.default_provider == Provider.ANTHROPIC
+    }
+)
+for _name, _publisher_id in ANTHROPIC_VERTEX_MODEL_IDS.items():
+    if _publisher_id != _name:
+        ModelDatabase._PROVIDER_MODEL_OVERRIDES[Provider.ANTHROPIC_VERTEX, _publisher_id] = (
+            ModelDatabase._PROVIDER_MODEL_OVERRIDES[Provider.ANTHROPIC_VERTEX, _name]
+        )
+
+
+# Exact catalog IDs listed for the global Vertex endpoint; preview and GA IDs can differ.
+# https://docs.cloud.google.com/gemini/platform/models/consumption-options/paygo/flex
+_VERTEX_FLEX_MODELS = frozenset(
+    {
+        "gemini-3.8-flash",
+        "gemini-3.7-flash",
+        "gemini-3.5-flash",
+        "gemini-3.1-pro-preview",
+        "gemini-3-flash-preview",
+    }
+)
+
+# Vertex shares the native Gemini model capabilities, but Flex is route-specific.
+ModelDatabase._PROVIDER_MODEL_OVERRIDES.update(
+    {
+        (Provider.GOOGLE_VERTEX, model_name): params.model_copy(
+            update={
+                "default_provider": Provider.GOOGLE_VERTEX,
+                "google_service_tiers": ("flex",) if model_name in _VERTEX_FLEX_MODELS else (),
+            }
+        )
+        for model_name, params in ModelDatabase.MODELS.items()
+        if params.default_provider == Provider.GOOGLE
     }
 )
 
@@ -2517,13 +2606,8 @@ def _copilot_route_overrides(spec: CopilotModelSpec) -> dict[str, object]:
         # Inline audio works on Copilot Responses despite its absence from /models.
         overrides["tokenizes"] = ModelDatabase.OPENAI_GPT_63_ASTRA_RESPONSES.tokenizes
     if spec.wire_api == "chat_completions":
-        # Copilot /models, 2026-11-17: Gemini uses an OpenAI-compatible gateway,
-        # not native Google's thinking, grounding, service tiers or media APIs.
-        efforts: list[ReasoningEffortLevel] = ["low", "medium", "high"]
-        default_effort: ReasoningEffortLevel = "medium"
-        if spec.model_id in ("gemini-4-hydrogen", "gemini-4-neon"):
-            efforts.append("xhigh")
-            default_effort = "high"
+        # Copilot Gemini exposes the same effort levels and defaults as Google,
+        # but sends them as OpenAI reasoning_effort rather than thinkingConfig.
         # Auto-compact Copilot's Gemini routes at 300k input tokens (verified on TB4
         # Carbon/Neon; flat pricing across the 1M window) unless compact_at or
         # compaction.threshold overrides it.
@@ -2532,7 +2616,6 @@ def _copilot_route_overrides(spec: CopilotModelSpec) -> dict[str, object]:
             max_output_tokens=64_000 if spec.model_id == "gemini-4-carbon" else 65_536,
             compaction_trigger_tokens=300_000,
             reasoning="openai",
-            reasoning_effort_spec=_effort_spec(efforts, default=default_effort),
             google_service_tiers=(),
             google_search_supported=False,
             model_specific=None,

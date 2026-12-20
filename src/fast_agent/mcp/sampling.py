@@ -15,6 +15,7 @@ from mcp_types import (
     TextContent,
 )
 
+import fast_agent.trace as trace
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.llm_agent import LlmAgent
 from fast_agent.core.exceptions import ModelConfigError
@@ -273,17 +274,25 @@ async def sample(
         tools = params.tools
         has_tools = params.tools is not None or params.tool_choice is not None
 
-        # Call LLM with tools if provided
-        llm_response: PromptMessageExtended = await llm.generate(
-            conversation, request_params, tools=tools
-        )
+        # Modern input requests run inside the dispatching action. A legacy
+        # server-initiated RPC has no such link: its request ID is NOT a tool
+        # call ID. Let the runtime correlate only a still-active action.
+        with trace.child("sampling_agent", reason="other"):
+            trace.note("mcp.sampling")
+            # The server may replay the entire conversation on each round.
+            trace.input_message(conversation[-1])
 
-        # Log response (truncate for brevity)
-        response_text = llm_response.first_text()
-        log_text = response_text[:50] if response_text else "<no text>"
-        logger.info(f"Complete sampling request: {log_text}...")
+            # Call LLM with tools if provided
+            llm_response: PromptMessageExtended = await llm.generate(
+                conversation, request_params, tools=tools
+            )
 
-        return _sampling_response(llm_response, model=selection.model_name, has_tools=has_tools)
+            # Log response (truncate for brevity)
+            response_text = llm_response.first_text()
+            log_text = response_text[:50] if response_text else "<no text>"
+            logger.info(f"Complete sampling request: {log_text}...")
+
+            return _sampling_response(llm_response, model=selection.model_name, has_tools=has_tools)
     except Exception as e:
         logger.error(f"Error in sampling: {e!s}")
         return ErrorData(

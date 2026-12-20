@@ -128,32 +128,36 @@ def _read_user_herdr_instructions() -> str | None:
         return None
 
 
+def herdr_instructions(role: str) -> str:
+    """Render only the guidance for the tools available to this agent."""
+    if role == "off":
+        return ""
+    terminal_id = os.environ["HC_TERMINAL_ID"].strip()
+    if role == "worker":
+        return (
+            f'Your address is `{terminal_id}`. `<hc from="X">` is a peer message; '
+            "bare `<hc>` is a notice. Neither is the user. Read oldest first. "
+            "Report to the assigning parent via `herdr_send` when done or stuck, "
+            "then end your turn. Do not wait or delegate further."
+        )
+    guidance = read_internal_resource("internal://fast-agent/herdr").strip()
+    if extra := _read_user_herdr_instructions():
+        guidance += f"\n\n{extra}"
+    return guidance.replace("{{hcTerminalId}}", terminal_id)
+
+
 def refresh_execution_environment_context(
     context: MutableMapping[str, str],
     shell_environment: "ShellEnvironment | None",
 ) -> None:
     """Populate active execution-environment prompt placeholders."""
-    # Host hc identity does not establish access from a remote/client shell.
-    # Reset on every refresh so switching environments cannot retain guidance.
-    context["herdrInstructions"] = ""
     if shell_environment is None:
+        context.pop("executionEnvironmentKind", None)
         return
 
     from fast_agent.tools.environment_registry import environment_name
 
     info = shell_environment.runtime_info()
-    hc_terminal_id = os.environ.get("HC_TERMINAL_ID", "").strip()
-    if info.kind == "local" and hc_terminal_id and os.environ.get("HC_TERMINAL_SOCKET", "").strip():
-        base_herdr = (
-            read_internal_resource("internal://fast-agent/herdr")
-            .strip()
-            .replace("{{hcTerminalId}}", hc_terminal_id)
-        )
-        raw_user_herdr = _read_user_herdr_instructions()
-        user_herdr = (
-            raw_user_herdr.replace("{{hcTerminalId}}", hc_terminal_id) if raw_user_herdr else None
-        )
-        context["herdrInstructions"] = f"{base_herdr}\n\n{user_herdr}" if user_herdr else base_herdr
     resolved_name = info.environment_name or environment_name(shell_environment)
     environment_cwd = (
         shell_environment.cwd if isinstance(shell_environment, _EnvironmentCwdProvider) else None

@@ -149,6 +149,7 @@ if TYPE_CHECKING:
     from textual.binding import Binding
     from textual.widget import AwaitMount, Widget
 
+    from fast_agent.config import Settings
     from fast_agent.ui.live.styles import DisclosureLevel
     from fast_agent.ui.prompt.completion_adapter import CompletionAdapter
 
@@ -553,6 +554,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
             "toggle_multiline",
             "paste_clipboard_image",
             "open_model_picker",
+            "insert_model",
             "clear_attachments",
             "force_redraw",
             "clear_screen",
@@ -610,12 +612,12 @@ class WorkbenchApp(FullscreenApp[str | None]):
         on_cycle_web_fetch: Callable[[], str | None] | None = None,
         completion_adapter: Any | None = None,
         editor_fn: Callable[..., Any] | None = None,
-        open_url_fn: Callable[[str], object] | None = None,
         copy_fn: Callable[[str], bool] | None = None,
         plugin_keymap: PluginKeymap | None = None,
         on_plugin_shortcut: Callable[[PluginKeyBinding], Awaitable[None]] | None = None,
         connecting: bool = False,
         startup_status: str = "Connecting tools",
+        settings: Settings | None = None,
     ) -> None:
         super().__init__()
         self._app_context: contextvars.Context | None = None
@@ -664,7 +666,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
                 available_agents=self.available_agents,
             )
 
-        self._open_url_fn = open_url_fn
         self._copy_fn = copy_fn
         self._plugin_keymap: PluginKeymap | None = plugin_keymap
         self._chord_matcher: ChordMatcher | None = (
@@ -765,10 +766,14 @@ class WorkbenchApp(FullscreenApp[str | None]):
 
         from fast_agent.ui.prompt.completion_adapter import CompletionAdapter
 
+        if settings is None:
+            settings = get_settings()
         self.completion_adapter = (
             completion_adapter
             if completion_adapter is not None
             else CompletionAdapter(
+                settings=settings,
+                recent_models=lambda: self.store.recent_models,
                 agents=self.available_agents,
                 current_agent=self.current_agent,
                 agent_provider=self.prompt_provider,
@@ -786,9 +791,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
             is_stopping=lambda: self._stopping,
             notify_toast=self.set_toast,
             on_draft_state_changed=self._refresh_header_and_phase,
-            open_url_fn=open_url_fn,
             copy_fn=copy_fn,
             allow_sync_attachment_fallback=True,
+            settings=settings,
         )
         if hasattr(self.reducer, "add_file_touched_listener"):
             self.reducer.add_file_touched_listener(self._on_file_touched)
@@ -805,7 +810,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
             agent_name=self.current_agent,
         )
 
-        settings = get_settings()
         self.theme = "ansi-light" if settings.logger.code_theme == "ansi_light" else "ansi-dark"
 
     def compose(self) -> ComposeResult:
@@ -1325,6 +1329,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
             world.version,
             world.latest_version,
             world.update_command,
+            world.exec_cwd or world.cwd,
+            world.herdr_terminal_id,
+            self.multiline_mode,
             no_color,
             ascii_only,
         )
@@ -1332,11 +1339,14 @@ class WorkbenchApp(FullscreenApp[str | None]):
             return
 
         lines = render_startup_lines(
+            multiline=self.multiline_mode,
             cols=cols,
             max_rows=avail_rows,
             version=world.version,
             latest_version=world.latest_version,
             update_command=world.update_command,
+            cwd=world.exec_cwd or world.cwd,
+            herdr_terminal_id=world.herdr_terminal_id,
             no_color=no_color,
             ascii_only=ascii_only,
         )
@@ -2423,11 +2433,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._cancel_pending_chord()
         self._chord_matcher = ChordMatcher(keymap) if keymap.bindings else None
 
-    def open_external_url(self, url: str) -> bool:
-        if not self._in_app_context() and self._app_context is not None:
-            return self._run_in_app_context(self.open_external_url, url)
-        return self._host_services.open_external_url(url)
-
     def copy_text(self, text: str) -> bool:
         if not self._in_app_context() and self._app_context is not None:
             return self._run_in_app_context(self.copy_text, text)
@@ -2518,7 +2523,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
         try:
             sheet = ElicitationInteractiveSheet(
                 request,
-                open_url_fn=self.open_external_url,
                 copy_fn=self.copy_text,
                 edit_fn=self.edit_text_externally,
             )
@@ -2959,6 +2963,25 @@ class WorkbenchApp(FullscreenApp[str | None]):
             with suppress(NoMatches):
                 composer_history = self.query_one("#live-composer", LiveComposer).get_history()
         return collect_prompt_history(composer_history, self.store)
+
+    def action_insert_model(self) -> None:
+        if self._open_sheet() is not None:
+            return
+        self.run_worker(self._run_insert_model(), group="insert_model", exclusive=True)
+
+    async def _run_insert_model(self) -> None:
+        comp = self.query_one("#live-composer", LiveComposer)
+        comp.dismiss_completion_menu()
+        edit = await self._host_services.pick_model(
+            self.run_sheet,
+            lambda: comp.text[: comp.get_caret()],
+            activate_provider_fn=self.command_io.activate_model_provider,
+            is_turn_active=lambda: self.is_turn_active,
+        )
+        if edit and self._ui_mounted:
+            start, text = edit
+            comp.insert_token_at_cursor(text, replace_from=start)
+            comp.focus_input()
 
     def action_find_file(self) -> None:
         if self._open_sheet() is not None:
@@ -3467,7 +3490,8 @@ class WorkbenchApp(FullscreenApp[str | None]):
 
     def action_toggle_multiline(self) -> None:
         self.multiline_mode = not self.multiline_mode
-        mode_lbl = "multiline (Alt+Enter submits)" if self.multiline_mode else "normal"
+        self._sync_startup_screen()
+        mode_lbl = "multiline (Ctrl+J submits)" if self.multiline_mode else "normal"
         self.set_toast(f"input: {mode_lbl}")
         self._refresh_header_and_phase()
 
@@ -3787,6 +3811,17 @@ class WorkbenchApp(FullscreenApp[str | None]):
                         event.stop()
                         await self._replay_chord_events(step.buffered_events)
                         return
+            # The global Find file / Cycle agent bindings have priority over the editor.
+            if (
+                event.key in ("ctrl+p", "ctrl+g")
+                and isinstance(self.focused, _ComposerTextArea)
+                and self._w_composer is not None
+                and (address := self._w_composer.selected_herdr_address())
+            ):
+                event.prevent_default()
+                event.stop()
+                self._host_services.navigate_herdr(address, peek=event.key == "ctrl+p")
+                return
             if self._is_composer_typing_key(event):
                 self._last_composer_input_at = time.monotonic()
         if (

@@ -429,3 +429,15 @@ async def test_request_upload_deadline(monkeypatch, endpoint, in_flight, route):
         with Image.open(BytesIO(base64.b64decode(source["data"]))) as image:
             assert image.size == ((2000, 1000) if route == "messages" else original_size)
     assert payload == before
+
+
+def test_large_animation_is_not_flattened_during_attachment_upload():
+    stream = BytesIO()
+    Image.new("RGB", (2001, 4), "black").save(
+        stream,
+        format="GIF",
+        save_all=True,
+        append_images=[Image.new("RGB", (2001, 4), "white")],
+    )
+    data = stream.getvalue()
+    assert images.CopilotImageUploads._resize(data, "image/gif") == (data, "image/gif")

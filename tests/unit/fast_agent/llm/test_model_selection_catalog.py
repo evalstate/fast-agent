@@ -283,6 +283,23 @@ def test_configured_providers_reads_anthropic_vertex_env_only_setup(
     assert Provider.ANTHROPIC_VERTEX in providers
 
 
+def test_configured_providers_distinguishes_google_key_from_vertex_adc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "fast_agent.llm.provider.google.vertex_config.google_vertex_ready",
+        lambda _: (True, None),
+    )
+    config = {"google": {"api_key": "test-google-key"}}
+
+    assert {Provider.GOOGLE, Provider.GOOGLE_VERTEX} <= set(
+        ModelSelectionCatalog.configured_providers(config)
+    )
+    assert Provider.GOOGLE_VERTEX not in ModelSelectionCatalog.configured_providers(
+        config, defer_adc=True
+    )
+
+
 def test_configured_providers_reads_environment_keys() -> None:
     original = os.environ.get("OPENAI_API_KEY")
 
@@ -357,11 +374,44 @@ def test_google_catalog_exposes_curated_and_fast_models() -> None:
     assert ModelSelectionCatalog.list_all_models(Provider.GOOGLE)
 
 
-def test_google_picker_leads_with_the_gemini4_short_aliases() -> None:
+def test_anthropic_vertex_catalog_recommends_sonnet_first() -> None:
+    entries = ModelSelectionCatalog.list_current_entries(Provider.ANTHROPIC_VERTEX)
+
+    assert entries[0].alias == "anthropic-vertex.sonnet"
+    assert entries[0].display_label == "Claude Sonnet 5.5 · Vertex"
+    assert entries[0].model == "anthropic-vertex.claude-sonnet-5-5"
+    assert [entry.alias for entry in entries if entry.fast] == ["anthropic-vertex.haiku"]
+    for entry in entries:
+        resolved = ModelFactory.resolve_model_spec(entry.alias)
+        assert resolved.provider is Provider.ANTHROPIC_VERTEX
+        assert f"anthropic-vertex.{resolved.wire_model_name}" == entry.model
+
+
+def test_anthropic_vertex_catalog_lists_publisher_ids_not_direct_snapshots() -> None:
+    models = ModelSelectionCatalog.list_all_models(Provider.ANTHROPIC_VERTEX)
+    assert "anthropic-vertex.claude-haiku-4-5@20251001" in models
+    assert "anthropic-vertex.claude-haiku-4-5-20251001" not in models
+    for entry in ModelSelectionCatalog.list_current_entries(Provider.ANTHROPIC_VERTEX):
+        assert entry.model in models
+
+
+def test_vertex_default_is_neon_without_changing_developer_api() -> None:
+    first = ModelSelectionCatalog.list_entries(Provider.GOOGLE_VERTEX)[0]
+    assert first.alias == "google-vertex.neon"
+    assert first.model == "google-vertex.gemini-4-neon"
+    for alias in ("google-vertex.gemini", "google-vertex/gemini", first.alias):
+        resolved = ModelFactory.resolve_model_spec(alias)
+        assert resolved.provider is Provider.GOOGLE_VERTEX
+        assert resolved.wire_model_name == "gemini-4-neon"
+    assert ModelFactory.resolve_model_spec("gemini").wire_model_name == "gemini-helium"
+
+
+def test_google_picker_leads_with_the_gemini_short_aliases() -> None:
     entries = ModelSelectionCatalog.list_entries(Provider.GOOGLE)
     current_entries = [entry for entry in entries if entry.current]
 
-    assert [entry.alias for entry in current_entries[:4]] == ["carbon", "neon", "hydrogen", "argon"]
+    assert [entry.alias for entry in current_entries[:4]] == ["carbon", "neon", "helium", "argon"]
+    assert all(entry.alias != "hydrogen" for entry in entries)
     legacy_flash = next(entry for entry in entries if entry.alias == "gemini38flash")
     assert legacy_flash.model == "google.gemini-3.8-flash"
     assert "$0.75/M input" in (legacy_flash.description or "")

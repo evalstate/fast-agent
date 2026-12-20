@@ -48,6 +48,7 @@ from fast_agent.agents.tool_runner import ToolRunnerHooks
 from fast_agent.context import Context
 from fast_agent.core.instruction_refresh import (
     McpInstructionCapable,
+    RenderedInstructionProcessor,
     build_instruction,
     lists_server_tools,
     resolve_instruction_skill_manifests,
@@ -582,7 +583,7 @@ class ACPServerSessionRuntime:
             )
         except AttributeError:
             return None
-        return await build_instruction(
+        resolved = await build_instruction(
             template,
             aggregator=aggregator,
             tool_filters=tool_filters,
@@ -592,6 +593,9 @@ class ACPServerSessionRuntime:
             source=agent.name if isinstance(agent, AgentProtocol) else None,
             include_tool_names=lists_server_tools(agent),
         )
+        if isinstance(agent, RenderedInstructionProcessor):
+            resolved = agent.process_rendered_instruction(resolved)
+        return resolved
 
     async def replace_instance_for_session(
         self,

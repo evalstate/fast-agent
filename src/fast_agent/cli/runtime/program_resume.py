@@ -95,6 +95,17 @@ def _replay_args(raw_args: Sequence[str]) -> list[str] | None:
         ):
             return None
 
+        # A v2 bundle is exclusive to this run. A resumed process needs fresh paths.
+        if arg == "--atif2-tool-errors":
+            index += 1
+            continue
+        if arg in ("--atif2", "--atif2-output"):
+            index += 2
+            continue
+        if arg.startswith(("--atif2=", "--atif2-output=")):
+            index += 1
+            continue
+
         # Strip any prior --resume / -r flag (with optional value).
         if arg in ("--resume", "-r"):
             index += 1

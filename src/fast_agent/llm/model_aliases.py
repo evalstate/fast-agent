@@ -76,11 +76,20 @@ BUILTIN_MODEL_ALIASES: Final[dict[str, str]] = {
     "DeepSeek-V4.1-Flash": "deepseek.deepseek-flash",
     "deepseekpro": "deepseek.deepseek-v4-pro",
     "deepseekvision": "deepseek.deepseek-flash",
-    "gemini": "gemini-3.8-flash",
+    "gemini": "gemini-helium",
+    "google-vertex.gemini": "google-vertex.gemini-4-neon",
     "neon": "gemini-4-neon",
     "gemini4neon": "gemini-4-neon",
     "argon": "gemini-4-argon",
     "gemini4argon": "gemini-4-argon",
+    "helium": "gemini-helium",
+    "geminihelium": "gemini-helium",
+    "gemini4helium": "gemini-helium",
+    "gemini-4-helium": "gemini-helium",
+    "google.helium": "google.gemini-helium",
+    "copilot.helium": "copilot.gemini-helium",
+    "google.gemini-4-helium": "google.gemini-helium",
+    "copilot.gemini-4-helium": "copilot.gemini-helium",
     "hydrogen": "gemini-4-hydrogen",
     "gemini4hydrogen": "gemini-4-hydrogen",
     "carbon": "gemini-4-carbon",
@@ -224,3 +233,42 @@ BUILTIN_MODEL_ALIASES: Final[dict[str, str]] = {
     "passthrough": "passthrough",
     "playback": "playback",
 }
+
+# Share native Claude aliases only for Google-managed publisher models.
+# https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/google-managed
+ANTHROPIC_VERTEX_MODEL_IDS: Final[dict[str, str]] = {
+    model.partition("@")[0]: model
+    for model in (
+        "claude-sonnet-5-5",
+        "claude-sonnet-5",
+        "claude-sonnet-4-6",
+        "claude-opus-5-5",
+        "claude-opus-5",
+        "claude-opus-4-8",
+        "claude-opus-4-7",
+        "claude-opus-4-6",
+        "claude-haiku-5-5",
+        "claude-haiku-4-5@20251001",
+        "claude-fable-5-2",
+        "claude-fable-5-1",
+        "claude-fable-5",
+    )
+}
+BUILTIN_MODEL_ALIASES.update(
+    {
+        f"anthropic-vertex.{alias}": f"anthropic-vertex.{ANTHROPIC_VERTEX_MODEL_IDS[target]}"
+        for alias, target in BUILTIN_MODEL_ALIASES.items()
+        if target in ANTHROPIC_VERTEX_MODEL_IDS
+    }
+)
+
+# Vertex accepts the same Gemini aliases without changing their unqualified defaults.
+BUILTIN_MODEL_ALIASES.update(
+    {
+        f"google-vertex.{alias.removeprefix('google.')}": (
+            f"google-vertex.{target.removeprefix('google.')}"
+        )
+        for alias, target in BUILTIN_MODEL_ALIASES.items()
+        if alias != "gemini" and target.startswith(("gemini-", "google.gemini-"))
+    }
+)

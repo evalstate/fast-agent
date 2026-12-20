@@ -6,6 +6,7 @@ from typing import Any
 
 from fast_agent.cli.checks.records import CodexOAuthCheckRecord
 from fast_agent.cli.codex_oauth_display import codex_oauth_source_label
+from fast_agent.llm.provider.google.vertex_config import google_vertex_legacy_enabled
 from fast_agent.llm.provider.openai.openresponses import DEFAULT_OPENRESPONSES_BASE_URL
 from fast_agent.llm.provider_key_manager import API_KEY_HINT_TEXT, ProviderKeyManager
 from fast_agent.llm.provider_types import Provider
@@ -17,7 +18,7 @@ def _empty_api_key_results() -> dict[str, dict[str, str]]:
     return {
         provider.config_name: {"env": "", "config": ""}
         for provider in Provider
-        if provider not in {Provider.FAST_AGENT, Provider.ANTHROPIC_VERTEX}
+        if provider not in {Provider.FAST_AGENT, Provider.ANTHROPIC_VERTEX, Provider.GOOGLE_VERTEX}
     }
 
 
@@ -65,23 +66,6 @@ def _resolve_azure_default_credential_label(
     base_url = azure_cfg.get("base_url")
     if use_default_cred and base_url:
         return "DefaultAzureCredential"
-    return None
-
-
-def _resolve_google_vertex_label(
-    provider_name: str,
-    *,
-    main_config: Mapping[str, Any],
-) -> str | None:
-    if provider_name != Provider.GOOGLE.config_name:
-        return None
-
-    google_payload = main_config.get("google", {})
-    google_cfg = google_payload if isinstance(google_payload, dict) else {}
-    vertex_payload = google_cfg.get("vertex_ai", {})
-    vertex_cfg = vertex_payload if isinstance(vertex_payload, dict) else {}
-    if vertex_cfg.get("enabled") is True:
-        return "Vertex AI ADC"
     return None
 
 
@@ -160,6 +144,12 @@ def check_api_keys(
     config_azure = config_azure_payload if isinstance(config_azure_payload, dict) else {}
 
     for provider_name, status in results.items():
+        if provider_name == Provider.GOOGLE.config_name and google_vertex_legacy_enabled(
+            main_config
+        ):
+            status["config"] = "Vertex AI ADC"
+            continue
+
         env_key_value = ProviderKeyManager.get_env_var(provider_name)
         if env_key_value:
             status["env"] = _mask_configured_secret(env_key_value)
@@ -172,14 +162,6 @@ def check_api_keys(
         )
         if azure_label is not None:
             status["config"] = azure_label
-            continue
-
-        google_vertex_label = _resolve_google_vertex_label(
-            provider_name,
-            main_config=main_config,
-        )
-        if google_vertex_label is not None:
-            status["config"] = google_vertex_label
             continue
 
         config_key = _resolve_provider_config_key(
@@ -259,13 +241,11 @@ def should_warn_for_provider(
         if configured_base_url is None:
             return False
         return configured_base_url.rstrip("/") != DEFAULT_OPENRESPONSES_BASE_URL.rstrip("/")
-    if provider == Provider.GOOGLE:
-        cfg = config_summary.get("config") if config_summary.get("status") == "parsed" else {}
-        google_cfg = cfg.get("google", {}) if isinstance(cfg, dict) else {}
-        vertex_cfg = google_cfg.get("vertex_ai", {}) if isinstance(google_cfg, dict) else {}
-        if isinstance(vertex_cfg, dict) and vertex_cfg.get("enabled") is True:
-            return False
-    return provider != Provider.ANTHROPIC_VERTEX
+    if provider == Provider.GOOGLE and google_vertex_legacy_enabled(
+        _parsed_main_config(config_summary)
+    ):
+        return False
+    return provider not in {Provider.ANTHROPIC_VERTEX, Provider.GOOGLE_VERTEX}
 
 
 def missing_api_key_env_vars() -> tuple[str, ...]:

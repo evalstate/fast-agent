@@ -2,6 +2,7 @@ from typing import Any
 
 from mcp_types import Tool
 
+import fast_agent.trace as trace
 from fast_agent.core.exceptions import ModelConfigError
 from fast_agent.interfaces import ModelT
 from fast_agent.llm.internal.passthrough import PassthroughLLM
@@ -43,6 +44,7 @@ class PlaybackLLM(PassthroughLLM):
             if message.role != "assistant":
                 continue
 
+            trace.note("model.replay")
             return message
 
         self._overage += 1

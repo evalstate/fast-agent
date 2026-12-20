@@ -78,6 +78,14 @@ def test_resolve_model_display_name_formats_raw_model_strings() -> None:
     )
 
 
+def test_google_vertex_display_is_distinguished_from_google() -> None:
+    spec = "google-vertex.gemini-helium"
+    llm = _StubLLM(ModelFactory.resolve_model_spec(spec))
+    assert llm.resolved_model.display_name == "gemini-helium · Vertex"
+    assert resolve_model_display_name("google-vertex/gemini-helium") == "gemini-helium · Vertex"
+    assert resolve_model_display_name("google.gemini-helium") == "gemini-helium"
+
+
 def test_resolve_model_display_name_strips_raw_model_strings() -> None:
     assert resolve_model_display_name(" provider/model-name ") == "model-name"
     assert resolve_model_display_name("   ") is None

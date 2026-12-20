@@ -454,8 +454,8 @@ def _observe_http_json_reply(
             reply = _JSONRPC_MESSAGE_ADAPTER.validate_json(body, by_name=False)
         except ValidationError:
             return
-        if response.is_error and isinstance(reply, JSONRPCError) and reply.id is None:
-            # A server can reject the POST before parsing its request id.
+        if isinstance(reply, JSONRPCError):
+            # Like the SDK, correlate errors to the POST even on HTTP 200 with id: null.
             reply = reply.model_copy(update={"id": request_id})
         if not isinstance(reply, (JSONRPCError, JSONRPCResponse)) or reply.id != request_id:
             return

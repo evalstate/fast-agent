@@ -10,8 +10,9 @@ import pytest
 from anyio import Event, create_task_group, sleep_forever
 from mcp.client import Client
 from mcp.client.streamable_http import streamable_http_client
-from mcp.shared.exceptions import MCPDeprecationWarning, MCPError
+from mcp.shared.exceptions import MCPDeprecationWarning, MCPError, SessionNotFoundError
 from mcp.shared.message import SessionMessage
+from mcp.shared.subscriptions import SUBSCRIPTION_ID_META_KEY
 from mcp_types import (
     INVALID_REQUEST,
     LATEST_PROTOCOL_VERSION,
@@ -32,10 +33,15 @@ from fast_agent.mcp.client_connection import MCPClientConnection
 from fast_agent.mcp.events_extension import (
     EVENTS_EXTENSION,
     EVENTS_NOT_FOUND,
+    EventOccurrence,
+    EventStreamActive,
+    EventStreamHeartbeat,
+    EventStreamTerminated,
     ListEventsResult,
     PollEventsResult,
 )
 from fast_agent.mcp.skills_extension import (
+    SKILLS_EXTENSION,
     GetSkillResult,
     ListSkillsResult,
     ReadResourceDirectoryResult,
@@ -45,7 +51,8 @@ from fast_agent.mcp.uri_security import is_file_uri
 
 
 class StatefulStreamableHTTPSimulator:
-    def __init__(self, *, terminal_message: str | None = None) -> None:
+    def __init__(self, *, terminal_message: str | None = None, status: int = 400) -> None:
+        self.status = status
         self.terminal_message = terminal_message
         self.session_id: str | None = None
 
@@ -94,7 +101,7 @@ class StatefulStreamableHTTPSimulator:
             )
         if self.terminal_message is not None:
             return httpx2.Response(
-                400,
+                self.status,
                 headers={"content-type": "application/json"},
                 json={
                     "jsonrpc": "2.0",
@@ -218,7 +225,6 @@ class SkillsResponseStreamableHTTPSimulator(StatefulStreamableHTTPSimulator):
             }
         else:
             assert method == "skills/get"
-            assert params["uri"] == skill["uri"]
             result = {
                 "resultType": "complete",
                 "skill": skill,
@@ -608,6 +614,18 @@ async def test_forced_modern_discovery_cancellation_closes_client() -> None:
 
 
 @pytest.mark.asyncio
+async def test_skills_get_rejects_another_skill_uri() -> None:
+    simulator = SkillsResponseStreamableHTTPSimulator()
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(simulator)) as http_client:
+        transport = streamable_http_client("https://example.test/mcp", http_client=http_client)
+        callbacks = MCPClientCallbackRuntime(server_name="test-server", server_config=None)
+        async with MCPClientConnection(transport, callbacks, protocol_mode="modern") as connection:
+            with pytest.raises(ValueError, match="not requested URI"):
+                await connection.get_skill("skill://other/SKILL.md")
+    assert simulator.requests[0][1]["uri"] == "skill://other/SKILL.md"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("protocol_mode", ["legacy", "modern"])
 async def test_skills_extension_requests_and_parses_results(
     protocol_mode: Literal["legacy", "modern"],
@@ -664,7 +682,8 @@ async def test_skills_extension_requests_and_parses_results(
             assert isinstance(meta, dict)
             assert meta["io.modelcontextprotocol/protocolVersion"] == LATEST_PROTOCOL_VERSION
             assert isinstance(meta["io.modelcontextprotocol/clientInfo"], dict)
-            assert isinstance(meta["io.modelcontextprotocol/clientCapabilities"], dict)
+            capabilities = meta["io.modelcontextprotocol/clientCapabilities"]
+            assert capabilities["extensions"][SKILLS_EXTENSION] == {}
 
 
 class EventsResponseStreamableHTTPSimulator(StatefulStreamableHTTPSimulator):
@@ -833,14 +852,151 @@ async def test_events_extension_requests_and_parses_results(
             assert isinstance(meta, dict)
             capabilities = meta["io.modelcontextprotocol/clientCapabilities"]
             assert capabilities["extensions"][EVENTS_EXTENSION] == {}
+            assert capabilities["extensions"][SKILLS_EXTENSION] == {}
     else:
         assert simulator.initialize_capabilities is not None
-        assert simulator.initialize_capabilities["extensions"] == {EVENTS_EXTENSION: {}}
+        assert simulator.initialize_capabilities["extensions"] == {
+            EVENTS_EXTENSION: {},
+            SKILLS_EXTENSION: {},
+        }
 
 
 @pytest.mark.asyncio
-async def test_legacy_request_requires_exact_session_terminated_message() -> None:
-    simulator = StatefulStreamableHTTPSimulator(terminal_message="Invalid request")
+@pytest.mark.parametrize("protocol_mode", ["legacy", "auto", "modern"])
+async def test_events_and_tasks_notifications_are_routed_in_wire_order(
+    protocol_mode: Literal["legacy", "auto", "modern"],
+) -> None:
+    simulator = StatefulStreamableHTTPSimulator()
+    notified: list[str] = []
+    tool_list_changed = Event()
+
+    async def on_tool_list_changed(_server_name: str) -> None:
+        tool_list_changed.set()
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method != "POST":
+            return await simulator(request)
+        payload = json.loads(request.content)
+        if payload["method"] != "events/stream":
+            return await simulator(request)
+
+        request_id = payload["id"]
+        meta = {"_meta": {SUBSCRIPTION_ID_META_KEY: request_id}}
+        timestamp = "2026-11-12T10:00:00Z"
+        notifications = [
+            ("notifications/events/active", meta),
+            ("notifications/events/heartbeat", {**meta, "cursor": "0"}),
+            (
+                "notifications/tasks",
+                {
+                    "taskId": "job-1",
+                    "status": "working",
+                    "createdAt": timestamp,
+                    "lastUpdatedAt": timestamp,
+                    "ttlMs": 10000,
+                },
+            ),
+            (
+                "notifications/events/event",
+                {
+                    **meta,
+                    "eventId": "1",
+                    "name": "job.status_changed",
+                    "timestamp": timestamp,
+                    "data": {},
+                },
+            ),
+            ("notifications/tools/list_changed", {}),
+            (
+                "notifications/events/terminated",
+                {**meta, "error": {"code": -1, "message": "closed"}},
+            ),
+        ]
+        frames = [
+            {"jsonrpc": "2.0", "method": method, "params": params}
+            for method, params in notifications
+        ]
+        frames.append({"jsonrpc": "2.0", "id": request_id, "result": {"resultType": "complete"}})
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text="".join(f"event: message\ndata: {json.dumps(frame)}\n\n" for frame in frames),
+        )
+
+    callbacks = MCPClientCallbackRuntime(
+        server_name="test-server",
+        server_config=None,
+        tool_list_changed_callback=on_tool_list_changed,
+        transport_notification_handler=notified.append,
+    )
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as http_client:
+        transport = streamable_http_client("https://example.test/mcp", http_client=http_client)
+        async with MCPClientConnection(
+            transport, callbacks, protocol_mode=protocol_mode
+        ) as connection:
+            with anyio.fail_after(3):
+                stream = await connection.open_event_stream("job.status_changed")
+                event_types = [type(frame) async for frame in stream]
+                await tool_list_changed.wait()
+
+    assert event_types == [
+        EventStreamActive,
+        EventStreamHeartbeat,
+        EventOccurrence,
+        EventStreamTerminated,
+    ]
+    assert notified == [
+        "notifications/events/active",
+        "notifications/tasks",
+        "notifications/events/event",
+        "notifications/events/terminated",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cache", [True, False])
+async def test_notification_filter_preserves_client_cache_configuration(cache: bool) -> None:
+    simulator = StatefulStreamableHTTPSimulator()
+    list_requests = 0
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method != "POST":
+            return await simulator(request)
+        payload = json.loads(request.content)
+        if payload["method"] != "tools/list":
+            return await simulator(request)
+
+        nonlocal list_requests
+        list_requests += 1
+        return httpx2.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": {
+                    "resultType": "complete",
+                    "ttlMs": 60_000,
+                    "cacheScope": "private",
+                    "tools": [],
+                },
+            },
+        )
+
+    callbacks = MCPClientCallbackRuntime(server_name="test-server", server_config=None)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as http_client:
+        transport = streamable_http_client("https://example.test/mcp", http_client=http_client)
+        async with MCPClientConnection(
+            transport, callbacks, cache=cache, protocol_mode="modern"
+        ) as connection:
+            await connection.list_tools()
+            await connection.list_tools()
+
+    assert list_requests == (1 if cache else 2)
+
+
+@pytest.mark.asyncio
+async def test_legacy_request_does_not_replay_based_on_error_text() -> None:
+    simulator = StatefulStreamableHTTPSimulator(terminal_message="Session terminated")
     http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(simulator))
     transport = streamable_http_client("https://example.test/mcp", http_client=http_client)
     callbacks = MCPClientCallbackRuntime(server_name="test-server", server_config=None)
@@ -856,7 +1012,21 @@ async def test_legacy_request_requires_exact_session_terminated_message() -> Non
 
     await http_client.aclose()
     assert exc_info.value.code == INVALID_REQUEST
-    assert exc_info.value.message == "Invalid request"
+    assert exc_info.value.message == "Session terminated"
+
+
+@pytest.mark.asyncio
+async def test_legacy_session_loss_preserves_custom_404_error() -> None:
+    simulator = StatefulStreamableHTTPSimulator(terminal_message="Lease expired", status=404)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(simulator)) as http_client:
+        transport = streamable_http_client("https://example.test/mcp", http_client=http_client)
+        callbacks = MCPClientCallbackRuntime(server_name="test-server", server_config=None)
+        async with MCPClientConnection(transport, callbacks, protocol_mode="legacy") as connection:
+            with pytest.raises(ServerSessionTerminatedError) as exc_info:
+                await connection.list_tools()
+    cause = exc_info.value.__cause__
+    assert isinstance(cause, SessionNotFoundError)
+    assert cause.message == "Lease expired"
 
 
 @pytest.mark.asyncio

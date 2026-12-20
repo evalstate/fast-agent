@@ -25,6 +25,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TextIO, cast
 
+from rich.cells import chop_cells
 from rich.text import Text
 
 from fast_agent.command_actions.models import TerminalInteractionUnavailable
@@ -123,11 +124,13 @@ from fast_agent.ui.live.styles import (
 from fast_agent.ui.live.terminal_interaction import terminal_app_session
 from fast_agent.ui.live.turn_supervisor import TurnOwner
 from fast_agent.ui.prompt.completion_adapter import (
+    COMPLETION_DRAFT_ROWS,
     CompletionAdapter,
     CompletionCandidate,
     CompletionQuery,
     completion_frame,
 )
+from fast_agent.ui.prompt.herdr_completion import herdr_reference
 from fast_agent.ui.prompt_marks import emit_prompt_mark
 from fast_agent.ui.terminal_streams import ensure_blocking_tty_outputs, unwrap_tty_stream
 
@@ -140,6 +143,9 @@ except ImportError:  # pragma: no cover - non-POSIX
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Generator, Sequence
+
+    from fast_agent.config import Settings
+    from fast_agent.ui.model_picker_common import ProviderActivation
 
     type _CycleCallback = Callable[[], str | None]
 
@@ -405,6 +411,7 @@ _CSI_MAP: dict[str, str] = {
     "\x1b[14~": "f4",
     "\x1b[15~": "f5",
     "\x1b[17~": "f6",
+    "\x1b[17;2~": "shift_f6",
     "\x1b[18~": "f7",
     "\x1b[19~": "f8",
     "\x1b[20~": "f9",
@@ -487,6 +494,25 @@ class _LiveStderrCapture:
         return getattr(self._real, name)
 
 
+def _completion_draft_window(lines: list[str], cursor: int, width: int) -> tuple[list[str], int]:
+    """Window the display only, counting soft wraps as rows just like the fullscreen editor."""
+    rows: list[str] = []
+    caret_row = caret_col = 0
+    offset = 0
+    for line in lines:
+        for row in chop_cells(line, width) or [""]:
+            if offset <= cursor:
+                caret_row, caret_col = len(rows), cursor - offset
+            rows.append(row)
+            offset += len(row)
+        offset += 1  # Real newline, not a soft wrap.
+
+    start = max(0, min(caret_row - COMPLETION_DRAFT_ROWS // 2, len(rows) - COMPLETION_DRAFT_ROWS))
+    # Rendering treats each visible row as a separate line.
+    local_cursor = sum(len(row) + 1 for row in rows[start:caret_row]) + caret_col
+    return rows[start : start + COMPLETION_DRAFT_ROWS], local_cursor
+
+
 class StreamSession:
     """Async primary-screen interactive session for ``--live-mode stream``."""
 
@@ -504,6 +530,8 @@ class StreamSession:
         agent_completions: Sequence[str] = (),
         file_completer: Callable[[str], Sequence[str]] | None = None,
         completion_adapter: CompletionAdapter | None = None,
+        settings: Settings | None = None,
+        activate_model_provider: Callable[[ProviderActivation], Awaitable[bool]] | None = None,
         allow_mode_switch: bool = False,
         initial_multiline: bool = False,
         initial_history: Sequence[str] = (),
@@ -517,7 +545,6 @@ class StreamSession:
         editor_fn: Callable[[str], str] | None = None,
         enable_clipboard_image_paste: bool = True,
         copy_fn: Callable[[str], bool] | None = None,
-        open_url_fn: Callable[[str], object] | None = None,
         plugin_keymap: PluginKeymap | None = None,
         on_plugin_shortcut: Callable[[PluginKeyBinding], Awaitable[None]] | None = None,
         prompt_mark_fn: Callable[[str], None] | None = None,
@@ -532,6 +559,7 @@ class StreamSession:
         self.store = store
         self.reducer = reducer
         self._submit_turn = submit_turn
+        self._activate_model_provider = activate_model_provider
         stream = sys.stdout if output_stream is None else output_stream
         # Raw mode control sequences must bypass the same proxy as frame writes.
         self._output_stream = cast("TextIO", unwrap_tty_stream(stream) or stream)
@@ -565,6 +593,8 @@ class StreamSession:
             completion_adapter
             if completion_adapter is not None
             else CompletionAdapter(
+                settings=settings,
+                recent_models=lambda: self.store.recent_models,
                 agents=merged_agents,
                 current_agent=self.store.world.agent_name,
                 cwd=Path.cwd(),
@@ -586,7 +616,6 @@ class StreamSession:
         self._editor_fn = editor_fn
         self._enable_clipboard_image_paste = enable_clipboard_image_paste
         self._copy_fn = copy_fn
-        self._open_url_fn = open_url_fn
         self._plugin_keymap: PluginKeymap | None = plugin_keymap
         self._chord_matcher: ChordMatcher | None = (
             ChordMatcher(plugin_keymap) if (plugin_keymap and plugin_keymap.bindings) else None
@@ -631,10 +660,10 @@ class StreamSession:
             get_current_text=lambda: self._buffer_text,
             is_active=lambda: self._running,
             is_stopping=lambda: self._stopping,
-            notify_toast=self._flash_toast,
+            notify_toast=self.set_toast,
             on_draft_state_changed=lambda: self._redraw(),
-            open_url_fn=open_url_fn,
             copy_fn=copy_fn,
+            settings=settings,
         )
         self._draft_effects_ready = True
         if self.reducer is not None and hasattr(self.reducer, "add_file_touched_listener"):
@@ -877,6 +906,10 @@ class StreamSession:
     def request_exit(self) -> None:
         self._exit_reason = "command_exit"
         self._should_exit = True
+        # The slash-command task can finish while run() is waiting for input.
+        # Wake it without signalling EOF, which would wait for the active turn.
+        if self._running and self._input_queue.empty():
+            self._input_queue.put_nowait(b"")
 
     @property
     def _active_turn_task(self) -> asyncio.Task[Any] | None:
@@ -1212,7 +1245,11 @@ class StreamSession:
             return (list(cached_cands), cached_ghost)
 
         before = self._buffer[: self._cursor]
-        matched = warmup.match_warmed(before, requested=is_requested)
+        # Herdr owns a short-lived snapshot. Never replay an older listing just
+        # because the user returned to an earlier search string.
+        matched = (
+            None if herdr_reference(before) else warmup.match_warmed(before, requested=is_requested)
+        )
         if matched is not None:
             cands, ghost = matched
         else:
@@ -1233,6 +1270,8 @@ class StreamSession:
             result = ([], ghost)
         else:
             result = (cands, ghost)
+        if result[0] and result[0][0].is_reference and self._menu_idx is None:
+            self._menu_idx = 0
         self._completion_query_cache_key = cache_key
         self._completion_query_cache_value = (list(result[0]), result[1])
         return result
@@ -1268,11 +1307,9 @@ class StreamSession:
         safe_cols = max(2, self.renderer.cols - 1)
         clamped_cursor = max(0, min(self._cursor, len(buf)))
         ghost: str | None = None
+        candidates, hint = completions if completions is not None else self._query_completions()
         if buf and clamped_cursor == len(buf) and "\n" not in buf:
-            if completions is not None:
-                ghost = completions[1]
-            else:
-                _, ghost = self._query_completions()
+            ghost = hint
 
         cache_key = (
             buf,
@@ -1282,6 +1319,7 @@ class StreamSession:
             self._multiline_mode,
             external_wake_idle,
             self._missing_file_refs,
+            bool(candidates),
             ghost,
             self._no_color,
             ascii_mode,
@@ -1363,6 +1401,10 @@ class StreamSession:
                     True,
                 )
             )
+        if candidates:
+            raw_lines, clamped_cursor = _completion_draft_window(
+                raw_lines, clamped_cursor, max(1, safe_cols - 2)
+            )
         char_offset = 0
         marker_placed = False
 
@@ -1433,7 +1475,7 @@ class StreamSession:
                 self.store.world,
                 cols=safe_cols,
                 disclosure=self.renderer.disclosure,
-                multiline=is_mlt,
+                multiline=self._multiline_mode,
                 view_mode="scrollback",
                 glyphs=self._glyphs,
                 no_color=self._no_color,
@@ -1632,11 +1674,14 @@ class StreamSession:
 
         world = self.store.world
         lines = render_startup_lines(
+            multiline=self._multiline_mode,
             cols=self.renderer.cols,
             max_rows=max_rows,
             version=world.version,
             latest_version=world.latest_version,
             update_command=world.update_command,
+            cwd=world.exec_cwd or world.cwd,
+            herdr_terminal_id=world.herdr_terminal_id,
             no_color=self.renderer._no_color,
             ascii_only=self.renderer._glyphs is ASCII_GLYPHS,
         )
@@ -1665,9 +1710,6 @@ class StreamSession:
     # ------------------------------------------------------------------
     # Unified Sheet & Elicitation API
     # ------------------------------------------------------------------
-
-    def open_external_url(self, url: str) -> bool:
-        return self._host_services.open_external_url(url)
 
     def copy_text(self, text: str) -> bool:
         return self._host_services.copy_text(text)
@@ -1737,7 +1779,6 @@ class StreamSession:
         try:
             sheet = ElicitationInteractiveSheet(
                 request,
-                open_url_fn=self.open_external_url,
                 copy_fn=self.copy_text,
                 edit_fn=self.edit_text_externally,
             )
@@ -1848,9 +1889,9 @@ class StreamSession:
         self._menu_dismissed_buf = None
         return True
 
-    def _splice_token_at_cursor(self, token: str) -> None:
+    def _splice_token_at_cursor(self, token: str, *, replace_from: int | None = None) -> None:
         self._record_undo()
-        before = self._buffer[: self._cursor]
+        before = self._buffer[: self._cursor if replace_from is None else replace_from]
         after = self._buffer[self._cursor :]
         lead = " " if before and not before[-1].isspace() else ""
         insert = f"{lead}{token}"
@@ -1860,12 +1901,16 @@ class StreamSession:
         self._menu_dismissed_buf = None
         self._force_path_menu = False
 
-    def _apply_tab_completion(self) -> None:
-        cands, _ = self._query_completions(requested=True)
+    def _apply_tab_completion(self, cands: Sequence[CompletionCandidate]) -> None:
+        # Commit exactly the reference on screen, even if its snapshot just expired.
+        if not cands or not cands[0].is_reference:
+            cands, _ = self._query_completions(requested=True)
         if not cands:
             self._schedule_async_completion_warmup()
             return
-        edit = CompletionAdapter.resolve_edit(self._buffer, self._cursor, cands, self._menu_idx)
+        edit = self._completion_adapter.accept_edit(
+            self._buffer, self._cursor, cands, self._menu_idx
+        )
         if edit is None:
             return
         start, end, replacement = edit
@@ -2339,6 +2384,19 @@ class StreamSession:
 
         asyncio.create_task(_stage())
 
+    async def _insert_model(self) -> None:
+        edit = await self._host_services.pick_model(
+            self.run_sheet,
+            lambda: self._buffer[: self._cursor],
+            activate_provider_fn=self._activate_model_provider,
+            is_turn_active=lambda: self.is_turn_active,
+        )
+        if edit:
+            start, text = edit
+            self._warmed_completions = None
+            self._splice_token_at_cursor(text, replace_from=start)
+        self._redraw()
+
     def _handle_open_find_file(self) -> None:
         if self._active_sheet is not None:
             return
@@ -2662,12 +2720,13 @@ class StreamSession:
         menu_candidates: Sequence[CompletionCandidate],
     ) -> bool:
         if name == "tab":
-            self._apply_tab_completion()
+            self._apply_tab_completion(menu_candidates)
             self._redraw()
             return True
 
         if name == "ctrl_space":
             self._force_path_menu = True
+            self._schedule_async_completion_warmup()
             self._menu_dismissed_buf = None
             self._menu_idx = None
             self._redraw()
@@ -2675,6 +2734,12 @@ class StreamSession:
 
         if not menu_candidates:
             return False
+
+        if name in ("ctrl_p", "ctrl_g") and self._menu_idx is not None:
+            selected = menu_candidates[self._menu_idx % len(menu_candidates)]
+            if selected.herdr_address:
+                self._host_services.navigate_herdr(selected.herdr_address, peek=name == "ctrl_p")
+                return True
 
         if name == "alt_t":
             self._handle_open_tool_staging()
@@ -2715,7 +2780,7 @@ class StreamSession:
             return False
 
         if name == "enter" and self._menu_idx is not None:
-            self._apply_tab_completion()
+            self._apply_tab_completion(menu_candidates)
             self._redraw()
             return True
 
@@ -3068,7 +3133,7 @@ class StreamSession:
         if name == "ctrl_t":
             self._multiline_mode = not self._multiline_mode
             self.renderer.set_multiline(self._multiline_mode)
-            mode_label = "multiline (Alt+Enter submits)" if self._multiline_mode else "normal"
+            mode_label = "multiline (Ctrl+J submits)" if self._multiline_mode else "normal"
             self._flash_toast(f"input: {mode_label}")
             self._redraw()
             return True
@@ -3293,7 +3358,14 @@ class StreamSession:
             return
 
         name = event.name
+        prev_snapshot = (self._buffer, self._cursor)
         if self._handle_composer_key(name):
+            if (
+                (self._buffer, self._cursor) != prev_snapshot
+                and (self._menu_dismissed_buf != self._buffer or self._force_path_menu)
+                and herdr_reference(self._buffer[: self._cursor])
+            ):
+                self._schedule_async_completion_warmup()
             self._focus_composer()
             if self._buffer:
                 self._last_composer_input_at = time.monotonic()
@@ -3318,6 +3390,8 @@ class StreamSession:
             self._handle_open_queue_sheet()
         elif action_name == "paste_clipboard_image":
             await self._handle_clipboard_image_paste()
+        elif action_name == "insert_model":
+            asyncio.create_task(self._insert_model())
         elif action_name == "open_model_picker":
             if self._immediate_slash_handler is not None:
                 asyncio.ensure_future(self._immediate_slash_handler("/models"))
@@ -3538,7 +3612,7 @@ class StreamSession:
                         self._exit_reason = "ctrl_d"
                     break
 
-                if not self._suspended_for_overlay:
+                if not self._should_exit and not self._suspended_for_overlay:
                     await self._dispatch_input_chunk(chunk)
         finally:
             self._stopping = True

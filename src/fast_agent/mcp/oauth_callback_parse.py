@@ -7,9 +7,11 @@ the full OAuth client or HTTP transport stack.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlsplit
 
 from mcp.client.auth import AuthorizationCodeResult
+
+from fast_agent.utils.links import parse_link_uri
 
 
 @dataclass(frozen=True)
@@ -31,16 +33,8 @@ def parse_safe_http_url(url: str | None) -> SafeHttpUrlInfo | None:
     """
     if not url or not isinstance(url, str):
         return None
-    stripped = url.strip()
-    if not stripped:
-        return None
-    try:
-        parsed = urlparse(stripped)
-        _ = parsed.port
-    except ValueError:
-        return None
-    scheme = parsed.scheme.lower()
-    if scheme not in ("http", "https"):
+    parsed = parse_link_uri(url)
+    if parsed is None or parsed.scheme not in ("http", "https"):
         return None
     host = parsed.hostname
     if not host:
@@ -54,7 +48,7 @@ def parse_safe_http_url(url: str | None) -> SafeHttpUrlInfo | None:
             display_host = f"{host} ({puny})" if puny != host else host
     else:
         display_host = host
-    return SafeHttpUrlInfo(url=stripped, scheme=scheme, host=host, display_host=display_host)
+    return SafeHttpUrlInfo(url=url, scheme=parsed.scheme, host=host, display_host=display_host)
 
 
 def extract_oauth_callback_params(callback_url: str) -> AuthorizationCodeResult:
@@ -100,8 +94,9 @@ def _normalized_host(hostname: str | None) -> str:
 def callback_uri_matches_expected(callback_url: str, expected_redirect_uri: str) -> bool:
     """Return True if ``callback_url`` matches ``expected_redirect_uri`` scheme/host/port/path."""
     try:
-        actual = urlparse(callback_url.strip())
-        expected = urlparse(expected_redirect_uri.strip())
+        # Keep semicolon parameters in the path when matching the redirect.
+        actual = urlsplit(callback_url.strip())
+        expected = urlsplit(expected_redirect_uri.strip())
         actual_port = actual.port
         expected_port = expected.port
     except ValueError:

@@ -13,6 +13,7 @@ import time
 from abc import ABC
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -38,6 +39,7 @@ from mcp_types import (
 )
 from pydantic import BaseModel
 
+from fast_agent import trace
 from fast_agent.agents.agent_types import AgentConfig, AgentType
 from fast_agent.agents.mcp_ptc_coordinator import McpPtcCoordinator
 from fast_agent.agents.mcp_shell_controller import (
@@ -81,6 +83,7 @@ from fast_agent.mcp.common import (
     matches_server_filter,
 )
 from fast_agent.mcp.definition_tags import has_prepared_tool_catalog
+from fast_agent.mcp.helpers.content_helpers import canonicalize_tool_result_content_for_llm
 from fast_agent.mcp.mcp_aggregator import (
     MCPAggregator,
     MCPAttachOptions,
@@ -97,6 +100,7 @@ from fast_agent.mcp.provider_management import (
     split_managed_server_names,
 )
 from fast_agent.mcp.tool_result_metadata import (
+    ProcessPreviewResult,
     ToolResultDisplayMetadata,
     tool_result_display_metadata,
 )
@@ -104,6 +108,7 @@ from fast_agent.mcp.tool_result_spool import spool_tool_result
 from fast_agent.mcp.tool_result_truncation import (
     bound_tool_result_for_llm,
     page_read_text_file_result,
+    tool_result_budget_text,
 )
 from fast_agent.plugins.models import PluginToolContext, PluginToolSpec
 from fast_agent.ptc.catalog import (
@@ -136,6 +141,7 @@ from fast_agent.tools.image_gen import (
     image_gen_model_options,
     resolve_image_gen_model,
 )
+from fast_agent.tools.invocation_context import model_output_budget
 from fast_agent.tools.mcp_skills_tool import McpSkillsToolRuntime
 from fast_agent.tools.skill_reader import READ_SKILL_TOOL_NAME, SkillReader
 from fast_agent.tools.tasks_tool import TasksToolRuntime
@@ -285,6 +291,10 @@ class McpAgent(ABC, ToolAgent):
             shell_environment=shell_environment,
         )
         self._codex_web_search = CodexWebSearchAdapter(self)
+        # A task-local clock preserves call_tool overrides and isolates parallel invocations.
+        self._planned_tool_start: ContextVar[tuple[str, float] | None] = ContextVar(
+            "planned_tool_start", default=None
+        )
         self._ptc = McpPtcCoordinator(
             name=self._name,
             config=self.config,
@@ -322,6 +332,7 @@ class McpAgent(ABC, ToolAgent):
         # without importing MCP types. This avoids circular imports and ensures the callback is ready.
         self._register_mcp_elicitation_adapter()
 
+        self._herdr_tools_cache: tuple[FunctionTool, ...] | None = None
         self._discovery_tools_override: bool | None = None
         self._discovery_tools_cache: tuple[FunctionTool, ...] | None = None
         self._plugin_tools_override: tuple[PluginToolSpec, ...] | None = None
@@ -331,8 +342,7 @@ class McpAgent(ABC, ToolAgent):
         self._owned_plugin_tools: dict[str, tuple[str, FunctionTool]] = {}
         self._owned_plugin_specs: dict[str, PluginToolSpec] = {}
         self._plugin_tool_runtime: PluginRuntime = self._build_plugin_tool_runtime()
-        self._sync_plugin_tools()
-        self._sync_discovery_tools()
+        self._sync_runtime_tools()
 
     def _managed_mcp_setup(
         self,
@@ -480,6 +490,7 @@ class McpAgent(ABC, ToolAgent):
             canonical_ptc=self._ptc.canonical,
             llm=self._llm,
         )
+        self._sync_runtime_tools()
 
     @property
     def background_wake(self) -> BackgroundWake:
@@ -612,6 +623,8 @@ class McpAgent(ABC, ToolAgent):
     def _clone_config(self) -> AgentConfig:
         config = super()._clone_config()
         config.instruction = self.instruction_template
+        # Detached agents share the parent's terminal, not its right to manage children.
+        config.herdr = False
         return config
 
     def _clone_constructor_kwargs(self) -> dict[str, Any]:
@@ -710,7 +723,7 @@ class McpAgent(ABC, ToolAgent):
             tool_filters=self.config.tools,
             skill_manifests=resolve_instruction_skill_manifests(self, self._skill_manifests),
             skill_read_access=self.skill_read_access,
-            context=self._instruction_context,
+            context={**self._instruction_context, "ptcInstructions": self.ptc_instructions},
             source=self._name,
             include_tool_names=not self.ptc_search_enabled,
         )
@@ -741,6 +754,7 @@ class McpAgent(ABC, ToolAgent):
                 canonical_ptc=self._ptc.canonical,
                 llm=self._llm,
             )
+            self._sync_runtime_tools()
 
     def _update_skill_data(self, manifests: Sequence[SkillManifest]) -> None:
         self._skill_manifests = list(manifests)
@@ -1088,6 +1102,7 @@ class McpAgent(ABC, ToolAgent):
             runtime_type=type(runtime).__name__,
         )
         self._ptc.environment_bound()
+        self._sync_runtime_tools()
 
     def set_filesystem_runtime(self, runtime: FilesystemRuntime) -> None:
         """
@@ -1124,8 +1139,17 @@ class McpAgent(ABC, ToolAgent):
         """
         ptc_runtime = self._ptc.runtime()
         if ptc_runtime is not None and name == ptc_runtime.tool_name:
+            invocation_start = self._planned_tool_start.get()
             return await self._ptc.call_tool(
-                ptc_runtime, arguments or {}, tool_use_id, request_params=request_params
+                ptc_runtime,
+                arguments or {},
+                tool_use_id,
+                request_params=request_params,
+                parent_call_started_at=(
+                    invocation_start[1]
+                    if invocation_start is not None and invocation_start[0] == tool_use_id
+                    else None
+                ),
             )
         return await self._dispatch_tool_call(
             name, arguments, tool_use_id, request_params=request_params
@@ -1258,6 +1282,11 @@ class McpAgent(ABC, ToolAgent):
     def ptc_mention_names(self) -> frozenset[str] | None:
         """Names ``^tool:`` mentions resolve, from the latest catalogue (see ``ToolMentionNamesProvider``)."""
         return self._ptc.mention_names
+
+    @property
+    def ptc_instructions(self) -> str:
+        """Resolve {{ptcInstructions}} against the current session's PTC policy."""
+        return self._ptc.batching_instruction
 
     @property
     def ptc_search_enabled(self) -> bool:
@@ -1967,22 +1996,43 @@ class McpAgent(ABC, ToolAgent):
         # run_tools refreshed both; host calls stay unrestricted and PTC builds its
         # nested functions from the filtered tool list.
         if self._model_call_blocked(call.execution_tool_name):
-            result = CallToolResult(
-                content=[
-                    TextContent(type="text", text=f"Tool '{call.tool_name}' is not available.")
-                ],
-                is_error=True,
-            )
-        elif hint := self._unavailable_tool_hint(call.execution_tool_name):
-            result = CallToolResult(content=[TextContent(type="text", text=hint)], is_error=True)
+            hint = f"Tool '{call.tool_name}' is not available."
         else:
-            result = await self.call_tool(
-                call.execution_tool_name,
-                call.tool_args,
-                call.correlation_id,
-                request_params=request_params,
+            hint = self._unavailable_tool_hint(call.execution_tool_name)
+
+        if hint:
+            result = CallToolResult(content=[TextContent(type="text", text=hint)], is_error=True)
+            end_time = time.perf_counter()
+            trace.note(
+                "action.rejected",
+                call_id=call.correlation_id,
+                name=call.tool_name,
+                reason="unavailable",
             )
-        end_time = time.perf_counter()
+        else:
+            with (
+                trace.action(
+                    call.correlation_id,
+                    call.execution_tool_name,
+                    local=trace.enabled() and self._handles_tool_locally(call.execution_tool_name),
+                ) as receipt,
+                model_output_budget(call.correlation_id, self._model_tool_output_byte_limit())
+                if self._is_local_process_call(call)
+                else nullcontext(),
+            ):
+                start_time = time.perf_counter()
+                token = self._planned_tool_start.set((call.correlation_id, start_time))
+                try:
+                    result = await self.call_tool(
+                        call.execution_tool_name,
+                        call.tool_args,
+                        call.correlation_id,
+                        request_params=request_params,
+                    )
+                    end_time = time.perf_counter()
+                finally:
+                    self._planned_tool_start.reset(token)
+                receipt(result)
         return call.correlation_id, result, round((end_time - start_time) * 1000, 2)
 
     async def _record_planned_tool_result(
@@ -2015,7 +2065,10 @@ class McpAgent(ABC, ToolAgent):
         call: PlannedMcpToolCall,
         result: CallToolResult,
     ) -> tuple[CallToolResult, ToolResultDisplayMetadata]:
-        if not call.is_local_shell:
+        is_process_preview = isinstance(
+            result, ProcessPreviewResult
+        ) and self._is_local_process_call(call)
+        if not call.is_local_shell and not is_process_preview:
             byte_limit = (
                 self._ptc.output_byte_limit()
                 if self._is_ptc_tool_call(call)
@@ -2026,17 +2079,56 @@ class McpAgent(ABC, ToolAgent):
                 if self._is_runtime_read_text_file_call(call)
                 else None
             )
-            result = paged or await bound_tool_result_for_llm(
-                result,
-                byte_limit=byte_limit,
-                retain=lambda: self._retain_full_tool_result(call, result),
-            )
+            original = result
+            recovery: dict[str, str] = {}
+
+            async def retain() -> str | None:
+                guidance = await self._retain_full_tool_result(call, original)
+                if guidance:
+                    recovery["recovery_kind"] = "retained_result"
+                return guidance
+
+            if paged is not None:
+                result = paged
+                recovery["recovery_kind"] = "file_line"
+            else:
+                result = await bound_tool_result_for_llm(
+                    original, byte_limit=byte_limit, retain=retain
+                )
+
+            if result is not original and trace.enabled():
+                trace.note(
+                    "model.input_transform",
+                    stage="tool_result",
+                    call_id=call.correlation_id,
+                    reason="file_paging" if paged is not None else "text_truncation",
+                    before_bytes=self._canonical_tool_result_text_bytes(original),
+                    after_bytes=self._canonical_tool_result_text_bytes(result),
+                    **recovery,
+                )
         attach_read_text_file_display_metadata(
             result,
             display_tool_name=call.display_tool_name,
             tool_args=call.tool_args,
         )
         return result, tool_result_display_metadata(result)
+
+    @staticmethod
+    def _canonical_tool_result_text_bytes(result: CallToolResult) -> int:
+        canonical = canonicalize_tool_result_content_for_llm(result)
+        text = "\n".join(
+            text for block in canonical if (text := tool_result_budget_text(block)) is not None
+        )
+        return len(text.encode("utf-8"))
+
+    def _is_local_process_call(self, call: PlannedMcpToolCall) -> bool:
+        # Primary execution already owns its per-command budget. Lifecycle tools
+        # may be reading output from a command launched under a different limit.
+        return (
+            not call.is_local_shell
+            and call.namespaced_tool is None
+            and self._shell.owns_shell_tool(call.execution_tool_name)
+        )
 
     def _is_ptc_tool_call(self, call: PlannedMcpToolCall) -> bool:
         return call.namespaced_tool is None and self._ptc.owns_tool(call.tool_name)
@@ -2697,7 +2789,7 @@ class McpAgent(ABC, ToolAgent):
             self._plugin_config_override = {
                 plugin_name: dict(values) for plugin_name, values in config.items()
             }
-        self._sync_plugin_tools(force_reload=force_reload)
+        self._sync_runtime_tools(force_reload=force_reload)
 
     def _active_plugin_tool_specs(self) -> tuple[PluginToolSpec, ...]:
         if self._plugin_tools_override is not None:
@@ -2795,9 +2887,56 @@ class McpAgent(ABC, ToolAgent):
                 config=plugin_config,
                 session_cwd=self._plugin_tool_session_cwd(),
                 runtime=self._plugin_tool_runtime,
+                local_shell_enabled=self.shell_runtime_enabled
+                and self._shell.shell_targets_host(external_runtime=self._external_runtime),
             )
 
         return _factory
+
+    @property
+    def herdr_role(self) -> Literal["off", "worker", "coordinator"]:
+        """Resolve the current host capability for instructions, tools and live calls."""
+        settings = self.context.config if self.context is not None else None
+        if (
+            settings is None
+            or self.config.tool_only
+            or self.config.subagent_child
+            or self.config.herdr is False
+            or settings._herdr_override is False
+            or not self.shell_runtime_enabled
+            or not self._shell.shell_targets_host(external_runtime=self._external_runtime)
+        ):
+            return "off"
+
+        # A spawned worker can report back but never acquires coordinator tools.
+        worker = settings._herdr_worker_parent is not None
+        if not worker and settings._herdr_override is None and self.config.herdr is None:
+            enabled = settings.herdr.enabled
+            if enabled == "auto":
+                enabled = (
+                    settings._herdr_interactive
+                    and settings.plugins.tools_enabled.get("herdr") is not False
+                )
+            if not enabled:
+                return "off"
+
+        from fast_agent.integrations.hc_children import hc_environment
+
+        if hc_environment() is None:
+            return "off"
+        return "worker" if worker else "coordinator"
+
+    def _herdr_runtime_tools(self) -> tuple[FunctionTool, ...]:
+        role = self.herdr_role
+        if role == "off":
+            return ()
+        if self._herdr_tools_cache is None:
+            from fast_agent.tools.herdr_tool import build_herdr_tools
+
+            self._herdr_tools_cache = build_herdr_tools(self)
+        if role == "worker":
+            return tuple(tool for tool in self._herdr_tools_cache if tool.name == "herdr_send")
+        return self._herdr_tools_cache
 
     @property
     def discovery_tools_enabled(self) -> bool:
@@ -2810,8 +2949,7 @@ class McpAgent(ABC, ToolAgent):
 
     def set_discovery_tools_enabled(self, enabled: bool) -> None:
         self._discovery_tools_override = enabled
-        self._sync_plugin_tools()
-        self._sync_discovery_tools()
+        self._sync_runtime_tools()
 
     def _discovery_runtime_tools(self) -> tuple[FunctionTool, ...]:
         if not self.discovery_tools_enabled:
@@ -2822,15 +2960,27 @@ class McpAgent(ABC, ToolAgent):
             self._discovery_tools_cache = build_discovery_tools(self)
         return self._discovery_tools_cache
 
-    def _sync_discovery_tools(self) -> None:
-        # Use ToolAgent registration for both direct schemas and PTC dispatch.
-        enabled = self._discovery_runtime_tools()
-        for tool in self._discovery_tools_cache or ():
-            installed = self._execution_tools.get(tool.name)
-            if enabled and installed is None:
-                self.add_tool(tool, replace=False)
-            elif not enabled and installed is tool:
+    def _sync_runtime_tools(self, *, force_reload: bool = False) -> None:
+        # Reserve native names before plugin loading, then register FunctionTools
+        # for both direct schemas and PTC dispatch. Only remove our own instances.
+        herdr = self._herdr_runtime_tools()
+        enabled = (*self._discovery_runtime_tools(), *herdr)
+        names = {tool.name for tool in enabled}
+        cached = (self._discovery_tools_cache or ()) + (self._herdr_tools_cache or ())
+        for tool in cached:
+            if tool.name not in names and self._execution_tools.get(tool.name) is tool:
                 self.remove_tool(tool.name)
+        self._sync_plugin_tools(
+            self._reserved_runtime_tool_names() | names, force_reload=force_reload
+        )
+        # Herdr instructions use the native names in every mode, including direct calls.
+        for tool in herdr:
+            existing = self._execution_tools.get(tool.name)
+            if existing is not None and existing is not tool:
+                self._ptc.displace_for_builtin(tool.name)
+        for tool in enabled:
+            if tool.name not in self._execution_tools:
+                self.add_tool(tool, replace=False)
 
     def _reserved_runtime_tool_names(self) -> set[str]:
         names = {
@@ -2839,7 +2989,6 @@ class McpAgent(ABC, ToolAgent):
                 *self._terminal_runtime_tools(),
                 *self._filesystem_runtime_tools(),
                 *self._image_gen_runtime_tools(),
-                *self._discovery_runtime_tools(),
             )
         }
         skill_tool = self._skill_reader_fallback_tool()
@@ -2852,9 +3001,17 @@ class McpAgent(ABC, ToolAgent):
             names.add(human_tool.name)
         return names
 
-    def _sync_plugin_tools(self, *, force_reload: bool = False) -> None:
-        desired = {spec.name: spec for spec in self._active_plugin_tool_specs()}
-        reserved_runtime_names = self._reserved_runtime_tool_names()
+    def _sync_plugin_tools(self, reserved_runtime_names: set[str], *, force_reload: bool) -> None:
+        desired: dict[str, PluginToolSpec] = {}
+        for spec in self._active_plugin_tool_specs():
+            if spec.plugin_name == "herdr":
+                self._record_warning(
+                    "Ignoring the legacy herdr plugin tools. Use herdr.enabled to configure "
+                    "native Herdr tools instead.",
+                    surface="startup_once",
+                )
+                continue
+            desired[spec.name] = spec
 
         reloaded_aliases: dict[str, str] = {}
 
@@ -2940,8 +3097,7 @@ class McpAgent(ABC, ToolAgent):
             self._plugin_tool_sources[fast_tool.name] = spec.plugin_name
 
     async def _additional_runtime_tools(self) -> list[Tool]:
-        self._sync_plugin_tools()
-        self._sync_discovery_tools()
+        self._sync_runtime_tools()
         tools = list((await super().list_tools()).tools)
         tools.extend(self._terminal_runtime_tools())
         tools.extend(self._filesystem_runtime_tools())

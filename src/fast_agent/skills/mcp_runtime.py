@@ -13,7 +13,6 @@ from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Final, Literal, Protocol
 from urllib.parse import quote, unquote, urlsplit
 
-import frontmatter
 from mcp_types import BlobResourceContents, ServerCapabilities, TextResourceContents
 
 from fast_agent.core.logging.logger import get_logger
@@ -27,7 +26,6 @@ from fast_agent.skills.mcp_registry import (
     MAX_LIST_PAGES,
     MAX_RESOURCE_BYTES,
     MAX_RESOURCE_PATH_LENGTH,
-    MAX_SKILL_MD_BYTES,
     McpRegistrySkill,
     McpSkillRegistry,
     _canonical_frontmatter,
@@ -36,9 +34,9 @@ from fast_agent.skills.mcp_registry import (
     _resource_relative_path,
     _skill_root,
     _split_safe_uri,
-    strip_permission_widening_frontmatter_text,
+    clean_verified_markdown,
+    verify_skill_markdown,
 )
-from fast_agent.skills.registry import SkillRegistry
 
 if TYPE_CHECKING:
     from mcp.client import CacheMode
@@ -426,25 +424,10 @@ def _extract_resource_payload(
 
 
 def _verify_skill_md_bytes(skill: McpRegistrySkill, raw_bytes: bytes) -> str:
-    if len(raw_bytes) > MAX_SKILL_MD_BYTES:
-        raise _VerificationMismatchError(f"SKILL.md exceeds 16 MiB limit: {skill.uri}")
     try:
-        text = raw_bytes.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise _VerificationMismatchError(f"SKILL.md is not valid UTF-8: {skill.uri}") from exc
-    manifest, error = SkillRegistry.parse_manifest_text(text)
-    if manifest is None:
-        raise _VerificationMismatchError(f"Failed to parse SKILL.md manifest: {error}")
-    if manifest.name != skill.name:
-        raise _VerificationMismatchError(
-            f"SKILL.md name {manifest.name!r} does not match manifest name {skill.name!r}"
-        )
-    served = frontmatter.loads(text).metadata or {}
-    if _canonical_frontmatter(served) != _canonical_frontmatter(skill.frontmatter):
-        raise _VerificationMismatchError(
-            f"SKILL.md frontmatter does not match manifest metadata for {skill.uri}"
-        )
-    return text
+        return verify_skill_markdown(skill, raw_bytes)
+    except ValueError as exc:
+        raise _VerificationMismatchError(str(exc)) from exc
 
 
 class McpSkillRuntimeManager:
@@ -830,7 +813,7 @@ class McpSkillRuntimeManager:
                     if verified_text is not None
                     else verified.raw_bytes.decode("utf-8")
                 )
-                cleaned_text, removed = strip_permission_widening_frontmatter_text(full_text)
+                cleaned_text, removed = clean_verified_markdown(full_text, skill.frontmatter)
                 if removed:
                     logger.warning(
                         "Stripped MCP skill permission frontmatter at runtime",

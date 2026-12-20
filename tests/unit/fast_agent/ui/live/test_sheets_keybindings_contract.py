@@ -616,6 +616,31 @@ def test_ctrl_d_closes_every_sheet_when_empty(tmp_path: Path) -> None:
             assert step.result == ElicitationResponsePayload(action="decline", data=None)
 
 
+@pytest.mark.parametrize("cols", [40, 120])
+def test_url_prompt_keys_do_not_open_links_and_accept_is_explicit(cols: int) -> None:
+    oauth = _make_oauth_sheet()
+    elicitation = ElicitationInteractiveSheet(
+        ElicitationSheetRequest("url", "mcp", "", "", mode="url", url="https://example.com")
+    )
+    for sheet in (oauth, elicitation):
+        sheet.set_viewport(cols, 18)
+        before = sheet.frame()
+        hints = (*before.hints, *before.compact_actions)
+        assert any(hint.key == "ctrl+y" for hint in hints)
+        assert all(hint.key != "ctrl+o" for hint in hints)
+        step = sheet.handle(KeyEvent("ctrl_o"))
+        assert step is not None and not step.done
+        after = sheet.frame()
+        assert (after.status, after.hints) == (before.status, before.hints)
+
+    # Ctrl+S, like Enter, is a submit shortcut but it must not skip the review.
+    review = elicitation.handle(KeyEvent("ctrl_s"))
+    assert review is not None and not review.done
+    accept = elicitation.handle(KeyEvent("enter"))
+    assert accept is not None and accept.done
+    assert accept.result == ElicitationResponsePayload(action="accept", data={})
+
+
 def test_ctrl_d_deletes_right_when_non_empty_in_text_sheets(tmp_path: Path) -> None:
     # TextSheet
     ts = _make_text_sheet()

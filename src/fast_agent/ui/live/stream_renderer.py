@@ -124,8 +124,9 @@ def render_text_ansi16(text: Text, *, no_color: bool = False) -> str:
         buf = io.StringIO()
         console = Console(
             file=buf,
-            color_system=None if key else "standard",
-            force_terminal=not key,
+            # Non-terminal Rich output drops OSC 8 along with colour.
+            color_system="standard",
+            force_terminal=True,
             no_color=key,
             width=100_000,
             legacy_windows=False,
@@ -136,7 +137,9 @@ def render_text_ansi16(text: Text, *, no_color: bool = False) -> str:
         console, buf = cached
     try:
         console.print(text, end="", overflow="ignore", crop=False)
-        return buf.getvalue()
+        rendered = buf.getvalue()
+        # NO_COLOR suppresses SGR, not the link metadata the terminal needs.
+        return re.sub(r"\x1b\[[0-9;]*m", "", rendered) if no_color else rendered
     finally:
         buf.seek(0)
         buf.truncate(0)
@@ -198,6 +201,7 @@ class PrimaryStreamRenderer:
         glyph_mode: GlyphMode = "auto",
         no_color: bool | None = None,
         disclosure: DisclosureLevel = "minimal",
+        interactive: bool = True,
     ) -> None:
         # Rich's stdout proxy treats ANSI frame bytes as printable console output.
         self._stream = unwrap_tty_stream(stream) or stream
@@ -207,6 +211,7 @@ class PrimaryStreamRenderer:
         self._glyphs: GlyphSet = resolve_glyph_set(glyph_mode)
         self._no_color: bool = no_color_enabled() if no_color is None else no_color
         self._disclosure: DisclosureLevel = disclosure
+        self._interactive = interactive
 
         # Mutable tail geometry tracking (1 logical tail line == 1 physical row under ?7l)
         self._tail_line_count: int = 0
@@ -376,9 +381,9 @@ class PrimaryStreamRenderer:
             lines_img: list[str] = []
             if self._needs_gap():
                 lines_img.append("")
-            rendered_img = self._render_image_scrollback_lines(item)
-            if rendered_img:
-                lines_img.extend(rendered_img)
+            # Graphics capability probes may read stdin. An output-only host cannot probe.
+            if self._interactive:
+                lines_img.extend(self._render_image_scrollback_lines(item))
             parts = render_item_parts(
                 item,
                 cols=self._last_cols,
@@ -1245,6 +1250,7 @@ class PrimaryStreamRenderer:
             glyphs=self._glyphs,
             no_color=self._no_color,
             active_elicitation=store.active_elicitation,
+            show_interrupt_hint=self._interactive,
         )
         if ribbon is None:
             if self._status_toast and not self._last_status_lines:

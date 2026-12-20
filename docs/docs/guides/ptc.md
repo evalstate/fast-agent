@@ -1,0 +1,83 @@
+---
+title: PTC (Code Mode)
+description: Let the model call tools from Python, combine results and return just what it needs.
+social:
+  title: PTC (Code Mode)
+  tagline: Call tools from Python and keep large results out of context.
+  alt: fast-agent social card — PTC (Code Mode)
+---
+
+# PTC (Code Mode)
+
+**Programmatic tool calling (PTC)** lets the model write a short Python
+program to use tools. You still ask a question in plain language.
+
+Imagine asking which two customers had the highest sales last month. With
+direct tool calls, the model might read a list of customers and then a page
+of orders for each one. In Code Mode, a single program can fetch the orders
+in parallel, add up the totals and return just two names and amounts.
+
+## Where the code runs
+
+The model sends Python to a tool called `exec_sandbox`. **[Monty](https://github.com/pydantic/monty)**
+(`pydantic-monty`) is the default sandbox provider, bundled with fast-agent.
+You don't need a separate Python installation for the sandbox.
+
+Inside the sandbox, tools look like Python functions. The model gets the
+program's printed output and final expression, rather than every intermediate
+tool result. It can also use `store()` and `load()` to reuse a result in
+a later step.
+
+The sandbox restricts Python, but the tools it calls can still have real
+effects. For example, enabling `--shell` gives the agent access to your
+local shell. You don't need shell access for the example below.
+
+## Try it with Hugging Face
+
+On a local macOS or Linux terminal, start fast-agent with tool search enabled:
+
+```bash
+fast-agent go --ptc-search --url 'https://huggingface.co/mcp?bouquet=ptc'
+```
+
+Choose a model and sign in if prompted. Then ask:
+
+```text
+Find three trending papers on Hugging Face. Return only their titles and links.
+```
+
+The model can use `search_tools()` to find the relevant Python function
+and then call it to get the papers. In Live fullscreen, press **Shift+↑**
+and **Enter** to open the latest tool group. Expand a step to see the Python
+and its result. [Watch a tool search and call](tui.md#inspect-an-mcp-call).
+
+## What does the model know about a tool?
+
+A *stub* describes how to call a function: its name, parameters and return
+type. Open `/tools` to see which definitions the model gets:
+
+- **API** lists tools sent with each request, including `exec_sandbox`.
+- **Upfront** functions have stubs in the sandbox description.
+- **Searchable** functions are callable by name even before the model sees
+  their stubs. The model can look them up as needed.
+
+Already know which function to use? Run `/tools select`, press **Space**
+to check it and **Enter** to add a `^tool:` mention to your draft. Sending
+the message gives the model the definition without running the function.
+
+![Two checked functions in the tool picker. Only dataset rows has a filled dot.](../assets/readme/ptc-tool-select.png)
+
+Here both functions are selected, but the model already has the first
+definition (`●`). Only the second (`○`) adds tokens. Press **Ctrl+F** to
+filter by visibility or see which tools actually ran. The same filter works
+in the [Tools tab for one MCP server](../mcp/client-servers.md#inspect-tools-by-server).
+
+## When to use Code Mode
+
+Try `--ptc` for batches of lookups or large results you can filter in code.
+Use `--ptc-search` to defer eligible definitions even for a small catalog,
+or `--ptc-all` to include all stubs upfront. For a direct comparison, repeat
+the task with `--no-ptc`.
+
+Without a flag, fast-agent follows your [configuration and model defaults](../ref/config_file.md#programmatic-tool-calling-ptc).
+To review a run afterwards, see [Agent Traces](agent-traces.md).

@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 from io import BytesIO
 
@@ -6,8 +7,10 @@ import pytest
 from mcp.types import CallToolResult, ImageContent
 from PIL import Image
 
+from fast_agent import trace
 from fast_agent.config import Settings
 from fast_agent.context import Context
+from fast_agent.llm.provider.image_observations import responses_image_rewrites
 from fast_agent.llm.provider.openai.llm_deepseek import DeepSeekResponsesLLM
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 
@@ -116,3 +119,27 @@ def test_invalid_inline_image_has_payload_free_actionable_error() -> None:
     with pytest.raises(ValueError, match="8192px per side") as error:
         provider._build_response_args(items, provider.default_request_params, None)
     assert "PRIVATE" not in str(error.value)
+
+
+def test_resize_observation_uses_original_and_outbound_image_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(trace, "enabled", lambda: True)
+    provider = llm()
+    image = image_content((8194, 24))
+    items = provider._convert_extended_messages_to_provider(
+        [PromptMessageExtended(role="user", content=[image])]
+    )
+    args = provider._build_response_args(items, provider.default_request_params, None)
+    prepared = args["input"]
+    report = responses_image_rewrites(items, prepared)
+    assert report is not None
+    [decision] = report.decisions
+    assert decision["action"] == "resized"
+    assert decision["sha256"] == hashlib.sha256(base64.b64decode(image.data)).hexdigest()
+    url = prepared[0]["content"][0]["image_url"]
+    assert (
+        decision["output_sha256"]
+        == hashlib.sha256(base64.b64decode(url.split(",", 1)[1])).hexdigest()
+    )
+    assert "data:image" not in json.dumps(decision)

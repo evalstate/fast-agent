@@ -134,18 +134,18 @@ def show(r: dict[str, Any] | list[Any] | tuple[Any, ...], n: int = 40, pattern: 
 
 _RESULT_SHAPE = (
     "returns a dict of stdout, stderr, exit_code, status ('completed', 'failed', 'running', "
-    "...), process_id and truncated (True if a stream over a million characters lost its "
-    "middle)"
+    "...), process_id and truncated (True if output was dropped; up to a million characters "
+    "per stream)"
 )
 _PRINT_NOTE = (
     "- Shell: `r = {call}` " + _RESULT_SHAPE + ". Print only what you need, not `r` (a dict "
     "prints as one escaped line): `r['exit_code']`, the end of build and test logs "
-    "(`r['stdout'][-3000:]`), or lines you pick out. `show(r)` prints exit_code, status and both "
-    "streams (full up to `2*n` lines, default `n=40`), `show(r, pattern='error|fail')` prints "
-    "numbered matches, and `show(rs)` / `show({{label: r}})` formats a batch. You see at most about "
+    "(`r['stdout'][-3000:]`), or lines you pick out. `print(show(r))` displays exit_code, status "
+    "and both streams (full up to `2*n` lines, default `n=40`). Pass `pattern='error|fail'` to "
+    "`show` for numbered matches, or a list/`{{label: r}}` dict for a batch. You see at most about "
     "{limit} of printed output; a longer print loses its middle.{running}{stored}{retained}\n"
 )
-_PRINT_RUNNING = " If `status` is 'running', wait with `{wait}`, then print the end of its output."
+_PRINT_RUNNING = " If still 'running', `r = {wait}` gets the next output; recheck `r['status']`."
 _HELPERS_NOTE = (
     "- Shell: `r = {call}` " + _RESULT_SHAPE + ". Print `show(r)`, not `r` (a dict prints as "
     "one escaped line): it gives exit_code and status, then stderr and stdout, each in full up "
@@ -154,7 +154,7 @@ _HELPERS_NOTE = (
     "matches, or a list/`{{label: r}}` dict for a batch. You see at most about {limit} of printed "
     "output; a longer print loses its middle.{running}{stored}{retained}\n"
 )
-_HELPERS_RUNNING = " If `status` is 'running', `print(show({wait}))` waits for it."
+_HELPERS_RUNNING = " If still 'running', `print(show({wait}))` shows new output; recheck status."
 _STORE_NOTE = ' To use `r` in a later run, `await store("r", r)`.'
 _RETAINED_NOTE = " `{read}` searches kept output, if any."
 

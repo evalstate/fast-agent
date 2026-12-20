@@ -606,6 +606,7 @@ async def test_rebuilt_history_keeps_function_calls_before_their_responses() -> 
     [
         ("gemini-4-carbon", types.ThinkingLevel.MEDIUM),
         ("gemini-4-argon", types.ThinkingLevel.MEDIUM),
+        ("gemini-helium", types.ThinkingLevel.HIGH),
         ("gemini-4-hydrogen", types.ThinkingLevel.HIGH),
         ("models/gemini-4-hydrogen", types.ThinkingLevel.HIGH),
         (

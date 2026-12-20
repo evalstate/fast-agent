@@ -99,6 +99,34 @@ def test_muse_glimmer_together_applies_top_level_effort(
     assert extra_body == {"top_k": 64}
 
 
+@pytest.mark.parametrize("suffix", ["", "-NVFP4"])
+def test_glimmer_15_dedicated_endpoint_defaults_and_overrides(suffix: str) -> None:
+    wire_id = f"meta-models/Muse-Glimmer-1.5-30B{suffix}"
+    model = f"hf.{wire_id.lower()}"
+    resolved = ModelFactory.resolve_model_spec(model)
+    assert resolved.context_window == 1_048_576
+    assert resolved.model_params is not None
+    assert {"image/png", "video/mp4"} <= set(resolved.model_params.tokenizes)
+    assert resolved.resolve_ptc_enabled() is False
+    assert ModelFactory.resolve_model_spec(f"{model}?ptc=on").resolve_ptc_enabled() is True
+    llm = ModelFactory.create_factory_for_resolved_model(resolved)(
+        agent=LlmAgent(AgentConfig(name="glimmer-15")),
+        context=Context(
+            config=Settings(
+                hf=HuggingFaceSettings(base_url="https://test.endpoints.huggingface.cloud/v1")
+            )
+        ),
+    )
+    assert isinstance(llm, HuggingFaceLLM)
+    request = llm._prepare_api_request(
+        [{"role": "user", "content": "hello"}], None, llm.default_request_params
+    )
+    assert request["model"] == wire_id
+    assert request["extra_body"]["chat_template_kwargs"] == {"reasoning_effort": "xhigh"}
+    assert "max_tokens" not in request
+    assert llm._preserves_raw_reasoning_history(wire_id)
+
+
 @pytest.mark.parametrize("model", ["glimmer", "hf.meta-models/Muse-Glimmer-30B:novita"])
 @pytest.mark.parametrize(
     "query, window", [("", 98_304), ("?max_tokens=4096", 126_976)], ids=["default", "explicit-cap"]

@@ -45,7 +45,7 @@ from fast_agent.core.exceptions import AgentConfigError, EnvironmentStartupError
 from fast_agent.core.harness_app import DefaultHarnessApp
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.mcp.prompt_serialization import load_messages
-from fast_agent.session import ResumeSessionAgentsResult, SessionBusyError
+from fast_agent.session import ResumeSessionAgentsResult, SessionBusyError, SessionManager
 from fast_agent.session.hydrator import SessionHydrationWarning
 from fast_agent.session.snapshot import SessionSnapshot
 from fast_agent.tools.environment_registry import UnknownEnvironmentError
@@ -417,6 +417,24 @@ def test_apply_fast_args_rejects_no_home_resume_before_enabling_restore() -> Non
     assert "resume_requested" not in vars(fast.args)
 
 
+def _seed_resume_session(home: Path, session_id: str) -> None:
+    manager = SessionManager(home_override=home)
+    session = manager.create_session_with_id(session_id)
+
+    def set_acp_id(snapshot: SessionSnapshot) -> None:
+        snapshot.continuation.lineage.acp_session_id = "acp:abc"
+
+    session.patch_snapshot(set_acp_id)
+    (session.directory / "history_agent.json").write_text("[]", encoding="utf-8")
+    manager.close()
+
+
+@pytest.fixture
+def resume_home(tmp_path: Path) -> Path:
+    _seed_resume_session(tmp_path, "2607032031-AiS7lt")
+    return tmp_path
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("overrides", "execution_mode"),
@@ -432,8 +450,10 @@ def test_apply_fast_args_rejects_no_home_resume_before_enabling_restore() -> Non
 async def test_run_cli_flow_uses_harness_for_supported_modes(
     overrides: dict[str, object],
     execution_mode: str | None,
+    resume_home: Path,
 ) -> None:
     request = _make_request(result_file=None, message=None)
+    request.home = resume_home
     for field, value in overrides.items():
         setattr(request, field, value)
     if execution_mode is not None:
@@ -451,8 +471,9 @@ async def test_run_cli_flow_uses_harness_for_supported_modes(
 
 
 @pytest.mark.asyncio
-async def test_run_cli_flow_harness_resume_disables_core_double_restore() -> None:
+async def test_run_cli_flow_harness_resume_disables_core_double_restore(resume_home: Path) -> None:
     request = _make_request(result_file=None, message=None)
+    request.home = resume_home
     request.resume = "2607032031-AiS7lt"
     fast = _DummyFastRuntime()
     fast.args.resume_requested = True
@@ -468,8 +489,10 @@ async def test_run_cli_flow_harness_resume_disables_core_double_restore() -> Non
 @pytest.mark.asyncio
 async def test_run_cli_flow_harness_resume_queues_assistant_preview(
     monkeypatch: pytest.MonkeyPatch,
+    resume_home: Path,
 ) -> None:
     request = _make_request(result_file=None, message=None)
+    request.home = resume_home
     request.resume = "2607032031-AiS7lt"
     fast = _DummyFastRuntime()
     agent = fast.harness_app._agent("agent")
@@ -566,20 +589,18 @@ async def test_run_cli_flow_uses_direct_run_for_no_home() -> None:
     assert flow.calls == [(fast.direct_app, None, None)]
 
 
-def test_initial_harness_session_id_uses_explicit_resume_session(tmp_path: Path) -> None:
-    from fast_agent.session import SessionManager
-
-    SessionManager(home_override=tmp_path).create_session_with_id("2607032031-AiS7lt")
+@pytest.mark.parametrize("resume", ["2607032031-AiS7lt", "AiS7lt", "1", "acp:abc"])
+def test_initial_harness_session_id_uses_explicit_resume_session(
+    resume_home: Path, resume: str
+) -> None:
     request = _make_request(result_file=None, message=None)
-    request.home = tmp_path
-    request.resume = "2607032031-AiS7lt"
+    request.home = resume_home
+    request.resume = resume
 
     assert initial_harness_session_id(request) == "2607032031-AiS7lt"
 
 
 def test_initial_harness_session_id_preserves_concurrent_empty_session(tmp_path: Path) -> None:
-    from fast_agent.session import SessionManager
-
     manager = SessionManager(home_override=tmp_path)
     concurrent = manager.create_session_with_id("2607032031-Empty1")
     request = _make_request(result_file=None, message=None)
@@ -597,8 +618,6 @@ def test_initial_harness_session_id_uses_latest_resume_alias(
     tmp_path: Path,
     resume: str,
 ) -> None:
-    from fast_agent.session import SessionManager
-
     manager = SessionManager(home_override=tmp_path)
     session = manager.create_session_with_id("2607032031-AiS7lt")
     (session.directory / "history_agent.json").write_text("[]", encoding="utf-8")
@@ -614,7 +633,6 @@ def test_initial_harness_session_id_skips_latest_without_assistant_preview(
     tmp_path: Path,
 ) -> None:
     from fast_agent.mcp.prompt_serialization import save_messages
-    from fast_agent.session import SessionManager
 
     manager = SessionManager(home_override=tmp_path)
     assistant_session = manager.create_session_with_id("2607032031-AiS7lt")
@@ -697,9 +715,12 @@ async def test_run_cli_flow_handles_harness_startup_errors(
     expected_code: int,
     expect_handled: bool,
     error_substr: str | None,
+    tmp_path: Path,
 ) -> None:
     request = _make_request(result_file=None, message=None, **request_kwargs)
+    request.home = tmp_path
     if resume is not None:
+        _seed_resume_session(tmp_path, resume)
         request.resume = resume
     fast = _DummyFastRuntime(harness_error=error)
 
@@ -1852,6 +1873,105 @@ def test_apply_shell_cwd_policy_preflight_interactive(
             assert notices and expected_notice in notices[0]
         else:
             assert (tmp_path / cwd).is_dir()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True], ids=["mcp-agent", "agents-as-tools"])
+async def test_live_atif_exports_cached_mcp_and_local_tools_after_server_loss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wrapped: bool
+) -> None:
+    from mcp_types import ServerCapabilities, Tool
+
+    from fast_agent.agents.mcp_agent import McpAgent
+    from fast_agent.agents.workflow.agents_as_tools_agent import AgentsAsToolsAgent
+    from fast_agent.cli.runtime.agent_setup import _export_live_atif_trajectory
+    from fast_agent.config import MCPServerSettings
+    from fast_agent.context import Context
+    from fast_agent.mcp.mcp_aggregator import MCPAggregator
+    from fast_agent.mcp_server_registry import ServerRegistry
+
+    offline = False
+    requests: list[str] = []
+    remote_tool = Tool(
+        name="lookup",
+        description="Look up a record",
+        input_schema={"type": "object", "properties": {"key": {"type": "string"}}},
+    )
+
+    async def run_on_server(_aggregator, server_name, _call, *, detail_label, **_kwargs):
+        requests.append(server_name)
+        if offline:
+            raise ConnectionError("server disconnected")
+        assert detail_label == "list_tools"
+        return ListToolsResult(tools=[remote_tool])
+
+    async def get_capabilities(_aggregator, _server_name):
+        return ServerCapabilities.model_validate({"tools": {}})
+
+    def local_echo(text: str) -> str:
+        return text
+
+    monkeypatch.setattr(MCPAggregator, "run_on_server", run_on_server)
+    monkeypatch.setattr(MCPAggregator, "get_capabilities", get_capabilities)
+
+    settings = Settings()
+    context = Context(config=settings, server_registry=ServerRegistry(settings))
+    config = AgentConfig("agent", skills=[])
+    if wrapped:
+        agent = AgentsAsToolsAgent(
+            config,
+            [ToolAgent(AgentConfig("child"))],
+            context=context,
+            connection_persistence=False,
+            tools=[local_echo],
+        )
+    else:
+        agent = McpAgent(config, context=context, connection_persistence=False, tools=[local_echo])
+    output = tmp_path / "trajectory.json"
+    try:
+        await agent.initialize()
+        # Dynamically attached, not in the startup configuration. A live listing
+        # would recontact this server even immediately after the previous listing.
+        added = await agent.attach_mcp_server(
+            server_name="runtime",
+            server_config=MCPServerSettings(
+                url="https://mcp.example.invalid/mcp", transport="http", definition_cache=False
+            ),
+        )
+        listed = (await agent.list_tools()).tools
+        assert len(added.tools_added) == 1
+        assert {tool.name for tool in listed} >= set(added.tools_added) | {"local_echo"}
+        if wrapped:
+            assert "agent__child" in {tool.name for tool in listed}
+
+        offline = True
+        request_count = len(requests)
+        agent.load_message_history(
+            [PromptMessageExtended(role="user", content=[TextContent(type="text", text="hello")])]
+        )
+        await _export_live_atif_trajectory(
+            SimpleNamespace(_agent=lambda _: agent),
+            _make_request(result_file=None, trajectory_output=output),
+            transient_messages_by_agent=None,
+            session_manager=None,
+            harness_session=None,
+        )
+        assert len(requests) == request_count
+    finally:
+        await agent.shutdown()
+
+    definitions = json.loads(output.read_text())["agent"]["tool_definitions"]
+    assert definitions == [
+        {
+            "type": "function",
+            "function": {
+                "name": tool.name,
+                "description": tool.description or "",
+                "parameters": tool.input_schema,
+            },
+        }
+        for tool in listed
+    ]
 
 
 @pytest.mark.asyncio

@@ -403,14 +403,9 @@ def _build_sheet(
                 reporter.on_oauth_url(url.strip())
             elif etype == "wait_start":
                 cb_match = _CALLBACK_URI.search(msg)
-                reporter.on_callback_wait(
-                    cb_match.group(0) if cb_match else None,
-                    msg or "Waiting for OAuth callback…",
-                )
-            elif etype == "callback_received":
-                reporter.on_status("OAuth approved — completing token exchange…")
-            elif etype == "oauth_error" and msg:
-                reporter.on_status(f"OAuth: {msg}")
+                reporter.on_callback_wait(cb_match.group(0) if cb_match else None)
+            elif etype in ("callback_received", "wait_end", "oauth_error"):
+                reporter.on_oauth_status(etype)
 
         try:
             outcome = await mcp_runtime.handle_mcp_connect_settings(

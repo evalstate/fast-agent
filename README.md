@@ -26,7 +26,7 @@ uv tool install -U fast-agent-mcp
 # Verify providers, OAuth, and terminal capabilities
 fast-agent check
 
-# Start an interactive coding session with shell + programmatic tool calling
+# Start an interactive coding session with shell access
 fast-agent -x
 ```
 
@@ -46,20 +46,33 @@ fast-agent --image-gen
 fast-agent model llamacpp
 ```
 
-Inside a session, run shell commands with `!`, attach MCP servers with `/mcp connect`, manage skills with `/skills`, and install plugins with `/plugins add`. See the **[Installation & Quick Start Guide](https://fast-agent.ai/getting_started/installation/)**.
+[Watch a quick Git review in Live fullscreen](https://fast-agent.ai/guides/tui/#shell-integration) or try it yourself with `! git status`.
+
+Attach MCP servers with `/mcp connect`, manage skills with `/skills`, and install plugins with `/plugins add`. See the **[Installation & Quick Start Guide](https://fast-agent.ai/getting_started/installation/)**.
 
 ---
 
 ## Programmatic Tool Calling & Tool Search (`pydantic-monty`)
 
-Instead of serializing dozens of tool round-trips through the context window, **`fast-agent`** lets models write concise async Python executed inside a fast [`pydantic-monty`](https://github.com/pydantic/monty) sandbox:
+With [programmatic tool calling (Code Mode)](https://fast-agent.ai/guides/ptc/), the model writes async Python that runs in [Monty](https://github.com/pydantic/monty), the default sandbox provider. It can run independent calls concurrently with `asyncio.gather(...)`, filter results before returning them to the conversation, and keep intermediate values across turns with `store()` and `load()`.
 
-- **Concurrent orchestration**: batch independent shell commands, file reads, and MCP calls with `asyncio.gather(...)`, then filter and aggregate before returning a compact summary.
-- **On-demand Tool Search (`search_tools`) & `/tools select`**: large MCP tool catalogs stay deferred behind deterministic BM25F lexical search (`--ptc`), keeping prompts lean while preserving full static type-checking inside the sandbox. Connect to a server like `fast-agent -x --url https://huggingface.co/mcp` and run `/tools select` to inspect typed Python stubs, check token budgets, and attach specific functions (`^tool:<name>`) on demand.
-- **Persistent cell state**: keep structured intermediate values across sandbox turns via `store()` / `load()`.
+For large tool catalogs, `search_tools()` uses BM25F to find matching functions without sending every definition upfront. The sandbox still type-checks calls to deferred functions by default. Try it with Hugging Face on macOS or Linux:
+
+```bash
+fast-agent --ptc-search --url 'https://huggingface.co/mcp?bouquet=ptc'
+```
+
+Open `/tools` to see what the model receives. **API** lists tools sent with the request, including `exec_sandbox`. **Upfront** functions are described inside that sandbox tool. **Searchable** functions stay callable by name, and the model can look up their definitions with `search_tools()`.
+
+To give the model a definition yourself, run `/tools select`. Press **Space** to check a function and **Enter** to add a `^tool:` mention to your draft. This doesn't run the function.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/readme/ptc-tool-select.png" alt="fast-agent /tools select interactive picker connected to https://huggingface.co/mcp showing deferred PTC functions, token estimates, and typed Python stub preview" width="880" />
+  <picture>
+    <source media="all" srcset="./docs/docs/assets/readme/ptc-tool-select.png" />
+    <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/readme/ptc-tool-select.png" alt="Two functions checked in /tools select. Dataset rows is already in context at +0 tokens; dataset structure would add 702 tokens." width="880" />
+  </picture>
+  <br />
+  <sub>Checkboxes select definitions for the next message. A filled dot means the model already has the definition, so only the second selection adds tokens.</sub>
 </p>
 
 See **[CLI Reference (`fast-agent go`)](https://fast-agent.ai/ref/go_command/)** and **[Configuration](https://fast-agent.ai/ref/config_file/)**.
@@ -82,11 +95,22 @@ Explore interactive leaderboards, model comparisons, and raw trial traces at **[
 
 ## Built for Real Terminals
 
-`fast-agent` runs in your real primary terminal buffer — never trapping you in an alternate-screen TUI:
+`fast-agent go` opens **Live fullscreen** on supported terminals. Press **?** at an empty prompt for shortcuts, or type `/` to browse commands. **F3** cycles through **Minimal → Calm → Detail**. **F4** opens the inspector for timing, token usage, costs and MCP activity.
 
-- **Native scrollback & copy-paste**: full terminal scrollback, native mouse selection, true ANSI colors, and themeable syntax highlighting.
-- **Modern terminal protocols**: **OSC 133** prompt marks (jump between turns in Kitty, Ghostty, WezTerm, iTerm2), **OSC 7501** live lifecycle status, and **DEC Mode 2026** synchronized output for a flicker-free inline prompt and completion menu.
-- **Fast terminal diagnostics**: verify color depth, protocol support, and inline image capabilities anytime with `fast-agent check terminal`.
+You can inspect a single call without leaving **Minimal**. Press **Shift+↑** to focus the latest tool group, then **Enter** to open it. Use the arrow keys and **Enter** to expand a step. Press **Esc** to return to the prompt.
+
+<p align="center">
+  <picture>
+    <source media="all" srcset="./docs/docs/assets/tui/whoami-expanded.png" />
+    <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/tui/whoami-expanded.png" alt="Live transcript expanded to show Python searching for the Hugging Face profile tool, calling it and printing the result." width="740" />
+  </picture>
+  <br />
+  <sub>One question, two steps: find the profile tool, then call it. <a href="https://fast-agent.ai/guides/tui/#inspect-an-mcp-call">Watch the walkthrough</a>.</sub>
+</p>
+
+Prefer your terminal's native history and mouse selection? Press **Ctrl+O** to switch between fullscreen and scrollback, or start with `fast-agent go --live-mode scrollback`. One-shot prompts use scrollback automatically on capable terminals.
+
+Live supports **OSC 133** prompt marks, **OSC 7501** lifecycle status and **DEC Mode 2026** synchronized output. Run `fast-agent check terminal` to check graphics and status support. See the [terminal guide](https://fast-agent.ai/guides/tui/) or [Migrating to 0.11](https://fast-agent.ai/guides/migrating-to-0-11/).
 
 ---
 
@@ -99,7 +123,7 @@ Run `fast-agent -x` inside [Herdr](https://herdr.dev) / [`herdr-core`](https://g
 - **Prompt-cache keep-warm**: automatically keeps your provider prompt cache warm while waiting on long-running workers without mutating conversation history.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/guides/herdr-coordination.png" alt="fast-agent coordinating child workers inside Herdr with PTC sandbox and live cache warming" width="880" />
+  <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/guides/herdr-coordination.png" alt="fast-agent Live shows two running Herdr checks in the Tasks &amp; Queue inspector" width="880" />
 </p>
 
 Read the **[Herdr Guide](https://fast-agent.ai/guides/herdr/)** and **[Prompt-Cache Keep-Warm Guide](https://fast-agent.ai/guides/cache_warming/)**.
@@ -110,10 +134,23 @@ Read the **[Herdr Guide](https://fast-agent.ai/guides/herdr/)** and **[Prompt-Ca
 
 `fast-agent` is a full-featured Model Context Protocol client and server runtime covering Streamable HTTP, STDIO, OAuth, Elicitations, Sampling with Tools, **Skills over MCP** (`io.modelcontextprotocol/skills` with SHA-256 manifest verification), and **MCP Events** (SEP-3415 poll and push streams).
 
-Run `/mcp status` to inspect negotiated protocol era (`modern` / `legacy`), live `POST (JSON)` & `POST (SSE)` activity timelines, capability badges, and extension availability:
+Open `/mcp`, select a server and press **Tab** to reach **Tools**. With PTC enabled, **Ctrl+F** cycles through **All → In context → Not shown → Called** here and in `/tools`. Press **t** to open the selected tool in `/tools`. Call counts (×N) come from the agent's retained history.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/readme/mcp-transport.png" alt="fast-agent /mcp status transport diagnostics showing Streamable HTTP JSON/SSE timelines, Skills over MCP, and MCP Events" width="880" />
+  <picture>
+    <source media="all" srcset="./docs/docs/assets/tui/mcp-called.png" />
+    <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/tui/mcp-called.png" alt="The Hugging Face Tools tab filtered to Called. Both functions ran once, but only daily papers has a filled dot." width="880" />
+  </picture>
+  <br />
+  <sub>Both functions ran once (×1). Only daily papers has its definition in context (●).</sub>
+</p>
+
+The **Connection** tab shows the negotiated protocol era (`modern` or `legacy`), capabilities and extensions. The **Activity** tab shows live `POST (JSON)` and `POST (SSE)` timelines:
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/readme/mcp-transport.png" alt="Live MCP Activity tab showing a modern Streamable HTTP connection, POST JSON and SSE timelines, and per-method counts" width="880" />
+  <br />
+  <sub>Transport activity from a local MCP demo server.</sub>
 </p>
 
 ### Live MCP Demonstration Servers
@@ -136,7 +173,9 @@ See **[MCP Transport Diagnostics](https://fast-agent.ai/mcp/mcp-inspect-transpor
 Pass `--image-gen` (or `--image-gen=<model>`) for built-in `generate_image` and `edit_image` tools across OpenAI/Codex, xAI, and Google. Generated images render inline via Kitty, Sixel, or halfcell graphics and scroll naturally with your terminal history — verify graphics support with `fast-agent check terminal --image`:
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/readme/image-gen-terminal.png" alt="fast-agent --image-gen generating and rendering a retro cartoon space cat inline in the terminal" width="840" />
+  <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/readme/image-gen-terminal.png" alt="Live transcript showing the generate_image tool and a retro space-cat poster rendered inline via Sixel" width="840" />
+  <br />
+  <sub>Inline Sixel rendering with a sample image returned by a local test endpoint.</sub>
 </p>
 
 ---
@@ -150,7 +189,9 @@ Extend `fast-agent` with lightweight Python plugins installed globally or per-pr
 - **Usage & cost analytics (`usage-tracker`)**: `/stats`, `/cost`, and `/performance` with per-turn cost/TTFT bars and a multi-machine SQLite ledger, plus `edit-assistant` (`/peek`, `/edit-last`).
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/readme/stats-dashboard.png" alt="fast-agent /stats 7d output from the usage-tracker plugin showing tokens, cost, cache hit rate, model mix, and activity rhythm" width="760" />
+  <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/readme/stats-dashboard.png" alt="Live /stats 7d dashboard showing token and cost totals, cache hit rate, model mix, and an hourly activity heatmap" width="760" />
+  <br />
+  <sub>The usage-tracker dashboard with sample usage data.</sub>
 </p>
 
 ```bash
@@ -169,6 +210,8 @@ Full guides, configuration references, and API docs live at **[fast-agent.ai](ht
 | Topic | Link |
 | --- | --- |
 | Getting Started & Installation | [fast-agent.ai/getting_started](https://fast-agent.ai/getting_started/installation/) |
+| Live Terminal & Tool Inspection | [Terminal guide](https://fast-agent.ai/guides/tui/) · [Terminal reference](https://fast-agent.ai/ref/terminal/) |
+| Code Mode & Trace Export | [PTC (Code Mode)](https://fast-agent.ai/guides/ptc/) · [Agent Traces](https://fast-agent.ai/guides/agent-traces/) · [ATIF](https://fast-agent.ai/guides/atif/) |
 | Models, Providers & Local Overlays (`llama.cpp`, HF, Codex, Anthropic, OpenAI, Gemini, xAI) | [fast-agent.ai/models](https://fast-agent.ai/models/llm_providers/) |
 | Agents, Workflows & AgentCards | [fast-agent.ai/agents](https://fast-agent.ai/agents/) |
 | MCP Client, Server, OAuth, Events & Skills | [fast-agent.ai/mcp](https://fast-agent.ai/mcp/) |

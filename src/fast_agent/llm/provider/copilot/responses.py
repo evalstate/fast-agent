@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from contextvars import ContextVar
-from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final
 
 from fast_agent.event_progress import ProgressAction
@@ -22,6 +20,7 @@ from fast_agent.llm.provider.copilot.policy import (
     reject_overrides,
     request_headers,
 )
+from fast_agent.llm.provider.image_observations import finish_image_uploads
 from fast_agent.llm.provider.openai.responses import (
     ResponsesActiveTransport,
     ResponsesLLM,
@@ -38,7 +37,7 @@ from fast_agent.llm.provider.openai.responses_websocket import (
     merge_headers_case_insensitive,
     resolve_responses_ws_url,
 )
-from fast_agent.llm.provider.request_images import ImageBudget, request_bytes
+from fast_agent.llm.provider.request_images import ImageBudget, ImageFitReport
 from fast_agent.llm.provider_types import Provider
 from fast_agent.mcp.mime_utils import guess_mime_type
 
@@ -63,9 +62,6 @@ class CopilotResponsesLLM(broker.CopilotProviderMixin, ResponsesLLM):
             raise ValueError("Copilot provider web fetch is not supported.")
         self._init_copilot_endpoint("copilot_responses_endpoint")
         self._image_uploads = CopilotImageUploads()
-        self._copilot_body_overhead: ContextVar[int] = ContextVar(
-            "copilot_responses_body_overhead", default=0
-        )
         kwargs.pop("provider", None)
         super().__init__(provider=Provider.COPILOT, **kwargs)
         if get_copilot_model(self.default_request_params.model or "").wire_api != "responses":
@@ -84,28 +80,6 @@ class CopilotResponsesLLM(broker.CopilotProviderMixin, ResponsesLLM):
             url_image_slots=MAX_RESPONSES_URL_IMAGES,
             max_url_images=MAX_RESPONSES_URL_IMAGES,
         )
-
-    async def _normalize_request_files(
-        self,
-        client: AsyncOpenAI,
-        input_items: list[dict[str, Any]],
-        *,
-        display_model: str,
-        request_params: RequestParams | None = None,
-        tools: list[Tool] | None = None,
-    ) -> list[dict[str, Any]]:
-        overhead = self._responses_body_overhead(input_items, request_params, tools)
-        token = self._copilot_body_overhead.set(overhead)
-        try:
-            return await super()._normalize_request_files(
-                client,
-                input_items,
-                display_model=display_model,
-                request_params=request_params,
-                tools=tools,
-            )
-        finally:
-            self._copilot_body_overhead.reset(token)
 
     def _provider_config_fallback_sections(self) -> tuple[str, ...]:
         return ()
@@ -260,7 +234,22 @@ class CopilotResponsesLLM(broker.CopilotProviderMixin, ResponsesLLM):
     async def _normalize_input_files(
         self, client: AsyncOpenAI, input_items: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
+        normalized, _ = await self._normalize_request_files(
+            client, input_items, display_model=self._copilot_endpoint.get().model_id
+        )
+        return normalized
+
+    async def _normalize_request_files(
+        self,
+        client: AsyncOpenAI,
+        input_items: list[dict[str, Any]],
+        *,
+        display_model: str,
+        request_params: RequestParams | None = None,
+        tools: list[Tool] | None = None,
+    ) -> tuple[list[dict[str, Any]], ImageFitReport]:
         reject_files(input_items)
+        overhead = self._responses_body_overhead(input_items, request_params, tools)
         # Responses accepts both shorthand strings and lists of content blocks.
         # Normalize only block lists and leave the caller's history untouched.
         normalized_items: list[dict[str, Any]] = []
@@ -273,9 +262,6 @@ class CopilotResponsesLLM(broker.CopilotProviderMixin, ResponsesLLM):
             normalized_items.append(updated)
         input_items = normalized_items
         endpoint = self._copilot_endpoint.get()
-        display_model = (
-            f"{endpoint.model_id} [ws]" if endpoint.transport == "websocket" else endpoint.model_id
-        )
         uploaded = False
 
         def on_progress(count: int, total: int) -> None:
@@ -284,8 +270,15 @@ class CopilotResponsesLLM(broker.CopilotProviderMixin, ResponsesLLM):
             self._log_upload_progress(count, total, model=display_model, noun="image")
 
         spec = get_copilot_model(endpoint.model_id)
-        budget = self._copilot_image_budget(spec, self._copilot_body_overhead.get())
+        budget = self._copilot_image_budget(spec, overhead)
         fitted_payload, report = self._image_fitter.fit({"input": input_items}, budget)
+        # Copilot attachments are distinct from the unsupported OpenAI Files API.
+        normalized = await self._image_uploads.normalize(
+            {"input": fitted_payload["input"]}, endpoint, on_progress=on_progress
+        )
+        normalized, report = finish_image_uploads(
+            normalized, report, self._image_fitter, budget, "responses"
+        )
         if report.changed:
             self.logger.info(
                 "Fitted inline images to Copilot Responses request budget",
@@ -300,24 +293,10 @@ class CopilotResponsesLLM(broker.CopilotProviderMixin, ResponsesLLM):
                     "dimensions": report.dimensions,
                 },
             )
-        # Copilot attachments are distinct from the unsupported OpenAI Files API.
-        normalized = await self._image_uploads.normalize(
-            {"input": fitted_payload["input"]}, endpoint, on_progress=on_progress
-        )
-        if (
-            report.images
-            and budget.max_request_bytes is not None
-            and request_bytes(normalized) > budget.max_request_bytes
-        ):
-            normalized, _ = self._image_fitter.fit(
-                normalized,
-                replace(budget, url_image_slots=0),
-                update_watermark=False,
-            )
         if uploaded:
             # Uploads run after the Sending event here; restore it for the request.
             self._log_chat_progress(self.chat_turn(), model=display_model)
-        return normalized["input"]
+        return normalized["input"], report
 
     @property
     def web_search_supported(self) -> bool:

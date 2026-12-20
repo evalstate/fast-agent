@@ -2,21 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Final, Literal
+from typing import TYPE_CHECKING, Final, Literal
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpx
-from pydantic import BaseModel, ConfigDict, ValidationError
 
 from fast_agent.cli.commands.url_parser import normalize_auth_token
 from fast_agent.llm.llamacpp_discovery import (
     DEFAULT_DISCOVERY_TIMEOUT_SECONDS,
+    LLAMA_CPP_READY_STATES,
     LlamaCppChatTemplateCaps,
     LlamaCppDiscoveryError,
     LlamaCppServerEndpoints,
+    llamacpp_input_tokenizes,
     match_llamacpp_model_database_entry,
     normalize_llamacpp_url,
     parse_llamacpp_props_details,
@@ -36,16 +40,17 @@ from fast_agent.llm.provider_types import Provider
 from fast_agent.utils.numeric import positive_int_or_none
 from fast_agent.utils.text import strip_casefold, strip_to_none
 
+if TYPE_CHECKING:
+    from fast_agent.llm.llamacpp_discovery import LlamaCppPropsDetails
+
+_MAX_PROBE_BYTES: Final[int] = 2 * 1024 * 1024
 _HF_ENDPOINT_HOST_SUFFIX: Final[str] = ".endpoints.huggingface.cloud"
 _LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"localhost", "127.0.0.1", "::1"})
 _LLAMACPP_PROPS_MARKER_KEYS: Final[frozenset[str]] = frozenset(
     {
         "default_generation_settings",
-        "modalities",
-        "model_alias",
         "chat_template_caps",
         "total_slots",
-        "build_info",
     }
 )
 
@@ -62,6 +67,14 @@ type EndpointAuthSource = Literal[
 
 class ModelUrlDiscoveryError(RuntimeError):
     """Raised when `--model-url` endpoint discovery or authentication fails."""
+
+
+class ModelUrlAccessDenied(ModelUrlDiscoveryError):
+    """The endpoint rejected catalog access (HTTP 401 or 403)."""
+
+
+class ModelUrlEmptyCatalog(ModelUrlDiscoveryError):
+    """The endpoint returned a catalog with no selectable models."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +115,17 @@ class ModelUrlModelListing:
     training_context_window: int | None = None
     aliases: tuple[str, ...] = ()
     status: str | None = None
+    configured_context_window: int | None = None
+    input_modalities: tuple[str, ...] | None = None
+    parent: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _LlamaCppProps:
+    details: LlamaCppPropsDetails | None
+    is_router: bool
+    version: str | None
+    model_path: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,8 +138,11 @@ class ModelUrlDiscoveryCatalog:
     models_url: str
     models: tuple[ModelUrlModelListing, ...]
     auth: ModelUrlAuth
-    initial_props_payload: object | None = None
-    initial_props_url: str | None = None
+    llama_props: _LlamaCppProps | None = None
+
+    @property
+    def server_label(self) -> str:
+        return {"llamacpp": "llama.cpp", "vllm": "vLLM", "generic": "Compatible"}[self.server_kind]
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,37 +164,9 @@ class ModelUrlDiscoveredModel:
         return (
             self.runtime_context_window
             or self.listing.max_model_len
+            or self.listing.configured_context_window
             or self.listing.training_context_window
         )
-
-
-class _EndpointModelMetaPayload(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    n_ctx: object = None
-    n_ctx_train: object = None
-
-
-class _EndpointModelStatusPayload(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    value: str | None = None
-
-
-class _EndpointModelPayload(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    id: str | None = None
-    owned_by: str | None = None
-    root: str | None = None
-    max_input_tokens: object = None
-    max_prompt_tokens: object = None
-    max_model_len: object = None
-    n_ctx: object = None
-    context_length: object = None
-    aliases: list[str] | None = None
-    meta: _EndpointModelMetaPayload | None = None
-    status: _EndpointModelStatusPayload | str | None = None
 
 
 def _normalized_hostname(url: str) -> str | None:
@@ -202,7 +201,7 @@ def is_huggingface_endpoint_url(url: str) -> bool:
 
 
 def normalize_model_url(url: str) -> LlamaCppServerEndpoints:
-    """Normalize a bare origin or `.../v1` endpoint URL."""
+    """Normalize a server URL, OpenAI base URL, or pasted model-listing URL."""
     raw = url.strip()
     if not raw:
         raise ModelUrlDiscoveryError("Model URL cannot be empty.")
@@ -251,6 +250,7 @@ def resolve_model_url_auth(
     model_auth: str | None = None,
     api_key_env: str | None = None,
     config: object | None = None,
+    allow_implicit_auth: bool = True,
 ) -> ModelUrlAuth:
     """Resolve provider and fail-closed credentials for `--model-url`.
 
@@ -261,6 +261,8 @@ def resolve_model_url_auth(
        using `HF_TOKEN` then `hf.api_key` in config/secrets (never `~/.cache/huggingface/token`).
     4. For non-HF hosts: `Provider.GENERIC`, using `GENERIC_API_KEY` only for `https://`
        or loopback (`localhost` / `127.0.0.1` / `::1`) URLs, else unauthenticated.
+
+    With `allow_implicit_auth=False`, only the two explicit credential sources are used.
     """
     endpoints = normalize_model_url(url)
     parsed = urlsplit(endpoints.request_base_url)
@@ -306,6 +308,9 @@ def resolve_model_url_auth(
             api_key_env=env_name,
             is_hf_endpoint=is_hf,
         )
+
+    if not allow_implicit_auth:
+        return ModelUrlAuth(provider=provider, source="none", is_hf_endpoint=is_hf)
 
     if is_hf:
         hf_env_token = ProviderKeyManager.get_env_var("hf")
@@ -354,12 +359,59 @@ def resolve_model_url_auth(
     )
 
 
+def _probe_client(
+    auth: ModelUrlAuth, timeout_seconds: float, transport: httpx.AsyncBaseTransport | None
+) -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        headers={**auth.headers(), "Accept-Encoding": "identity"},
+        timeout=timeout_seconds,
+        transport=transport,
+        follow_redirects=False,
+    )
+
+
+async def _probe_json(client: httpx.AsyncClient, url: str, deadline: float) -> object:
+    # HTTPX's read timeout restarts for each chunk. All requests count against one
+    # wall-clock budget, but optional probes must not discard an already valid list.
+    if asyncio.get_running_loop().time() >= deadline:
+        raise TimeoutError
+    async with asyncio.timeout_at(deadline):
+        return await _read_probe_json(client, url)
+
+
+async def _read_probe_json(client: httpx.AsyncClient, url: str) -> object:
+    async with client.stream("GET", url) as response:
+        response.raise_for_status()
+        # Avoid expanding compressed data before enforcing the byte limit.
+        if response.headers.get("Content-Encoding", "identity").strip().lower() != "identity":
+            raise ModelUrlDiscoveryError("Unexpected compressed model endpoint response.")
+        body = bytearray()
+        async for chunk in response.aiter_bytes():
+            if len(body) + len(chunk) > _MAX_PROBE_BYTES:
+                raise ModelUrlDiscoveryError(
+                    f"Model endpoint response exceeds {_MAX_PROBE_BYTES} bytes."
+                )
+            body.extend(chunk)
+        return json.loads(body)
+
+
+async def _optional_probe_json(
+    client: httpx.AsyncClient, url: str, deadline: float
+) -> dict[str, object] | None:
+    try:
+        payload = await _probe_json(client, url, deadline)
+    except (httpx.HTTPError, TimeoutError, ValueError, RecursionError, ModelUrlDiscoveryError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
 async def discover_model_url_catalog(
     url: str,
     *,
     model_auth: str | None = None,
     api_key_env: str | None = None,
     config: object | None = None,
+    allow_implicit_auth: bool = True,
     timeout_seconds: float = DEFAULT_DISCOVERY_TIMEOUT_SECONDS,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> ModelUrlDiscoveryCatalog:
@@ -370,80 +422,58 @@ async def discover_model_url_catalog(
         model_auth=model_auth,
         api_key_env=api_key_env,
         config=config,
+        allow_implicit_auth=allow_implicit_auth,
     )
-    headers = resolved_auth.headers()
-    models_url = endpoints.models_urls()[0]
-
-    async with httpx.AsyncClient(timeout=timeout_seconds, transport=transport) as client:
-        try:
-            response = await client.get(models_url, headers=headers)
-        except httpx.HTTPError as exc:
-            raise ModelUrlDiscoveryError(
-                f"Unable to reach model endpoint {models_url} ({type(exc).__name__})."
-            ) from None
-
-        if response.status_code in {401, 403}:
-            raise ModelUrlDiscoveryError(
-                _format_unauthorized_error(
-                    models_url,
-                    auth=resolved_auth,
-                    status_code=response.status_code,
-                )
-            )
-        try:
-            response.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            raise ModelUrlDiscoveryError(
-                f"Model endpoint {models_url} returned HTTP {response.status_code}."
-            ) from exc
-
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            raise ModelUrlDiscoveryError(
-                f"Model endpoint {models_url} returned invalid JSON: {exc}"
-            ) from exc
-
-        models = _parse_models_payload(payload)
-        if not models:
-            raise ModelUrlDiscoveryError(f"Model endpoint {models_url} returned no models.")
-
+    deadline = asyncio.get_running_loop().time() + timeout_seconds
+    async with _probe_client(resolved_auth, timeout_seconds, transport) as client:
+        models, models_url = await _discover_endpoint_models(
+            client, endpoints, auth=resolved_auth, deadline=deadline
+        )
+        has_llamacpp_owner = any(
+            strip_casefold(item.owned_by or "") == "llamacpp" for item in models
+        )
+        has_vllm_owner = any(strip_casefold(item.owned_by or "") == "vllm" for item in models)
         server_kind: EndpointServerKind
         server_version: str | None = None
-        initial_props_payload: object | None = None
-        initial_props_url: str | None = None
+        llama_props: _LlamaCppProps | None = None
 
-        if _has_llamacpp_owner(models):
-            props_probe = await _probe_llamacpp_props(
-                client=client,
-                endpoints=endpoints,
-                headers=headers,
-                models=models,
+        if has_llamacpp_owner or not has_vllm_owner:
+            props_url = endpoints.props_urls()[0]
+            llama_props = _parse_llamacpp_props(
+                await _optional_probe_json(client, props_url, deadline),
+                known_llamacpp=has_llamacpp_owner,
             )
-            if props_probe is not None:
-                server_kind = "llamacpp"
-                initial_props_payload, initial_props_url = props_probe
-            else:
-                server_kind = "llamacpp"
-        elif _looks_like_vllm(models):
+
+        if has_llamacpp_owner or llama_props is not None:
+            server_kind = "llamacpp"
+            server_version = llama_props.version if llama_props is not None else None
+        elif has_vllm_owner:
             server_kind = "vllm"
-            server_version = await _probe_vllm_version(
-                client=client,
-                server_url=endpoints.server_url,
-                headers=headers,
-            )
+            version_url = f"{endpoints.server_url.rstrip('/')}/version"
+            version_payload = await _optional_probe_json(client, version_url, deadline)
+            if version_payload is not None:
+                server_version = _endpoint_text(version_payload.get("version"))
         else:
-            props_probe = await _probe_llamacpp_props(
-                client=client,
-                endpoints=endpoints,
-                headers=headers,
-                models=models,
-            )
-            if props_probe is not None:
-                server_kind = "llamacpp"
-                initial_props_payload, initial_props_url = props_probe
-            else:
-                server_kind = "generic"
+            server_kind = "generic"
+
+    # Show the same available runtime limit when browsing as when opening Tune.
+    if server_kind == "vllm":
+        limits = {m.model_id: m.max_model_len for m in models if not m.parent}
+        models = tuple(
+            replace(m, max_model_len=limits[m.parent])
+            if not m.max_model_len and m.parent and m.parent in limits
+            else m
+            for m in models
+        )
+    elif (
+        llama_props
+        and not llama_props.is_router
+        and len(models) == 1
+        and models[0].status is None
+        and llama_props.details
+        and llama_props.details.runtime_context_window
+    ):
+        models = (replace(models[0], max_model_len=llama_props.details.runtime_context_window),)
 
     return ModelUrlDiscoveryCatalog(
         endpoints=endpoints,
@@ -452,9 +482,52 @@ async def discover_model_url_catalog(
         models_url=models_url,
         models=models,
         auth=resolved_auth,
-        initial_props_payload=initial_props_payload,
-        initial_props_url=initial_props_url,
+        llama_props=llama_props,
     )
+
+
+async def _discover_endpoint_models(
+    client: httpx.AsyncClient,
+    endpoints: LlamaCppServerEndpoints,
+    *,
+    auth: ModelUrlAuth,
+    deadline: float,
+) -> tuple[tuple[ModelUrlModelListing, ...], str]:
+    models_url, legacy_url = endpoints.models_urls()
+    try:
+        try:
+            payload = await _probe_json(client, models_url, deadline)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in {404, 405} or models_url == legacy_url:
+                raise
+            # llama.cpp also registers the unversioned alias. Do not fall back
+            # after access denial, redirects, malformed responses, or timeouts.
+            models_url = legacy_url
+            payload = await _probe_json(client, models_url, deadline)
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        if status in {401, 403}:
+            raise ModelUrlAccessDenied(
+                _format_unauthorized_error(models_url, auth=auth, status_code=status)
+            ) from None
+        raise ModelUrlDiscoveryError(
+            f"Model endpoint {models_url} returned HTTP {status}."
+        ) from None
+    except (TimeoutError, httpx.TimeoutException):
+        raise ModelUrlDiscoveryError("Model endpoint discovery timed out.") from None
+    except httpx.HTTPError as exc:
+        raise ModelUrlDiscoveryError(
+            f"Unable to reach model endpoint {models_url} ({type(exc).__name__})."
+        ) from None
+    except (ValueError, RecursionError):
+        raise ModelUrlDiscoveryError(
+            f"Model endpoint {models_url} returned invalid JSON."
+        ) from None
+
+    models = _parse_models_payload(payload)
+    if not models:
+        raise ModelUrlEmptyCatalog(f"Model endpoint {models_url} returned no models.")
+    return models, models_url
 
 
 async def interrogate_model_url_model(
@@ -472,39 +545,64 @@ async def interrogate_model_url_model(
             f"{catalog.endpoints.request_base_url}."
         )
 
-    runtime_context_window: int | None = listing.max_model_len
+    runtime_context_window = listing.max_model_len
     max_output_tokens: int | None = None
     tokenizes: tuple[str, ...] | None = None
     model_alias: str | None = None
+    model_root = listing.root
     chat_template_caps: LlamaCppChatTemplateCaps | None = None
 
     if catalog.server_kind == "llamacpp":
-        props_payload = catalog.initial_props_payload if len(catalog.models) == 1 else None
-        if props_payload is None:
-            props_payload = await _fetch_llamacpp_props_for_model(
-                catalog=catalog,
-                model_id=model_id,
-                timeout_seconds=timeout_seconds,
-                transport=transport,
-            )
-        if props_payload is not None:
-            try:
-                details = parse_llamacpp_props_details(props_payload)
-            except LlamaCppDiscoveryError as exc:
-                raise ModelUrlDiscoveryError(str(exc)) from exc
-            if details.runtime_context_window is not None:
-                runtime_context_window = details.runtime_context_window
+        props = catalog.llama_props
+        # A router with one model still returns router-wide (dummy) props.
+        # A status-bearing model card also identifies older routers.
+        is_router = (
+            (props is not None and props.is_router)
+            or len(catalog.models) > 1
+            or listing.status is not None
+        )
+        if is_router:
+            props = None
+            if listing.status in LLAMA_CPP_READY_STATES:
+                props_url = catalog.endpoints.props_urls(model_id=model_id, autoload=False)[0]
+                deadline = asyncio.get_running_loop().time() + timeout_seconds
+                async with _probe_client(catalog.auth, timeout_seconds, transport) as client:
+                    props = _parse_llamacpp_props(
+                        await _optional_probe_json(client, props_url, deadline),
+                        known_llamacpp=True,
+                    )
+                # Upstream launches the child using the canonical ID as its
+                # alias. A proxy that ignores `model` can return another model.
+                if props is not None and props.details is not None:
+                    alias = props.details.model_alias
+                    if alias is not None and alias != model_id and alias not in listing.aliases:
+                        props = None
+        # Older servers expose capabilities in props only. Prefer current slot
+        # metadata when available, but don't replace known modalities with default
+        # text-only values if the optional props response omits them.
+        if props is not None and props.details is not None:
+            details = props.details
+            runtime_context_window = details.runtime_context_window or runtime_context_window
             max_output_tokens = details.max_output_tokens
-            tokenizes = details.tokenizes
+            if details.has_modalities:
+                tokenizes = details.tokenizes
             model_alias = details.model_alias
+            model_root = model_root or props.model_path
             chat_template_caps = details.chat_template_caps
+        if tokenizes is None and listing.input_modalities is not None:
+            tokenizes = llamacpp_input_tokenizes(listing.input_modalities)
+    parent = _vllm_base_listing(catalog, listing)
+    if parent is not None:
+        runtime_context_window = runtime_context_window or parent.max_model_len
 
     matched = match_llamacpp_model_database_entry(
         listing.model_id,
-        root=listing.root,
+        root=model_root,
         model_alias=model_alias,
         aliases=listing.aliases,
     )
+    if matched is None and parent is not None:
+        matched = match_llamacpp_model_database_entry(parent.model_id, root=parent.root)
 
     return ModelUrlDiscoveredModel(
         listing=listing,
@@ -570,10 +668,7 @@ def build_model_url_runtime_model_parameters(
         "reasoning_content"
         if (
             discovered.chat_template_caps is not None
-            and (
-                discovered.chat_template_caps.supports_reasoning_effort
-                or discovered.chat_template_caps.supports_preserve_reasoning
-            )
+            and discovered.chat_template_caps.supports_reasoning_effort
         )
         else None
     )
@@ -615,12 +710,16 @@ def build_ephemeral_model_url_overlay(
     discovered: ModelUrlDiscoveredModel,
     catalog: ModelUrlDiscoveryCatalog,
     overlay_name: str | None = None,
+    unique_route: bool = False,
 ) -> LoadedModelOverlay:
     """Build an in-memory runnable overlay for `fast-agent --model-url`."""
     resolved_name = overlay_name or default_model_url_overlay_name(
         discovered.listing.model_id,
         server_kind=catalog.server_kind,
     )
+    if unique_route and not overlay_name:
+        # Keep picker routes distinct without treating their keys as user-chosen aliases.
+        resolved_name = f"{resolved_name[:48]}-{uuid4().hex[:16]}"
     runtime_params = build_model_url_runtime_model_parameters(
         discovered,
         provider=catalog.auth.provider,
@@ -628,11 +727,33 @@ def build_ephemeral_model_url_overlay(
     conn_auth, conn_api_key_env, override_api_key = catalog.auth.overlay_connection_auth()
     model_leaf = discovered.listing.model_id.rsplit("/", 1)[-1] or discovered.listing.model_id
     label = discovered.model_alias or model_leaf
-    clamped_live_max_output = (
-        min(discovered.max_output_tokens, runtime_params.context_window)
-        if discovered.max_output_tokens is not None
-        else None
+    caps = discovered.chat_template_caps
+    metadata = ModelOverlayMetadata(
+        context_window=runtime_params.context_window,
+        max_output_tokens=(
+            runtime_params.max_output_tokens
+            if (
+                discovered.max_output_tokens is not None
+                or (
+                    discovered.server_kind == "llamacpp"
+                    and discovered.matched_database_model is None
+                )
+            )
+            else None
+        ),
+        tokenizes=list(runtime_params.tokenizes),
+        reasoning_effort_spec=(
+            caps.reasoning_effort_override(runtime_params.reasoning_effort_spec)
+            if caps is not None
+            else None
+        ),
     )
+    if (
+        caps is not None
+        and discovered.matched_database_model is None
+        and runtime_params.reasoning == "reasoning_content"
+    ):
+        metadata.reasoning = "reasoning_content"
     default_max_tokens = (
         discovered.max_output_tokens
         if (
@@ -653,14 +774,10 @@ def build_ephemeral_model_url_overlay(
             api_key_env=conn_api_key_env,
         ),
         defaults=ModelOverlayDefaults(max_tokens=default_max_tokens),
-        metadata=ModelOverlayMetadata(
-            context_window=runtime_params.context_window,
-            max_output_tokens=clamped_live_max_output,
-            tokenizes=list(runtime_params.tokenizes),
-        ),
+        metadata=metadata,
         picker=ModelOverlayPicker(
             label=label,
-            description=f"Connected via --model-url ({catalog.server_kind})",
+            description=f"{catalog.server_label} endpoint",
             current=True,
         ),
     )
@@ -701,16 +818,26 @@ def _format_unauthorized_error(
     )
 
 
+def _endpoint_text(value: object) -> str | None:
+    return strip_to_none(value) if isinstance(value, str) else None
+
+
+def _endpoint_dict(value: object) -> dict[str, object]:
+    return value if isinstance(value, dict) else {}
+
+
+def _endpoint_strings(value: object) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        return ()
+    return tuple(text for item in value if (text := _endpoint_text(item)) is not None)
+
+
 def _parse_models_payload(payload: object) -> tuple[ModelUrlModelListing, ...]:
-    raw_items: object
-    if isinstance(payload, list):
-        raw_items = payload
-    elif isinstance(payload, dict):
+    raw_items: object = payload
+    if isinstance(payload, dict):
         raw_items = payload.get("data")
         if not isinstance(raw_items, list):
             raw_items = payload.get("models")
-    else:
-        raw_items = None
 
     if not isinstance(raw_items, list):
         raise ModelUrlDiscoveryError(
@@ -718,144 +845,106 @@ def _parse_models_payload(payload: object) -> tuple[ModelUrlModelListing, ...]:
         )
 
     models: list[ModelUrlModelListing] = []
+    seen: set[str] = set()
     for raw_item in raw_items:
-        if not isinstance(raw_item, dict):
+        item = _endpoint_dict(raw_item)
+        model_id = _endpoint_text(item.get("id"))
+        if model_id is None or model_id in seen:
             continue
-        try:
-            parsed = _EndpointModelPayload.model_validate(raw_item)
-        except ValidationError:
-            continue
-        model_id = strip_to_none(parsed.id)
-        if model_id is None:
-            continue
-        aliases = tuple(
-            alias
-            for raw_alias in (parsed.aliases or [])
-            if (alias := strip_to_none(raw_alias)) is not None
+        seen.add(model_id)
+
+        owner = _endpoint_text(item.get("owned_by"))
+        normalized_owner = strip_casefold(owner) if owner is not None else None
+        raw_status = item.get("status")
+        status = _endpoint_text(raw_status) or _endpoint_text(
+            _endpoint_dict(raw_status).get("value")
         )
-        raw_status = (
-            parsed.status
-            if isinstance(parsed.status, str)
-            else (parsed.status.value if parsed.status is not None else None)
+        status = strip_casefold(status) if status is not None else None
+        meta = _endpoint_dict(item.get("meta"))
+        arch = _endpoint_dict(item.get("architecture"))
+        input_modalities = tuple(
+            modality.lower() for modality in _endpoint_strings(arch.get("input_modalities"))
         )
-        resolved_max_model_len = (
-            positive_int_or_none(parsed.max_input_tokens)
-            or positive_int_or_none(parsed.max_prompt_tokens)
-            or positive_int_or_none(parsed.max_model_len)
-            or positive_int_or_none(parsed.n_ctx)
-            or positive_int_or_none(parsed.context_length)
-            or positive_int_or_none(parsed.meta.n_ctx if parsed.meta is not None else None)
+
+        slot_ctx = positive_int_or_none(meta.get("n_ctx")) or positive_int_or_none(
+            item.get("n_ctx")
         )
+        context_length = positive_int_or_none(item.get("context_length"))
+        served_max = positive_int_or_none(item.get("max_model_len"))
+        # A stopped llama.cpp model's context_length is computed from its
+        # configuration. It can still change at load time (e.g. --fit).
+        configured_ctx: int | None = None
+        if normalized_owner == "llamacpp":
+            if status is not None and status not in LLAMA_CPP_READY_STATES:
+                configured_ctx = context_length
+                served_max = None
+            else:
+                served_max = slot_ctx or context_length or served_max
+        else:
+            advertised_input = positive_int_or_none(
+                item.get("max_input_tokens")
+            ) or positive_int_or_none(item.get("max_prompt_tokens"))
+            if normalized_owner == "vllm":
+                served_max = served_max or advertised_input
+            else:
+                served_max = advertised_input or served_max
+            served_max = served_max or slot_ctx or context_length
+
         models.append(
             ModelUrlModelListing(
                 model_id=model_id,
-                owned_by=strip_to_none(parsed.owned_by),
-                root=strip_to_none(parsed.root),
-                max_model_len=resolved_max_model_len,
-                training_context_window=positive_int_or_none(
-                    parsed.meta.n_ctx_train if parsed.meta is not None else None
-                ),
-                aliases=aliases,
-                status=strip_to_none(raw_status),
+                owned_by=owner,
+                root=_endpoint_text(item.get("root")),
+                max_model_len=served_max,
+                training_context_window=positive_int_or_none(meta.get("n_ctx_train")),
+                aliases=_endpoint_strings(item.get("aliases")),
+                status=status,
+                configured_context_window=configured_ctx,
+                input_modalities=input_modalities or None,
+                parent=_endpoint_text(item.get("parent")),
             )
         )
     return tuple(models)
 
 
-def _has_llamacpp_owner(models: tuple[ModelUrlModelListing, ...]) -> bool:
-    return any(
-        item.owned_by is not None and strip_casefold(item.owned_by) == "llamacpp" for item in models
+def _parse_llamacpp_props(
+    payload: dict[str, object] | None, *, known_llamacpp: bool
+) -> _LlamaCppProps | None:
+    if payload is None:
+        return None
+    is_router = payload.get("role") == "router"
+    has_router_markers = is_router and isinstance(payload.get("models_autoload"), bool)
+    if not (
+        known_llamacpp or has_router_markers or _LLAMACPP_PROPS_MARKER_KEYS.intersection(payload)
+    ):
+        return None
+    version = _endpoint_text(payload.get("build_info"))
+    if is_router:
+        return _LlamaCppProps(details=None, is_router=True, version=version)
+    try:
+        details = parse_llamacpp_props_details(payload)
+    except LlamaCppDiscoveryError:
+        details = None
+    return _LlamaCppProps(
+        details=details,
+        is_router=False,
+        version=version,
+        model_path=_endpoint_text(payload.get("model_path")),
     )
 
 
-def _looks_like_vllm(models: tuple[ModelUrlModelListing, ...]) -> bool:
-    for item in models:
-        if item.owned_by is not None and strip_casefold(item.owned_by) == "vllm":
-            return True
-        if item.max_model_len is not None:
-            return True
-    return False
-
-
-async def _probe_vllm_version(
-    *,
-    client: httpx.AsyncClient,
-    server_url: str,
-    headers: dict[str, str],
-) -> str | None:
-    version_url = f"{server_url.rstrip('/')}/version"
-    try:
-        response = await client.get(version_url, headers=headers)
-    except httpx.HTTPError:
+def _vllm_base_listing(
+    catalog: ModelUrlDiscoveryCatalog, listing: ModelUrlModelListing
+) -> ModelUrlModelListing | None:
+    # vLLM serves aliases as independent base cards. Adapter cards instead link
+    # to a base card via parent and omit the engine's max_model_len.
+    if catalog.server_kind != "vllm" or listing.parent is None:
         return None
-    if response.status_code != 200:
-        return None
-    try:
-        payload = response.json()
-    except ValueError:
-        return None
-    if not isinstance(payload, dict):
-        return None
-    raw_version = payload.get("version")
-    return strip_to_none(raw_version) if isinstance(raw_version, str) else None
-
-
-async def _probe_llamacpp_props(
-    *,
-    client: httpx.AsyncClient,
-    endpoints: LlamaCppServerEndpoints,
-    headers: dict[str, str],
-    models: tuple[ModelUrlModelListing, ...],
-) -> tuple[object, str] | None:
-    props_url = endpoints.props_urls()[0]
-    try:
-        response = await client.get(props_url, headers=headers)
-    except httpx.HTTPError:
-        return None
-    if response.status_code != 200:
-        return None
-    try:
-        payload = response.json()
-    except ValueError:
-        return None
-    if not isinstance(payload, dict):
-        return None
-    has_llamacpp_owner = any(
-        item.owned_by is not None and strip_casefold(item.owned_by) == "llamacpp" for item in models
+    return next(
+        (
+            item
+            for item in catalog.models
+            if item.model_id == listing.parent and item.parent is None
+        ),
+        None,
     )
-    if has_llamacpp_owner or any(key in payload for key in _LLAMACPP_PROPS_MARKER_KEYS):
-        return payload, props_url
-    return None
-
-
-async def _fetch_llamacpp_props_for_model(
-    *,
-    catalog: ModelUrlDiscoveryCatalog,
-    model_id: str,
-    timeout_seconds: float,
-    transport: httpx.AsyncBaseTransport | None = None,
-) -> object | None:
-    headers = catalog.auth.headers()
-    is_multi_model = len(catalog.models) > 1
-    if is_multi_model:
-        props_urls: tuple[str, ...] = (catalog.endpoints.props_urls(model_id=model_id)[0],)
-    else:
-        props_urls = catalog.endpoints.props_urls(model_id=model_id)
-
-    async with httpx.AsyncClient(timeout=timeout_seconds, transport=transport) as client:
-        for props_url in props_urls:
-            try:
-                response = await client.get(props_url, headers=headers)
-            except httpx.HTTPError:
-                continue
-            if response.status_code != 200:
-                continue
-            try:
-                payload = response.json()
-            except ValueError:
-                continue
-            if isinstance(payload, dict):
-                return payload
-    if is_multi_model:
-        return None
-    return catalog.initial_props_payload

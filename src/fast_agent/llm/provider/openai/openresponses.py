@@ -5,7 +5,10 @@ import os
 from typing import TYPE_CHECKING, Any
 
 from fast_agent.llm.provider.openai.openresponses_streaming import OpenResponsesStreamingMixin
-from fast_agent.llm.provider.openai.provider_profiles import move_sampling_fields_to_extra_body
+from fast_agent.llm.provider.openai.provider_profiles import (
+    apply_endpoint_effort,
+    move_sampling_fields_to_extra_body,
+)
 from fast_agent.llm.provider.openai.responses import ResponsesLLM
 from fast_agent.llm.provider.openai.responses_files import read_local_response_image
 from fast_agent.llm.provider.openai.responses_raw_stream import open_raw_responses_stream
@@ -93,6 +96,10 @@ class OpenResponsesLLM(OpenResponsesStreamingMixin, ResponsesLLM):
             return super()._responses_client()
         finally:
             self._init_api_key = original_api_key
+
+    def _apply_response_reasoning(self, base_args: dict[str, Any]) -> None:
+        if not apply_endpoint_effort(self, base_args):
+            super()._apply_response_reasoning(base_args)
 
     def _build_response_args(
         self,

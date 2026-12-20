@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, replace
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal
 
 from rich.text import Text
@@ -140,6 +141,45 @@ class _DisplayRow:
     matching_tokens: int = 0
 
 
+class _ToolFilter(StrEnum):
+    ALL = "all"
+    SHOWN = "in context"
+    HIDDEN = "not shown"
+    CALLED = "called"
+
+    def matches(self, entry: ToolEntry) -> bool:
+        if self == self.ALL:
+            return True
+        if self == self.CALLED:
+            return bool(entry.call_count)
+        return entry.stageable and entry.stub_in_context == (self == self.SHOWN)
+
+    def advance(self) -> _ToolFilter:
+        states = list(_ToolFilter)
+        return states[(states.index(self) + 1) % len(states)]
+
+    def hint(self) -> SheetHint:
+        return action_hint("ctrl+f", f"state: {self}", priority=PRIO_ACTION)
+
+
+def _tool_summary(entries: Sequence[ToolEntry], summary: str, width: int) -> str:
+    stubs = [entry for entry in entries if entry.stageable]
+    if not stubs:
+        return summary
+    glyphs = resolve_glyph_set()
+    shown = sum(entry.stub_in_context for entry in stubs)
+    called = len({entry.name for entry in entries if entry.call_count})
+    calls = "1 tool called" if called == 1 else f"{called} tools called"
+    legend = (
+        f"Stubs: {glyphs.idle} {len(stubs) - shown} not shown  "
+        f"{glyphs.done_dot} {shown} in context   {calls}"
+    )
+    if len(legend) > width:
+        legend = f"{glyphs.idle} {len(stubs) - shown}  {glyphs.done_dot} {shown}  {called} called"
+    combined = f"{summary}    {legend}"
+    return combined if len(combined) <= width else legend
+
+
 def _tool_row(
     entry: ToolEntry,
     *,
@@ -155,66 +195,66 @@ def _tool_row(
     trail = ""
     trail_slot = "muted"
 
+    prefix: list[tuple[str, str]] = []
     if not entry.enabled:
         badge = "off"
-        badge_slot = "muted"
-    elif entry.tier == "sent":
-        badge = entry.direct_reason or ("code tool" if entry.name == code_tool else "sent")
-        trail = _compact_tokens(entry.context_tokens)
     elif entry.tier == "provider":
         badge = entry.provider_status or "provider"
         trail = "·"
     else:
-        if removing:
-            badge = "- remove"
-            badge_slot = "state.attention"
-        elif entry.in_draft:
-            badge = "in draft"
-            badge_slot = "focus"
-        elif entry.discovered:
-            badge_slot = "state.ok"
-        if entry.direct_reason:
-            badge = "sent + code"
-        net = entry.net_tokens
-        trail = f"+{net}"
-        if net >= LARGE_STUB_TOKENS:
-            trail_slot = "state.attention"
-
-    activity = []
-    if entry.discovered:
-        activity.append("Discovered")
-    if entry.changed:
-        activity.append("changed")
-    elif entry.seen:
-        activity.append("In context")
-    if entry.call_count:
-        activity.append(f"Called ×{entry.call_count:,}")
-    if badge:
-        # Direct-routing reasons can be long; keep the count visible before them.
+        # Calls and stub visibility are independent: code can call a function by name.
+        if entry.call_count:
+            prefix.append((f"×{entry.call_count:,}  ", "state.attention"))
         if entry.tier == "sent":
-            activity.append(badge)
+            badge = "sandbox" if entry.name == code_tool else entry.direct_reason or "API"
+            trail = _compact_tokens(entry.context_tokens)
+            if entry.call_count:
+                trail = f"{trail:>8}"
         else:
-            activity.insert(0, badge)
+            if removing:
+                badge = "- remove"
+                badge_slot = "state.attention"
+            elif entry.in_draft:
+                badge = "in draft"
+                badge_slot = "focus"
+            elif entry.direct_reason:
+                badge = "API + code"
+            if entry.changed:
+                badge = f"{badge} · changed" if badge else "changed"
+                badge_slot = "state.attention"
+            glyphs = resolve_glyph_set()
+            if entry.stub_in_context:
+                prefix.append((glyphs.done_dot, "focus"))
+            else:
+                prefix.append((glyphs.idle, "muted"))
+            trail = f"+{entry.net_tokens}".rjust(7)
+            if entry.net_tokens >= LARGE_STUB_TOKENS:
+                trail_slot = "state.attention"
 
     return SheetRow(
         key=f"entry:{group_key}:{entry.tier}:{label}",
         label=label,
         meta="",
-        badge=" · ".join(activity),
+        badge=badge,
         badge_slot=badge_slot,
         depth=depth,
         folded=None,
         marked=marked,
+        square_mark=True,
+        trail_prefix=tuple(prefix),
         dim=not entry.enabled,
         trail=trail,
         trail_slot=trail_slot,
     )
 
 
-def _tool_detail(entry: ToolEntry, *, scroll: int) -> SheetDetail:
+def _tool_detail(entry: ToolEntry, *, scroll: int, code_tool: str | None = None) -> SheetDetail:
     muted_s = resolve_style("muted")
     title = f"^tool:{entry.python_name}" if entry.stageable and entry.python_name else entry.name
-    meta_parts = [entry.source] if entry.source == entry.tier else [entry.source, entry.tier]
+    tier = {"sent": "API", "callable": "late" if entry.late else "upfront"}.get(
+        entry.tier, entry.tier
+    )
+    meta_parts = [tier] if entry.source == entry.tier else [entry.source, tier]
     if entry.stageable:
         meta_parts.append(f"+{entry.net_tokens} tok")
     elif entry.tier == "sent" and entry.context_tokens:
@@ -224,6 +264,10 @@ def _tool_detail(entry: ToolEntry, *, scroll: int) -> SheetDetail:
 
     lines: list[Text] = []
     if entry.tier != "provider" and entry.enabled:
+        if entry.name == code_tool:
+            lines.append(
+                Text("API tool · upfront stubs are part of its description", style=muted_s)
+            )
         if entry.discovered:
             lines.append(Text("Discovered: search_tools returned the definition", style=muted_s))
         if entry.changed:
@@ -235,6 +279,10 @@ def _tool_detail(entry: ToolEntry, *, scroll: int) -> SheetDetail:
                 else "Not in context: model lacks the signature"
             )
             lines.append(Text(signature, style=muted_s))
+        elif entry.stub_in_context:
+            lines.append(
+                Text("In context: stub included in the sandbox description", style=muted_s)
+            )
         lines.append(Text(f"Called ×{entry.call_count:,} in retained history", style=muted_s))
         lines.append(Text(""))
     if entry.python_name and entry.name != entry.python_name:
@@ -297,6 +345,7 @@ class ToolCapabilitySheet(FilterListNavMixin):
         self._on_refresh_mcp_cache = on_refresh_mcp_cache
         self._is_turn_active = is_turn_active
 
+        self._tool_filter = _ToolFilter.ALL
         self._initial_staged: frozenset[str] = frozenset(
             entry.python_name
             for group in model.groups
@@ -428,11 +477,14 @@ class ToolCapabilitySheet(FilterListNavMixin):
             matching = [
                 entry
                 for entry in group.entries
-                if (tab == "all" or entry.tier == tab) and (not query or entry.matches(query))
+                if (tab == "all" or entry.tier == tab)
+                and self._tool_filter.matches(entry)
+                and (not query or entry.matches(query))
             ]
             # Always show configured plugin groups even if their tools are not yet on the surface
             empty_plugin_group = (
                 not matching
+                and self._tool_filter == _ToolFilter.ALL
                 and group.kind == "plugin"
                 and group.plugin is not None
                 and tab in ("all", "searchable")
@@ -517,7 +569,7 @@ class ToolCapabilitySheet(FilterListNavMixin):
             )
             return SheetRow(
                 key=f"group:{group.kind}:{group.key}",
-                label="sent to model" if group.kind == "sent" else group.key,
+                label="API tools" if group.kind == "sent" else group.key,
                 meta=self._format_group_meta(item),
                 depth=0,
                 folded=group.key in self._folded_groups,
@@ -541,7 +593,9 @@ class ToolCapabilitySheet(FilterListNavMixin):
             return None
 
         if item.entry is not None:
-            return _tool_detail(item.entry, scroll=self._detail_scroll)
+            return _tool_detail(
+                item.entry, scroll=self._detail_scroll, code_tool=self._model.code_tool
+            )
 
         muted_s = resolve_style("muted")
         text_s = resolve_style("text")
@@ -611,9 +665,10 @@ class ToolCapabilitySheet(FilterListNavMixin):
                 scroll=self._detail_scroll,
             )
 
+        title = "API tools" if group.kind == "sent" else group.key
         lines = [
             Text(
-                f"{group.key} · {item.matching_count} tools · {_compact_tokens(item.matching_tokens)} tok",
+                f"{title} · {item.matching_count} tools · {_compact_tokens(item.matching_tokens)} tok",
                 style=text_s,
             )
         ]
@@ -630,12 +685,12 @@ class ToolCapabilitySheet(FilterListNavMixin):
             )
         return SheetDetail(
             lines=tuple(lines),
-            title=group.key,
-            meta=group.kind,
+            title=title,
+            meta="" if group.kind == "sent" else group.kind,
             scroll=self._detail_scroll,
         )
 
-    def _build_summary(self) -> str:
+    def _build_summary(self, cols: int) -> str:
         staging_active = self._intent == "stage" or self._staged != self._initial_staged
         if staging_active:
             net = self._net_token_delta()
@@ -654,8 +709,8 @@ class ToolCapabilitySheet(FilterListNavMixin):
                 parts.append("◆ large definitions")
             return " · ".join(parts)
 
-        total = sum(len(g.entries) for g in self._model.groups)
-        parts = [f"{total} tools"]
+        entries = self._model.entries
+        parts = [] if self._model.code_tool else [f"{len(entries)} tools"]
         sent_group_tokens = sum(
             entry.context_tokens
             for g in self._model.groups
@@ -664,10 +719,10 @@ class ToolCapabilitySheet(FilterListNavMixin):
         )
         sent_tokens = sent_group_tokens or self._model.surface_tokens
         if sent_tokens:
-            parts.append(f"sent {_compact_tokens(sent_tokens)} tok/turn")
+            parts.append(f"API {_compact_tokens(sent_tokens)} tok/turn")
         if self._model.searchable_tokens:
-            parts.append(f"searchable {_compact_tokens(self._model.searchable_tokens)} on demand")
-        return " · ".join(parts)
+            parts.append(f"{_compact_tokens(self._model.searchable_tokens)} on demand")
+        return _tool_summary(entries, " · ".join(parts), cols - 15)
 
     def _build_echo(self) -> str | None:
         if not self._draft and self._staged == self._initial_staged:
@@ -711,7 +766,11 @@ class ToolCapabilitySheet(FilterListNavMixin):
                 else action_hint("ctrl+space", verb, priority=PRIO_ACTION)
             )
         actions: list[SheetHint] = []
+        if self._model.code_tool:
+            actions.append(self._tool_filter.hint())
         if cur is not None:
+            if cur.entry is not None:
+                actions.append(action_hint("ctrl+y", "copy definition"))
             if cur.group.kind == "plugin":
                 enabled = cur.group.plugin.enabled if cur.group.plugin is not None else True
                 actions.append(
@@ -735,23 +794,29 @@ class ToolCapabilitySheet(FilterListNavMixin):
             has_query=bool(self._query),
         )
 
-    def frame(self) -> SheetFrame:
+    def frame(self, *, cols: int = 120) -> SheetFrame:
         visible = self._visible_rows()
         cursor = self._clamped_cursor(visible)
         self._cursor = cursor
         cur = visible[cursor] if visible else None
 
         raw_tabs = self._tabs()
-        tabs = tuple(SheetTab(label=k, badge=str(cnt), key=k) for k, cnt in raw_tabs)
+        labels = {"sent": "API"}
+        if not any(e.late and e.tier == "callable" for e in self._model.entries):
+            labels["callable"] = "upfront"
+        tabs = tuple(SheetTab(label=labels.get(k, k), badge=str(cnt), key=k) for k, cnt in raw_tabs)
         active_tab = self._active_tab_index(raw_tabs)
         detail = self._build_detail(cur)
 
         return SheetFrame(
             title="tools · stage" if self._intent == "stage" else "tools",
-            summary=self._build_summary(),
+            summary=self._build_summary(cols),
             rows=tuple(self._to_sheet_row(item) for item in visible),
             cursor=cursor,
             query=self._query,
+            query_label="filter"
+            if self._tool_filter == _ToolFilter.ALL
+            else f"filter · {self._tool_filter}",
             query_placeholder="type to filter tools…",
             status=self._status,
             status_kind=self._status_kind,
@@ -852,6 +917,12 @@ class ToolCapabilitySheet(FilterListNavMixin):
             self._detail_scroll = 0
             return SheetStep()
 
+        if name == "ctrl_f" and self._model.code_tool:
+            self._tool_filter = self._tool_filter.advance()
+            self._cursor = self._first_leaf_index(self._visible_rows())
+            self._detail_scroll = 0
+            return SheetStep()
+
         if name == "ctrl_space":
             self._toggle_current()
             return SheetStep()
@@ -884,6 +955,18 @@ class ToolCapabilitySheet(FilterListNavMixin):
         if handled:
             if mutated:
                 self._cursor = self._first_leaf_index(self._visible_rows())
+            return SheetStep()
+
+        if name == "ctrl_y":
+            from fast_agent.ui.live.clipboard import copy_text_with_fallback_file
+
+            cur = self._current_display_row(visible)
+            if cur is not None and cur.entry is not None:
+                ok, msg = copy_text_with_fallback_file(
+                    cur.entry.stub or cur.entry.name, label="tool definition"
+                )
+                self._status = msg
+                self._status_kind = "info" if ok or msg.startswith("saved to ") else "error"
             return SheetStep()
 
         if name == "ctrl_e":
@@ -1465,9 +1548,20 @@ def _server_has_resources(status: ServerStatus) -> bool:
 
 @dataclass(slots=True)
 class _McpToolList:
-    entries: tuple[ToolEntry, ...] = ()
+    catalog: tuple[ToolEntry, ...] = ()
+    state: _ToolFilter = _ToolFilter.ALL
     loaded: bool = False
     empty_message: str = "loading…"
+
+    @property
+    def entries(self) -> tuple[ToolEntry, ...]:
+        if self.state == _ToolFilter.ALL:
+            return self.catalog
+        return tuple(e for e in self.catalog if self.state.matches(e))
+
+    @property
+    def filterable(self) -> bool:
+        return any(e.stageable for e in self.catalog)
 
 
 type _McpView = Literal["list", "connection", "activity", "cache", "tools", "prompts", "resources"]
@@ -1601,9 +1695,10 @@ class McpServerSheet:
             ):
                 if self._view == "tools" and self._tools.loaded:
                     count = len(self._tools.entries)
-                tabs.append(
-                    SheetTab("tools", key="tools", badge=str(count) if count is not None else "")
-                )
+                badge = str(count) if count is not None else ""
+                if self._view == "tools" and self._tools.state != _ToolFilter.ALL:
+                    badge += f"/{len(self._tools.catalog)} · {self._tools.state}"
+                tabs.append(SheetTab("tools", key="tools", badge=badge))
             if self._list_prompts is not None and _server_has_prompts(st):
                 if srv in self._prompts_cache:
                     p_badge = str(len(self._prompts_cache[srv]))
@@ -1629,18 +1724,21 @@ class McpServerSheet:
             try:
                 entries = await self._read_tools(srv)
             except Exception as exc:
-                snapshot.entries = ()
+                snapshot.catalog = ()
+                snapshot.state = _ToolFilter.ALL
                 snapshot.loaded = False
                 snapshot.empty_message = f"error loading tools: {exc}"
                 return
             if snapshot is not self._tools:
                 return
             selected = self.current_tool()
-            snapshot.entries = entries
+            snapshot.catalog = entries
+            if not snapshot.filterable:
+                snapshot.state = _ToolFilter.ALL
             snapshot.loaded = True
             snapshot.empty_message = "no tools available to this agent"
             if selected is not None:
-                for index, entry in enumerate(entries):
+                for index, entry in enumerate(snapshot.entries):
                     if entry.name == selected.name:
                         self._item_cursor = index
                         break
@@ -1799,9 +1897,10 @@ class McpServerSheet:
         self._detail_scroll = max(0, min(max_scroll, self._detail_scroll + delta))
 
     def current_tool(self) -> ToolEntry | None:
-        if self._view != "tools" or not self._tools.entries:
+        entries = self._tools.entries
+        if self._view != "tools" or not entries:
             return None
-        return self._tools.entries[min(self._item_cursor, len(self._tools.entries) - 1)]
+        return entries[min(self._item_cursor, len(entries) - 1)]
 
     def _current_prompt_entry(self, srv: str) -> _McpPromptEntry | None:
         entries = self._prompts_cache.get(srv, ())
@@ -2036,6 +2135,7 @@ class McpServerSheet:
             turn_active = self._turn_active()
 
             if self._view == "tools":
+                title = f"mcp · {self._statuses[cur_srv].server_name}"
                 tool_rows = tuple(
                     _tool_row(entry, group_key=f"mcp:{cur_srv}") for entry in self._tools.entries
                 )
@@ -2047,14 +2147,20 @@ class McpServerSheet:
                     else None
                 )
                 tool_actions = [action_hint("t", "/tools", priority=PRIO_ACTION)]
+                if self._tools.filterable:
+                    tool_actions.insert(0, self._tools.state.hint())
                 if len(names) > 1:
                     tool_actions.append(action_hint("[ ]", "server"))
                 tool_actions.append(action_hint("ctrl+r", "reload local"))
                 if tool:
                     tool_actions.append(action_hint("ctrl+y", "copy"))
                 return SheetFrame(
-                    title=f"mcp · {self._statuses[cur_srv].server_name}",
-                    summary=f"{pos_prefix}{cur_insp.meta}",
+                    title=title,
+                    summary=_tool_summary(
+                        self._tools.catalog,
+                        f"{pos_prefix}{cur_insp.meta}",
+                        cols - 10 - len(title),
+                    ),
                     rows=tool_rows,
                     cursor=self._item_cursor if tool_rows else -1,
                     tabs=tabs,
@@ -2073,7 +2179,9 @@ class McpServerSheet:
                         show_scroll=tool_detail is not None,
                         in_subview=True,
                     ),
-                    empty_message=self._tools.empty_message,
+                    empty_message="no matching tools"
+                    if self._tools.catalog
+                    else self._tools.empty_message,
                 )
 
             if self._view == "prompts":
@@ -2429,6 +2537,10 @@ class McpServerSheet:
     def _handle_item_key(self, cur_srv: str, event: KeyEvent) -> SheetStep[str | None]:
         """Tool, prompt and resource list actions after shared tab navigation."""
         name = event.name
+        if name == "ctrl_f" and self._view == "tools" and self._tools.filterable:
+            self._tools.state = self._tools.state.advance()
+            self._item_cursor = self._item_detail_scroll = 0
+            return SheetStep()
         if name == "f1" or (self._view == "tools" and name == "enter"):
             self._toggle_item_detail()
             return SheetStep()

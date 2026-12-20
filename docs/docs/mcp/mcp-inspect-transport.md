@@ -26,22 +26,24 @@ a mode changes client negotiation behavior, not the HTTP transport.
 
 ## Modern remote MCP: JSON, SSE, and progress
 
-This recording connects to Hugging Face's MCP Server, calls `hf_whoami` for a
-direct JSON response, then generates an image over SSE. The image call receives
-progress notifications and renders the result before `/mcp` opens. The
-diagnostic timeline distinguishes direct JSON-RPC messages from SSE streams
-and shows request, response, and notification activity. The `LISTEN (SSE)`
-channel is disabled because the server does not advertise list-change
-notifications or resource subscriptions.
+This recording connects to a local modern Streamable HTTP fixture. A scripted
+model calls `hf_whoami` for an example profile over JSON, then calls the image
+tool over SSE. The tool streams progress notifications and returns a Z-Image
+Turbo sample from an earlier demo. No account or image generation service is used.
+
+Open `/mcp` in Live and press ++enter++ on the server to view **Connection**.
+Press ++a++ to switch to **Activity** and see the transport timeline.
 
 <div
   class="fa-terminal-demo"
+  role="group"
+  aria-label="Live MCP Activity shows JSON requests and three SSE progress notifications"
   data-fa-asciinema-cast="../../assets/tui/hf-image-generation.cast"
-  data-fa-asciinema-cols="120"
-  data-fa-asciinema-rows="34"
-  data-fa-asciinema-poster="npt:0:61.39"
+  data-fa-asciinema-cols="106"
+  data-fa-asciinema-rows="32"
+  data-fa-asciinema-poster="npt:0:15.8"
   data-fa-asciinema-speed="1"
-  data-fa-asciinema-idle-time-limit="1.3"
+  data-fa-asciinema-idle-time-limit="2.5"
   data-fa-asciinema-fit="width"
 >
   <div class="fa-terminal-theme-switch" aria-label="Terminal theme">
@@ -52,19 +54,16 @@ notifications or resource subscriptions.
   <div data-fa-asciinema-target></div>
 </div>
 
-The command leaves protocol selection at its default, `auto`. Fast-agent
-discovers the server's supported modern protocol and `/mcp` reports the
-negotiated result:
+With protocol selection left on `auto`, the **Connection** tab reports
+`2026-07-28 · modern · discover`. It does not show a legacy session identifier
+or ping-health state.
 
-```text
-protocol  2026-07-28 (modern)
-```
-
-The modern display intentionally omits the legacy Session and Health fields,
-and its channel timeline has no legacy ping column. The identity lookup appears
-on `POST (JSON)`. The image request and its progress notifications appear on
-`POST (SSE)`, both during execution and as notification activity in the
-subsequent transport display.
+The **Activity** timeline groups JSON-RPC messages by how they traveled.
+The profile lookup is one of the requests on `post json`. The image tool is the
+request on `post sse`, with three notifications in the `notif` column. The
+separate `listen` channel says `not advertised`: the fixture has no list-change
+notifications or resource subscriptions. The one-second buckets let you see
+the image progress arrive after the request.
 
 <!--
 Cast asset:
@@ -75,16 +74,17 @@ Cast asset:
 
 ## Legacy remote MCP: session and health
 
-This deterministic recording connects to a local legacy Streamable HTTP
-fixture. The server returns a fixed `MCP-Session-Id`; one-second health pings
-establish a visible healthy state before `/mcp` opens its 60-segment timeline.
+In this fullscreen Live demo, `/mcp attach legacy_remote` attaches a local
+legacy Streamable HTTP fixture. Open `/mcp` and press Enter on the server to
+see its negotiated protocol, session ID, and health. The **Activity** tab then
+shows the channel timeline and the results of the fixture's three-second pings.
 
 <div
   class="fa-terminal-demo"
   data-fa-asciinema-cast="../../assets/mcp/mcp-inspect-legacy.cast"
-  data-fa-asciinema-cols="112"
-  data-fa-asciinema-rows="30"
-  data-fa-asciinema-poster="npt:0:15"
+  data-fa-asciinema-cols="120"
+  data-fa-asciinema-rows="29"
+  data-fa-asciinema-poster="npt:0:07.82"
   data-fa-asciinema-speed="1"
   data-fa-asciinema-idle-time-limit="1.3"
   data-fa-asciinema-fit="width"
@@ -97,19 +97,19 @@ establish a visible healthy state before `/mcp` opens its 60-segment timeline.
   <div data-fa-asciinema-target></div>
 </div>
 
-For a forced legacy connection, `/mcp` shows the initialization-era protocol,
-the observed HTTP session identifier, and legacy health state:
+The **Connection** tab identifies the forced legacy negotiation and the
+observed `MCP-Session-Id` response header:
 
 ```text
-protocol  2025-11-25 (forced legacy)
+protocol  2025-11-25 · forced legacy · initialize
 session   docs-legacy-session
-health    ok
+health    connected · ping 3s
 ```
 
 `forced legacy` means the client was configured with `protocol_mode: legacy`.
-The Session value is an observed `MCP-Session-Id` response header. Health and
-ping information belong to the legacy client path; their absence from the
-modern display is intentional.
+The **Activity** tab ends with two successful pings under **Subsystems**.
+Health and ping information belong to the legacy client path; their absence
+from the modern display is intentional.
 
 <!--
 Cast asset:

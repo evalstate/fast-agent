@@ -7,8 +7,8 @@ import sys
 import time
 import traceback
 from abc import abstractmethod
-from collections.abc import Awaitable, Callable, Mapping
-from contextlib import nullcontext
+from collections.abc import Awaitable, Callable, Generator, Mapping
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import replace
@@ -26,9 +26,8 @@ from mcp_types import GetPromptResult, Tool
 from pydantic_core import from_json
 from rich.text import Text
 
-from fast_agent.constants import (
-    CONTROL_MESSAGE_SAVE_HISTORY,
-)
+import fast_agent.trace as trace
+from fast_agent.constants import CONTROL_MESSAGE_SAVE_HISTORY
 from fast_agent.context_dependent import ContextDependent
 from fast_agent.core.exceptions import (
     AgentConfigError,
@@ -128,7 +127,9 @@ _RETRYABLE_CLIENT_ERROR_STATUSES = frozenset({408, 409, 429})
 # Forward reference for type annotations
 if TYPE_CHECKING:
     from fast_agent.context import Context
+    from fast_agent.llm.provider.request_images import ImageFitReport, WireImageFormat
     from fast_agent.llm.resolved_model import ResolvedModelSpec
+    from fast_agent.llm.usage_tracking import RequestUsage
 
 
 # Context variable for storing MCP metadata
@@ -830,15 +831,20 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                             stream_events_received=self._stream_failure_events_received,
                         )
                     )
+                    request = self._close_failed_attempt(e)
                     await self._wait_before_retry(
                         e, attempt=attempt, retries=retries, wait_time=wait_seconds
                     )
+                    if request:
+                        request.begin_attempt()
             else:
                 self._notify_stream_listeners(StreamChunk(event="commit"))
                 self._append_retry_telemetry(result, retry_records)
                 return result
 
         if last_error:
+            if request := self.usage_accumulator.current_request():
+                request.failure = last_error
             result = await self._handle_exhausted_retries(last_error, on_final_error)
             self._notify_stream_listeners(StreamChunk(event="rollback"))
             self._append_retry_telemetry(result, retry_records)
@@ -927,7 +933,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         from fast_agent.llm.provider.openai.responses_websocket import ResponsesWebSocketError
 
         if isinstance(error, ResponsesWebSocketError):
-            return error.status == 413
+            return error.status_code == 413
         exception_module_roots = {
             exception_type.__module__.partition(".")[0] for exception_type in type(error).__mro__
         }
@@ -1238,29 +1244,225 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                 },
             )
 
-        mcp_metadata_token = _mcp_metadata_var.set(prepared_request_params.mcp_metadata)
-
-        # The caller supplies the full conversation to send
-        full_history = prepared_messages
-
-        usage_start_index = len(self.usage_accumulator.turns)
-        timing_capture, cleanup_timing_capture = self._start_request_timing_capture()
-        try:
+        with self._model_request(
+            prepared_request_params, prepared_messages, prepared_tools
+        ) as finish:
             assistant_response = await self._execute_with_retry(
                 self._apply_prompt_provider_specific,
-                full_history,
+                prepared_messages,
                 prepared_request_params,
                 prepared_tools,
             )
-            self._record_request_timing(assistant_response, timing_capture, usage_start_index)
-        finally:
-            _mcp_metadata_var.reset(mcp_metadata_token)
-            cleanup_timing_capture()
+            finish(assistant_response)
+            return assistant_response
 
-        self.usage_accumulator.count_tools(len(assistant_response.tool_calls or {}))
-        self._append_usage_channel(assistant_response, start_index=usage_start_index)
+    @contextmanager
+    def _model_request(
+        self,
+        params: RequestParams,
+        history: list[PromptMessageExtended],
+        tools: list[Tool] | None = None,
+        *,
+        structured: bool = False,
+        warming: bool = False,
+    ) -> Generator[Callable[[PromptMessageExtended], TurnUsage | None]]:
+        """Own response telemetry once, including requests whose output is discarded."""
+        with self.usage_accumulator.capture_request(params.model or self.model_name) as request:
+            trace.note(
+                "model.request",
+                request_id=request.request_id,
+                message_count=len(history),
+                tool_count=len(tools or ()),
+                structured=structured or params.structured_schema is not None,
+                warming=warming,
+            )
+            # A supplied assistant message can simply be replayed. Local test
+            # models also have no outgoing provider call to journal in advance.
+            replay = history and history[-1].role == "assistant"
+            request.begin_attempt(
+                dispatch=self.provider != Provider.FAST_AGENT and (warming or not replay)
+            )
+            if warming:
+                capture = RequestTimingCapture(start_time=time.perf_counter())
+                cleanup = None
+            else:
+                capture, cleanup = self._start_request_timing_capture()
+            token = _mcp_metadata_var.set(params.mcp_metadata)
 
-        return assistant_response
+            def finish(response: PromptMessageExtended) -> TurnUsage | None:
+                request.commit_pending()
+                elapsed = self._record_request_timing(response, capture, request)
+                if history and response is history[-1]:
+                    # Providers may simply return a supplied assistant message.
+                    trace.note("model.replay")
+                    return None
+                turn = request.current_turn
+                if turn is not None:
+                    turn.tool_calls = len(response.tool_calls or {})
+                append_usage_channel(response, request.usage, start_index=0)
+                self._record_inference(request, response, request_duration_ms=elapsed)
+                if response.stop_reason == LlmStopReason.CANCELLED:
+                    trace.outcome("cancelled")
+                elif request.failure is not None or response.stop_reason in (
+                    LlmStopReason.TIMEOUT,
+                    LlmStopReason.ERROR,
+                ):
+                    trace.outcome("error")
+                return turn
+
+            try:
+                yield finish
+            except (Exception, asyncio.CancelledError) as error:
+                reason = (
+                    LlmStopReason.CANCELLED
+                    if isinstance(error, asyncio.CancelledError)
+                    else LlmStopReason.ERROR
+                )
+                # Cancellation during retry backoff closes no additional attempt.
+                if request.response_id is not None:
+                    request.failure = error
+                    finish(Prompt.assistant("", stop_reason=reason))
+                raise
+            finally:
+                _mcp_metadata_var.reset(token)
+                if cleanup:
+                    cleanup()
+
+    def _observe_stream_usage(self, turn: TurnUsage, *, partial: bool = False) -> None:
+        """Provider boundary: observe cumulative usage before awaiting the next frame."""
+        if request := self.usage_accumulator.current_request():
+            request.observe(turn, partial=partial)
+
+    def _close_failed_attempt(self, error: BaseException | None) -> "RequestUsage | None":
+        """Seal a failed attempt before any asynchronous cleanup or backoff."""
+        request = self.usage_accumulator.current_request()
+        if request and request.response_id is not None:
+            request.failure = error
+            request.commit_pending()
+            self._record_inference(request, Prompt.assistant("", stop_reason=LlmStopReason.ERROR))
+        return request
+
+    def _record_image_fit(
+        self,
+        report: "ImageFitReport",
+        *,
+        wire_format: "WireImageFormat",
+        trigger: str = "budget",
+        previous: "ImageFitReport | None" = None,
+        transmitted_images: int | None = None,
+    ) -> None:
+        """Record preparation for the current attempt, not proof of provider acceptance."""
+        if not trace.enabled() or not report.images:
+            return
+        request = self.usage_accumulator.current_request()
+        if request is None or request.response_id is None:
+            return
+
+        if previous is not None:
+            from fast_agent.llm.provider.image_observations import combine_image_fits
+
+            if previous.images - previous.omitted != report.images:
+                return  # Cannot correlate slots across this retry.
+            report = combine_image_fits(previous, report)
+        summary = {
+            "before": report.images,
+            "after": report.images - report.omitted,
+            "omitted": report.omitted,
+            "resized": report.resized,
+            "reencoded": report.reencoded,
+            "uploaded": sum(d.get("delivery") in ("url", "file") for d in report.decisions),
+        }
+        if transmitted_images is not None:
+            # A stateful websocket may send only the suffix of the fitted input.
+            summary["wire"] = transmitted_images
+        request.input_images = summary
+        request.image_fit = report
+        trace.note(
+            "model.input_transform",
+            stage="provider",
+            request_id=request.request_id,
+            attempt=request.attempt,
+            response_id=request.response_id,
+            trigger="upload_fallback"
+            if report.upload_fallback and trigger == "budget"
+            else trigger,
+            upload_fallback=report.upload_fallback,
+            wire_format=wire_format,
+            images_before=summary["before"],
+            images_after=summary["after"],
+            wire_images=summary.get("wire", summary["after"]),
+            fit_bytes_before=report.request_bytes_before or None,
+            fit_bytes_after=report.request_bytes_after or None,
+            over_budget=report.over_budget,
+            decisions=report.decisions,
+        )
+
+    def _record_provider_retry(self, error: BaseException | None = None) -> None:
+        """A provider-local replacement (e.g. a stream falling back to nonstreaming)."""
+        if request := self._close_failed_attempt(error):
+            request.begin_attempt()
+
+    def _record_retried_completion(self, response: PromptMessageExtended) -> None:
+        """Identify a completed inference before the provider requests a replacement."""
+        if request := self.usage_accumulator.current_request():
+            request.commit_pending()
+            self._record_inference(request, response)
+            request.begin_attempt()
+
+    @staticmethod
+    def _record_inference(
+        request: "RequestUsage",
+        response: PromptMessageExtended,
+        *,
+        request_duration_ms: float | None = None,
+    ) -> None:
+        turns = request.usage.turns
+        start = request.attempt_start
+        request.attempt_start = len(turns)
+        response_id, request.response_id = request.response_id, None
+        clock, request.attempt_clock = request.attempt_clock, None
+        if response_id is None or not trace.enabled():
+            return
+        # One native step per attempt. History still holds all turns; never
+        # attribute an earlier receipt to a later (possibly unmetered) response.
+        start_time = request.attempt_started_at
+        attempt_timing = None
+        if clock is not None and len(turns) - start <= 1:
+            duration = (
+                request_duration_ms
+                if request.attempt == 1 and request_duration_ms is not None
+                else round((time.perf_counter() - clock.start_time) * 1000, 2)
+            )
+            attempt_timing = InferenceTiming(
+                duration_ms=duration,
+                ttft_ms=clock.ttft_ms,
+                time_to_response_ms=clock.time_to_response_ms,
+            )
+        for i, turn in enumerate(turns[start:-1]):
+            trace.model_returned(
+                Prompt.assistant(""),
+                model=request.model,
+                response_id=response_id,
+                start_time=start_time,
+                end_time=request.receipt_times[i],
+                input_images=request.input_images if i == 0 else None,
+                usage=turn,
+            )
+            # Extra usage records have no separately observed dispatch time.
+            start_time = None
+            response_id = f"{request.request_id}:{request.attempt}:{i + 1}"
+        trace.model_returned(
+            response,
+            model=request.model,
+            response_id=response_id,
+            start_time=start_time,
+            attempt_timing=attempt_timing,
+            request_duration_ms=request_duration_ms,
+            failure=request.failure,
+            input_images=request.input_images if len(turns) - start <= 1 else None,
+            usage=turns[-1] if start < len(turns) else request.pending,
+            partial=request.partial,
+        )
 
     @property
     def cache_retention_seconds(self) -> int | None:
@@ -1293,24 +1495,26 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         """
         accumulator = self.usage_accumulator
         context_tokens = accumulator.current_context_tokens
-        start_index = len(accumulator.turns)
-        started = time.perf_counter()
-        previous_verb = self.verb
-        self.verb = ProgressAction.WARMING_CACHE
-        self._stream_listeners_muted = True
-        try:
-            await self._warm_cache_request(messages, self.get_request_params(request_params), tools)
-        finally:
-            self.verb = previous_verb
-            self._stream_listeners_muted = False
-            accumulator.record_timing(
-                InferenceTiming(duration_ms=round((time.perf_counter() - started) * 1000, 2)),
-                start_index=start_index,
-            )
-            accumulator.set_context_estimate(context_tokens)
-        if len(accumulator.turns) == start_index:
-            raise PromptCacheWarmError("The provider reported no usage for the keep-warm request.")
-        return accumulator.turns[-1]
+        params = self.get_request_params(request_params)
+        with (
+            trace.child("cache-warm", reason="other"),
+            self._model_request(params, messages, tools, warming=True) as finish,
+        ):
+            previous_verb = self.verb
+            self.verb = ProgressAction.WARMING_CACHE
+            self._stream_listeners_muted = True
+            try:
+                await self._warm_cache_request(messages, params, tools)
+            finally:
+                self.verb = previous_verb
+                self._stream_listeners_muted = False
+                accumulator.set_context_estimate(context_tokens)
+            usage = finish(Prompt.assistant(""))
+            if usage is None:
+                raise PromptCacheWarmError(
+                    "The provider reported no usage for the keep-warm request."
+                )
+            return usage
 
     async def _warm_cache_request(
         self,
@@ -1335,14 +1539,6 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             raise PromptCacheWarmError(response.last_text() or "the provider returned an error")
         if response.tool_calls:
             raise PromptCacheWarmError("The model answered the keep-warm request with a tool call.")
-
-    def _append_usage_channel(
-        self,
-        response: PromptMessageExtended,
-        *,
-        start_index: int | None = None,
-    ) -> None:
-        append_usage_channel(response, self.usage_accumulator, start_index=start_index)
 
     def _add_timing_channel(
         self,
@@ -1369,8 +1565,8 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         self,
         response: PromptMessageExtended,
         capture: RequestTimingCapture,
-        usage_start_index: int,
-    ) -> None:
+        request: "RequestUsage",
+    ) -> float:
         end_time = time.perf_counter()
         self._add_timing_channel(
             response,
@@ -1379,14 +1575,13 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             ttft_ms=capture.ttft_ms,
             time_to_response_ms=capture.time_to_response_ms,
         )
-        self.usage_accumulator.record_timing(
-            InferenceTiming(
-                duration_ms=round((end_time - capture.start_time) * 1000, 2),
-                ttft_ms=capture.ttft_ms,
-                time_to_response_ms=capture.time_to_response_ms,
-            ),
-            start_index=usage_start_index,
+        timing = InferenceTiming(
+            duration_ms=round((end_time - capture.start_time) * 1000, 2),
+            ttft_ms=capture.ttft_ms,
+            time_to_response_ms=capture.time_to_response_ms,
         )
+        request.usage.record_timing(timing, start_index=request.attempt_start)
+        return timing.duration_ms
 
     def _start_request_timing_capture(self) -> tuple[RequestTimingCapture, Callable[[], None]]:
         return start_request_timing_capture(self)
@@ -1438,11 +1633,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         """
 
         final_request_params = self.get_request_params(request_params)
-        mcp_metadata_token = _mcp_metadata_var.set(final_request_params.mcp_metadata)
-
-        usage_start_index = len(self.usage_accumulator.turns)
-        timing_capture, cleanup_timing_capture = self._start_request_timing_capture()
-        try:
+        with self._model_request(final_request_params, messages, structured=True) as finish:
             result_or_response = await self._execute_with_retry(
                 self._apply_prompt_provider_specific_structured,
                 messages,
@@ -1458,15 +1649,8 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             else:
                 result, assistant_response = result_or_response
 
-            self._record_request_timing(assistant_response, timing_capture, usage_start_index)
-        finally:
-            _mcp_metadata_var.reset(mcp_metadata_token)
-            cleanup_timing_capture()
-
-        self.usage_accumulator.count_tools(len(assistant_response.tool_calls or {}))
-        self._append_usage_channel(assistant_response, start_index=usage_start_index)
-
-        return result, assistant_response
+            finish(assistant_response)
+            return result, assistant_response
 
     async def structured_schema(
         self,
@@ -1751,7 +1935,16 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         *,
         requested_service_tier: Literal["fast", "flex", "ultrafast"] | None = None,
     ) -> None:
-        """Set tool call count on TurnUsage and add to accumulator."""
+        """Commit authoritative usage, not an intermediate frame copied at EOF."""
+        request = self.usage_accumulator.current_request()
+        if (
+            request
+            and request.partial
+            and request.pending
+            and request.pending.raw_usage is not None
+            and request.pending.raw_usage == turn_usage.raw_usage
+        ):
+            return
         reasoning_effort = self.reasoning_effort
         turn_usage.reasoning_effort = reasoning_setting_telemetry_value(reasoning_effort)
         turn_usage.requested_service_tier = requested_service_tier
@@ -1852,6 +2045,11 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         """Notify registered listeners with a streaming chunk."""
         if self._stream_listeners_muted or (chunk.event == "delta" and not chunk.text):
             return
+        # Unlike the UI listeners, trace clocks belong to a single task and
+        # restart after a retry, even if the first attempt emitted tokens.
+        request = self._usage_accumulator.current_request()
+        if request and request.attempt_clock:
+            request.attempt_clock.observe_stream_chunk(chunk)
         for listener in list(self._stream_listeners):
             try:
                 listener(chunk)
@@ -1885,6 +2083,9 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         if self._stream_listeners_muted:
             return
         data = payload or {}
+        request = self._usage_accumulator.current_request()
+        if request and request.attempt_clock:
+            request.attempt_clock.observe_tool_event(event_type, data)
         for listener in list(self._tool_stream_listeners):
             try:
                 listener(event_type, data)
@@ -1988,9 +2189,11 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
 
         # Convert to PromptMessageExtended objects and delegate
         multipart_messages = PromptMessageExtended.parse_get_prompt_result(prompt_result)
-        result = await self._apply_prompt_provider_specific(
-            multipart_messages, None, is_template=True
-        )
+        with self._model_request(self.get_request_params(), multipart_messages) as finish:
+            result = await self._apply_prompt_provider_specific(
+                multipart_messages, None, is_template=True
+            )
+            finish(result)
         return result.first_text()
 
     async def _save_history(self, filename: str, messages: list[PromptMessageExtended]) -> None:

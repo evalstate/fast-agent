@@ -105,3 +105,29 @@ def resolve_openai_reasoning_effort(
         if setting.kind == "budget":
             llm.logger.warning(f"Ignoring budget reasoning setting for {family} models.")
     return default
+
+
+def apply_endpoint_effort(llm: "FastAgentLLM", arguments: dict[str, Any]) -> bool:
+    """Apply an endpoint's explicit effort contract ahead of profile-based shaping.
+
+    The response format (e.g. reasoning_content) does not determine whether
+    the template accepts effort. Leave an unset selection to the server.
+    """
+    overlay = llm.resolved_model.overlay
+    if overlay is None or arguments.get("model") != overlay.model_name:
+        return False
+    contract = overlay.manifest.metadata.reasoning_effort_spec
+    if contract is None or (contract is not False and contract.kind != "effort"):
+        return False
+
+    arguments.pop("reasoning_effort", None)
+    setting = llm.reasoning_effort
+    if contract is False or setting is None:
+        return True
+    # The shared controls also accept "off" for a contract with a "none" level.
+    effort = "none" if setting.kind == "toggle" and setting.value is False else setting.value
+    if llm.provider == Provider.OPENRESPONSES:
+        arguments["reasoning"] = {"effort": effort}
+    else:
+        arguments["reasoning_effort"] = effort
+    return True

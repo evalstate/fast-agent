@@ -359,7 +359,7 @@ async def _execute_mcp_command(agent: ToolAgent, arguments: str) -> str:
             request = parse_connect_command_text(remainder)
         except ValueError as exc:
             raise AgentConfigError("Invalid /mcp connect arguments", str(exc)) from exc
-        if request.target.mode == "stdio" and not manager.agent.shell_runtime_enabled:
+        if request.target.transport == "stdio" and not manager.agent.shell_runtime_enabled:
             raise AgentConfigError(
                 "Shell access is required for ad-hoc stdio MCP servers",
                 "Enable shell access with `shell: true` or `-xx`, attach a configured server, "

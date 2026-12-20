@@ -13,6 +13,7 @@ from typing import (
 
 from mcp_types import CallToolResult, ContentBlock, ListToolsResult, TextContent
 
+import fast_agent.trace as trace
 from fast_agent.constants import (
     DEFAULT_MAX_ITERATIONS,
     FAST_AGENT_ERROR_CHANNEL,
@@ -178,6 +179,7 @@ class ToolRunner:
         self._turn_messages: list[PromptMessageExtended] = list(messages)
         self._request_params = request_params
         self._tools = tools
+        self._last_llm_tools: list[Tool] | None = None
         # Immutable sidecar of prepared definition tags for the advertised tool list.
         # Empty MappingProxyType means "model turn with no tag claims" (never invent live tags).
         self._prepared_tool_tags: Mapping[str, PreparedToolTagContext] = (
@@ -301,11 +303,13 @@ class ToolRunner:
     async def _call_llm(self) -> PromptMessageExtended:
         commit_count = self._agent._history_commit_count
         try:
+            tools = self._tools_for_next_llm_call()
             assistant_message = await self._agent._tool_runner_llm_step(
                 self._delta_messages,
                 request_params=self._request_params,
-                tools=self._tools_for_next_llm_call(),
+                tools=tools,
             )
+            self._last_llm_tools = tools
         finally:
             # Rendering can fail or be cancelled after the LLM step commits history.
             # Those inputs (including any tool response) already belong to history,
@@ -612,6 +616,7 @@ class ToolRunner:
             interrupted_tool_message = ToolRunner._build_interrupted_tool_result(pending_request)
             updated_history = [*history, interrupted_tool_message]
             agent.load_message_history(updated_history)
+            trace.note("interrupted_tool_repair", call_ids=list(pending_request.tool_calls or {}))
             return HistoryRollbackState(
                 status="appended_interrupted_tool_result",
                 history_before=history_before,
@@ -737,6 +742,7 @@ class ToolRunner:
             tool_call_ids = list(tool_calls.keys())
             tool_names = [call.params.name for call in tool_calls.values()]
             agent_name = getattr(self._agent, "name", None)
+            trace.note("tool_loop_error", phase=hook_phase, call_ids=tool_call_ids)
             tool_message = self._build_tool_error_response(
                 self._pending_tool_request,
                 f"Tool hook or execution failed during {hook_phase}: {exc}",
@@ -754,6 +760,7 @@ class ToolRunner:
         self._pending_tool_response = tool_message
 
         if self._hooks.after_tool_call is not None:
+            before = trace.observation_snapshot(tool_message)
             try:
                 with self._defer_hook_status_messages(_HOOK_STATUS_BUCKET_AFTER_TOOL_RESULTS):
                     await self._hooks.after_tool_call(self, tool_message)
@@ -761,6 +768,10 @@ class ToolRunner:
                 _logger.error("Tool hook failed after tool call", exc_info=exc)
             finally:
                 self._flush_deferred_hook_status_messages(_HOOK_STATUS_BUCKET_AFTER_TOOL_RESULTS)
+            if before is not None:
+                after = trace.observation_snapshot(tool_message)
+                if after is not None and after != before:
+                    trace.note("tool_observation", **after)
         else:
             self._flush_deferred_hook_status_messages(_HOOK_STATUS_BUCKET_AFTER_TOOL_RESULTS)
         self._pending_tool_request = None
@@ -773,6 +784,11 @@ class ToolRunner:
         return self._agent
 
     @property
+    def last_llm_tools(self) -> list[Tool] | None:
+        """Tools advertised on the last model step, after structured-turn suppression."""
+        return self._last_llm_tools
+
+    @property
     def request_params(self) -> RequestParams | None:
         """Current request params driving this tool-loop turn."""
         return self._request_params
@@ -783,6 +799,7 @@ class ToolRunner:
                 message = PromptMessageExtended(
                     role="user", content=[TextContent(type="text", text=message)]
                 )
+            trace.input_message(message)
             self._delta_messages.append(_tool_loop_message(message))
 
     @property
@@ -813,6 +830,17 @@ class ToolRunner:
         channels = tool_message.channels
         if channels and FAST_AGENT_PENDING_MEDIA_ATTACHMENTS in channels:
             pending_media = channels[FAST_AGENT_PENDING_MEDIA_ATTACHMENTS]
+            if trace.enabled():
+                from fast_agent.trace.mapping import media_observation
+
+                media = [
+                    {"index": index, **observation}
+                    for index, block in enumerate(pending_media)
+                    if (observation := media_observation(block)) is not None
+                ]
+                # The channel belongs to the batch; it doesn't identify producers per block.
+                call_ids = list(tool_message.tool_results or {})
+                trace.note("tool_media", count=len(pending_media), media=media, call_ids=call_ids)
             visible_channels = dict(channels)
             del visible_channels[FAST_AGENT_PENDING_MEDIA_ATTACHMENTS]
             staged_messages = [
@@ -853,6 +881,7 @@ class ToolRunner:
         assistant_message: PromptMessageExtended,
     ) -> None:
         self._deferred_structured_finalization_started = True
+        trace.note("structured_finalization")
         finalizer = _tool_loop_message(
             PromptMessageExtended(
                 role="user",
@@ -1055,6 +1084,12 @@ class ToolRunner:
                 finally:
                     self._flush_deferred_hook_status_messages(_HOOK_STATUS_BUCKET_AFTER_LLM_CALL)
 
+            # A passthrough is not another inference. Its flattened content loses
+            # error provenance, so don't export it if it includes a tool error.
+            if any(result.is_error for result in (tool_message.tool_results or {}).values()):
+                trace.note("synthetic_final", contains_error=True)
+            else:
+                trace.observation("synthetic_final", terminal_message)
             self._staged_terminal_response = terminal_message
             self._done = True
             return

@@ -8,9 +8,11 @@ if TYPE_CHECKING:
     from fast_agent.interfaces import FastAgentLLMProtocol
     from fast_agent.llm.resolved_model import ResolvedModelSpec
 
-_ANTHROPIC_VERTEX_PREFIXES = (
-    f"{Provider.ANTHROPIC_VERTEX.config_name}.",
-    f"{Provider.ANTHROPIC_VERTEX.config_name}/",
+_VERTEX_PROVIDERS = (Provider.ANTHROPIC_VERTEX, Provider.GOOGLE_VERTEX)
+_VERTEX_PREFIXES = tuple(
+    f"{provider.config_name}{delimiter}"
+    for provider in _VERTEX_PROVIDERS
+    for delimiter in (".", "/")
 )
 
 
@@ -59,7 +61,7 @@ def resolve_resolved_model_display_name(
             or resolved_model.wire_model_name
         )
 
-    if resolved_model.provider == Provider.ANTHROPIC_VERTEX:
+    if resolved_model.provider in _VERTEX_PROVIDERS:
         display = f"{display} · Vertex"
 
     return _truncate_display_name(display, max_len=max_len)
@@ -91,7 +93,7 @@ def resolve_model_display_name(
         return None
     if model:
         trimmed = _model_without_query(model)
-        if trimmed.startswith(_ANTHROPIC_VERTEX_PREFIXES):
+        if trimmed.startswith(_VERTEX_PREFIXES):
             display = f"{display} · Vertex"
     return _truncate_display_name(display, max_len=max_len)
 

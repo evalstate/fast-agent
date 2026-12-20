@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import io
+import subprocess
 import sys
+from textwrap import dedent
 from types import SimpleNamespace
 from typing import Any
 
@@ -26,6 +28,7 @@ from fast_agent.ui.live.model import SessionActivityStore
 from fast_agent.ui.live.reducer import ActivityReducer
 from fast_agent.ui.live.runner import (
     _attach_live_display_to_agents,
+    _drain_queued_startup_notices,
     _record_turn_usage_hops,
     _restore_agent_displays,
 )
@@ -55,6 +58,85 @@ def _make_fake_agent(name: str = "coder") -> Any:
         message_history=[],
     )
     return agent
+
+
+def test_scrollback_session_does_not_load_classic_prompt_ui() -> None:
+    # A fresh interpreter makes this independent of other tests importing classic UI.
+    script = dedent("""\
+        import asyncio
+        import io
+        import os
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from fast_agent.config import Settings
+        from fast_agent.ui.live import runner
+        from fast_agent.ui.live.stream_session import StreamSession
+
+        async def exit_stream(self):
+            assert "fast_agent.ui.enhanced_prompt" not in sys.modules
+            assert self.store.world.exec_cwd == os.getcwd()
+            return "ctrl_d"
+
+        async def send(*args):
+            raise AssertionError("No turn should be sent")
+
+        tty = io.StringIO()
+        tty.isatty = lambda: True
+        session = SimpleNamespace(
+            session_id="test-session", has_persisted_content=lambda: True
+        )
+        with (
+            patch.object(sys, "stdout", tty),
+            patch.dict(os.environ, {"TERM": "xterm-256color"}),
+            patch.object(runner, "prepare_live_terminal"),
+            patch.object(StreamSession, "run", exit_stream),
+        ):
+            asyncio.run(runner.run_live_interactive(
+                prompt_provider=SimpleNamespace(_agent=lambda name: None),
+                send_func=send,
+                default_agent="test",
+                available_agents=["test"],
+                live_mode="scrollback",
+                session_manager=SimpleNamespace(current_session=session),
+                settings=Settings(_env_file=None),
+            ))
+
+        assert "fast_agent.ui.interactive_prompt" not in sys.modules
+        assert "fast_agent.ui.prompt.input" not in sys.modules
+        assert "fast_agent.ui.enhanced_prompt" not in sys.modules
+        assert "Ctrl+D received; exiting fast-agent session." in tty.getvalue()
+        assert "fast-agent --resume test-session" in tty.getvalue()
+        """)
+    proc = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=False, timeout=30
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_live_startup_drains_notices_queued_by_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fast_agent.ui import enhanced_prompt
+    from fast_agent.ui.prompt import input as prompt_input
+
+    monkeypatch.setattr(enhanced_prompt, "_startup_notices", [])
+    monkeypatch.setattr(prompt_input, "_startup_notices", [])
+    enhanced_prompt.queue_startup_notice("[cyan]Restored session[/cyan]")
+    enhanced_prompt.queue_startup_notice(
+        "fast-agent 1.2.3 is available (uv tool upgrade fast-agent)"
+    )
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+
+    _drain_queued_startup_notices(reducer)
+    _drain_queued_startup_notices(reducer)
+
+    assert store.world.latest_version == "1.2.3"
+    assert store.world.update_command == "uv tool upgrade fast-agent"
+    assert len(store.pre_turn_notices) == 1
+    assert store.pre_turn_notices[0].message == "Restored session"
+    assert store.pre_turn_notices[0].count == 1
+    assert enhanced_prompt._startup_notices == prompt_input._startup_notices == []
 
 
 def test_attach_and_restore_displays_covers_agent_and_llm() -> None:
@@ -288,6 +370,67 @@ async def test_stream_mode_runner_executes_ptc_and_elicitation_end_to_end(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario", ["normal", "empty", "cleared", "hangup", "scrollback", "round_trip"]
+)
+async def test_only_unseen_fullscreen_reply_survives_exit(
+    monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    from rich.console import Console
+
+    from fast_agent.ui.live import runner
+    from fast_agent.ui.live.workbench_app import WorkbenchApp
+
+    tty = io.StringIO()
+    monkeypatch.setattr(tty, "isatty", lambda: True)
+    monkeypatch.setattr(sys, "stdout", tty)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    output = io.StringIO()
+    monkeypatch.setattr("fast_agent.ui.console.rich_print", Console(file=output, width=80).print)
+    agent = _make_fake_agent()
+    provider = SimpleNamespace(registered_agents=lambda: {"coder": agent}, _agent=lambda n: agent)
+    answer = "**Next step**\n\n```sh\nuv run pytest\n```\n\x1b[2J"
+
+    async def send(message: str, name: str) -> str:
+        return "Earlier reply" if message == "first" else answer
+
+    async def drive(app: WorkbenchApp, **kwargs: Any) -> str:
+        if scenario == "empty" or app.controller.last_response:
+            return "ctrl_d"
+        for prompt in ("first", "second"):
+            await app.controller.execute_turn(prompt, mode="fullscreen", command_io=app.command_io)
+        assert not output.getvalue()
+        if scenario == "cleared":
+            app.reducer.clear_transcript()
+        if scenario in ("scrollback", "round_trip"):
+            return "switch_to_stream"
+        return "terminal_hangup" if scenario == "hangup" else "ctrl_d"
+
+    async def scrollback(**kwargs: Any) -> runner.HostHandoff:
+        assert not output.getvalue()
+        reason = "switch_to_workbench" if scenario == "round_trip" else "ctrl_d"
+        return runner.HostHandoff(reason=reason)
+
+    monkeypatch.setattr(WorkbenchApp, "run_async", drive)
+    monkeypatch.setattr(runner, "_run_stream_mode", scrollback)
+    result = await runner.run_live_interactive(
+        prompt_provider=provider,
+        send_func=send,
+        default_agent="coder",
+        available_agents=["coder"],
+    )
+    assert result == ("" if scenario == "empty" else answer)
+    printed = output.getvalue()
+    assert "Earlier reply" not in printed
+    if scenario == "normal":
+        assert printed.count("Next step") == 1
+        assert "**" not in printed and "```" not in printed and "\x1b[2J" not in printed
+        assert printed.index("uv run pytest") < printed.index("Ctrl+D")
+    else:
+        assert "Next step" not in printed
+
+
+@pytest.mark.asyncio
 async def test_early_workbench_dispatch_waits_for_session_and_live_prompts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -321,10 +464,12 @@ async def test_early_workbench_dispatch_waits_for_session_and_live_prompts(
 
     async def drive() -> None:
         async with app.run_test(size=(100, 28)) as pilot:
-            await pilot.press("a", "enter")
+            await pilot.press("f3", "a", "enter")
+            assert app.disclosure == "calm"
             assert not app.store.turns
             submitted.set()
             first = await asyncio.wait_for(sent.get(), timeout=3)
+            assert app.disclosure == "calm"
             await pilot.press("b", "enter")
             second = await asyncio.wait_for(sent.get(), timeout=3)
             assert first == ("a", "resumed", 2, True)

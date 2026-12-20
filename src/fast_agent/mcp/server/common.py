@@ -9,7 +9,9 @@ from typing import Literal
 from fastmcp.server.auth.providers.huggingface import DEFAULT_HUGGINGFACE_SCOPES
 from fastmcp.utilities.auth import parse_scopes
 
-from fast_agent.utils.text import strip_casefold
+from fast_agent.mcp.auth.serve_oauth import (
+    normalize_serve_oauth_provider as normalize_serve_oauth_provider,
+)
 
 TransportMode = Literal["http", "stdio"]
 
@@ -21,18 +23,6 @@ def get_fast_agent_version() -> str | None:
         except Exception:
             continue
     return None
-
-
-def normalize_serve_oauth_provider(provider: str | None) -> str | None:
-    if provider is None:
-        return None
-
-    oauth_provider = strip_casefold(provider)
-    if oauth_provider in {"hf", "huggingface"}:
-        return "huggingface"
-    if not oauth_provider:
-        return None
-    return oauth_provider
 
 
 def get_oauth_config() -> tuple[str | None, list[str], str]:

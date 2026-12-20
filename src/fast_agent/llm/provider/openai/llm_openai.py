@@ -90,7 +90,7 @@ from fast_agent.utils.reasoning_chunk_join import (
 from fast_agent.utils.text import strip_casefold, strip_to_none
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import AsyncIterable, AsyncIterator, Callable
     from pathlib import Path
 
     from mcp import Tool
@@ -345,6 +345,9 @@ class OpenAILLM(
     # Config section name override (falls back to provider value)
     config_section: str | None = None
     provider_profile: ClassVar[OpenAIProviderProfile | None] = None
+
+    # Chat Completions can retain the cached tool prefix with tool_choice="none".
+    supports_compaction_tool_schemas: ClassVar[bool] = True
 
     # OpenAI-specific parameter exclusions
     OPENAI_EXCLUDE_FIELDS: ClassVar[set[str]] = {
@@ -1495,6 +1498,18 @@ class OpenAILLM(
             return resolve_extended_stream_start_timeout(request_params)
         return request_params.streaming_timeout
 
+    async def _observe_openai_stream(
+        self, stream: AsyncIterable[Any], model: str, upstream_provider: str | None
+    ) -> AsyncIterator[Any]:
+        async for chunk in stream:
+            self._track_openai_response_usage(
+                chunk,
+                model,
+                upstream_provider=upstream_provider,
+                receipt=True,
+            )
+            yield chunk
+
     async def _create_openai_streaming_response(
         self,
         client: AsyncOpenAI,
@@ -1524,9 +1539,14 @@ class OpenAILLM(
             idle_timeout_seconds=timeout,
             first_event_timeout_seconds=start_timeout,
         )
+        usage_model, upstream_provider = self._resolve_usage_attribution(
+            request.model_name, request.arguments
+        )
         try:
             response, streamed_reasoning = await self._process_stream(
-                timed_stream, request.model_name, capture_filename
+                self._observe_openai_stream(timed_stream, usage_model, upstream_provider),
+                request.model_name,
+                capture_filename,
             )
         except EmptyStreamError as exc:
             if not self._fallback_to_non_streaming_on_empty_stream(request.model_name):
@@ -1537,6 +1557,13 @@ class OpenAILLM(
                     timeout_seconds=timeout,
                 )
                 raise
+            usage = self.usage_accumulator.current_request()
+            image_fit = usage.image_fit if usage else None
+            self._record_provider_retry(exc)
+            if image_fit is not None:
+                self._record_image_fit(
+                    image_fit, wire_format="chat_completions", trigger="non_streaming"
+                )
             streamed = False
             self.logger.error(
                 "OpenAI stream returned no usable completion; retrying without streaming",
@@ -1554,6 +1581,12 @@ class OpenAILLM(
                 timeout_message=(
                     f"OpenAI non-streaming fallback did not complete within {timeout} seconds."
                 ),
+            )
+            self._track_openai_response_usage(
+                response,
+                usage_model,
+                upstream_provider=upstream_provider,
+                receipt=True,
             )
             choices = _openai_choices(response)
             fallback_message = (
@@ -1629,13 +1662,14 @@ class OpenAILLM(
         model_name: str,
         *,
         upstream_provider: str | None = None,
+        receipt: bool = False,
     ) -> None:
         if isinstance(response, BaseException):
             return
-        usage = _openai_usage(response)
-        if not usage:
-            return
         try:
+            usage = _openai_usage(response)
+            if usage is None:
+                return
             turn_usage = usage_from_openai_chat(
                 usage,
                 provider=self.provider,
@@ -1643,7 +1677,16 @@ class OpenAILLM(
                 upstream_provider=upstream_provider,
                 cost_usd=self._reported_chat_cost_usd(usage),
             )
-            self._finalize_turn_usage(turn_usage)
+            if receipt:
+                choices = _openai_choices(response)
+                # OpenAI's usage-only chunk is final, while compatible providers
+                # may attach cumulative usage to choices before their finish reason.
+                partial = not isinstance(choices, list) or any(
+                    not getattr(choice, "finish_reason", None) for choice in choices
+                )
+                self._observe_stream_usage(turn_usage, partial=partial)
+            else:
+                self._finalize_turn_usage(turn_usage)
         except Exception as e:
             self.logger.warning(f"Failed to track usage: {e}")
 
@@ -1866,6 +1909,7 @@ class OpenAILLM(
         # As for OpenAI Responses: an end_turn with nothing in it (often a stream cut
         # off mid-reasoning) would end the agent loop, so ask once more.
         model_name = self._openai_completion_model_name(request_params)
+        self._record_retried_completion(Prompt.assistant("", stop_reason=LlmStopReason.END_TURN))
         diagnostics = empty_completion_diagnostics(response)
         self.logger.warning(
             "Chat completion returned unusable assistant output; retrying once"
