@@ -9,7 +9,6 @@ import shlex
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 from rich.ansi import AnsiDecoder
@@ -19,34 +18,20 @@ from rich.text import Text
 
 def _run_with_pty(command: str, cwd: Path) -> str:
     script_bin = shutil.which("script")
-    if script_bin is None:
-        result = subprocess.run(
-            command,
-            cwd=cwd,
-            shell=True,
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            check=False,
-        )
-        return result.stdout
-
-    with tempfile.NamedTemporaryFile(delete=False) as capture:
-        capture_path = Path(capture.name)
-    try:
-        result = subprocess.run(
-            [script_bin, "-q", "-e", "-c", command, str(capture_path)],
-            cwd=cwd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        output = capture_path.read_text(encoding="utf-8", errors="replace")
-        if result.returncode != 0:
-            output += f"\n[exit status {result.returncode}]\n"
-        return output
-    finally:
-        capture_path.unlink(missing_ok=True)
+    # Read the PTY stream, not script's typescript file (it adds timestamps,
+    # command metadata and the local terminal path).
+    result = subprocess.run(
+        [script_bin, "-q", "-e", "-c", command, os.devnull] if script_bin else command,
+        shell=not script_bin,
+        cwd=cwd,
+        env={**os.environ, "COLUMNS": "88"},
+        text=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        check=True,
+    )
+    return result.stdout
 
 
 def render_svg(command: str, output: str, *, title: str, width: int) -> str:
@@ -60,8 +45,8 @@ def render_svg(command: str, output: str, *, title: str, width: int) -> str:
         )
         decoder = AnsiDecoder()
         console.print(Text(f"$ {command}", style="bold #9CDCFE"))
-        for segment in decoder.decode(output):
-            console.print(segment, end="")
+        for segment in decoder.decode(output.rstrip("\n")):
+            console.print(segment)
         svg = console.export_svg(title=title, theme=None, clear=True)
     # Rich exports scalable SVGs; setting a stable width keeps docs layout predictable.
     return svg.replace("<svg ", f'<svg width="{width}" ', 1)
