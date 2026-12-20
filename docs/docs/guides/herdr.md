@@ -30,6 +30,35 @@ fast-agent go -x
 Look for `herdr: t2` next to `cwd` at startup. To find your terminal ID
 later, press **?** at an empty prompt and look under **env**.
 
+## Mention a terminal with `^herdr:`
+
+In the live prompt, type `^herdr:` (or `^h:`) to list other live terminals.
+Keep typing to filter by address, worker name, agent, space, tab, folder or
+conversation title. Use **↑** and **↓** to select a terminal.
+
+For example, type `Ask ^herdr:review` and press **Tab** or **Enter** to
+replace the reference with the selected address, such as `Ask t27` or
+`Ask laptop/t27`. This only edits your draft. It doesn't send a message
+to the worker or submit the prompt.
+
+With a terminal selected, you can also check on it without editing the draft:
+
+- **Ctrl+P** opens a peek over the current tab.
+- **Ctrl+G** focuses the terminal's pane, or peeks if it has no pane.
+- **Esc** closes the menu.
+
+These navigation shortcuts need a running Herdr app. If you're viewing
+fast-agent from another machine, set `FAST_AGENT_HERDR_APP_MACHINE` to
+the viewer's name from `hc machine ls`, for example:
+
+```sh
+FAST_AGENT_HERDR_APP_MACHINE=laptop fast-agent go -x
+```
+
+The shortcuts now use the app on `laptop`. Inserted addresses still work
+from the machine running fast-agent. See the [terminal reference](../ref/terminal.md#mention-or-visit-a-herdr-terminal)
+for setup requirements and executable paths.
+
 ## Built-in worker tools
 
 Inside `hc`, interactive sessions with a local shell get five tools.

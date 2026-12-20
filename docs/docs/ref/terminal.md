@@ -38,6 +38,34 @@ not a live check of access or quota. Recent inserts stay in this session,
 separate from recent startup and switch choices in your fast-agent home.
 Inserting text doesn't start a worker or enforce a billing route at dispatch.
 
+### Mention or visit a Herdr terminal
+
+Inside [Herdr](../guides/herdr.md), type `^h:` or `^herdr:` anywhere in a live
+prompt. Filter by address, worker name, agent, space or tab, folder, or conversation
+title. For example, type `Ask ^h:review`, select a row with the arrow keys and
+press **Tab** to get `Ask t27`. Remote addresses keep their machine prefix,
+such as `build/t27`.
+
+While a terminal is selected:
+
+- **Tab** or **Enter** inserts only its address. It doesn't send a message.
+- **Ctrl+P** peeks at the terminal over your tab.
+- **Ctrl+G** focuses its pane, or peeks if it's a background worker without a pane.
+- **Esc** closes the menu. Navigation leaves the draft and cursor untouched.
+
+The list comes from `hc` and includes other live terminals, not saved chat history.
+Peek and Go to need a running Herdr window. If `herdr-app` isn't on your PATH,
+set `FAST_AGENT_HERDR_APP` to its executable path. In Herdr you can also
+Ctrl-click a live address (Cmd-click on macOS) to peek.
+
+If you're viewing this terminal from another computer, set
+`FAST_AGENT_HERDR_APP_MACHINE` to its name from `hc machine ls` before starting
+fast-agent. For example, `FAST_AGENT_HERDR_APP_MACHINE=laptop fast-agent go`
+routes **Ctrl+P** and **Ctrl+G** to the app on `laptop`. Both cores must know
+each other, and `herdr-app` must be on the viewer's PATH. The menu still inserts
+addresses for the machine running fast-agent. Native Ctrl-click uses the viewer's
+machine names, so use the keyboard shortcuts when those names differ.
+
 ### Copying from detail panes
 
 In fullscreen mode, drag across text in a read-only detail pane or the **F4**

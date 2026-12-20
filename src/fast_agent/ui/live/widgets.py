@@ -122,6 +122,7 @@ from fast_agent.ui.prompt.completion_adapter import (
     CompletionQuery,
     completion_frame,
 )
+from fast_agent.ui.prompt.herdr_completion import herdr_reference
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -4744,7 +4745,7 @@ class LiveComposer(Widget):
         height: auto;
         max-height: 8;
         background: ansi_default;
-        color: ansi_bright_black;
+        color: ansi_default;
     }
     LiveComposer TextArea, LiveComposer TextArea:focus {
         border: none;
@@ -5077,6 +5078,14 @@ class LiveComposer(Widget):
     def has_selected_completion(self) -> bool:
         return bool(self._current_candidates) and self._menu_idx is not None
 
+    def selected_herdr_address(self) -> str:
+        if self._menu_idx is None or not self._current_candidates:
+            return ""
+        selected = self._current_candidates[self._menu_idx]
+        if selected.herdr_address and self.get_caret() == selected.end:
+            return selected.herdr_address
+        return ""
+
     def dismiss_completion_menu(self) -> bool:
         if not self._current_candidates:
             return False
@@ -5324,6 +5333,17 @@ class LiveComposer(Widget):
         if self.is_mounted:
             self.query_one("#composer-input", _ComposerTextArea).focus()
 
+    def on_text_area_selection_changed(self, event: TextArea.SelectionChanged) -> None:
+        ta = event.text_area
+        if not isinstance(ta, _ComposerTextArea):
+            return
+        # TextArea.Changed does not fire on cursor movement or mouse clicks.
+        before = ta.text[: self._cursor_offset(ta)]
+        if (
+            self._current_candidates and self._current_candidates[0].herdr_address
+        ) or herdr_reference(before):
+            self._update_completion_hint(ta.text)
+
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         if event.text_area.id == "composer-input":
             text = event.text_area.text
@@ -5374,7 +5394,7 @@ class LiveComposer(Widget):
             cands = []
         self._current_candidates = cands
         if cands:
-            if cands[0].model_spec and self._menu_idx is None:
+            if cands[0].is_reference and self._menu_idx is None:
                 self._menu_idx = 0
             if self._menu_idx is not None:
                 self._menu_idx = self._menu_idx % len(cands)
@@ -5454,6 +5474,8 @@ class LiveComposer(Widget):
             )
         )
         self._apply_completion_results(cands, ghost, text=text, before=before)
+        if not cands and herdr_reference(before) and self._menu_dismissed_buf != text:
+            self._schedule_async_warmup(before)
 
     def _render_completion_box(
         self,

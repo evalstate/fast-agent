@@ -130,6 +130,7 @@ from fast_agent.ui.prompt.completion_adapter import (
     CompletionQuery,
     completion_frame,
 )
+from fast_agent.ui.prompt.herdr_completion import herdr_reference
 from fast_agent.ui.prompt_marks import emit_prompt_mark
 from fast_agent.ui.terminal_streams import ensure_blocking_tty_outputs, unwrap_tty_stream
 
@@ -659,7 +660,7 @@ class StreamSession:
             get_current_text=lambda: self._buffer_text,
             is_active=lambda: self._running,
             is_stopping=lambda: self._stopping,
-            notify_toast=self._flash_toast,
+            notify_toast=self.set_toast,
             on_draft_state_changed=lambda: self._redraw(),
             copy_fn=copy_fn,
             settings=settings,
@@ -1244,7 +1245,11 @@ class StreamSession:
             return (list(cached_cands), cached_ghost)
 
         before = self._buffer[: self._cursor]
-        matched = warmup.match_warmed(before, requested=is_requested)
+        # Herdr owns a short-lived snapshot. Never replay an older listing just
+        # because the user returned to an earlier search string.
+        matched = (
+            None if herdr_reference(before) else warmup.match_warmed(before, requested=is_requested)
+        )
         if matched is not None:
             cands, ghost = matched
         else:
@@ -1265,7 +1270,7 @@ class StreamSession:
             result = ([], ghost)
         else:
             result = (cands, ghost)
-        if result[0] and result[0][0].model_spec and self._menu_idx is None:
+        if result[0] and result[0][0].is_reference and self._menu_idx is None:
             self._menu_idx = 0
         self._completion_query_cache_key = cache_key
         self._completion_query_cache_value = (list(result[0]), result[1])
@@ -1896,8 +1901,10 @@ class StreamSession:
         self._menu_dismissed_buf = None
         self._force_path_menu = False
 
-    def _apply_tab_completion(self) -> None:
-        cands, _ = self._query_completions(requested=True)
+    def _apply_tab_completion(self, cands: Sequence[CompletionCandidate]) -> None:
+        # Commit exactly the reference on screen, even if its snapshot just expired.
+        if not cands or not cands[0].is_reference:
+            cands, _ = self._query_completions(requested=True)
         if not cands:
             self._schedule_async_completion_warmup()
             return
@@ -2713,7 +2720,7 @@ class StreamSession:
         menu_candidates: Sequence[CompletionCandidate],
     ) -> bool:
         if name == "tab":
-            self._apply_tab_completion()
+            self._apply_tab_completion(menu_candidates)
             self._redraw()
             return True
 
@@ -2727,6 +2734,12 @@ class StreamSession:
 
         if not menu_candidates:
             return False
+
+        if name in ("ctrl_p", "ctrl_g") and self._menu_idx is not None:
+            selected = menu_candidates[self._menu_idx % len(menu_candidates)]
+            if selected.herdr_address:
+                self._host_services.navigate_herdr(selected.herdr_address, peek=name == "ctrl_p")
+                return True
 
         if name == "alt_t":
             self._handle_open_tool_staging()
@@ -2767,7 +2780,7 @@ class StreamSession:
             return False
 
         if name == "enter" and self._menu_idx is not None:
-            self._apply_tab_completion()
+            self._apply_tab_completion(menu_candidates)
             self._redraw()
             return True
 
@@ -3345,7 +3358,14 @@ class StreamSession:
             return
 
         name = event.name
+        prev_snapshot = (self._buffer, self._cursor)
         if self._handle_composer_key(name):
+            if (
+                (self._buffer, self._cursor) != prev_snapshot
+                and (self._menu_dismissed_buf != self._buffer or self._force_path_menu)
+                and herdr_reference(self._buffer[: self._cursor])
+            ):
+                self._schedule_async_completion_warmup()
             self._focus_composer()
             if self._buffer:
                 self._last_composer_input_at = time.monotonic()

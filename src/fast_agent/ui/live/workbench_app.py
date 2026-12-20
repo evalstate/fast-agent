@@ -3811,6 +3811,17 @@ class WorkbenchApp(FullscreenApp[str | None]):
                         event.stop()
                         await self._replay_chord_events(step.buffered_events)
                         return
+            # The global Find file / Cycle agent bindings have priority over the editor.
+            if (
+                event.key in ("ctrl+p", "ctrl+g")
+                and isinstance(self.focused, _ComposerTextArea)
+                and self._w_composer is not None
+                and (address := self._w_composer.selected_herdr_address())
+            ):
+                event.prevent_default()
+                event.stop()
+                self._host_services.navigate_herdr(address, peek=event.key == "ctrl+p")
+                return
             if self._is_composer_typing_key(event):
                 self._last_composer_input_at = time.monotonic()
         if (

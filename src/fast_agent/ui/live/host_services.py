@@ -489,6 +489,19 @@ class LiveHostServices:
             allow_sync_fallback=allow_sync_attachment_fallback,
         )
         self.completion_warmup = CompletionWarmupTracker(completion_adapter)
+        self._notify_toast = notify_toast
+        self._navigation: asyncio.Task[None] | None = None
+
+    def navigate_herdr(self, address: str, *, peek: bool) -> None:
+        """Explicit action only. Never commit the completion or touch the draft."""
+        from fast_agent.integrations.herdr_navigation import navigate_herdr_terminal
+
+        async def navigate() -> None:
+            if error := await navigate_herdr_terminal(address, peek=peek):
+                self._notify_toast(error)
+
+        if self._navigation is None or self._navigation.done():
+            self._navigation = asyncio.create_task(navigate())
 
     async def pick_model(
         self,
@@ -534,6 +547,9 @@ class LiveHostServices:
         self.missing_files.cancel()
         self.attachments.clear(notify_change=False)
         self.completion_warmup.invalidate()
+        self.completion_adapter.herdr_mentions.cancel()
+        if self._navigation is not None:
+            self._navigation.cancel()
 
 
 __all__ = [

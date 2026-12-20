@@ -636,6 +636,7 @@ def build_shortcuts_card_rows(
                 ("@", "agents", None),
                 ("#", "files", None),
                 ("^m:", "models", None),
+                ("^h:", "Herdr", None),
                 ("ctrl+p", "find file", None),
                 ("ctrl+r", "history", None),
                 ("tab", "complete", None),

@@ -31,11 +31,13 @@ Press **?** at an empty prompt for shortcut hints. Press **Esc** to return.
 **Enter** sends a message and **Ctrl+J** adds a line. Press **Ctrl+T** to
 toggle multiline mode, where **Enter** adds a line and **Ctrl+J** sends.
 
-Type `^` to attach a file or search for a model:
+Type `^` to attach a file or insert a reference:
 
 - `^file:README.md` attaches the file to your next message. **Alt+V** pastes a clipboard image.
 - `^m:sol` searches for matching models. **Tab** inserts the model name into
   your prompt. To change the model you're chatting with, use `/model switch` instead.
+- Inside Herdr, `^h:review` finds [live terminals](../ref/terminal.md#mention-or-visit-a-herdr-terminal).
+  **Tab** inserts an address, **Ctrl+P** peeks and **Ctrl+G** goes to the terminal.
 
 ## Navigate history
 
