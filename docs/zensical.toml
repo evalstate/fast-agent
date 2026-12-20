@@ -50,7 +50,7 @@ nav = [
     { "GEPA Optimization" = "guides/gepa.md" },
     "guides/structured-outputs.md",
     { "Agent Traces" = "guides/agent-traces.md" },
-    { "ATIF & Trajectories" = "guides/atif.md" },
+    { "ATIF v2" = "guides/atif.md" },
     { "Privacy Filter" = "guides/privacy_filter.md" },
     { "Compaction" = "guides/compaction.md" },
     { "Prompt-cache warming" = "guides/cache_warming.md" },

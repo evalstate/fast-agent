@@ -64,7 +64,7 @@ attempts or run selection behind them, so they can't be compared task by task.
 Our runs and the leaderboard comparators (all but Codex · GPT-5.6 Terra max) are scanned with
 [atif-scan](https://github.com/huggingface/atif-scan), which checks every trajectory for
 benchmark lookups, test-file access, evidence gaps and model fallback.
-To inspect your own runs, see [ATIF & Trajectories](../../../guides/atif.md).
+To inspect your own runs, see [ATIF v2](../../../guides/atif.md#inspect-a-trajectory).
 
 - An orange corner marks an attempt with a high or critical finding; in the ledger, a
   marker above a column means the task has one.

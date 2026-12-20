@@ -131,7 +131,7 @@ For card-based loading and the distinction between `--agent-cards` and `--card-t
 ## fast-agent export Command
 
 Use `fast-agent export` to list saved sessions or export one as a Codex-style
-JSONL trace or an [ATIF trajectory](../guides/atif.md).
+JSONL trace or an [ATIF v1.8 trajectory](../guides/agent-traces.md#export-atif-v18).
 
 ```bash
 # List recent sessions

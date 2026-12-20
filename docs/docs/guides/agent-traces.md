@@ -14,7 +14,7 @@ final answer. You can check which tools the model called, what came back
 and how it responded, without running the tools again.
 
 Use **Codex-style JSONL** for the [Hugging Face Agent Trace Viewer](#export-agent-traces-to-hugging-face-urls),
-[ATIF v1.8](#export-atif-v18) for Harbor, or [ATIF v2](#record-atif-v2) to
+[ATIF v1.8](#export-atif-v18) for Harbor, or [ATIF v2](atif.md) to
 capture events as the agent runs.
 
 ## Export a saved session
@@ -57,8 +57,8 @@ without every intermediate result.
 
 ## Record ATIF v2
 
-Start recording **before** the run. You can't reconstruct a v2 event log
-by exporting a saved session. Choose a fresh filename:
+Start a new recording with a fresh filename. `--atif2` captures events as
+they occur; exporting a saved session cannot reconstruct the journal.
 
 ```bash
 fast-agent go --atif2 run.atif.jsonl
@@ -68,16 +68,18 @@ fast-agent go --atif2 run.atif.jsonl
   keep this file to see what happened before it stopped.
 - `run.atif.jsonl` is the finished trajectory. Open it after you exit the chat.
 
-Need both versions from the same run? Add `--trajectory-output` to a
-one-shot command:
+To write both versions from the same execution, add `--trajectory-output`
+to a one-shot command:
 
 ```bash
 fast-agent go -m "What is the capital of Italy?" \
   --trajectory-output italy.json --atif2 italy.atif.jsonl
 ```
 
-See [ATIF & Trajectories](atif.md) for examples of inspecting tool calls,
-comparing inference times and following subagents.
+The [ATIF v2 reference](atif.md) covers recovery, timing and usage accounting.
+[In-process subagents](atif.md#record-in-process-subagents) share the parent's
+files. [Herdr workers](atif.md#record-local-herdr-workers) write separate
+recordings.
 
 ## Review before sharing
 

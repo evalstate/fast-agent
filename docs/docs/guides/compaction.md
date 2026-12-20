@@ -232,7 +232,7 @@ To recover the full pre-compaction transcript, load the archive:
 
 ## ATIF export after compaction
 
-In [ATIF v1.8](atif.md), `--trajectory-output` and `fast-agent export --format atif`
+In [ATIF v1.8](agent-traces.md#export-atif-v18), `--trajectory-output` and `fast-agent export --format atif`
 reconstruct archived history through the same verifier. Original messages and tool results appear once, in
 their original positions. Each summary becomes an ATIF `context_management`
 boundary (`type: "compaction"`, `boundary: "replace"`) following the ATIF v1.7

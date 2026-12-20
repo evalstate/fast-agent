@@ -226,8 +226,8 @@ fast-agent go --message "$INSTRUCTION" --shell \
   exit, including handled cancellation. Use a local filesystem supporting hard
   links. A recording error fails the requested export, not the tool call.
 
-See [ATIF & Trajectories](../guides/atif.md) for choosing a format,
-inspecting a run and recording from Python with `capture_run`.
+See [Agent Traces](../guides/agent-traces.md) for format selection and
+[ATIF v2](../guides/atif.md) for inspection, recovery and Python capture.
 
 Capture starts with this execution, not the full history of a resumed agent.
 Use a new destination on every run. Runtime hooks record new inputs, model

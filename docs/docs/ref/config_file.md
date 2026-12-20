@@ -52,8 +52,8 @@ git_aware: false
 Set `session_history_window: 0` to disable automatic pruning.
 
 You can [export a saved session as an agent trace](../guides/agent-traces.md) or
-[an ATIF trajectory](../guides/atif.md#export-a-saved-session).
-Recording a new run with `--atif2` works even when session history is off.
+[an ATIF v1.8 trajectory](../guides/agent-traces.md#export-atif-v18).
+[ATIF v2 recording](../guides/atif.md) works even when session history is off.
 
 ### Programmatic tool calling (PTC)
 
