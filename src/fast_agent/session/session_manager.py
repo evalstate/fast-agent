@@ -2646,7 +2646,11 @@ class SessionManager:
         if not session_name:
             return None
         if session_name.isdigit():
-            ordinal = int(session_name)
+            try:
+                ordinal = int(session_name)
+            except ValueError:
+                # Not all Unicode digits can be parsed, and Python limits long integers.
+                ordinal = 0
             if ordinal > 0:
                 sessions = apply_session_window(self.list_sessions(include_empty=False))
                 if ordinal <= len(sessions):

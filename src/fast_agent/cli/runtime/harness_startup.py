@@ -179,27 +179,39 @@ def latest_resumable_session(
 
 
 def initial_harness_session_id(request: AgentRunRequest) -> str:
+    from fast_agent.cli.runtime.session_resume import resume_session_id
     from fast_agent.session.session_manager import SessionManager
+    from fast_agent.ui.console import error_console
 
     manager = SessionManager(home_override=request.home)
-    resumed_session_id = resolve_harness_resume_session_id(request, manager)
-    if resumed_session_id is not None:
-        return resumed_session_id
+    stored = _resolve_harness_resume_session(request, manager)
+    if stored is not None:
+        return stored.session_id
+    if (requested_id := resume_session_id(request)) is not None:
+        # The harness opens or creates by ID. Never pass an unresolved explicit
+        # resume target through and claim to have restored the new session.
+        error_console.print(f"Session not found: {requested_id!r}", markup=False, highlight=False)
+        raise SystemExit(1)
     return manager.generate_session_id()
 
 
-def resolve_harness_resume_session_id(
+def _resolve_harness_resume_session(
     request: AgentRunRequest,
-    manager: "SessionManager",
-) -> str | None:
-    from fast_agent.cli.runtime.session_resume import RESUME_LATEST_ALIASES
+    manager: SessionManager,
+) -> StoredSession | None:
+    from fast_agent.cli.runtime.session_resume import resume_session_id
+    from fast_agent.core.harness import HARNESS_SESSION_ID_PATTERN
 
     if request.resume is None:
         return None
-    if request.resume not in RESUME_LATEST_ALIASES:
-        return manager.resolve_session_name(request.resume)
-    latest = latest_resumable_session(manager)
-    return latest.session_id if latest else None
+    requested_id = resume_session_id(request)
+    if requested_id is None:
+        return latest_resumable_session(manager)
+    session_id = manager.resolve_session_name(requested_id)
+    if session_id is None or HARNESS_SESSION_ID_PATTERN.fullmatch(session_id) is None:
+        return None
+    stored = manager.read_session(session_id)
+    return stored if stored is not None and stored.session_id == session_id else None
 
 
 def resume_bootstrap_model(request: AgentRunRequest) -> str | None:
@@ -207,10 +219,7 @@ def resume_bootstrap_model(request: AgentRunRequest) -> str | None:
     from fast_agent.session.session_manager import SessionManager
 
     manager = SessionManager(home_override=request.home)
-    session_id = resolve_harness_resume_session_id(request, manager)
-    if session_id is None:
-        return None
-    stored = manager.read_session(session_id)
+    stored = _resolve_harness_resume_session(request, manager)
     if stored is None:
         return None
 

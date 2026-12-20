@@ -45,7 +45,7 @@ from fast_agent.core.exceptions import AgentConfigError, EnvironmentStartupError
 from fast_agent.core.harness_app import DefaultHarnessApp
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.mcp.prompt_serialization import load_messages
-from fast_agent.session import ResumeSessionAgentsResult, SessionBusyError
+from fast_agent.session import ResumeSessionAgentsResult, SessionBusyError, SessionManager
 from fast_agent.session.hydrator import SessionHydrationWarning
 from fast_agent.session.snapshot import SessionSnapshot
 from fast_agent.tools.environment_registry import UnknownEnvironmentError
@@ -417,6 +417,24 @@ def test_apply_fast_args_rejects_no_home_resume_before_enabling_restore() -> Non
     assert "resume_requested" not in vars(fast.args)
 
 
+def _seed_resume_session(home: Path, session_id: str) -> None:
+    manager = SessionManager(home_override=home)
+    session = manager.create_session_with_id(session_id)
+
+    def set_acp_id(snapshot: SessionSnapshot) -> None:
+        snapshot.continuation.lineage.acp_session_id = "acp:abc"
+
+    session.patch_snapshot(set_acp_id)
+    (session.directory / "history_agent.json").write_text("[]", encoding="utf-8")
+    manager.close()
+
+
+@pytest.fixture
+def resume_home(tmp_path: Path) -> Path:
+    _seed_resume_session(tmp_path, "2607032031-AiS7lt")
+    return tmp_path
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("overrides", "execution_mode"),
@@ -432,8 +450,10 @@ def test_apply_fast_args_rejects_no_home_resume_before_enabling_restore() -> Non
 async def test_run_cli_flow_uses_harness_for_supported_modes(
     overrides: dict[str, object],
     execution_mode: str | None,
+    resume_home: Path,
 ) -> None:
     request = _make_request(result_file=None, message=None)
+    request.home = resume_home
     for field, value in overrides.items():
         setattr(request, field, value)
     if execution_mode is not None:
@@ -451,8 +471,9 @@ async def test_run_cli_flow_uses_harness_for_supported_modes(
 
 
 @pytest.mark.asyncio
-async def test_run_cli_flow_harness_resume_disables_core_double_restore() -> None:
+async def test_run_cli_flow_harness_resume_disables_core_double_restore(resume_home: Path) -> None:
     request = _make_request(result_file=None, message=None)
+    request.home = resume_home
     request.resume = "2607032031-AiS7lt"
     fast = _DummyFastRuntime()
     fast.args.resume_requested = True
@@ -468,8 +489,10 @@ async def test_run_cli_flow_harness_resume_disables_core_double_restore() -> Non
 @pytest.mark.asyncio
 async def test_run_cli_flow_harness_resume_queues_assistant_preview(
     monkeypatch: pytest.MonkeyPatch,
+    resume_home: Path,
 ) -> None:
     request = _make_request(result_file=None, message=None)
+    request.home = resume_home
     request.resume = "2607032031-AiS7lt"
     fast = _DummyFastRuntime()
     agent = fast.harness_app._agent("agent")
@@ -566,20 +589,18 @@ async def test_run_cli_flow_uses_direct_run_for_no_home() -> None:
     assert flow.calls == [(fast.direct_app, None, None)]
 
 
-def test_initial_harness_session_id_uses_explicit_resume_session(tmp_path: Path) -> None:
-    from fast_agent.session import SessionManager
-
-    SessionManager(home_override=tmp_path).create_session_with_id("2607032031-AiS7lt")
+@pytest.mark.parametrize("resume", ["2607032031-AiS7lt", "AiS7lt", "1", "acp:abc"])
+def test_initial_harness_session_id_uses_explicit_resume_session(
+    resume_home: Path, resume: str
+) -> None:
     request = _make_request(result_file=None, message=None)
-    request.home = tmp_path
-    request.resume = "2607032031-AiS7lt"
+    request.home = resume_home
+    request.resume = resume
 
     assert initial_harness_session_id(request) == "2607032031-AiS7lt"
 
 
 def test_initial_harness_session_id_preserves_concurrent_empty_session(tmp_path: Path) -> None:
-    from fast_agent.session import SessionManager
-
     manager = SessionManager(home_override=tmp_path)
     concurrent = manager.create_session_with_id("2607032031-Empty1")
     request = _make_request(result_file=None, message=None)
@@ -597,8 +618,6 @@ def test_initial_harness_session_id_uses_latest_resume_alias(
     tmp_path: Path,
     resume: str,
 ) -> None:
-    from fast_agent.session import SessionManager
-
     manager = SessionManager(home_override=tmp_path)
     session = manager.create_session_with_id("2607032031-AiS7lt")
     (session.directory / "history_agent.json").write_text("[]", encoding="utf-8")
@@ -614,7 +633,6 @@ def test_initial_harness_session_id_skips_latest_without_assistant_preview(
     tmp_path: Path,
 ) -> None:
     from fast_agent.mcp.prompt_serialization import save_messages
-    from fast_agent.session import SessionManager
 
     manager = SessionManager(home_override=tmp_path)
     assistant_session = manager.create_session_with_id("2607032031-AiS7lt")
@@ -697,9 +715,12 @@ async def test_run_cli_flow_handles_harness_startup_errors(
     expected_code: int,
     expect_handled: bool,
     error_substr: str | None,
+    tmp_path: Path,
 ) -> None:
     request = _make_request(result_file=None, message=None, **request_kwargs)
+    request.home = tmp_path
     if resume is not None:
+        _seed_resume_session(tmp_path, resume)
         request.resume = resume
     fast = _DummyFastRuntime(harness_error=error)
 
