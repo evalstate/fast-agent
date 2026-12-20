@@ -905,6 +905,10 @@ class StreamSession:
     def request_exit(self) -> None:
         self._exit_reason = "command_exit"
         self._should_exit = True
+        # The slash-command task can finish while run() is waiting for input.
+        # Wake it without signalling EOF, which would wait for the active turn.
+        if self._running and self._input_queue.empty():
+            self._input_queue.put_nowait(b"")
 
     @property
     def _active_turn_task(self) -> asyncio.Task[Any] | None:
@@ -3588,7 +3592,7 @@ class StreamSession:
                         self._exit_reason = "ctrl_d"
                     break
 
-                if not self._suspended_for_overlay:
+                if not self._should_exit and not self._suspended_for_overlay:
                     await self._dispatch_input_chunk(chunk)
         finally:
             self._stopping = True

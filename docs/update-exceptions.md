@@ -80,7 +80,10 @@ When upgrading any dependency listed below:
        instead of spinning `LinuxDriver.run_input_thread` at 100% CPU or blocking on
        a dead `WriterThread` queue, while using a dynamic `selector.select()` timeout
        from `parser._timeout_time` and a carry-over buffer to drop split `\x1b_G`
-       Kitty APC acks;
+       Kitty APC acks. `disable_input()` closes the writer of a per-input-thread
+       socket pair to wake the selector before Textual synchronously joins the thread.
+       On upgrade, check that shutdown and suspend still call `disable_input()` before
+       joining and that resume starts a new input thread;
     2. `_query_in_band_window_resize()` disables DEC Mode 2048 instead of querying it,
        `_enable_in_band_window_resize()` is a no-op and `_get_terminal_size()` reads
        `os.get_terminal_size(self.fileno)` (`TIOCGWINSZ`) directly before falling back
