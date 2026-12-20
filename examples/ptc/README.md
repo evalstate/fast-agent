@@ -7,6 +7,9 @@ back into context. When PTC is enabled, agent instructions encourage batching in
 read-only calls with `asyncio.gather`, inspecting every result, and keeping dependent steps,
 approvals, and potentially conflicting mutations sequential.
 
+For a tool-free comparison of the original and compact sandbox instructions, see the
+[scenario panel, deterministic grader and offline review](contract_panel/README.md).
+
 ```bash
 uv pip install fast-agent-mcp   # PTC is included in the core install (0.10.53+)
 cd examples/ptc
