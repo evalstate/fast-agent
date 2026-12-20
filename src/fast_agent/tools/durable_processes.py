@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import codecs
 import hashlib
 import json
 import math
@@ -30,10 +29,10 @@ from fast_agent.constants import (
     MAX_PROCESS_OUTPUT_QUERY_CHARS,
     MAX_RETAINED_DURABLE_PROCESS_RECORDS,
 )
+from fast_agent.tools.output_paging import iter_output_search_lines
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
-    from typing import BinaryIO
+    from collections.abc import Callable, Mapping
 
 _VERSION: Final = 1
 _PROCESS_ID_PREFIX: Final = "process-"
@@ -45,7 +44,6 @@ _PROCESS_ID_SUFFIX_LENGTH: Final = 5
 # Records created by fast-agent 0.10.35 and earlier use a 32-character hex suffix.
 _LEGACY_PROCESS_ID_SUFFIX_LENGTH: Final = 32
 _MAX_OUTPUT_READ_BYTES: Final = 1024 * 1024
-_OUTPUT_SEARCH_CHUNK_BYTES: Final = 64 * 1024
 _NONTERMINAL_STATES: Final = frozenset({"created", "starting", "running", "stopping"})
 _TERMINAL_STATES: Final = frozenset({"exited", "stopped", "unavailable"})
 
@@ -480,7 +478,7 @@ class DurableProcessStore:
         if query is not None and len(query) > MAX_PROCESS_OUTPUT_QUERY_CHARS:
             raise ValueError(f"query must be at most {MAX_PROCESS_OUTPUT_QUERY_CHARS} characters.")
 
-        path = _output_path(self._directory(process_id), stream)
+        path = self.output_path(process_id, stream)
         offset = min(offset, _file_size(path))
         if query is not None:
             return _search_output(
@@ -504,6 +502,10 @@ class DurableProcessStore:
             at_end=next_offset >= total_bytes,
             returned_bytes=len(payload),
         )
+
+    def output_path(self, process_id: str, stream: DurableProcessStream) -> Path:
+        """Locate a retained stream inside a validated process directory."""
+        return _output_path(self._directory(process_id), stream)
 
     def request_stop(self, process_id: str) -> bool:
         """Atomically request a stop, returning whether this call created the request."""
@@ -908,7 +910,7 @@ def _search_output(
     has_more = False
     with path.open("rb") as output:
         output.seek(offset)
-        for matched, line_start, line_end, line_prefix, line_bytes in _iter_output_search_lines(
+        for matched, line_start, line_end, line_prefix, line_bytes in iter_output_search_lines(
             output,
             base_offset=offset,
             scan_bytes=scan_bytes,
@@ -944,73 +946,6 @@ def _search_output(
         returned_bytes=len(selected),
         match_count=match_count,
     )
-
-
-class _OutputSearchLine:
-    def __init__(self, *, query: str, prefix_limit: int) -> None:
-        self._query = query
-        self._query_overlap = max(len(query) - 1, 0)
-        self._prefix_limit = prefix_limit
-        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        self._search_tail = ""
-        self._prefix = bytearray()
-        self._encoded_bytes = 0
-        self._matched = False
-
-    def feed(self, payload: bytes, *, final: bool) -> None:
-        text = self._decoder.decode(payload, final=final)
-        candidate = self._search_tail + text
-        if not self._matched and self._query in candidate:
-            self._matched = True
-        self._search_tail = candidate[-self._query_overlap :] if self._query_overlap else ""
-        encoded = text.encode("utf-8")
-        self._encoded_bytes += len(encoded)
-        remaining = self._prefix_limit - len(self._prefix)
-        if remaining > 0:
-            self._prefix.extend(encoded[:remaining])
-
-    def result(self) -> tuple[bool, bytes, int]:
-        return self._matched, bytes(self._prefix), self._encoded_bytes
-
-
-def _iter_output_search_lines(
-    output: BinaryIO,
-    *,
-    base_offset: int,
-    scan_bytes: int,
-    query: str,
-    prefix_limit: int,
-) -> Iterator[tuple[bool, int, int, bytes, int]]:
-    line = _OutputSearchLine(query=query, prefix_limit=prefix_limit)
-    line_has_data = False
-    line_start = base_offset
-    position = base_offset
-    remaining_bytes = scan_bytes
-    while remaining_bytes > 0:
-        chunk = output.read(min(_OUTPUT_SEARCH_CHUNK_BYTES, remaining_bytes))
-        if not chunk:
-            break
-        remaining_bytes -= len(chunk)
-        cursor = 0
-        while cursor < len(chunk):
-            newline = chunk.find(b"\n", cursor)
-            end = len(chunk) if newline < 0 else newline + 1
-            fragment = chunk[cursor:end]
-            line.feed(fragment, final=newline >= 0)
-            line_has_data = True
-            position += len(fragment)
-            cursor = end
-            if newline >= 0:
-                matched, prefix, encoded_bytes = line.result()
-                yield matched, line_start, position, prefix, encoded_bytes
-                line = _OutputSearchLine(query=query, prefix_limit=prefix_limit)
-                line_has_data = False
-                line_start = position
-
-    if line_has_data:
-        line.feed(b"", final=True)
-        matched, prefix, encoded_bytes = line.result()
-        yield matched, line_start, position, prefix, encoded_bytes
 
 
 def _read_session_links(directory: Path, *, origin: str | None) -> tuple[str, ...]:

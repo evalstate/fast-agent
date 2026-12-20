@@ -39,8 +39,9 @@ from fast_agent.tools.execution_environment import (
     ShellRuntimeInfo as ShellRuntimeInfo,
 )
 from fast_agent.tools.filesystem_tool_definitions import READ_TEXT_FILE_TOOL_NAME
-from fast_agent.tools.invocation_context import is_programmatic_tool_call
+from fast_agent.tools.invocation_context import is_programmatic_tool_call, model_output_byte_limit
 from fast_agent.tools.local_shell_executor import LocalShellExecutor
+from fast_agent.tools.output_paging import OutputPage, OutputPageBudgetError, read_output_page
 from fast_agent.tools.process_resources import (
     ProcessResourceSnapshot,
     observe_resource_changes,
@@ -866,6 +867,8 @@ class ShellRuntime:
     async def read_process_output(
         self,
         parsed: MinimalProcessReadOutputArguments,
+        *,
+        model_byte_limit: int | None = None,
     ) -> CallToolResult:
         """Read bounded retained output owned by one managed process."""
         process = await self._get_managed_process(parsed.process_id)
@@ -874,6 +877,7 @@ class ShellRuntime:
                 return await self._durable_bridge.read_output(
                     parsed,
                     default_output_byte_limit=self._output_byte_limit,
+                    model_byte_limit=model_byte_limit,
                 )
             return process_not_found_result(parsed.process_id)
 
@@ -896,8 +900,56 @@ class ShellRuntime:
                 },
             )
 
+        snapshot = self._process_snapshot(process, now=time.monotonic())
+        limit = effective_read_output_limit(
+            parsed.limit, default_output_byte_limit=self._output_byte_limit
+        )
+
+        retained_complete = process.output_state.retained_output_complete
+
+        def payload(page: OutputPage) -> dict[str, object]:
+            return {
+                "process_id": parsed.process_id,
+                "process_status": snapshot.status,
+                "retained_output_bytes": page.total_bytes,
+                "retained_output_complete": retained_complete,
+                "offset": page.offset,
+                "returned_bytes": page.returned_bytes,
+                "next_offset": page.next_offset,
+                "has_more": not page.at_end,
+                "query": parsed.query,
+                "match_count": page.match_count,
+                "content": page.text,
+            }
+
         try:
-            retained_blob = retained_path.read_bytes()
+            if model_byte_limit is not None:
+                page, rendered = await asyncio.to_thread(
+                    read_output_page,
+                    retained_path,
+                    offset=parsed.offset,
+                    limit=limit,
+                    query=parsed.query,
+                    model_byte_limit=model_byte_limit,
+                    payload=payload,
+                )
+            else:
+                retained_blob = retained_path.read_bytes()
+                output_slice = slice_retained_output(
+                    retained_blob, offset=parsed.offset, limit=limit, query=parsed.query
+                )
+                page = OutputPage(
+                    offset=output_slice.offset,
+                    next_offset=output_slice.next_offset,
+                    returned_bytes=output_slice.returned_bytes,
+                    total_bytes=len(retained_blob),
+                    text=output_slice.content,
+                    at_end=not output_slice.has_more,
+                    match_count=output_slice.match_count,
+                )
+                rendered = json.dumps(payload(page), indent=2)
+        except OutputPageBudgetError as exc:
+            return text_result(f"Error: {exc}", is_error=True)
         except OSError as exc:
             return text_result(
                 f"Error: retained output for process {parsed.process_id!r} could not be read: "
@@ -905,44 +957,21 @@ class ShellRuntime:
                 is_error=True,
             )
 
-        output_slice = slice_retained_output(
-            retained_blob,
-            offset=parsed.offset,
-            limit=effective_read_output_limit(
-                parsed.limit,
-                default_output_byte_limit=self._output_byte_limit,
-            ),
-            query=parsed.query,
-        )
-        snapshot = self._process_snapshot(process, now=time.monotonic())
-        payload = {
-            "process_id": parsed.process_id,
-            "process_status": snapshot.status,
-            "retained_output_bytes": len(retained_blob),
-            "retained_output_complete": process.output_state.retained_output_complete,
-            "offset": output_slice.offset,
-            "returned_bytes": output_slice.returned_bytes,
-            "next_offset": output_slice.next_offset,
-            "has_more": output_slice.has_more,
-            "query": parsed.query,
-            "match_count": output_slice.match_count,
-            "content": output_slice.content,
-        }
         return process_result(
-            json.dumps(payload, indent=2),
+            rendered,
             is_error=False,
             metadata={
                 "process_id": parsed.process_id,
                 "process_status": snapshot.status,
-                "retained_output_bytes": len(retained_blob),
-                "retained_output_complete": process.output_state.retained_output_complete,
-                "output_read_offset": output_slice.offset,
-                "output_read_bytes": output_slice.returned_bytes,
-                "output_read_has_more": output_slice.has_more,
+                "retained_output_bytes": page.total_bytes,
+                "retained_output_complete": retained_complete,
+                "output_read_offset": page.offset,
+                "output_read_bytes": page.returned_bytes,
+                "output_read_has_more": not page.at_end,
                 **(
                     {
                         "output_query": parsed.query,
-                        "output_match_count": output_slice.match_count or 0,
+                        "output_match_count": page.match_count or 0,
                     }
                     if parsed.query
                     else {}
@@ -1390,6 +1419,7 @@ class ShellRuntime:
         *,
         yielded_reason: str | None = None,
         output_preview_limit: int | None = None,
+        model_byte_limit: int | None = None,
     ) -> CallToolResult:
         self._record_buffered_process_result(process)
         result = build_managed_process_result(
@@ -1406,6 +1436,7 @@ class ShellRuntime:
             io_drain_timeout_seconds=_IO_DRAIN_TIMEOUT_SECONDS,
             output_preview_limit=output_preview_limit,
             running_output_byte_limit=self._running_output_byte_limit,
+            model_byte_limit=model_byte_limit,
             background_option_hint=(
                 f'a first line `{FREEFORM_SHELL_PRAGMA} {{"background": true}}`'
                 if self._freeform_shell_profile
@@ -1470,6 +1501,7 @@ class ShellRuntime:
         progress_tool_use_id: str | None,
         output_preview_limit: int | None,
     ) -> CallToolResult:
+        model_limit = model_output_byte_limit(progress_tool_use_id)
         process = await self._get_managed_process(parsed.process_id)
         if process is None:
             async with self._processes_lock:
@@ -1483,6 +1515,7 @@ class ShellRuntime:
                         debounce_seconds=_PROCESS_OUTPUT_DEBOUNCE_SECONDS,
                         running_output_byte_limit=self._running_output_byte_limit,
                         output_preview_limit=output_preview_limit,
+                        model_byte_limit=model_limit,
                     )
             return process_not_found_result(parsed.process_id)
 
@@ -1541,7 +1574,7 @@ class ShellRuntime:
                 )
                 output_observed = process.output_state.had_stream_output
                 result = self._managed_process_result(
-                    process, output_preview_limit=output_preview_limit
+                    process, output_preview_limit=output_preview_limit, model_byte_limit=model_limit
                 )
                 metadata = process_result_metadata(result)
                 extra_lines: list[str] = []
@@ -1786,7 +1819,9 @@ class ShellRuntime:
             if parsed_process.action == "list":
                 return "list", await self.list_processes(program_value=programmatic)
             if isinstance(parsed_process, MinimalProcessReadOutputArguments):
-                return "read_output", await self.read_process_output(parsed_process)
+                return "read_output", await self.read_process_output(
+                    parsed_process, model_byte_limit=model_output_byte_limit(tool_use_id)
+                )
             if parsed_process.action == "stop":
                 return "stop", await self._call_process_lifecycle_tool(
                     TERMINATE_PROCESS_TOOL_NAME,

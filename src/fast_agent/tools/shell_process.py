@@ -9,7 +9,10 @@ from typing import TYPE_CHECKING, Literal, TypedDict, cast
 from mcp_types import CallToolResult, TextContent
 
 from fast_agent.constants import FAST_AGENT_SHELL_PROCESS_METADATA
-from fast_agent.mcp.tool_result_metadata import update_tool_result_display_metadata
+from fast_agent.mcp.tool_result_metadata import (
+    ProcessPreviewResult,
+    update_tool_result_display_metadata,
+)
 from fast_agent.tools.process_resources import (
     ProcessResourceObservationState,
     ProcessResourceSnapshotMetadata,
@@ -97,8 +100,9 @@ def process_result(
     *,
     is_error: bool,
     metadata: ProcessResultMetadata,
+    result_type: type[CallToolResult] = CallToolResult,
 ) -> CallToolResult:
-    result = CallToolResult(
+    result = result_type(
         is_error=is_error,
         content=[TextContent(type="text", text=message)],
     )
@@ -109,6 +113,14 @@ def process_result(
             {"output_line_count": metadata["output_line_count"]},
         )
     return result
+
+
+def process_preview_result(
+    message: str, *, is_error: bool, metadata: ProcessResultMetadata
+) -> CallToolResult:
+    return process_result(
+        message, is_error=is_error, metadata=metadata, result_type=ProcessPreviewResult
+    )
 
 
 @dataclass(slots=True)
@@ -295,12 +307,14 @@ def build_managed_process_result(
     io_drain_timeout_seconds: float,
     output_preview_limit: int | None = None,
     running_output_byte_limit: int | None = None,
+    model_byte_limit: int | None = None,
     background_option_hint: str | None = None,
 ) -> CallToolResult:
     unread_output_line_count = process.output_state.unread_output_line_count
     output = process.output_state.consume(
         output_preview_limit,
         running_byte_limit=None if process.task.done() else running_output_byte_limit,
+        model_byte_limit=model_byte_limit,
     )
     sections: list[str] = []
     if output:
@@ -386,7 +400,7 @@ def build_managed_process_result(
             and aligned_shell_tool_name is None
         ):
             sections.insert(-3, f"os_pid: {process.callbacks.os_process_id}")
-        result = process_result(
+        result = process_preview_result(
             "\n".join(sections),
             is_error=False,
             metadata={
@@ -420,7 +434,7 @@ def build_managed_process_result(
                 f"process status: {status}",
             ]
         )
-        return process_result(
+        return process_preview_result(
             "\n".join(sections),
             is_error=False,
             metadata={
@@ -480,7 +494,7 @@ def build_managed_process_result(
             f"process exit code was {execution.result.exit_code}",
         ]
     )
-    return process_result(
+    return process_preview_result(
         "\n".join(sections),
         is_error=execution.result.exit_code != 0,
         metadata={

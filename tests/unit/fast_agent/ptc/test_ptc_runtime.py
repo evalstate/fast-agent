@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import random
 import re
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -12,6 +15,8 @@ import pytest_asyncio
 from mcp_types import (
     AudioContent,
     BlobResourceContents,
+    CallToolRequest,
+    CallToolRequestParams,
     CallToolResult,
     ContentBlock,
     EmbeddedResource,
@@ -31,6 +36,7 @@ from fast_agent.agents.tool_result_channels import build_tool_result_message
 from fast_agent.agents.tool_runner import ToolRunner
 from fast_agent.config import ProgrammaticToolCallingSettings, Settings, ShellSettings
 from fast_agent.constants import (
+    FAST_AGENT_PENDING_MEDIA_ATTACHMENTS,
     FAST_AGENT_PTC_CALLS,
     FAST_AGENT_PTC_VALUE,
     FAST_AGENT_URL_ELICITATION_CHANNEL,
@@ -51,11 +57,10 @@ from fast_agent.ptc.values import MediaStore
 from fast_agent.tools.invocation_context import is_programmatic_tool_call, outer_tool_call_id
 from fast_agent.tools.local_shell_executor import LocalEnvironment
 from fast_agent.tools.shell_program_value import programmatic_shell_tool
+from fast_agent.types import PromptMessageExtended
 from fast_agent.ui import console
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from fast_agent.ptc.runtime import PtcToolFormat
 
 pytest.importorskip("pydantic_monty")
@@ -1541,6 +1546,96 @@ async def test_media_feedback_tracks_each_script_and_outbound_blocks(media_agent
     assert failed.is_error
     assert "Media: 0 staged for next turn; 1 failed." in _text(failed)
     assert not agent._consume_pending_media_attachments()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("padding", [5, 9000], ids=["short", "oversized"])
+async def test_ptc_budgets_printed_text_without_losing_staged_pngs(
+    media_agent: McpAgent, tmp_path: Path, padding: int
+) -> None:
+    # Use a distinct PNG larger than the default text budget.
+    second = tmp_path / "another.png"
+    pixels = random.Random(0).randbytes(96 * 96 * 3)
+    PILImage.frombytes("RGB", (96, 96), pixels).save(second)
+
+    async def run_code(call_id: str, code: str) -> PromptMessageExtended:
+        return await media_agent.run_tools(
+            PromptMessageExtended(
+                role="assistant",
+                tool_calls={
+                    call_id: CallToolRequest(
+                        params=CallToolRequestParams(name=PTC_TOOL_NAME, arguments={"code": code})
+                    ),
+                },
+            )
+        )
+
+    runner = ToolRunner(agent=media_agent, messages=[])
+    runner._stage_tool_response(
+        await run_code(
+            "budget",
+            "print('OUTPUT_HEAD_SENTINEL')\n"
+            f"print('a' * {padding})\n"
+            "await attach_media(source='pixel.png')\n"
+            "print('OUTPUT_MIDDLE_SENTINEL')\n"
+            "await attach_media(source='another.png')\n"
+            f"print('z' * {padding})\n"
+            "print('OUTPUT_TAIL_SENTINEL')",
+        )
+    )
+
+    tool_message, media_message = runner.delta_messages
+    assert tool_message.content == []
+    assert FAST_AGENT_PENDING_MEDIA_ATTACHMENTS not in (tool_message.channels or {})
+    assert tool_message.tool_results is not None
+    assert list(tool_message.tool_results) == ["budget"]
+    result = tool_message.tool_results["budget"]
+    assert not result.is_error, _text(result)
+    assert [block.type for block in result.content] == ["text"]
+    text = _text(result)
+    assert media_message.role == "user"
+    assert not media_message.tool_results
+    assert len(media_message.content) == 2
+    for block, path in zip(media_message.content, [tmp_path / "pixel.png", second], strict=True):
+        assert isinstance(block, ImageContent)
+        assert block.mime_type == "image/png"
+        assert base64.b64decode(block.data, validate=True) == path.read_bytes()
+
+    assert "Media: 2 staged for next turn." in text
+    assert "[Printed output truncated]" not in text
+    if padding == 5:
+        assert "OUTPUT_MIDDLE_SENTINEL" in text
+        assert "[Tool result truncated:" not in text
+        assert not media_agent._consume_pending_media_attachments()
+        return
+
+    head, notice, tail = text.partition("[Tool result truncated:")
+    assert notice and text.count(notice) == 1
+    assert "OUTPUT_HEAD_SENTINEL" in head
+    assert "OUTPUT_TAIL_SENTINEL" in tail
+    assert "OUTPUT_MIDDLE_SENTINEL" not in text
+    locator = re.search(r"available during this session at ([^\n]+?\.txt)\.", tail)
+    assert locator is not None, text
+    retained_bytes = Path(locator[1]).stat().st_size
+    assert retained_bytes < second.stat().st_size
+    assert f"of {retained_bytes} bytes" in tail
+
+    runner._stage_tool_response(
+        await run_code(
+            "recover",
+            f"lines = open({locator[1]!r}).read().splitlines()\n"
+            "print([line for line in lines if line.startswith('OUTPUT_MIDDLE_')])",
+        )
+    )
+    (recovery_message,) = runner.delta_messages
+    assert recovery_message.content == []
+    assert recovery_message.tool_results is not None
+    recovery = recovery_message.tool_results["recover"]
+    assert not recovery.is_error, _text(recovery)
+    assert [block.type for block in recovery.content] == ["text"]
+    assert "OUTPUT_MIDDLE_SENTINEL" in _text(recovery)
+    assert "[Tool result truncated:" not in _text(recovery)
+    assert not media_agent._consume_pending_media_attachments()
 
 
 @pytest.mark.asyncio

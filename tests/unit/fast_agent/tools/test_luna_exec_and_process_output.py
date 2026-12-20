@@ -162,6 +162,24 @@ def test_preview_preserves_buffer_truncation_at_utf8_boundary(suffix: str, limit
     assert buffer.consume() == ""
 
 
+def test_smaller_poll_budget_retains_only_since_first_shortened_delta(tmp_path: Path) -> None:
+    retained = tmp_path / "output"
+    buffer = ShellOutputBuffer(
+        output_byte_limit=1024,
+        retained_output_path=retained,
+        retained_output_max_bytes=1024,
+    )
+    buffer.append("seen")
+    assert buffer.consume() == "seen"
+    assert not retained.exists()
+    buffer.append("first-hidden-last")
+    preview = buffer.consume(model_byte_limit=10)
+    assert "since retention began" in preview
+    assert not buffer.retained_output_complete
+    buffer.append("more")
+    assert retained.read_text() == "first-hidden-lastmore"
+
+
 def test_preview_limit_does_not_change_subsequent_default_or_retention(tmp_path: Path) -> None:
     retained = tmp_path / "output"
     buffer = ShellOutputBuffer(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 from fast_agent.constants import TERMINAL_BYTES_PER_TOKEN
 
@@ -22,9 +23,43 @@ class OutputByteWindow:
 
 
 def split_output_byte_limit(byte_limit: int) -> OutputByteWindow:
-    tail_bytes = max(byte_limit // 2, 1)
-    head_bytes = max(byte_limit - tail_bytes, 1)
-    return OutputByteWindow(head_bytes=head_bytes, tail_bytes=tail_bytes)
+    tail_bytes = byte_limit // 2
+    return OutputByteWindow(head_bytes=byte_limit - tail_bytes, tail_bytes=tail_bytes)
+
+
+@dataclass(frozen=True, slots=True)
+class OutputPreview:
+    kind: Literal["complete", "prefix", "running", "head_tail"]
+    head_bytes: int
+    tail_bytes: int = 0
+
+
+def select_output_preview(
+    *,
+    total_bytes: int,
+    output_byte_limit: int,
+    running_byte_limit: int | None,
+    preview_limit: int | None,
+    model_byte_limit: int | None = None,
+) -> OutputPreview:
+    """Budget process output bytes only, excluding notices and status."""
+    byte_limit = output_byte_limit
+    if model_byte_limit is not None:
+        byte_limit = min(byte_limit, model_byte_limit)
+    if preview_limit is not None:
+        byte_limit = min(byte_limit, preview_limit)
+        if total_bytes > byte_limit:
+            return OutputPreview("prefix", byte_limit)
+    elif running_byte_limit is not None:
+        byte_limit = min(byte_limit, running_byte_limit)
+        if total_bytes > byte_limit:
+            # Recent output is typically more useful while a process is running.
+            head_bytes = max(byte_limit // 8, 1)
+            return OutputPreview("running", head_bytes, byte_limit - head_bytes)
+    if total_bytes <= byte_limit:
+        return OutputPreview("complete", total_bytes)
+    window = split_output_byte_limit(byte_limit)
+    return OutputPreview("head_tail", window.head_bytes, window.tail_bytes)
 
 
 def format_output_truncation_notice(
@@ -63,7 +98,7 @@ def truncate_text_output(
 
     window = split_output_byte_limit(byte_limit)
     head_blob = blob[: window.head_bytes]
-    tail_blob = blob[-window.tail_bytes :]
+    tail_blob = blob[-window.tail_bytes :] if window.tail_bytes else b""
     notice = format_output_truncation_notice(
         label=label,
         total_bytes=len(blob),

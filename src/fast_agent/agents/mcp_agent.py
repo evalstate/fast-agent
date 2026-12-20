@@ -98,6 +98,7 @@ from fast_agent.mcp.provider_management import (
     split_managed_server_names,
 )
 from fast_agent.mcp.tool_result_metadata import (
+    ProcessPreviewResult,
     ToolResultDisplayMetadata,
     tool_result_display_metadata,
 )
@@ -137,6 +138,7 @@ from fast_agent.tools.image_gen import (
     image_gen_model_options,
     resolve_image_gen_model,
 )
+from fast_agent.tools.invocation_context import model_output_budget
 from fast_agent.tools.mcp_skills_tool import McpSkillsToolRuntime
 from fast_agent.tools.skill_reader import READ_SKILL_TOOL_NAME, SkillReader
 from fast_agent.tools.tasks_tool import TasksToolRuntime
@@ -1992,11 +1994,16 @@ class McpAgent(ABC, ToolAgent):
                 reason="unavailable",
             )
         else:
-            with trace.action(
-                call.correlation_id,
-                call.execution_tool_name,
-                local=trace.enabled() and self._handles_tool_locally(call.execution_tool_name),
-            ) as receipt:
+            with (
+                trace.action(
+                    call.correlation_id,
+                    call.execution_tool_name,
+                    local=trace.enabled() and self._handles_tool_locally(call.execution_tool_name),
+                ) as receipt,
+                model_output_budget(call.correlation_id, self._model_tool_output_byte_limit())
+                if self._is_local_process_call(call)
+                else nullcontext(),
+            ):
                 start_time = time.perf_counter()
                 result = await self.call_tool(
                     call.execution_tool_name,
@@ -2038,7 +2045,10 @@ class McpAgent(ABC, ToolAgent):
         call: PlannedMcpToolCall,
         result: CallToolResult,
     ) -> tuple[CallToolResult, ToolResultDisplayMetadata]:
-        if not call.is_local_shell:
+        is_process_preview = isinstance(
+            result, ProcessPreviewResult
+        ) and self._is_local_process_call(call)
+        if not call.is_local_shell and not is_process_preview:
             byte_limit = (
                 self._ptc.output_byte_limit()
                 if self._is_ptc_tool_call(call)
@@ -2060,6 +2070,15 @@ class McpAgent(ABC, ToolAgent):
             tool_args=call.tool_args,
         )
         return result, tool_result_display_metadata(result)
+
+    def _is_local_process_call(self, call: PlannedMcpToolCall) -> bool:
+        # Primary execution already owns its per-command budget. Lifecycle tools
+        # may be reading output from a command launched under a different limit.
+        return (
+            not call.is_local_shell
+            and call.namespaced_tool is None
+            and self._shell.owns_shell_tool(call.execution_tool_name)
+        )
 
     def _is_ptc_tool_call(self, call: PlannedMcpToolCall) -> bool:
         return call.namespaced_tool is None and self._ptc.owns_tool(call.tool_name)
