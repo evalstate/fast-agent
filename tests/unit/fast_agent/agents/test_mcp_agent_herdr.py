@@ -81,6 +81,29 @@ async def test_host_shell_and_hc_required_even_with_explicit_opt_in(
         await agent.shutdown()
 
 
+async def test_ptc_documents_herdr_result_fields(settings: Settings) -> None:
+    pytest.importorskip("pydantic_monty")
+    settings._herdr_interactive = True
+    settings.ptc.enabled = True
+    agent = McpAgent(AgentConfig("ptc", shell=True), context=Context(config=settings))
+    try:
+        await agent.attach_llm(ModelFactory.create_factory("passthrough"))
+        surface = await agent.tool_surface()
+        for name, field in (
+            ("herdr_list", "templates?: list[{name: str, description: str}]"),
+            ("herdr_delegate", "template?: str"),
+            ("herdr_send", "started: bool | None"),
+            ("herdr_read", "truncated: bool"),
+            ("herdr_close", 'status: "closed"'),
+        ):
+            tool = surface.find(name)
+            assert tool and tool.signature and tool.stub
+            assert tool.signature.endswith("-> dict[str, Any]")
+            assert field in tool.stub
+    finally:
+        await agent.shutdown()
+
+
 async def test_ptc_retires_coordinator_functions_on_role_change(settings: Settings) -> None:
     pytest.importorskip("pydantic_monty")
     settings._herdr_interactive = True

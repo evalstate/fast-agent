@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
 import pytest
+from jsonschema import Draft202012Validator
 
 from fast_agent import trace
 from fast_agent.config import Settings
@@ -89,7 +90,12 @@ class FakeCore:
         result = await self.tools[tool].run(kwargs)
         text = get_text(result.content[0])
         assert text is not None
-        return json.loads(text)
+        value = json.loads(text)
+        meta = self.tools[tool].meta
+        assert meta is not None
+        schema = meta["fast_agent"]["ptc"]["returns"]
+        Draft202012Validator(schema).validate(value)
+        return value
 
     async def delegate(self, **kwargs):
         return await self.run("herdr_delegate", name="review", brief="Check", **kwargs)

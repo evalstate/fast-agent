@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, get_type_hints
+
+from pydantic import TypeAdapter
 
 from fast_agent.core.model_resolution import get_context_cli_model_override, resolve_model_spec
-from fast_agent.integrations.herdr_client import HerdrClient
+from fast_agent.integrations.herdr_client import (
+    HerdrClient,
+    HerdrCloseResult,
+    HerdrDelegateResult,
+    HerdrListResult,
+    HerdrReadResult,
+    HerdrSendResult,
+)
 from fast_agent.tools.function_tool_loader import build_default_function_tool
 
 if TYPE_CHECKING:
@@ -28,9 +37,10 @@ def build_herdr_tools(agent: McpAgent) -> tuple[FunctionTool, ...]:
         cwd: str | None = None,
         model: str | None = None,
         template: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> HerdrDelegateResult:
         """Delegate to an interactive LLM worker, never a script, watcher or server (use hc run --bg).
-        Use a fast-agent model OR an installed agent template from herdr_list(templates=True).
+        For fast-agent, omit model and template to inherit the model, or specify model.
+        Only look up a template with herdr_list(templates=True) for a saved role.
         Adds the reply address and returns after brief delivery. Do not wait or poll for reports.
         """
         client = coordinator()
@@ -57,7 +67,7 @@ def build_herdr_tools(agent: McpAgent) -> tuple[FunctionTool, ...]:
             no_home=settings._fast_agent_no_home if settings else False,
         )
 
-    async def herdr_send(target: str, message: str) -> dict[str, Any]:
+    async def herdr_send(target: str, message: str) -> HerdrSendResult:
         """Message a live child agent by address or name (workers: your parent only)."""
         if agent.herdr_role == "worker":
             settings = agent.context.config if agent.context else None
@@ -66,7 +76,7 @@ def build_herdr_tools(agent: McpAgent) -> tuple[FunctionTool, ...]:
             return await HerdrClient().send(target, message, parent=settings._herdr_worker_parent)
         return await coordinator().send(target, message)
 
-    async def herdr_list(templates: bool = False) -> dict[str, Any]:
+    async def herdr_list(templates: bool = False) -> HerdrListResult:
         """List live local children. Set templates=True to include installed agent roles."""
         client = coordinator()
         result = await client.children()
@@ -74,17 +84,24 @@ def build_herdr_tools(agent: McpAgent) -> tuple[FunctionTool, ...]:
             result["templates"] = await client.templates()
         return result
 
-    async def herdr_read(target: str, lines: int = 0, max_chars: int = 8000) -> dict[str, Any]:
+    async def herdr_read(target: str, lines: int = 0, max_chars: int = 8000) -> HerdrReadResult:
         """Inspect a child's screen plus 0–200 history lines. Return up to 32000 characters."""
         return await coordinator().read(target, lines, max_chars)
 
-    async def herdr_close(target: str) -> dict[str, Any]:
+    async def herdr_close(target: str) -> HerdrCloseResult:
         """Kill and remove a direct child by address or name after accepting its work."""
         return await coordinator().close(target)
 
     return tuple(
         build_default_function_tool(
-            fn, metadata={"fast_agent": {"builtin": "herdr", "inherit_to_clone": False}}
+            fn,
+            metadata={
+                "fast_agent": {
+                    "builtin": "herdr",
+                    "inherit_to_clone": False,
+                    "ptc": {"returns": TypeAdapter(get_type_hints(fn)["return"]).json_schema()},
+                }
+            },
         )
         for fn in (herdr_delegate, herdr_send, herdr_list, herdr_read, herdr_close)
     )

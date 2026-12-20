@@ -9,7 +9,7 @@ import re
 import shutil
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, NotRequired, TypedDict, cast
 
 from fast_agent import trace
 from fast_agent.integrations.hc_children import (
@@ -23,6 +23,50 @@ _NAME = re.compile(r"[a-z0-9_][a-z0-9_-]{0,31}")
 _TEMPLATE = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*")
 _TEMPLATE_APPS = ("claude", "claude-code", "codex", "pi", "opencode", "gemini", "copilot")
 _READY_SECONDS = 60
+
+
+class HerdrSendResult(TypedDict):
+    status: Literal["sent"]
+    address: str
+    started: bool | None
+
+
+class HerdrDelegateResult(HerdrSendResult):
+    name: str
+    parent: str
+    template: NotRequired[str]
+
+
+class HerdrTerminal(TypedDict):
+    """Stable fields of an hc ls row; retain any additional fields from hc."""
+
+    address: str
+    parent: str
+    name: NotRequired[str | None]
+    state: NotRequired[str]
+
+
+class HerdrTemplate(TypedDict):
+    name: str
+    description: str
+
+
+class HerdrListResult(TypedDict):
+    self: str
+    terminals: list[HerdrTerminal]
+    templates: NotRequired[list[HerdrTemplate]]
+
+
+class HerdrReadResult(TypedDict):
+    address: str
+    text: str
+    truncated: bool
+    why: str | None
+
+
+class HerdrCloseResult(TypedDict):
+    status: Literal["closed"]
+    address: str
 
 
 def _address(value: object) -> str:
@@ -124,17 +168,21 @@ class HerdrClient:
             raise ValueError("Target must be a direct child of this terminal.")
         return info
 
-    async def children(self) -> dict[str, Any]:
+    async def children(self) -> HerdrListResult:
         result = await self._call("ls")
         rows = result.get("terminals")
         if not isinstance(rows, list):
             raise RuntimeError("Unexpected hc ls response")
         return {
             "self": self.caller,
-            "terminals": [row for row in rows if isinstance(row, dict) and self._is_child(row)],
+            "terminals": [
+                cast("HerdrTerminal", row)
+                for row in rows
+                if isinstance(row, dict) and self._is_child(row)
+            ],
         }
 
-    async def templates(self) -> list[dict[str, str]]:
+    async def templates(self) -> list[HerdrTemplate]:
         rows = (await self._call("templates")).get("templates")
         if not isinstance(rows, list):
             raise RuntimeError("Unexpected hc templates response")
@@ -150,7 +198,7 @@ class HerdrClient:
             and isinstance(row.get("description", ""), str)
         ]
 
-    async def read(self, target: str, lines: int, max_chars: int) -> dict[str, Any]:
+    async def read(self, target: str, lines: int, max_chars: int) -> HerdrReadResult:
         if not 0 <= lines <= 200 or not 1 <= max_chars <= 32_000:
             raise ValueError("Use 0–200 history lines and 1–32000 characters.")
         info = await self._child(target)
@@ -165,7 +213,7 @@ class HerdrClient:
             "why": result.get("why"),
         }
 
-    async def close(self, target: str) -> dict[str, Any]:
+    async def close(self, target: str) -> HerdrCloseResult:
         info = await self._child(target)
         address = info["address"]
         if info.get("state") == "live":
@@ -193,7 +241,9 @@ class HerdrClient:
             pass
         raise RuntimeError(f"{address} did not become ready in time")
 
-    async def send(self, target: str, message: str, *, parent: str | None = None) -> dict[str, Any]:
+    async def send(
+        self, target: str, message: str, *, parent: str | None = None
+    ) -> HerdrSendResult:
         _check_message(message)
         if parent is None:
             info = await self._child(target)
@@ -212,7 +262,7 @@ class HerdrClient:
 
     async def _deliver(
         self, info: dict[str, Any], message: str, *, initial: bool
-    ) -> dict[str, Any]:
+    ) -> HerdrSendResult:
         status = info.get("status")
         template_child = not initial and self._is_child(info) and is_delegated_template(info)
         if (
@@ -299,7 +349,7 @@ class HerdrClient:
 
     async def delegate_template(
         self, name: str, brief: str, template: str, *, base: Path, cwd: str | None
-    ) -> dict[str, Any]:
+    ) -> HerdrDelegateResult:
         message = (
             f'{brief}\n\nReport when done or stuck via hc send {self.caller} "...". '
             "Then end your turn."
@@ -337,7 +387,7 @@ class HerdrClient:
         config_path: str | None,
         home: str | None,
         no_home: bool,
-    ) -> dict[str, Any]:
+    ) -> HerdrDelegateResult:
         command = [
             *_entrypoint(),
             "go",
