@@ -205,7 +205,7 @@ async def resolve_live_turn_input(
     cwd: Path | None = None
     if prompt_provider is not None:
         with suppress(Exception):
-            from fast_agent.ui.prompt.input import resolve_shell_working_dir
+            from fast_agent.ui.prompt.shell_context import resolve_shell_working_dir
 
             cwd = resolve_shell_working_dir(agent_name=agent_name, agent_provider=prompt_provider)
     if cwd is None:
@@ -596,7 +596,7 @@ class LiveSessionController:
         target = agent_name or self.current_agent
         if self.prompt_provider is not None:
             with suppress(Exception):
-                from fast_agent.ui.prompt.input import resolve_shell_working_dir
+                from fast_agent.ui.prompt.shell_context import resolve_shell_working_dir
 
                 resolved = resolve_shell_working_dir(
                     agent_name=target,

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import io
+import subprocess
 import sys
+from textwrap import dedent
 from types import SimpleNamespace
 from typing import Any
 
@@ -26,6 +28,7 @@ from fast_agent.ui.live.model import SessionActivityStore
 from fast_agent.ui.live.reducer import ActivityReducer
 from fast_agent.ui.live.runner import (
     _attach_live_display_to_agents,
+    _drain_queued_startup_notices,
     _record_turn_usage_hops,
     _restore_agent_displays,
 )
@@ -55,6 +58,85 @@ def _make_fake_agent(name: str = "coder") -> Any:
         message_history=[],
     )
     return agent
+
+
+def test_scrollback_session_does_not_load_classic_prompt_ui() -> None:
+    # A fresh interpreter makes this independent of other tests importing classic UI.
+    script = dedent("""\
+        import asyncio
+        import io
+        import os
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from fast_agent.config import Settings
+        from fast_agent.ui.live import runner
+        from fast_agent.ui.live.stream_session import StreamSession
+
+        async def exit_stream(self):
+            assert "fast_agent.ui.enhanced_prompt" not in sys.modules
+            assert self.store.world.exec_cwd == os.getcwd()
+            return "ctrl_d"
+
+        async def send(*args):
+            raise AssertionError("No turn should be sent")
+
+        tty = io.StringIO()
+        tty.isatty = lambda: True
+        session = SimpleNamespace(
+            session_id="test-session", has_persisted_content=lambda: True
+        )
+        with (
+            patch.object(sys, "stdout", tty),
+            patch.dict(os.environ, {"TERM": "xterm-256color"}),
+            patch.object(runner, "prepare_live_terminal"),
+            patch.object(StreamSession, "run", exit_stream),
+        ):
+            asyncio.run(runner.run_live_interactive(
+                prompt_provider=SimpleNamespace(_agent=lambda name: None),
+                send_func=send,
+                default_agent="test",
+                available_agents=["test"],
+                live_mode="scrollback",
+                session_manager=SimpleNamespace(current_session=session),
+                settings=Settings(_env_file=None),
+            ))
+
+        assert "fast_agent.ui.interactive_prompt" not in sys.modules
+        assert "fast_agent.ui.prompt.input" not in sys.modules
+        assert "fast_agent.ui.enhanced_prompt" not in sys.modules
+        assert "Ctrl+D received; exiting fast-agent session." in tty.getvalue()
+        assert "fast-agent --resume test-session" in tty.getvalue()
+        """)
+    proc = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=False, timeout=30
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_live_startup_drains_notices_queued_by_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fast_agent.ui import enhanced_prompt
+    from fast_agent.ui.prompt import input as prompt_input
+
+    monkeypatch.setattr(enhanced_prompt, "_startup_notices", [])
+    monkeypatch.setattr(prompt_input, "_startup_notices", [])
+    enhanced_prompt.queue_startup_notice("[cyan]Restored session[/cyan]")
+    enhanced_prompt.queue_startup_notice(
+        "fast-agent 1.2.3 is available (uv tool upgrade fast-agent)"
+    )
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+
+    _drain_queued_startup_notices(reducer)
+    _drain_queued_startup_notices(reducer)
+
+    assert store.world.latest_version == "1.2.3"
+    assert store.world.update_command == "uv tool upgrade fast-agent"
+    assert len(store.pre_turn_notices) == 1
+    assert store.pre_turn_notices[0].message == "Restored session"
+    assert store.pre_turn_notices[0].count == 1
+    assert enhanced_prompt._startup_notices == prompt_input._startup_notices == []
 
 
 def test_attach_and_restore_displays_covers_agent_and_llm() -> None:

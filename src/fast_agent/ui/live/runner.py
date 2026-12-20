@@ -49,6 +49,7 @@ from fast_agent.ui.live.stream_renderer import PrimaryStreamRenderer
 from fast_agent.ui.live.styles import sanitize_display_text
 from fast_agent.ui.markdown.renderables import build_markdown_renderable
 from fast_agent.ui.progress_display import progress_display
+from fast_agent.ui.session_exit import format_session_exit_message
 from fast_agent.ui.startup_screen import startup_screen
 from fast_agent.ui.terminal_streams import (
     ensure_blocking_tty_outputs,
@@ -100,9 +101,10 @@ def _drain_queued_startup_notices(reducer: ActivityReducer) -> None:
     them as separate pre-turn notices.
     """
     try:
-        from fast_agent.ui import enhanced_prompt
-        from fast_agent.ui.prompt import input as prompt_input
-
+        # Queuing a notice already loads prompt.input. Don't load either classic
+        # prompt module just to inspect its otherwise-empty queue.
+        prompt_input = sys.modules.get("fast_agent.ui.prompt.input")
+        enhanced_prompt = sys.modules.get("fast_agent.ui.enhanced_prompt")
         notices = list(getattr(prompt_input, "_startup_notices", ()) or ())
         if hasattr(prompt_input, "_startup_notices"):
             prompt_input._startup_notices.clear()
@@ -1012,7 +1014,6 @@ async def run_live_interactive(
             exit_lead = None
         if exit_lead is not None:
             from fast_agent.ui.console import rich_print
-            from fast_agent.ui.interactive_prompt import format_session_exit_message
 
             rich_print(
                 format_session_exit_message(

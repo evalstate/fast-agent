@@ -4166,7 +4166,7 @@ class ActivityReducer:
 
         working_dir: Path | None = None
         try:
-            from fast_agent.ui.prompt.input import resolve_shell_working_dir
+            from fast_agent.ui.prompt.shell_context import resolve_shell_working_dir
 
             working_dir = resolve_shell_working_dir(
                 agent_name=current_agent_name,
