@@ -249,7 +249,10 @@ class HuggingFaceLLM(OpenAICompatibleLLM):
             # Shrink the body by dropping older images, without re-encoding survivors.
             sent = request_bytes(fitted.arguments)
             retry_budget = ImageBudget(
-                max_dimension=None, reencode_min_bytes=None, max_request_bytes=sent // 2
+                max_dimension=None,
+                reencode_min_bytes=None,
+                max_request_bytes=sent // 2,
+                soft_request_limit=True,
             )
             retry_args, retry_report = self._image_fitter.fit(
                 fitted.arguments, retry_budget, update_watermark=False

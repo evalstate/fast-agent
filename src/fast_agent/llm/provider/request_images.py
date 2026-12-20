@@ -63,6 +63,8 @@ class ImageBudget:
     max_image_bytes: int | None = None
     url_image_slots: int = 0
     max_url_images: int | None = None
+    # A 413 retry aims for a smaller body without knowing the provider's actual limit.
+    soft_request_limit: bool = False
 
 
 @dataclass(slots=True)
@@ -328,6 +330,7 @@ class RequestImageFitter:
                 continue  # E.g. a cached inline block projected to upload for less than its placeholder.
             if (
                 newest
+                and not budget.soft_request_limit
                 and next_projected > limit
                 and all(prior.orig_index in omitted for prior in surviving[:-1])
             ):

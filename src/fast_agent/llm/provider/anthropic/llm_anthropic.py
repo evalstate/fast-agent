@@ -511,6 +511,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             reencode_min_bytes=None,
             max_request_bytes=sent_bytes // 2,
             low_water_request_bytes=sent_bytes // 4,
+            soft_request_limit=True,
         )
 
     async def _prepare_anthropic_413_retry_arguments(
@@ -3259,6 +3260,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             )
         self._log_chat_progress(self.chat_turn(), model=request.model)
         try:
+            self._record_image_fit(request.image_report, wire_format="messages")
             response = await request.client.beta.messages.create(
                 **{**request.arguments, "max_tokens": 0}
             )

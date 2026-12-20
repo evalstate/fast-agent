@@ -363,8 +363,17 @@ def agent_step(
             if getattr(failure, "status_code", None) == 413
             else "provider_error"
         )
-    thoughts = [] if failed else channel_texts(message, REASONING)
-    parts, omitted = ([], 0) if failed else _project_content(message.content)
+    thoughts = channel_texts(message, REASONING)
+    if failed:
+        # Count suppressed content without projecting it. A transport failure may
+        # have only the empty assistant placeholder, not an actual response.
+        omitted = sum(
+            not isinstance(block, TextContent) or bool(block.text) for block in message.content
+        )
+        omitted += sum(bool(text) for text in thoughts) + len(message.tool_calls or {})
+        thoughts, parts = [], []
+    else:
+        parts, omitted = _project_content(message.content)
     content: list[dict[str, Any]] = []
     for text in thoughts:
         reasoning: dict[str, Any] = {"text": text}

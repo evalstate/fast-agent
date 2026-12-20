@@ -21,6 +21,7 @@ from fast_agent.constants import (
     OPENAI_REASONING_ENCRYPTED,
     REASONING,
 )
+from fast_agent.llm.provider.openai.responses_websocket import ResponsesWebSocketError
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.usage_tracking import (
     CompletionTokenUsage,
@@ -238,3 +239,19 @@ def test_model_failures_do_not_expose_exception_or_invent_usage(reason: LlmStopR
     step = _fold({"step": result}).steps[0]
     assert step.error and not step.content
     assert step.model.name == "fallback-model" and step.metrics is None
+
+    [redaction] = step.modified_fields["content"].redactions
+    assert redaction.strategy == "omitted" and redaction.reason == "policy"
+    assert redaction.count == 2  # Assistant text and visible reasoning.
+
+
+@pytest.mark.parametrize("status,code", [(413, "request_too_large"), (429, "provider_error")])
+def test_websocket_failure_uses_provider_status_without_redacting_empty_reply(
+    status: int, code: str
+) -> None:
+    message = PromptMessageExtended(role="assistant", content=[TextContent(text="")])
+    result = agent_step(message, {}, None, failure=ResponsesWebSocketError("CANARY", status=status))
+    assert "CANARY" not in json.dumps(result)
+    step = _fold({"step": result}).steps[0]
+    assert step.error.code == code
+    assert not step.modified_fields

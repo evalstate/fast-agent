@@ -5,8 +5,11 @@ These tests directly test the _convert_extended_messages_to_provider method
 to verify cache_control markers are applied correctly based on cache_mode settings.
 """
 
+import base64
 import copy
+import hashlib
 import json
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -25,10 +28,13 @@ from mcp_types import (
     CallToolRequest,
     CallToolRequestParams,
     CallToolResult,
+    ImageContent,
     TextContent,
     Tool,
 )
+from PIL import Image
 
+from fast_agent import trace
 from fast_agent.config import AnthropicSettings, Settings
 from fast_agent.constants import FAST_AGENT_SHELL_PROCESS_METADATA
 from fast_agent.context import Context
@@ -608,6 +614,40 @@ class TestAnthropicCaching:
         assert usage.prompt.cache_read == 500
         assert usage.completion.total == 0
         assert len(llm.requests) == 1
+
+    @pytest.mark.asyncio
+    async def test_keep_warm_records_image_fit_for_the_billed_attempt(self, tmp_path: Path):
+        llm = RecordingCacheDiagnosticsLLM(
+            context=self._create_context_with_cache_mode("auto"), model="claude-sonnet-5"
+        )
+        buf = BytesIO()
+        Image.new("RGB", (2200, 20)).save(buf, format="PNG")
+        image = ImageContent(data=base64.b64encode(buf.getvalue()).decode(), mime_type="image/png")
+        user = PromptMessageExtended(role="user", content=[image])
+        output = tmp_path / "cache.atif.jsonl"
+        async with trace.capture_run(output):
+            usage = await llm.warm_cache([user])
+
+        assert usage.prompt.cache_read == 500
+        [request] = llm.keep_warm_requests
+        sent = base64.b64decode(request["messages"][-1]["content"][0]["source"]["data"])
+        assert sent != buf.getvalue()
+        rows = [json.loads(line) for line in output.read_text().splitlines()]
+        [note] = [
+            row["extension"]["data"]
+            for row in rows
+            if row["type"] == "extension"
+            and row["extension"]["data"]["kind"] == "model.input_transform"
+        ]
+        [decision] = note["decisions"]
+        assert decision["output_sha256"] == hashlib.sha256(sent).hexdigest()
+        [step] = [
+            row["step"]
+            for row in rows
+            if row["type"] == "step"
+            and row["step"].get("metrics", {}).get("response_id") == note["response_id"]
+        ]
+        assert step["extensions"]["ai.fast-agent"]["input_images"]["resized"] == 1
 
     def test_cache_retention_follows_the_configured_ttl(self):
         assert self._create_llm("auto", "5m").cache_retention_seconds == 300

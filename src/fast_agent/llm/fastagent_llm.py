@@ -933,7 +933,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         from fast_agent.llm.provider.openai.responses_websocket import ResponsesWebSocketError
 
         if isinstance(error, ResponsesWebSocketError):
-            return error.status == 413
+            return error.status_code == 413
         exception_module_roots = {
             exception_type.__module__.partition(".")[0] for exception_type in type(error).__mro__
         }
@@ -1370,7 +1370,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             "omitted": report.omitted,
             "resized": report.resized,
             "reencoded": report.reencoded,
-            "uploaded": sum(d.get("delivery") == "url" for d in report.decisions),
+            "uploaded": sum(d.get("delivery") in ("url", "file") for d in report.decisions),
         }
         if transmitted_images is not None:
             # A stateful websocket may send only the suffix of the fitted input.

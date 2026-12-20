@@ -5,6 +5,7 @@ import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 from openai.types.responses import (
@@ -17,13 +18,16 @@ from openai.types.responses import (
     ResponseTextDeltaEvent,
 )
 
+from fast_agent import trace
 from fast_agent.llm.provider.openai.codex_responses import CodexResponsesLLM
 from fast_agent.llm.provider.openai.responses import ResponsesLLM
 from fast_agent.llm.request_params import RequestParams
+from fast_agent.mcp.prompt import Prompt
 from fast_agent.types import LlmStopReason
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
+    from pathlib import Path
 
     from mcp import Tool
     from openai import AsyncOpenAI
@@ -465,3 +469,55 @@ async def test_empty_content_with_explicit_continuation_is_not_retried_as_empty_
     assert result.stop_reason == LlmStopReason.CONTINUE
     assert not result.content
     assert harness.sse_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_file_image_upload_count_matches_responses_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openai import AsyncOpenAI
+
+    path = tmp_path / "private.png"
+    path.write_bytes(b"image payload")
+    llm = ResponsesLLM(model="gpt-test", transport="sse")
+    client = AsyncOpenAI(api_key="offline")
+    upload = AsyncMock(return_value=SimpleNamespace(id="file-private"))
+    monkeypatch.setattr(client.files, "create", upload)
+    monkeypatch.setattr(llm, "_responses_client", lambda: client)
+
+    @asynccontextmanager
+    async def stream(**kwargs: Any) -> AsyncGenerator[_DelayedResponsesSseStream]:
+        [item] = kwargs["arguments"]["input"]
+        assert item["content"][0]["file_id"] == "file-private"
+        simulated = _DelayedResponsesSseStream()
+        simulated.release_terminal.set()
+        yield simulated
+
+    monkeypatch.setattr(llm, "_response_sse_stream", stream)
+    output = tmp_path / "files.atif.jsonl"
+    async with trace.capture_run(output):
+        with llm.usage_accumulator.capture_request("gpt-test") as usage:
+            usage.begin_attempt()
+            await llm._responses_completion_sse(
+                input_items=[
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {"type": "input_image", "image_url": path.as_uri()},
+                            {"type": "input_image", "file_id": "existing-file"},
+                        ],
+                    }
+                ],
+                request_params=RequestParams(model="gpt-test"),
+                tools=None,
+                model_name="gpt-test",
+            )
+            llm._record_inference(usage, Prompt.assistant("hello world"))
+
+    upload.assert_awaited_once()
+    data = output.read_text()
+    assert "private.png" not in data and "file-private" not in data
+    [step] = [row["step"] for row in map(json.loads, data.splitlines()) if row["type"] == "step"]
+    summary = step["extensions"]["ai.fast-agent"]["input_images"]
+    assert summary["after"] == 2 and summary["uploaded"] == 1

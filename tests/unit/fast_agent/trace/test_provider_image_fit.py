@@ -77,6 +77,7 @@ async def _run(
     max_request_bytes: int | None = None,
     reject_above_bytes: int | None = None,
     empty_stream: bool = False,
+    prompt: str = "Compare.",
 ) -> tuple[list[bytes], list[dict[str, Any]], list[Step]]:
     llm = HuggingFaceLLM(
         context=Context(
@@ -157,7 +158,7 @@ async def _run(
             max_retries=0,
         ),
     )
-    message = PromptMessageExtended(role="user", content=[TextContent(text="Compare."), *images])
+    message = PromptMessageExtended(role="user", content=[TextContent(text=prompt), *images])
     events_path = journal_path(output)
     async with trace.capture_run(output):
         with trace.invocation("vision", [message]):
@@ -365,4 +366,33 @@ async def test_empty_stream_reuses_fitted_images_on_the_non_streaming_attempt(
         sources=[original],
         wire=_parts(retry)[1:],
         actions=["resized"],
+    )
+
+
+async def test_413_can_recover_above_the_estimated_retry_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = _png((64, 64), noisy=True)
+    prompt = "X" * 30_000
+    sent, notes, steps = await _run(
+        tmp_path / "text-heavy.atif.jsonl",
+        monkeypatch,
+        [_image(original)],
+        reject_above_bytes=35_000,
+        prompt=prompt,
+    )
+    initial, retry = sent
+    assert len(initial) // 2 < len(retry) <= 35_000 < len(initial)
+    text, placeholder = _parts(retry)
+    assert text == {"type": "text", "text": prompt}
+    assert placeholder["type"] == "text"
+    _assert_original_images(steps[0], [original])
+    _assert_trace_matches_wire(
+        notes[1],
+        steps[-1],
+        attempt=2,
+        trigger="http_413",
+        sources=[original],
+        wire=[placeholder],
+        actions=["omitted"],
     )

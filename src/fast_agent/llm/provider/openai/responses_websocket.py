@@ -100,6 +100,11 @@ class ResponsesWebSocketError(RuntimeError):
         self.last_frame: str | None = None
 
     @property
+    def status_code(self) -> int | None:
+        """Expose the provider status like HTTP SDK errors for retry and trace classification."""
+        return self.status
+
+    @property
     def diagnostic_error_code(self) -> str | None:
         """Failure code for telemetry only; never used to decide retries."""
         return self._diagnostic_error_code or self.error_code

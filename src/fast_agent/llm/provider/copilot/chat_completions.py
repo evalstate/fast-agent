@@ -251,6 +251,7 @@ class CopilotChatCompletionsLLM(broker.CopilotProviderMixin, OpenAILLM):
             reencode_min_bytes=None,
             max_request_bytes=sent_bytes // 2,
             low_water_request_bytes=sent_bytes // 4,
+            soft_request_limit=True,
         )
 
     def _fit_copilot_images(
