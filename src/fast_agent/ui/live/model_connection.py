@@ -8,7 +8,6 @@ import re
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import unquote, urlsplit
-from uuid import uuid4
 
 import httpx
 
@@ -27,7 +26,6 @@ from fast_agent.llm.model_url_discovery import (
     ModelUrlEmptyCatalog,
     ModelUrlModelListing,
     build_ephemeral_model_url_overlay,
-    default_model_url_overlay_name,
     discover_model_url_catalog,
     interrogate_model_url_model,
     normalize_model_url,
@@ -727,13 +725,8 @@ class ModelConnection:
                 discovered.model_alias, catalog.auth.token
             ):
                 discovered = replace(discovered, model_alias=None)
-            slug = default_model_url_overlay_name(listing.model_id, server_kind=catalog.server_kind)
-            # A separate key for each discovered route prevents a new endpoint from
-            # shadowing a different active route for the same wire model.
             overlay = build_ephemeral_model_url_overlay(
-                discovered=discovered,
-                catalog=catalog,
-                overlay_name=f"{slug[:48]}-{uuid4().hex[:16]}",
+                discovered=discovered, catalog=catalog, unique_route=True
             )
             prepared = _Route(overlay, discovered.runtime_context_window)
             self._routes[listing.model_id] = prepared

@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from fast_agent.llm import model_overlays
+from fast_agent.llm.model_display_name import resolve_resolved_model_display_name
 from fast_agent.llm.model_factory import ModelFactory
 from fast_agent.llm.provider_types import Provider
 from fast_agent.ui.live.model_connection import ModelConnection
@@ -437,6 +438,27 @@ def local_catalogs(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:
 
     monkeypatch.setattr(httpx, "AsyncHTTPTransport", transport)
     return requests
+
+
+@pytest.mark.asyncio
+async def test_local_routes_share_display_name_but_not_lookup_key(
+    local_catalogs: list[httpx.Request],
+) -> None:
+    routes: list[str] = []
+    for port in (9931, 8000, 8001):
+        sheet = ModelConnection(initial_url=f"http://localhost:{port}")
+        results: list[str | None] = []
+        sheet.set_finish_callback(results.append)
+        await _effect(sheet)
+        await _effect(sheet)
+        assert results[0]
+        routes.append(results[0])
+
+    assert len(set(routes)) == 3
+    for route in routes:
+        resolved = ModelFactory.resolve_model_spec(route)
+        assert resolved.wire_model_name == "shared"
+        assert resolve_resolved_model_display_name(resolved) == "shared"
 
 
 @pytest.mark.asyncio

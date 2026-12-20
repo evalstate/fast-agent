@@ -24,6 +24,8 @@ from fast_agent.llm.llamacpp_discovery import (
     interrogate_llamacpp_model,
     normalize_llamacpp_url,
 )
+from fast_agent.llm.model_display_name import resolve_resolved_model_display_name
+from fast_agent.llm.model_factory import ModelFactory
 from fast_agent.llm.model_overlays import (
     load_model_overlay_registry,
     write_model_overlay_manifest,
@@ -443,6 +445,8 @@ def test_build_llamacpp_runtime_model_parameters_merges_db_and_live_server(
         loaded = registry.by_name().get(overlay.name)
         assert loaded is not None
         assert loaded.build_model_parameters() == params
+        resolved = ModelFactory.resolve_model_spec(overlay.name)
+        assert resolve_resolved_model_display_name(resolved) == "Inkling-2-Mini-IQ4_NL"
     finally:
         clear_ephemeral_model_overlays()
 

@@ -728,6 +728,7 @@ def build_ephemeral_llamacpp_overlay(
         manifest_path=Path("<local>"),
         secret_entry=None,
         override_model_parameters=runtime_params,
+        display_name_override=None if overlay_name else manifest.model.rsplit("/", 1)[-1],
     )
 
 

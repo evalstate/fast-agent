@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpx
 
@@ -709,12 +710,16 @@ def build_ephemeral_model_url_overlay(
     discovered: ModelUrlDiscoveredModel,
     catalog: ModelUrlDiscoveryCatalog,
     overlay_name: str | None = None,
+    unique_route: bool = False,
 ) -> LoadedModelOverlay:
     """Build an in-memory runnable overlay for `fast-agent --model-url`."""
     resolved_name = overlay_name or default_model_url_overlay_name(
         discovered.listing.model_id,
         server_kind=catalog.server_kind,
     )
+    if unique_route and not overlay_name:
+        # Keep picker routes distinct without treating their keys as user-chosen aliases.
+        resolved_name = f"{resolved_name[:48]}-{uuid4().hex[:16]}"
     runtime_params = build_model_url_runtime_model_parameters(
         discovered,
         provider=catalog.auth.provider,
