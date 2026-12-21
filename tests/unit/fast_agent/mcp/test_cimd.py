@@ -27,7 +27,7 @@ def _callback_context(*, allow_paste_fallback: bool = True) -> _OAuthCallbackCon
         server_name="test",
         emit_console_output=True,
         abort_event=None,
-        selected_redirect_port=3030,
+        selected_redirect_port=0,
         redirect_path="/callback",
         allow_paste_fallback=allow_paste_fallback,
     )
@@ -92,8 +92,8 @@ class TestCIMDOAuthProvider:
         assert build_oauth_provider(config) is None
 
 
-class TestCallbackServerPortFallback:
-    """Test RFC 8252 compliant port fallback in _CallbackServer."""
+class TestCallbackServer:
+    """Test the loopback listener after the redirect URI has been chosen."""
 
     def test_callback_server_uses_loopback_ip(self):
         """_CallbackServer binds an ephemeral port on 127.0.0.1 (RFC 8252)."""
@@ -120,26 +120,13 @@ class TestCallbackServerPortFallback:
         finally:
             server.stop()
 
-    def test_callback_server_port_fallback(self):
-        """_CallbackServer should fall back to next port if preferred is in use."""
-        # Occupy the preferred port
-        blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            blocker.bind(("127.0.0.1", 13030))  # Use unusual port to avoid conflicts
+    def test_callback_server_does_not_switch_ports_after_redirect(self):
+        with socket.socket() as blocker:
+            blocker.bind(("127.0.0.1", 0))
             blocker.listen(1)
-
-            # Try to start server on blocked port
-            server = _CallbackServer(port=13030, path="/callback")
-            try:
+            server = _CallbackServer(port=blocker.getsockname()[1], path="/callback")
+            with pytest.raises(OSError):
                 server.start()
-                # Should have fallen back to a different port
-                assert server._server is not None
-                assert server._server.server_address[1] != 13030
-            finally:
-                server.stop()
-        finally:
-            blocker.close()
 
     def test_callback_server_get_redirect_uri_before_start_raises(self):
         """get_redirect_uri should raise if called before start()."""
@@ -229,9 +216,6 @@ def test_read_callback_url_with_abort_event() -> None:
 async def test_callback_handler_does_not_fallback_to_paste_flow_on_cancel(monkeypatch) -> None:
     monkeypatch.setattr("fast_agent.mcp.oauth_client._safe_console_print", lambda *_, **__: None)
     monkeypatch.setattr("fast_agent.mcp.oauth_client._safe_stderr_write", lambda *_: None)
-
-    monkeypatch.setattr("fast_agent.mcp.oauth_client._CallbackServer.start", lambda _self: None)
-    monkeypatch.setattr("fast_agent.mcp.oauth_client._CallbackServer.stop", lambda _self: None)
 
     def _cancel_wait(*_args, **_kwargs):
         raise OAuthFlowCancelledError("cancelled")

@@ -500,6 +500,7 @@ async def test_registration_lists_fallback_redirect_ports(world: OAuthWorld) -> 
     assert world.authorizations[0]["redirect_uri"] == redirect_uris[0]
     assert "http://127.0.0.1:3030/callback" in redirect_uris
     assert all(uri.startswith("http://127.0.0.1:") for uri in redirect_uris)
+    assert all(urlsplit(uri).port for uri in redirect_uris)
 
 
 @pytest.mark.asyncio

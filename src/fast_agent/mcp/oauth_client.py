@@ -23,7 +23,7 @@ from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import parse_qs, urlparse, urlsplit, urlunparse
 from weakref import WeakKeyDictionary
 
@@ -52,7 +52,7 @@ from rich.text import Text
 
 from fast_agent.core.keyring_utils import maybe_print_keyring_access_notice
 from fast_agent.core.logging.logger import get_logger
-from fast_agent.mcp.oauth_callback_parse import _extract_oauth_callback_params
+from fast_agent.mcp.oauth_callback_parse import extract_oauth_callback_params
 from fast_agent.mcp.oauth_prompt import (
     OAuthCallbackPromptRequest,
     resolve_live_oauth_callback_prompt,
@@ -285,81 +285,27 @@ class _CallbackHandler(BaseHTTPRequestHandler):
         return
 
 
+_FALLBACK_PORTS = (3030, 3031, 3032, 8080)
+
+
 class _CallbackServer:
-    """Simple background HTTP server to receive a single OAuth callback.
+    """Listen only on the loopback port already named in the authorization URL."""
 
-    Uses 127.0.0.1 (loopback IP) instead of localhost for RFC 8252 compliance.
-    Per RFC 8252 Section 7.3, authorization servers MUST allow any port for
-    loopback IP redirect URIs, enabling dynamic port allocation.
-    """
-
-    # Fallback ports to try if preferred port is unavailable
-    FALLBACK_PORTS: ClassVar[list[int]] = [3030, 3031, 3032, 8080, 0]  # 0 = ephemeral port
-
-    def __init__(
-        self,
-        port: int,
-        path: str,
-        *,
-        fallback_ports: list[int] | None = None,
-    ) -> None:
-        self._preferred_port = port
-        self._path = path.rstrip("/") or "/callback"
-        self._fallback_ports = list(
-            self.FALLBACK_PORTS if fallback_ports is None else fallback_ports
-        )
+    def __init__(self, port: int, path: str) -> None:
+        self._port = port
+        self._path = path
         self._result = _CallbackResult()
         self._server: HTTPServer | None = None
         self._thread: threading.Thread | None = None
-        self._actual_port: int | None = None
-
-    def _make_handler(self) -> Callable[..., BaseHTTPRequestHandler]:
-        result = self._result
-        expected_path = self._path
-
-        def handler(*args, **kwargs):
-            return _CallbackHandler(*args, result=result, expected_path=expected_path, **kwargs)
-
-        return handler
-
-    def _try_bind(self, port: int) -> HTTPServer | None:
-        """Try to bind to the given port. Returns server if successful, None otherwise."""
-        try:
-            # Use 127.0.0.1 (loopback IP) for RFC 8252 compliance
-            return HTTPServer(("127.0.0.1", port), self._make_handler())
-        except OSError as e:
-            # EADDRINUSE (98 on Linux, 48 on macOS) or similar
-            logger.debug(f"Port {port} unavailable: {e}")
-            return None
 
     def start(self) -> None:
-        """Start the callback server, trying fallback ports if preferred is unavailable."""
-        # Build list of ports to try: preferred first, then fallbacks
-        ports_to_try = [self._preferred_port]
-        for p in self._fallback_ports:
-            if p not in ports_to_try:
-                ports_to_try.append(p)
+        def handler(*args, **kwargs):
+            return _CallbackHandler(*args, result=self._result, expected_path=self._path, **kwargs)
 
-        for port in ports_to_try:
-            server = self._try_bind(port)
-            if server is not None:
-                self._server = server
-                # Get actual port (important when using ephemeral port 0)
-                self._actual_port = self._server.server_address[1]
-                self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-                self._thread.start()
-                logger.info(
-                    f"OAuth callback server listening on {_trace_url(self.get_redirect_uri())}"
-                )
-                if self._actual_port != self._preferred_port:
-                    logger.info(
-                        f"Note: Using port {self._actual_port} instead of preferred port {self._preferred_port}"
-                    )
-                return
-
-        raise OSError(
-            f"Could not bind to any port. Tried: {ports_to_try}. All ports may be in use."
-        )
+        self._server = HTTPServer(("127.0.0.1", self._port), handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        logger.info(f"OAuth callback server listening on {_trace_url(self.get_redirect_uri())}")
 
     def stop(self) -> None:
         if self._server:
@@ -392,12 +338,12 @@ class _CallbackServer:
 
     def get_redirect_uri(self) -> str:
         """Return the actual redirect URI based on bound port."""
-        if self._actual_port is None:
+        if self._server is None:
             raise RuntimeError("Server not started; cannot determine redirect URI")
-        return f"http://127.0.0.1:{self._actual_port}{self._path}"
+        return f"http://127.0.0.1:{self._server.server_port}{self._path}"
 
 
-def _select_preferred_redirect_port(preferred_port: int) -> int:
+def _select_oauth_redirect_port(preferred_port: int) -> int:
     """Pick a redirect port likely to be bindable for this OAuth attempt.
 
     The authorization and token requests must name the same redirect URI. We therefore
@@ -405,26 +351,17 @@ def _select_preferred_redirect_port(preferred_port: int) -> int:
     and callback listener aligned.
     """
 
-    ports_to_try = [preferred_port]
-    for port in _CallbackServer.FALLBACK_PORTS:
-        if port not in ports_to_try:
-            ports_to_try.append(port)
-
-    for port in ports_to_try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    for port in dict.fromkeys((preferred_port, *_FALLBACK_PORTS, 0)):
         try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind(("127.0.0.1", port))
-            return int(sock.getsockname()[1])
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(("127.0.0.1", port))
+                return int(sock.getsockname()[1])
         except OSError:
             continue
-        finally:
-            with suppress(OSError):
-                sock.close()
 
-    raise OSError(
-        f"Could not reserve any redirect port. Tried: {ports_to_try}. All ports may be in use."
-    )
+    # Let the callback handler offer paste fallback if binding still fails.
+    return preferred_port
 
 
 def _normalize_oauth_server_url(url: str | None) -> str | None:
@@ -481,8 +418,13 @@ def _legacy_normalize_oauth_server_url(url: str | None) -> str | None:
         return url
 
 
-def _derive_legacy_base_server_url(url: str | None) -> str | None:
-    normalized_url = _legacy_normalize_oauth_server_url(url)
+def _derive_base_server_url(url: str | None, *, legacy: bool = False) -> str | None:
+    """Strip a transport suffix from the normalized OAuth storage identity.
+
+    Legacy keys preserve the original host casing and explicit default port.
+    """
+    normalize = _legacy_normalize_oauth_server_url if legacy else _normalize_oauth_server_url
+    normalized_url = normalize(url)
     if not normalized_url:
         return None
     try:
@@ -493,33 +435,6 @@ def _derive_legacy_base_server_url(url: str | None) -> str | None:
                 path = path[: -len(suffix)]
                 break
         clean = parsed._replace(path=path or "/", params="", query="", fragment="")
-        base = urlunparse(clean)
-        if base.endswith("/") and base.count("/") > 2:
-            base = base[:-1]
-        return base
-    except Exception:
-        return url
-
-
-def _derive_base_server_url(url: str | None) -> str | None:
-    """Derive the token-storage identity URL from an MCP endpoint URL.
-
-    - Strips a trailing "/mcp" or "/sse" path segment
-    - Ignores query and fragment parts entirely
-    """
-    normalized_url = _normalize_oauth_server_url(url)
-    if not normalized_url:
-        return None
-    try:
-        parsed = urlparse(normalized_url)
-        path = parsed.path or ""
-        for suffix in ("/mcp", "/sse"):
-            if path.endswith(suffix):
-                path = path[: -len(suffix)]
-                break
-        if not path:
-            path = "/"
-        clean = parsed._replace(path=path, params="", query="", fragment="")
         base = urlunparse(clean)
         if base.endswith("/") and base.count("/") > 2:
             base = base[:-1]
@@ -546,7 +461,7 @@ def compute_server_identity_candidates(
 ) -> tuple[str, ...]:
     """Return canonical and legacy-compatible storage keys for a server."""
     canonical = compute_server_identity(server_config)
-    legacy = _derive_legacy_base_server_url(server_config.url)
+    legacy = _derive_base_server_url(server_config.url, legacy=True)
     return (canonical, legacy) if legacy and legacy != canonical else (canonical,)
 
 
@@ -974,16 +889,9 @@ async def _emit_oauth_wait_end(context: _OAuthCallbackContext) -> None:
     )
 
 
-def _callback_server_uri(server: _CallbackServer, context: _OAuthCallbackContext) -> str:
-    try:
-        return server.get_redirect_uri()
-    except Exception:
-        return f"http://127.0.0.1:{context.selected_redirect_port}{context.redirect_path}"
-
-
 def _pasted_callback_url(context: _OAuthCallbackContext, pasted: str) -> str:
     """Return the redirect URI with the pasted URL's query, e.g. if a tunnel changed the address."""
-    _extract_oauth_callback_params(pasted)
+    extract_oauth_callback_params(pasted)
     query = urlsplit(pasted.strip()).query
     return f"http://127.0.0.1:{context.selected_redirect_port}{context.redirect_path}?{query}"
 
@@ -1082,12 +990,11 @@ async def _listen_for_oauth_callback(
     server = _CallbackServer(
         port=context.selected_redirect_port,
         path=context.redirect_path,
-        fallback_ports=[],
     )
     server.start()
 
     try:
-        callback_uri = _trace_url(_callback_server_uri(server, context))
+        callback_uri = _trace_url(server.get_redirect_uri())
         await _emit_oauth_wait_start(
             context,
             f"Waiting for OAuth callback at {callback_uri} (startup timer paused)…",
@@ -1401,18 +1308,15 @@ def _decode_stored_tokens(payload: str | None, context: AuthContext) -> str | No
 # --- Keyring index helpers (to enable cross-platform token enumeration) ---
 
 
-def _index_username() -> str:
-    return "oauth:index"
+_INDEX_USERNAME = "oauth:index"
 
 
 def _read_index(service: str) -> set[str]:
     try:
-        import json
-
         maybe_print_keyring_access_notice(purpose="reading MCP OAuth token index")
         import keyring
 
-        raw = keyring.get_password(service, _index_username())
+        raw = keyring.get_password(service, _INDEX_USERNAME)
         if not raw:
             return set()
         data = json.loads(raw)
@@ -1425,13 +1329,11 @@ def _read_index(service: str) -> set[str]:
 
 def _write_index(service: str, identities: set[str]) -> None:
     try:
-        import json
-
         maybe_print_keyring_access_notice(purpose="updating MCP OAuth token index")
         import keyring
 
         payload = json.dumps(sorted(identities))
-        keyring.set_password(service, _index_username(), payload)
+        keyring.set_password(service, _INDEX_USERNAME, payload)
     except Exception:
         pass
 
@@ -1450,41 +1352,13 @@ def remove_identity_from_index(service: str, identity: str) -> None:
         _write_index(service, identities)
 
 
-def list_keyring_tokens(service: str = "fast-agent-mcp") -> list[str]:
-    """List identities with stored tokens in keyring (using our index).
-
-    Returns only identities that currently have a corresponding token entry.
-    """
-    try:
-        maybe_print_keyring_access_notice(purpose="listing MCP OAuth tokens")
-        import keyring
-
-        identities = _read_index(service)
-        present: list[str] = []
-        for ident in sorted(identities):
-            tok_key = f"oauth:tokens:{ident}"
-            if keyring.get_password(service, tok_key):
-                present.append(ident)
-        return present
-    except Exception:
-        return []
-
-
 def list_keyring_credentials(service: str = "fast-agent-mcp") -> list[str]:
     """List indexed resources containing tokens or OAuth client registration."""
-    try:
-        maybe_print_keyring_access_notice(purpose="listing MCP OAuth credentials")
-        import keyring
-
-        present: list[str] = []
-        for resource in sorted(_read_index(service)):
-            token = keyring.get_password(service, f"oauth:tokens:{resource}")
-            client_info = keyring.get_password(service, f"oauth:client_info:{resource}")
-            if token or client_info:
-                present.append(resource)
-        return present
-    except Exception:
-        return []
+    return [
+        resource
+        for resource in sorted(_read_index(service))
+        if keyring_credential_present(resource, service)
+    ]
 
 
 def keyring_credential_present(resource: str, service: str = "fast-agent-mcp") -> bool:
@@ -1511,18 +1385,10 @@ def clear_keyring_token(identity: str, service: str = "fast-agent-mcp") -> bool:
         maybe_print_keyring_access_notice(purpose="clearing MCP OAuth tokens")
         import keyring
 
-        tok_key = f"oauth:tokens:{identity}"
-        cli_key = f"oauth:client_info:{identity}"
-        try:
-            keyring.delete_password(service, tok_key)
-            removed = True
-        except Exception:
-            pass
-        try:
-            keyring.delete_password(service, cli_key)
-            removed = True
-        except Exception:
-            pass
+        for prefix in ("oauth:tokens", "oauth:client_info"):
+            with suppress(Exception):
+                keyring.delete_password(service, f"{prefix}:{identity}")
+                removed = True
         if removed:
             remove_identity_from_index(service, identity)
     except Exception:
@@ -1570,15 +1436,6 @@ def _oauth_provider_settings(server_config: MCPServerSettings) -> _OAuthProvider
     )
 
 
-def _select_oauth_redirect_port(redirect_port: int) -> int:
-    try:
-        return _select_preferred_redirect_port(redirect_port)
-    except OSError:
-        # Defer bind failures to callback handling where we can provide richer
-        # OAuth diagnostics for the active connection mode.
-        return redirect_port
-
-
 def _oauth_redirect_uris(
     *,
     selected_redirect_port: int,
@@ -1589,13 +1446,9 @@ def _oauth_redirect_uris(
     # Section 7.3, authorization servers MUST allow any port for loopback IP
     # redirect URIs. Register fallback ports for servers that do not fully
     # implement RFC 8252 dynamic port matching.
-    ports_for_registration = [selected_redirect_port]
-    if configured_redirect_port not in ports_for_registration:
-        ports_for_registration.append(configured_redirect_port)
-    for port in _CallbackServer.FALLBACK_PORTS:
-        if port != 0 and port not in ports_for_registration:
-            ports_for_registration.append(port)
-    return [f"http://127.0.0.1:{port}{redirect_path}" for port in ports_for_registration]
+    ports = dict.fromkeys((selected_redirect_port, configured_redirect_port, *_FALLBACK_PORTS))
+    # 0 asks the OS to choose a port; it is not itself a valid redirect destination.
+    return [f"http://127.0.0.1:{port}{redirect_path}" for port in ports if port != 0]
 
 
 def _oauth_server_settings(
@@ -1745,6 +1598,10 @@ def build_oauth_provider(
             raise
 
     store = _oauth_store(server_config, settings)
+    server_settings = _oauth_server_settings(
+        settings, server_url=server_url, selected_redirect_port=selected_redirect_port
+    )
+    steps = _EndpointOAuthSteps(http_client_factory)
 
     def _user_auth(*, interactive: bool) -> UserAuth:
         app = OAuthApp(
@@ -1752,14 +1609,8 @@ def build_oauth_provider(
             store=store,
             authorization_handler=_authorize if interactive else None,
             client_metadata_url=settings.client_metadata_url,
-            server_settings={
-                server_url: _oauth_server_settings(
-                    settings,
-                    server_url=server_url,
-                    selected_redirect_port=selected_redirect_port,
-                )
-            },
-            steps=_EndpointOAuthSteps(http_client_factory),
+            server_settings={server_url: server_settings},
+            steps=steps,
             http_client_factory=http_client_factory,
         )
         # The SDK compares this with the URL that the transport was given.

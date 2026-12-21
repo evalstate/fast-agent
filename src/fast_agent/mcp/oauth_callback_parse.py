@@ -119,12 +119,9 @@ def callback_uri_matches_expected(callback_url: str, expected_redirect_uri: str)
     )
 
 
-_extract_oauth_callback_params = extract_oauth_callback_params
-
 __all__ = [
     "OAuthCallbackParams",
     "SafeHttpUrlInfo",
-    "_extract_oauth_callback_params",
     "callback_uri_matches_expected",
     "extract_oauth_callback_params",
     "parse_safe_http_url",
