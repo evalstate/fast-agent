@@ -52,9 +52,16 @@ class _Trajectory:
     incomplete_usage: bool = False
     input_event_id: str | None = None
     status: str | None = None
+    error_code: str | None = None
     # Correlation IDs can repeat on the next inference. Each dispatch takes
     # its own native ID before yielding; receipts never look up a reused ID.
     declarations: dict[str, str] = field(default_factory=dict)
+
+    def final_status(self, failure: BaseException | None = None) -> dict[str, object]:
+        status = self.status or (_failure(failure) if failure else "completed")
+        if self.error_code and status == "failed":
+            return {"status": status, "error": {"code": self.error_code}}
+        return {"status": status}
 
 
 @dataclass
@@ -197,8 +204,7 @@ class Capture:
                     self.roots.append(default)
                 for root in self.roots:
                     self.start(root)
-                    status = root.status or (_failure(failure) if failure else "completed")
-                    self.event(root, trajectory={"status": status})
+                    self.event(root, trajectory=root.final_status(failure))
             except Exception as exc:
                 self.error = self.error or exc
             finally:
@@ -378,6 +384,7 @@ def invocation(
         if trajectory.status not in (None, "completed"):
             note("turn.resumed", previous_status=trajectory.status)
         trajectory.status = None
+        trajectory.error_code = None
         trajectory.input_event_id = None
         try:
             if not parent.inherit_input:
@@ -483,6 +490,7 @@ def model_returned(
     input_images: dict[str, int] | None = None,
     usage: TurnUsage | None = None,
     partial: bool = False,
+    repetition_guard: dict[str, object] | None = None,
 ) -> None:
     scope = _active()
     if scope is None:
@@ -508,6 +516,8 @@ def model_returned(
             partial=partial,
             failure=failure,
         )
+        if repetition_guard is not None:
+            step["extensions"]["ai.fast-agent"]["repetition_guard"] = repetition_guard
         if input_images is not None:
             step["extensions"]["ai.fast-agent"]["input_images"] = input_images
         # ATIF derives elapsed time from step bounds, not metrics.duration_ms.
@@ -527,10 +537,11 @@ def model_returned(
             scope.run.incomplete_usage(scope.trajectory)
 
 
-def outcome(status: str) -> None:
+def outcome(status: str, *, error_code: str | None = None) -> None:
     scope = _active()
     if scope is not None:
         scope.trajectory.status = "failed" if status == "error" else status
+        scope.trajectory.error_code = error_code
 
 
 def worker_output() -> Path | None:
@@ -622,7 +633,7 @@ def child(
             raise
         finally:
             with _record(parent):
-                run.event(trajectory, trajectory={"status": trajectory.status or "completed"})
+                run.event(trajectory, trajectory=trajectory.final_status())
 
 
 def _ignore_result(result: CallToolResult) -> None:

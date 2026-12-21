@@ -1245,6 +1245,34 @@ class ActivityReducer:
     # Turn lifecycle & Herdr XML parsing
     # ------------------------------------------------------------------
 
+    def seal_stream_text(self) -> None:
+        """Start fresh rows if another generation follows this commit."""
+        self.seal_reasoning()
+        self._seal_active_prose()
+
+    def rollback_stream_attempt(self, item_ids: set[str]) -> None:
+        """Discard this attempt's rows, even those sealed by a channel switch."""
+        turn = self.store.active_turn
+        if turn is None:
+            return
+        for item in reversed(turn.items):
+            if item.item_id not in item_ids:
+                continue
+            if isinstance(item, SandboxCellItem):
+                if item.state != "streaming_code":
+                    continue  # Never retract an execution.
+                self._sandbox_code_decoders.pop(item.item_id, None)
+                if item.tool_use_id and self._sandbox_by_tool_use_id.get(item.tool_use_id) is item:
+                    self._sandbox_by_tool_use_id.pop(item.tool_use_id)
+                if item.cell_number == self.store.next_sandbox_number - 1:
+                    self.store.next_sandbox_number -= 1
+            elif isinstance(item, ToolRowItem):
+                if item.tool_use_id and self._tool_rows_by_id.get(item.tool_use_id) is item:
+                    self._tool_rows_by_id.pop(item.tool_use_id)
+            self.store.remove_item(turn, item)
+        self.store.stream_rollbacks += 1
+        self.set_phase("sending")
+
     def _seal_active_prose(self) -> None:
         turn = self.store.active_turn
         if turn is None:

@@ -1,0 +1,120 @@
+from itertools import cycle
+from random import Random
+
+import pytest
+
+from fast_agent.llm.repetition_detector import (
+    STRIDE,
+    WINDOW,
+    RepetitionDetector,
+    RepetitionMatch,
+)
+
+
+def _reference(text: str) -> RepetitionMatch | None:
+    """Exhaustively check all periods at each checkpoint and at normal end."""
+    if len(text) < 4096:
+        return None
+    for end in (*range(4096, len(text), 128), len(text)):
+        window = text[end - 4096 : end]
+        for period in range(1, 65):
+            if window[period:] == window[:-period]:
+                return RepetitionMatch(period, end)
+    return None
+
+
+def _stream(text: str, sizes: tuple[int, ...]) -> RepetitionMatch | None:
+    detector = RepetitionDetector()
+    start = 0
+    for size in cycle(sizes):
+        if start >= len(text):
+            return detector.finish()
+        if match := detector.feed(text[start : start + size]):
+            return match
+        start += size
+
+
+@pytest.mark.parametrize(
+    ("prefix_length", "pattern", "expected"),
+    [
+        pytest.param(2954, "abc123", RepetitionMatch(6, 7168), id="glimmer"),
+        pytest.param(16884, "abc12", RepetitionMatch(5, 20992), id="glm"),
+    ],
+)
+def test_synthetic_incident_offsets(
+    prefix_length: int, pattern: str, expected: RepetitionMatch
+) -> None:
+    prefix = "".join(f"{i:05}" for i in range(prefix_length // 5 + 1))[:prefix_length]
+    # Include non-periodic text after the loop, all in the same frame.
+    text = prefix + pattern * 1000 + prefix
+    assert RepetitionDetector().feed(text) == expected
+
+
+@pytest.mark.parametrize("sizes", [(1,), (3, 0, 130, 17, 4129, 1), (100_000,)])
+def test_chunking_matches_reference(sizes: tuple[int, ...]) -> None:
+    rng = Random(42)
+    for period in (1, 2, 3, 5, 7, 17, 31, 63, 64, 65):
+        pattern = "".join(chr(0x1F600 + i) for i in range(period))
+        for length in (4095, 4096, 4223, 5000):
+            prefix = "".join(rng.choices("abc \n", k=rng.randrange(5000))) + "!"
+            text = prefix + (pattern * (length // period + 1))[:length]
+            assert _stream(text, sizes) == _reference(text)
+
+
+def test_off_stride_tail_requires_normal_end() -> None:
+    detector = RepetitionDetector()
+    assert detector.feed("!" + "x" * WINDOW) is None
+    assert detector.feed("") is None
+    assert detector.finish() == RepetitionMatch(1, WINDOW + 1)
+    assert detector.finish() is None
+
+
+def test_first_match_only() -> None:
+    detector = RepetitionDetector()
+    assert detector.feed("x" * (WINDOW - 1)) is None
+    assert detector.feed("") is None
+    assert detector.feed("x" + "yz" * WINDOW) == RepetitionMatch(1, WINDOW)
+    assert detector.feed("yz" * WINDOW) is None
+    assert detector.finish() is None
+
+
+def test_stride_phase_and_transient_loop() -> None:
+    # For every phase, 4,223 characters guarantee a hit before a run ends.
+    for phase in range(STRIDE):
+        detector = RepetitionDetector()
+        expected_end = WINDOW + (STRIDE if phase else 0)
+        assert detector.feed("!" * phase + "x" * 4223) == RepetitionMatch(1, expected_end)
+
+    # A shorter loop between two checkpoints may pass unobserved.
+    assert _stream("!" + "x" * 4222 + "!", (5000,)) is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("", id="empty"),
+        pytest.param(" " * 4095, id="short"),
+        pytest.param(("a" * 64 + "b") * 100, id="period-65"),
+        pytest.param("ab" * 2047 + "ac" + "ab" * 2047, id="interrupted"),
+        pytest.param("abc" * 1365 + "A", id="case"),
+        pytest.param("x " * 2047 + "x\t", id="whitespace"),
+        pytest.param("é" * 4095 + "e\u0301", id="no-normalization"),
+    ],
+)
+def test_near_matches_do_not_trigger(text: str) -> None:
+    assert _stream(text, (432, 13, 81)) is None
+
+
+@pytest.mark.parametrize("pattern", [" ", "\r\n", "region,22,0\n", "🧬ACGT", "e\u0301"])
+def test_legitimate_exact_repeats_also_match(pattern: str) -> None:
+    text = pattern * (WINDOW // len(pattern) + 1)
+    assert RepetitionDetector().feed(text) == RepetitionMatch(len(pattern), WINDOW)
+
+
+def test_long_nonperiodic_run_uses_bounded_storage() -> None:
+    detector = RepetitionDetector()
+    frame = "".join(f"line {i}\n" for i in range(150_000))
+    assert detector.feed(frame) is None
+    assert len(detector._window) <= WINDOW
+    assert len(detector._pending) < STRIDE
+    assert detector.finish() is None

@@ -1206,6 +1206,47 @@ Supported routes are OpenAI (`OPENAI_API_KEY`), OpenAI Codex OAuth (`fast-agent 
 llm_retries: 2
 ```
 
+### Runaway reasoning
+
+OpenAI Chat Completions (`openai`), Generic Chat (`generic`) and Hugging Face
+Chat (`hf`) check exposed reasoning for exact repetition, even when reasoning
+display is off. This does not apply to the Responses API or request hidden
+reasoning from the provider.
+
+```yaml
+repetition_guard:
+  enabled: true
+  max_replacements: 3
+```
+
+A match requires 4,096 consecutive Unicode characters repeating an exact
+pattern of 1–64 characters. The guard checks every 128 characters and at the
+end of a continuous run. It doesn't catch paraphrases or long cycles. Visible
+prose matches are recorded as observations only, not interrupted. Structured
+answers, prompts, tool arguments and tool results aren't scanned.
+
+On a reasoning match, fast-agent discards the uncommitted response. It first
+retries unchanged, then adds a temporary user-role recovery note, then replaces
+that note with a different one. The notes never enter conversation history.
+Completed tools are not rerun. These replacements can incur additional
+charges, independently of `llm_retries`. The fourth match ends the call with
+`repetition_exhausted`. If replay is unsafe (for example, an ACP client may
+already have received output), the call stops with `repetition_unsafe_replay`
+instead. Closing a local stream does not prove the provider stopped billing.
+
+`max_replacements` accepts 0–3. Set it to `0` to detect and stop without
+retrying. Set `enabled: false` or `REPETITION_GUARD__ENABLED=false` to
+disable the guard globally. Use `RequestParams(repetition_guard=False)` for
+one request, for example if long exact repeats are intentional or an endpoint
+puts cumulative snapshots in Chat delta fields. A request cannot override a
+global disable. Applications consuming non-retractable output can wrap calls
+in `fast_agent.llm.repetition.prevent_repetition_replay()`.
+
+With ATIF v2 capture, each observed call has its own agent step. Interrupted
+steps record `error.code: repetition`; the `ai.fast-agent` extension includes
+the generation, hint index and match location, not the discarded text.
+Partial usage is a lower bound and missing usage is unknown.
+
 ## Example Full Configuration
 
 ```yaml

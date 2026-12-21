@@ -303,6 +303,7 @@ class LiveStreamingHandle:
         self._tool_names_by_id: dict[str, str] = {}
         self._web_rows: dict[str, ToolRowItem] = {}
         self._prose_ids: set[str] = set()
+        self._attempt_ids: set[str] = set()
         self._on_assistant_response = on_assistant_response
         if model:
             self._reducer.set_model(model, notify=False)
@@ -320,30 +321,40 @@ class LiveStreamingHandle:
         item = write(text, agent_name=self._agent_name)
         if item is not None:
             self._prose_ids.add(item.item_id)
+            self._attempt_ids.add(item.item_id)
 
     def update_chunk(self, chunk: StreamChunk) -> None:
         if self._closed:
             return
         event = getattr(chunk, "event", "delta")
         reset = bool(getattr(chunk, "reset", False))
-        if reset or event in ("replace", "reset"):
-            text = chunk.text or ""
-            if chunk.is_reasoning:
-                self._reducer.replace_reasoning(text, agent_name=self._agent_name)
-            else:
-                self._write_prose(text, replace=True)
+        if event == "commit":
+            self._reducer.seal_stream_text()
+            self._attempt_ids.clear()
             return
         if event == "rollback":
-            if chunk.is_reasoning:
-                self._reducer.replace_reasoning("", agent_name=self._agent_name)
-            else:
-                self._write_prose("", replace=True)
+            self._prose_ids.difference_update(self._attempt_ids)
+            self._web_rows = {
+                key: row
+                for key, row in self._web_rows.items()
+                if row.item_id not in self._attempt_ids
+            }
+            self._last_tool_use_id = None
+            self._tool_names_by_id.clear()
+            self._reducer.rollback_stream_attempt(self._attempt_ids)
+            self._attempt_ids.clear()
+            return
+
+        replace = reset or event in ("replace", "reset")
+        if not replace and not chunk.text:
             return
         if chunk.is_reasoning:
-            if chunk.text:
-                self._reducer.append_reasoning(chunk.text, agent_name=self._agent_name)
-        elif chunk.text:
-            self._write_prose(chunk.text)
+            write = self._reducer.replace_reasoning if replace else self._reducer.append_reasoning
+            item = write(chunk.text or "", agent_name=self._agent_name)
+            if item is not None:
+                self._attempt_ids.add(item.item_id)
+        else:
+            self._write_prose(chunk.text or "", replace=replace)
 
     def handle_tool_event(self, event_type: str, info: dict[str, Any] | None = None) -> None:
         if self._closed or not display_tools_enabled():
@@ -367,12 +378,13 @@ class LiveStreamingHandle:
 
         if tool_name == PTC_TOOL_NAME:
             if event_type in ("start", "delta", "replace"):
-                self._reducer.stream_sandbox_code_delta(
+                cell = self._reducer.stream_sandbox_code_delta(
                     tool_use_id,
                     chunk,
                     agent_name=self._agent_name,
                     replace=(event_type == "replace"),
                 )
+                self._attempt_ids.add(cell.item_id)
             elif event_type == "stop":
                 self._reducer.set_phase("running", detail="exec_sandbox")
             return
@@ -399,6 +411,7 @@ class LiveStreamingHandle:
             )
             assert row is not None
             self._web_rows[tool_use_id] = row
+            self._attempt_ids.add(row.item_id)
             return
 
         if event_type == "start":
@@ -409,6 +422,7 @@ class LiveStreamingHandle:
     def finalize(self, message: PromptMessageExtended | str) -> None:
         if self._closed:
             return
+        self._attempt_ids.clear()
         self._reducer.seal_reasoning()
         if not isinstance(message, str) and display_tools_enabled():
             self._reducer.record_web_tools(

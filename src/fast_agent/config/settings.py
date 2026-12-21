@@ -168,6 +168,26 @@ class ImageGenSettings(BaseModel):
     """Default image resolution for xAI Imagine (1k/2k) and Google Nano Banana (1k/2k/4k, plus 8k on gemini-nano-banana-3) models."""
 
 
+class RepetitionGuardSettings(BaseModel):
+    """Global policy for detecting runaway repetition on supported requests."""
+
+    enabled: bool = True
+    max_replacements: int = Field(default=3, strict=True, ge=0, le=3)
+    """Replacement generations, including the plain retry. Zero stops without retrying."""
+
+    @field_validator("max_replacements", mode="before")
+    @classmethod
+    def _parse_max_replacements(cls, value: object) -> object:
+        # Nested environment settings arrive as strings.
+        if isinstance(value, str) and re.fullmatch(r"[0-9]+", value):
+            return int(value)
+        return value
+
+    def enabled_for_request(self, override: bool | None) -> bool:
+        """A request may opt out, but cannot override a global veto."""
+        return self.enabled and override is not False
+
+
 class Settings(BaseSettings):
     """
     Settings class for the fast-agent application.
@@ -368,6 +388,8 @@ class Settings(BaseSettings):
 
     ptc: ProgrammaticToolCallingSettings = Field(default_factory=ProgrammaticToolCallingSettings)
     """Programmatic tool calling: call tools from sandboxed Python code."""
+
+    repetition_guard: RepetitionGuardSettings = Field(default_factory=RepetitionGuardSettings)
 
     llm_retries: int = 2
     """
