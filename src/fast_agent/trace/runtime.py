@@ -48,6 +48,7 @@ class _Trajectory:
     name: str
     uid: str = field(default_factory=lambda: uuid4().hex)
     started: bool = False
+    seen_model_request: bool = False
     busy: bool = False
     incomplete_usage: bool = False
     input_event_id: str | None = None
@@ -437,6 +438,23 @@ def input_message(message: PromptMessageExtended | str) -> None:
             return
         scope.run.event(scope.trajectory, step=user_step(message))
         scope.trajectory.input_event_id = scope.run.last_event_id
+
+
+def model_request(*, system_instructions: str | None, **data: object) -> None:
+    """Snapshot initial instructions once, even when a route spans many turns."""
+    scope = _active()
+    if scope is None:
+        return
+    with _record(scope):
+        trajectory = scope.trajectory
+        if not trajectory.seen_model_request:
+            trajectory.seen_model_request = True
+            if system_instructions:
+                # User input or a delegation edge may already have opened the trajectory.
+                scope.run.event(
+                    trajectory, trajectory={"agent": {"system_instructions": system_instructions}}
+                )
+        scope.run.extension(scope, "model.request", data)
 
 
 def timestamp() -> str | None:

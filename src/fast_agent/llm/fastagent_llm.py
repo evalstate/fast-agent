@@ -1285,8 +1285,13 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                         or params.structured_schema is not None
                         or params.response_format is not None,
                     )
-            trace.note(
-                "model.request",
+            trace.model_request(
+                # Native Google requests use the merged parameter directly.
+                system_instructions=(
+                    params.system_prompt
+                    if self.provider in (Provider.GOOGLE, Provider.GOOGLE_VERTEX)
+                    else self.instruction or params.system_prompt
+                ),
                 request_id=request.request_id,
                 message_count=len(history),
                 tool_count=len(tools or ()),

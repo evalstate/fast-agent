@@ -29,7 +29,7 @@ from fast_agent.mcp.prompt import Prompt
 from fast_agent.session.trace_export_common import message_usage_report
 from fast_agent.trace import capture_run
 from fast_agent.trace.writer import journal_path
-from fast_agent.types import LlmStopReason, PromptMessageExtended
+from fast_agent.types import LlmStopReason, PromptMessageExtended, RequestParams
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -52,6 +52,21 @@ def _usage(tokens: int) -> TurnUsage:
 def _rows(output: Path, kind: str) -> list[dict[str, Any]]:
     rows = map(json.loads, output.read_text().splitlines())
     return [row[kind] for row in rows if row["type"] == kind]
+
+
+@pytest.mark.parametrize("initial", ["Request instructions", ""])
+async def test_first_request_prompt_without_agent(tmp_path: Path, initial: str) -> None:
+    output = tmp_path / "prompt.atif.jsonl"
+    llm = PassthroughLLM()
+    async with capture_run(output):
+        await llm.generate([Prompt.user("start")], RequestParams(system_prompt=initial))
+        await llm.generate([Prompt.user("again")], RequestParams(system_prompt="later"))
+
+    (trajectory,) = _rows(output, "trajectory")
+    if initial:
+        assert trajectory["agent"]["system_instructions"] == initial
+    else:
+        assert "system_instructions" not in trajectory["agent"]
 
 
 async def test_passthrough_structured_and_replayed_history(tmp_path: Path) -> None:

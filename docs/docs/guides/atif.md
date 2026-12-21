@@ -50,11 +50,13 @@ and inline media. The [privacy filter](privacy_filter.md)
 for saved-session exports does not apply to live capture. Review the journal,
 the trajectory and any worker files separately before sharing them.
 
-**System prompts.** ATIF v2 defines an optional
-[`trajectory.agent.system_instructions`](https://github.com/harbor-framework/atif/blob/main/spec/v2.0/SPEC.md#agent-metadata)
-field. fast-agent's native v2 recorder does not populate it. To retain the
-initial system prompt for comparison, also [record v1.8](../ref/go_command.md#native-atif-v2-capture)
-and look for a step with `source: "system"` in that file.
+**System prompts.** Starting in fast-agent 0.11.3, both files include the
+resolved system prompt from each trajectory's first model request in
+[`trajectory.agent.system_instructions`](https://github.com/harbor-framework/atif/blob/main/spec/v2.0/SPEC.md#agent-metadata).
+Child trajectories record their own instructions. The field is absent if
+there is no model request or the initial prompt is empty. Later changes do
+not overwrite it. Check for private context from instruction templates before
+sharing either file.
 
 ## Example recordings
 

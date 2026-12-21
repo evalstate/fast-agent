@@ -193,7 +193,7 @@ async def test_single_compaction_step_spans_the_inference_without_early_progress
             self.usage_accumulator.add_turn(_usage(10))
             return Prompt.assistant("checkpoint summary")
 
-    llm = Summarizer(name="summary")
+    llm = Summarizer(name="summary", instruction="Keep it short")
     agent.llm = llm
     monkeypatch.setattr("fast_agent.history.compaction._archive_history", lambda *_: None)
     monkeypatch.setattr(
@@ -204,6 +204,7 @@ async def test_single_compaction_step_spans_the_inference_without_early_progress
             await compact_conversation(agent, settings=CompactionSettings(keep_turns=1))
 
     _, child = _rows(output, "trajectory")
+    assert child["agent"]["system_instructions"] == "Keep it short"
     assert child["final_metrics"]["total_duration_ms"] == pytest.approx(55_571.22)
     assert (child["start_time"], child["end_time"]) == (start, end)
     assert child["final_metrics"]["total_input_tokens"] == 10
