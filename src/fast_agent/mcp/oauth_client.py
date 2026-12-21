@@ -21,6 +21,7 @@ from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from urllib.parse import parse_qs, urlparse, urlunparse
+from weakref import WeakKeyDictionary
 
 from mcp.client.auth import (
     AuthorizationCodeResult,
@@ -71,6 +72,7 @@ if TYPE_CHECKING:
     import httpx2 as httpx
 
     from fast_agent.config import MCPServerSettings
+    from fast_agent.mcp.oauth_prompt import LiveOAuthCallbackPromptFn
 
 logger = get_logger(__name__)
 
@@ -129,6 +131,20 @@ class OAuthFlowCancelledError(RuntimeError):
     """Raised when an in-flight OAuth flow is cancelled by the caller."""
 
 
+class OAuthCallbackRejectedError(RuntimeError):
+    """The callback arrived without an authorization, e.g. the user denied access."""
+
+
+# The live UI runs one browser login at a time, so that each link is visible while
+# its listener waits and logins don't compete for the redirect port.
+_live_login_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
+_OAUTH_CALLBACK_TIMEOUT_SECONDS = 300
+
+
+def _live_login_lock() -> asyncio.Lock:
+    return _live_login_locks.setdefault(asyncio.get_running_loop(), asyncio.Lock())
+
+
 @dataclass(frozen=True, slots=True)
 class _OAuthCallbackContext:
     event_handler: OAuthEventHandler | None
@@ -161,6 +177,12 @@ def _trace_url(url: str) -> str:
     return urlunparse((parsed.scheme, authority, parsed.path, "", "", ""))
 
 
+def _print_oauth_trace(line: str) -> None:
+    # Through the shared console, so a live UI can capture it; raw stderr is lost there.
+    console.ensure_blocking_console()
+    console.error_console.print(line, markup=False, highlight=False, soft_wrap=True)
+
+
 def _trace_oauth_http(
     phase: str,
     request: httpx.Request,
@@ -172,10 +194,8 @@ def _trace_oauth_http(
     url = _trace_url(str(request.url))
     status = str(response.status_code) if response is not None else "sending"
     content_type = response.headers.get("content-type", "-") if response is not None else "-"
-    print(
-        f"[MCP OAuth] {phase}: {request.method} {url} status={status} content-type={content_type}",
-        file=sys.stderr,
-        flush=True,
+    _print_oauth_trace(
+        f"[MCP OAuth] {phase}: {request.method} {url} status={status} content-type={content_type}"
     )
     logger.info(
         "MCP OAuth HTTP trace",
@@ -394,7 +414,9 @@ class _CallbackServer:
                     iss=self._result.issuer,
                 )
             if self._result.error:
-                raise RuntimeError("OAuth provider returned an error")
+                raise OAuthCallbackRejectedError(
+                    "Authorization was denied or failed at the provider."
+                )
             time.sleep(0.1)
         raise TimeoutError("Timeout waiting for OAuth callback")
 
@@ -885,20 +907,23 @@ def keyring_token_present(identity: str, service: str = "fast-agent-mcp") -> boo
         return False
 
 
-async def _print_authorization_link(auth_url: str, warn_if_no_keyring: bool = False) -> None:
+async def _print_authorization_link(
+    auth_url: str, warn_if_no_keyring: bool = False, *, show_link: bool = True
+) -> None:
     """Emit a clickable authorization link using rich console markup.
 
     If warn_if_no_keyring is True and the OS keyring backend is unavailable,
     print a warning to indicate tokens won't be persisted.
     """
-    _safe_console_print(
-        "[bold]Open this link to authorize:[/bold]",
-        fallback="Open this link to authorize:",
-    )
-    _safe_console_print(
-        f"[link={auth_url}]{auth_url}[/link]",
-        fallback=auth_url,
-    )
+    if show_link:
+        _safe_console_print(
+            "[bold]Open this link to authorize:[/bold]",
+            fallback="Open this link to authorize:",
+        )
+        _safe_console_print(
+            f"[link={auth_url}]{auth_url}[/link]",
+            fallback=auth_url,
+        )
     if warn_if_no_keyring:
         from fast_agent.core.keyring_utils import get_keyring_status
 
@@ -1054,8 +1079,94 @@ def _callback_server_uri(server: _CallbackServer, context: _OAuthCallbackContext
         return f"http://127.0.0.1:{context.selected_redirect_port}{context.redirect_path}"
 
 
+async def _wait_for_callback_or_paste(
+    server: _CallbackServer,
+    context: _OAuthCallbackContext,
+    live_prompt: LiveOAuthCallbackPromptFn,
+) -> AuthorizationCodeResult:
+    """Offer the link and a paste field in the live UI while the listener waits.
+
+    Whichever delivers the callback first wins; dismissing the prompt cancels.
+    """
+    from fast_agent.integrations.herdr_lifecycle import herdr_blocked
+
+    stop = threading.Event()
+    shown = asyncio.Event()
+    request = OAuthCallbackPromptRequest(
+        server_name=context.server_name,
+        authorization_url=context.authorization_url,
+        redirect_uri=f"http://localhost:{context.selected_redirect_port}{context.redirect_path}",
+        abort_event=context.abort_event,
+        reason="Waiting for browser authorization",
+        awaiting_browser=True,
+        on_shown=shown.set,
+    )
+    # The deadline below starts once the link is visible, not while it is queued.
+    callback = asyncio.ensure_future(
+        run_in_thread(server.wait, timeout_seconds=sys.maxsize, abort_event=stop)
+    )
+    prompt = asyncio.ensure_future(live_prompt(request))
+    pending: set[asyncio.Future[Any]] = {callback, prompt}
+    loop = asyncio.get_running_loop()
+    deadline: float | None = None
+    try:
+        with herdr_blocked(kind="auth"):
+            while True:
+                done, pending = await asyncio.wait(
+                    pending, timeout=0.2, return_when=asyncio.FIRST_COMPLETED
+                )
+                if context.abort_event is not None and context.abort_event.is_set():
+                    raise OAuthFlowCancelledError("OAuth authorization cancelled")
+                if callback in done:
+                    return callback.result()
+                if deadline is None and shown.is_set():
+                    deadline = loop.time() + _OAUTH_CALLBACK_TIMEOUT_SECONDS
+                if deadline is not None and loop.time() >= deadline:
+                    raise TimeoutError("Timeout waiting for OAuth callback")
+                if prompt not in done:
+                    continue
+                if (error := prompt.exception()) is not None:
+                    # The browser can still reach the listener without the prompt.
+                    logger.warning(
+                        "OAuth authorization prompt failed", error_type=type(error).__name__
+                    )
+                    if context.authorization_url:
+                        await _print_authorization_link(context.authorization_url)
+                    shown.set()
+                    continue
+                pasted = prompt.result()
+                if pasted is None:
+                    raise OAuthFlowCancelledError("OAuth authorization cancelled")
+                try:
+                    return _extract_oauth_callback_params(pasted.strip())
+                except RuntimeError:
+                    # Parser diagnostics may contain provider-controlled query values.
+                    raise OAuthCallbackRejectedError(
+                        "Invalid OAuth callback URL or authorization was denied."
+                    ) from None
+    finally:
+        stop.set()  # Cancelling cannot interrupt the listener thread.
+        prompt.cancel()
+        await asyncio.gather(callback, prompt, return_exceptions=True)
+
+
 async def _capture_local_oauth_callback(
     context: _OAuthCallbackContext,
+) -> AuthorizationCodeResult:
+    live_prompt = resolve_live_oauth_callback_prompt() if context.allow_paste_fallback else None
+    if live_prompt is None:
+        return await _listen_for_oauth_callback(context, None)
+
+    context = replace(context, emit_console_output=False)
+    # Pause the connection's startup timer while waiting for an earlier login.
+    await _emit_oauth_wait_start(context, "Waiting to authorize (startup timer paused)…")
+    async with _live_login_lock():
+        return await _listen_for_oauth_callback(context, live_prompt)
+
+
+async def _listen_for_oauth_callback(
+    context: _OAuthCallbackContext,
+    live_prompt: LiveOAuthCallbackPromptFn | None,
 ) -> AuthorizationCodeResult:
     # MCP python-sdk currently uses the first redirect URI from client metadata
     # for both authorization and token exchange. Bind only the selected primary
@@ -1075,16 +1186,22 @@ async def _capture_local_oauth_callback(
         )
 
         try:
-            result = await run_in_thread(
-                server.wait,
-                timeout_seconds=300,
-                abort_event=context.abort_event,
-            )
+            if live_prompt is not None:
+                result = await _wait_for_callback_or_paste(server, context, live_prompt)
+            else:
+                result = await run_in_thread(
+                    server.wait,
+                    timeout_seconds=_OAUTH_CALLBACK_TIMEOUT_SECONDS,
+                    abort_event=context.abort_event,
+                )
             await _emit_oauth_callback_received(context)
             return result
         except OAuthFlowCancelledError as exc:
             await _emit_oauth_error(context, "OAuth authorization cancelled.")
             raise OAuthFlowCancelledError("OAuth authorization cancelled") from exc
+        except OAuthCallbackRejectedError as exc:
+            await _emit_oauth_error(context, str(exc))
+            raise
         except TimeoutError as exc:
             timeout_message = "OAuth authorization was not completed in time."
             await _emit_oauth_error(context, timeout_message, is_timeout=True)
@@ -1215,7 +1332,7 @@ async def _handle_oauth_callback(
 ) -> AuthorizationCodeResult:
     try:
         return await _capture_local_oauth_callback(context)
-    except (OAuthCallbackTimeoutError, OAuthFlowCancelledError):
+    except (OAuthCallbackRejectedError, OAuthCallbackTimeoutError, OAuthFlowCancelledError):
         raise
     except Exception as exc:
         reason = f"Local callback server unavailable ({type(exc).__name__})"
@@ -1582,11 +1699,9 @@ def build_oauth_provider(
         selected_redirect_port=selected_redirect_port,
     )
     if env_flag(_OAUTH_TRACE_ENV):
-        print(
+        _print_oauth_trace(
             f"[MCP OAuth] configured persistence={settings.persist_mode} "
-            f"client={'metadata-url' if settings.client_metadata_url else 'dynamic-registration'}",
-            file=sys.stderr,
-            flush=True,
+            f"client={'metadata-url' if settings.client_metadata_url else 'dynamic-registration'}"
         )
         logger.info(
             "MCP OAuth provider configured",
@@ -1614,10 +1729,13 @@ def build_oauth_provider(
         )
 
         if emit_console_output:
+            # A live UI shows the link in its authorization sheet instead.
+            sheet = allow_paste_fallback and resolve_live_oauth_callback_prompt() is not None
             # Warn if persisting to keyring but no backend is available
             await _print_authorization_link(
                 authorization_url,
                 warn_if_no_keyring=(settings.persist_mode == "keyring"),
+                show_link=not sheet,
             )
 
     async def _callback_handler() -> AuthorizationCodeResult:

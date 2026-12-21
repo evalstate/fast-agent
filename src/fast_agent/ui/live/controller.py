@@ -736,7 +736,8 @@ class LiveSessionController:
         """Open ``OAuthCallbackSheet`` in the active live view without touching raw stdin."""
         view = self.active_view
         if view is None:
-            return None
+            # Not a dismissal: let the caller show the link another way.
+            raise RuntimeError("No live view can show the authorization prompt")
 
         from fast_agent.ui.live.oauth_sheet import OAuthCallbackSheet
 
@@ -747,7 +748,10 @@ class LiveSessionController:
                 sheet = OAuthCallbackSheet(
                     request,
                     copy_fn=view.copy_text,
+                    show_url_fn=lambda url: self.reducer.add_notice("info", url),
                 )
+                if request.on_shown is not None:
+                    request.on_shown()
                 result = await view.run_sheet(sheet, kind="blocking")
                 return str(result) if isinstance(result, str) and result.strip() else None
             finally:

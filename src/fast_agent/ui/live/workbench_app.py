@@ -927,6 +927,17 @@ class WorkbenchApp(FullscreenApp[str | None]):
     def _on_file_mutated(self, _path: str) -> None:
         self.completion_adapter.invalidate_paths()
 
+    def set_startup_status(self, status: str) -> None:
+        """Say what startup is waiting on, in the connecting status bar."""
+        if not self._in_app_context() and self._app_context is not None:
+            self._run_in_app_context(self.set_startup_status, status)
+            return
+        if not self._connecting or status == self._startup_status:
+            return
+        self._startup_status = status
+        if self._ui_mounted and self._w_keybar is not None:
+            self._refresh_keybar(self._w_keybar)
+
     def startup_has_input(self) -> bool:
         """Return True when the user has a non-empty draft or queued startup input."""
         if not self._in_app_context() and self._app_context is not None:

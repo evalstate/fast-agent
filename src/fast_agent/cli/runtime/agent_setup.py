@@ -1653,7 +1653,7 @@ async def _run_initialized_agent_request(
             startup.capture_prompts()
             await cli_agent()
     else:
-        # Remote auth needs an unobstructed primary screen and ordinary stdin.
+        # Unidentified servers may need the primary screen and ordinary stdin.
         screen = startup_screen.get()
         if screen is not None and screen.expecting_workbench:
             screen.fallback()
@@ -1661,10 +1661,10 @@ async def _run_initialized_agent_request(
 
 
 def _early_workbench_status(fast: Any, request: AgentRunRequest) -> str | None:
-    """Show a composer before agent setup unless startup may need stdin.
+    """Show a composer before agent setup when startup won't need stdin.
 
-    HTTP/SSE may need a terminal prompt for authentication. Leave those
-    launches (including mixed configurations) on the normal startup path.
+    Questions and browser authentication from MCP servers are answered inside
+    the workbench. Servers we can't identify stay on the normal startup path.
     """
     screen = startup_screen.get()
     if screen is None or not screen.expecting_workbench:
@@ -1673,12 +1673,10 @@ def _early_workbench_status(fast: Any, request: AgentRunRequest) -> str | None:
     names = set(request.server_list or ())
     for agent in fast.agents.values():
         names.update(getattr(agent.get("config"), "servers", None) or ())
-    if not names:
-        return "Starting agent"
 
     registry = _server_registry(fast)
     configured = fast.config.get("mcp", {}).get("servers", {})
-    has_stdio = False
+    connecting = False
     for name in names:
         server = (request.startup_mcp_servers or {}).get(name)
         if server is None and registry is not None:
@@ -1686,12 +1684,9 @@ def _early_workbench_status(fast: Any, request: AgentRunRequest) -> str | None:
         config = server.model_dump() if server is not None else configured.get(name)
         if config is None:
             return None
-        if not config.get("load_on_start", True) or config.get("management") == "provider":
-            continue
-        if config.get("url") or config.get("transport", "stdio") != "stdio":
-            return None
-        has_stdio = True
-    return "Connecting tools" if has_stdio else "Starting agent"
+        if config.get("load_on_start", True) and config.get("management") != "provider":
+            connecting = True
+    return "Connecting tools" if connecting else "Starting agent"
 
 
 def _server_registry(fast: Any) -> ServerRegistry | None:

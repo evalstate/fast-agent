@@ -10,6 +10,9 @@ from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING
 
 from fast_agent.config import get_settings
+from fast_agent.core.logging.listeners import EventListener, convert_log_event
+from fast_agent.core.logging.transport import AsyncEventBus
+from fast_agent.event_progress import ProgressAction
 from fast_agent.llm.model_display_name import format_model_display_name
 from fast_agent.ui.console import capture_console_for_live
 from fast_agent.ui.live.model import SessionActivityStore
@@ -22,7 +25,25 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
     from fast_agent.config import Settings
+    from fast_agent.core.logging.events import Event
     from fast_agent.ui.live.workbench_app import WorkbenchApp
+
+
+class _StartupStatusListener(EventListener):
+    """Name the MCP server being connected while the composer waits."""
+
+    def __init__(self, app: WorkbenchApp) -> None:
+        self.app = app
+
+    async def handle_event(self, event: Event) -> None:
+        progress = convert_log_event(event)
+        if progress is None:
+            return
+        if progress.action == ProgressAction.CONNECTING and progress.server_name:
+            name = sanitize_display_text(progress.server_name, preserve_newlines=False)
+            self.app.set_startup_status(f"Connecting {name}")
+        elif progress.action == ProgressAction.INITIALIZED:
+            self.app.set_startup_status("Starting agent")
 
 
 class StartupWorkbench:
@@ -40,6 +61,10 @@ class StartupWorkbench:
         from fast_agent.mcp.oauth_prompt import use_live_oauth_callback_prompt
 
         controller = self.app.controller
+        bus = AsyncEventBus.get()
+        listener = f"startup-status-{id(self):x}"
+        bus.add_listener(listener, _StartupStatusListener(self.app))
+        self.capture.callback(bus.remove_listener, listener)
         self.capture.enter_context(use_live_elicitation_prompt(controller.handle_elicitation))
         self.capture.enter_context(
             use_live_oauth_callback_prompt(controller.handle_oauth_callback_prompt)

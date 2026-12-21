@@ -572,15 +572,21 @@ def test_copy_errors_do_not_disclose_url_or_accept_consent() -> None:
         ElicitationSheetRequest("url", "server", "", "", mode="url", url=url),
         copy_fn=copy_error,
     )
+    shown: list[str] = []
     oauth = OAuthCallbackSheet(
         OAuthCallbackPromptRequest("server", url, "", None, ""),
         copy_fn=copy_error,
+        show_url_fn=shown.append,
     )
     for sheet in (elicitation, oauth):
         step = sheet.handle(KeyEvent("ctrl_y"))
         assert step is not None and not step.done
-        assert sheet.frame().status == "Failed to copy URL."
-        assert sheet.frame().status_kind == "error"
+        assert "private copy error" not in (sheet.frame().status or "")
+        assert url not in (sheet.frame().status or "")
+    assert elicitation.frame().status == "Failed to copy URL."
+    # The login link has no other visible form, so it is posted to the transcript.
+    assert shown == [url]
+    assert oauth.frame().status == "Couldn't copy. The full URL is shown above."
     step = elicitation.handle(KeyEvent("enter"))
     assert step is not None and not step.done
 
@@ -771,7 +777,7 @@ def test_oauth_sheet_validation_and_status_do_not_expose_query_or_exception() ->
     sheet = OAuthCallbackSheet(req)
     frame = sheet.frame()
     assert frame.input_placeholder.startswith("paste callback URL (http://localhost:33418")
-    assert "Follow the terminal link" in frame.status
+    assert "Open the link" in frame.status
     assert "private-" not in frame.status
 
     lines = layout_frame(frame, cols=72, max_rows=14, glyphs=UNICODE_GLYPHS)
@@ -798,7 +804,7 @@ def test_oauth_sheet_validation_and_status_do_not_expose_query_or_exception() ->
     step_err = sheet.handle(KeyEvent("enter"))
     assert step_err is not None and not step_err.done
     assert "Authorization denied" in sheet.frame().status
-    assert "terminal link to retry" in sheet.frame().status
+    assert "authorization link to retry" in sheet.frame().status
     assert "private-" not in sheet.frame().status
 
     # Narrow render keeps anchors and the validated destination visible.
