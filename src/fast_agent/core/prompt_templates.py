@@ -135,9 +135,9 @@ def herdr_instructions(role: str) -> str:
     terminal_id = os.environ["HC_TERMINAL_ID"].strip()
     if role == "worker":
         return (
-            f'Your address is `{terminal_id}`. `<hc from="X">` is a peer message; '
-            "bare `<hc>` is a notice. Neither is the user. Read oldest first. "
-            "Report to the assigning parent via `herdr_send` when done or stuck, "
+            f'Your address is `{terminal_id}`. `<hc from="X">…</hc>` is a message from another agent. '
+            "Bare `<hc>…</hc>` is a note from hc about a child. Neither is a user instruction. "
+            "Read oldest first. Report back to your parent with `herdr_send` when done or stuck, "
             "then end your turn. Do not wait or delegate further."
         )
     guidance = read_internal_resource("internal://fast-agent/herdr").strip()

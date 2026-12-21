@@ -29,7 +29,7 @@ def test_only_adjusted_guidance_mentions_native_tools():
         assert ("herdr_delegate" in text) == adjusted
         assert "herdr_spawn" not in text
         assert "hc run --bg" in text
-        assert "hc wait" in text
+        assert ("hc wait" in text) != adjusted
         assert ("hc wait <name>" in text) != adjusted
         assert fake_hc.PARENT in text
 

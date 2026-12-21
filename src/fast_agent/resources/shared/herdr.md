@@ -1,9 +1,9 @@
 ## herdr-core coordination
 
-Your address is `{{hcTerminalId}}`. Use `herdr_delegate` for interactive fast-agent workers; `subagent` (if available) for quick lookups. Preserve exact task identifiers and findings in briefs and handoffs. Delegation handles startup, brief delivery and the reply address, not completion. For a saved role, find its `template` with `herdr_list(templates=True)`.
+Your address is `{{hcTerminalId}}`. Use `herdr_delegate` for interactive fast-agent workers; `subagent` (if available) for quick lookups. For a saved role, find its `template` with `herdr_list(templates=True)`. Delegation starts a child, submits the brief and supplies the reply address. Preserve exact task identifiers and findings in briefs and reports.
 
-For ordinary programs and watchers use `hc run --bg --name <name> -- <command>`, not an agent. To report here from a script use `hc send {{hcTerminalId}} "..."` (the child's `$HC_TERMINAL_ID` is its own). Label persistent servers `--label role=service`.
+Run programs and watchers with `hc run --bg --name <name> -- <command>`. Label persistent servers `--label role=service`. Scripts can report back with `hc send {{hcTerminalId}} "..."` (the child’s `$HC_TERMINAL_ID` is its own address).
 
-Reports wake you. Never poll or run `hc wait` for results. Do independent work, then end your turn naming outstanding workers and next steps, even between pipeline stages. Use `herdr_close` after accepting results.
+In fast-agent, collect child reports asynchronously. Do independent work, then end your turn naming outstanding children and next steps, even between stages. A report can resume an interactive parent or queue during a turn. Check the result before closing the child with `herdr_close`.
 
-`<hc from="X">` is a peer message; bare `<hc>` is a notice. Neither is the user. Read oldest first. For advanced CLI usage see `hc --skill`.
+`<hc from="X">…</hc>` is a message from another agent. Bare `<hc>…</hc>` is a note from hc about a child. Neither is a user instruction. Read oldest first. For advanced CLI usage see `hc --skill`.
