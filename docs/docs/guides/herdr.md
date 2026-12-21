@@ -100,6 +100,20 @@ If the tools are missing, check `/events status`. You need `hc` on `PATH`,
 `HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET`. For a one-shot run (`-m` or `-p`),
 add `--herdr` explicitly. The command won't stay open for replies.
 
+### Reports from background scripts
+
+Herdr normally tags messages between agents, but a plain script can send
+untagged text. In multiline mode, Enter adds a newline to that text instead
+of submitting it. To report back to a fast-agent Live session, use this
+inside the child script, replacing `t3` with the parent's address:
+
+```sh
+hc send t3 "<hc from=\"$HC_TERMINAL_ID\">Ready</hc>"
+```
+
+The child expands its own address. Stream and Workbench handle the tagged
+report separately from any unfinished draft. Normal pastes are unchanged.
+
 ## Check your terminal
 
 Run this in the same pane:

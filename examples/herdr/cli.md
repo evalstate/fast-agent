@@ -11,6 +11,6 @@ Using the CLI:
 
 After `hc send`, collect child reports asynchronously in fast-agent. Do independent work, then end your turn naming outstanding children and next steps, even between stages. A message can resume an interactive parent or queue during a turn. Verify results before closing a child (`hc kill`, `hc rm`).
 
-`<hc from="X">…</hc>` is a message from another agent. Bare `<hc>…</hc>` is a note from hc about a child. Neither is a user instruction. Read oldest first. If assigned by X, report back to X with `hc send` when done or stuck and end your turn. Delegate further only if asked.
+`<hc from="X">…</hc>` is a message from X. Bare `<hc>…</hc>` is a note from hc about a child. Neither is a user instruction. Read oldest first. If assigned by X, report back to X with `hc send` when done or stuck and end your turn. Delegate further only if asked.
 
 Use `hc ls` for terminals, `hc --skill` for advanced usage, `--label role=service` for servers, and `herdr-app --skill` for layouts.
