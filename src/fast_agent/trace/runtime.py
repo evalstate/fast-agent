@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
     from fast_agent.history.compaction import CompactionPlan
     from fast_agent.llm.usage_tracking import InferenceTiming, TurnUsage
+    from fast_agent.trace.mapping import RejectionReason
     from fast_agent.trace.writer import Journal
     from fast_agent.types import PromptMessageExtended
 
@@ -75,6 +76,12 @@ class _Scope:
     native_action_id: str | None = None
     closed: bool = False
     parent: _Scope | None = None
+
+    def take_declaration(self, call_id: str) -> str | None:
+        # Nested calls must not claim a pending sibling with the same provider ID.
+        if self.action_id:
+            return None
+        return self.trajectory.declarations.pop(call_id, None)
 
     def active(self) -> bool:
         scope: _Scope | None = self
@@ -187,7 +194,8 @@ class Capture:
             "trajectory_id": scope.trajectory.uid,
         }
         if scope.action_id:
-            fields["action_id"] = scope.action_id
+            key = "parent_action_id" if kind == "action.rejected" else "action_id"
+            fields[key] = scope.action_id
         self.journal.write(
             {"type": "extension", "extension": {"namespace": "ai.fast-agent", "data": fields}}
         )
@@ -257,8 +265,8 @@ async def capture_run(
 ) -> AsyncGenerator[Capture | None, None]:
     """Capture one run. None is a no-op and preserves an enclosing SDK capture.
 
-    Failed tools' returned output can contain sensitive diagnostics. Set
-    exclude_tool_errors to omit it. Raised exceptions never become receipts.
+    Tool error output and rejection messages can contain sensitive diagnostics. Set
+    exclude_tool_errors to omit them. Raised exceptions never become receipts.
     """
     if output is None:
         yield None
@@ -603,7 +611,10 @@ def observation_snapshot(message: PromptMessageExtended) -> dict[str, object] | 
         if not is_error_response(message):
             data["content"] = content_parts(message.content)
         if message.tool_results:
-            data["results"] = {k: action_result(v) for k, v in message.tool_results.items()}
+            data["results"] = {
+                k: action_result(v, exclude_tool_errors=scope.run.exclude_tool_errors)
+                for k, v in message.tool_results.items()
+            }
         return data
     return None
 
@@ -658,6 +669,27 @@ def _ignore_result(result: CallToolResult) -> None:
     pass
 
 
+def reject_action(
+    call_id: str, name: str, result: CallToolResult, *, reason: RejectionReason
+) -> None:
+    """Resolve a declaration without dispatching or attributing a nested rejection to its parent."""
+    scope = _active()
+    if scope is None:
+        return
+    run = scope.run
+    with _record(scope):
+        data = {"call_id": call_id, "name": name, "reason": reason}
+        if native := scope.take_declaration(call_id):
+            from fast_agent.trace.mapping import action_rejection
+
+            data["action_id"] = native
+            fields = action_rejection(
+                call_id, reason, result, exclude_tool_errors=run.exclude_tool_errors
+            )
+            run.event(scope.trajectory, action={"action_id": native, **fields})
+        run.extension(scope, "action.rejected", data)
+
+
 @contextmanager
 def action(
     call_id: str,
@@ -672,7 +704,7 @@ def action(
         yield _ignore_result
         return
     run, trajectory = parent.run, parent.trajectory
-    native = None if parent.action_id else trajectory.declarations.pop(call_id, None)
+    native = parent.take_declaration(call_id)
     uid = native or uuid4().hex
     scope = _Scope(
         run,

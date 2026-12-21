@@ -1881,11 +1881,14 @@ class McpAgent(ABC, ToolAgent):
             ToolResultDisplayRequest | None,
             Exception | None,
         ]:
-            correlation_id, result, duration_ms = await self._execute_mcp_planned_tool_call(
+            correlation_id = call.correlation_id
+            result, duration_ms, rejected = await self._execute_mcp_planned_tool_call(
                 call,
                 request_params=request_params,
             )
-            result, display_metadata = await self._prepare_planned_tool_result(call, result)
+            result, display_metadata = await self._prepare_planned_tool_result(
+                call, result, rejected=rejected
+            )
             try:
                 display_request = await self._planned_tool_result_display_request(
                     call,
@@ -1955,13 +1958,14 @@ class McpAgent(ABC, ToolAgent):
     ) -> None:
         for call in planned_calls:
             try:
-                _, result, duration_ms = await self._execute_mcp_planned_tool_call(
+                result, duration_ms, rejected = await self._execute_mcp_planned_tool_call(
                     call,
                     request_params=request_params,
                 )
                 display_request = await self._record_planned_tool_result(
                     call,
                     result,
+                    rejected=rejected,
                     duration_ms=duration_ms,
                     tool_results=tool_results,
                     tool_timings=tool_timings,
@@ -1990,7 +1994,7 @@ class McpAgent(ABC, ToolAgent):
         call: PlannedMcpToolCall,
         *,
         request_params: RequestParams | None,
-    ) -> tuple[str, CallToolResult, float]:
+    ) -> tuple[CallToolResult, float, bool]:
         start_time = time.perf_counter()
         # Only model-originated calls are constrained by tools: and the PTC surface.
         # run_tools refreshed both; host calls stay unrestricted and PTC builds its
@@ -2003,12 +2007,6 @@ class McpAgent(ABC, ToolAgent):
         if hint:
             result = CallToolResult(content=[TextContent(type="text", text=hint)], is_error=True)
             end_time = time.perf_counter()
-            trace.note(
-                "action.rejected",
-                call_id=call.correlation_id,
-                name=call.tool_name,
-                reason="unavailable",
-            )
         else:
             with (
                 trace.action(
@@ -2033,7 +2031,7 @@ class McpAgent(ABC, ToolAgent):
                 finally:
                     self._planned_tool_start.reset(token)
                 receipt(result)
-        return call.correlation_id, result, round((end_time - start_time) * 1000, 2)
+        return result, round((end_time - start_time) * 1000, 2), bool(hint)
 
     async def _record_planned_tool_result(
         self,
@@ -2043,8 +2041,11 @@ class McpAgent(ABC, ToolAgent):
         duration_ms: float,
         tool_results: dict[str, CallToolResult],
         tool_timings: dict[str, ToolTimingInfo],
+        rejected: bool = False,
     ) -> ToolResultDisplayRequest | None:
-        result, display_metadata = await self._prepare_planned_tool_result(call, result)
+        result, display_metadata = await self._prepare_planned_tool_result(
+            call, result, rejected=rejected
+        )
         self._store_planned_tool_result(
             call,
             result,
@@ -2064,6 +2065,8 @@ class McpAgent(ABC, ToolAgent):
         self,
         call: PlannedMcpToolCall,
         result: CallToolResult,
+        *,
+        rejected: bool,
     ) -> tuple[CallToolResult, ToolResultDisplayMetadata]:
         is_process_preview = isinstance(
             result, ProcessPreviewResult
@@ -2106,6 +2109,9 @@ class McpAgent(ABC, ToolAgent):
                     after_bytes=self._canonical_tool_result_text_bytes(result),
                     **recovery,
                 )
+        if rejected:
+            # Record the actual feedback, including any output-budget adjustment above.
+            trace.reject_action(call.correlation_id, call.tool_name, result, reason="unavailable")
         attach_read_text_file_display_metadata(
             result,
             display_tool_name=call.display_tool_name,

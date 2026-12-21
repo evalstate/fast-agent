@@ -315,13 +315,28 @@ size, not a provider usage report.
 
 | Outcome | Recorded evidence |
 | --- | --- |
+| Tool unavailable before dispatch | `errored: true`, `error.code: tool_unavailable`, reason `unavailable`. |
+| Tool-call review denied the request | `errored: true`, `error.code: tool_review_denied`, reason `review`. |
 | Tool returned an error | `errored: true` and `error.code: tool_error`. `modified_fields.output` marks any withheld result. |
 | Local executor raised before returning | The native action has `end_time` and `error.code: tool_exception`, without a result or exception text. |
 | Wait cancelled or remote connection lost | An `action.interrupted` extension. The remote operation may still be running. |
 
-By default, the journal and trajectory include returned error output for
-both native and nested calls. It can contain credentials, paths and
-tracebacks. To omit this output while keeping the failure status and code:
+A pre-dispatch rejection updates the original action, preserving the requested
+name and arguments. Its `extensions["ai.fast-agent"]` includes
+`dispatch_status: "rejected"`, `reason` and the original `provider_call_id`.
+There is no execution `start_time`, dispatch or receipt. The action's `output`
+is the rejection shown to the model. Consolidation can derive an `end_time`
+from that output; it does not mean the tool ran.
+
+The standalone `action.rejected` record describes the same rejection. Its
+`call_id` is the provider ID, which can repeat across turns. Join on the
+trajectory and `action_id` when present, not on `call_id` alone. Older
+recordings may only have the standalone record.
+
+By default, both files include rejection messages and returned error output
+for native and nested calls. This can include credentials, paths and
+tracebacks. To omit this output while retaining the error status, code and
+a `modified_fields.output` omission marker:
 
 ```bash
 fast-agent go --atif2 run.atif.jsonl --atif2-exclude-tool-errors
@@ -406,7 +421,7 @@ describe, under `extensions["ai.fast-agent"]`:
 | Session and trajectory | `provider_usage_complete`, `token_totals` for incomplete accounting |
 | Agent step | `usage_status`, `input_images`, `in_progress`, `receipt` (stream snapshot), `stop_reason`, `phase`, `empty_response`, `error_content_omitted`, `order_inferred`, `stream_events_received`, `timeout_seconds`, `request_duration_ms` |
 | Step metrics | `timing_scope`, `time_to_response_ms` (first non-reasoning activity), `usage_schema`, `upstream_provider`, `requested_service_tier`, `service_tier`, `tool_use_prompt_tokens`, `observed_cost_usd_lower_bound`, `excluded_subsets` (inconsistent cache or reasoning counts) |
-| Action | `provider_call_id` links the native, unique action ID to the original call |
+| Action | `provider_call_id` links the native, unique action ID to the original call; `dispatch_status` and `reason` identify pre-dispatch rejections |
 | Step compaction | `strategy`, `template_messages`, `compacted_messages`, `retained_prompt_index`, `retained_prompt_messages`, `tail_messages`, `tokens_after_estimate` |
 
 Standalone records have `type: "extension"` and

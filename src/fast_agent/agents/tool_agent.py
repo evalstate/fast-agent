@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     from fast_agent.mcp.definition_tags import PreparedToolTagContext
     from fast_agent.mcp.tool_execution_handler import ToolExecutionHandler
     from fast_agent.tools.execution_environment import EnvironmentTemporaryArtifacts
+    from fast_agent.trace.mapping import RejectionReason
 
 logger = get_logger(__name__)
 
@@ -757,12 +758,6 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
             else " No tools are currently available."
         )
         for unavailable_call in plan.unavailable_calls:
-            trace.note(
-                "action.rejected",
-                call_id=unavailable_call.correlation_id,
-                name=unavailable_call.name,
-                reason="unavailable",
-            )
             error_message = f"Tool '{unavailable_call.name}' is not available.{available_summary}"
             hint = self._unavailable_tool_hint(unavailable_call.name)
             if hint:
@@ -770,6 +765,8 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
             logger.warning(error_message)
             self._record_tool_error_result(
                 correlation_id=unavailable_call.correlation_id,
+                name=unavailable_call.name,
+                reason="unavailable",
                 error_message=error_message,
                 tool_results=tool_results,
                 tool_call_id=unavailable_call.correlation_id if should_parallel else None,
@@ -790,16 +787,13 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
         denials = await self._review_tool_calls(request, planned_calls)
         if not denials:
             return planned_calls
-        names = {call.correlation_id: call.name for call in planned_calls}
+        # Reviewers see resolved names; the rejection identifies the original request.
+        tool_calls = request.tool_calls or {}
         for correlation_id, message in denials.items():
-            trace.note(
-                "action.rejected",
-                call_id=correlation_id,
-                name=names[correlation_id],
-                reason="review",
-            )
             self._record_tool_error_result(
                 correlation_id=correlation_id,
+                name=tool_calls[correlation_id].params.name,
+                reason="review",
                 error_message=message,
                 tool_results=tool_results,
                 tool_call_id=correlation_id if should_parallel else None,
@@ -1195,6 +1189,8 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
         self,
         *,
         correlation_id: str,
+        name: str,
+        reason: RejectionReason,
         error_message: str,
         tool_results: dict[str, CallToolResult],
         tool_call_id: str | None = None,
@@ -1204,6 +1200,7 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
             is_error=True,
         )
         tool_results[correlation_id] = error_result
+        trace.reject_action(correlation_id, name, error_result, reason=reason)
         self.display.show_tool_result(
             name=self.name,
             result=error_result,

@@ -11,7 +11,7 @@ import base64
 import hashlib
 import math
 import re
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from mcp_types import (
     AudioContent,
@@ -200,6 +200,27 @@ def action_result(result: CallToolResult, *, exclude_tool_errors: bool = False) 
     patch["output"] = output
     if omitted:
         patch["modified_fields"] = _omissions("output", omitted)
+    return patch
+
+
+type RejectionReason = Literal["unavailable", "review"]
+
+
+def action_rejection(
+    call_id: str,
+    reason: RejectionReason,
+    result: CallToolResult,
+    *,
+    exclude_tool_errors: bool,
+) -> dict[str, Any]:
+    """Project the model-facing rejection without rewriting the requested name or arguments."""
+    patch = action_result(result, exclude_tool_errors=exclude_tool_errors)
+    patch["error"] = {
+        "code": "tool_unavailable" if reason == "unavailable" else "tool_review_denied"
+    }
+    patch["extensions"] = _extensions(
+        provider_call_id=call_id, dispatch_status="rejected", reason=reason
+    )
     return patch
 
 

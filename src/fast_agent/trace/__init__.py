@@ -20,6 +20,7 @@ from fast_agent.trace.runtime import (
     observation,
     observation_snapshot,
     outcome,
+    reject_action,
     timestamp,
     worker_output,
 )
@@ -44,6 +45,7 @@ __all__ = [
     "observation",
     "observation_snapshot",
     "outcome",
+    "reject_action",
     "timestamp",
     "worker_output",
 ]

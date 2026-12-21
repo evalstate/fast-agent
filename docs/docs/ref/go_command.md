@@ -64,7 +64,7 @@ Structured output still writes only JSON to stdout. See
 - `--trajectory-output <path>`: Write a self-contained ATIF v1.8 JSON trajectory for a one-shot run
 - `--trajectory-format atif`: Select the direct trajectory format (currently ATIF)
 - `--atif2-output`, `--atif2 <path.atif.jsonl>`: Capture a native ATIF v2 event journal and consolidated trajectory. Both paths must be new.
-- `--atif2-exclude-tool-errors`: With `--atif2`, omit failed tools' returned output from both files, keeping the error status and code. By default, both files include [returned error output](../guides/atif.md#diagnose-a-failed-tool), which can contain sensitive diagnostics.
+- `--atif2-exclude-tool-errors`: With `--atif2`, omit pre-dispatch rejection messages and failed tools' returned output from both files, keeping the error status and code. By default, both files include [returned error output](../guides/atif.md#diagnose-a-failed-tool), which can contain sensitive diagnostics.
 
 For Harbor-style one-shot execution, keep the Fast-Agent result artifact and
 the interoperability trajectory separate:
