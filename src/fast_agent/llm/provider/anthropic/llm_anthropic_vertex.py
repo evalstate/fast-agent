@@ -19,8 +19,6 @@ from fast_agent.llm.provider_types import Provider
 if TYPE_CHECKING:
     from anthropic.types.beta import BetaMessage
 
-    from fast_agent.llm.request_params import RequestParams
-
 
 class AnthropicVertexLLM(AnthropicLLM):
     @classmethod
@@ -38,9 +36,6 @@ class AnthropicVertexLLM(AnthropicLLM):
 
     def _provider_api_key(self) -> str:
         return ""
-
-    def _initialize_default_params(self, kwargs: dict) -> RequestParams:
-        return self._initialize_default_params_with_model_fallback(kwargs, "claude-sonnet-5-5")
 
     def _vertex_auth(self) -> tuple[str, object]:
         adc = detect_google_adc()
@@ -109,6 +104,8 @@ class AnthropicVertexLLM(AnthropicLLM):
     def _eager_tool_input_streaming(self, model: str) -> bool:
         # Older Vertex deployments reject the per-tool field.
         return model in {
+            "claude-sonnet-5-6",
+            "claude-opus-5-6",
             "claude-sonnet-5-5",
             "claude-opus-5-5",
             "claude-haiku-5-5",

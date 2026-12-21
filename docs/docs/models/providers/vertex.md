@@ -100,8 +100,8 @@ the prefix, `sonnet` and the other Claude aliases use the direct Anthropic API.
 
 | Model | Vertex alias | Publisher model ID |
 | --- | --- | --- |
-| Sonnet 5.5 | `anthropic-vertex.sonnet` | `claude-sonnet-5-5` |
-| Opus 5.5 | `anthropic-vertex.opus` | `claude-opus-5-5` |
+| Sonnet 5.6 | `anthropic-vertex.sonnet` | `claude-sonnet-5-6` |
+| Opus 5.6 | `anthropic-vertex.opus` | `claude-opus-5-6` |
 | Haiku 5.5 | `anthropic-vertex.haiku` | `claude-haiku-5-5` |
 | Fable 5.2 | `anthropic-vertex.fable` | `claude-fable-5-2` |
 
@@ -110,11 +110,19 @@ fast-agent check models anthropic-vertex
 fast-agent go --model anthropic-vertex.sonnet --message "Say hello."
 ```
 
-These models support `global` (the default), `us` and `eu`. The catalog is not
-a list of entitlements. fast-agent won't switch models or locations if a request
-fails. To pin a version, use `anthropic-vertex.sonnet55`, for example. Older IDs
-such as `anthropic-vertex.claude-sonnet-4-6` still work where available.
+These models support `global` (the default), `us` and `eu` for online requests.
+Sonnet and Opus 5.6 don't support single-region online endpoints. The catalog is
+not a list of entitlements. fast-agent won't switch models or locations if a
+request fails. To pin version 5.6, use `anthropic-vertex.sonnet56` or
+`anthropic-vertex.opus56`. To stay on 5.5, use `anthropic-vertex.sonnet55` or
+`anthropic-vertex.opus55`. Older IDs such as `anthropic-vertex.claude-sonnet-4-6`
+still work where available.
 `anthropic-vertex.haiku45` selects `claude-haiku-4-5@20251001`.
+
+[Opus 5.6 requires 30-day data retention](https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/google-managed#data-retention)
+unless your project qualifies to use it with zero data retention. Before
+upgrading from Opus 5.5, check your project's eligibility; use
+`anthropic-vertex.opus55` if the new requirement doesn't fit your project.
 
 ### Optional Claude features
 
@@ -126,8 +134,8 @@ organization policy `constraints/vertexai.allowedPartnerModelFeatures`:
   filtering and web fetch aren't available on this route.
 - [Structured outputs](https://docs.cloud.google.com/gemini/platform/models/partner-models/claude/structured-outputs):
   native JSON schema requires `structured_outputs`. For structured requests,
-  `auto` uses native JSON on Sonnet and Opus 5.5 and Fable 5.1/5.2 because they
-  reject forced tool calls. On models that allow forced tools, `auto` uses a
+  `auto` uses native JSON on Sonnet and Opus 5.5/5.6 and Fable 5.1/5.2 because
+  they reject forced tool calls. On models that allow forced tools, `auto` uses a
   non-strict tool instead. To opt into native JSON on Haiku 5.5, use
   `anthropic-vertex.haiku?structured=json`.
 

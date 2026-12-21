@@ -232,7 +232,7 @@ def test_explicit_anthropic_vertex_provider_preserves_model_name(model_name: str
 @pytest.mark.parametrize(
     ("alias", "wire_id"),
     [
-        ("sonnet", "claude-sonnet-5-5"),
+        ("sonnet", "claude-sonnet-5-6"),
         ("opus55", "claude-opus-5-5"),
         ("haiku55", "claude-haiku-5-5"),
         ("fable52", "claude-fable-5-2"),
@@ -648,7 +648,7 @@ def test_model_query_web_tool_flags():
 def test_model_query_web_tool_flags_boolean_aliases():
     config = ModelFactory.parse_model_string("sonnet?web_search=yes&web_fetch=disable")
     assert config.provider == Provider.ANTHROPIC
-    assert config.model_name == "claude-sonnet-5-5"
+    assert config.model_name == "claude-sonnet-5-6"
     assert config.web_search is True
     assert config.web_fetch is False
 
@@ -1095,7 +1095,7 @@ def test_opus_alias_resolves_to_current_catalog_model():
 def test_claude_alias_resolves_to_current_sonnet():
     config = ModelFactory.parse_model_string("claude")
     assert config.provider == Provider.ANTHROPIC
-    assert config.model_name == "claude-sonnet-5-5"
+    assert config.model_name == "claude-sonnet-5-6"
 
 
 @pytest.mark.parametrize("alias", ["gemini38", "gemini38flash", "gemini3.8flash"])
@@ -1942,7 +1942,8 @@ def test_grok_47_fast_selection(selection: str) -> None:
 @pytest.mark.parametrize(
     ("alias", "wire_model", "provider"),
     [
-        ("opus", "claude-opus-5-5", Provider.ANTHROPIC),
+        ("opus", "claude-opus-5-6", Provider.ANTHROPIC),
+        ("opus56", "claude-opus-5-6", Provider.ANTHROPIC),
         ("opus55", "claude-opus-5-5", Provider.ANTHROPIC),
         ("opus5", "claude-opus-5", Provider.ANTHROPIC),
         ("copilot.opus", "claude-opus-5.5", Provider.COPILOT),
@@ -1970,11 +1971,13 @@ def test_builtin_aliases_resolve_to_catalog_models() -> None:
 @pytest.mark.parametrize(
     ("alias", "wire_model", "provider"),
     [
-        ("sonnet", "claude-sonnet-5-5", Provider.ANTHROPIC),
-        ("claude", "claude-sonnet-5-5", Provider.ANTHROPIC),
+        ("sonnet", "claude-sonnet-5-6", Provider.ANTHROPIC),
+        ("claude", "claude-sonnet-5-6", Provider.ANTHROPIC),
+        ("sonnet56", "claude-sonnet-5-6", Provider.ANTHROPIC),
         ("sonnet55", "claude-sonnet-5-5", Provider.ANTHROPIC),
         ("sonnet5", "claude-sonnet-5", Provider.ANTHROPIC),
-        ("copilot.sonnet", "claude-sonnet-5.5", Provider.COPILOT),
+        ("copilot.sonnet", "claude-sonnet-5.6", Provider.COPILOT),
+        ("copilot.sonnet56", "claude-sonnet-5.6", Provider.COPILOT),
         ("copilot.sonnet55", "claude-sonnet-5.5", Provider.COPILOT),
     ],
 )

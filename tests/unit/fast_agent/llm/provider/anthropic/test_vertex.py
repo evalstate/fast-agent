@@ -286,6 +286,8 @@ def test_vertex_validation_requires_project_even_with_anthropic_key(monkeypatch)
 @pytest.mark.parametrize(
     ("model", "override", "native"),
     [
+        ("claude-sonnet-5-6", None, True),
+        ("claude-opus-5-6", None, True),
         ("claude-sonnet-5-5", None, True),
         ("claude-opus-5-5", None, True),
         ("claude-fable-5-2", None, True),
@@ -315,14 +317,20 @@ async def test_vertex_structured_output_uses_legal_wire_format(
 
 
 @pytest.mark.asyncio
-async def test_current_vertex_tools_use_per_tool_streaming(monkeypatch) -> None:
-    llm = AnthropicVertexLLM(context=Context(config=Settings()))
+@pytest.mark.parametrize(
+    ("model", "wire_model"),
+    [(None, "claude-sonnet-5-6"), ("claude-opus-5-6", "claude-opus-5-6")],
+)
+async def test_current_vertex_tools_use_per_tool_streaming(
+    monkeypatch: pytest.MonkeyPatch, model: str | None, wire_model: str
+) -> None:
+    llm = AnthropicVertexLLM(context=Context(config=Settings()), model=model)
     monkeypatch.setattr(llm, "_initialize_anthropic_client", object)
     request = await llm._build_anthropic_wire_request(
         {"role": "user", "content": "Say hi."},
         tools=[Tool(name="demo", input_schema={"type": "object"})],
     )
-    assert request.model == "claude-sonnet-5-5"
+    assert request.model == wire_model
     assert request.arguments["tools"][0]["eager_input_streaming"] is True
     assert "fine-grained-tool-streaming-2025-05-14" not in request.arguments.get("betas", [])
 

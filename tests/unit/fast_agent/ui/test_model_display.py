@@ -52,7 +52,7 @@ def _make_llm(model: str):
     ("model", "expected"),
     [
         ("codexplan?reasoning=high", "gpt-6.3-astra"),
-        ("sonnet", "claude-sonnet-5-5"),
+        ("sonnet", "claude-sonnet-5-6"),
         ("glm", "GLM-5.3"),
         ("glm53flash", "GLM-5.3-Flash"),
         ("hf.moonshotai/Kimi-K2-Instruct-0905:groq", "Kimi-K2-Instruct-0905"),

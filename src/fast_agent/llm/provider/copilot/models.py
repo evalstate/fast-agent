@@ -27,7 +27,7 @@ class CopilotModelSpec:
 def _messages_model(
     model_id: str, named_tool_choice: bool, *, threshold_compaction: bool = True
 ) -> CopilotModelSpec:
-    """Messages-route contract, with threshold compaction except for legacy Haiku."""
+    """Messages-route contract with opt-out for unverified threshold compaction."""
     return CopilotModelSpec(
         model_id,
         "messages",
@@ -72,6 +72,8 @@ def _gemini_model(model_id: str) -> CopilotModelSpec:
 COPILOT_PICKER_MODELS: Final = (
     _messages_model("claude-fable-5.2", False),
     _messages_model("claude-opus-5.5", False),
+    # Copilot /models confirms Messages; threshold compaction is not advertised.
+    _messages_model("claude-sonnet-5.6", False, threshold_compaction=False),
     _messages_model("claude-sonnet-5.5", False),
     _messages_model("claude-haiku-5.5", True),
     # Copilot Responses: web search and checkpoint replay verified 2026-12-12.

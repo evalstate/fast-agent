@@ -1,6 +1,6 @@
 {
   "schema": "fast-agent.pricing/v1",
-  "catalog_version": "2026-12-19.1",
+  "catalog_version": "2026-12-21.1",
   "currency": "USD",
   "unit": "usd_per_million_tokens",
   "rules": [
@@ -2848,6 +2848,59 @@
       }
     },
     {
+      "id": "claude-opus-5-6-standard",
+      "match": {
+        "model": {
+          "values": [
+            "claude-opus-5-6"
+          ],
+          "strip_prefixes": [
+            "anthropic."
+          ]
+        },
+        "providers": [
+          "anthropic"
+        ],
+        "service_tiers": [
+          "standard",
+          "priority"
+        ]
+      },
+      "rates": {
+        "input": "4.00",
+        "cache_read": "0.20",
+        "cache_write": "5.00",
+        "cache_write_1h": "8.00",
+        "output": "20.00"
+      }
+    },
+    {
+      "id": "claude-opus-5-6-batch",
+      "match": {
+        "model": {
+          "values": [
+            "claude-opus-5-6"
+          ],
+          "strip_prefixes": [
+            "anthropic."
+          ]
+        },
+        "providers": [
+          "anthropic"
+        ],
+        "service_tiers": [
+          "batch"
+        ]
+      },
+      "rates": {
+        "input": "2.00",
+        "cache_read": "0.10",
+        "cache_write": "2.50",
+        "cache_write_1h": "4.00",
+        "output": "10.00"
+      }
+    },
+    {
       "id": "claude-opus-5-5-standard",
       "match": {
         "model": {
@@ -2960,6 +3013,61 @@
         "cache_write": "12.50",
         "cache_write_1h": "20.00",
         "output": "50.00"
+      }
+    },
+    {
+      "id": "claude-sonnet-5-6-standard",
+      "match": {
+        "model": {
+          "values": [
+            "claude-sonnet-5-6",
+            "claude-sonnet-5.6"
+          ],
+          "strip_prefixes": [
+            "anthropic."
+          ]
+        },
+        "providers": [
+          "anthropic",
+          "copilot"
+        ],
+        "service_tiers": [
+          "standard",
+          "priority"
+        ]
+      },
+      "rates": {
+        "input": "2.00",
+        "cache_read": "0.10",
+        "cache_write": "2.50",
+        "cache_write_1h": "4.00",
+        "output": "10.00"
+      }
+    },
+    {
+      "id": "claude-sonnet-5-6-batch",
+      "match": {
+        "model": {
+          "values": [
+            "claude-sonnet-5-6"
+          ],
+          "strip_prefixes": [
+            "anthropic."
+          ]
+        },
+        "providers": [
+          "anthropic"
+        ],
+        "service_tiers": [
+          "batch"
+        ]
+      },
+      "rates": {
+        "input": "1.00",
+        "cache_read": "0.05",
+        "cache_write": "1.25",
+        "cache_write_1h": "2.00",
+        "output": "5.00"
       }
     },
     {

@@ -88,8 +88,8 @@ async def test_anthropic_vertex_picker_guides_without_checking_model_access(
         row = sheet.controller.selected_row()
         assert row is not None and row.provider_key == "anthropic-vertex"
         assert row.option.preset_token == "anthropic-vertex.sonnet"
-        assert "Claude Sonnet 5.5 · Vertex" in row.option.label
-        assert sheet.controller.selection_spec(row) == "anthropic-vertex.claude-sonnet-5-5"
+        assert "Claude Sonnet 5.6 · Vertex" in row.option.label
+        assert sheet.controller.selection_spec(row) == "anthropic-vertex.claude-sonnet-5-6"
 
         sheet.handle(KeyEvent("f2"))
         frame = sheet.frame()
@@ -132,6 +132,6 @@ async def test_anthropic_vertex_picker_guides_without_checking_model_access(
             copilot_preflight_fn=no_copilot,
             insert=scenario == "insert",
         )
-        == "anthropic-vertex.claude-sonnet-5-5"
+        == "anthropic-vertex.claude-sonnet-5-6"
     )
     assert probes == int(ready)

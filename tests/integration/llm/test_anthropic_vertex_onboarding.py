@@ -87,23 +87,28 @@ def _response_stream(model: str) -> str:
 
 
 @pytest.mark.parametrize(
-    ("alias", "wire_model"),
+    ("alias", "wire_model", "location", "host"),
     [
-        ("sonnet", "claude-sonnet-5-5"),
-        ("opus", "claude-opus-5-5"),
-        ("haiku", "claude-haiku-5-5"),
-        ("fable", "claude-fable-5-2"),
-        ("sonnet?web_search=on", "claude-sonnet-5-5"),
+        ("sonnet", "claude-sonnet-5-6", "global", "aiplatform.googleapis.com"),
+        ("opus", "claude-opus-5-6", "global", "aiplatform.googleapis.com"),
+        ("sonnet55", "claude-sonnet-5-5", "global", "aiplatform.googleapis.com"),
+        ("opus55", "claude-opus-5-5", "global", "aiplatform.googleapis.com"),
+        ("haiku", "claude-haiku-5-5", "global", "aiplatform.googleapis.com"),
+        ("fable", "claude-fable-5-2", "global", "aiplatform.googleapis.com"),
+        ("sonnet?web_search=on", "claude-sonnet-5-6", "eu", "aiplatform.eu.rep.googleapis.com"),
+        ("opus56", "claude-opus-5-6", "us", "aiplatform.us.rep.googleapis.com"),
     ],
 )
 async def test_claude_vertex_aliases_stream_using_adc(
-    monkeypatch: pytest.MonkeyPatch, alias: str, wire_model: str
+    monkeypatch: pytest.MonkeyPatch, alias: str, wire_model: str, location: str, host: str
 ) -> None:
     # Discard any bus left by earlier tests before clearing the logging configuration.
     # Its listener tasks may belong to a loop that the CLI cannot await.
     AsyncEventBus.reset()
     await LoggingConfig.shutdown()
 
+    if location != "global":
+        monkeypatch.setenv("ANTHROPIC_VERTEX_LOCATION", location)
     monkeypatch.setattr(
         google.auth,
         "default",
@@ -144,9 +149,9 @@ async def test_claude_vertex_aliases_stream_using_adc(
     assert result.stdout.strip() == REPLY
     (request,) = requests
     assert request.method == "POST"
-    assert request.url.host == "aiplatform.googleapis.com"
+    assert request.url.host == host
     assert request.url.path == (
-        "/v1/projects/offline-project/locations/global/publishers/anthropic/models/"
+        f"/v1/projects/offline-project/locations/{location}/publishers/anthropic/models/"
         f"{wire_model}:streamRawPredict"
     )
     assert request.headers["authorization"] == "Bearer offline-adc-token"

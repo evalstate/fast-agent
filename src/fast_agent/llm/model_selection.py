@@ -119,8 +119,8 @@ class ModelSelectionCatalog:
             _builtin_entry("haiku45", fast=True),
         ),
         Provider.ANTHROPIC_VERTEX: (
-            _builtin_entry("anthropic-vertex.sonnet", display_label="Claude Sonnet 5.5 · Vertex"),
-            _builtin_entry("anthropic-vertex.opus", display_label="Claude Opus 5.5 · Vertex"),
+            _builtin_entry("anthropic-vertex.sonnet", display_label="Claude Sonnet 5.6 · Vertex"),
+            _builtin_entry("anthropic-vertex.opus", display_label="Claude Opus 5.6 · Vertex"),
             _builtin_entry(
                 "anthropic-vertex.haiku",
                 display_label="Claude Haiku 5.5 · Vertex",

@@ -65,6 +65,7 @@ from fast_agent.constants import (
     ANTHROPIC_CONTAINER_CHANNEL,
     ANTHROPIC_SERVER_TOOLS_CHANNEL,
     ANTHROPIC_THINKING_BLOCKS,
+    FAST_AGENT_ERROR_CHANNEL,
     FAST_AGENT_PROVIDER_CHECKPOINT,
     FAST_AGENT_SAFETY_DETAILS,
     REASONING,
@@ -81,6 +82,7 @@ from fast_agent.llm.fastagent_llm import (
     FastAgentLLM,
     RequestParams,
 )
+from fast_agent.llm.model_aliases import BUILTIN_MODEL_ALIASES
 from fast_agent.llm.prompt_cache import PromptCacheWarmError
 from fast_agent.llm.provider.anthropic.cache_planner import AnthropicCachePlanner
 from fast_agent.llm.provider.anthropic.multipart_converter_anthropic import (
@@ -143,9 +145,17 @@ from fast_agent.utils.type_narrowing import is_str_object_dict
 if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
 
-DEFAULT_ANTHROPIC_MODEL = "sonnet"
+DEFAULT_ANTHROPIC_MODEL = BUILTIN_MODEL_ALIASES["sonnet"]
+_ADAPTIVE_ONLY_MODELS = {
+    "claude-opus-5-5",
+    "claude-opus-5.5",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+    "claude-sonnet-5.6",
+}
 STRUCTURED_OUTPUT_TOOL_NAME = "return_structured_output"
 STRUCTURED_OUTPUT_BETA = "structured-outputs-2025-11-13"
+_SCHEMA_ENFORCEMENT_FAILED = "schema_enforcement_failed"
 INTERLEAVED_THINKING_BETA = "interleaved-thinking-2025-05-14"
 TASK_BUDGETS_BETA = "task-budgets-2026-03-13"
 THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
@@ -1072,8 +1082,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         return self._normalize_model_name(model) not in {
             "claude-fable-5-1",
             "claude-fable-5-2",
-            "claude-opus-5-5",
-            "claude-opus-5.5",
+            *_ADAPTIVE_ONLY_MODELS,
             "claude-sonnet-5-5",
             "claude-sonnet-5.5",
         }
@@ -1933,6 +1942,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         # Track estimated output tokens by counting text chunks
         state = _AnthropicStreamState()
         message_started = False
+        snapshot: BetaMessage | None = None
 
         try:
             # Process the raw event stream to get token counts.
@@ -1960,6 +1970,10 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                         self._track_anthropic_usage(snapshot, model, observe=True)
                     self._handle_anthropic_message_delta(event, model)
 
+            # A failed strict call can intentionally have no content_block_stop.
+            # Don't retry it as a truncated stream or recover partial text.
+            if snapshot is not None and snapshot.stop_reason == _SCHEMA_ENFORCEMENT_FAILED:
+                return snapshot, [], []
             self._raise_for_incomplete_anthropic_tools(model, state)
             self._raise_for_incomplete_anthropic_thinking(model, state)
             message = await self._final_anthropic_stream_message(stream, model, state)
@@ -2170,7 +2184,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                     f"{model} does not support forced tool use; use auto or none, "
                     "and JSON mode for structured output."
                 )
-        if model in {"claude-opus-5-5", "claude-opus-5.5"}:
+        if model in _ADAPTIVE_ONLY_MODELS:
             extra_body = arguments.get("extra_body") or {}
             thinking = extra_body.get("thinking", arguments.get("thinking"))
             if thinking is not None and (
@@ -2178,7 +2192,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                 or thinking.get("type") != "adaptive"
                 or "budget_tokens" in thinking
             ):
-                raise ValueError("Opus 5.5 requires always-on adaptive thinking.")
+                raise ValueError(f"{model} requires always-on adaptive thinking.")
         if model in {"claude-sonnet-5-5", "claude-sonnet-5.5"}:
             extra_body = arguments.get("extra_body") or {}
             thinking = extra_body.get("thinking", arguments.get("thinking"))
@@ -2209,12 +2223,11 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         extra_body_raw = arguments.get("extra_body")
         extra_body = dict(cast("Mapping[str, Any]", extra_body_raw or {}))
 
-        if self._normalize_model_name(str(arguments.get("model", ""))) in {
+        if model in {
             "claude-opus-4-7",
             "claude-opus-4-8",
             "claude-opus-5",
-            "claude-opus-5-5",
-            "claude-opus-5.5",
+            *_ADAPTIVE_ONLY_MODELS,
             "claude-fable-5",
             "claude-fable-5-1",
             "claude-fable-5-2",
@@ -2512,6 +2525,8 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         messages: list[BetaMessageParam],
     ) -> _AnthropicStopResult:
         match response.stop_reason:
+            case "schema_enforcement_failed":
+                return _AnthropicStopResult(LlmStopReason.ERROR)
             case "stop_sequence":
                 return _AnthropicStopResult(LlmStopReason.STOP_SEQUENCE)
             case "max_tokens" | "model_context_window_exceeded":
@@ -2817,6 +2832,23 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         structured_schema: dict[str, Any] | None = None,
         cache_diagnostics_enabled: bool = False,
     ) -> PromptMessageExtended:
+        if response.stop_reason == _SCHEMA_ENFORCEMENT_FAILED:
+            # Earlier tool calls can still be in the response. Discard everything before
+            # conversion, dispatch or history recording. Server tools may have already
+            # run, so leave retrying to the caller.
+            return PromptMessageExtended(
+                role="assistant",
+                content=[
+                    TextContent(type="text", text="Claude's output did not match the schema.")
+                ],
+                channels={
+                    FAST_AGENT_ERROR_CHANNEL: [
+                        TextContent(type="text", text=_SCHEMA_ENFORCEMENT_FAILED)
+                    ]
+                },
+                stop_reason=LlmStopReason.ERROR,
+            )
+
         response_as_message = self.convert_message_to_message_param(response)
         messages.append(response_as_message)
         response_content_blocks = self._anthropic_response_text_blocks(response, model)
@@ -2975,6 +3007,15 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         current_extended: PromptMessageExtended | None = None,
     ) -> _AnthropicWireRequest:
         """Assemble the request exactly as a completion sends it, cache plan included."""
+        if history:
+            # The local history can keep our error notice for display, but it must
+            # not be replayed as an Anthropic assistant message.
+            schema_failure = TextContent(type="text", text=_SCHEMA_ENFORCEMENT_FAILED)
+            history = [
+                msg
+                for msg in history
+                if schema_failure not in (msg.channels or {}).get(FAST_AGENT_ERROR_CHANNEL, ())
+            ]
         try:
             await self._prepare_anthropic_client(
                 self.default_request_params.model or DEFAULT_ANTHROPIC_MODEL
@@ -3206,10 +3247,16 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         if cache_diagnostics_enabled:
             self._cache_diagnostics_previous_message_id = response.id
 
-        logger.debug(
-            f"{model} response:",
-            data=response,
-        )
+        if response.stop_reason == _SCHEMA_ENFORCEMENT_FAILED:
+            logger.warning(
+                "Discarding Anthropic response after schema enforcement failed",
+                data={"model": model, "message_id": response.id},
+            )
+        else:
+            logger.debug(
+                f"{model} response:",
+                data=response,
+            )
 
         result = await self._finalize_anthropic_response(
             response=response,
