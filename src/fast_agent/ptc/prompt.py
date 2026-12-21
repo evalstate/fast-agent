@@ -8,21 +8,21 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from fast_agent.ptc.builtin_docs import MEDIA_FORMATS_META, SHELL_NAME_META, shell_dialect
 from fast_agent.ptc.output import SLICE_FILE_NOTE, PtcOutputGuidance, shell_output_note
 from fast_agent.utils.tool_names import POLL_PROCESS_TOOL_NAME, PROCESS_TOOL_NAME
 
 if TYPE_CHECKING:
     from fast_agent.ptc.catalog import PtcCatalog
-    from fast_agent.ptc.stubs import PtcFunction
 
 PTC_TOOL_NAME = "exec_sandbox"
 
 PTC_BATCHING_INSTRUCTION_TEMPLATE = (
-    "Batch independent searches, file reads, and other read-only calls in a single "
-    "`{tool}` invocation using `asyncio.gather`. Prefer this over separate invocations "
-    "or sequential awaits when no result depends on another. Inspect every result; use "
-    "`settle()` when each result must be collected despite individual failures. Keep dependent "
-    "steps, approvals, and potentially conflicting mutations sequential."
+    "Batch independent searches, file reads, and other read-only work in one `{tool}` "
+    "invocation. Use `asyncio.gather` for independent async calls, not synchronous file "
+    "reads. Inspect every result; use `settle()` when each result must be collected despite "
+    "individual failures. Keep dependent steps, approvals, and potentially conflicting "
+    "mutations sequential."
 )
 PTC_BATCHING_INSTRUCTION = PTC_BATCHING_INSTRUCTION_TEMPLATE.format(tool=PTC_TOOL_NAME)
 
@@ -73,13 +73,14 @@ _INSTRUCTIONS = """\
 Run a Python script in a sandbox: a restricted Python 3.14 interpreter (Monty), separate from \
 the machine's Python. Use `print()` or the final expression for text output \
 (capped at about {output_limit}; longer output loses its middle): compute counts, sorts, \
-filters, and compact per-item summaries in code rather than printing raw dumps.
+filters, and compact per-item summaries in code rather than printing raw dumps.{final_call_note}
 {input_note}\
 - Sandbox Python: the only importable modules are annotationlib, asyncio, base64, binascii, bisect, \
 collections, colorsys, copy, csv, dataclasses, datetime, decimal, fnmatch, functools, hashlib, \
-itertools, json, keyword, math, os, os.path, pathlib, random, re, stat, statistics, sys, time, \
+itertools, json, keyword, math, os, os.path, pathlib, posixpath, random, re, stat, statistics, sys, time, \
 tomllib, typing and unicodedata. No other standard library (difflib, heapq, io, string, struct, \
-subprocess, ...), no packages, no environment variables. Unsupported syntax: `super()`, \
+subprocess, ...), no packages. Module APIs are partial. `os.environ` and `os.getenv()` see only allowlisted variables. \
+Unsupported syntax: `super()`, \
 subclassing built-ins (except `object`), `@staticmethod`/`@classmethod`/`@property`, `yield`, \
 `del`, `async with`/`async for`, `except*`.
 - Python string syntax only: use `'...'`, `"..."`, or `'''...'''`/`\"\"\"...\"\"\"`, never \
@@ -96,13 +97,14 @@ backticks (`` `...` ``); avoid nesting the same triple-quote delimiter inside a 
 {shell_output_note}\
 {io_note}\
 {shared_note}\
-- Function results: structured content as a dict, JSON text parsed, other text as a str. A \
-failing call raises RuntimeError{shell_exit_note}.
+- Use structured results directly. Text is `str` unless it parses as a JSON object or array. \
+Multiple unstructured blocks give a list, none give `None`. \
+Call failures raise `RuntimeError`{shell_exit_note}.
 {attach_media_note}\
 - If a function returns `{{"media_id": ...}}` handles for images, audio or binary resources, \
 include those handles in the final expression to see the media. Printing handles does not \
 attach them. A structured result with such blocks is `{{"structured_content": ..., "content": [...]}}`.
-- {store_note}{type_check_note}
+- {store_note}{type_check_note} Runtime errors do not undo earlier side effects.
 """
 
 _FUNCTIONS_BLOCK = """
@@ -111,10 +113,9 @@ Available functions:
 {stubs}```
 """
 _SEARCH_NOTE = (
-    "- Additional functions from connected tool sources are searchable on demand: run "
-    '`print(await search_tools(query="operation object"))` (or scope with `server="..."`) to '
-    "get full Python signatures, then call them in the next step or if you already know their "
-    "signature.\n"
+    "- Additional functions are searchable on demand: "
+    '`print(await search_tools(query="operation object"))` to inspect signatures, then call '
+    "them in the next run. If you know the signature, call it in code without searching.\n"
 )
 SEARCH_EXAMPLE_CALL = 'await search_tools(query="...")'
 _FREEFORM_INPUT_NOTE = (
@@ -125,16 +126,15 @@ _FREEFORM_INPUT_NOTE = (
 # by emitting a direct tool call, so the wording must not blur the two.
 _FUNCTIONS_NOTE = (
     "- The functions below are defined in the sandbox{only_code}. Call them as "
-    '`r = await name(arg="value")` (async, keyword arguments only, no import). `= ...` marks an '
-    "optional parameter; pass `None` only where the type allows it. Where other instructions "
+    '`r = await name(arg="value")` (no import). After `*`, use keyword arguments only. '
+    "In signatures `= ...` means optional; in examples replace `...` with a value. "
+    "Pass `None` only where the type allows it. Where other instructions "
     "{mapping}\n"
 )
 _TOOL_MAPPING = (
     'say to use a tool of the same name (e.g. "use the `{tool}` tool"), call `{call}` here.'
 )
-# With only search_tools upfront, every tool other instructions name is a deferred function.
-_SEARCH_MAPPING = "say to use a tool, call the function of the same name here."
-_SEARCH_IO = "find them with `search_tools`"
+_FUNCTION_MAPPING = "name a tool exposed here, call its corresponding Python function."
 _SHELL_BATCH_NOTE = (
     "- Run independent shell commands as separate gathered `{function}` calls rather than "
     "chained with `;` or `&&`, so each keeps its own stdout, stderr and exit_code: "
@@ -147,54 +147,42 @@ _SHELL_EXIT_NOTE = (
 # Running the machine's Python from a file avoids a heredoc inside a string inside a shell call.
 _SHELL_PYTHON_NOTE = (
     "- For other modules, packages or heavy computation, use the machine's Python: write the "
-    "script to a file, then run it with `{call_python}` (install `python3` if it is missing).\n"
+    "script to a file, then run it with `{call_python}` or the project's Python command.\n"
 )
 _DIRECT_SHELL_PYTHON_NOTE = (
     "- For other modules, packages or heavy computation, run a script with the machine's "
-    "`python3` using the `{tool}` tool (install `python3` if it is missing).\n"
+    "`python3` or the project's Python command using the `{tool}` tool.\n"
 )
 _SHARED_NOTE = (
     "- {functions} can also be called directly as tools: directly for a one-off step, "
     "especially with quotes, heredocs or source code; from code for several steps or to "
     "process results.\n"
 )
-_IO_NOTE = (
-    "- The functions are your only access to files, commands and the network, {how}; "
-    "`open()`, `os`, `pathlib` and `subprocess` cannot reach them here.\n"
-)
+_IO_NOTE = "- Sandbox Python has no direct access to files, commands or the network.{how}\n"
 _FILES_NOTE = (
-    "- Files are the machine's real files: `open()`, `pathlib.Path` and the `os` file functions "
-    "(`os.listdir`, `os.walk`, `os.path.exists`, `os.makedirs`, ...) read and write them, "
-    "relative to the working directory.{slice_note}{commands}\n"
+    "- Files are the machine's real files, relative to the working directory. "
+    "Use `open()`, `pathlib.Path` and `os` for {access}.{slice_note}{commands}\n"
 )
 _READ_LIMITS_NOTE = (
     "- A read loads the whole file (at most {binary} binary or {text} text), even for `read(n)` "
     "or `seek()`.{advice}\n"
 )
-_READ_LIMITS_ADVICE = (
-    " For larger or binary files, use commands such as `head -c` or `xxd` via `{shell}`."
-)
-_COMMANDS_NOTE = " Commands and the network go through the functions, {how}."
-_TYPE_CHECK_NOTE = " Code is type-checked against these signatures first; on errors nothing runs."
+_READ_LIMITS_ADVICE = " For larger or binary files, use {commands} via `{shell}`."
+_COMMANDS_NOTE = " Use functions for commands and network access."
+_TYPE_CHECK_NOTE = " Type-check failures prevent execution."
 # Each run gets a fresh sandbox; the store is the only state that carries between runs.
 _STORE_NOTE = (
-    "Each run starts in a fresh sandbox: variables, functions and imports do not carry over. "
-    'Keep values later runs need with `await store("rows", rows)` and get them back with '
-    '`rows = await load("rows")`; `await stored()` lists what is kept.'
+    "Each run starts in a fresh sandbox; variables, functions and imports do not carry over. "
+    'Use `await store("rows", rows)` then `rows = await load("rows")` in a later run. '
+    "`await stored()` lists saved keys and sizes."
 )
-
-
-def _example_function(catalog: PtcCatalog) -> PtcFunction | None:
-    """The function the code tool's description uses in examples: never a deferred one."""
-    return catalog.shell_function or next(iter(catalog.upfront), None)
 
 
 def _functions_note(catalog: PtcCatalog) -> str:
-    example = _example_function(catalog)
-    if example is not None:
-        mapping = _TOOL_MAPPING.format(tool=example.tool_name, call=example.example_call())
-    elif catalog.search_active:
-        mapping = _SEARCH_MAPPING
+    if shell := catalog.shell_function:
+        mapping = _TOOL_MAPPING.format(tool=shell.tool_name, call=shell.example_call())
+    elif catalog.upfront or catalog.search_active:
+        mapping = _FUNCTION_MAPPING
     else:
         return ""
     return _FUNCTIONS_NOTE.format(
@@ -233,36 +221,69 @@ def _shell_output_note(
     )
 
 
+def _shell_dialect(catalog: PtcCatalog) -> str | None:
+    if shell := catalog.shell_function:
+        name = (catalog.tools[shell.tool_name].meta or {}).get(SHELL_NAME_META)
+        return shell_dialect(name) if isinstance(name, str) else None
+    return None
+
+
+def python_example(catalog: PtcCatalog) -> str:
+    shell = catalog.shell_function
+    assert shell is not None
+    python = "python" if _shell_dialect(catalog) in {"pwsh", "powershell", "cmd"} else "python3"
+    return f'await {shell.python_name}(command="{python} script.py")'
+
+
 def _shell_python_note(catalog: PtcCatalog, *, direct_shell_tool: str | None) -> str:
     if catalog.shell_function is not None:
-        return _SHELL_PYTHON_NOTE.format(
-            call_python=f'await {catalog.shell_function.python_name}(command="python3 script.py")'
-        )
+        return _SHELL_PYTHON_NOTE.format(call_python=python_example(catalog))
     if direct_shell_tool is not None:
         return _DIRECT_SHELL_PYTHON_NOTE.format(tool=direct_shell_tool)
     return ""
 
 
 def _io_note(catalog: PtcCatalog, *, file_read: bool, file_write: bool) -> str:
-    example = _example_function(catalog)
-    how = f"e.g. `r = {example.example_call()}`" if example else None
-    if how is None and catalog.search_active:
-        how = _SEARCH_IO
-    if file_read or file_write:
-        from fast_agent.ptc.files import MAX_BINARY_READ_BYTES, MAX_TEXT_READ_BYTES, format_size
+    shell = catalog.shell_function
+    if not (file_read or file_write):
+        if shell:
+            how = f" Use functions instead, e.g. `r = {shell.example_call()}`."
+        elif catalog.search_active:
+            how = " Find available functions with `search_tools`."
+        elif catalog.upfront:
+            how = " Use the available functions instead."
+        else:
+            how = ""
+        return _IO_NOTE.format(how=how)
 
-        files_note = _FILES_NOTE.format(
-            slice_note=SLICE_FILE_NOTE if file_read else "",
-            commands=_COMMANDS_NOTE.format(how=how) if how else "",
-        )
-        return files_note + _READ_LIMITS_NOTE.format(
-            binary=format_size(MAX_BINARY_READ_BYTES),
-            text=format_size(MAX_TEXT_READ_BYTES),
-            advice=_READ_LIMITS_ADVICE.format(shell=catalog.shell_function.python_name)
-            if catalog.shell_function
-            else "",
-        )
-    return _IO_NOTE.format(how=how) if how else ""
+    if file_read and file_write:
+        access = "reading and writing (`os.listdir`, `os.walk`, `os.path.exists`, `os.makedirs`)"
+    else:
+        access = "reading only" if file_read else "writing only"
+    note = _FILES_NOTE.format(
+        access=access,
+        slice_note=SLICE_FILE_NOTE if file_read else "",
+        commands=_COMMANDS_NOTE if shell else "",
+    )
+    if not file_read:
+        return note
+
+    from fast_agent.ptc.files import MAX_BINARY_READ_BYTES, MAX_TEXT_READ_BYTES, format_size
+
+    match _shell_dialect(catalog):
+        case "pwsh" | "powershell":
+            commands = "`Get-Content -TotalCount` or `Format-Hex`"
+        case "cmd":
+            commands = "a Python script"
+        case _:
+            commands = "commands such as `head -c` or `xxd`"
+    return note + _READ_LIMITS_NOTE.format(
+        binary=format_size(MAX_BINARY_READ_BYTES),
+        text=format_size(MAX_TEXT_READ_BYTES),
+        advice=_READ_LIMITS_ADVICE.format(shell=shell.python_name, commands=commands)
+        if shell
+        else "",
+    )
 
 
 def render_instructions(
@@ -273,6 +294,7 @@ def render_instructions(
     file_read: bool,
     file_write: bool,
     freeform: bool,
+    canonical: bool,
     direct_shell_tool: str | None,
     type_check: bool,
 ) -> str:
@@ -282,11 +304,18 @@ def render_instructions(
     shell = catalog.shell_function
     attach = catalog.attach_media_function
     return _INSTRUCTIONS.format(
+        final_call_note=(
+            " Assign the final call's result to a variable to suppress its output."
+            if canonical
+            else ""
+        ),
         attach_media_note=(
             f"- Inside `{PTC_TOOL_NAME}`, `await {attach}(source=...)` automatically stages media "
             "for your next turn. It returns a receipt, not a media handle. No need to print or "
             "return it.\n"
             if attach in upfront_names
+            and MEDIA_FORMATS_META
+            not in (catalog.tools[catalog.functions[attach].tool_name].meta or {})
             else ""
         ),
         output_limit=f"{max(1, round(result_byte_limit / 1000))} KB",

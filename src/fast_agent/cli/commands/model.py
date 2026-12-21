@@ -712,6 +712,34 @@ async def _run_model_doctor_command(*, settings: Settings) -> None:
         await io.emit(message)
 
 
+def _run_vertex_doctor(*, settings: Settings, provider: Provider) -> None:
+    from fast_agent.llm.provider.google.vertex_config import (
+        diagnose_vertex,
+        google_vertex_diagnostic_lines,
+        vertex_diagnostic_name,
+    )
+
+    status = diagnose_vertex(settings, provider=provider, check_cli_account=True)
+    typer.echo(f"{vertex_diagnostic_name(provider)} (local configuration)")
+    for line in google_vertex_diagnostic_lines(status):
+        typer.echo(line)
+    if provider is Provider.ANTHROPIC_VERTEX:
+        from fast_agent.llm.model_selection import ModelSelectionCatalog
+
+        typer.echo("Once the model is enabled and local setup is complete, try:")
+        for index, entry in enumerate(ModelSelectionCatalog.CATALOG_ENTRIES_BY_PROVIDER[provider]):
+            label = (entry.display_label or entry.model).removesuffix(" · Vertex")
+            recommendation = " (recommended)" if index == 0 else ""
+            typer.echo(f"  {label}{recommendation}: fast-agent go --model {entry.alias}")
+        return
+
+    typer.echo("Try a model:" if status.ready else "Once configured, try a model:")
+    typer.echo(
+        "  Neon (requires verified enterprise access): fast-agent go --model google-vertex.neon"
+    )
+    typer.echo("  Hydrogen (public alternative): fast-agent go --model google-vertex.hydrogen")
+
+
 def _load_cli_settings(
     *,
     cwd: Path,
@@ -1150,6 +1178,11 @@ def _llamacpp_catalog_json_payload(catalog: LlamaCppDiscoveryCatalog) -> dict[st
                 **(
                     {"runtime_context_window": model.runtime_context_window}
                     if model.runtime_context_window is not None
+                    else {}
+                ),
+                **(
+                    {"configured_context_window": model.configured_context_window}
+                    if model.configured_context_window is not None
                     else {}
                 ),
                 "training_context_window": model.training_context_window,
@@ -1679,12 +1712,16 @@ def _model_presets_provider_filter(raw_provider: str | None) -> Provider | None:
     if raw_provider is None:
         return None
 
+    from fast_agent.llm.provider.google.vertex_config import vertex_provider_from_token
+
+    if (vertex_provider := vertex_provider_from_token(raw_provider)) is not None:
+        return vertex_provider
+
     normalized = normalize_action_token(raw_provider)
     aliases = {
         "codex-responses": "codexresponses",
         "codex_responses": "codexresponses",
         "huggingface": "hf",
-        "anthropicvertex": "anthropic-vertex",
     }
     provider_name = aliases.get(normalized, normalized)
     try:
@@ -1701,7 +1738,9 @@ def _model_presets_key_status(
     api_keys: dict[str, dict[str, str]],
 ) -> tuple[str, str]:
     provider_name = provider.config_name
-    if provider in {Provider.FAST_AGENT, Provider.GENERIC, Provider.ANTHROPIC_VERTEX}:
+    if provider in {Provider.GOOGLE_VERTEX, Provider.ANTHROPIC_VERTEX}:
+        return ("unchecked", "[dim]ADC (not checked)[/dim]")
+    if provider in {Provider.FAST_AGENT, Provider.GENERIC}:
         return ("available", "[green]keyless[/green]")
 
     provider_status = api_keys.get(provider_name, {})
@@ -1818,7 +1857,7 @@ def model_presets(
         help="Emit a machine-readable JSON result.",
     ),
 ) -> None:
-    """List built-in and runtime model presets with provider/key readiness."""
+    """List built-in and runtime model presets with provider and credential status."""
     resolved_home = resolve_home_option(
         ctx,
         Path(env) if env is not None else None,
@@ -1827,7 +1866,7 @@ def model_presets(
     rows = _model_preset_rows(provider_filter=provider_filter, home=resolved_home)
 
     if json_output:
-        console.print(json.dumps(rows, indent=2, sort_keys=True))
+        console.print(json.dumps(rows, indent=2, sort_keys=True), soft_wrap=True)
         return
 
     if not rows:
@@ -1887,8 +1926,25 @@ def model_setup(
 def model_doctor(
     ctx: typer.Context,
     env: str | None = CommonAgentOptions.home(),
+    provider: str | None = typer.Option(
+        None,
+        "--provider",
+        "-p",
+        help="Show a local configuration report for google-vertex or anthropic-vertex.",
+    ),
 ) -> None:
     """Inspect model onboarding readiness and reference resolution."""
+    from fast_agent.llm.provider.google.vertex_config import vertex_provider_from_token
+
+    vertex_provider = None
+    if provider is not None:
+        vertex_provider = vertex_provider_from_token(provider)
+        if vertex_provider is None:
+            raise typer.BadParameter(
+                "Only google-vertex and anthropic-vertex are supported.",
+                param_hint="--provider",
+            )
+
     resolved_home = resolve_home_option(
         ctx,
         Path(env) if env is not None else None,
@@ -1899,6 +1955,9 @@ def model_doctor(
     )
 
     try:
+        if vertex_provider is not None:
+            _run_vertex_doctor(settings=settings, provider=vertex_provider)
+            return
         run_coroutine(
             _run_model_doctor_command(
                 settings=settings,

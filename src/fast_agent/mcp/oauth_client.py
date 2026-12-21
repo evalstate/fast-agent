@@ -35,16 +35,13 @@ from mcp.client.auth.utils import (
     create_client_info_from_metadata_url,
     create_client_registration_request,
     create_oauth_metadata_request,
-    credentials_match_issuer,
     extract_field_from_www_auth,
     extract_resource_metadata_from_www_auth,
     extract_scope_from_www_auth,
     get_client_metadata_scopes,
-    handle_auth_metadata_response,
     handle_protected_resource_response,
     handle_registration_response,
     should_use_client_metadata_url,
-    validate_metadata_issuer,
 )
 from mcp.shared.auth import (
     OAuthClientInformationFull,
@@ -155,8 +152,13 @@ class _OAuthProviderSettings:
 
 
 def _trace_url(url: str) -> str:
-    parsed = urlparse(url)
-    return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
+    """Return a diagnostic URL, without userinfo, query or fragment."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return "<invalid URL>"
+    authority = parsed.netloc.rsplit("@", 1)[-1]
+    return urlunparse((parsed.scheme, authority, parsed.path, "", "", ""))
 
 
 def _trace_oauth_http(
@@ -198,12 +200,12 @@ async def _emit_oauth_event(
 
     try:
         await event_handler(event)
-    except Exception:
+    except Exception as exc:
         logger.debug(
             "OAuth event callback failed",
             event_type=event.event_type,
             server_name=event.server_name,
-            exc_info=True,
+            error_type=type(exc).__name__,
         )
 
 
@@ -275,12 +277,12 @@ class _CallbackHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/html")
             self.end_headers()
             self.wfile.write(
-                f"""
+                b"""
                 <html><body>
                 <h1>Authorization Failed</h1>
-                <p>Error: {self._result.error}</p>
+                <p>The OAuth provider returned an error.</p>
                 </body></html>
-                """.encode()
+                """
             )
         else:
             self.send_response(404)
@@ -354,7 +356,7 @@ class _CallbackServer:
                 self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
                 self._thread.start()
                 logger.info(
-                    f"OAuth callback server listening on http://127.0.0.1:{self._actual_port}{self._path}"
+                    f"OAuth callback server listening on {_trace_url(self.get_redirect_uri())}"
                 )
                 if self._actual_port != self._preferred_port:
                     logger.info(
@@ -392,7 +394,7 @@ class _CallbackServer:
                     iss=self._result.issuer,
                 )
             if self._result.error:
-                raise RuntimeError(f"OAuth error: {self._result.error}")
+                raise RuntimeError("OAuth provider returned an error")
             time.sleep(0.1)
         raise TimeoutError("Timeout waiting for OAuth callback")
 
@@ -635,30 +637,13 @@ class _ProtectedResourceDiscoveryOAuthClientProvider(_BaseOAuthClientProvider):
     ) -> bool:
         prm = await handle_protected_resource_response(discovery_response)
         if not prm:
-            logger.debug(f"Protected resource metadata discovery failed: {url}")
+            logger.debug(f"Protected resource metadata discovery failed: {_trace_url(url)}")
             return False
 
         await self._validate_resource_match(prm)
         self.context.protected_resource_metadata = prm
         self.context.auth_server_url = str(prm.authorization_servers[0])
         return True
-
-    async def _handle_asm_discovery_response(
-        self,
-        oauth_metadata_response: httpx.Response,
-        *,
-        url: str,
-    ) -> Literal["stop", "found", "continue"]:
-        ok, asm = await handle_auth_metadata_response(oauth_metadata_response)
-        if not ok:
-            return "stop"
-        if asm:
-            if self.context.auth_server_url is not None:
-                validate_metadata_issuer(asm, self.context.auth_server_url)
-            self.context.oauth_metadata = asm
-            return "found"
-        logger.debug(f"OAuth metadata discovery failed: {url}")
-        return "continue"
 
     def _update_client_metadata_scope(self, response: httpx.Response) -> None:
         self.context.client_metadata.scope = get_client_metadata_scopes(
@@ -683,7 +668,7 @@ class _ProtectedResourceDiscoveryOAuthClientProvider(_BaseOAuthClientProvider):
             )
             and client_metadata_url is not None
         ):
-            logger.debug(f"Using URL-based client ID (CIMD): {client_metadata_url}")
+            logger.debug(f"Using URL-based client ID (CIMD): {_trace_url(client_metadata_url)}")
             client_information = create_client_info_from_metadata_url(
                 client_metadata_url,
                 redirect_uris=self.context.client_metadata.redirect_uris,
@@ -699,7 +684,7 @@ class _ProtectedResourceDiscoveryOAuthClientProvider(_BaseOAuthClientProvider):
         )
 
     async def _refresh_request_if_needed(self) -> httpx.Request | None:
-        if self.context.is_token_valid() or not self.context.can_refresh_token():
+        if self.context.is_token_valid() or not self._may_refresh():
             return None
         return await self._refresh_token()  # pragma: no cover
 
@@ -736,21 +721,8 @@ class _ProtectedResourceDiscoveryOAuthClientProvider(_BaseOAuthClientProvider):
                 ):
                     break
 
-            if (
-                self.context.client_info is not None
-                and self.context.auth_server_url is not None
-                and not credentials_match_issuer(
-                    self.context.client_info,
-                    self.context.auth_server_url,
-                    self.context.client_metadata_url,
-                )
-            ):
-                logger.debug(
-                    "Authorization server changed; discarding bound credentials and re-registering"
-                )
-                self.context.client_info = None
-                self.context.clear_tokens()
-                self.context.oauth_metadata = None
+            expected_issuer = self._expected_issuer()
+            self._discard_credentials_not_for(expected_issuer)
 
             asm_discovery_urls = build_oauth_authorization_server_metadata_discovery_urls(
                 self.context.auth_server_url,
@@ -767,34 +739,29 @@ class _ProtectedResourceDiscoveryOAuthClientProvider(_BaseOAuthClientProvider):
                     oauth_metadata_response,
                 )
 
-                result = await self._handle_asm_discovery_response(
-                    oauth_metadata_response,
-                    url=url,
-                )
-                if result in {"stop", "found"}:
+                if await self._read_oauth_metadata(oauth_metadata_response, expected_issuer):
                     break
+
+            # A stored token may outlive the discovered metadata. On a 401,
+            # refresh only after confirming its issuer and client, before login.
+            if "refresh_token" in self.context.client_metadata.grant_types and self._may_refresh():
+                refresh_request = await self._refresh_token()
+                _trace_oauth_http("refresh request", refresh_request)
+                refresh_response = yield refresh_request
+                _trace_oauth_http("refresh response", refresh_request, refresh_response)
+                if await self._handle_refresh_response(refresh_response):
+                    self._add_auth_header(request)
+                    response = yield request
+                    if response.status_code != 401 and not self._requires_scope_step_up(response):
+                        return
+                else:
+                    self._initialized = False
 
             discovered_issuer = self.context.auth_server_url or (
                 str(self.context.oauth_metadata.issuer)
                 if self.context.oauth_metadata is not None
                 else None
             )
-            if (
-                self.context.client_info is not None
-                and self.context.auth_server_url is None
-                and discovered_issuer is not None
-                and not credentials_match_issuer(
-                    self.context.client_info,
-                    discovered_issuer,
-                    self.context.client_metadata_url,
-                )
-            ):
-                logger.debug(
-                    "Authorization server changed; discarding bound credentials and re-registering"
-                )
-                self.context.client_info = None
-                self.context.clear_tokens()
-
             self._update_client_metadata_scope(response)
             registration_request = await self._client_registration_request_if_needed(
                 discovered_issuer
@@ -826,8 +793,11 @@ class _ProtectedResourceDiscoveryOAuthClientProvider(_BaseOAuthClientProvider):
             token_response = yield token_request
             _trace_oauth_http("token response", token_request, token_response)
             await self._handle_token_response(token_response)
-        except Exception:  # pragma: no cover
-            logger.exception("OAuth flow error")
+            # A failed refresh requested a reload, but login just replaced the tokens.
+            self._initialized = True
+        except Exception as exc:
+            # SDK exceptions can include authorization URLs or response contents.
+            logger.error("OAuth flow error", error_type=type(exc).__name__)
             raise
 
         self._add_auth_header(request)
@@ -846,11 +816,12 @@ class _ProtectedResourceDiscoveryOAuthClientProvider(_BaseOAuthClientProvider):
             token_response = yield token_request
             _trace_oauth_http("step-up token response", token_request, token_response)
             await self._handle_token_response(token_response)
+            self._initialized = True
 
             self._add_auth_header(request)
             yield request
-        except Exception:  # pragma: no cover
-            logger.exception("OAuth step-up error")
+        except Exception as exc:
+            logger.error("OAuth step-up error", error_type=type(exc).__name__)
             raise
 
     async def async_auth_flow(
@@ -1097,7 +1068,7 @@ async def _capture_local_oauth_callback(
     server.start()
 
     try:
-        callback_uri = _callback_server_uri(server, context)
+        callback_uri = _trace_url(_callback_server_uri(server, context))
         await _emit_oauth_wait_start(
             context,
             f"Waiting for OAuth callback at {callback_uri} (startup timer paused)…",
@@ -1181,6 +1152,8 @@ async def _capture_pasted_oauth_callback(
         await _emit_oauth_wait_end(wait_context)
         raise OAuthFlowCancelledError("OAuth authorization cancelled")
 
+    callback_url = ""
+    read_error = None
     try:
         from fast_agent.integrations.herdr_lifecycle import herdr_blocked
 
@@ -1214,20 +1187,27 @@ async def _capture_pasted_oauth_callback(
         await _emit_oauth_error(context, "OAuth authorization cancelled.")
         raise
     except Exception as exc:
-        message = f"Failed to read callback URL from user: {exc}"
-        await _emit_oauth_error(context, message)
-        raise RuntimeError(message) from exc
+        read_error = f"Failed to read callback URL from user ({type(exc).__name__})"
+        await _emit_oauth_error(context, read_error)
     finally:
         await _emit_oauth_wait_end(wait_context)
 
+    if read_error is not None:
+        # Error reporters can inspect __context__ even if the traceback suppresses it.
+        raise RuntimeError(read_error)
+
     try:
         result = _extract_oauth_callback_params(callback_url)
-    except RuntimeError as exc:
-        await _emit_oauth_error(context, str(exc))
-        raise RuntimeError(str(exc)) from None
+    except RuntimeError:
+        pass
+    else:
+        await _emit_oauth_callback_received(context)
+        return result
 
-    await _emit_oauth_callback_received(context)
-    return result
+    # Parser diagnostics may contain decoded, provider-controlled query values.
+    message = "Invalid OAuth callback URL or authorization was denied."
+    await _emit_oauth_error(context, message)
+    raise RuntimeError(message)
 
 
 async def _handle_oauth_callback(
@@ -1238,24 +1218,23 @@ async def _handle_oauth_callback(
     except (OAuthCallbackTimeoutError, OAuthFlowCancelledError):
         raise
     except Exception as exc:
-        if context.abort_event is not None and context.abort_event.is_set():
-            raise OAuthFlowCancelledError("OAuth authorization cancelled") from exc
+        reason = f"Local callback server unavailable ({type(exc).__name__})"
 
-        if not context.allow_paste_fallback:
-            message = (
-                "OAuth local callback server unavailable and paste fallback is disabled "
-                "for this connection mode."
-            )
-            await _emit_oauth_error(context, message)
-            raise OAuthFlowError(message) from exc
+    if context.abort_event is not None and context.abort_event.is_set():
+        raise OAuthFlowCancelledError("OAuth authorization cancelled")
 
-        reason = f"local callback server unavailable: {exc}"
-        logger.info(f"OAuth local callback server unavailable, fallback to paste flow: {exc}")
-        await _emit_oauth_error(
-            context,
-            f"OAuth local callback server unavailable, using paste URL fallback: {exc}",
+    if not context.allow_paste_fallback:
+        message = (
+            "OAuth local callback server unavailable and paste fallback is disabled "
+            "for this connection mode."
         )
-        return await _capture_pasted_oauth_callback(context, reason=reason)
+        await _emit_oauth_error(context, message)
+        raise OAuthFlowError(message)
+
+    message = f"{reason}; using paste URL fallback."
+    logger.info(message)
+    await _emit_oauth_error(context, message)
+    return await _capture_pasted_oauth_callback(context, reason=reason)
 
 
 class KeyringTokenStorage(TokenStorage):

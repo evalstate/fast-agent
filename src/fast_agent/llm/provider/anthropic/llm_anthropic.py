@@ -33,6 +33,7 @@ from anthropic.types.beta import (
     BetaRawContentBlockStartEvent,
     BetaRawContentBlockStopEvent,
     BetaRawMessageDeltaEvent,
+    BetaRawMessageStartEvent,
     BetaRedactedThinkingBlock,
     BetaServerToolUseBlock,
     BetaSignatureDelta,
@@ -223,7 +224,7 @@ class _AnthropicWireRequest:
     params: RequestParams
     structured: _AnthropicStructuredMode
     cache_diagnostics_enabled: bool
-    has_images: bool = False
+    image_report: ImageFitReport
 
 
 @dataclass(slots=True)
@@ -510,16 +511,17 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             reencode_min_bytes=None,
             max_request_bytes=sent_bytes // 2,
             low_water_request_bytes=sent_bytes // 4,
+            soft_request_limit=True,
         )
 
     async def _prepare_anthropic_413_retry_arguments(
         self,
         arguments: dict[str, Any],
         retry_budget: ImageBudget,
-        omitted: int,
-    ) -> tuple[dict[str, Any], int]:
+        report: ImageFitReport,
+    ) -> tuple[dict[str, Any], ImageFitReport]:
         del retry_budget
-        return arguments, omitted
+        return arguments, report
 
     def _configure_anthropic_reasoning(
         self,
@@ -1066,6 +1068,16 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             args["max_tokens"] = current_max
         return args, True
 
+    def _supports_forced_tool_use(self, model: str | None) -> bool:
+        return self._normalize_model_name(model) not in {
+            "claude-fable-5-1",
+            "claude-fable-5-2",
+            "claude-opus-5-5",
+            "claude-opus-5.5",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5.5",
+        }
+
     def _supports_native_json_schema(self, model: str) -> bool:
         return self.supports_direct_anthropic_beta("structured_output")
 
@@ -1158,7 +1170,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             )
             for tool in tools or []
         ]
-        if self._eager_tool_input_streaming():
+        if self._eager_tool_input_streaming(model):
             for tool_param in regular_tools:
                 tool_param["eager_input_streaming"] = True
         if (structured_model or structured_schema) and structured_mode == "tool_use":
@@ -1180,19 +1192,20 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                 )
             else:
                 schema = cast("dict[str, object]", _transform_anthropic_schema({"type": "object"}))
-            return [
-                BetaToolParam(
-                    name=STRUCTURED_OUTPUT_TOOL_NAME,
-                    description="Return the response in the required JSON format",
-                    input_schema=schema,
-                    strict=True,
-                )
-            ]
+            tool = BetaToolParam(
+                name=STRUCTURED_OUTPUT_TOOL_NAME,
+                description="Return the response in the required JSON format",
+                input_schema=schema,
+            )
+            # Vertex gates strict tools behind the same org policy as native JSON.
+            if self.provider_identity() != Provider.ANTHROPIC_VERTEX:
+                tool["strict"] = True
+            return [tool]
         if structured_model or structured_schema:
             return regular_tools
         return regular_tools
 
-    def _eager_tool_input_streaming(self) -> bool:
+    def _eager_tool_input_streaming(self, model: str) -> bool:
         """Stream client tool inputs as generated via the per-tool ``eager_input_streaming``.
 
         Routes that cannot accept the field fall back to the fine-grained streaming beta.
@@ -1919,6 +1932,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         """Process the streaming response and display real-time token usage."""
         # Track estimated output tokens by counting text chunks
         state = _AnthropicStreamState()
+        message_started = False
 
         try:
             # Process the raw event stream to get token counts.
@@ -1932,7 +1946,18 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                     self._handle_anthropic_content_block_delta(event, model, state)
                 elif isinstance(event, BetaRawContentBlockStopEvent):
                     self._handle_anthropic_content_block_stop(event, model, state)
-                elif isinstance(event, BetaRawMessageDeltaEvent) and event.usage.output_tokens:
+                elif isinstance(event, BetaRawMessageStartEvent):
+                    message_started = True
+                    self._track_anthropic_usage(event.message, model, observe=True)
+                elif isinstance(event, BetaRawMessageDeltaEvent):
+                    # The public SDK snapshot already incorporates the cumulative delta.
+                    snapshot = (
+                        getattr(stream, "current_message_snapshot", None)
+                        if message_started
+                        else None
+                    )
+                    if snapshot is not None:
+                        self._track_anthropic_usage(snapshot, model, observe=True)
                     self._handle_anthropic_message_delta(event, model)
 
             self._raise_for_incomplete_anthropic_tools(model, state)
@@ -2137,14 +2162,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
     ) -> dict:
         arguments = super().prepare_provider_arguments(base_args, request_params, exclude_fields)
         model = self._normalize_model_name(str(arguments.get("model", "")))
-        if model in {
-            "claude-fable-5-1",
-            "claude-fable-5-2",
-            "claude-opus-5-5",
-            "claude-opus-5.5",
-            "claude-sonnet-5-5",
-            "claude-sonnet-5.5",
-        }:
+        if not self._supports_forced_tool_use(model):
             extra_body = arguments.get("extra_body") or {}
             tool_choice = extra_body.get("tool_choice", arguments.get("tool_choice"))
             if isinstance(tool_choice, dict) and tool_choice.get("type") in {"any", "tool"}:
@@ -2271,8 +2289,8 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         if self._long_context and self.supports_direct_anthropic_beta("long_context"):
             beta_flags.append(LONG_CONTEXT_BETA)
         if (
-            request_tools
-            and not self._eager_tool_input_streaming()
+            any("input_schema" in tool for tool in request_tools)
+            and not self._eager_tool_input_streaming(model)
             and self.supports_direct_anthropic_beta("fine_grained_tool_streaming")
         ):
             beta_flags.append(FINE_GRAINED_TOOL_STREAMING_BETA)
@@ -2927,7 +2945,9 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             request_tools.extend(cast("list[BetaToolParam]", provider_mcp_payload.tools))
         return request_tools, list(web_tool_betas), provider_mcp_payload
 
-    def _track_anthropic_usage(self, response: BetaMessage, model: str) -> None:
+    def _track_anthropic_usage(
+        self, response: BetaMessage, model: str, *, observe: bool = False
+    ) -> None:
         if not response.usage:
             return
         try:
@@ -2936,7 +2956,10 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                 provider=self.provider,
                 model=model or DEFAULT_ANTHROPIC_MODEL,
             )
-            self._finalize_turn_usage(turn_usage)
+            if observe:
+                self._observe_stream_usage(turn_usage, partial=response.stop_reason is None)
+            else:
+                self._finalize_turn_usage(turn_usage)
         except Exception as exc:
             logger.warning(f"Failed to track usage: {exc}")
 
@@ -3060,7 +3083,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             params=request.params,
             structured=structured,
             cache_diagnostics_enabled=cache_diagnostics_enabled,
-            has_images=bool(image_report.images),
+            image_report=image_report,
         )
 
     async def _anthropic_completion(
@@ -3097,6 +3120,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         # Generate stream capture filename once (before streaming starts)
         capture_filename = _stream_capture_filename(self.chat_turn())
         _save_stream_request(capture_filename, arguments)
+        self._record_image_fit(request.image_report, wire_format="messages")
 
         try:
             (
@@ -3110,8 +3134,8 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                 capture_filename=capture_filename,
                 timeout_seconds=request.params.streaming_timeout,
             )
-        except RequestTooLargeError:
-            if not request.has_images:
+        except RequestTooLargeError as error:
+            if not request.image_report.images:
                 raise
             sent = request_bytes(arguments)
             retry_budget = self._anthropic_413_retry_budget(sent)
@@ -3120,14 +3144,14 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                 retry_budget,
                 update_watermark=False,
             )
-            if not retry_report.changed:
-                raise
-            arguments, total_omitted = await self._prepare_anthropic_413_retry_arguments(
-                retry_args,
-                retry_budget,
-                retry_report.omitted,
+            # An upload can shrink the request even if the projected fit omitted nothing.
+            arguments, retry_report = await self._prepare_anthropic_413_retry_arguments(
+                retry_args, retry_budget, retry_report
             )
-            self._image_fitter.record_extra_evictions(total_omitted)
+            if request_bytes(arguments) >= sent:
+                raise
+            if not request.image_report.upload_fallback and not retry_report.upload_fallback:
+                self._image_fitter.record_retry(retry_report)
             request.messages = cast("list[BetaMessageParam]", arguments["messages"])
             logger.warning(
                 "Provider rejected the Messages request as too large (413); resending with fewer images",
@@ -3135,8 +3159,15 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                     "model": model,
                     "request_bytes": sent,
                     "retry_request_bytes": request_bytes(arguments),
-                    "omitted": total_omitted,
+                    "omitted": retry_report.omitted,
                 },
+            )
+            self._record_provider_retry(error)
+            self._record_image_fit(
+                retry_report,
+                wire_format="messages",
+                trigger="http_413",
+                previous=request.image_report,
             )
             _save_stream_request(capture_filename, arguments)
             (
@@ -3233,6 +3264,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             )
         self._log_chat_progress(self.chat_turn(), model=request.model)
         try:
+            self._record_image_fit(request.image_report, wire_format="messages")
             response = await request.client.beta.messages.create(
                 **{**request.arguments, "max_tokens": 0}
             )

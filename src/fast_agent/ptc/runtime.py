@@ -15,13 +15,14 @@ import json
 import re
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from contextlib import AsyncExitStack, suppress
+from contextlib import AsyncExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from io import StringIO
 from typing import TYPE_CHECKING, Any, Literal
 
 from mcp_types import CallToolResult, ContentBlock, TextContent, Tool
 
+from fast_agent import trace
 from fast_agent.constants import (
     FAST_AGENT_PTC_CALLS,
     FAST_AGENT_PTC_VALUE,
@@ -61,6 +62,7 @@ from fast_agent.ptc.prompt import (
     PTC_BATCHING_INSTRUCTION_TEMPLATE,
     PTC_TOOL_NAME,
     SEARCH_EXAMPLE_CALL,
+    python_example,
     render_instructions,
     render_tool_description,
 )
@@ -104,6 +106,8 @@ from fast_agent.utils.tool_names import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     from pydantic_monty import AsyncMonty, AsyncMontySession
 
     from fast_agent.config import ProgrammaticToolCallingSettings
@@ -140,12 +144,12 @@ SearchObserver = Callable[[str, dict[str, Any], ToolSearchResult], None]
 # Sandbox errors from trying to do I/O directly instead of through tool functions.
 _DIRECT_IO_ERROR = re.compile(
     r"PermissionError|Module `os` has no member"
-    r"|Cannot resolve imported module `(?:subprocess|shutil|glob|io|socket|urllib|http|requests)"
+    r"|Cannot resolve imported module `(?:shutil|glob|io|socket|urllib|http|requests)"
 )
 # The same, when file operations are served by tools: only processes and other I/O are missing.
 _UNSUPPORTED_IO_ERROR = re.compile(
     r"Module `os` has no member"
-    r"|Cannot resolve imported module `(?:subprocess|shutil|glob|io|socket|urllib|http|requests)"
+    r"|Cannot resolve imported module `(?:shutil|glob|io|socket|urllib|http|requests)"
 )
 # Built-in methods and standard-library modules the sandbox lacks. Models otherwise work around
 # them in sandbox code (e.g. a hand-rolled str.maketrans) instead of using the system Python.
@@ -219,7 +223,7 @@ class _NestedCalls:
     dispatch: ToolDispatcher
     stats: _ExecutionStats
     call_prefix: str
-    execution_started: float = field(default_factory=time.perf_counter)
+    offset_origin: float = field(default_factory=time.perf_counter)
     # Outstanding dispatches only: a finished task holds its full result, which sandbox code may
     # long since have discarded, so keeping them all would grow host memory with fetched data.
     tasks: set[asyncio.Task[CallToolResult]] = field(default_factory=set)
@@ -234,9 +238,11 @@ class _NestedCalls:
         # drain these tasks; turn cancellation explicitly cancels and settles them.
         return await asyncio.shield(task)
 
-    async def _run(
-        self, tool_name: str, arguments: dict[str, Any], function_name: str
-    ) -> CallToolResult:
+    @contextmanager
+    def timed_call(
+        self, tool_name: str, arguments: dict[str, Any], function_name: str | None = None
+    ) -> Generator[tuple[str, dict[str, Any]]]:
+        function_name = function_name or tool_name
         stats = self.stats
         stats.started += 1
         call_id = f"{self.call_prefix}{stats.started}"
@@ -245,13 +251,10 @@ class _NestedCalls:
         call_started = time.perf_counter()
         record = _started_call_record(call_id, tool_name, arguments)
         record["function"] = function_name
-        record["start_offset_ms"] = round(
-            max(0.0, (call_started - self.execution_started) * 1000), 2
-        )
+        record["start_offset_ms"] = round(max(0.0, (call_started - self.offset_origin) * 1000), 2)
         stats.calls.append(record)
         try:
-            with programmatic_tool_call(call_id):
-                result = await self.dispatch(tool_name, arguments, call_id)
+            yield call_id, record
         except asyncio.CancelledError:
             record["status"] = "cancelled"
             raise
@@ -261,6 +264,16 @@ class _NestedCalls:
             raise
         finally:
             record["timing_ms"] = round(max(0.0, (time.perf_counter() - call_started) * 1000), 2)
+
+    async def _run(
+        self, tool_name: str, arguments: dict[str, Any], function_name: str
+    ) -> CallToolResult:
+        with (
+            self.timed_call(tool_name, arguments, function_name) as (call_id, record),
+            programmatic_tool_call(call_id),
+        ):
+            result = await self.dispatch(tool_name, arguments, call_id)
+        stats = self.stats
         record.update(_call_record(call_id, tool_name, result), status="completed")
         (stats.failed if result.is_error else stats.completed).append(function_name)
         # The built-in emits this receipt only after enqueueing the block. Count it here,
@@ -334,6 +347,7 @@ class ProgrammaticToolRuntime:
         self._pool: AsyncMonty | None = None
         self._pool_stack = AsyncExitStack()
         self._store = SandboxStore()
+        self._environment: Callable[[], dict[str, str]] | None = None
         self._file_read = False
         self._file_write = False
         self._lock = asyncio.Lock()
@@ -374,6 +388,7 @@ class ProgrammaticToolRuntime:
         tool_format: PtcToolFormat = "json",
         output_guidance: PtcOutputGuidance = "off",
         result_byte_limit: int | None = None,
+        environment: Callable[[], dict[str, str]] | None = None,
         file_read: bool = False,
         file_write: bool = False,
         sources: Mapping[str, str] | None = None,
@@ -416,6 +431,7 @@ class ProgrammaticToolRuntime:
         self._direct_shell_tool = next(
             (tool.name for tool in direct if _returns_shell_output(tool)), None
         )
+        self._environment = environment
         self._file_read = file_read
         self._file_write = file_write
         self._catalog = self._build_catalog(
@@ -618,6 +634,7 @@ class ProgrammaticToolRuntime:
     def _instructions(self) -> str:
         return render_instructions(
             self._catalog,
+            canonical=self.vocabulary == 1,
             output_guidance=self._output_guidance,
             result_byte_limit=self._result_byte_limit,
             file_read=self._file_read,
@@ -635,7 +652,7 @@ class ProgrammaticToolRuntime:
         if not calls:
             return "No functions are available to do it."
         examples = ", ".join(f"`{call}`" for call in calls)
-        return f"Call the functions from this code instead, e.g. {examples}."
+        return f"Check for a suitable function. Available calls include {examples}."
 
     def _direct_io_hint(self, detail: str, catalog: PtcCatalog) -> str:
         """Point code that tried to do I/O itself at the tool functions that can."""
@@ -740,6 +757,7 @@ class ProgrammaticToolRuntime:
         *,
         catalog: PtcCatalog | None = None,
         parent_call_id: str | None = None,
+        parent_call_started_at: float | None = None,
         cwd: str | None = None,
         on_search: SearchObserver | None = None,
     ) -> CallToolResult:
@@ -749,7 +767,8 @@ class ProgrammaticToolRuntime:
         nested calls by a catalogue's ``routes`` passes the one it captured. ``cwd`` is the
         tools' working directory, against which sandbox code resolves relative file paths; it
         must be an absolute POSIX path. ``on_search`` observes ``search_tools`` calls, which
-        the runtime answers itself rather than dispatching.
+        the runtime answers itself rather than dispatching. Nested offsets use the caller's
+        ``time.perf_counter()`` start, or the script start when not supplied.
         """
         catalog = self._catalog if catalog is None else catalog
         searched: set[str] = set()
@@ -764,6 +783,7 @@ class ProgrammaticToolRuntime:
             dispatch,
             catalog=catalog,
             parent_call_id=parent_call_id,
+            parent_call_started_at=parent_call_started_at,
             cwd=cwd,
             on_search=observe,
         )
@@ -783,6 +803,7 @@ class ProgrammaticToolRuntime:
         *,
         catalog: PtcCatalog,
         parent_call_id: str | None,
+        parent_call_started_at: float | None,
         cwd: str | None,
         on_search: SearchObserver | None,
     ) -> CallToolResult:
@@ -814,11 +835,15 @@ class ProgrammaticToolRuntime:
                     if parent_call_id
                     else f"ptc-{self._executions}-"
                 ),
-                execution_started=started,
+                offset_origin=started if parent_call_started_at is None else parent_call_started_at,
             )
             from fast_agent.ptc.files import SandboxFilesystem
 
-            files = SandboxFilesystem(read=self._file_read, write=self._file_write)
+            files = SandboxFilesystem(
+                read=self._file_read,
+                write=self._file_write,
+                environ=self._environment() if self._environment else None,
+            )
             dispatches = calls.tasks
             lookup: dict[str, Callable[..., Awaitable[Any]]] = {
                 name: self._host_function(function, calls)
@@ -895,6 +920,11 @@ class ProgrammaticToolRuntime:
         return report
 
     def _error_hints(self, detail: str, catalog: PtcCatalog) -> str:
+        if any(m[1].split(".")[0] == "subprocess" for m in _MISSING_MODULE.finditer(detail)):
+            hint = "\nHint: Remove the `subprocess` import and any other unused imports. "
+            if shell := catalog.shell_function:
+                return hint + f"Call `{shell.example_call()}` directly to run commands."
+            return hint + "Monty cannot launch processes itself. " + self._io_guidance(catalog)
         return self._direct_io_hint(detail, catalog) or _sandbox_gap_hint(detail, catalog)
 
     def _name_hints(self, undefined: set[str], catalog: PtcCatalog) -> str:
@@ -1226,25 +1256,29 @@ def _sandbox_gap_hint(detail: str, catalog: PtcCatalog) -> str:
             '\nHint: `open(..., "x")` is not supported in the sandbox; check '
             '`not os.path.exists(path)` and open with `"w"` instead.'
         )
-    shell_call = (
-        f'`await {catalog.shell_function.python_name}(command="python3 script.py")`'
-        if catalog.shell_function is not None
-        else "`python3` in `shell()`"
-    )
+    shell = catalog.shell_function
+    fallback = f" or run a script via `{python_example(catalog)}`" if shell is not None else ""
+    if "TypeError: first argument must be string or compiled pattern" in detail:
+        return (
+            "\nHint: Monty's `re` expects text. If using a bytes pattern, "
+            f"use `data.find(b'...')` for literal matches{fallback}."
+        )
+    if "LookupError: unknown encoding:" in detail:
+        return (
+            "\nHint: Monty's codec support is limited (no Latin-1). "
+            f"Check the encoding name{fallback}."
+        )
     syntax_match = _MONTY_UNSUPPORTED_SYNTAX.search(detail)
     if syntax_match is not None:
         construct = syntax_match.group(1).strip().rstrip(".")
-        return (
-            f"\nHint: Monty does not support {construct}; rewrite without it or run a script "
-            f"via {shell_call}."
-        )
+        return f"\nHint: Monty does not support {construct}; rewrite without it{fallback}."
     builtin_match = _MONTY_UNSUPPORTED_BUILTIN.search(detail)
     if builtin_match is not None:
         name = builtin_match.group(1) or builtin_match.group(2)
         if name == "super":
             return (
-                "\nHint: Monty does not support `super()`; call the base class method directly "
-                f"or run a script via {shell_call}."
+                "\nHint: Monty does not support `super()`; call the base class method "
+                f"directly{fallback}."
             )
         return (
             f"\nHint: Monty does not support `@{name}`; use a plain method or module-level "
@@ -1253,21 +1287,11 @@ def _sandbox_gap_hint(detail: str, catalog: PtcCatalog) -> str:
     if _MONTY_UNSUPPORTED_SUBCLASS.search(detail) is not None:
         return (
             "\nHint: Monty only supports inheriting from user-defined classes or `object`; "
-            f"use composition or run a script via {shell_call}."
+            f"use composition{fallback}."
         )
     mod_match = _MISSING_MODULE.search(detail)
     if mod_match is not None:
         mod_name = mod_match.group(1).split(".")[0]
-        if mod_name == "subprocess":
-            shell_name = (
-                catalog.shell_function.python_name
-                if catalog.shell_function is not None
-                else "shell"
-            )
-            return (
-                "\nHint: `subprocess` is unavailable in Monty; use "
-                f"`await {shell_name}(command=...)` instead."
-            )
         sources = {s.casefold(): s for s in catalog.sources.values()}
         if mod_name.casefold() in sources:
             src = sources[mod_name.casefold()]
@@ -1290,7 +1314,7 @@ def _sandbox_gap_hint(detail: str, catalog: PtcCatalog) -> str:
     if catalog.shell_function is not None:
         hint += (
             " Run code that needs it with the system Python: write it to a file and run "
-            f'`await {catalog.shell_function.python_name}(command="python3 script.py")`.'
+            f"`{python_example(catalog)}`."
         )
     return hint
 
@@ -1308,22 +1332,17 @@ def _search_function(
     async def call(*args: Any, **kwargs: Any) -> str:
         if args:
             raise TypeError(f"{SEARCH_FUNCTION_NAME}() accepts keyword arguments only")
-        stats = calls.stats
-        stats.started += 1
-        call_id = f"{calls.call_prefix}{stats.started}"
-        record = _started_call_record(call_id, SEARCH_FUNCTION_NAME, kwargs)
-        record["function"] = SEARCH_FUNCTION_NAME
-        stats.calls.append(record)
-        try:
+        with (
+            calls.timed_call(SEARCH_FUNCTION_NAME, kwargs) as (call_id, record),
+            trace.action(call_id, SEARCH_FUNCTION_NAME, arguments=kwargs) as receipt,
+        ):
             result = run_tool_search(
                 catalog, **kwargs, byte_limit=byte_limit, cell_state=cell_state
             )
-        except Exception:
-            record.update(status="raised", is_error=True)
-            stats.failed.append(SEARCH_FUNCTION_NAME)
-            raise
+            if trace.enabled():
+                receipt(CallToolResult(content=[TextContent(type="text", text=result.text)]))
         record.update(status="completed", is_error=False)
-        stats.completed.append(SEARCH_FUNCTION_NAME)
+        calls.stats.completed.append(SEARCH_FUNCTION_NAME)
         if on_search is not None:
             # Displaying the search must never fail the sandbox code that made it.
             with suppress(Exception):

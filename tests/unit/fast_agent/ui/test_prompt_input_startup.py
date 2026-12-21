@@ -80,7 +80,7 @@ def test_input_help_banner_has_balanced_markup(
     )
 
 
-def test_show_live_tui_hint_has_balanced_markup_and_signposts_live_flag(
+def test_show_legacy_tui_notice_has_balanced_markup_and_explains_migration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rendered: list[Text] = []
@@ -90,17 +90,17 @@ def test_show_live_tui_hint_has_balanced_markup_and_signposts_live_flag(
         lambda markup: rendered.append(render(markup)),
     )
 
-    input_startup.show_live_tui_hint()
+    input_startup.show_legacy_tui_notice()
 
     assert len(rendered) == 1
     plain = rendered[0].plain
-    assert plain.startswith("Experimental: ")
-    assert "fast-agent -x --live" in plain
-    assert "default" not in plain
+    assert plain.startswith("Legacy TUI: ")
+    assert "0.12.0" in plain
+    assert "Live is now the default" in plain
 
 
 @pytest.mark.asyncio
-async def test_input_startup_shows_live_tui_hint_only_for_interactive_prompt(
+async def test_input_startup_shows_legacy_notice_only_for_interactive_prompt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     printed: list[str] = []
@@ -126,7 +126,7 @@ async def test_input_startup_shows_live_tui_hint_only_for_interactive_prompt(
         agent_provider=None,
         supports_clipboard_image_paste=False,
     )
-    assert not any("fast-agent -x --live" in line for line in printed)
+    assert not any("Legacy TUI:" in line for line in printed)
 
     printed.clear()
     monkeypatch.setattr(prompt_input, "help_message_shown", False)
@@ -140,7 +140,7 @@ async def test_input_startup_shows_live_tui_hint_only_for_interactive_prompt(
         agent_provider=None,
         supports_clipboard_image_paste=False,
     )
-    assert any("fast-agent -x --live" in line for line in printed)
+    assert any("Legacy TUI:" in line for line in printed)
 
 
 @pytest.mark.asyncio

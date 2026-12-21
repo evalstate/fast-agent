@@ -3,6 +3,7 @@ from mcp_types import (
     CallToolResult,
     EmbeddedResource,
     ImageContent,
+    ResourceLink,
     TextContent,
     TextResourceContents,
 )
@@ -67,6 +68,47 @@ async def test_tool_result_uses_one_budget_across_text_blocks() -> None:
     assert content.text.startswith("a" * 20)
     assert content.text.endswith("b" * 20)
     assert "of 61 bytes" in content.text
+
+
+@pytest.mark.asyncio
+async def test_media_link_does_not_consume_text_budget() -> None:
+    result = CallToolResult(
+        content=[
+            TextContent(type="text", text="é" * 20),
+            ResourceLink(
+                type="resource_link",
+                uri="https://example.test/image.png",
+                name="image",
+                mime_type="image/png",
+                description="x" * 100,
+            ),
+        ]
+    )
+
+    assert await _bound(result, 40) is result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "mime_type"),
+    [("readme.txt", None), ("readme.png", "text/plain"), ("download", "application/octet-stream")],
+)
+async def test_non_media_link_uses_text_budget(path: str, mime_type: str | None) -> None:
+    link = ResourceLink(
+        type="resource_link",
+        uri=f"https://example.test/{path}",
+        name="readme",
+        mime_type=mime_type,
+        description="x" * 100,
+    )
+
+    truncated = await _bound(CallToolResult(content=[link]), 48)
+
+    (preview,) = truncated.content
+    assert isinstance(preview, TextContent)
+    assert preview.text.startswith("[ResourceLink: readme (")
+    assert "[Tool result truncated:" in preview.text
+    assert preview.text.endswith("x" * 24)
 
 
 @pytest.mark.asyncio

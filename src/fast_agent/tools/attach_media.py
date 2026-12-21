@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from mcp_types import (
     BlobResourceContents,
@@ -21,7 +21,7 @@ from mcp_types import (
 from PIL import Image
 from pydantic import ByteSize
 
-from fast_agent.constants import FAST_AGENT_PTC_VALUE
+from fast_agent.constants import FAST_AGENT_PTC_VALUE, IMAGE_DISPLAY_META
 from fast_agent.io.path_uri import file_uri_to_path
 from fast_agent.llm.provider_types import Provider
 from fast_agent.mcp.mime_utils import (
@@ -177,7 +177,7 @@ def build_attach_media(
     if (
         resource_source == "link"
         and model_info is not None
-        and model_info.provider == Provider.GOOGLE
+        and model_info.provider in {Provider.GOOGLE, Provider.GOOGLE_VERTEX}
         and source_info.mime_type == "application/pdf"
     ):
         raise ValueError(
@@ -261,7 +261,7 @@ def build_attach_media_link(
     )
     if (
         model_info is not None
-        and model_info.provider == Provider.GOOGLE
+        and model_info.provider in {Provider.GOOGLE, Provider.GOOGLE_VERTEX}
         and source_info.mime_type == "application/pdf"
     ):
         raise ValueError(
@@ -322,8 +322,14 @@ def build_attach_media_from_bytes(
         _raise_attachment_too_large(len(data), max_byte_limit)
 
     encoded = base64.b64encode(data).decode("ascii")
+    display_name = name or _source_display_name(raw_source)
     if is_image_mime_type(resolved_mime):
-        block = ImageContent(type="image", data=encoded, mime_type=resolved_mime)
+        block = ImageContent(
+            type="image",
+            data=encoded,
+            mime_type=resolved_mime,
+            meta={IMAGE_DISPLAY_META: {"label": display_name, "uri": attachment_uri(raw_source)}},
+        )
     else:
         block = EmbeddedResource(
             type="resource",
@@ -338,7 +344,7 @@ def build_attach_media_from_bytes(
         block=block,
         source=raw_source,
         mime_type=resolved_mime,
-        display_name=name or _source_display_name(raw_source),
+        display_name=display_name,
         linked=False,
         converted_from_mime_type=converted_from_mime,
     )
@@ -430,9 +436,8 @@ def attachment_uri(source: str) -> str:
     parsed = urlparse(source)
     if parsed.scheme:
         return source
-    if source.startswith("/"):
-        return f"file://{source}"
-    return f"file:///{source.lstrip('/')}"
+    path = source if source.startswith("/") else f"/{source}"
+    return f"file://{quote(path)}"
 
 
 def _source_display_name(source: str) -> str:

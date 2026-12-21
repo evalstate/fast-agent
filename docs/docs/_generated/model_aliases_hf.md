@@ -48,6 +48,8 @@
 | `kimi26` | `hf.moonshotai/Kimi-K2.6:deepinfra?temperature=1.0&top_p=0.95&reasoning=on` |
 | `kimi26instant` | `hf.moonshotai/Kimi-K2.6:deepinfra?temperature=0.6&top_p=0.95&reasoning=off` |
 | `kimithink` | `hf.moonshotai/Kimi-K3.1-Pro:together` |
+| `meta-models/muse-glimmer-1.5-30b` | `meta-models/muse-glimmer-1.5-30b` |
+| `meta-models/muse-glimmer-1.5-30b-nvfp4` | `meta-models/muse-glimmer-1.5-30b-nvfp4` |
 | `meta-models/muse-glimmer-30b` | `meta-models/muse-glimmer-30b` |
 | `minimax2.5` | `hf.MiniMaxAI/MiniMax-M2.5:novita?temperature=1.0&top_p=0.95&top_k=40` |
 | `moonshotai/kimi-k2` | `moonshotai/kimi-k2` |

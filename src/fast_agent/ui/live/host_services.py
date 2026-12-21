@@ -26,8 +26,12 @@ if TYPE_CHECKING:
 
     from rich.text import Text
 
+    from fast_agent.config import Settings
     from fast_agent.ui.live.model import SessionActivityStore
+    from fast_agent.ui.live.model_picker_sheet import ModelPickerOutcome
     from fast_agent.ui.live.plugin_keymap import ChordMatcher, PluginKeyBinding
+    from fast_agent.ui.live.sheet_host import InteractiveSheet
+    from fast_agent.ui.model_picker_common import ProviderActivation
     from fast_agent.ui.prompt.completion_adapter import CompletionAdapter
 
 
@@ -77,30 +81,6 @@ def make_wake_queued_input(queue_id: str, payload: Any) -> QueuedInputMessage:
         body or "Background wake",
         payload=payload,
     )
-
-
-def open_external_url(
-    url: str,
-    *,
-    open_url_fn: Callable[[str], Any] | None = None,
-) -> bool:
-    """Validate an HTTP(S) URL and open it via ``open_url_fn`` or ``webbrowser.open``."""
-    from fast_agent.mcp.oauth_callback_parse import parse_safe_http_url
-
-    info = parse_safe_http_url(url)
-    if info is None:
-        return False
-    if open_url_fn is not None:
-        try:
-            return bool(open_url_fn(info.url))
-        except Exception:
-            return False
-    import webbrowser
-
-    try:
-        return bool(webbrowser.open(info.url))
-    except Exception:
-        return False
 
 
 def copy_text_value(
@@ -392,7 +372,7 @@ class CompletionWarmupTracker:
     ) -> None:
         if self.task is not None and not self.task.done():
             self.task.cancel()
-        if not before or not self._adapter.needs_async_warmup(before):
+        if not before or not self._adapter.needs_async_warmup(before, requested=requested):
             return
         try:
             loop = asyncio.get_running_loop()
@@ -485,14 +465,14 @@ class LiveHostServices:
         is_stopping: Callable[[], bool],
         notify_toast: Callable[[str], None],
         on_draft_state_changed: Callable[[], None],
-        open_url_fn: Callable[[str], Any] | None = None,
         copy_fn: Callable[[str], Any] | None = None,
         allow_sync_attachment_fallback: bool = False,
+        settings: Settings | None = None,
     ) -> None:
         self.store = store
         self.completion_adapter = completion_adapter
-        self.open_url_fn = open_url_fn
         self.copy_fn = copy_fn
+        self._settings = settings
         self.missing_files = MissingFileRefTracker(
             get_current_text=get_current_text,
             is_active=is_active,
@@ -509,9 +489,56 @@ class LiveHostServices:
             allow_sync_fallback=allow_sync_attachment_fallback,
         )
         self.completion_warmup = CompletionWarmupTracker(completion_adapter)
+        self._notify_toast = notify_toast
+        self._navigation: asyncio.Task[None] | None = None
 
-    def open_external_url(self, url: str) -> bool:
-        return open_external_url(url, open_url_fn=self.open_url_fn)
+    def navigate_herdr(self, address: str, *, peek: bool) -> None:
+        """Explicit action only. Never commit the completion or touch the draft."""
+        from fast_agent.integrations.herdr_navigation import navigate_herdr_terminal
+
+        async def navigate() -> None:
+            if error := await navigate_herdr_terminal(address, peek=peek):
+                self._notify_toast(error)
+
+        if self._navigation is None or self._navigation.done():
+            self._navigation = asyncio.create_task(navigate())
+
+    async def pick_model(
+        self,
+        run_sheet: Callable[
+            [InteractiveSheet[ModelPickerOutcome | None]], Awaitable[ModelPickerOutcome | None]
+        ],
+        before_cursor: Callable[[], str],
+        *,
+        activate_provider_fn: Callable[[ProviderActivation], Awaitable[bool]] | None = None,
+        is_turn_active: Callable[[], bool] | bool = False,
+    ) -> tuple[int, str] | None:
+        """Upgrade an inline reference to the picker, or insert at the current caret."""
+        from fast_agent.config import get_settings
+        from fast_agent.paths import resolve_settings_start_path
+        from fast_agent.ui.live.model_picker_sheet import run_live_model_selection
+        from fast_agent.ui.prompt.model_completion import ModelReference, model_reference
+
+        before = before_cursor()
+        ref = model_reference(before, requested=False) or ModelReference(len(before), "")
+        settings = self._settings or get_settings()
+        index = self.completion_adapter.model_mentions
+        world = self.store.world
+        spec = await run_live_model_selection(
+            run_sheet,
+            insert=True,
+            initial_query=ref.query,
+            config_path=settings._config_file,
+            env_dir=resolve_settings_start_path(settings),
+            recent_models=index.recent_inserts,
+            activate_provider_fn=activate_provider_fn,
+            is_turn_active=is_turn_active,
+            agent_name=world.agent_name,
+        )
+        if not spec or before != before_cursor():
+            return None
+        index.record(spec)
+        return ref.start, ref.replacement(spec)
 
     def copy_text(self, text: str) -> bool:
         return copy_text_value(text, copy_fn=self.copy_fn)
@@ -520,6 +547,9 @@ class LiveHostServices:
         self.missing_files.cancel()
         self.attachments.clear(notify_change=False)
         self.completion_warmup.invalidate()
+        self.completion_adapter.herdr_mentions.cancel()
+        if self._navigation is not None:
+            self._navigation.cancel()
 
 
 __all__ = [
@@ -535,6 +565,5 @@ __all__ = [
     "flush_expired_chord",
     "invoke_editor_callable",
     "normalize_editor_outcome",
-    "open_external_url",
     "text_cache_key",
 ]

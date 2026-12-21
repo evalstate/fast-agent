@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 from typing import TYPE_CHECKING, Any, Literal
+from unittest.mock import ANY, Mock, call
 
 import httpx2
 import pytest
 from mcp import Tool
 from mcp.types import CallToolRequest, CallToolRequestParams, TextContent
-from openai import AsyncOpenAI
+from openai import APIStatusError, AsyncOpenAI
 
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.tool_agent import ToolAgent
@@ -40,7 +41,13 @@ if TYPE_CHECKING:
 
     from fast_agent.llm.stream_types import StreamChunk
 
-MODELS = ("gemini-4-neon", "gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen")
+MODELS = (
+    "gemini-4-neon",
+    "gemini-4-argon",
+    "gemini-4-carbon",
+    "gemini-helium",
+    "gemini-4-hydrogen",
+)
 
 
 class _ChatBroker:
@@ -107,15 +114,22 @@ def test_factory_selects_chat_completions_and_isolates_native_metadata(model: st
     assert native.google_search_supported
     assert route.reasoning == "openai"
     assert route.reasoning_effort_spec is not None
-    expected_default = "high" if model.endswith(("hydrogen", "neon")) else "medium"
+    expected_default = "high" if model.endswith(("helium", "hydrogen", "neon")) else "medium"
     assert route.reasoning_effort_spec.default is not None
     assert route.reasoning_effort_spec.default.kind == "effort"
     assert route.reasoning_effort_spec.default.value == expected_default
-    assert route.reasoning_effort_spec.allowed_efforts == (
-        ["low", "medium", "high", "xhigh"]
-        if model.endswith(("hydrogen", "neon"))
-        else ["low", "medium", "high"]
-    )
+    if model == "gemini-helium":
+        assert route.reasoning_effort_spec.allowed_efforts == [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+        ]
+    elif model.endswith(("hydrogen", "neon")):
+        assert route.reasoning_effort_spec.allowed_efforts == ["low", "medium", "high", "xhigh"]
+    else:
+        assert route.reasoning_effort_spec.allowed_efforts == ["low", "medium", "high"]
     assert not route.google_search_supported
     assert route.google_service_tiers == ()
     assert route.json_mode is None
@@ -130,6 +144,7 @@ def test_factory_selects_chat_completions_and_isolates_native_metadata(model: st
         ("gemini-4-neon", "xhigh"),
         ("gemini-4-argon", "high"),
         ("gemini-4-carbon", "medium"),
+        ("gemini-helium", "minimal"),
         ("gemini-4-hydrogen", "xhigh"),
     ],
 )
@@ -868,8 +883,9 @@ async def test_copilot_gemini_warm_cache_retention_and_agent_initiator(
 
 @pytest.mark.usefixtures("chat_broker")
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("newest_size", "retry_count"), [(96, 0), (64, 1)])
 async def test_gemini_request_byte_budget_omits_oldest_images_and_413_retries(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, newest_size: int, retry_count: int
 ) -> None:
     import base64
     from io import BytesIO
@@ -885,9 +901,11 @@ async def test_gemini_request_byte_budget_omits_oldest_images_and_413_retries(
     requests: list[httpx2.Request] = []
     bodies: list[dict[str, Any]] = []
     fail_with_413 = False
+    events = Mock()
 
     def respond(request: httpx2.Request) -> httpx2.Response:
         nonlocal fail_with_413
+        events.dispatch()
         requests.append(request)
         bodies.append(json.loads(request.content))
         if fail_with_413:
@@ -911,12 +929,12 @@ async def test_gemini_request_byte_budget_omits_oldest_images_and_413_retries(
 
     _mock_chat_http(monkeypatch, respond)
 
-    def make_png(seed: int) -> ImageContent:
+    def make_png(seed: int, size: int) -> ImageContent:
         import random
 
         rng = random.Random(seed)
         buf = BytesIO()
-        img = Image.frombytes("RGB", (96, 96), rng.randbytes(96 * 96 * 3))
+        img = Image.frombytes("RGB", (size, size), rng.randbytes(size * size * 3))
         img.save(buf, format="PNG")
         return ImageContent(
             type="image",
@@ -924,7 +942,7 @@ async def test_gemini_request_byte_budget_omits_oldest_images_and_413_retries(
             data=base64.b64encode(buf.getvalue()).decode("ascii"),
         )
 
-    images = [make_png(i + 1) for i in range(4)]
+    images = [make_png(i + 1, 96) for i in range(3)] + [make_png(4, newest_size)]
     img_len = len(images[0].data)
     # High-water allows ~3 images, low-water trims to ~2 images (well below the 10-image count cap).
     monkeypatch.setattr(
@@ -943,39 +961,86 @@ async def test_gemini_request_byte_budget_omits_oldest_images_and_413_retries(
             )
         )
 
-    def count_sent_images(body: dict[str, Any]) -> int:
-        return sum(
-            1
+    def sent_images(body: dict[str, Any]) -> list[str]:
+        return [
+            part["image_url"]["url"]
             for msg in body["messages"]
             if isinstance(msg.get("content"), list)
             for part in msg["content"]
             if isinstance(part, dict) and part.get("type") == "image_url"
-        )
+        ]
 
     llm = CopilotChatCompletionsLLM(model=model, context=Context(config=Settings()))
+    monkeypatch.setattr(llm, "_record_image_fit", events.fit)
+    monkeypatch.setattr(llm, "_record_provider_retry", events.retry)
 
     # 1) Proactive byte-budget eviction drops oldest images before sending.
     result = await llm.generate(history)
     assert result.first_text() == "OK"
     assert len(bodies) == 1
-    first_sent_images = count_sent_images(bodies[0])
+    first_sent_images = len(sent_images(bodies[0]))
     assert 0 < first_sent_images < 4
     assert json.dumps(bodies[0]).count(IMAGE_OMITTED_PLACEHOLDER) == 4 - first_sent_images
 
     # 2) Reactive 413 halves the budget, resends with fewer images, and persists the eviction.
     fail_with_413 = True
+    events.reset_mock()
     history.append(Prompt.user("Continue."))
     result2 = await llm.generate(history)
     assert result2.first_text() == "OK"
     assert len(bodies) == 3  # attempt 1 (413) + retry (200)
-    retry_sent_images = count_sent_images(bodies[2])
-    assert retry_sent_images < first_sent_images
-    if retry_sent_images == 0:
+    assert len(requests[2].content) < len(requests[1].content)
+    assert sent_images(bodies[2]) == sent_images(bodies[1])[first_sent_images - retry_count :]
+    if retry_count == 0:
         assert "copilot-vision-request" not in requests[2].headers
+
+    first_report = events.fit.call_args_list[0].args[0]
+    assert events.mock_calls == [
+        call.fit(ANY, wire_format="chat_completions"),
+        call.dispatch(),
+        call.retry(ANY),
+        call.fit(ANY, wire_format="chat_completions", trigger="http_413", previous=first_report),
+        call.dispatch(),
+    ]
 
     # 3) Subsequent turn remembers the 413 evictions and does not re-send dropped images.
     history.append(Prompt.user("One more check."))
     result3 = await llm.generate(history)
     assert result3.first_text() == "OK"
     assert len(bodies) == 4
-    assert count_sent_images(bodies[3]) == retry_sent_images
+    assert sent_images(bodies[3]) == sent_images(bodies[2])
+
+
+@pytest.mark.usefixtures("chat_broker")
+@pytest.mark.asyncio
+async def test_413_does_not_resend_when_omission_cannot_shrink_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: list[bytes] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request.content)
+        return httpx2.Response(413, json={"error": {"message": "Request Entity Too Large"}})
+
+    _mock_chat_http(monkeypatch, respond)
+    llm = CopilotChatCompletionsLLM(model="gemini-4-carbon", context=Context(config=Settings()))
+    request = llm._openai_completion_request(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "https://example.com/img.png"}}
+                ],
+            }
+        ],
+        None,
+        None,
+    )
+
+    # Replacing this URL with an omission explanation makes the request larger.
+    for attempt_count in (1, 2):
+        with pytest.raises(APIStatusError) as caught:
+            await llm._run_openai_completion_request(request)
+        assert caught.value.status_code == 413
+        assert len(sent) == attempt_count
+        assert b"https://example.com/img.png" in sent[-1]

@@ -161,6 +161,11 @@ Handlers use the same async command-action API as inline `commands:` entries.
 Relative handler paths resolve from the plugin directory, so published plugins
 can be moved between environments without editing command paths.
 
+A plugin tool accepting `ctx: PluginToolContext` can check `ctx.local_shell_enabled`
+before launching local commands. It is false without shell access or when execution
+is delegated to a remote or client runtime. This is a capability signal for trusted
+plugins, not a sandbox for plugin code.
+
 ### Post-user-turn display hooks
 
 Manifest schema v2 adds one optional display hook:

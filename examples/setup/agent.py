@@ -15,6 +15,7 @@ default_instruction = """You are a helpful AI Agent.
 {{herdrInstructions}}
 
 {{model_specific}}
+{{ptcInstructions}}
 
 The current date is {{currentDate}}."""
 

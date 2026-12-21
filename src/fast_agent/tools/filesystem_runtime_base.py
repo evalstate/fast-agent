@@ -17,6 +17,7 @@ from fast_agent.tools.attach_media import (
     supported_attach_media_mime_types,
 )
 from fast_agent.tools.edit_file_tool import EDIT_FILE_TOOL_NAME, build_edit_file_tool
+from fast_agent.tools.file_read_access import SandboxFileReads
 from fast_agent.tools.filesystem_tool_definitions import (
     ATTACH_MEDIA_TOOL_NAME,
     READ_TEXT_FILE_TOOL_NAME,
@@ -140,19 +141,26 @@ class FilesystemRuntimeBase(ABC):
         self._host = host
 
     def _build_attach_media_tool(self) -> Tool:
-        return set_tool_source(
-            build_attach_media_tool(
-                supported_attach_media_mime_types(self._model_info),
-                is_google=self._model_uses_google_media_payloads(),
-                max_bytes=self._attach_media_max_bytes,
-                text_reader=(
-                    self._host.file_read_access.reader
-                    if self._host is not None
-                    else READ_TEXT_FILE_TOOL_NAME
-                ),
-            ),
-            SHELL_TOOL_SOURCE,
+        access = self._host.file_read_access if self._host is not None else None
+        mime_types = supported_attach_media_mime_types(self._model_info)
+        is_google = self._model_uses_google_media_payloads()
+        tool = build_attach_media_tool(
+            mime_types,
+            is_google=is_google,
+            max_bytes=self._attach_media_max_bytes,
+            text_reader=access.reader if access is not None else READ_TEXT_FILE_TOOL_NAME,
         )
+        if isinstance(access, SandboxFileReads):
+            from fast_agent.ptc.builtin_docs import MEDIA_FORMATS_META
+
+            formats = ", ".join(sorted(set(mime_types))) or "no embedded MIME types advertised"
+            youtube = " Gemini YouTube links supported." if is_google else ""
+            tool.meta = {
+                MEDIA_FORMATS_META: (
+                    f"Formats: {formats}. Local limit: {self._attach_media_max_bytes} bytes.{youtube}"
+                )
+            }
+        return set_tool_source(tool, SHELL_TOOL_SOURCE)
 
     def _model_uses_google_media_payloads(self) -> bool:
         if self._model_info is None:

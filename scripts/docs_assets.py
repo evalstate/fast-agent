@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -48,35 +49,86 @@ class CastRecorder:
 
 
 def _tui_shell_scenario() -> TerminalCastScenario:
-    model = os.environ.get("FAST_AGENT_TUI_DEMO_MODEL", "deepseek")
-    command = os.environ.get("FAST_AGENT_TUI_DEMO_COMMAND")
-    if command is None:
-        command = f"fast-agent -x --model {model}"
     return TerminalCastScenario(
         name="tui-shell",
-        title="fast-agent TUI shell commands",
+        title="Review local changes in fast-agent Live",
         output=ASSETS / "tui" / "tui-shell.cast",
-        cols=int(os.environ.get("FAST_AGENT_TUI_DEMO_COLS", "96")),
-        rows=int(os.environ.get("FAST_AGENT_TUI_DEMO_ROWS", "22")),
-        idle_time_limit=float(os.environ.get("FAST_AGENT_TUI_DEMO_IDLE_TIME_LIMIT", "1.3")),
-        prompt=os.environ.get("FAST_AGENT_TUI_DEMO_PROMPT", "Good morning"),
-        shell_command=command,
+        cols=88,
+        rows=27,
+        idle_time_limit=1.5,
+        prompt="",
+        shell_command=(
+            'uv run --no-sync --project "$ROOT" fast-agent --no-update-check'
+            " go --model passthrough --shell"
+        ),
+        notes="Offline shell walkthrough with a temporary Git repository and no model requests.",
+    )
+
+
+def _navigation_scenario(name: str, title: str, rows: int) -> TerminalCastScenario:
+    return TerminalCastScenario(
+        name=name,
+        title=title,
+        output=ASSETS / "tui" / f"{name}.cast",
+        cols=100 if name == "tui-tools" else 88,
+        rows=rows,
+        idle_time_limit=2,
+        prompt="",
+        shell_command=(
+            "fast-agent --no-update-check go --model docs-demo --no-shell --no-subagents"
+            + (" --ptc-search" if name != "tui-history" else "")
+        ),
+        notes="Live with a scripted local model and a tmux caption showing each shortcut.",
     )
 
 
 def _model_picker_scenario() -> TerminalCastScenario:
-    command = os.environ.get("FAST_AGENT_MODEL_PICKER_DEMO_COMMAND", "fast-agent go --live --model")
+    command = os.environ.get(
+        "FAST_AGENT_MODEL_PICKER_DEMO_COMMAND", "fast-agent --no-update-check go --model"
+    )
     return TerminalCastScenario(
         name="model-picker",
         title="fast-agent model picker",
         output=ASSETS / "models" / "model-picker.cast",
-        cols=int(os.environ.get("FAST_AGENT_MODEL_PICKER_DEMO_COLS", "96")),
-        rows=int(os.environ.get("FAST_AGENT_MODEL_PICKER_DEMO_ROWS", "21")),
+        cols=int(os.environ.get("FAST_AGENT_MODEL_PICKER_DEMO_COLS", "104")),
+        rows=int(os.environ.get("FAST_AGENT_MODEL_PICKER_DEMO_ROWS", "22")),
         idle_time_limit=float(
             os.environ.get("FAST_AGENT_MODEL_PICKER_DEMO_IDLE_TIME_LIMIT", "1.3")
         ),
         prompt="",
         shell_command=command,
+        notes="Fullscreen picker with placeholder environment keys; no inference requests.",
+    )
+
+
+def _llamacpp_quickstart_scenario() -> TerminalCastScenario:
+    return TerminalCastScenario(
+        name="llamacpp-quickstart",
+        title="Start a chat with fast-agent local",
+        output=ASSETS / "models" / "llamacpp-quickstart.cast",
+        cols=90,
+        rows=18,
+        idle_time_limit=3,
+        prompt="Name the capital of Italy. One word.",
+        shell_command="bash --noprofile --rcfile .demo-shell -i",
+        notes="Live inference. Warms up the active model on a locally discoverable llama.cpp server.",
+    )
+
+
+def _llamacpp_scenario() -> TerminalCastScenario:
+    return TerminalCastScenario(
+        name="llamacpp-local",
+        title="Connect to llama.cpp in the fast-agent model picker",
+        output=ASSETS / "models" / "llamacpp-local.cast",
+        cols=100,
+        rows=20,
+        idle_time_limit=3,
+        prompt="Translate to Italian (answer only): Good morning",
+        shell_command="fast-agent --no-update-check go --model",
+        notes=(
+            "Live inference. Requires a single llama.cpp model on localhost:19931 "
+            "(SSH forwarding works). Warms the model before capture."
+        ),
     )
 
 
@@ -86,24 +138,24 @@ def _skills_direct_install_scenario() -> TerminalCastScenario:
         title="fast-agent direct skill install",
         output=ASSETS / "tui" / "skills-direct-install.cast",
         cols=int(os.environ.get("FAST_AGENT_SKILLS_DEMO_COLS", "96")),
-        rows=int(os.environ.get("FAST_AGENT_SKILLS_DEMO_ROWS", "20")),
+        rows=int(os.environ.get("FAST_AGENT_SKILLS_DEMO_ROWS", "24")),
         idle_time_limit=float(os.environ.get("FAST_AGENT_SKILLS_DEMO_IDLE_TIME_LIMIT", "1.3")),
         prompt="",
-        shell_command="",
+        shell_command="bash --noprofile --rcfile .demo-shell -i",
     )
 
 
 def _skills_slash_commands_scenario() -> TerminalCastScenario:
     command = os.environ.get(
         "FAST_AGENT_SKILLS_SLASH_DEMO_COMMAND",
-        "fast-agent -x --model passthrough",
+        "fast-agent --no-update-check go -x --model passthrough",
     )
     return TerminalCastScenario(
         name="skills-slash-commands",
         title="fast-agent skills slash commands",
         output=ASSETS / "tui" / "skills-slash-commands.cast",
         cols=int(os.environ.get("FAST_AGENT_SKILLS_SLASH_DEMO_COLS", "96")),
-        rows=int(os.environ.get("FAST_AGENT_SKILLS_SLASH_DEMO_ROWS", "24")),
+        rows=int(os.environ.get("FAST_AGENT_SKILLS_SLASH_DEMO_ROWS", "29")),
         idle_time_limit=float(
             os.environ.get("FAST_AGENT_SKILLS_SLASH_DEMO_IDLE_TIME_LIMIT", "1.3")
         ),
@@ -115,69 +167,52 @@ def _skills_slash_commands_scenario() -> TerminalCastScenario:
 def _skills_over_mcp_scenario() -> TerminalCastScenario:
     command = os.environ.get(
         "FAST_AGENT_SKILLS_MCP_DEMO_COMMAND",
-        "fast-agent -x --model passthrough",
+        "fast-agent --no-update-check go --no-shell --model passthrough",
     )
     return TerminalCastScenario(
         name="skills-over-mcp",
         title="fast-agent Skills over MCP",
         output=ASSETS / "tui" / "skills-over-mcp.cast",
         cols=int(os.environ.get("FAST_AGENT_SKILLS_MCP_DEMO_COLS", "96")),
-        rows=int(os.environ.get("FAST_AGENT_SKILLS_MCP_DEMO_ROWS", "22")),
+        rows=int(os.environ.get("FAST_AGENT_SKILLS_MCP_DEMO_ROWS", "26")),
         idle_time_limit=float(os.environ.get("FAST_AGENT_SKILLS_MCP_DEMO_IDLE_TIME_LIMIT", "1.3")),
         prompt="",
         shell_command=command,
         notes=(
-            "Live Hugging Face stable-v2 connection; demonstrates the SEP-2640 "
-            "Skills Extension Draft (d7490ecd) resource-manifest workflow, not "
-            "legacy index/archive servers."
+            "Default fullscreen Live, with a loopback SEP-2640 Skills fixture; "
+            "searches an MCP registry and verifies its resource manifest on install."
         ),
     )
 
 
 def _mcp_tool_schema_scenario() -> TerminalCastScenario:
-    command = os.environ.get(
-        "FAST_AGENT_TOOL_SCHEMA_DEMO_COMMAND",
-        "fast-agent --model passthrough",
-    )
     return TerminalCastScenario(
         name="mcp-tool-schema",
-        title="fast-agent MCP structured output schema",
+        title="Inspect MCP tools and their schemas in Live",
         output=ASSETS / "tui" / "mcp-tool-schema.cast",
-        cols=int(os.environ.get("FAST_AGENT_TOOL_SCHEMA_DEMO_COLS", "110")),
-        rows=int(os.environ.get("FAST_AGENT_TOOL_SCHEMA_DEMO_ROWS", "32")),
-        idle_time_limit=float(os.environ.get("FAST_AGENT_TOOL_SCHEMA_DEMO_IDLE_TIME_LIMIT", "3.0")),
+        cols=88,
+        rows=28,
+        idle_time_limit=3,
         prompt="",
-        shell_command=command,
-        notes=(
-            "Live MCP connection; defaults to the Hugging Face MCP server at "
-            "http://localhost:3000/mcp and inspects hf_whoami."
-        ),
+        shell_command="fast-agent --no-update-check go --model passthrough --no-shell --no-subagents",
+        notes="Lists two local MCP fixture tools and inspects the input and output of hf_whoami.",
     )
 
 
 def _hf_image_generation_scenario() -> TerminalCastScenario:
-    command = os.environ.get(
-        "FAST_AGENT_HF_IMAGE_DEMO_COMMAND",
-        "fast-agent -x --model codexplan",
-    )
-    prompt = os.environ.get(
-        "FAST_AGENT_HF_IMAGE_DEMO_PROMPT",
-        (
-            "Use Z-Image to generate a wide cinematic landscape: "
-            "a quiet alpine lake at sunrise, "
-            "dark pine silhouettes, snow-capped mountains, warm orange sky reflected "
-            "in the water, bold simple shapes, high contrast, no text"
-        ),
-    )
     return TerminalCastScenario(
         name="hf-image-generation",
-        title="fast-agent Hugging Face image generation",
+        title="fast-agent Live · MCP image and transport activity",
         output=ASSETS / "tui" / "hf-image-generation.cast",
-        cols=int(os.environ.get("FAST_AGENT_HF_IMAGE_DEMO_COLS", "120")),
-        rows=int(os.environ.get("FAST_AGENT_HF_IMAGE_DEMO_ROWS", "34")),
-        idle_time_limit=float(os.environ.get("FAST_AGENT_HF_IMAGE_DEMO_IDLE_TIME_LIMIT", "1.3")),
-        prompt=prompt,
-        shell_command=command,
+        cols=106,
+        rows=32,
+        idle_time_limit=2.5,
+        prompt="Generate an alpine lake at sunrise, with pine silhouettes and warm reflections.",
+        shell_command="fast-agent --no-update-check go --name studio",
+        notes=(
+            "Local modern Streamable HTTP fixture and scripted model. "
+            "Renders the earlier Z-Image Turbo sample and inspects JSON, SSE, and progress."
+        ),
     )
 
 
@@ -186,12 +221,12 @@ def _elicitation_sandbox_scenario() -> TerminalCastScenario:
         name="elicitation-sandbox",
         title="Modern request-scoped MCP elicitation",
         output=ASSETS / "mcp" / "elicitation-sandbox.cast",
-        cols=int(os.environ.get("FAST_AGENT_ELICITATION_DEMO_COLS", "96")),
+        cols=int(os.environ.get("FAST_AGENT_ELICITATION_DEMO_COLS", "92")),
         rows=int(os.environ.get("FAST_AGENT_ELICITATION_DEMO_ROWS", "24")),
         idle_time_limit=float(os.environ.get("FAST_AGENT_ELICITATION_DEMO_IDLE_TIME_LIMIT", "1.3")),
-        prompt="",
-        shell_command="uv run sandbox_demo.py",
-        notes="Runs the simulated t4-small quickstart with modern MCP request retries.",
+        prompt="***CALL_TOOL start_t4_small_sandbox",
+        shell_command="fast-agent --no-update-check go --model passthrough --servers sandbox",
+        notes="Runs the local t4-small quickstart server in fullscreen Live with passthrough.",
     )
 
 
@@ -200,11 +235,11 @@ def _mcp_inspect_legacy_scenario() -> TerminalCastScenario:
         name="mcp-inspect-legacy",
         title="fast-agent legacy remote MCP status",
         output=ASSETS / "mcp" / "mcp-inspect-legacy.cast",
-        cols=int(os.environ.get("FAST_AGENT_MCP_LEGACY_DEMO_COLS", "112")),
-        rows=int(os.environ.get("FAST_AGENT_MCP_LEGACY_DEMO_ROWS", "30")),
+        cols=int(os.environ.get("FAST_AGENT_MCP_LEGACY_DEMO_COLS", "120")),
+        rows=int(os.environ.get("FAST_AGENT_MCP_LEGACY_DEMO_ROWS", "29")),
         idle_time_limit=float(os.environ.get("FAST_AGENT_MCP_LEGACY_DEMO_IDLE_TIME_LIMIT", "1.3")),
         prompt="",
-        shell_command="fast-agent -x --model passthrough",
+        shell_command="fast-agent --no-update-check go --model passthrough",
         notes=(
             "Deterministic local legacy Streamable HTTP server; demonstrates "
             "MCP-Session-Id capture, health pings, and a high-resolution timeline."
@@ -215,7 +250,12 @@ def _mcp_inspect_legacy_scenario() -> TerminalCastScenario:
 def _scenarios() -> dict[str, TerminalCastScenario]:
     scenarios = [
         _tui_shell_scenario(),
+        _navigation_scenario("tui-history", "Find and edit an earlier prompt", 23),
+        _navigation_scenario("tui-tools", "Select tool definitions for the next prompt", 24),
+        _navigation_scenario("tui-transcript", "Inspect a tool search and its Python code", 27),
         _model_picker_scenario(),
+        _llamacpp_quickstart_scenario(),
+        _llamacpp_scenario(),
         _skills_direct_install_scenario(),
         _skills_slash_commands_scenario(),
         _skills_over_mcp_scenario(),
@@ -233,12 +273,12 @@ def _a2a_recorders() -> dict[Path, CastRecorder]:
         (a2a_assets / "a2a-client-input-required.cast").relative_to(ROOT): CastRecorder(
             name="a2a-client-input-required",
             command="uv run scripts/a2a_docs_pipeline.py record",
-            notes="Deterministic turn-continuation transcript; regenerated with the A2A batch.",
+            notes="Live session with a local A2A test server; inspect, answer and verify task completion.",
         ),
         (a2a_assets / "a2a-server-card.cast").relative_to(ROOT): CastRecorder(
             name="a2a-server-card",
             command="uv run scripts/a2a_docs_pipeline.py record",
-            notes="Deterministic A2A server card recording; regenerated with the A2A batch.",
+            notes="Local A2A server card recorded with curl and jq.",
         ),
     }
 
@@ -252,15 +292,16 @@ def _cast_recorders() -> dict[Path, CastRecorder]:
         )
         for scenario in _scenarios().values()
     }
-    recorders[(ASSETS / "models" / "llamacpp-local.cast").relative_to(ROOT)] = CastRecorder(
-        name="llamacpp-local",
-        command="fast-agent local -m 'What is MCP in one sentence?'",
-        notes="Live recording of llama server startup and fast-agent local auto-discovery.",
-    )
     recorders[(ASSETS / "herdr" / "herdr-wake-loop.cast").relative_to(ROOT)] = CastRecorder(
         name="herdr-wake-loop",
-        command="asciinema rec docs/docs/assets/herdr/herdr-wake-loop.cast",
-        notes="Live recording of fast-agent launching an hc worker, idling on waiting status, and waking on report-back.",
+        command=(
+            "asciinema rec --cols 120 --rows 23 --idle-time-limit 2.8 "
+            "-c 'hc attach lead' docs/docs/assets/herdr/herdr-wake-loop.cast"
+        ),
+        notes=(
+            "Manual recording in an isolated hc session: a local model fixture launches two checks, "
+            "opens the Live task inspector, and wakes on their reports. No provider cache is used."
+        ),
     )
     recorders.update(_a2a_recorders())
     return recorders
@@ -431,54 +472,100 @@ def asciinema_index_problems() -> list[str]:
     return _asciinema_index_problems()
 
 
+# Captions occupy a tmux status line outside the application screen.
+_KEY_STRIP = """
+caption() {
+  m set-option -t "$SESSION" 'status-format[0]' \\
+    "#[bg=colour80,fg=colour16,bold]  $1  #[bg=colour24,fg=colour231,nobold]  $2"
+}
+
+m set-option -t "$SESSION" status-position top
+m set-option -t "$SESSION" status-style 'bg=colour24,fg=colour231'
+m set-option -t "$SESSION" status on
+
+press() {
+  caption "$1" "$2"
+  sleep 0.25
+  m send-keys -t "$SESSION" "$3"
+  sleep 1
+}
+"""
+
+
 def _model_picker_record_script(scenario: TerminalCastScenario) -> str:
-    startup_wait = os.environ.get("FAST_AGENT_MODEL_PICKER_DEMO_STARTUP_WAIT", "5")
-    navigation_wait = os.environ.get("FAST_AGENT_MODEL_PICKER_DEMO_NAVIGATION_WAIT", "0.55")
-    final_wait = os.environ.get("FAST_AGENT_MODEL_PICKER_DEMO_FINAL_WAIT", "1.2")
-    session = f"fast_agent_docs_{scenario.name.replace('-', '_')}"
+    navigation_wait = os.environ.get("FAST_AGENT_MODEL_PICKER_DEMO_NAVIGATION_WAIT", "1.15")
+    final_wait = os.environ.get("FAST_AGENT_MODEL_PICKER_DEMO_FINAL_WAIT", "1.3")
     command = scenario.shell_command.replace("'", "'\"'\"'")
     return f"""#!/usr/bin/env bash
 set -euo pipefail
 
-SESSION='{session}'
-ROOT='{ROOT}'
+DEMO="$(mktemp -d)"
+mkdir "$DEMO/home" "$DEMO/workspace"
 
-type_slow() {{
-  local target="$1"
-  local text="$2"
-  local delay="$3"
-  local i char
-  for (( i=0; i<${{#text}}; i++ )); do
-    char="${{text:i:1}}"
-    tmux send-keys -l -t "$target" "$char"
-    sleep "$delay"
-  done
+# Use an isolated PTY and inert keys to show the picker's "ready" state.
+m() {{
+  env -i HOME="$DEMO/home" PATH="$PATH" LANG=C.UTF-8 SHELL=/bin/bash \\
+    TERM=xterm-256color COLORTERM=truecolor FAST_AGENT_KEYRING_NOTICE=0 \\
+    OPENAI_API_KEY=fixture-openai ANTHROPIC_API_KEY=fixture-anthropic HF_TOKEN=fixture-huggingface \\
+    tmux -S "$DEMO/tmux.sock" -f /dev/null "$@"
 }}
 
-tmux kill-session -t "$SESSION" 2>/dev/null || true
-tmux new-session -d -s "$SESSION" -x {scenario.cols} -y {scenario.rows} \\
-  "DEMO_FAST_AGENT_HOME=\\$(mktemp -d) && printf '{{}}\\n' > \\\"\\$DEMO_FAST_AGENT_HOME/fast-agent.yaml\\\" && export FAST_AGENT_HOME=\\\"\\$DEMO_FAST_AGENT_HOME\\\" && DEMO_WORKDIR=\\$(mktemp -d -t fast-agent-model-picker.XXXXXX) && cd \\\"\\$DEMO_WORKDIR\\\" && unset ENVIRONMENT_DIR FAST_AGENT_RUNTIME_ENVIRONMENT VIRTUAL_ENV FAST_AGENT_MODEL NO_COLOR && TERM=xterm-256color COLORTERM=truecolor FORCE_COLOR=1 FAST_AGENT_KEYRING_NOTICE=0 bash --noprofile --norc"
-tmux set-option -t "$SESSION" status off >/dev/null
+cleanup() {{
+  m kill-server 2>/dev/null || true
+  rm -rf "$DEMO"
+}}
+trap cleanup EXIT
+
+m new-session -d -s demo -c "$DEMO/workspace" -x {scenario.cols} -y {scenario.rows} '{command}'
+SESSION=demo
+{_KEY_STRIP}
+caption 'Model picker' 'Save a custom model without starting a chat'
+
+for ((attempt = 0; attempt < 60; attempt++)); do
+  if [[ "$(m capture-pane -pt demo)" == *"Choose a model to start."* ]]; then
+    break
+  fi
+  sleep 0.1
+done
+
+if ((attempt == 60)); then
+  echo "The model picker did not open." >&2
+  exit 1
+fi
 
 (
-  sleep 1
-  type_slow "$SESSION" '{command}' 0.035
-  tmux send-keys -t "$SESSION" Enter
-  sleep {startup_wait}
-  tmux send-keys -t "$SESSION" Down
   sleep {navigation_wait}
-  tmux send-keys -t "$SESSION" Down
+  caption 'sol' 'Filter ready models'
+  m send-keys -lt demo sol
   sleep {navigation_wait}
-  tmux send-keys -t "$SESSION" Right
+  caption 'F3' 'Tune the selected model'
+  m send-keys -t demo F3
   sleep {navigation_wait}
-  tmux send-keys -t "$SESSION" Down
+  caption '→ →' 'Raise reasoning effort to xhigh'
+  m send-keys -t demo Right Right
   sleep {navigation_wait}
-  tmux send-keys -t "$SESSION" Down
+  caption '↓  128k' 'Set the context window'
+  m send-keys -t demo Down
+  m send-keys -lt demo 128k
+  sleep {navigation_wait}
+  caption '↓  70' 'Compact at 70% of the window'
+  m send-keys -t demo Down
+  m send-keys -lt demo 70
+  sleep {navigation_wait}
+  caption 'Ctrl+S' 'Save a copy with these defaults'
+  m send-keys -t demo C-s
+  sleep {navigation_wait}
+  caption 'Ctrl+U' 'Clear the suggested name and type sol-focus'
+  m send-keys -t demo C-u
+  m send-keys -lt demo sol-focus
+  sleep {navigation_wait}
+  caption 'Enter' 'Save sol-focus in My Models'
+  m send-keys -t demo Enter
   sleep {final_wait}
-  tmux kill-session -t "$SESSION" 2>/dev/null || true
+  m detach-client -s demo
 ) &
 
-tmux attach-session -t "$SESSION" || true
+m attach-session -t demo
 """
 
 
@@ -492,511 +579,644 @@ def require_recording_tools(tools: tuple[str, ...] = ("asciinema", "tmux")) -> N
         raise RuntimeError("Cannot record docs assets; missing tools: " + ", ".join(missing))
 
 
-def _skills_direct_install_record_script(scenario: TerminalCastScenario) -> str:
-    startup_wait = os.environ.get("FAST_AGENT_SKILLS_DEMO_STARTUP_WAIT", "0.7")
-    command_wait = os.environ.get("FAST_AGENT_SKILLS_DEMO_COMMAND_WAIT", "1.4")
-    update_wait = os.environ.get("FAST_AGENT_SKILLS_DEMO_UPDATE_WAIT", "0.6")
-    final_wait = os.environ.get("FAST_AGENT_SKILLS_DEMO_FINAL_WAIT", "1.0")
-    typing_delay = os.environ.get("FAST_AGENT_SKILLS_DEMO_TYPING_DELAY", "0.045")
+def _terminal_demo_record_script(
+    scenario: TerminalCastScenario,
+    *,
+    workspace: str = "skills-demo",
+    setup: str = "",
+    prepare: str = "",
+    steps: str,
+) -> str:
+    """Record in an isolated workspace and tmux server without user config or credentials."""
     session = f"fast_agent_docs_{scenario.name.replace('-', '_')}"
+    command = scenario.shell_command.replace("'", "'\"'\"'")
     return f"""#!/usr/bin/env bash
 set -euo pipefail
 
 SESSION='{session}'
 ROOT='{ROOT}'
+demo=$(mktemp -d)
+mkdir -p "$demo/home" "$demo/tmux" "$demo/docs/{workspace}/.fast-agent"
+touch "$demo/home/.hushlogin"
+cd "$demo/docs/{workspace}"
+printf '{{}}\\n' > .fast-agent/fast-agent.yaml
+server_pid=
 
-type_slow() {{
-  local target="$1"
-  local text="$2"
-  local delay="$3"
-  local i char
+demo_env() {{
+  env -i HOME="$demo/home" PATH="$PATH" LANG=C.UTF-8 LC_ALL=C.UTF-8 \\
+    TERM=xterm-256color COLORTERM=truecolor SHELL=/bin/bash \\
+    FAST_AGENT_KEYRING_NOTICE=0 TMUX_TMPDIR="$demo/tmux" "$@"
+}}
+
+m() {{
+  demo_env tmux -f /dev/null "$@"
+}}
+
+clean_up() {{
+  m kill-server 2>/dev/null || true
+  if [[ -n "$server_pid" ]]; then
+    kill "$server_pid" 2>/dev/null || true
+    wait "$server_pid" 2>/dev/null || true
+  fi
+  rm -rf "$demo"
+}}
+trap clean_up EXIT
+
+type_line() {{
+  local text="$1" i
   for (( i=0; i<${{#text}}; i++ )); do
-    char="${{text:i:1}}"
-    tmux send-keys -l -t "$target" "$char"
-    sleep "$delay"
+    m send-keys -l -t "$SESSION" "${{text:i:1}}"
+    sleep 0.025
   done
 }}
 
-tmux kill-session -t "$SESSION" 2>/dev/null || true
-tmux new-session -d -s "$SESSION" -x {scenario.cols} -y {scenario.rows} \\
-  "DEMO_FAST_AGENT_HOME=\\$(mktemp -d) && export FAST_AGENT_HOME=\\\"\\$DEMO_FAST_AGENT_HOME\\\" && DEMO_WORKDIR=\\$(mktemp -d -t fast-agent-skills.XXXXXX) && cd \\\"\\$DEMO_WORKDIR\\\" && mkdir -p skill-repo/skills/demo-skill && cat > skill-repo/skills/demo-skill/SKILL.md <<'SKILL'
----
-name: demo-skill
-description: A small local skill installed from a local git repository.
----
+submit() {{
+  type_line "$1"
+  sleep 0.20
+  m send-keys -t "$SESSION" Enter
+}}
 
-# Demo Skill
+wait_for() {{
+  local text="$1" until=$((SECONDS + 20))
+  while (( SECONDS < until )); do
+    if m capture-pane -p -t "$SESSION" | grep -F -- "$text" >/dev/null; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  printf 'Waiting for %s\\n' "$text" >&2
+  m capture-pane -p -t "$SESSION" >&2 || true
+  return 1
+}}
 
-Use this skill to demonstrate direct installation from a local repository.
-SKILL
-git -C skill-repo init -q && git -C skill-repo config user.email docs-demo@example.com && git -C skill-repo config user.name 'Docs Demo' && git -C skill-repo add . && git -C skill-repo commit -q -m 'Initial demo skill'
-unset ENVIRONMENT_DIR FAST_AGENT_RUNTIME_ENVIRONMENT VIRTUAL_ENV NO_COLOR && TERM=xterm-256color COLORTERM=truecolor FORCE_COLOR=1 FAST_AGENT_KEYRING_NOTICE=0 bash --noprofile --norc"
-tmux set-option -t "$SESSION" status off >/dev/null
+{setup}
 
+m new-session -d -s "$SESSION" -x {scenario.cols} -y {scenario.rows} \\
+  '{command}' \\; set-option status off
+{prepare}
 (
-  sleep {startup_wait}
-  type_slow "$SESSION" 'fast-agent skills add ./skill-repo/skills/demo-skill' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  sleep {command_wait}
-  type_slow "$SESSION" 'fast-agent skills update' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  sleep {command_wait}
-  type_slow "$SESSION" 'cat >> skill-repo/skills/demo-skill/SKILL.md' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  sleep 0.2
-  type_slow "$SESSION" '## Updated' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  type_slow "$SESSION" 'A new section from the local repo.' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  tmux send-keys -t "$SESSION" C-d
-  sleep {update_wait}
-  type_slow "$SESSION" 'git -C skill-repo add . && git -C skill-repo commit -m update' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  sleep {update_wait}
-  type_slow "$SESSION" 'fast-agent skills update' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  sleep {command_wait}
-  sleep {final_wait}
-  tmux kill-session -t "$SESSION" 2>/dev/null || true
+  trap 'm kill-session -t "$SESSION" 2>/dev/null || true' EXIT
+  {steps}
+  sleep 1.5
 ) &
-
-tmux attach-session -t "$SESSION" || true
+driver_pid=$!
+m attach-session -t "$SESSION" || true
+wait "$driver_pid"
 """
+
+
+def _skills_demo_git_setup() -> str:
+    return """mkdir -p catalog/field-notes
+cat > catalog/field-notes/SKILL.md <<'SKILL'
+---
+name: field-notes
+description: Turn field observations into a concise, timestamped report.
+---
+
+# Field notes
+
+Group observations by location and preserve their timestamps.
+SKILL
+demo_env git -C catalog init -q
+demo_env git -C catalog config user.email docs@example.com
+demo_env git -C catalog config user.name 'Docs Demo'
+demo_env git -C catalog add .
+demo_env git -C catalog commit -qm 'Add field notes skill'
+
+cat > publish-revision <<'SH'
+#!/usr/bin/env bash
+set -e
+printf '\\n## Checklist\\n\\nFlag any uncertain identifications.\\n' >> catalog/field-notes/SKILL.md
+git -C catalog commit -qam 'Add a checklist to field notes'
+printf 'Published field-notes revision 2.\\n'
+SH
+chmod +x publish-revision
+"""
+
+
+def _llamacpp_quickstart_record_script(scenario: TerminalCastScenario) -> str:
+    return _terminal_demo_record_script(
+        scenario,
+        workspace="llama.cpp",
+        setup=r"""printf '%s\n' "PS1='\$ '" "export CI=1" > .demo-shell
+demo_env fast-agent --no-update-check local --home "$demo/warmup" \
+  -m "Name the capital of France. One word." >"$demo/warmup.log" 2>&1 || {
+    cat "$demo/warmup.log" >&2
+    exit 1
+  }
+""",
+        prepare="""wait_for '$'
+"""
+        + _KEY_STRIP
+        + """
+caption 'fast-agent local' 'Connect to the active llama.cpp model'
+""",
+        steps=f"""sleep 0.4
+  type_line 'fast-agent local'
+  sleep 0.6
+  m send-keys -t "$SESSION" Enter
+  wait_for 'F3 view'
+  sleep 0.6
+  type_line {shlex.quote(scenario.prompt)}
+  sleep 0.4
+  m send-keys -t "$SESSION" Enter
+  wait_for ' out · ctx'
+""",
+    )
+
+
+def _llamacpp_record_script(scenario: TerminalCastScenario) -> str:
+    # A nonstandard loopback port exercises URL entry without publishing a real server address.
+    return _terminal_demo_record_script(
+        scenario,
+        workspace="llama.cpp",
+        setup="""endpoint=http://localhost:19931
+demo_env fast-agent --no-update-check local --home "$demo/warmup" --base-url "$endpoint" \\
+  -m "Translate to Italian (answer only): Thank you" >"$demo/warmup.log" 2>&1 || {
+    echo "Could not warm up llama.cpp at $endpoint" >&2
+    cat "$demo/warmup.log" >&2
+    exit 1
+  }
+""",
+        prepare="""wait_for 'Choose a model to start.'
+"""
+        + _KEY_STRIP
+        + """
+caption 'fast-agent go --model' 'Choose a server in the fullscreen picker'
+""",
+        steps=f"""sleep 1.1
+  press 'Tab' 'Open My Models' Tab
+  press '+' 'Connect to another address' +
+  wait_for 'Endpoint URL'
+  caption 'URL' 'Type or paste the server address (here, an SSH tunnel)'
+  type_line "$endpoint"
+  sleep 1.3
+  press 'Enter' 'Discover models on this server' Enter
+  wait_for 'Discovered models'
+  sleep 1
+  press 'Enter' 'Use this model for the current session' Enter
+  wait_for 'F3 view'
+  caption 'Prompt' 'Send a short translation request'
+  type_line {shlex.quote(scenario.prompt)}
+  sleep 0.4
+  caption 'Enter' 'Run on the loaded model'
+  m send-keys -t "$SESSION" Enter
+  wait_for ' out · ctx'
+  caption 'Reply' 'The answer came from llama.cpp'
+  sleep 1
+""",
+    )
+
+
+def _skills_direct_install_record_script(scenario: TerminalCastScenario) -> str:
+    return _terminal_demo_record_script(
+        scenario,
+        setup=_skills_demo_git_setup()
+        + r"""printf '%s\n' "PS1='\$ '" > .demo-shell
+""",
+        steps="""wait_for '$'
+  sleep 0.4
+  submit 'fast-agent skills add ./catalog/field-notes'
+  wait_for 'Skill Installed'
+  sleep 0.9
+  submit 'fast-agent skills update --check'
+  wait_for 'up to date'
+  sleep 1.1
+  submit './publish-revision'
+  wait_for 'Published field-notes revision 2.'
+  sleep 0.8
+  submit 'fast-agent skills update'
+  wait_for 'updated'
+""",
+    )
 
 
 def _skills_slash_commands_record_script(scenario: TerminalCastScenario) -> str:
-    startup_wait = os.environ.get("FAST_AGENT_SKILLS_SLASH_DEMO_STARTUP_WAIT", "3.5")
-    command_wait = os.environ.get("FAST_AGENT_SKILLS_SLASH_DEMO_COMMAND_WAIT", "1.4")
-    update_wait = os.environ.get("FAST_AGENT_SKILLS_SLASH_DEMO_UPDATE_WAIT", "0.6")
-    final_wait = os.environ.get("FAST_AGENT_SKILLS_SLASH_DEMO_FINAL_WAIT", "1.0")
-    typing_delay = os.environ.get("FAST_AGENT_SKILLS_SLASH_DEMO_TYPING_DELAY", "0.035")
-    session = f"fast_agent_docs_{scenario.name.replace('-', '_')}"
-    command = scenario.shell_command.replace("'", "'\"'\"'")
-    return f"""#!/usr/bin/env bash
-set -euo pipefail
-
-SESSION='{session}'
-ROOT='{ROOT}'
-
-type_slow() {{
-  local target="$1"
-  local text="$2"
-  local delay="$3"
-  local i char
-  for (( i=0; i<${{#text}}; i++ )); do
-    char="${{text:i:1}}"
-    tmux send-keys -l -t "$target" "$char"
-    sleep "$delay"
-  done
-}}
-
-tmux kill-session -t "$SESSION" 2>/dev/null || true
-tmux new-session -d -s "$SESSION" -x {scenario.cols} -y {scenario.rows} \\
-  "DEMO_FAST_AGENT_HOME=\\$(mktemp -d) && printf '{{}}\\n' > \\\"\\$DEMO_FAST_AGENT_HOME/fast-agent.yaml\\\" && export FAST_AGENT_HOME=\\\"\\$DEMO_FAST_AGENT_HOME\\\" && DEMO_WORKDIR=\\$(mktemp -d -t fast-agent-skills-slash.XXXXXX) && cd \\\"\\$DEMO_WORKDIR\\\" && mkdir -p skill-repo/skills/demo-skill && cat > skill-repo/skills/demo-skill/SKILL.md <<'SKILL'
----
-name: demo-skill
-description: A small local skill installed from the TUI.
----
-
-# Demo Skill
-
-Use this skill to demonstrate /skills add and /skills update.
-SKILL
-git -C skill-repo init -q && git -C skill-repo config user.email docs-demo@example.com && git -C skill-repo config user.name 'Docs Demo' && git -C skill-repo add . && git -C skill-repo commit -q -m 'Initial demo skill'
-unset ENVIRONMENT_DIR FAST_AGENT_RUNTIME_ENVIRONMENT VIRTUAL_ENV NO_COLOR && TERM=xterm-256color COLORTERM=truecolor FORCE_COLOR=1 FAST_AGENT_KEYRING_NOTICE=0 TUI__COMPLETION_MENU_RESERVED_LINES=${{TUI__COMPLETION_MENU_RESERVED_LINES:-4}} bash --noprofile --norc"
-tmux set-option -t "$SESSION" status off >/dev/null
-
-(
-  sleep 1
-  type_slow "$SESSION" '{command}' 0.035
-  tmux send-keys -t "$SESSION" Enter
-  sleep {startup_wait}
-  type_slow "$SESSION" '/skills add ./skill-repo/skills/demo-skill' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  sleep {command_wait}
-  type_slow "$SESSION" '! cat >> skill-repo/skills/demo-skill/SKILL.md' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  sleep 0.2
-  type_slow "$SESSION" '## Updated' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  type_slow "$SESSION" 'A new section from the local repo.' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  tmux send-keys -t "$SESSION" C-d
-  sleep {update_wait}
-  type_slow "$SESSION" '! git -C skill-repo add . && git -C skill-repo commit -m update' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  sleep {update_wait}
-  type_slow "$SESSION" '/skills update' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  sleep {command_wait}
-  sleep {final_wait}
-  tmux kill-session -t "$SESSION" 2>/dev/null || true
-) &
-
-tmux attach-session -t "$SESSION" || true
-"""
+    return _terminal_demo_record_script(
+        scenario,
+        setup=_skills_demo_git_setup(),
+        steps="""wait_for 'passthrough'
+  sleep 0.8
+  type_line '/ski'
+  sleep 0.8
+  submit 'lls add ./catalog/field-notes'
+  wait_for 'Installed skill: field-notes'
+  sleep 1.1
+  submit '! ./publish-revision'
+  wait_for 'Published field-notes revision 2.'
+  sleep 0.8
+  submit '/skills update --check'
+  wait_for 'update available'
+  sleep 1.1
+  submit '/skills update'
+  wait_for 'updated'
+""",
+    )
 
 
 def _skills_over_mcp_record_script(scenario: TerminalCastScenario) -> str:
-    startup_wait = os.environ.get("FAST_AGENT_SKILLS_MCP_DEMO_STARTUP_WAIT", "3.5")
-    connect_wait = os.environ.get("FAST_AGENT_SKILLS_MCP_DEMO_CONNECT_WAIT", "6.0")
-    command_wait = os.environ.get("FAST_AGENT_SKILLS_MCP_DEMO_COMMAND_WAIT", "1.4")
-    final_wait = os.environ.get("FAST_AGENT_SKILLS_MCP_DEMO_FINAL_WAIT", "1.0")
-    typing_delay = os.environ.get("FAST_AGENT_SKILLS_MCP_DEMO_TYPING_DELAY", "0.035")
-    server_url = os.environ.get(
-        "FAST_AGENT_SKILLS_MCP_DEMO_SERVER",
-        "https://huggingface.co/mcp",
-    )
-    session = f"fast_agent_docs_{scenario.name.replace('-', '_')}"
-    command = scenario.shell_command.replace("'", "'\"'\"'")
-    server_url = server_url.replace("'", "'\"'\"'")
-    return f"""#!/usr/bin/env bash
-set -euo pipefail
-
-SESSION='{session}'
-ROOT='{ROOT}'
-
-type_slow() {{
-  local target="$1"
-  local text="$2"
-  local delay="$3"
-  local i char
-  for (( i=0; i<${{#text}}; i++ )); do
-    char="${{text:i:1}}"
-    tmux send-keys -l -t "$target" "$char"
-    sleep "$delay"
-  done
-}}
-
-tmux kill-session -t "$SESSION" 2>/dev/null || true
-tmux new-session -d -s "$SESSION" -x {scenario.cols} -y {scenario.rows} \\
-  "DEMO_FAST_AGENT_HOME=\\$(mktemp -d) && printf '{{}}\\n' > \\\"\\$DEMO_FAST_AGENT_HOME/fast-agent.yaml\\\" && export FAST_AGENT_HOME=\\\"\\$DEMO_FAST_AGENT_HOME\\\" && DEMO_WORKDIR=\\$(mktemp -d -t fast-agent-skills-mcp.XXXXXX) && cd \\\"\\$DEMO_WORKDIR\\\" && unset ENVIRONMENT_DIR FAST_AGENT_RUNTIME_ENVIRONMENT VIRTUAL_ENV NO_COLOR && TERM=xterm-256color COLORTERM=truecolor FORCE_COLOR=1 FAST_AGENT_KEYRING_NOTICE=0 TUI__COMPLETION_MENU_RESERVED_LINES=${{TUI__COMPLETION_MENU_RESERVED_LINES:-4}} bash --noprofile --norc"
-tmux set-option -t "$SESSION" status off >/dev/null
-
-(
-  sleep 1
-  type_slow "$SESSION" '{command}' 0.035
-  tmux send-keys -t "$SESSION" Enter
-  sleep {startup_wait}
-  type_slow "$SESSION" '/mcp connect {server_url} --name hf' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  sleep {connect_wait}
-  type_slow "$SESSION" '/mcp' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  sleep {command_wait}
-  type_slow "$SESSION" '/skills registry' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  sleep {command_wait}
-  type_slow "$SESSION" '/skills registry hf' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  sleep {command_wait}
-  type_slow "$SESSION" '/skills search dataset viewer' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  sleep {command_wait}
-  type_slow "$SESSION" '/skills add huggingface-datasets' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  sleep {command_wait}
-  type_slow "$SESSION" '/skills' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  sleep {command_wait}
-  sleep {final_wait}
-  tmux kill-session -t "$SESSION" 2>/dev/null || true
-) &
-
-tmux attach-session -t "$SESSION" || true
+    server_url = os.environ.get("FAST_AGENT_SKILLS_MCP_DEMO_SERVER")
+    setup = ""
+    if server_url is None:
+        server_url = "http://127.0.0.1:8769/mcp"
+        setup = """env -i HOME="$demo/home" PATH="$PATH" LANG=C.UTF-8 \\
+  python "$ROOT/scripts/docs_mcp_skills_server.py" --port 8769 --ready-file "$demo/ready" \\
+    >"$demo/server.log" 2>&1 &
+server_pid=$!
+while [[ ! -f "$demo/ready" ]]; do
+  kill -0 "$server_pid" 2>/dev/null || { cat "$demo/server.log" >&2; exit 1; }
+  sleep 0.05
+done
 """
+    server_url = server_url.replace("'", "'\"'\"'")
+    return _terminal_demo_record_script(
+        scenario,
+        setup=setup,
+        steps=f"""wait_for 'passthrough'
+  sleep 0.8
+  submit '/mcp connect --name field-guide {server_url}'
+  wait_for 'field-guide connected'
+  sleep 1.0
+  submit '/mcp'
+  wait_for 'mcp servers'
+  sleep 0.4
+  m send-keys -t "$SESSION" Enter
+  wait_for '3 live'
+  sleep 1.6
+  m send-keys -t "$SESSION" s
+  wait_for 'trail-brief'
+  sleep 1.4
+  m send-keys -t "$SESSION" Escape
+  wait_for 'passthrough'
+  submit '/skills registry field-guide'
+  wait_for 'Registry set to:'
+  sleep 0.8
+  submit '/skills search field observations'
+  wait_for 'filter: field observations'
+  wait_for 'install local copy (advanced)'
+  sleep 1.6
+  m send-keys -t "$SESSION" Enter
+  wait_for 'SHA-256 verified (unverified publisher)'
+""",
+    )
+
+
+_MCP_DEMO_SERVER = """env -i HOME="$demo/home" PATH="$PATH" LANG=C.UTF-8 \\
+  python "$ROOT/scripts/docs_mcp_image_server.py" --port-file "$demo/port" \\
+    >"$demo/server.log" 2>&1 &
+server_pid=$!
+while [[ ! -s "$demo/port" ]]; do
+  kill -0 "$server_pid" 2>/dev/null || { cat "$demo/server.log" >&2; exit 1; }
+  sleep 0.05
+done
+"""
+
+
+def _navigation_record_script(scenario: TerminalCastScenario) -> str:
+    setup = (
+        _MCP_DEMO_SERVER
+        + """
+mkdir -p .fast-agent/model-overlays
+cat > .fast-agent/model-overlays/docs-demo.yaml <<YAML
+name: docs-demo
+provider: openai
+model: docs-demo
+profile: gpt-4o-mini
+connection:
+  base_url: http://127.0.0.1:$(cat "$demo/port")/v1
+  auth: none
+YAML
+"""
+    )
+    prepare = "wait_for 'F3 view'\n" + _KEY_STRIP
+    if scenario.name != "tui-history":
+        prepare += """submit "/mcp connect http://127.0.0.1:$(cat "$demo/port")/mcp?bouquet=ptc --name hf --no-oauth"
+wait_for 'hf connected'
+"""
+    if scenario.name == "tui-history":
+        prepare += """submit 'Suggest a title for a trail guide.'
+wait_for 'North Ridge on Foot'
+submit 'List three things to pack.'
+wait_for 'windbreaker'
+submit 'Write a one-line introduction.'
+wait_for 'above the pines'
+caption 'Prompt history' 'Reuse a previous question'
+"""
+        steps = """sleep 0.9
+  press '↑' 'Recall the last prompt' Up
+  press '↑' 'Go back one more prompt' Up
+  press '↓' 'Move forward' Down
+  press '↓' 'Return to the empty draft' Down
+  press 'Ctrl+R' 'Search prompt history' C-r
+  wait_for 'filter history'
+  caption 'trail' 'Filter by a word in the prompt'
+  for letter in t r a i l; do
+    m send-keys -l -t "$SESSION" "$letter"
+    sleep 0.14
+  done
+  wait_for '1 of 3'
+  sleep 1
+  press 'Enter' 'Load the match without sending' Enter
+  caption 'Edit' 'Add to the draft before sending'
+  type_line ' Keep it under five words.'
+  wait_for 'guide. Keep it under five words.'
+"""
+    elif scenario.name == "tui-tools":
+        prepare += """submit 'Who am I on Hugging Face?'
+wait_for 'Free plan'
+caption '/tools select' 'Choose definitions for the next message'
+type_line '/tools select'
+"""
+        steps = """sleep 1
+  press 'Enter' 'Open the tool picker' Enter
+  wait_for 'searchable'
+  press 'Ctrl+F' 'In context: the model has this definition' C-f
+  wait_for 'state: in context'
+  sleep 0.7
+  press 'Ctrl+F' 'Not shown: the model has not seen this definition' C-f
+  wait_for 'state: not shown'
+  press 'Space' 'Select the image tool without running it' Space
+  wait_for 'staged 1'
+  sleep 0.7
+  press 'Ctrl+F' 'Called: only the profile tool has run' C-f
+  wait_for 'state: called'
+  sleep 0.7
+  press 'Ctrl+F' 'All: the checkmark stays on the image tool' C-f
+  press 'Enter' 'Add the tool mention to the draft' Enter
+  wait_for '^tool:hf__gr1_z_image_turbo_generate'
+  caption 'Draft' 'Edit the message before sending'
+  type_line ' Paint a lake at sunrise.'
+  wait_for 'Paint a lake at sunrise.'
+"""
+    else:
+        prepare += """caption 'MCP' 'Ask the connected server about your account'
+type_line 'Who am I on Hugging Face?'
+"""
+        steps = """sleep 0.9
+  press 'Enter' 'Send the question' Enter
+  wait_for 'Free plan'
+  sleep 1.3
+  press 'Shift+↑' 'Focus the latest tool group' S-Up
+  press 'Enter' 'Show both steps' Enter
+  wait_for '2 steps'
+  press '↓' 'Select the search' Down
+  press 'Enter' 'See the generated search code' Enter
+  wait_for 'search_tools('
+  sleep 0.8
+  caption '↓ × 3' 'Move past the result and stdout to the profile call'
+  for i in 1 2 3; do
+    sleep 0.5
+    m send-keys -t "$SESSION" Down
+  done
+  sleep 0.7
+  press 'Enter' 'See the Python call and returned profile' Enter
+  wait_for 'profile = await hf__hf_whoami()'
+  sleep 0.8
+  press 'Esc' 'Return to the prompt, leaving both steps open' Escape
+"""
+    return _terminal_demo_record_script(
+        scenario, workspace="navigation", setup=setup, prepare=prepare, steps=steps
+    )
 
 
 def _mcp_tool_schema_record_script(scenario: TerminalCastScenario) -> str:
-    startup_timeout = os.environ.get("FAST_AGENT_TOOL_SCHEMA_DEMO_STARTUP_TIMEOUT", "30")
-    connect_timeout = os.environ.get("FAST_AGENT_TOOL_SCHEMA_DEMO_CONNECT_TIMEOUT", "30")
-    schema_timeout = os.environ.get("FAST_AGENT_TOOL_SCHEMA_DEMO_SCHEMA_TIMEOUT", "30")
-    prompt_timeout = os.environ.get("FAST_AGENT_TOOL_SCHEMA_DEMO_PROMPT_TIMEOUT", "30")
-    input_schema_wait = os.environ.get("FAST_AGENT_TOOL_SCHEMA_DEMO_INPUT_WAIT", "3.0")
-    output_schema_wait = os.environ.get("FAST_AGENT_TOOL_SCHEMA_DEMO_OUTPUT_WAIT", "3.0")
-    output_page_wait = os.environ.get("FAST_AGENT_TOOL_SCHEMA_DEMO_PAGE_WAIT", "2.5")
-    final_wait = os.environ.get("FAST_AGENT_TOOL_SCHEMA_DEMO_FINAL_WAIT", "3.0")
-    typing_delay = os.environ.get("FAST_AGENT_TOOL_SCHEMA_DEMO_TYPING_DELAY", "0.035")
-    server_url = os.environ.get(
-        "FAST_AGENT_TOOL_SCHEMA_DEMO_SERVER",
-        "http://localhost:3000/mcp",
-    )
-    session = f"fast_agent_docs_{scenario.name.replace('-', '_')}"
-    command = scenario.shell_command.replace("'", "'\"'\"'")
-    server_url = server_url.replace("'", "'\"'\"'")
-    return f"""#!/usr/bin/env bash
-set -euo pipefail
-
-SESSION='{session}'
-ROOT='{ROOT}'
-
-type_slow() {{
-  local target="$1"
-  local text="$2"
-  local delay="$3"
-  local i char
-  for (( i=0; i<${{#text}}; i++ )); do
-    char="${{text:i:1}}"
-    tmux send-keys -l -t "$target" "$char"
-    sleep "$delay"
-  done
-}}
-
-wait_for_pane() {{
-  local target="$1"
-  local pattern="$2"
-  local timeout="$3"
-  local attempts=$((timeout * 4))
-  local i
-  for (( i=0; i<attempts; i++ )); do
-    if tmux capture-pane -p -t "$target" -S -5000 | grep -Fq "$pattern"; then
-      return 0
-    fi
-    sleep 0.25
-  done
-  tmux capture-pane -p -t "$target" -S -5000 >&2 || true
-  return 1
-}}
-
-wait_for_prompt() {{
-  local target="$1"
-  local timeout="$2"
-  local attempts=$((timeout * 4))
-  local i
-  for (( i=0; i<attempts; i++ )); do
-    if tmux capture-pane -p -t "$target" -S -8 | grep -Eq '^❯[[:space:]]*$'; then
-      return 0
-    fi
-    sleep 0.25
-  done
-  tmux capture-pane -p -t "$target" -S -50 >&2 || true
-  return 1
-}}
-
-tmux kill-session -t "$SESSION" 2>/dev/null || true
-tmux new-session -d -s "$SESSION" -x {scenario.cols} -y {scenario.rows} \\
-  "DEMO_FAST_AGENT_HOME=\\$(mktemp -d) && printf '{{}}\\n' > \\\"\\$DEMO_FAST_AGENT_HOME/fast-agent.yaml\\\" && export FAST_AGENT_HOME=\\\"\\$DEMO_FAST_AGENT_HOME\\\" && DEMO_WORKDIR=\\$(mktemp -d -t fast-agent-tool-schema.XXXXXX) && cd \\\"\\$DEMO_WORKDIR\\\" && unset ENVIRONMENT_DIR FAST_AGENT_RUNTIME_ENVIRONMENT VIRTUAL_ENV NO_COLOR && TERM=xterm-256color COLORTERM=truecolor FORCE_COLOR=1 FAST_AGENT_KEYRING_NOTICE=0 TUI__COMPLETION_MENU_RESERVED_LINES=${{TUI__COMPLETION_MENU_RESERVED_LINES:-4}} bash --noprofile --norc"
-tmux set-option -t "$SESSION" status off >/dev/null
-
-(
-  trap 'tmux kill-session -t "$SESSION" 2>/dev/null || true' EXIT
+    # Use Live's own transcript navigation: the alternate screen is not in tmux's history.
+    return _terminal_demo_record_script(
+        scenario,
+        workspace="tool-schemas",
+        setup=_MCP_DEMO_SERVER,
+        prepare="wait_for 'F3 view'\n"
+        + _KEY_STRIP
+        + """
+submit "/mcp connect http://127.0.0.1:$(cat "$demo/port")/mcp --name hf --no-oauth"
+wait_for 'hf connected'
+caption '/tools' 'Browse the tools on the connected server'
+type_line '/tools'
+""",
+        steps="""sleep 1
+  press 'Enter' 'Open the tool list' Enter
+  wait_for 'hf__hf_whoami'
+  press '↓' 'Preview the image tool' Down
+  sleep 0.6
+  press '↑' 'Return to the profile tool' Up
   sleep 1
-  type_slow "$SESSION" '{command}' 0.035
-  tmux send-keys -t "$SESSION" Enter
-  wait_for_prompt "$SESSION" {startup_timeout}
-  type_slow "$SESSION" '/mcp connect {server_url} --name hf' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  wait_for_pane "$SESSION" "Connected MCP server 'hf'" {connect_timeout}
-  wait_for_prompt "$SESSION" {prompt_timeout}
-  type_slow "$SESSION" '/tools hf__hf_whoami' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  wait_for_pane "$SESSION" 'Structured output schema' {schema_timeout}
-  wait_for_prompt "$SESSION" {prompt_timeout}
-  tmux copy-mode -t "$SESSION"
-  tmux send-keys -X -t "$SESSION" search-backward 'Input schema'
-  sleep {input_schema_wait}
-  tmux send-keys -X -t "$SESSION" search-forward 'Structured output schema'
-  sleep {output_schema_wait}
-  tmux send-keys -X -t "$SESSION" page-down
-  sleep {output_page_wait}
-  tmux send-keys -X -t "$SESSION" search-backward 'Structured output schema'
-  sleep {final_wait}
-) &
-DRIVER_PID=$!
-
-tmux attach-session -t "$SESSION" || true
-wait "$DRIVER_PID"
-"""
+  press 'Esc' 'Return to the prompt without running a tool' Escape
+  caption '/tools NAME' 'Inspect one tool by name'
+  type_line '/tools hf__hf_whoami'
+  press 'Enter' 'Show the declared schema' Enter
+  wait_for '0 calls in retained history'
+  press 'Page Up' 'Compare the input and structured output schemas' PageUp
+  wait_for 'Input schema'
+  sleep 2
+  press 'Page Down' 'Read the profile fields and their types' PageDown
+  wait_for 'Account plan'
+  sleep 2
+  press 'Page Up' 'Inspecting a definition does not call the tool' PageUp
+  wait_for 'Structured output schema'
+""",
+    )
 
 
 def _hf_image_generation_record_script(scenario: TerminalCastScenario) -> str:
-    startup_wait = os.environ.get("FAST_AGENT_HF_IMAGE_DEMO_STARTUP_WAIT", "8")
-    connect_timeout = os.environ.get("FAST_AGENT_HF_IMAGE_DEMO_CONNECT_TIMEOUT", "60")
-    whoami_timeout = os.environ.get("FAST_AGENT_HF_IMAGE_DEMO_WHOAMI_TIMEOUT", "60")
-    response_timeout = os.environ.get("FAST_AGENT_HF_IMAGE_DEMO_RESPONSE_TIMEOUT", "180")
-    prompt_timeout = os.environ.get("FAST_AGENT_HF_IMAGE_DEMO_PROMPT_TIMEOUT", "60")
-    status_wait = os.environ.get("FAST_AGENT_HF_IMAGE_DEMO_STATUS_WAIT", "2.5")
-    final_wait = os.environ.get("FAST_AGENT_HF_IMAGE_DEMO_FINAL_WAIT", "1")
-    typing_delay = os.environ.get("FAST_AGENT_HF_IMAGE_DEMO_TYPING_DELAY", "0.035")
-    session = f"fast_agent_docs_{scenario.name.replace('-', '_')}"
-    command = scenario.shell_command.replace("'", "'\"'\"'")
-    prompt = scenario.prompt.replace("'", "'\"'\"'")
-    whoami_prompt = os.environ.get(
-        "FAST_AGENT_HF_IMAGE_DEMO_WHOAMI_PROMPT",
-        (
-            "Identify my authenticated Hugging Face username. "
-            "Reply with only the username and no other account details."
-        ),
-    ).replace("'", "'\"'\"'")
-    server_url = os.environ.get(
-        "FAST_AGENT_HF_IMAGE_DEMO_SERVER",
-        "https://huggingface.co/mcp",
-    ).replace("'", "'\"'\"'")
     return f"""#!/usr/bin/env bash
 set -euo pipefail
 
-SESSION='{session}'
+SESSION='{scenario.name}'
 ROOT='{ROOT}'
-HF_TOKEN="${{HF_TOKEN:-}}"
-if [[ -z "$HF_TOKEN" ]]; then
-  HF_TOKEN="$(uv run python -c 'from huggingface_hub import get_token; print(get_token() or "")')"
-fi
-if [[ -z "$HF_TOKEN" ]]; then
-  echo "Set HF_TOKEN or log in with huggingface_hub before recording hf-image-generation." >&2
-  exit 2
-fi
+DEMO="$(mktemp -d)"
+export TMUX_TMPDIR="$DEMO"
+unset TMUX TMUX_PANE
 
-type_slow() {{
-  local target="$1"
-  local text="$2"
-  local delay="$3"
-  local i char
-  for (( i=0; i<${{#text}}; i++ )); do
-    char="${{text:i:1}}"
-    tmux send-keys -l -t "$target" "$char"
-    sleep "$delay"
-  done
+cleanup() {{
+  tmux kill-server 2>/dev/null || true
+  if [[ -n "${{SERVER_PID:-}}" ]]; then
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+  fi
+  rm -rf "$DEMO"
+}}
+trap cleanup EXIT
+
+mkdir -p "$DEMO/home" "$DEMO/work"
+demo_env=(env -i "PATH=$PATH" "HOME=$DEMO/home" LANG=C.UTF-8 SHELL=/bin/bash \\
+  TERM=xterm-256color COLORTERM=truecolor "TMUX_TMPDIR=$TMUX_TMPDIR" FAST_AGENT_KEYRING_NOTICE=0)
+"${{demo_env[@]}}" uv run --no-sync --project "$ROOT" python "$ROOT/scripts/docs_mcp_image_server.py" \\
+  --port-file "$DEMO/port" >"$DEMO/server.log" 2>&1 &
+SERVER_PID=$!
+for _ in {{1..100}}; do
+  if [[ -s "$DEMO/port" ]] && curl -fsS "http://127.0.0.1:$(cat "$DEMO/port")/healthz" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.1
+done
+PORT="$(cat "$DEMO/port")"
+curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null
+
+mkdir -p "$DEMO/work/.fast-agent/model-overlays"
+cat > "$DEMO/work/.fast-agent/fast-agent.yaml" <<YAML
+default_model: studio-demo
+mcp:
+  diagnostics:
+    enabled: true
+    timeline:
+      steps: 60
+      step_seconds: 1
+logger:
+  terminal_images:
+    backend: halfcell
+    width: 80
+YAML
+cat > "$DEMO/work/.fast-agent/model-overlays/studio-demo.yaml" <<YAML
+name: studio-demo
+provider: openai
+model: studio-demo
+profile: gpt-4o-mini
+connection:
+  base_url: http://127.0.0.1:$PORT/v1
+  auth: none
+YAML
+
+"${{demo_env[@]}}" tmux -f /dev/null new-session -d -s "$SESSION" -c "$DEMO/work" \\
+  -x {scenario.cols} -y {scenario.rows} "exec uv run --no-sync --project '$ROOT' {scenario.shell_command}"
+tmux set-option -t "$SESSION" status off
+tmux set-option -as terminal-features ',xterm-256color:RGB'
+
+send() {{
+  tmux send-keys -t "$SESSION" -l "$1"
+  sleep 0.30
+  tmux send-keys -t "$SESSION" Enter
 }}
 
 wait_for_pane() {{
-  local target="$1"
-  local pattern="$2"
-  local timeout="$3"
-  local attempts=$((timeout * 4))
-  local i
-  for (( i=0; i<attempts; i++ )); do
-    if tmux capture-pane -p -t "$target" -S -5000 | grep -Fq "$pattern"; then
+  for _ in {{1..120}}; do
+    if tmux capture-pane -p -t "$SESSION" | grep -F -- "$1" >/dev/null; then
       return 0
     fi
-    sleep 0.25
+    sleep 0.1
   done
-  tmux capture-pane -p -t "$target" -S -5000 >&2 || true
+  tmux capture-pane -p -t "$SESSION" >"$DEMO/failure"
   return 1
 }}
 
-wait_for_prompt() {{
-  local target="$1"
-  local timeout="$2"
-  local attempts=$((timeout * 4))
-  local i
-  for (( i=0; i<attempts; i++ )); do
-    if tmux capture-pane -p -t "$target" -S -8 | grep -Eq '^❯[[:space:]]*$'; then
-      return 0
-    fi
-    sleep 0.25
-  done
-  tmux capture-pane -p -t "$target" -S -50 >&2 || true
-  return 1
-}}
+# Attach asciinema after the Live splash has been replaced by the connected transcript.
+wait_for_pane 'F3 view'
+sleep 0.4
+send "/mcp connect http://127.0.0.1:$PORT/mcp --name hf --no-oauth"
+wait_for_pane 'hf connected · 2 tools'
 
-tmux kill-session -t "$SESSION" 2>/dev/null || true
-tmux new-session -d -e "HF_TOKEN=$HF_TOKEN" -s "$SESSION" -x {scenario.cols} -y {scenario.rows} \\
-  "DEMO_FAST_AGENT_HOME=\\$(mktemp -d) && printf 'mcp:\\n  diagnostics:\\n    enabled: true\\n    timeline:\\n      steps: 60\\n      step_seconds: 1\\n' > \\\"\\$DEMO_FAST_AGENT_HOME/fast-agent.yaml\\\" && export FAST_AGENT_HOME=\\\"\\$DEMO_FAST_AGENT_HOME\\\" && DEMO_WORKDIR=\\$(mktemp -d -t fast-agent-hf-image.XXXXXX) && cd \\\"\\$DEMO_WORKDIR\\\" && unset ENVIRONMENT_DIR FAST_AGENT_RUNTIME_ENVIRONMENT VIRTUAL_ENV NO_COLOR && TERM=xterm-256color COLORTERM=truecolor FORCE_COLOR=1 FAST_AGENT_KEYRING_NOTICE=0 TUI__COMPLETION_MENU_RESERVED_LINES=${{TUI__COMPLETION_MENU_RESERVED_LINES:-4}} LOGGER__TERMINAL_IMAGES__ENABLED=true LOGGER__TERMINAL_IMAGES__BACKEND=halfcell LOGGER__TERMINAL_IMAGES__WIDTH=${{LOGGER__TERMINAL_IMAGES__WIDTH:-96}} LOGGER__TERMINAL_IMAGES__HEIGHT=${{LOGGER__TERMINAL_IMAGES__HEIGHT:-24}} bash --noprofile --norc"
-tmux set-option -t "$SESSION" status off >/dev/null
+drive() {{
+  sleep 0.7
+  send 'Check the example Hugging Face profile.'
+  wait_for_pane 'The fixture profile is' || return
+  sleep 0.65
+  send '{scenario.prompt}'
+  wait_for_pane 'warm light over the ridgeline' || return
+  sleep 3
+  send '/mcp'
+  wait_for_pane 'mcp servers' || return
+  sleep 0.45
+  tmux send-keys -t "$SESSION" Enter
+  wait_for_pane '2026-07-28' || return
+  sleep 1.5
+  tmux send-keys -t "$SESSION" a
+  wait_for_pane 'post sse' || return
+  sleep 2.5
+}}
 
 (
-  sleep 1
-  type_slow "$SESSION" '{command}' 0.035
-  tmux send-keys -t "$SESSION" Enter
-  sleep {startup_wait}
-  type_slow "$SESSION" '/mcp connect {server_url} --name hf --auth $HF_TOKEN --no-oauth' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  wait_for_pane "$SESSION" "Connected MCP server 'hf'" {connect_timeout}
-  wait_for_prompt "$SESSION" {prompt_timeout}
-  type_slow "$SESSION" '{whoami_prompt}' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  wait_for_pane "$SESSION" 'hf_whoami' {whoami_timeout}
-  wait_for_prompt "$SESSION" {prompt_timeout}
-  type_slow "$SESSION" '{prompt}' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  wait_for_pane "$SESSION" '[IMAGE 1:' {response_timeout}
-  wait_for_prompt "$SESSION" {prompt_timeout}
-  type_slow "$SESSION" '/mcp' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  sleep {status_wait}
-  sleep {final_wait}
-  tmux kill-session -t "$SESSION" 2>/dev/null || true
+  if drive; then touch "$DEMO/done"; fi
+  tmux detach-client -s "$SESSION"
 ) &
-
+DRIVER_PID=$!
 tmux attach-session -t "$SESSION" || true
+wait "$DRIVER_PID"
+if [[ ! -f "$DEMO/done" ]]; then
+  cat "$DEMO/failure" "$DEMO/server.log" >&2
+  exit 1
+fi
 """
 
 
 def _mcp_inspect_legacy_record_script(scenario: TerminalCastScenario) -> str:
-    startup_wait = os.environ.get("FAST_AGENT_MCP_LEGACY_DEMO_STARTUP_WAIT", "4")
-    attach_timeout = os.environ.get("FAST_AGENT_MCP_LEGACY_DEMO_ATTACH_TIMEOUT", "30")
-    prompt_timeout = os.environ.get("FAST_AGENT_MCP_LEGACY_DEMO_PROMPT_TIMEOUT", "30")
-    status_timeout = os.environ.get("FAST_AGENT_MCP_LEGACY_DEMO_STATUS_TIMEOUT", "30")
-    ping_wait = os.environ.get("FAST_AGENT_MCP_LEGACY_DEMO_PING_WAIT", "3")
-    status_wait = os.environ.get("FAST_AGENT_MCP_LEGACY_DEMO_STATUS_WAIT", "2")
-    typing_delay = os.environ.get("FAST_AGENT_MCP_LEGACY_DEMO_TYPING_DELAY", "0.035")
     session = f"fast_agent_docs_{scenario.name.replace('-', '_')}"
-    command = scenario.shell_command.replace("'", "'\"'\"'")
     return f"""#!/usr/bin/env bash
 set -euo pipefail
 
 SESSION='{session}'
 ROOT='{ROOT}'
 PORT="${{FAST_AGENT_MCP_LEGACY_DEMO_PORT:-43177}}"
-SERVER_LOG="$(mktemp -t fast-agent-mcp-legacy.XXXXXX.log)"
-DEMO_FAST_AGENT_HOME="$(mktemp -d)"
-DEMO_WORKDIR="$(mktemp -d -t fast-agent-mcp-legacy.XXXXXX)"
+DEMO="$(mktemp -d)"
+WORK=/tmp/fast-agent-docs-legacy
+if ! mkdir -m 700 "$WORK"; then
+  rmdir "$DEMO"
+  exit 1
+fi
+mkdir "$DEMO/home"
+cd "$WORK"
+
+clean_env() {{
+  env -i HOME="$DEMO/home" PATH="$ROOT/.venv/bin:$(dirname "$(command -v uv)"):/usr/bin:/bin" \\
+    LANG=C.UTF-8 TERM=xterm-256color COLORTERM=truecolor \\
+    FAST_AGENT_HOME="$DEMO/home" FAST_AGENT_KEYRING_NOTICE=0 TMUX_TMPDIR="$DEMO" "$@"
+}}
+
+t() {{
+  clean_env tmux -f /dev/null -T RGB "$@"
+}}
 
 cleanup() {{
-  tmux kill-session -t "$SESSION" 2>/dev/null || true
+  if t has-session -t "$SESSION" 2>/dev/null; then
+    # Close Live after the recording's tmux client has detached.
+    t send-keys -t "$SESSION" Escape Escape C-c 2>/dev/null || true
+    sleep 0.15
+    t send-keys -t "$SESSION" C-c 2>/dev/null || true
+    for _ in {{1..20}}; do
+      if ! t has-session -t "$SESSION" 2>/dev/null; then
+        break
+      fi
+      sleep 0.1
+    done
+    t kill-server 2>/dev/null || true
+  fi
   if [[ -n "${{SERVER_PID:-}}" ]]; then
     kill "$SERVER_PID" 2>/dev/null || true
     wait "$SERVER_PID" 2>/dev/null || true
   fi
-  rm -rf "$DEMO_FAST_AGENT_HOME" "$DEMO_WORKDIR"
-  rm -f "$SERVER_LOG"
+  rm -rf "$DEMO" "$WORK"
 }}
 trap cleanup EXIT
 
 type_slow() {{
-  local target="$1"
-  local text="$2"
-  local delay="$3"
-  local i char
+  local text="$1"
+  local i
   for (( i=0; i<${{#text}}; i++ )); do
-    char="${{text:i:1}}"
-    tmux send-keys -l -t "$target" "$char"
-    sleep "$delay"
+    t send-keys -l -t "$SESSION" "${{text:i:1}}"
+    sleep 0.04
   done
 }}
 
 wait_for_pane() {{
   local target="$1"
   local pattern="$2"
-  local timeout="$3"
-  local attempts=$((timeout * 4))
-  local i
-  for (( i=0; i<attempts; i++ )); do
-    if tmux capture-pane -p -t "$target" -S -5000 | grep -Fq "$pattern"; then
+  local i pane
+  for (( i=0; i<200; i++ )); do
+    pane="$(t capture-pane -p -t "$target")" || return 1
+    if grep -F "$pattern" <<< "$pane" >/dev/null; then
       return 0
     fi
-    sleep 0.25
+    sleep 0.1
   done
-  tmux capture-pane -p -t "$target" -S -5000 >&2 || true
+  t capture-pane -p -t "$target" >&2 || true
   return 1
 }}
 
 wait_for_prompt() {{
-  local target="$1"
-  local timeout="$2"
-  local attempts=$((timeout * 4))
-  local i
-  for (( i=0; i<attempts; i++ )); do
-    if tmux capture-pane -p -t "$target" -S -8 | grep -Eq '^❯[[:space:]]*$'; then
-      return 0
-    fi
-    sleep 0.25
-  done
-  tmux capture-pane -p -t "$target" -S -50 >&2 || true
-  return 1
+  wait_for_pane "$SESSION" '❯'
 }}
 
-cat > "$DEMO_FAST_AGENT_HOME/fast-agent.yaml" <<YAML
+cat > fast-agent.yaml <<YAML
+logger:
+  level: error
 mcp:
   diagnostics:
     enabled: true
@@ -1008,103 +1228,157 @@ mcp:
       transport: http
       url: http://127.0.0.1:$PORT/mcp
       protocol_mode: legacy
-      ping_interval_seconds: 1
+      ping_interval_seconds: 3
       max_missed_pings: 3
       load_on_start: false
 YAML
 
-cd "$ROOT"
-uv run python scripts/docs_mcp_legacy_server.py --port "$PORT" >"$SERVER_LOG" 2>&1 &
+clean_env env UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never \\
+  uv run --no-sync --project "$ROOT" python "$ROOT/scripts/docs_mcp_legacy_server.py" \\
+  --port "$PORT" >"$DEMO/server.log" 2>&1 &
 SERVER_PID=$!
 for _ in {{1..100}}; do
-  if curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null; then
+  if clean_env curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; then
     break
   fi
   if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-    cat "$SERVER_LOG" >&2
+    cat "$DEMO/server.log" >&2
     exit 1
   fi
   sleep 0.1
 done
-curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null
+clean_env curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null
 
-tmux kill-session -t "$SESSION" 2>/dev/null || true
-tmux new-session -d -s "$SESSION" -x {scenario.cols} -y {scenario.rows} \\
-  "cd '$DEMO_WORKDIR' && export FAST_AGENT_HOME='$DEMO_FAST_AGENT_HOME' && unset ENVIRONMENT_DIR FAST_AGENT_RUNTIME_ENVIRONMENT VIRTUAL_ENV NO_COLOR && PYTHONWARNINGS=ignore::UserWarning TERM=xterm-256color COLORTERM=truecolor FORCE_COLOR=1 FAST_AGENT_KEYRING_NOTICE=0 TUI__COMPLETION_MENU_RESERVED_LINES=${{TUI__COMPLETION_MENU_RESERVED_LINES:-4}} bash --noprofile --norc"
-tmux set-option -t "$SESSION" status off >/dev/null
+t new-session -d -s "$SESSION" -x {scenario.cols} -y {scenario.rows} \\
+  'exec {scenario.shell_command}'
+t set-option -t "$SESSION" status off
 
 (
-  sleep 1
-  type_slow "$SESSION" '{command}' 0.035
-  tmux send-keys -t "$SESSION" Enter
-  sleep {startup_wait}
-  wait_for_prompt "$SESSION" {prompt_timeout}
-  type_slow "$SESSION" '/mcp attach legacy_remote' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  wait_for_pane "$SESSION" "Attached configured MCP server 'legacy_remote'" {attach_timeout}
-  wait_for_prompt "$SESSION" {prompt_timeout}
-  sleep {ping_wait}
-  type_slow "$SESSION" '/mcp' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  wait_for_pane "$SESSION" 'Docs Legacy Remote' {status_timeout}
-  sleep {status_wait}
-  tmux kill-session -t "$SESSION" 2>/dev/null || true
+  trap 't detach-client -s "$SESSION" 2>/dev/null || true' EXIT
+  wait_for_prompt
+  sleep 1.1
+  type_slow '/mcp attach legacy_remote'
+  t send-keys -t "$SESSION" Enter
+  wait_for_pane "$SESSION" 'legacy_remote attached'
+  sleep 6.25
+  type_slow '/mcp'
+  t send-keys -t "$SESSION" Enter
+  wait_for_pane "$SESSION" 'mcp servers'
+  sleep 0.8
+  t send-keys -t "$SESSION" Enter
+  wait_for_pane "$SESSION" 'Docs Legacy Remote'
+  wait_for_pane "$SESSION" 'docs-legacy-session'
+  wait_for_pane "$SESSION" 'ping 3s'
+  sleep 1.05
+  t send-keys -t "$SESSION" a
+  wait_for_pane "$SESSION" 'post json'
+  wait_for_pane "$SESSION" 'every 3s'
+  sleep 2
 ) &
-
-tmux attach-session -t "$SESSION" || true
+DRIVER_PID=$!
+t attach-session -t "$SESSION"
+wait "$DRIVER_PID"
 """
 
 
 def _elicitation_sandbox_record_script(scenario: TerminalCastScenario) -> str:
-    startup_wait = os.environ.get("FAST_AGENT_ELICITATION_DEMO_STARTUP_WAIT", "4")
-    field_wait = os.environ.get("FAST_AGENT_ELICITATION_DEMO_FIELD_WAIT", "0.45")
-    final_wait = os.environ.get("FAST_AGENT_ELICITATION_DEMO_FINAL_WAIT", "2")
-    typing_delay = os.environ.get("FAST_AGENT_ELICITATION_DEMO_TYPING_DELAY", "0.045")
     session = f"fast_agent_docs_{scenario.name.replace('-', '_')}"
-    command = scenario.shell_command.replace("'", "'\"'\"'")
-    workdir = ROOT / "examples" / "mcp" / "elicitations"
+    server = ROOT / "examples" / "mcp" / "elicitations" / "sandbox_server.py"
     return f"""#!/usr/bin/env bash
 set -euo pipefail
 
 SESSION='{session}'
+DEMO="$(mktemp -d)"
+WORK=/tmp/fast-agent-docs-sandbox
+if ! mkdir -m 700 "$WORK"; then
+  rmdir "$DEMO"
+  exit 1
+fi
+mkdir "$DEMO/home"
+cd "$WORK"
 
-type_slow() {{
-  local target="$1"
-  local text="$2"
-  local delay="$3"
-  local i char
-  for (( i=0; i<${{#text}}; i++ )); do
-    char="${{text:i:1}}"
-    tmux send-keys -l -t "$target" "$char"
-    sleep "$delay"
-  done
+t() {{
+  env -i HOME="$DEMO/home" PATH="{ROOT}/.venv/bin:$(dirname "$(command -v uv)"):/usr/bin:/bin" \\
+    LANG=C.UTF-8 TERM=xterm-256color COLORTERM=truecolor FAST_AGENT_HOME="$DEMO/home" FAST_AGENT_KEYRING_NOTICE=0 \\
+    UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never TMUX_TMPDIR="$DEMO" tmux -f /dev/null -T RGB "$@"
 }}
 
-tmux kill-session -t "$SESSION" 2>/dev/null || true
-tmux new-session -d -s "$SESSION" -x {scenario.cols} -y {scenario.rows} \\
-  "cd '{workdir}' && unset ENVIRONMENT_DIR FAST_AGENT_HOME FAST_AGENT_RUNTIME_HOME FAST_AGENT_RUNTIME_ENVIRONMENT VIRTUAL_ENV NO_COLOR && PS1='' TERM=xterm-256color COLORTERM=truecolor FORCE_COLOR=1 bash --noprofile --norc"
-tmux set-option -t "$SESSION" status off >/dev/null
+cleanup() {{
+  if t has-session -t "$SESSION" 2>/dev/null; then
+    # Close Live after the recording's tmux client has detached.
+    t send-keys -t "$SESSION" Escape Escape C-c 2>/dev/null || true
+    sleep 0.15
+    t send-keys -t "$SESSION" C-c 2>/dev/null || true
+    for _ in {{1..20}}; do
+      if ! t has-session -t "$SESSION" 2>/dev/null; then
+        break
+      fi
+      sleep 0.1
+    done
+    t kill-server 2>/dev/null || true
+  fi
+  rm -rf "$DEMO" "$WORK"
+}}
+trap cleanup EXIT
+
+wait_for_pane() {{
+  local pattern="$1"
+  local i pane
+  for (( i=0; i<200; i++ )); do
+    pane="$(t capture-pane -p -t "$SESSION")" || return 1
+    if grep -F "$pattern" <<< "$pane" >/dev/null; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  t capture-pane -p -t "$SESSION" >&2 || true
+  return 1
+}}
+
+cp '{server}' sandbox_server.py
+cat > fast-agent.yaml <<'YAML'
+logger:
+  level: error
+mcp:
+  servers:
+    sandbox:
+      target: "uv run --no-sync --offline --project '{ROOT}' python sandbox_server.py"
+      protocol_mode: modern
+      elicitation:
+        mode: forms
+YAML
+
+t new-session -d -s "$SESSION" -x {scenario.cols} -y {scenario.rows} \\
+  'exec {scenario.shell_command}'
+t set-option -t "$SESSION" status off
 
 (
-  sleep 1
-  type_slow "$SESSION" '{command}' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  sleep {startup_wait}
-  tmux send-keys -t "$SESSION" Down
-  sleep {field_wait}
-  tmux send-keys -t "$SESSION" Down Space
-  sleep {field_wait}
-  tmux send-keys -t "$SESSION" Tab Home Delete 2
-  sleep {field_wait}
-  tmux send-keys -t "$SESSION" Tab Home Delete Delete Delete
-  type_slow "$SESSION" '1.00' {typing_delay}
-  sleep {field_wait}
-  tmux send-keys -t "$SESSION" Tab Enter
-  sleep {final_wait}
-  tmux kill-session -t "$SESSION" 2>/dev/null || true
+  trap 't detach-client -s "$SESSION" 2>/dev/null || true' EXIT
+  wait_for_pane '❯'
+  sleep 1.1
+  text='{scenario.prompt}'
+  for (( i=0; i<${{#text}}; i++ )); do
+    t send-keys -l -t "$SESSION" "${{text:i:1}}"
+    sleep 0.035
+  done
+  t send-keys -t "$SESSION" Enter
+  wait_for_pane 'Start t4-small sandbox at $0.40 per hour?'
+  sleep 1.2
+  t send-keys -t "$SESSION" Left
+  wait_for_pane 'eu-west-1'
+  sleep 0.7
+  t send-keys -t "$SESSION" Tab C-u 2
+  sleep 0.7
+  t send-keys -t "$SESSION" Tab C-u 1
+  sleep 1.2
+  t send-keys -t "$SESSION" Enter
+  wait_for_pane 'SIMULATED: started sandbox'
+  wait_for_pane 'No infrastructure or billing was created.'
+  sleep 2
 ) &
-
-tmux attach-session -t "$SESSION" || true
+DRIVER_PID=$!
+t attach-session -t "$SESSION"
+wait "$DRIVER_PID"
 """
 
 
@@ -1156,8 +1430,14 @@ def build() -> int:
 
 
 def _record_script(scenario: TerminalCastScenario) -> str:
+    if scenario.name in {"tui-history", "tui-transcript", "tui-tools"}:
+        return _navigation_record_script(scenario)
     if scenario.name == "model-picker":
         return _model_picker_record_script(scenario)
+    if scenario.name == "llamacpp-quickstart":
+        return _llamacpp_quickstart_record_script(scenario)
+    if scenario.name == "llamacpp-local":
+        return _llamacpp_record_script(scenario)
     if scenario.name == "skills-direct-install":
         return _skills_direct_install_record_script(scenario)
     if scenario.name == "skills-slash-commands":
@@ -1173,68 +1453,110 @@ def _record_script(scenario: TerminalCastScenario) -> str:
     if scenario.name == "elicitation-sandbox":
         return _elicitation_sandbox_record_script(scenario)
 
-    typing_delay = os.environ.get("FAST_AGENT_TUI_DEMO_TYPING_DELAY", "0.055")
-    shell_delay = os.environ.get("FAST_AGENT_TUI_DEMO_SHELL_TYPING_DELAY", "0.045")
-    startup_wait = os.environ.get("FAST_AGENT_TUI_DEMO_STARTUP_WAIT", "8")
-    response_wait = os.environ.get("FAST_AGENT_TUI_DEMO_RESPONSE_WAIT", "14")
-    shell_wait = os.environ.get("FAST_AGENT_TUI_DEMO_SHELL_WAIT", "5")
-    show_exit = os.environ.get("FAST_AGENT_TUI_DEMO_SHOW_EXIT", "").lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
-    session = f"fast_agent_docs_{scenario.name.replace('-', '_')}"
-    prompt = scenario.prompt.replace("'", "'\"'\"'")
-    command = scenario.shell_command.replace("'", "'\"'\"'")
-    exit_block = (
-        """
-  type_slow "$SESSION" '/exit' 0.035
-  tmux send-keys -t "$SESSION" Enter
-  sleep 1"""
-        if show_exit
-        else """
-  sleep 1"""
-    )
+    # The remaining scenario is tui-shell. Give the app and tmux an isolated
+    # environment so local configs, terminal overrides and credentials stay out.
     return f"""#!/usr/bin/env bash
 set -euo pipefail
 
-SESSION='{session}'
-ROOT='{ROOT}'
+if [[ $# == 0 ]]; then
+  scratch="$(mktemp -d -t fa-shell.XXXXXX)"
+  mkdir "$scratch/home"
+  exec env -i HOME="$scratch/home" PATH="$PATH" SHELL=/bin/bash LANG=C.UTF-8 \\
+    TERM=xterm-256color COLORTERM=truecolor TMUX_TMPDIR="$scratch" ROOT='{ROOT}' \\
+    FAST_AGENT_HOME="$scratch/home/.fast-agent" FAST_AGENT_KEYRING_NOTICE=0 \\
+    GIT_CONFIG_NOSYSTEM=1 bash --noprofile --norc "$0" "$scratch"
+fi
 
-type_slow() {{
-  local target="$1"
-  local text="$2"
-  local delay="$3"
-  local i char
-  for (( i=0; i<${{#text}}; i++ )); do
-    char="${{text:i:1}}"
-    tmux send-keys -l -t "$target" "$char"
-    sleep "$delay"
+scratch="$1"
+SESSION=fast_agent_docs_tui_shell
+
+tm() {{ tmux -f /dev/null "$@"; }}
+cleanup() {{
+  tm kill-server 2>/dev/null || true
+  rm -rf "$scratch"
+}}
+trap cleanup EXIT
+
+wait_for() {{
+  local text="$1"
+  for _ in {{1..150}}; do
+    if tm capture-pane -p -t "$SESSION" | grep -Fq -- "$text"; then
+      return 0
+    fi
+    sleep 0.1
   done
+  printf 'Live demo did not show: %s\\n' "$text" >&2
+  tm capture-pane -p -t "$SESSION" >&2 || true
+  return 1
 }}
 
-tmux kill-session -t "$SESSION" 2>/dev/null || true
-tmux new-session -d -s "$SESSION" -x {scenario.cols} -y {scenario.rows} \\
-  "DEMO_FAST_AGENT_HOME=\\$(mktemp -d) && printf '{{}}\\n' > \\\"\\$DEMO_FAST_AGENT_HOME/fast-agent.yaml\\\" && export FAST_AGENT_HOME=\\\"\\$DEMO_FAST_AGENT_HOME\\\" && DEMO_WORKDIR=\\$(mktemp -d -t fast-agent-demo.XXXXXX) && cd \\\"\\$DEMO_WORKDIR\\\" && git init -q && git config user.email docs@example.invalid && git config user.name 'Docs Demo' && printf '# Demo workspace\\n' > README.md && git add README.md && git commit -qm init && printf '\\nLocal edit\\n' >> README.md && unset ENVIRONMENT_DIR FAST_AGENT_RUNTIME_ENVIRONMENT VIRTUAL_ENV NO_COLOR && TERM=xterm-256color COLORTERM=truecolor FORCE_COLOR=1 FAST_AGENT_KEYRING_NOTICE=0 TUI__COMPLETION_MENU_RESERVED_LINES=${{TUI__COMPLETION_MENU_RESERVED_LINES:-4}} bash --noprofile --norc"
-tmux set-option -t "$SESSION" status off >/dev/null
+type_command() {{
+  local text="$1" i
+  for (( i=0; i<${{#text}}; i++ )); do
+    tm send-keys -t "$SESSION" -l "${{text:i:1}}"
+    sleep 0.045
+  done
+  sleep 0.25
+  tm send-keys -t "$SESSION" Enter
+}}
+
+mkdir -p "$FAST_AGENT_HOME" "$scratch/trail-guide"
+printf '{{}}\\n' > "$FAST_AGENT_HOME/fast-agent.yaml"
+cd "$scratch/trail-guide"
+git init -q -b main
+cat > README.md <<'GUIDE'
+# North Ridge trail guide
+
+- Distance: 8 km loop
+- Start: Alder Creek trailhead
+- Season: May–October
+GUIDE
+git add README.md
+git -c user.name='Docs Demo' -c user.email=docs@example.invalid commit -qm 'Add trail guide'
+sed -i 's/8 km loop/9 km loop/; s/May–October/June–October/' README.md
+printf 'Check signage at the creek crossing.\\n' > field-notes.md
+
+tm new-session -d -s "$SESSION" -x {scenario.cols} -y {scenario.rows} \\
+  'exec {scenario.shell_command}'
+tm set-option -t "$SESSION" status off
+wait_for 'F4 stats'
+
+# Enter the recording on the first useful Live frame, not a setup shell or splash.
+tm send-keys -t "$SESSION" -l '! git status -sb'
+tm send-keys -t "$SESSION" Enter
+wait_for '?? field-notes.md'
 
 (
-  sleep 1
-  type_slow "$SESSION" '{command}' 0.035
-  tmux send-keys -t "$SESSION" Enter
-  sleep {startup_wait}
-  type_slow "$SESSION" '{prompt}' {typing_delay}
-  tmux send-keys -t "$SESSION" Enter
-  sleep {response_wait}
-  type_slow "$SESSION" '! git status' {shell_delay}
-  tmux send-keys -t "$SESSION" Enter
-  sleep {shell_wait}
-{exit_block}
-  tmux kill-session -t "$SESSION" 2>/dev/null || true
-) &
+  trap 'tm detach-client -s "$SESSION" 2>/dev/null || true' EXIT
+  for _ in {{1..50}}; do
+    if [[ -n "$(tm list-clients -t "$SESSION")" ]]; then
+      break
+    fi
+    sleep 0.1
+  done
+  sleep 0.9
 
-tmux attach-session -t "$SESSION" || true
+  type_command '! git diff -- README.md'
+  wait_for '+- Season: June–October'
+  sleep 1.4
+
+  tm send-keys -t "$SESSION" F4
+  wait_for 'No inference requests yet'
+  sleep 1.4
+  tm send-keys -t "$SESSION" F4
+  sleep 0.35
+
+  type_command '!!! git diff --stat'
+  wait_for 'copied output into prompt draft'
+  sleep 1.4
+  # Finish in the editable draft; moving the caret gives playback a reading beat.
+  tm send-keys -t "$SESSION" Home
+  sleep 0.2
+  tm send-keys -t "$SESSION" End
+) &
+driver_pid=$!
+tm attach-session -t "$SESSION"
+wait "$driver_pid"
 """
 
 
@@ -1259,14 +1581,33 @@ def record(name: str) -> int:
         record_asciinema_cast(
             output=scenario.output,
             title=scenario.title,
-            command=str(driver),
+            command=shlex.quote(str(driver)),
             cols=scenario.cols,
             rows=scenario.rows,
             idle_time_limit=scenario.idle_time_limit,
-            cleanup_session=f"fast_agent_docs_{name.replace('-', '_')}",
         )
+    if name in {
+        "tui-history",
+        "tui-transcript",
+        "tui-tools",
+        "model-picker",
+        "mcp-tool-schema",
+        "llamacpp-quickstart",
+        "llamacpp-local",
+    }:
+        _skip_demo_setup(scenario.output)
     print(f"Recorded {scenario.output.relative_to(ROOT)}")
     return 0
+
+
+def _skip_demo_setup(path: Path) -> None:
+    """Start the v2 replay at tmux attachment, not while seeding the conversation."""
+    header, *lines = path.read_text(encoding="utf-8").splitlines()
+    events = [json.loads(line) for line in lines]
+    start = events[0][0]
+    for event in events:
+        event[0] = round(event[0] - start, 6)
+    path.write_text(header + "\n" + "".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
 
 
 def record_asciinema_cast(
@@ -1277,12 +1618,16 @@ def record_asciinema_cast(
     cols: int,
     rows: int,
     idle_time_limit: float = 1.3,
-    cleanup_session: str | None = None,
     cwd: Path = ROOT,
+    env: dict[str, str] | None = None,
 ) -> None:
     """Record an asciinema cast using docs-wide defaults and cleanup rules."""
     output.parent.mkdir(parents=True, exist_ok=True)
-    try:
+    # asciinema 2 can exit successfully even if the driver failed. Only replace
+    # a published demo after its isolated driver has finished all steps.
+    with tempfile.TemporaryDirectory(prefix="fast-agent-record-") as directory:
+        recorded = Path(directory) / output.name
+        done = Path(directory) / "done"
         subprocess.run(
             [
                 "asciinema",
@@ -1297,16 +1642,19 @@ def record_asciinema_cast(
                 "-t",
                 title,
                 "-c",
-                command,
-                str(output),
+                f"({command}) && touch {shlex.quote(str(done))}",
+                str(recorded),
             ],
             cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
             check=True,
         )
-    finally:
-        if cleanup_session:
-            subprocess.run(["tmux", "kill-session", "-t", cleanup_session], check=False)
-    _trim_terminal_teardown(output)
+        if not done.exists():
+            raise RuntimeError(f"Recording driver failed for {output.name}")
+        _trim_terminal_teardown(recorded)
+        shutil.copyfile(recorded, output)
 
 
 def _is_terminal_teardown_event(line: str) -> bool:
@@ -1365,7 +1713,10 @@ def main() -> int:
         print(f"Wrote {ASCIINEMA_INDEX.relative_to(ROOT)}")
         return 0
     if args.command == "record":
-        return record(args.scenario)
+        status = record(args.scenario)
+        if status == 0:
+            _write_asciinema_index()
+        return status
     raise AssertionError(args.command)
 
 

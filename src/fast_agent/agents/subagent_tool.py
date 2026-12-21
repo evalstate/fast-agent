@@ -14,6 +14,7 @@ from fastmcp.tools import ToolResult
 from mcp_types import TextContent
 from pydantic import Field
 
+import fast_agent.trace as trace
 from fast_agent.agents.current_user_message import (
     CurrentUserMessage,
     get_current_user_message,
@@ -547,23 +548,24 @@ def install_subagent_tool(
             parent_tool_call_id=parent_tool_call_id,
         )
         try:
-            clone = await agent.spawn_isolated_instance(
-                name=child_name,
-                model=model,
-                for_subagent=True,
-            )
-            clone.set_session_history_persistence_enabled(False)
-            clone.remove_tool(SUBAGENT_TOOL_NAME)
-            clone.load_message_history([])
-            progress.attach(clone)
-            clone.tool_runner_hooks = ToolAgent._merge_tool_runner_hooks(
-                clone.tool_runner_hooks,
-                _subagent_progress_hooks(progress),
-            )
-            with _child_chat_suppressed(clone):
-                response = await clone.generate([child_input])
-            status = "completed"
-            response_text = response.last_text() or ""
+            with trace.child(child_name, call_id=parent_tool_call_id):
+                clone = await agent.spawn_isolated_instance(
+                    name=child_name,
+                    model=model,
+                    for_subagent=True,
+                )
+                clone.set_session_history_persistence_enabled(False)
+                clone.remove_tool(SUBAGENT_TOOL_NAME)
+                clone.load_message_history([])
+                progress.attach(clone)
+                clone.tool_runner_hooks = ToolAgent._merge_tool_runner_hooks(
+                    clone.tool_runner_hooks,
+                    _subagent_progress_hooks(progress),
+                )
+                with _child_chat_suppressed(clone):
+                    response = await clone.generate([child_input])
+                status = "completed"
+                response_text = response.last_text() or ""
         except asyncio.CancelledError as exc:
             status = "cancelled"
             cancellation = exc

@@ -25,7 +25,8 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
 from mcp_types import ContentBlock, EmbeddedResource, ImageContent, ResourceLink, TextContent
 
-from fast_agent.constants import FAST_AGENT_COMPACTION_CHANNEL, REASONING
+from fast_agent import trace
+from fast_agent.constants import FAST_AGENT_COMPACTION_CHANNEL, GOOGLE_SIGNED_PARTS, REASONING
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.event_progress import ProgressAction
 from fast_agent.history.turns import is_user_prompt, total_user_turns, user_turn_starts
@@ -47,6 +48,8 @@ from fast_agent.utils.count_display import format_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping
+
+    from mcp import Tool
 
     from fast_agent.config import CompactionSettings
     from fast_agent.context import Context
@@ -275,7 +278,9 @@ def estimate_tokens(messages: list[PromptMessageExtended]) -> int:
                 except Exception:
                     chars += 64
         if message.channels:
-            for blocks in message.channels.values():
+            for name, blocks in message.channels.items():
+                if name == GOOGLE_SIGNED_PARTS:
+                    continue  # Opaque replay metadata, not additional text.
                 for block in blocks:
                     if _is_image(block):
                         images += 1
@@ -785,8 +790,11 @@ async def _client_summary(
     prompt_text: str,
     *,
     context_window: int | None = None,
+    tools: list[Tool] | None = None,
 ) -> _CheckpointContent:
-    """Summarize with a side-channel call to the agent's own model (no tools)."""
+    """Summarize with a side-channel call, never running tools."""
+    if not tools or not getattr(llm, "supports_compaction_tool_schemas", False):
+        tools = None
     summary_max_tokens = _resolve_summary_max_tokens(llm, context_window)
     prepared_source = _trim_summary_source_for_budget(
         summary_source,
@@ -794,12 +802,18 @@ async def _client_summary(
         context_window=context_window,
         summary_max_tokens=summary_max_tokens,
     )
-    summary_params = RequestParams(max_tokens=summary_max_tokens)
-    try:
+
+    async def generate(
+        source: list[PromptMessageExtended], max_tokens: int
+    ) -> PromptMessageExtended:
+        params = RequestParams(max_tokens=max_tokens)
+        if tools:
+            params.sampling_tool_choice = "none"
         with _compacting(llm):
-            response = await llm.generate(
-                prepared_source + [Prompt.user(request_text)], summary_params, tools=None
-            )
+            return await llm.generate(source + [Prompt.user(request_text)], params, tools=tools)
+
+    try:
+        response = await generate(prepared_source, summary_max_tokens)
     except Exception as exc:
         if not is_context_length_overflow_error(exc):
             raise
@@ -823,12 +837,9 @@ async def _client_summary(
             summary_max_tokens=retry_max_tokens,
             budget_scale=0.5,
         )
-        with _compacting(llm):
-            response = await llm.generate(
-                retry_source + [Prompt.user(request_text)],
-                RequestParams(max_tokens=retry_max_tokens),
-                tools=None,
-            )
+        response = await generate(retry_source, retry_max_tokens)
+    if response.tool_calls or response.stop_reason == LlmStopReason.TOOL_USE:
+        raise CompactionError("Compaction model requested tool use; history unchanged.")
     if response.stop_reason in {LlmStopReason.ERROR, LlmStopReason.CANCELLED}:
         raise CompactionError(
             f"Compaction model returned {response.stop_reason.value}; history unchanged."
@@ -895,7 +906,9 @@ def _without_channels(
 
 def _audit_response(response: PromptMessageExtended) -> dict[str, object]:
     """Serialize the call for exports; native content already excludes checkpoint payloads."""
-    return response.model_dump(by_alias=True, mode="json", exclude_none=True)
+    return response.model_dump(
+        by_alias=True, mode="json", exclude_none=True, exclude={"channels": {GOOGLE_SIGNED_PARTS}}
+    )
 
 
 async def compact_conversation(
@@ -905,14 +918,15 @@ async def compact_conversation(
     instructions: str | None = None,
     recent_tool_exchanges: int | None = None,
     pending_context_tokens: int = 0,
+    summary_tools: list[Tool] | None = None,
     on_start: Callable[[], None] | None = None,
     trigger: str | None = None,
 ) -> CompactionResult:
     """
     Compact the agent's history into a checkpoint summary plus recent turns.
 
-    The summarization request is a side-channel model call (no tools, history
-    untouched on failure). On success the agent history is replaced and the
+    The summarization request is a side-channel model call (no tool execution,
+    history untouched on failure). On success the agent history is replaced and the
     usage accumulator's context size is overridden with an estimate until the
     next turn reports server-observed usage.
     """
@@ -952,16 +966,20 @@ async def compact_conversation(
         # Planning succeeded: compaction will now call the model.
         on_start()
     summary_source = plan.templates + plan.compact_region
-    if uses_native_compaction(llm, settings, instructions=instructions):
-        checkpoint = await _native_checkpoint(llm, summary_source)
-    else:
-        checkpoint = await _client_summary(
-            llm,
-            summary_source,
-            request_text,
-            prompt_text,
-            context_window=context_window,
-        )
+    # Keep summary work (including retries) distinct from the committed
+    # context change. Even an unavailable archive cannot undo the inference.
+    with trace.child(agent.name, reason="compaction") as summary_id:
+        if uses_native_compaction(llm, settings, instructions=instructions):
+            checkpoint = await _native_checkpoint(llm, summary_source)
+        else:
+            checkpoint = await _client_summary(
+                llm,
+                summary_source,
+                request_text,
+                prompt_text,
+                context_window=context_window,
+                tools=summary_tools,
+            )
 
     archive_file = _archive_history(agent, history)
     if archive_file is None and _session_persistence_enabled(agent):
@@ -1014,6 +1032,17 @@ async def compact_conversation(
     tokens_after_estimate = estimate_tokens(estimate_history) + pending_context_tokens
     if usage is not None:
         usage.set_context_estimate(tokens_after_estimate)
+
+    if summary_id is not None:
+        trace.compacted(
+            summary_id,
+            plan=plan,
+            trigger=trigger,
+            strategy=checkpoint.strategy.value,
+            summary=checkpoint.text if checkpoint.strategy == CompactionStrategy.SUMMARY else None,
+            tokens_before=tokens_before,
+            tokens_after_estimate=tokens_after_estimate,
+        )
 
     logger.info(
         "Compacted conversation history",

@@ -308,12 +308,17 @@ class CommonAgentOptions:
     @staticmethod
     def live():
         return typer.Option(
-            None,
-            "--live/--no-live",
-            help=(
-                "Launch the terminal-native live TUI with ANSI-16 styling, first-class PTC cells, "
-                "reflow on resize, and Herdr integration."
-            ),
+            False,
+            "--live",
+            help="Require the live renderer (the default on supported interactive terminals).",
+        )
+
+    @staticmethod
+    def tui():
+        return typer.Option(
+            False,
+            "--tui",
+            help="Use the legacy interactive TUI (deprecated; removed in 0.12.0).",
         )
 
     @staticmethod

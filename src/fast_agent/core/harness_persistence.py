@@ -56,7 +56,7 @@ class FileHarnessSessionPersistence:
         from fast_agent.session import SessionHydrator
         from fast_agent.session.session_manager import SessionManager
         from fast_agent.session.snapshot import SessionChildLinkSnapshot
-        from fast_agent.session.subagent_runs import subagent_alias_slug
+        from fast_agent.session.subagent_runs import subagent_alias_slug, trace_active_hc_worker
 
         manager: SessionManager | None = None
         persisted_session: Session | None = None
@@ -106,6 +106,7 @@ class FileHarnessSessionPersistence:
         try:
             attach_session_manager(instance, manager)
             if created_hc_child:
+                trace_active_hc_worker(manager)
                 return persisted_session
             fallback_agent_name = instance.app.resolve_target_agent_name(default_agent_name)
             hydration = await SessionHydrator().hydrate_session(

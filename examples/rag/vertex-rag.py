@@ -32,9 +32,9 @@ CONFIG_PATH = "fast-agent.secrets.yaml"
 #     location: europe-west4        # Netherlands, use Vertex RAG supported regions
 
 _settings = get_settings(CONFIG_PATH)
-_vertex_ai = getattr(_settings.google, "vertex_ai", {}) if _settings.google else {}
-PROJECT_ID = _vertex_ai.get("project_id")
-LOCATION = _vertex_ai.get("location")
+_vertex_ai = _settings.google.vertex_ai if _settings.google else None
+PROJECT_ID = _vertex_ai.project_id if _vertex_ai else None
+LOCATION = _vertex_ai.location if _vertex_ai else None
 
 # Configure embedding model, for example "text-embedding-005".
 EMBEDDING_MODEL = "text-embedding-005"

@@ -248,15 +248,26 @@ async def test_model_shortcuts_shift_tab_f6_f7_f8_f9_ctrl_t_and_f10() -> None:
         await asyncio.sleep(0.03)
         assert session._multiline_mode is True
         screen_txt = "\n".join(vt.non_empty_lines())
-        assert "multiline" in screen_txt
+        assert "input: multiline (Ctrl+J submits)" in screen_txt
         mlt_rule = render_composer_rule(
             store.world, None, cols=110, multiline=True, no_color=True
         ).plain
-        assert "multiline · alt+enter send · ctrl+t" in mlt_rule
+        assert "multiline · ctrl+j send · ctrl+t" in mlt_rule
 
-        await input_q.put(b"line one\rline two\x1b\r")
+        await input_q.put(b"line one\rline two\n")
         await asyncio.sleep(0.04)
         assert submitted == ["line one\nline two"]
+
+        # Normal mode still uses Enter to send, even with a newline in the draft.
+        await input_q.put(b"\x14line three\nline four\x1bOP")
+        await asyncio.sleep(0.04)
+        assert session.buffer == "line three\nline four"
+        shortcuts = " ".join(" ".join(vt.non_empty_lines()).split())
+        assert "enter send" in shortcuts
+        assert "ctrl+j newline" in shortcuts
+        await input_q.put(b"\r")
+        await asyncio.sleep(0.04)
+        assert submitted == ["line one\nline two", "line three\nline four"]
     finally:
         await input_q.put(None)
         await asyncio.wait_for(run_task, timeout=2.0)

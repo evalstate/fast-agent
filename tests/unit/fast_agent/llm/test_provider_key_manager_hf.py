@@ -5,6 +5,9 @@ Environment variables are volatile and may be temporarily modified during test e
 """
 
 import os
+import subprocess
+import sys
+from textwrap import dedent
 from types import SimpleNamespace
 
 import pytest
@@ -202,6 +205,29 @@ def test_serve_oauth_request_requirement_uses_provider_aliases():
         assert not ProviderKeyManager.serve_oauth_requires_request_token("anthropic")
     finally:
         _set_serve_oauth(original_oauth)
+
+
+def test_hf_credentials_and_serve_policy_do_not_import_mcp_server() -> None:
+    script = dedent("""\
+        import os
+        import sys
+
+        from fast_agent.llm.provider_key_manager import ProviderKeyManager
+
+        os.environ.pop("FAST_AGENT_SERVE_OAUTH", None)
+        config = {"hf": {"api_key": "hf_local"}}
+        assert ProviderKeyManager.get_api_key("hf", config) == "hf_local"
+        os.environ["FAST_AGENT_SERVE_OAUTH"] = " HF "
+        assert ProviderKeyManager.serve_oauth_requires_request_token("huggingface")
+        assert not ProviderKeyManager.serve_oauth_requires_request_token("anthropic")
+
+        unused = {"mcp", "fastmcp", "fast_agent.mcp.server", "starlette", "uvicorn"}
+        assert not (loaded := unused & sys.modules.keys()), loaded
+        """)
+    result = subprocess.run(
+        [sys.executable, "-c", script], check=False, capture_output=True, text=True, timeout=60
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_serve_oauth_off_allows_server_token_fallback():

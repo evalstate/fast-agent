@@ -13,13 +13,16 @@ from fast_agent.llm.provider.google.llm_google_native import GoogleNativeLLM
 
 
 @pytest.mark.asyncio
-async def test_generate_content_serializes_gemini4_request(monkeypatch):
+@pytest.mark.parametrize(
+    ("model", "effort"), [("gemini-4-hydrogen", "xhigh"), ("gemini-helium", "minimal")]
+)
+async def test_generate_content_serializes_gemini_request(monkeypatch, model, effort):
     monkeypatch.delenv("GOOGLE_GENAI_API_VERSION", raising=False)
     monkeypatch.delenv("GOOGLE_GENAI_HTTP_CLIENT", raising=False)
     llm = GoogleNativeLLM(
         context=Context(config=Settings()),
-        model="gemini-4-hydrogen",
-        reasoning_effort="xhigh",
+        model=model,
+        reasoning_effort=effort,
     )
     schema = {
         "$defs": {"answer": {"type": "string", "enum": ["ok"]}},
@@ -38,10 +41,10 @@ async def test_generate_content_serializes_gemini4_request(monkeypatch):
     )
 
     def respond(request: httpx2.Request) -> httpx2.Response:
-        assert request.url.path == "/v1beta/models/gemini-4-hydrogen:generateContent"
+        assert request.url.path == f"/v1/models/{model}:generateContent"
         body = json.loads(request.content)
         generation = body["generationConfig"]
-        assert generation["thinkingConfig"]["thinking_level"] == "XHIGH"
+        assert generation["thinkingConfig"]["thinking_level"] == effort.upper()
         assert "thinking_budget" not in generation["thinkingConfig"]
         assert not {"temperature", "topP", "topK", "candidateCount"}.intersection(generation)
         assert generation["responseJsonSchema"] == schema
@@ -51,11 +54,8 @@ async def test_generate_content_serializes_gemini4_request(monkeypatch):
             json={"candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}}]},
         )
 
-    options = llm._google_http_options()
-    assert options is not None
+    options = llm._google_http_options() or genai.types.HttpOptions()
     options.async_client_args = {"transport": httpx2.MockTransport(respond)}
     async with genai.Client(api_key="test-key", http_options=options).aio as client:
-        result = await client.models.generate_content(
-            model="gemini-4-hydrogen", contents="test", config=config
-        )
+        result = await client.models.generate_content(model=model, contents="test", config=config)
     assert result.text == "ok"

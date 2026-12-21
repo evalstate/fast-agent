@@ -66,4 +66,6 @@ In-flight tasks (and terminal tasks with unconsumed wake updates) are saved in s
 
 ![MCP Tasks playground dashboard and operator controls](pics/tasks-playground-web.png)
 
-![Terminal showing the /tasks list and /tasks status detail](pics/tasks-playground-terminal.png)
+In a local playground run, `/tasks` lists a completed job and a detached job that is still running. `/tasks status task-2` shows progress for the detached job.
+
+![Live terminal showing the MCP Tasks list and status details for the running nightly-eval job](pics/tasks-playground-terminal.png)

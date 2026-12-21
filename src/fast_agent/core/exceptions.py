@@ -62,6 +62,10 @@ class ProviderKeyError(FastAgentError):
     """
 
 
+class ProviderAccessError(ProviderKeyError):
+    """A provider access problem with its own guidance instead of an API key hint."""
+
+
 class ProviderCheckpointError(FastAgentError):
     """Raised when an opaque provider checkpoint cannot be read safely."""
 

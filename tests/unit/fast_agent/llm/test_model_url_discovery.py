@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 from pathlib import Path
@@ -20,6 +21,7 @@ from fast_agent.cli.commands.go import (
 from fast_agent.cli.constants import GO_SPECIFIC_OPTIONS
 from fast_agent.config import GenericSettings, HuggingFaceSettings, Settings
 from fast_agent.context import Context
+from fast_agent.core.exceptions import ModelConfigError
 from fast_agent.llm.model_database import ModelDatabase
 from fast_agent.llm.model_display_name import resolve_llm_display_name
 from fast_agent.llm.model_factory import ModelFactory
@@ -42,10 +44,11 @@ from fast_agent.llm.model_url_discovery import (
 )
 from fast_agent.llm.provider.openai.llm_generic import GenericLLM
 from fast_agent.llm.provider.openai.llm_huggingface import HuggingFaceLLM
+from fast_agent.llm.provider.openai.openresponses import OpenResponsesLLM
 from fast_agent.llm.provider_types import Provider
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import AsyncIterator, Iterator
 
 
 @pytest.fixture(autouse=True)
@@ -99,8 +102,17 @@ def _vllm_transport(
         ),
         ("demo.endpoints.huggingface.cloud", "https://demo.endpoints.huggingface.cloud"),
         ("demo.endpoints.huggingface.cloud.", "https://demo.endpoints.huggingface.cloud."),
+        ("https://example.test/proxy/models/v1/models/", "https://example.test/proxy/models"),
+        ("http://localhost:8080/proxy/models", "http://localhost:8080/proxy"),
     ],
-    ids=["bare", "versioned", "schemeless", "schemeless-trailing-dot"],
+    ids=[
+        "bare",
+        "versioned",
+        "schemeless",
+        "schemeless-trailing-dot",
+        "pasted-versioned-catalog",
+        "pasted-legacy-catalog",
+    ],
 )
 def test_normalize_model_url(url: str, server_url: str) -> None:
     endpoint = normalize_model_url(url)
@@ -307,6 +319,56 @@ async def test_discover_hf_vllm_endpoint_builds_custom_inkling_overlay(
     assert request["model"] == "thinkingmachines/Inkling-2-Mini"
     assert request["reasoning_effort"] == "medium"
     assert "max_tokens" not in request
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("url", "wire_id", "root", "engine"),
+    [
+        (
+            "https://example.endpoints.huggingface.cloud",
+            "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+            "/repository",
+            "vllm",
+        ),
+        ("http://localhost:8000", "local-alias", "meta-models/Muse-Glimmer-1.5-30B", "vllm"),
+        ("http://localhost:8080", "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", None, "llamacpp"),
+    ],
+)
+async def test_glimmer_15_discovery_keeps_wire_id_and_live_limits(
+    url: str, wire_id: str, root: str | None, engine: str
+) -> None:
+    if engine == "vllm":
+        transport = _vllm_transport(wire_id, max_model_len=65_536, root=root)
+    else:
+        transport, _ = _mock_transport(
+            {
+                "/v1/models": (200, {"data": [{"id": wire_id, "owned_by": engine}]}),
+                "/props": (200, {"default_generation_settings": {"n_ctx": 65_536}}),
+            }
+        )
+    catalog = await discover_model_url_catalog(url, model_auth="Bearer test", transport=transport)
+    discovered = await interrogate_model_url_model(
+        catalog=catalog, model_id=wire_id, transport=transport
+    )
+    assert discovered.server_kind == engine
+    overlay = build_ephemeral_model_url_overlay(discovered=discovered, catalog=catalog)
+    register_ephemeral_model_overlay(overlay)
+    resolved = ModelFactory.resolve_model_spec(f"{overlay.name}?reasoning=high")
+    assert resolved.context_window == 65_536
+    assert resolved.max_output_tokens == 65_536
+    assert resolved.resolve_ptc_enabled() is False
+    llm = ModelFactory.create_factory_for_resolved_model(resolved)(
+        agent=LlmAgent(AgentConfig(name="glimmer-discovery")),
+        context=Context(config=Settings()),
+    )
+    assert isinstance(llm, (GenericLLM, HuggingFaceLLM))
+    request = llm._prepare_api_request(
+        [{"role": "user", "content": "hello"}], None, llm.default_request_params
+    )
+    assert request["model"] == wire_id
+    assert request["extra_body"]["chat_template_kwargs"] == {"reasoning_effort": "high"}
+    assert "reasoning_effort" not in request
 
 
 @pytest.mark.asyncio
@@ -787,6 +849,79 @@ def test_model_url_rejects_control_chars_in_tokens_without_leaking_secret(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/models", "/props"])
+async def test_probe_stops_reading_oversized_chunked_response(path: str) -> None:
+    class Oversized(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            chunk = b" " * (1024 * 1024)
+            for _ in range(3):
+                yield chunk
+            pytest.fail("read beyond the response budget")
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    stream = Oversized()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == path:
+            return httpx.Response(200, stream=stream)
+        return httpx.Response(200, json={"data": [{"id": "test-model"}]})
+
+    discover = discover_model_url_catalog(
+        "http://localhost:8000",
+        allow_implicit_auth=False,
+        transport=httpx.MockTransport(respond),
+    )
+    if path == "/v1/models":
+        with pytest.raises(ModelUrlDiscoveryError, match="exceeds"):
+            await discover
+    else:
+        # An oversized optional /props response must not discard a valid catalog.
+        catalog = await discover
+        assert catalog.models[0].model_id == "test-model"
+    assert stream.closed
+
+
+@pytest.mark.asyncio
+async def test_optional_probe_deadline_preserves_catalog() -> None:
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "test-model"}]})
+        assert request.url.path == "/props"
+        await asyncio.Event().wait()
+        return httpx.Response(500)
+
+    async with asyncio.timeout(1):
+        catalog = await discover_model_url_catalog(
+            "http://localhost:8000",
+            timeout_seconds=0.05,
+            allow_implicit_auth=False,
+            transport=httpx.MockTransport(respond),
+        )
+        assert catalog.models[0].model_id == "test-model"
+
+
+@pytest.mark.asyncio
+async def test_required_probe_deadline_is_reported_as_discovery_failure() -> None:
+    async def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/models"
+        await asyncio.Event().wait()
+        return httpx.Response(500)
+
+    async with asyncio.timeout(1):
+        with pytest.raises(ModelUrlDiscoveryError, match="timed out"):
+            await discover_model_url_catalog(
+                "https://example.test",
+                timeout_seconds=0.05,
+                allow_implicit_auth=False,
+                transport=httpx.MockTransport(respond),
+            )
+
+
+@pytest.mark.asyncio
 async def test_transport_error_does_not_leak_raw_exception_secret() -> None:
     def failing_handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("failed with Authorization: Bearer super-secret-transport-token")
@@ -891,7 +1026,10 @@ async def test_select_model_url_listing_exact_id_beats_earlier_alias_and_rejects
 
 
 @pytest.mark.asyncio
-async def test_multimodel_llamacpp_never_falls_back_to_unqualified_props() -> None:
+@pytest.mark.parametrize("returns_wrong_model", [False, True])
+async def test_multimodel_llamacpp_never_falls_back_to_unqualified_props(
+    returns_wrong_model: bool,
+) -> None:
     seen_paths: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -902,7 +1040,12 @@ async def test_multimodel_llamacpp_never_falls_back_to_unqualified_props() -> No
                 json={
                     "data": [
                         {"id": "model-a", "owned_by": "llamacpp", "meta": {"n_ctx_train": 131072}},
-                        {"id": "model-b", "owned_by": "llamacpp", "meta": {"n_ctx_train": 16384}},
+                        {
+                            "id": "model-b",
+                            "owned_by": "llamacpp",
+                            "meta": {"n_ctx_train": 16384},
+                            "status": {"value": "loaded"},
+                        },
                     ]
                 },
             )
@@ -915,7 +1058,15 @@ async def test_multimodel_llamacpp_never_falls_back_to_unqualified_props() -> No
                     "model_alias": "model-a-alias",
                 },
             )
-        if request.url.path == "/props" and request.url.query == b"model=model-b":
+        if request.url.path == "/props" and request.url.query == b"model=model-b&autoload=false":
+            if returns_wrong_model:
+                return httpx.Response(
+                    200,
+                    json={
+                        "model_alias": "model-a",
+                        "default_generation_settings": {"n_ctx": 65536},
+                    },
+                )
             return httpx.Response(404)
         return httpx.Response(404)
 
@@ -929,7 +1080,7 @@ async def test_multimodel_llamacpp_never_falls_back_to_unqualified_props() -> No
         model_id="model-b",
         transport=transport,
     )
-    assert seen_paths == ["http://localhost:9931/props?model=model-b"]
+    assert seen_paths == ["http://localhost:9931/props?model=model-b&autoload=false"]
     assert discovered_b.runtime_context_window is None
     assert discovered_b.effective_context_window == 16384
     assert discovered_b.tokenizes is None
@@ -937,7 +1088,7 @@ async def test_multimodel_llamacpp_never_falls_back_to_unqualified_props() -> No
 
 
 @pytest.mark.asyncio
-async def test_llamacpp_owner_takes_precedence_over_max_model_len_heuristic() -> None:
+async def test_llamacpp_props_take_precedence_over_advertised_max_model_len() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/models":
             return httpx.Response(
@@ -968,6 +1119,234 @@ async def test_llamacpp_owner_takes_precedence_over_max_model_len_heuristic() ->
         transport=transport,
     )
     assert discovered.effective_context_window == 32768
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["loaded", "sleeping", "unloaded"])
+async def test_single_entry_llamacpp_router_uses_only_safe_selected_props(status: str) -> None:
+    model_id = "preset/my-model:v1+gpu"
+    auth = "test-router-token"
+    transport, seen = _mock_transport(
+        {
+            "/proxy/runner/v1/models": (
+                200,
+                {
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": model_id,
+                            "owned_by": "llamacpp",
+                            "aliases": ["thinkingmachines/Inkling-2-Mini"],
+                            "status": {
+                                "value": status,
+                                "args": ["--host", "child.internal", "--port", "8123"],
+                            },
+                            "architecture": {
+                                "input_modalities": ["text", "image"],
+                                "output_modalities": ["text", "audio"],
+                            },
+                            "context_length": 32768,
+                            "meta": {"n_ctx_train": 262144},
+                        }
+                    ],
+                },
+            ),
+            "/proxy/runner/props": (
+                200,
+                {
+                    "role": "router",
+                    "models_autoload": True,
+                    "model_alias": "llama-server",
+                    "default_generation_settings": {"n_ctx": 0, "params": None},
+                    "modalities": {"vision": False},
+                    "build_info": "llama.cpp build-id",
+                    "connect_code": "not-discovery-metadata",
+                },
+            ),
+            "/proxy/runner/props?model=preset%2Fmy-model%3Av1%2Bgpu&autoload=false": (
+                200,
+                {
+                    "model_alias": model_id,
+                    "default_generation_settings": {"n_ctx": 16384},
+                    "modalities": {"vision": True, "audio": True},
+                },
+            ),
+        }
+    )
+
+    catalog = await discover_model_url_catalog(
+        "https://example.test/proxy/runner/v1",
+        model_auth=auth,
+        transport=transport,
+    )
+    assert catalog.server_kind == "llamacpp"
+    assert catalog.server_version == "llama.cpp build-id"
+    assert catalog.models[0].training_context_window == 262144
+    assert [request.url.path for request in seen] == [
+        "/proxy/runner/v1/models",
+        "/proxy/runner/props",
+    ]
+    assert all(not request.url.query for request in seen)
+    assert auth not in repr(catalog)
+    assert "not-discovery-metadata" not in repr(catalog)
+
+    discovered = await interrogate_model_url_model(
+        catalog=catalog, model_id=model_id, transport=transport
+    )
+    assert discovered.tokenizes is not None
+    assert "image/png" in discovered.tokenizes
+    assert discovered.matched_database_model == "thinkingmachines/inkling-2-mini"
+    if status == "unloaded":
+        assert len(seen) == 2  # even asking for metadata must not load or wake a model
+        assert discovered.listing.configured_context_window == 32768
+        assert discovered.runtime_context_window is None
+        assert discovered.effective_context_window == 32768
+        assert discovered.model_alias is None  # ignore the router's dummy alias
+        assert "audio/wav" not in discovered.tokenizes  # output capability, not input
+    else:
+        assert len(seen) == 3
+        assert seen[-1].url.path == "/proxy/runner/props"
+        assert dict(seen[-1].url.params) == {"model": model_id, "autoload": "false"}
+        assert discovered.runtime_context_window == 16384
+        assert discovered.model_alias == model_id
+        assert "audio/wav" in discovered.tokenizes
+    assert all(
+        request.method == "GET"
+        and request.url.host == "example.test"
+        and request.headers["Authorization"] == f"Bearer {auth}"
+        for request in seen
+    )
+
+
+@pytest.mark.asyncio
+async def test_prefixed_llamacpp_legacy_list_fallback_and_malformed_props() -> None:
+    transport, seen = _mock_transport(
+        {
+            "/llama/models": (
+                200,
+                {
+                    "data": [
+                        {
+                            "id": "served",
+                            "owned_by": "llamacpp",
+                            "aliases": ["alias", None],
+                            "status": {"value": None, "args": ["internal-secret-arg"]},
+                            "architecture": {"input_modalities": ["text", "video"]},
+                            "meta": {"n_ctx": 4096, "n_ctx_train": 131072},
+                        }
+                    ]
+                },
+            ),
+            "/llama/props": (200, {"default_generation_settings": {"n_ctx": "bad"}}),
+        }
+    )
+    catalog = await discover_model_url_catalog(
+        "https://example.test/llama/models?reload=1", transport=transport
+    )
+    discovered = await interrogate_model_url_model(
+        catalog=catalog, model_id="served", transport=transport
+    )
+
+    assert [request.url.path for request in seen] == [
+        "/llama/v1/models",
+        "/llama/models",
+        "/llama/props",
+    ]
+    assert catalog.models_url == "https://example.test/llama/models"
+    assert "reload" not in catalog.endpoints.requested_url
+    assert all(not request.url.query for request in seen)
+    assert catalog.endpoints.request_base_url == "https://example.test/llama/v1"
+    assert discovered.runtime_context_window == 4096
+    assert discovered.listing.training_context_window == 131072
+    assert discovered.listing.aliases == ("alias",)
+    assert discovered.tokenizes == ("text/plain", "video/mp4", "video/webm")
+    assert "internal-secret-arg" not in repr(catalog)
+
+
+@pytest.mark.asyncio
+async def test_prefixed_vllm_catalog_preserves_served_aliases_and_adapter_metadata() -> None:
+    root = "/repository/thinkingmachines/Inkling-2-Mini"
+    transport, seen = _mock_transport(
+        {
+            "/gateway/engine/v1/models": (
+                200,
+                {
+                    "object": "list",
+                    "data": [
+                        {"id": "serve-a", "owned_by": "vllm", "root": root, "max_model_len": 65536},
+                        {"id": "serve-b", "owned_by": "vllm", "root": root, "max_model_len": 65536},
+                        {
+                            "id": "custom-adapter",
+                            "owned_by": "vllm",
+                            "root": "/adapters/custom",
+                            "parent": "serve-b",
+                            "max_model_len": None,
+                        },
+                    ],
+                },
+            ),
+            "/gateway/engine/version": (200, {"version": "0.0.0.dev"}),
+        }
+    )
+    catalog = await discover_model_url_catalog(
+        "https://example.test/gateway/engine/v1/models", transport=transport
+    )
+    assert _select_model_url_listing(catalog, requested_model="serve-b").model_id == "serve-b"
+    assert catalog.models[-1].max_model_len == 65536  # available before selecting the adapter
+    with pytest.raises(typer.BadParameter, match="matched multiple models by root/alias"):
+        _select_model_url_listing(catalog, requested_model=root)
+    discovered = await interrogate_model_url_model(
+        catalog=catalog, model_id="custom-adapter", transport=transport
+    )
+    overlay = build_ephemeral_model_url_overlay(discovered=discovered, catalog=catalog)
+    assert catalog.server_kind == "vllm"
+    assert catalog.server_version == "0.0.0.dev"
+    assert [model.model_id for model in catalog.models] == ["serve-a", "serve-b", "custom-adapter"]
+    assert discovered.runtime_context_window == 65536
+    assert discovered.matched_database_model == "thinkingmachines/inkling-2-mini"
+    assert discovered.max_output_tokens is None
+    assert discovered.tokenizes is None  # no runtime input modalities in the vLLM model card
+    assert overlay.manifest.model == "custom-adapter"
+    assert [request.url.path for request in seen] == [
+        "/gateway/engine/v1/models",
+        "/gateway/engine/version",
+    ]
+    assert all(request.method == "GET" for request in seen)
+
+
+@pytest.mark.asyncio
+async def test_unbranded_model_with_context_and_version_is_not_treated_as_vllm() -> None:
+    transport, seen = _mock_transport(
+        {
+            "/v1/models": (200, {"data": [{"id": "serve-a", "max_model_len": 16384}]}),
+            "/version": (200, {"version": "1.2.3"}),
+            "/props": (200, {"build_info": "generic-app", "modalities": {"audio": True}}),
+        }
+    )
+    catalog = await discover_model_url_catalog("https://example.test", transport=transport)
+    assert catalog.server_kind == "generic"
+    assert catalog.server_version is None
+    assert catalog.models[0].max_model_len == 16384
+    assert all(request.url.path != "/version" for request in seen)
+
+
+@pytest.mark.asyncio
+async def test_optional_props_does_not_follow_cross_origin_redirect() -> None:
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "served", "owned_by": "llamacpp"}]})
+        return httpx.Response(307, headers={"Location": "https://elsewhere.test/props"})
+
+    catalog = await discover_model_url_catalog(
+        "https://example.test",
+        model_auth="test-token",
+        transport=httpx.MockTransport(respond),
+    )
+    assert catalog.server_kind == "llamacpp"
+    assert [request.url.host for request in requests] == ["example.test", "example.test"]
 
 
 @pytest.mark.asyncio
@@ -1271,3 +1650,53 @@ def test_opaque_overlay_validates_model_specific_query_flags() -> None:
 
     with pytest.raises(ModelConfigError, match="Instant mode is only supported"):
         ModelFactory.resolve_model_spec(f"{non_kimi.name}?instant=on")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", [Provider.GENERIC, Provider.OPENRESPONSES])
+@pytest.mark.parametrize(("choice", "expected"), [("low", "low"), ("off", "none"), (None, None)])
+async def test_saved_llama_effort_reaches_request_independently_of_output_format(
+    provider: Provider, choice: str | None, expected: str | None
+) -> None:
+    # This profile uses a template toggle, but the live endpoint can have
+    # different controls and can still return reasoning_content either way.
+    enabled = choice is not None
+    wire_id = "google/gemma-4-31b-it"
+    transport, _ = _mock_transport(
+        {
+            "/v1/models": (200, {"data": [{"id": wire_id, "owned_by": "llamacpp"}]}),
+            "/props": (
+                200,
+                {
+                    "default_generation_settings": {"n_ctx": 16384},
+                    "chat_template_caps": {
+                        "supports_reasoning_effort": enabled,
+                        "reasoning_effort_levels": ["none", "low", "high"] if enabled else [],
+                    },
+                },
+            ),
+        }
+    )
+    catalog = await discover_model_url_catalog(
+        "http://localhost:9931", allow_implicit_auth=False, transport=transport
+    )
+    discovered = await interrogate_model_url_model(
+        catalog=catalog, model_id=wire_id, transport=transport
+    )
+    route = build_ephemeral_model_url_overlay(discovered=discovered, catalog=catalog)
+    # Use only the saved metadata, without the ephemeral runtime overrides.
+    manifest = route.manifest.model_copy(update={"provider": provider})
+    register_ephemeral_model_overlay(LoadedModelOverlay(manifest, Path("saved.yaml")))
+    agent = LlmAgent(AgentConfig("endpoint"), context=Context(config=Settings()))
+    with pytest.raises(ModelConfigError):
+        ModelFactory.resolve_model_spec(manifest.name + "?reasoning=medium")
+    spec = manifest.name + (f"?reasoning={choice}" if choice else "")
+    llm = ModelFactory.create_factory(spec)(agent)
+    if isinstance(llm, GenericLLM):
+        args = llm._prepare_api_request([], None, llm.default_request_params)
+        assert args.get("reasoning_effort") == expected
+    else:
+        assert isinstance(llm, OpenResponsesLLM)
+        args = llm._build_response_args([], llm.default_request_params, None)
+        assert args.get("reasoning") == ({"effort": expected} if expected else None)
+    assert "chat_template_kwargs" not in args.get("extra_body", {})

@@ -202,7 +202,8 @@ async def test_http_diagnostic_hooks_track_post_get_and_resumption() -> None:
     [
         (200, b'{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}', 1),
         (200, b'{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"unknown"}}', 1),
-        (200, b'{"jsonrpc":"2.0","id":null,"error":{"code":-32602,"message":"invalid"}}', 0),
+        (200, b'{"jsonrpc":"2.0","id":null,"error":{"code":-32602,"message":"invalid"}}', 1),
+        (200, b'{"jsonrpc":"2.0","id":9,"error":{"code":-32602,"message":"invalid"}}', 1),
         (400, b'{"jsonrpc":"2.0","id":null,"error":{"code":-32602,"message":"invalid"}}', 1),
         (401, b'{"error":"unauthorized"}', 0),
         (502, b"", 0),

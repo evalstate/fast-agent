@@ -873,7 +873,14 @@ def test_model_llamacpp_list_auto_probes_without_url_and_displays_meta_n_ctx(
                                 "id": "ggml-org/Inkling-2-Mini-GGUF:IQ4_NL",
                                 "owned_by": "llamacpp",
                                 "meta": {"n_ctx": 65536, "n_ctx_train": 1048576},
-                            }
+                            },
+                            {
+                                "id": "configured-model",
+                                "owned_by": "llamacpp",
+                                "status": {"value": "unloaded"},
+                                "context_length": 32768,
+                                "meta": {"n_ctx_train": 131072},
+                            },
                         ]
                     }
                 ).encode("utf-8")
@@ -934,6 +941,7 @@ def test_model_llamacpp_list_auto_probes_without_url_and_displays_meta_n_ctx(
 
     assert list_result.exit_code == 0, list_result.stdout
     assert "ggml-org/Inkling-2-Mini-GGUF:IQ4_NL (ctx 65536)" in list_result.stdout
+    assert "configured-model (ctx 32768)" in list_result.stdout
 
     assert json_result.exit_code == 0, json_result.stdout
     json_payload = json.loads(json_result.stdout)
@@ -943,7 +951,13 @@ def test_model_llamacpp_list_auto_probes_without_url_and_displays_meta_n_ctx(
             "owned_by": "llamacpp",
             "runtime_context_window": 65536,
             "training_context_window": 1048576,
-        }
+        },
+        {
+            "id": "configured-model",
+            "owned_by": "llamacpp",
+            "configured_context_window": 32768,
+            "training_context_window": 131072,
+        },
     ]
 
     assert preview_result.exit_code == 0, preview_result.stdout

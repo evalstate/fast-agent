@@ -274,7 +274,7 @@ async def list_skills_from_server(
     cache_mode: CacheMode = "use",
 ) -> ListSkillsResult:
     """Internal helper to call ``skills/list`` on a server."""
-    del cache_mode  # skills/list currently bypasses SDK response caching via send_request
+    del cache_mode  # skills/list bypasses SDK response caching via Client.request
     method_args = {"cursor": cursor} if cursor is not None else None
     return await aggregator._execute_on_server(
         server_name=server_name,
@@ -305,7 +305,7 @@ async def get_skill_from_server(
     cache_mode: CacheMode = "use",
 ) -> GetSkillResult:
     """Internal helper to call ``skills/get`` on a server."""
-    del cache_mode  # skills/get currently bypasses SDK response caching via send_request
+    del cache_mode  # skills/get bypasses SDK response caching via Client.request
     return await aggregator._execute_on_server(
         server_name=server_name,
         operation_type="skills/get",

@@ -29,7 +29,6 @@ from fast_agent.tools.durable_process_supervisor import (
     _raise_drain_failure,
 )
 from fast_agent.tools.durable_processes import (
-    _OUTPUT_SEARCH_CHUNK_BYTES,
     DurableProcessError,
     DurableProcessRecordError,
     DurableProcessSnapshot,
@@ -37,6 +36,8 @@ from fast_agent.tools.durable_processes import (
     DurableProcessStream,
 )
 from fast_agent.tools.local_shell_executor import LocalShellExecutor
+from fast_agent.tools.output_paging import _OUTPUT_SEARCH_CHUNK_BYTES
+from fast_agent.tools.shell_durable_bridge import DurableProcessBridge
 from fast_agent.tools.shell_process import process_result_metadata
 from fast_agent.tools.shell_runtime import ShellRuntime
 
@@ -1488,6 +1489,44 @@ async def test_durable_poll_preserves_per_command_output_limit(tmp_path: Path) -
         await runtime.terminate_process({"process_id": process_id})
         await asyncio.to_thread(store.wait, process_id, timeout_seconds=5)
         await runtime.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="durable local processes require POSIX")
+async def test_durable_poll_model_cap_does_not_split_utf8(tmp_path: Path) -> None:
+    bridge = DurableProcessBridge(
+        durable_process_root=tmp_path / "processes",
+        local_executor_enabled=True,
+        logger=logging.getLogger(__name__),
+        output_retention_byte_limit=1000,
+    )
+    store = bridge.store
+    assert store is not None
+    snapshot = store.create(command="exit 0", shell=_SHELL, cwd=tmp_path, output_byte_limit=100)
+    process_id = snapshot.spec.process_id
+    (store.directory(process_id) / "output.log").write_text(
+        "left😀" + "omitted" * 5 + "😀end!", encoding="utf-8"
+    )
+    bridge.register(snapshot)
+
+    result = await bridge.poll(
+        process_id,
+        wait_sec=0,
+        wake_on_output=False,
+        debounce_seconds=0,
+        running_output_byte_limit=None,
+        model_byte_limit=14,
+    )
+
+    assert isinstance(result.content[0], TextContent)
+    text = result.content[0].text
+    head, _ = text.split("[Output truncated:", 1)
+    assert head.rstrip() == "left"
+    assert "\nend!\nprocess_id:" in text
+    assert "action='read_output'" in text
+    assert "omittedomitted" not in text
+    assert "\ufffd" not in text
+    assert "😀" not in text
 
 
 @pytest.mark.asyncio

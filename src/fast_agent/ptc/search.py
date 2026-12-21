@@ -39,8 +39,8 @@ async def search_tools(
 ) -> str:
     """Search deferred sandbox functions by task keywords (e.g. "list repository files") or exact function name.
     Pass `server` only when certain which source from <fastagent:tool-sources> owns the capability (omit `server` to search all sources), or `exclude` to skip function names already seen.
-    Omit `query` to list searchable sources. If a result continues, repeat the call with the supplied `offset`.
-    Print or return the result to inspect full callable Python stubs."""
+    Without `query`, list sources or, with `server`, that source's signatures.
+    Print or return results. For more, repeat with the supplied `offset`; search an exact name for details."""
     ...
 '''
 DEFAULT_LIMIT: Final = 5

@@ -80,7 +80,10 @@ When upgrading any dependency listed below:
        instead of spinning `LinuxDriver.run_input_thread` at 100% CPU or blocking on
        a dead `WriterThread` queue, while using a dynamic `selector.select()` timeout
        from `parser._timeout_time` and a carry-over buffer to drop split `\x1b_G`
-       Kitty APC acks;
+       Kitty APC acks. `disable_input()` closes the writer of a per-input-thread
+       socket pair to wake the selector before Textual synchronously joins the thread.
+       On upgrade, check that shutdown and suspend still call `disable_input()` before
+       joining and that resume starts a new input thread;
     2. `_query_in_band_window_resize()` disables DEC Mode 2048 instead of querying it,
        `_enable_in_band_window_resize()` is a no-op and `_get_terminal_size()` reads
        `os.get_terminal_size(self.fileno)` (`TIOCGWINSZ`) directly before falling back
@@ -230,6 +233,46 @@ When upgrading any dependency listed below:
 
 ## `mcp`
 
+See the [2.4.0 review](mcp-sdk-2.4-review.md) for the SDK changes adopted,
+the remaining differences in behavior and the import measurements.
+
+- **Provisional Skills helpers (`src/fast_agent/mcp/skills_extension.py`, `src/fast_agent/skills/mcp_registry.py`, `src/fast_agent/skills/mcp_runtime.py`)**
+  - SDK 2.4 supplies the request parameters, `Skill` validation and `verify_file`.
+    Keep local single-page result models: the SDK coerces resource sizes, omits
+    `result_type` and its high-level client merges pages before host checks.
+  - Check on upgrade: remove local models when strict sizes, complete results,
+    cursor access and omitted vs. zero TTL survive decoding. Preserve catalog
+    budgets, ambiguous-URI rejection and per-entry filtering. Recheck YAML 1.2
+    handling against the local YAML 1.1 loader before dropping normalization.
+    Only use `verify_file` for bulk companion reads if it stops rebuilding the
+    full manifest index on each call.
+  - Tests: `tests/integration/mcp_2026/test_sdk_skills.py`,
+    `tests/unit/fast_agent/skills/test_mcp_registry.py` and
+    `tests/unit/fast_agent/skills/test_mcp_runtime_verification.py`.
+
+- **Client-only imports (`src/fast_agent/ui/live`, `src/fast_agent/mcp/client_connection.py`)**
+  - SDK 2.4 loads `mcp.server` through both `mcp.__init__` and the client's
+    in-memory transport. Keep UI data imports on `mcp_types` and defer SDK
+    Skills imports until an actual connection or skill operation.
+  - Check on upgrade: compare fresh processes for an idle Workbench mount and
+    a real passthrough agent. If both upstream import paths become lazy, extend
+    the no-server-import regression test to the initialized agent.
+  - Tests: `tests/unit/fast_agent/ui/live/test_live_startup_imports.py` and
+    `tests/unit/fast_agent/llm/test_provider_key_manager_hf.py`.
+
+- **Interactive OAuth discovery (`src/fast_agent/mcp/oauth_client.py`)**
+  - The `OAuthClientProvider` subclass preserves endpoint/parent discovery,
+    callback paste and cancellation, and fast-agent's interactive-login policy.
+    With 2.4, use `_expected_issuer`, `_discard_credentials_not_for`,
+    `_read_oauth_metadata` and `_may_refresh` alongside the existing private
+    token exchange hooks. A stored refresh token must not go to an unverified
+    issuer or a different client, including after restart.
+  - Check on upgrade: migrate the deprecated provider to `mcp.client.oauth`
+    when the flow can preserve these UI and discovery contracts. Test issuer
+    changes, metadata fallback, credential persistence, scope step-up and
+    confidential-client refresh retries without a duplicate `client_id`.
+  - Tests: `tests/unit/fast_agent/mcp/test_oauth_provider_urls.py`.
+
 - **Intermediate stale markers (`src/fast_agent/mcp/client_connection.py`)**
   - The SDK's `Client.call_tool()` returns only the final result. The fast-agent
     subclass wraps `Client._drive_input_required` to retain a boolean stale
@@ -247,30 +290,27 @@ When upgrading any dependency listed below:
     response's public `aread()` for JSON POST replies so diagnostics see the
     decoded bytes only when the MCP transport reads them. This distinguishes
     actual wire replies from SDK-generated errors without touching SSE streams.
+    Match SDK 2.4's POST correlation: JSON-RPC errors use the request ID even
+    for HTTP 200 with a null ID; successful results must still match by ID.
   - Check on upgrade: verify that Streamable HTTP still uses `Response.aread()`
     for JSON replies, or switch to a public wire-message observer if added.
   - Tests: `tests/unit/fast_agent/mcp/test_client_gateway.py`.
 
-- **Wire-order Events/Tasks notification routing and caller-minted `request_id` (`src/fast_agent/mcp/client_connection.py`, `src/fast_agent/mcp/events_stream.py`, `src/fast_agent/mcp/tasks_manager.py`)**
-  - `_FastAgentMcpClient._build_session()` chains `ClientSession._intercept_notification`
-    to route `notifications/events/*` and `notifications/tasks` synchronously on the
-    dispatcher receive loop in wire order.
+- **Caller-minted Events stream `request_id` (`src/fast_agent/mcp/client_connection.py`, `src/fast_agent/mcp/events_stream.py`)**
+  - Since MCP 2.4, the public `NotificationFilter` routes Events and Tasks
+    notifications synchronously in wire order without patching the session.
   - `MCPClientConnection._send_stream_request()` uses `ClientSession._stamp()` and
     `ClientSession._dispatcher.send_raw_request(..., opts)` with
     `CallOptions(request_id=...)` (omitting `timeout` so idle push streams are not
     killed by the session read timeout) while preserving `Mcp-Name` header encoding
     and `StreamEventsResult` validation.
-  - Why: in `mcp==2.3.0`, typed `ClientSession.send_request()` does not expose
-    `CallOptions.request_id` (needed to correlate `notifications/events/*` frames
-    before send), and `ClientExtension.notifications()` dispatches each notification
-    method through a separate 256-item FIFO queue (which can reorder `event`,
-    `heartbeat`, `active`, and `terminated` frames relative to each other and the
-    stream response).
-  - Check on upgrade: verify `Client._build_session`,
-    `ClientSession._intercept_notification`, `ClientSession._stamp`,
+  - Why: the typed request APIs do not accept a `request_id`, which the client
+    needs to register the notification route before sending the request.
+  - Check on upgrade: verify `ClientSession._stamp`,
     `ClientSession._dispatcher.send_raw_request`, and `CallOptions["request_id"]`,
     or migrate to public SDK Events / caller-id APIs when added.
-  - Tests: `tests/unit/fast_agent/mcp/test_events_stream.py`,
+  - Tests: `tests/unit/fast_agent/mcp/test_client_connection.py`,
+    `tests/unit/fast_agent/mcp/test_events_stream.py`,
     `tests/unit/fast_agent/mcp/test_events_subscriptions.py`,
     `tests/integration/mcp_2026/test_modern_events.py`.
 - **Forced-modern client entry (`src/fast_agent/mcp/client_connection.py`)**
@@ -280,7 +320,9 @@ When upgrading any dependency listed below:
     `discover` handshake without legacy fallback.
   - Check on upgrade: verify `Client._entered`, `Client._build_session`,
     `Client._session`, and `Client._exit_stack`, or migrate if `Client` exposes
-    a public strict-modern mode.
+    a public strict-modern mode. Before adding extensions with lifespan hooks,
+    compare the SDK's `_start_extensions()` and per-request error handling
+    with this custom entry path; selecting a fixed version skips discovery.
 - **Server session connection & cleanup hooks (`src/fast_agent/mcp/server/harness_adapter.py`, `src/fast_agent/mcp/server/instance_lease_pool.py`)**
   - `harness_adapter.py` reads `call._ctx.request_context.session._connection`
     for per-connection server session identity; `instance_lease_pool.py` pushes

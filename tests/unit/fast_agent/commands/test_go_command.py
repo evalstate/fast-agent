@@ -803,6 +803,7 @@ def test_go_pack_skips_readme_notice_for_noninteractive_runs(
     )
 
     assert result.exit_code == 0, result.output
+    assert result.stdout == ""
 
 
 def test_go_quiet_skips_update_notice(monkeypatch: pytest.MonkeyPatch) -> None:

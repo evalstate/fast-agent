@@ -349,7 +349,8 @@ CTRL_X_SPECS: tuple[CtrlXSpec, ...] = (
     CtrlXSpec("t", "stage_tools", "tools", "Stage tools / MCP"),
     CtrlXSpec("q", "open_queue_sheet", "queue", "Open queue sheet"),
     CtrlXSpec("v", "paste_clipboard_image", "image", "Paste clipboard image"),
-    CtrlXSpec("m", "open_model_picker", "model", "Open model picker"),
+    CtrlXSpec("m", "open_model_picker", "model", "Switch chat model"),
+    CtrlXSpec("i", "insert_model", "insert model", "Insert model into draft"),
     CtrlXSpec("s", "cycle_service_tier", "tier", "Cycle service tier"),
     CtrlXSpec("d", "clear_attachments", "drop att", "Clear draft attachments"),
     CtrlXSpec("?", "toggle_shortcuts", "all", "Show all shortcuts"),
@@ -612,9 +613,8 @@ def build_shortcuts_card_rows(
         (
             "send",
             [
-                ("enter", "send", None),
-                # The splash uses the first shortcut; Herdr can bind Alt+Enter to split.
-                ("ctrl+j/alt+enter", "newline", None),
+                ("ctrl+j" if multiline else "enter", "send", None),
+                ("enter" if multiline else "ctrl+j", "newline", None),
                 ("ctrl+t", "multiline", "on" if multiline else "off"),
                 ("^X e", "editor", None),
             ],
@@ -635,6 +635,8 @@ def build_shortcuts_card_rows(
                 ("/", "commands", None),
                 ("@", "agents", None),
                 ("#", "files", None),
+                ("^m:", "models", None),
+                ("^h:", "Herdr", None),
                 ("ctrl+p", "find file", None),
                 ("ctrl+r", "history", None),
                 ("tab", "complete", None),

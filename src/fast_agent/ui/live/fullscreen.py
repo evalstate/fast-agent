@@ -8,6 +8,7 @@ import re
 import select
 import selectors
 import signal
+import socket
 import sys
 import time
 from codecs import getincrementaldecoder
@@ -48,6 +49,7 @@ def _build_hangup_safe_linux_driver_class() -> type[Driver] | None:
             self._image_probe = (
                 self._app.image_probe if isinstance(self._app, FullscreenApp) else None
             )
+            self._input_wakeup: socket.socket | None = None
             self._hung_up: bool = False
             self._suspended: bool = False
             self._loop: asyncio.AbstractEventLoop | None = None
@@ -230,9 +232,27 @@ def _build_hangup_safe_linux_driver_class() -> type[Driver] | None:
                 return
             super().close()
 
+        def disable_input(self) -> None:
+            # Textual sets exit_event and joins the reader synchronously. Wake
+            # select() first; the event alone can't interrupt its idle timeout.
+            if (wakeup := self._input_wakeup) is not None:
+                wakeup.close()
+            super().disable_input()
+
         def run_input_thread(self) -> None:
+            # Each resume starts a new thread, so don't reuse a closed wakeup.
+            reader, writer = socket.socketpair()
+            with reader, writer:
+                self._input_wakeup = writer
+                try:
+                    self._read_input(reader)
+                finally:
+                    self._input_wakeup = None
+
+        def _read_input(self, wakeup: socket.socket) -> None:
             selector = selectors.SelectSelector()
             try:
+                selector.register(wakeup, selectors.EVENT_READ)
                 selector.register(self.fileno, selectors.EVENT_READ)
             except (OSError, ValueError):
                 selector.close()
@@ -284,7 +304,9 @@ def _build_hangup_safe_linux_driver_class() -> type[Driver] | None:
                         apc_carry = ""
                         for ev in parser.feed(carry):
                             dispatch(ev)
-                    for _idx, (_key, mask) in enumerate(ready):
+                    for key, mask in ready:
+                        if key.fileobj is wakeup:
+                            return
                         if mask & event_read:
                             try:
                                 raw = os.read(fileno, 4096)

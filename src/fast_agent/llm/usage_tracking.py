@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Annotated, Literal
+from uuid import uuid4
 
 from pydantic import (
     BaseModel,
@@ -17,9 +20,11 @@ from pydantic import (
     model_validator,
 )
 
+import fast_agent.trace as trace
 from fast_agent.core.logging.json_serializer import JsonValue, snapshot_json_value
 from fast_agent.llm.model_database import ModelDatabase
 from fast_agent.llm.provider_types import Provider
+from fast_agent.llm.response_telemetry import RequestTimingCapture
 
 if TYPE_CHECKING:
     from anthropic.types.beta import BetaCompactionIterationUsage, BetaIterationsUsage
@@ -27,6 +32,8 @@ if TYPE_CHECKING:
     from google.genai.types import GenerateContentResponseUsageMetadata, UsageMetadata
     from openai.types.completion_usage import CompletionUsage
     from openai.types.responses.response_usage import ResponseUsage
+
+    from fast_agent.llm.provider.request_images import ImageFitReport
 
 
 TokenCount = Annotated[int, Field(ge=0)]
@@ -112,6 +119,8 @@ class TurnUsage(BaseModel):
     requested_service_tier: str | None = None
     service_tier: str | None = None
     cost_usd: CostUsd | None = None
+    discarded: bool = Field(default=False, exclude_if=lambda value: not value)
+    """Billed response discarded before completion; never advances conversation context."""
     timestamp: float | None = Field(default_factory=time.time)
     """Completion time; None for restored history with no recorded wall clock."""
     timing: InferenceTiming | None = None
@@ -385,7 +394,10 @@ def usage_from_openai_responses(
     model: str,
     upstream_provider: str | None = None,
 ) -> TurnUsage:
-    """Translate the distinct OpenAI Responses usage type."""
+    """Translate SDK responses and sparse WebSocket usage frames."""
+
+    input_details = getattr(usage, "input_tokens_details", None)
+    output_details = getattr(usage, "output_tokens_details", None)
 
     _validated_provider_total(
         usage.total_tokens,
@@ -400,12 +412,12 @@ def usage_from_openai_responses(
         model=model,
         prompt=PromptTokenUsage(
             total=usage.input_tokens,
-            cache_read=usage.input_tokens_details.cached_tokens,
-            cache_write=usage.input_tokens_details.cache_write_tokens,
+            cache_read=getattr(input_details, "cached_tokens", None),
+            cache_write=getattr(input_details, "cache_write_tokens", None),
         ),
         completion=CompletionTokenUsage(
             total=usage.output_tokens,
-            reasoning=usage.output_tokens_details.reasoning_tokens,
+            reasoning=getattr(output_details, "reasoning_tokens", None),
         ),
         raw_usage=snapshot_json_value(usage),
     )
@@ -481,17 +493,25 @@ def _google_completion_total(
 
 
 def _usage_from_google(
+    usage: GenerateContentResponseUsageMetadata | UsageMetadata,
     *,
-    prompt: int | None,
     visible: int | None,
-    thoughts: int | None,
-    cached: int | None,
-    tool_use: int | None,
-    provider_total: int | None,
-    service_tier: str | None,
     model: str,
-    raw_usage: object,
+    provider: Provider = Provider.GOOGLE,
 ) -> TurnUsage:
+    # Developer API reports serviceTier directly; Vertex may only report trafficType.
+    service_tier = usage.service_tier.value if usage.service_tier is not None else None
+    if service_tier in (None, "unspecified"):
+        service_tier = {
+            "ON_DEMAND_FLEX": "flex",
+            "ON_DEMAND_PRIORITY": "priority",
+            "ON_DEMAND": "standard",
+        }.get(usage.traffic_type.value if usage.traffic_type is not None else "")
+
+    prompt = usage.prompt_token_count
+    tool_use = usage.tool_use_prompt_token_count
+    thoughts = usage.thoughts_token_count
+    provider_total = usage.total_token_count
     # Google reports tool-use prompt tokens separately from prompt_token_count,
     # while total_token_count includes them. We have not observed a nonzero
     # value in captured responses yet; the synthetic contract test covers it.
@@ -510,17 +530,17 @@ def _usage_from_google(
     ):
         raise ValueError("Google reported total does not equal prompt plus completion")
     return TurnUsage(
-        provider=Provider.GOOGLE,
+        provider=provider,
         usage_schema=UsageSchema.GOOGLE_GENERATE_CONTENT,
         model=model,
         prompt=PromptTokenUsage(
             total=prompt_total,
-            cache_read=cached,
+            cache_read=usage.cached_content_token_count,
             tool_use=tool_use,
         ),
         completion=CompletionTokenUsage(total=completion_total, reasoning=thoughts),
         service_tier=service_tier,
-        raw_usage=snapshot_json_value(raw_usage),
+        raw_usage=snapshot_json_value(usage),
     )
 
 
@@ -528,24 +548,10 @@ def usage_from_google_generate_content(
     usage: GenerateContentResponseUsageMetadata,
     *,
     model: str,
+    provider: Provider = Provider.GOOGLE,
 ) -> TurnUsage:
-    traffic_type = usage.traffic_type
-    traffic_value = traffic_type.value if traffic_type is not None else None
-    service_tier = {
-        "ON_DEMAND_FLEX": "flex",
-        "ON_DEMAND_PRIORITY": "priority",
-        "ON_DEMAND": "standard",
-    }.get(traffic_value or "")
     return _usage_from_google(
-        prompt=usage.prompt_token_count,
-        visible=usage.candidates_token_count,
-        thoughts=usage.thoughts_token_count,
-        cached=usage.cached_content_token_count,
-        tool_use=usage.tool_use_prompt_token_count,
-        provider_total=usage.total_token_count,
-        service_tier=service_tier,
-        model=model,
-        raw_usage=usage,
+        usage, visible=usage.candidates_token_count, model=model, provider=provider
     )
 
 
@@ -554,18 +560,7 @@ def usage_from_google_usage_metadata(
     *,
     model: str,
 ) -> TurnUsage:
-    service_tier = usage.service_tier
-    return _usage_from_google(
-        prompt=usage.prompt_token_count,
-        visible=usage.response_token_count,
-        thoughts=usage.thoughts_token_count,
-        cached=usage.cached_content_token_count,
-        tool_use=usage.tool_use_prompt_token_count,
-        provider_total=usage.total_token_count,
-        service_tier=service_tier.value if service_tier is not None else None,
-        model=model,
-        raw_usage=usage,
-    )
+    return _usage_from_google(usage, visible=usage.response_token_count, model=model)
 
 
 def usage_from_openai_compatible(
@@ -655,9 +650,32 @@ class UsageAccumulator(BaseModel):
         self.last_cache_activity_time = None
         self._context_estimate = None
 
+    @contextmanager
+    def capture_request(self, model: str | None) -> Generator[RequestUsage]:
+        """Collect the same turn objects, without including concurrent or nested requests."""
+        request = RequestUsage(self, model, UsageAccumulator())
+        token = _request_usage.set(request)
+        try:
+            yield request
+        finally:
+            _request_usage.reset(token)
+
+    def current_request(self) -> RequestUsage | None:
+        request = _request_usage.get()
+        return request if request is not None and request.source is self else None
+
     def add_turn(self, turn: TurnUsage) -> None:
-        self._context_estimate = None
+        if not turn.discarded:
+            self._context_estimate = None
         self.turns.append(turn)
+        if request := self.current_request():
+            if request.pending is None and request.current_turn is None:
+                request.observe(turn, partial=False)
+            if request.attempt_clock is not None:
+                request.receipt_times.append(trace.timestamp())
+            request.usage.turns.append(turn)
+            request.pending = None
+            request.partial = False
         if self.model is None:
             self.model = turn.model
         if (turn.prompt.cache_read or 0) > 0 or (turn.prompt.cache_write or 0) > 0:
@@ -681,10 +699,10 @@ class UsageAccumulator(BaseModel):
     def current_context_tokens(self) -> int | None:
         if self._context_estimate is not None:
             return self._context_estimate
-        if not self.turns:
-            return None
-        last = self.turns[-1]
-        return last.context_tokens if last.context_tokens is not None else last.total
+        for turn in reversed(self.turns):
+            if not turn.discarded:
+                return turn.context_tokens if turn.context_tokens is not None else turn.total
+        return None
 
     @computed_field
     @property
@@ -712,6 +730,77 @@ class UsageAccumulator(BaseModel):
             "context_window_size": self.context_window_size,
             "context_usage_percentage": self.context_usage_percentage,
         }
+
+
+@dataclass(slots=True)
+class RequestUsage:
+    """A request can include several billed completions as well as transport retries."""
+
+    source: UsageAccumulator
+    model: str | None
+    usage: UsageAccumulator
+    attempt_start: int = 0
+    request_id: str = field(default_factory=lambda: uuid4().hex)
+    attempt: int = 0
+    response_id: str | None = None
+    attempt_started_at: str | None = None
+    attempt_clock: RequestTimingCapture | None = None
+    receipt_times: list[str | None] = field(default_factory=list)
+    pending: TurnUsage | None = None
+    failure: BaseException | None = None
+    partial: bool = False
+
+    input_images: dict[str, int] | None = None
+    image_fit: "ImageFitReport | None" = None
+
+    def begin_attempt(self, *, dispatch: bool = True) -> None:
+        """One identity across all snapshots and the terminal ATIF step."""
+        self.attempt += 1
+        self.input_images = None
+        self.image_fit = None
+        self.response_id = f"{self.request_id}:{self.attempt}"
+        self.failure = None
+        self.pending = None
+        self.partial = False
+        self.attempt_started_at = trace.model_started(
+            self.response_id, model=self.model, dispatch=dispatch
+        )
+        self.receipt_times.clear()
+        if self.attempt_started_at is not None:
+            self.attempt_clock = RequestTimingCapture(start_time=time.perf_counter())
+
+    def observe(self, turn: TurnUsage, *, partial: bool) -> None:
+        """Snapshots replace, never add. The final provider return takes precedence."""
+        if self.response_id is None:
+            return
+        self.partial = partial
+        self.pending = turn
+        trace.model_progress(
+            self.response_id,
+            model=self.model,
+            usage=turn,
+            partial=partial,
+            start_time=self.attempt_started_at,
+        )
+
+    def commit_pending(self) -> None:
+        """Promote a final receipt even when normal finalization was interrupted.
+
+        Partial snapshots remain trace evidence, not priceable history turns.
+        """
+        if self.pending is not None and not self.partial and self.current_turn is None:
+            self.source.add_turn(
+                self.pending.model_copy(update={"discarded": True, "raw_usage": None})
+            )
+
+    @property
+    def current_turn(self) -> TurnUsage | None:
+        if len(self.usage.turns) > self.attempt_start:
+            return self.usage.turns[-1]
+        return None
+
+
+_request_usage: ContextVar[RequestUsage | None] = ContextVar("request_usage", default=None)
 
 
 def create_character_usage(

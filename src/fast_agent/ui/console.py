@@ -425,9 +425,26 @@ server_console: Console = SurrogateSafeConsole(
 )
 
 
+def _standard_streams_share_tty() -> bool:
+    if sys.stdout is None or sys.stderr is None:
+        return False
+    try:
+        stdout_fd, stderr_fd = sys.stdout.fileno(), sys.stderr.fileno()
+    except (AttributeError, OSError, ValueError):
+        return False
+    if stdout_fd == stderr_fd:
+        return os.isatty(stdout_fd)
+    stdout_device = _tty_device_key(stdout_fd)
+    return stdout_device is not None and stdout_device == _tty_device_key(stderr_fd)
+
+
 @contextmanager
-def capture_console_for_live(on_line: LiveConsoleSinkCallback) -> Generator[None]:
-    """Intercept shared console writes and forward clean lines to the live UI."""
+def capture_console_for_live(
+    on_line: LiveConsoleSinkCallback,
+    *,
+    stderr_on_stdout_tty_only: bool = False,
+) -> Generator[None]:
+    """Forward shared console lines to live UI, optionally preserving separate stderr."""
     global _live_console_sink, _live_console_stdout_buffer, _live_console_stderr_buffer
 
     prev_sink = _live_console_sink
@@ -435,7 +452,11 @@ def capture_console_for_live(on_line: LiveConsoleSinkCallback) -> Generator[None
     prev_stderr_buffer = _live_console_stderr_buffer
 
     stdout_buffer = _LiveInterceptTextIO(is_stderr=False)
-    stderr_buffer = _LiveInterceptTextIO(is_stderr=True)
+    stderr_buffer = (
+        _LiveInterceptTextIO(is_stderr=True)
+        if not stderr_on_stdout_tty_only or _standard_streams_share_tty()
+        else None
+    )
     _live_console_sink = on_line
     _live_console_stdout_buffer = stdout_buffer
     _live_console_stderr_buffer = stderr_buffer
@@ -443,7 +464,8 @@ def capture_console_for_live(on_line: LiveConsoleSinkCallback) -> Generator[None
         yield
     finally:
         stdout_buffer.flush_partial()
-        stderr_buffer.flush_partial()
+        if stderr_buffer is not None:
+            stderr_buffer.flush_partial()
         _live_console_sink = prev_sink
         _live_console_stdout_buffer = prev_stdout_buffer
         _live_console_stderr_buffer = prev_stderr_buffer

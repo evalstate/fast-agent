@@ -9,7 +9,12 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import typer
 
-from fast_agent.a2a.connect import normalize_a2a_transport, normalize_a2a_url
+from fast_agent.a2a.connect import (
+    CardHeaders,
+    normalize_a2a_transport,
+    normalize_a2a_url,
+    startup_card_headers,
+)
 from fast_agent.cli.command_support import ensure_context_object
 from fast_agent.cli.constants import MODEL_PICKER_SENTINEL
 from fast_agent.cli.home_helpers import resolve_workspace_and_home_options
@@ -109,7 +114,7 @@ def _materialize_a2a_agent_cards(
     transport: str | None,
     oauth: bool | None = None,
     auth_token: str | None = None,
-) -> tuple[tempfile.TemporaryDirectory[str], list[str]]:
+) -> tuple[tempfile.TemporaryDirectory[str], list[str], CardHeaders]:
     normalized_transport = None
     if transport:
         normalized_transport = normalize_a2a_transport(transport)
@@ -121,12 +126,14 @@ def _materialize_a2a_agent_cards(
 
     tempdir = tempfile.TemporaryDirectory(prefix="fast-agent-a2a-")
     paths: list[str] = []
+    credentials: CardHeaders = {}
     for index, raw_url in enumerate(urls, start=1):
         url, card_path, error = normalize_a2a_url(raw_url)
         if error:
             tempdir.cleanup()
             raise typer.BadParameter(error, param_hint="--a2a")
         name = "a2a_remote" if index == 1 else f"a2a_remote_{index}"
+        path = Path(tempdir.name) / f"{name}.yaml"
         lines = [
             "type: a2a",
             f"name: {name}",
@@ -139,25 +146,18 @@ def _materialize_a2a_agent_cards(
             if not normalized_token:
                 tempdir.cleanup()
                 raise typer.BadParameter("Auth token cannot be empty", param_hint="--auth")
-            headers = add_explicit_bearer_auth_header(url, None, normalized_token)
-            lines.append("headers:")
-            for key, value in headers.items():
-                lines.append(f"  {key}: {value!r}")
+            credentials[path.resolve(), url] = add_explicit_bearer_auth_header(
+                url, None, normalized_token
+            )
         if normalized_transport:
             lines.append(f"transport: {normalized_transport}")
         if oauth is not None:
-            lines.extend(
-                [
-                    "auth:",
-                    f"  oauth: {str(oauth).lower()}",
-                ]
-            )
+            lines.extend(["auth:", "  oauth: true" if oauth else "  oauth: false"])
         if card_path:
             lines.append(f"relative_card_path: {card_path}")
-        path = Path(tempdir.name) / f"{name}.yaml"
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         paths.append(str(path))
-    return tempdir, paths
+    return tempdir, paths, credentials
 
 
 def _resolve_effective_home(
@@ -361,6 +361,7 @@ def _resolve_local_llamacpp_model(
     base_url: str | None,
     requested_model: str | None,
     quiet: bool,
+    allow_model_picker: bool,
     explicit_profile: str | None = None,
 ) -> str:
     import asyncio
@@ -385,7 +386,8 @@ def _resolve_local_llamacpp_model(
         catalog = await discover_local_llamacpp_catalog(url=base_url)
         selected = None
         if (
-            selector is None
+            allow_model_picker
+            and selector is None
             and len(catalog.models) > 1
             and sum(1 for item in catalog.models if item.status == "loaded") != 1
             and sys.stdin.isatty()
@@ -834,6 +836,24 @@ def go(
         "--trajectory-output",
         help="Write a self-contained ATIF trajectory JSON document.",
     ),
+    atif2_output: Path | None = typer.Option(
+        None,
+        "--atif2-output",
+        "--atif2",
+        metavar="PATH.atif.jsonl",
+        help=(
+            "Capture ATIF v2 and retain the PATH.atif-e.jsonl event journal. "
+            "Both files must be new and may contain sensitive prompts and tool data."
+        ),
+    ),
+    atif2_tool_errors: bool = typer.Option(
+        False,
+        "--atif2-tool-errors",
+        help=(
+            "Include failed tools' returned output in both --atif2 files. "
+            "May contain sensitive exception text."
+        ),
+    ),
     trajectory_format: str = typer.Option(
         "atif",
         "--trajectory-format",
@@ -856,6 +876,12 @@ def go(
     no_shell: bool = CommonAgentOptions.no_shell(),
     subagents: bool | None = CommonAgentOptions.subagents(),
     subagent_model: str | None = CommonAgentOptions.subagent_model(),
+    herdr: bool | None = typer.Option(
+        None,
+        "--herdr/--no-herdr",
+        help="Enable or disable native Herdr coordination tools.",
+    ),
+    herdr_worker_parent: str | None = typer.Option(None, "--herdr-worker-parent", hidden=True),
     image_gen: bool | None = CommonAgentOptions.image_gen(),
     image_gen_model: str | None = CommonAgentOptions.image_gen_model(),
     ptc: bool | None = CommonAgentOptions.ptc(),
@@ -867,8 +893,10 @@ def go(
         help="Enable manual AgentCard reloads (/reload)",
     ),
     watch: bool = CommonAgentOptions.watch(),
-    live: bool | None = CommonAgentOptions.live(),
+    live: bool = CommonAgentOptions.live(),
     live_mode: str | None = CommonAgentOptions.live_mode(),
+    tui: bool = CommonAgentOptions.tui(),
+    no_live: bool = typer.Option(False, "--no-live", hidden=True),
     quiet: bool = typer.Option(
         False,
         "--quiet",
@@ -892,9 +920,27 @@ def go(
         )
         raise typer.Exit(1)
 
+    one_shot = message is not None or prompt_file is not None
+    if tui:
+        if live or live_mode is not None:
+            raise typer.BadParameter(
+                "Cannot combine --tui with --live or --live-mode.", param_hint="--tui"
+            )
+        if one_shot:
+            raise typer.BadParameter(
+                "Cannot combine --tui with --message or --prompt-file.", param_hint="--tui"
+            )
+    if live and no_live:
+        raise typer.BadParameter("Cannot combine --no-live with --live.", param_hint="--no-live")
+
+    if herdr_worker_parent is not None:
+        herdr_worker_parent = herdr_worker_parent.strip()
+        if not herdr_worker_parent:
+            raise typer.BadParameter("Cannot be empty.", param_hint="--herdr-worker-parent")
+
     validate_isolated_conflicts(
         isolated=isolated,
-        one_shot=message is not None or prompt_file is not None,
+        one_shot=one_shot,
         conflicts={
             "--no-home": no_home,
             "--shell": shell,
@@ -906,6 +952,8 @@ def go(
             "--skills-dir": skills_dir is not None,
             "--subagents": subagents is True,
             "--subagent-model": subagent_model is not None,
+            "--herdr": herdr is True,
+            "--herdr-worker-parent": herdr_worker_parent is not None,
             "--image-gen": image_gen is True,
             "--image-gen-model": image_gen_model is not None,
             "--resume": resume is not None,
@@ -960,6 +1008,32 @@ def go(
     )
     effective_home = resolved_home
 
+    if atif2_tool_errors and atif2_output is None:
+        raise typer.BadParameter("Requires --atif2-output.", param_hint="--atif2-tool-errors")
+    if atif2_output is not None:
+        from fast_agent.cli.runtime.output_paths import preflight_atif2
+
+        try:
+            atif2_output = preflight_atif2(
+                atif2_output,
+                trajectory=trajectory_output,
+                results=results,
+                model=model,
+                target_agent=agent,
+                inputs=[
+                    config_path,
+                    instruction,
+                    prompt_file,
+                    json_schema,
+                    pack_registry,
+                    *(attach or ()),
+                    *(agent_cards or ()),
+                    *(card_tools or ()),
+                ],
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise typer.BadParameter(str(exc), param_hint="--atif2-output") from exc
+
     if pack:
         from fast_agent.cards import service as card_service
 
@@ -1004,8 +1078,9 @@ def go(
         )
 
         status = "Installed" if ensured_pack.installed else "Using installed"
-        typer.echo(f"{status} card pack: {ensured_pack.name}")
-        typer.echo(f"Launching fast-agent go with home: {effective_home}")
+        if not (quiet or one_shot):
+            typer.echo(f"{status} card pack: {ensured_pack.name}")
+            typer.echo(f"Launching fast-agent go with home: {effective_home}")
         _maybe_queue_pack_readme_notice(
             pack_name=ensured_pack.name,
             readme=pack_readme,
@@ -1017,8 +1092,9 @@ def go(
         card_tools = _merge_pack_card_sources(card_tools, home_paths.tool_cards)
 
     a2a_tempdir: tempfile.TemporaryDirectory[str] | None = None
+    credentials: CardHeaders = {}
     if a2a:
-        a2a_tempdir, a2a_cards = _materialize_a2a_agent_cards(
+        a2a_tempdir, a2a_cards, credentials = _materialize_a2a_agent_cards(
             a2a,
             transport=a2a_transport,
             oauth=a2a_oauth,
@@ -1037,7 +1113,8 @@ def go(
         model = _resolve_local_llamacpp_model(
             base_url=base_url,
             requested_model=model,
-            quiet=quiet,
+            quiet=quiet or one_shot,
+            allow_model_picker=not one_shot,
             explicit_profile=model_profile,
         )
         base_url = None
@@ -1048,7 +1125,7 @@ def go(
             model_api_key_env=model_api_key_env,
             requested_model=model,
             config_path=config_path,
-            quiet=quiet,
+            quiet=quiet or one_shot,
             explicit_profile=model_profile,
         )
 
@@ -1076,6 +1153,8 @@ def go(
         structured_tool_policy=structured_tool_policy,
         result_file=results,
         trajectory_output=trajectory_output,
+        atif2_output=atif2_output,
+        atif2_tool_errors=atif2_tool_errors,
         trajectory_format="atif",
         resume=resume,
         npx=npx,
@@ -1092,6 +1171,8 @@ def go(
         no_shell=no_shell,
         subagents=subagents,
         subagent_model=subagent_model,
+        herdr=herdr,
+        herdr_worker_parent=herdr_worker_parent,
         image_gen=image_gen,
         image_gen_model=image_gen_model,
         ptc=ptc,
@@ -1104,7 +1185,7 @@ def go(
         watch=watch,
         quiet=quiet,
         timeout_seconds=timeout,
-        live=live,
+        live=False if tui or no_live else (True if live else None),
         live_mode=live_mode,
     )
 
@@ -1126,11 +1207,15 @@ def go(
 
         queue_startup_notice(update_notice)
 
+    from fast_agent.trace import TraceError
+
+    token = startup_card_headers.set(credentials)
     try:
         run_request(request)
-    except (AgentConfigError, EnvironmentStartupError) as exc:
+    except (AgentConfigError, EnvironmentStartupError, TraceError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
     finally:
+        startup_card_headers.reset(token)
         if a2a_tempdir is not None:
             a2a_tempdir.cleanup()

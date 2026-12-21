@@ -273,6 +273,33 @@ async def test_server_lifecycle_sets_initialized_on_startup_failure():
     assert server_conn._error_occurred is True
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("http_error", [True, False])
+async def test_auth_link_stays_out_of_lifecycle_diagnostics(
+    monkeypatch: pytest.MonkeyPatch, http_error: bool
+) -> None:
+    from fast_agent.mcp import mcp_connection_manager as manager
+
+    url = "https://example.invalid/authorize?state=private-state&code=private-code"
+    logs = []
+    monkeypatch.setattr(manager.logger, "event", lambda *args, **kw: logs.append((args, kw)))
+
+    def fail_startup() -> "MCPClientConnection":
+        if http_error:
+            httpx2.Response(403, request=httpx2.Request("GET", url)).raise_for_status()
+        raise RuntimeError(f"Authorization failed: {url}")
+
+    connection = _make_server_connection()
+    connection._client_connection_factory = fail_startup
+    await _server_lifecycle_task(connection)
+
+    assert connection._lifecycle_error is not None
+    for diagnostic in (str(connection._error_message), str(logs)):
+        assert "example.invalid" in diagnostic
+        assert "private-state" not in diagnostic
+        assert "private-code" not in diagnostic
+
+
 def _make_server_connection() -> ServerConnection:
     class DummyTransportContext:
         async def __aenter__(self):

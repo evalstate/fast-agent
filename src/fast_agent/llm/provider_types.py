@@ -31,6 +31,7 @@ class Provider(Enum):
     FAST_AGENT = ("fast-agent", "fast-agent-internal")
     GENERIC = ("generic", "Generic")
     GOOGLE = ("google", "Google")  # For Google GenAI native library
+    GOOGLE_VERTEX = ("google-vertex", "Google (Vertex)")
     OPENAI = ("openai", "OpenAI")
     OPENROUTER = ("openrouter", "OpenRouter")
     TENSORZERO = ("tensorzero", "TensorZero")  # For TensorZero Gateway

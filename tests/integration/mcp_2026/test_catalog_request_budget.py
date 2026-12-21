@@ -1149,7 +1149,7 @@ async def test_live_server_tools_are_local_and_handoff_focus_to_staging(peer: Ca
         )
         assert len(inspected) == 3
         assert sorted(label.split("_")[-1] for label in inspected) == ["direct", "nested", "shared"]
-        assert len(shared_badges) == 1 and "sent" in shared_badges[0] and "code" in shared_badges[0]
+        assert len(shared_badges) == 1 and "API" in shared_badges[0] and "code" in shared_badges[0]
         assert len(focused) == 1 and "nested" in focused[0]
         assert result.tool_staging and result.tool_staging.added == tuple(focused)
         assert peer.methods == []

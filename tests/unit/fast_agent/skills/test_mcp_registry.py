@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 from hashlib import sha256
 
+import frontmatter
 import pytest
 from mcp_types import (
     BlobResourceContents,
@@ -580,3 +581,48 @@ async def test_install_accepts_16_mib_skill_manifest(tmp_path) -> None:
     skill = await get_mcp_registry_skill(server, entry.uri, "server")
     installed = await install_mcp_registry_skill(server, skill, destination_root=tmp_path)
     assert (installed / "SKILL.md").stat().st_size == len(body)
+
+
+@pytest.mark.asyncio
+async def test_invalid_sdk_entries_do_not_hide_valid_siblings() -> None:
+    good, _ = _entry("demo", "---\nname: demo\ndescription: demo description\n---\n")
+    invalid = [
+        SkillEntry(
+            uri=f"skill://catalog/{name}/SKILL.md",
+            frontmatter={"name": name, "description": description},
+            resources="dynamic",
+        )
+        for name, description in [("two--hyphens", "Description"), ("long", "x" * 1025)]
+    ]
+    server = _SkillsServer(pages={None: ListSkillsResult(skills=[*invalid, good])})
+    registry = await scan_mcp_skill_registry(server, "server")
+    assert registry is not None
+    assert [skill.uri for skill in registry.skills] == [good.uri]
+
+
+@pytest.mark.asyncio
+async def test_install_rejects_duplicate_yaml_keys_even_with_matching_digest(tmp_path) -> None:
+    body = "---\nname: demo\ndescription: hidden\ndescription: demo description\n---\n"
+    entry, files = _entry("demo", body)
+    server = _SkillsServer(skills={entry.uri: entry}, resources=files)
+    skill = await get_mcp_registry_skill(server, entry.uri, "server")
+    with pytest.raises(ValueError, match="frontmatter key"):
+        await install_mcp_registry_skill(server, skill, destination_root=tmp_path)
+    assert not (tmp_path / "demo").exists()
+
+
+@pytest.mark.asyncio
+async def test_install_preserves_yaml_12_strings_and_markdown_indentation(tmp_path) -> None:
+    markdown = "\n    indented code\n\n"
+    body = "---\nname: demo\ndescription: demo description\nmetadata: {on: yes}\n---\n" + markdown
+    entry, files = _entry(
+        "demo",
+        body,
+        frontmatter={"name": "demo", "description": "demo description", "metadata": {"on": "yes"}},
+    )
+    server = _SkillsServer(skills={entry.uri: entry}, resources=files)
+    skill = await get_mcp_registry_skill(server, entry.uri, "server")
+    installed = await install_mcp_registry_skill(server, skill, destination_root=tmp_path)
+    text = (installed / "SKILL.md").read_text()
+    assert frontmatter.loads(text)["metadata"] == {"on": "yes"}
+    assert text.endswith(markdown)

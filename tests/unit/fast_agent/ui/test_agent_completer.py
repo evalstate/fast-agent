@@ -299,6 +299,18 @@ class _HistoryAgentStub:
         ]
 
 
+@pytest.mark.asyncio
+async def test_classic_completer_yields_native_toolkit_edits() -> None:
+    completer = AgentCompleter(agents=["reviewer"])
+    edits = [
+        edit async for edit in completer.get_completions_async(Document("@rev"), CompleteEvent())
+    ]
+    (edit,) = edits
+    assert isinstance(edit, Completion)
+    assert (edit.text, edit.start_position) == ("reviewer", -3)
+    assert (edit.display_text, edit.display_meta_text) == ("reviewer", "basic")
+
+
 def test_model_reasoning_values_prefer_adaptive_label_over_auto() -> None:
     agent = SimpleNamespace(llm=_ReasoningLlmStub())
     completer = AgentCompleter(

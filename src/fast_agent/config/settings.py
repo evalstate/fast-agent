@@ -146,6 +146,12 @@ class _WithoutAmbiguousHomeSource(PydanticBaseSettingsSource):
 DEFAULT_SESSION_HISTORY_WINDOW: Final = 30
 
 
+class HerdrSettings(BaseModel):
+    """Settings for native Herdr coordination tools."""
+
+    enabled: bool | Literal["auto"] = "auto"
+
+
 class ImageGenSettings(BaseModel):
     """Settings for the built-in image generation and editing tools."""
 
@@ -216,6 +222,9 @@ class Settings(BaseSettings):
 
     acp: ACPSettings = Field(default_factory=ACPSettings)
     """ACP (Agent Client Protocol) server settings."""
+
+    herdr: HerdrSettings = Field(default_factory=HerdrSettings)
+    """Native Herdr coordination tool settings."""
 
     image_gen: ImageGenSettings = Field(default_factory=ImageGenSettings)
     """Built-in image generation and editing tool settings."""
@@ -372,6 +381,9 @@ class Settings(BaseSettings):
     _fast_agent_global_plugin_home: str | None = PrivateAttr(default=None)
     _fast_agent_no_home: bool = PrivateAttr(default=False)
     _fast_agent_settings_source: Literal["manual", "discovered"] = PrivateAttr(default="manual")
+    _herdr_interactive: bool = PrivateAttr(default=False)
+    _herdr_override: bool | None = PrivateAttr(default=None)
+    _herdr_worker_parent: str | None = PrivateAttr(default=None)
     _logger_path_explicit: bool = PrivateAttr(default=False)
     _plugin_post_user_turn: tuple[PluginPostUserTurnSpec, ...] = PrivateAttr(default=())
     _plugin_tool_call_review: tuple[PluginToolCallReviewSpec, ...] = PrivateAttr(default=())
@@ -399,6 +411,16 @@ class Settings(BaseSettings):
             nested_model_path_explicit
             if nested_model_path_explicit is not None
             else "path" in self.logger.model_fields_set
+        )
+
+    def child_environment(self, *, base: dict[str, str]) -> dict[str, str]:
+        """Apply this configuration's home policy to an explicit child environment."""
+        from fast_agent.home import build_child_environment
+
+        return build_child_environment(
+            active_home=self._fast_agent_home,
+            no_home=self._fast_agent_no_home,
+            base=base,
         )
 
     @field_validator("commands", mode="before")

@@ -19,6 +19,8 @@ ANTHROPIC_CITATIONS_CHANNEL = "anthropic-citations"
 """Extracted citation metadata from Anthropic text blocks for source rendering."""
 ANTHROPIC_CONTAINER_CHANNEL = "anthropic-container"
 """Anthropic code-execution container metadata for multi-turn request reuse."""
+GOOGLE_SIGNED_PARTS = "google-signed-parts"
+"""Opaque Gemini signatures and part order for native Google history replay."""
 OPENAI_REASONING_ENCRYPTED = "openai-reasoning-encrypted"
 """Encrypted OpenAI reasoning items for stateless Responses API passback."""
 COPILOT_REASONING_OPAQUE = "copilot-reasoning-opaque"
@@ -186,6 +188,7 @@ DEFAULT_AGENT_INSTRUCTION = """You are a helpful AI Agent.
 Mermaid diagrams between code fences are supported.
 
 {{model_specific}}
+{{ptcInstructions}}
 
 The current date is {{currentDate}}."""
 

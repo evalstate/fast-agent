@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeAlias, runtime_che
 from mcp.shared.exceptions import MCPError
 from mcp_types import HEADER_MISMATCH, TextContent
 
+import fast_agent.trace as trace
 from fast_agent.constants import MCP_EVENTS_BLOCK_META
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.mcp.background_wake import (
@@ -215,6 +216,24 @@ class EventInboxItem:
     name: str
     occurrence: EventOccurrence | None = None
     detail: str | None = None
+
+
+def _trace_event(phase: str, item: EventInboxItem) -> None:
+    if not trace.enabled():
+        return
+    # Occurrence IDs are server-controlled. Correlate arrivals and drains without
+    # copying the wire ID, cursor, payload, arguments or server error details.
+    occurrence = item.occurrence
+    trace.note(
+        f"mcp.event.{phase}",
+        subscription_id=item.subscription_key,
+        event_kind=item.kind,
+        event_id_hash=(
+            hashlib.sha256(occurrence.event_id.encode("utf-8", "replace")).hexdigest()[:16]
+            if occurrence is not None
+            else None
+        ),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -579,6 +598,7 @@ class EventSubscriptionManager:
                     existing.subscription.min_poll_ms = min_poll_ms
                     if existing.subscription.origin == "model" and origin != "model":
                         existing.subscription.origin = origin
+                    trace.note("mcp.subscription.updated", subscription_id=key)
                     self._refresh_wake_latch()
                     return existing.subscription
                 if cursor is None:
@@ -697,9 +717,15 @@ class EventSubscriptionManager:
                 sub.poll_interval_ms = None
             if sub.origin == "model" and fresh.origin != "model":
                 sub.origin = fresh.origin
+            trace.note("mcp.subscription.switched", subscription_id=key, delivery=delivery)
             return existing
         fresh.delivery = delivery
         await self._replace(key, existing)
+        trace.note(
+            "mcp.subscription.resumed" if fresh.cursor is not None else "mcp.subscription.created",
+            subscription_id=key,
+            delivery=delivery,
+        )
         return _Running(fresh)
 
     async def _replace(self, key: str, existing: _Running | None) -> None:
@@ -730,13 +756,12 @@ class EventSubscriptionManager:
                 raise ValueError(
                     f"Cannot unsubscribe {terminated_sub.origin}-owned subscription '{key}'"
                 )
-        if self._terminated.pop(key, None) is not None:
-            self._refresh_wake_latch()
-            return True
-        state = self._running.pop(key, None)
-        if state is None:
-            return False
-        await self._cancel(state)
+        if self._terminated.pop(key, None) is None:
+            state = self._running.pop(key, None)
+            if state is None:
+                return False
+            await self._cancel(state)
+        trace.note("mcp.subscription.unsubscribed", subscription_id=key)
         self._refresh_wake_latch()
         return True
 
@@ -845,6 +870,9 @@ class EventSubscriptionManager:
         self._inbox = []
         self._overflow = {}
         self._wake.clear()
+        if trace.enabled():
+            for item in items:
+                _trace_event("delivered", item)
         drained_keys = {item.subscription_key for item in items}
         for key in drained_keys:
             state = self._running.get(key)
@@ -893,10 +921,11 @@ class EventSubscriptionManager:
         return None
 
     def _start(self, state: _Running, initial_delay_ms: int) -> None:
-        state.task = asyncio.create_task(
-            self._run(state, initial_delay_ms),
-            name=f"mcp-events-{state.subscription.delivery}-{state.subscription.key}",
-        )
+        with trace.background():
+            state.task = asyncio.create_task(
+                self._run(state, initial_delay_ms),
+                name=f"mcp-events-{state.subscription.delivery}-{state.subscription.key}",
+            )
 
     @staticmethod
     async def _cancel(state: _Running) -> None:
@@ -1073,22 +1102,28 @@ class EventSubscriptionManager:
     def _complete_once(self, state: _Running) -> None:
         subscription = state.subscription
         subscription.status = "completed"
+        key = subscription.key
+        trace.note("mcp.subscription.completed", subscription_id=key)
         subscription.last_error = None
-        self._running.pop(subscription.key, None)
-        self._terminated[subscription.key] = subscription
+        self._running.pop(key, None)
+        self._terminated[key] = subscription
         state.task = None
 
     def _terminate(self, state: _Running, reason: str) -> None:
         subscription = state.subscription
         subscription.status = "terminated"
+        key = subscription.key
+        trace.note("mcp.subscription.terminated", subscription_id=key)
         subscription.last_error = reason
-        self._running.pop(subscription.key, None)
-        self._terminated[subscription.key] = subscription
+        self._running.pop(key, None)
+        self._terminated[key] = subscription
         state.task = None
         self._deliver(state, "terminated", detail=f"The subscription has ended: {reason}")
 
     def _accept(self, state: _Running, result: PollEventsResult) -> int:
         """Queue a poll result. Return how many new events it delivered."""
+        if trace.enabled():
+            trace.note("mcp.subscription.polled", subscription_id=state.subscription.key)
         self._note_gap(state, result.cursor, result.truncated)
         delivered_now = 0
         for occurrence in result.events:
@@ -1158,8 +1193,10 @@ class EventSubscriptionManager:
             detail=detail,
         )
         self._inbox.append(item)
+        _trace_event("queued", item)
         if len(self._inbox) > self._max_inbox:
             dropped = self._inbox.pop(0)
+            _trace_event("dropped", dropped)
             self._overflow[dropped.subscription_key] = replace(
                 dropped,
                 kind="gap",

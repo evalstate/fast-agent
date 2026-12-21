@@ -100,6 +100,11 @@ class ResponsesWebSocketError(RuntimeError):
         self.last_frame: str | None = None
 
     @property
+    def status_code(self) -> int | None:
+        """Expose the provider status like HTTP SDK errors for retry and trace classification."""
+        return self.status
+
+    @property
     def diagnostic_error_code(self) -> str | None:
         """Failure code for telemetry only; never used to decide retries."""
         return self._diagnostic_error_code or self.error_code
@@ -807,8 +812,14 @@ def _merge_completed_output_into_response(
 class WebSocketResponsesStream:
     """Adapter exposing websocket payloads through the Responses stream interface."""
 
-    def __init__(self, websocket: WebSocketLike) -> None:
+    def __init__(
+        self,
+        websocket: WebSocketLike,
+        *,
+        on_failure_event: Callable[[Any], None] | None = None,
+    ) -> None:
         self._websocket = websocket
+        self._on_failure_event = on_failure_event
         self._stream_started = False
         self._saw_terminal_event = False
         self._stop_after_next = False
@@ -855,7 +866,10 @@ class WebSocketResponsesStream:
         payload = self._merge_response_payload(payload)
         event = _to_attr_object(payload)
         self._record_event_state(payload, event_type)
-        self._raise_event_error(payload, event_type)
+        if is_responses_failure_event(event_type):
+            if self._on_failure_event is not None:
+                self._on_failure_event(event)
+            self._raise_payload_error(payload)
         return True, event
 
     def _raise_if_closed_message(self, message: Any) -> None:
@@ -1060,15 +1074,6 @@ class WebSocketResponsesStream:
         if self.first_event_monotonic is None:
             self.first_event_monotonic = time.perf_counter()
         self._events_seen += 1
-
-    def _raise_event_error(
-        self,
-        payload: Mapping[str, Any],
-        event_type: Any,
-    ) -> None:
-        if not is_responses_failure_event(event_type):
-            return
-        self._raise_payload_error(payload)
 
     def _raise_payload_error(self, payload: Mapping[str, Any]) -> None:
         (

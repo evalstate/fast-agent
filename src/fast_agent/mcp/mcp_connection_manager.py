@@ -38,6 +38,7 @@ from fast_agent.mcp.client_gateway import (
 from fast_agent.mcp.client_gateway import (
     resolve_oauth_mode as _resolve_oauth_mode,
 )
+from fast_agent.mcp.failures import redact_mcp_failure_text
 from fast_agent.mcp.oauth_client import (
     OAuthEvent,
     OAuthEventHandler,
@@ -781,7 +782,7 @@ def _handle_shutdown_cleanup_error(
 
     logger.debug(
         f"{server_conn.server_name}: Exception during {cleanup_scope} cleanup "
-        f"(expected during shutdown): {exc}"
+        f"(expected during shutdown): {redact_mcp_failure_text(str(exc))}"
     )
     return True
 
@@ -790,9 +791,12 @@ def _record_http_lifecycle_error(
     server_conn: ServerConnection,
     http_exc: HTTPStatusError,
 ) -> None:
+    message = redact_mcp_failure_text(
+        f"HTTP Error: {http_exc.response.status_code} "
+        f"{http_exc.response.reason_phrase} for URL: {http_exc.request.url}"
+    )
     logger.error(
-        f"{server_conn.server_name}: Lifecycle task encountered HTTP error: {http_exc}",
-        exc_info=True,
+        f"{server_conn.server_name}: {message}",
         data={
             "progress_action": ProgressAction.FATAL_ERROR,
             "server_name": server_conn.server_name,
@@ -800,10 +804,7 @@ def _record_http_lifecycle_error(
     )
     server_conn._error_occurred = True
     server_conn._lifecycle_error = http_exc
-    server_conn._error_message = (
-        f"HTTP Error: {http_exc.response.status_code} "
-        f"{http_exc.response.reason_phrase} for URL: {http_exc.request.url}"
-    )
+    server_conn._error_message = message
     server_conn._initialized_event.set()
 
 
@@ -814,14 +815,17 @@ def _record_oauth_cancelled_shutdown(
     logger.debug(f"{server_conn.server_name}: OAuth authorization cancelled during shutdown")
     server_conn._error_occurred = True
     server_conn._lifecycle_error = exc
-    server_conn._error_message = str(exc)
+    server_conn._error_message = redact_mcp_failure_text(str(exc))
     server_conn._initialized_event.set()
 
 
 def _record_lifecycle_error(server_conn: ServerConnection, exc: Exception) -> None:
+    # Keep the original exception for classification, not the log's exc_info:
+    # even a nested traceback can include a complete authorization URL.
     logger.error(
-        f"{server_conn.server_name}: Lifecycle task encountered an error: {exc}",
-        exc_info=True,
+        f"{server_conn.server_name}: Lifecycle task encountered an error: "
+        f"{redact_mcp_failure_text(str(exc))}",
+        error_type=type(exc).__name__,
         data={
             "progress_action": ProgressAction.FATAL_ERROR,
             "server_name": server_conn.server_name,
@@ -829,7 +833,12 @@ def _record_lifecycle_error(server_conn: ServerConnection, exc: Exception) -> No
     )
     server_conn._error_occurred = True
     server_conn._lifecycle_error = exc
-    server_conn._error_message = _lifecycle_error_message(server_conn, exc)
+    detail = _lifecycle_error_message(server_conn, exc)
+    server_conn._error_message = (
+        [redact_mcp_failure_text(line) for line in detail]
+        if isinstance(detail, list)
+        else redact_mcp_failure_text(detail)
+    )
     server_conn._initialized_event.set()
 
 
@@ -1090,11 +1099,11 @@ class MCPConnectionManager(ContextDependent):
 
             try:
                 await user_event_handler(event)
-            except Exception:
+            except Exception as exc:
                 logger.debug(
                     f"{server_conn.server_name}: OAuth event callback failed",
                     event_type=event.event_type,
-                    exc_info=True,
+                    error_type=type(exc).__name__,
                 )
 
         return handle_event

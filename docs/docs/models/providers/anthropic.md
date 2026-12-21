@@ -9,6 +9,8 @@ social:
 
 Anthropic models support Text, Vision and PDF content. Caching is enabled by default, and Remote MCP is supported.
 
+For Claude on Google Cloud, see [Claude on Vertex AI](vertex.md#claude-on-vertex).
+
 ## Streaming timeout
 
 `streaming_timeout` limits HTTP read inactivity for Anthropic Messages, including
@@ -323,8 +325,9 @@ You can also set reasoning per run using the model string:
   (`structured_output_mode: json`). This mode **is compatible with reasoning**.
 - Older models default to the legacy `tool_use` structured output flow. `tool_use` **is not compatible
   with reasoning** — **fast-agent** disables reasoning when tool-forced structured output is selected.
-- Anthropic on Vertex does not support modern structured outputs in **fast-agent**; choose
-  `structured_output_mode: tool_use` / `?structured=tool_use` there.
+- On [Vertex AI](vertex.md#optional-claude-features), native JSON schema requires
+  Google Cloud policy approval. `auto` uses it for models that reject forced tools
+  and uses non-strict `tool_use` otherwise.
 
 You can override the structured output mode explicitly:
 

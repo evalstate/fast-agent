@@ -179,6 +179,14 @@ def format_draft_pill(
             elif tok.kind == "tool":
                 tools += 1
             elif tok.kind == "mcp":
+                # An inline reference in progress isn't an attached MCP resource.
+                if line_cursor == tok.end:
+                    from fast_agent.ui.prompt.herdr_completion import herdr_reference
+                    from fast_agent.ui.prompt.model_completion import model_reference
+
+                    before = ln[:line_cursor]
+                    if model_reference(before, requested=False) or herdr_reference(before):
+                        continue
                 mcps += 1
         char_offset = line_end + 1
 

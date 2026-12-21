@@ -20,6 +20,7 @@ from fast_agent.ui.live.styles import (
     resolve_style,
     truncate_text_cells,
 )
+from fast_agent.utils.links import normalize_link_target as _normalize_link_target
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -27,7 +28,7 @@ if TYPE_CHECKING:
 _FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 _FENCE_TITLE_RE = re.compile(r"""title\s*=\s*(?:\{([^}]+)\}|"([^"]+)"|'([^']+)'|(\S+))""")
 _REF_DEF_RE = re.compile(
-    r'^[ ]{0,3}\[([^\]\^]+)\]:\s*<?((?:https?|file|mailto):[^\s>]+)>?(?:\s+(?:"[^"]*"|\'[^\']*\'|\([^)]*\)))?\s*$'
+    r'^[ ]{0,3}\[([^\]\^]+)\]:\s*(<[^<>]+>|[^\s<>]+)(?:\s+(?:"[^"]*"|\'[^\']*\'|\([^)]*\)))?\s*$'
 )
 PROSE_MAX_COLS = 100
 _AUTOLINK_RE = re.compile(r"^<((?:https?|file|mailto):[^\s<>]+)>")
@@ -156,25 +157,6 @@ _HR_LINE_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$")
 
 def _combine_styles(base: Style | None, overlay: Style) -> Style:
     return (base + overlay) if base is not None else overlay
-
-
-def _normalize_link_target(raw_target: str) -> str:
-    """Normalize a Markdown link/image destination into a clickable URI when possible."""
-    target = raw_target.strip()
-    if target.startswith("sandbox:"):
-        target = target[len("sandbox:") :]
-    if not target:
-        return ""
-    parsed = urlparse(target)
-    if parsed.scheme in ("http", "https", "file", "mailto"):
-        return target
-    if not parsed.scheme and (target.startswith(("/", "~/")) or target.startswith("./")):
-        try:
-            resolved = Path(target).expanduser().resolve()
-            return resolved.as_uri()
-        except Exception:
-            return target
-    return target
 
 
 def _parse_bracket_span(line: str, start: int) -> tuple[str, int] | None:
@@ -414,7 +396,10 @@ def _append_inline_md(
                     out.append(f"{icon} ", style=code_s)
                     label_str = alt_text.strip()
                     if not label_str:
-                        path_part = unquote(urlparse(uri or raw_dest).path)
+                        try:
+                            path_part = unquote(urlparse(uri or raw_dest).path)
+                        except ValueError:
+                            path_part = ""
                         label_str = (
                             Path(path_part).name if path_part else (uri or raw_dest or "image")
                         )

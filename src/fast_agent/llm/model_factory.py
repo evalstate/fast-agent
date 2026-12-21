@@ -26,6 +26,7 @@ from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import (
     ReasoningEffortSetting,
     parse_reasoning_setting,
+    validate_reasoning_setting,
 )
 from fast_agent.llm.request_params import is_structured_tool_policy
 from fast_agent.llm.resolved_model import ResolvedModelSpec, resolve_base_model_params
@@ -167,6 +168,7 @@ _PROVIDER_CLASS_PATHS: dict[Provider, tuple[str, str]] = {
     ),
     Provider.GENERIC: ("fast_agent.llm.provider.openai.llm_generic", "GenericLLM"),
     Provider.GOOGLE: ("fast_agent.llm.provider.google.llm_google_native", "GoogleNativeLLM"),
+    Provider.GOOGLE_VERTEX: ("fast_agent.llm.provider.google.llm_google_native", "GoogleVertexLLM"),
     Provider.HUGGINGFACE: (
         "fast_agent.llm.provider.openai.llm_huggingface",
         "HuggingFaceLLM",
@@ -882,6 +884,12 @@ def _resolve_provider_and_model_name(
 
     if provider == Provider.COPILOT:
         get_copilot_model(model_name)
+    elif provider in {Provider.ANTHROPIC_VERTEX, Provider.GOOGLE_VERTEX}:
+        # Also resolve aliases in slash-prefixed routes and expanded user presets.
+        prefix = f"{provider.config_name}."
+        alias = BUILTIN_MODEL_ALIASES.get(f"{prefix}{strip_casefold(model_name)}")
+        if alias is not None:
+            model_name = alias.removeprefix(prefix)
 
     return provider, model_name
 
@@ -933,14 +941,20 @@ def _validate_service_tier_constraints(
             raise ModelConfigError("Copilot does not support service_tier selection; omit it.")
         return
 
-    if provider == Provider.GOOGLE and service_tier is not None:
+    if provider in {Provider.GOOGLE, Provider.GOOGLE_VERTEX}:
+        if service_tier is None:
+            return
         if service_tier != "flex":
             raise ModelConfigError(
-                "Provider 'google' supports only service_tier=flex or unset (standard)."
+                f"Provider '{provider.config_name}' supports only service_tier=flex "
+                "or unset (standard)."
             )
-        if not ModelDatabase.supports_google_service_tier(model_name, "flex"):
+        if not ModelDatabase.supports_google_service_tier(
+            model_name, "flex", vertex=provider == Provider.GOOGLE_VERTEX
+        ):
             raise ModelConfigError(
-                f"Model '{model_name}' does not support service_tier=flex with provider 'google'."
+                f"Model '{model_name}' does not support service_tier=flex "
+                f"with provider '{provider.config_name}'."
             )
         return
 
@@ -1118,7 +1132,8 @@ def _validation_model_name(
     model_name: str,
     effective_profile: str | None,
 ) -> str:
-    if provider != Provider.COPILOT and effective_profile:
+    # Copilot and Vertex tier support is determined by the actual wire model.
+    if provider not in {Provider.COPILOT, Provider.GOOGLE_VERTEX} and effective_profile:
         return ModelDatabase.normalize_model_name(effective_profile) or effective_profile
     return model_name
 
@@ -1326,6 +1341,23 @@ class ModelFactory:
 
         model_config = parsed.to_model_config()
         if selected_overlay is not None:
+            contract = selected_overlay.manifest.metadata.reasoning_effort_spec
+            if model_config.reasoning_effort is not None and contract is not None:
+                if contract is False:
+                    raise ModelConfigError(
+                        f"'{selected_overlay.name}' does not advertise adjustable reasoning effort."
+                    )
+                try:
+                    validated = validate_reasoning_setting(model_config.reasoning_effort, contract)
+                except ValueError as exc:
+                    raise ModelConfigError(str(exc)) from exc
+                # Profile aliases (e.g. medium → high) must not silently replace
+                # an exact request for a level the server does not advertise.
+                if contract.kind == "effort" and validated != model_config.reasoning_effort:
+                    raise ModelConfigError(
+                        f"Unsupported reasoning effort. Choose from: {', '.join(contract.allowed_efforts or [])}."
+                    )
+                model_config.reasoning_effort = validated
             _validate_max_tokens_constraints(
                 parsed.provider,
                 selected_overlay.manifest.defaults.max_tokens,

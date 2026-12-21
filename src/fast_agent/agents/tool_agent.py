@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from fastmcp.tools import FunctionTool, ToolResult
 from mcp_types import CallToolResult, ContentBlock, ListToolsResult, Tool
 
+from fast_agent import trace
 from fast_agent.agents.current_user_message import (
     reset_current_user_message,
     set_current_user_message,
@@ -457,7 +458,8 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
                 if not hooks_set:
                     await emit_progress("run")
                 clone.load_message_history([])
-                response = await clone.generate([Prompt.user(input_text)], None)
+                with trace.child(clone.name):
+                    response = await clone.generate([Prompt.user(input_text)], None)
                 return response.last_text() or ""
             finally:
                 await self._shutdown_agent_tool_clone(child, clone)
@@ -755,6 +757,12 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
             else " No tools are currently available."
         )
         for unavailable_call in plan.unavailable_calls:
+            trace.note(
+                "action.rejected",
+                call_id=unavailable_call.correlation_id,
+                name=unavailable_call.name,
+                reason="unavailable",
+            )
             error_message = f"Tool '{unavailable_call.name}' is not available.{available_summary}"
             hint = self._unavailable_tool_hint(unavailable_call.name)
             if hint:
@@ -780,7 +788,16 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
         if request is self._prereviewed_tool_request:
             return planned_calls
         denials = await self._review_tool_calls(request, planned_calls)
+        if not denials:
+            return planned_calls
+        names = {call.correlation_id: call.name for call in planned_calls}
         for correlation_id, message in denials.items():
+            trace.note(
+                "action.rejected",
+                call_id=correlation_id,
+                name=names[correlation_id],
+                reason="review",
+            )
             self._record_tool_error_result(
                 correlation_id=correlation_id,
                 error_message=message,
