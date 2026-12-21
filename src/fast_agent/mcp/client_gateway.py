@@ -40,7 +40,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mcp.client import Transport
-    from mcp.client.auth import OAuthClientProvider
     from mcp_types import RequestId
 
     from fast_agent.config import MCPServerSettings
@@ -66,7 +65,7 @@ _PRIMITIVE_TAG_HEADER = "Mcp-Primitive-Tag"
 @dataclass(frozen=True, slots=True)
 class PreparedHttpAuth:
     headers: dict[str, str]
-    oauth_provider: OAuthClientProvider | None
+    oauth_provider: httpx2.Auth | None
     user_auth_keys: set[str]
 
     def __iter__(self):
@@ -90,7 +89,6 @@ class MCPClientHooks:
     transport_metrics: TransportChannelMetrics | None = None
     suppress_sse_errors: Callable[[], None] | None = None
     suppress_http_errors: Callable[[], None] | None = None
-    suppress_oauth_errors: Callable[[], None] | None = None
 
 
 @dataclass(slots=True)
@@ -324,8 +322,6 @@ def _create_transport(
     )
     if suppress_errors is not None:
         suppress_errors()
-    if hooks.suppress_oauth_errors is not None:
-        hooks.suppress_oauth_errors()
 
     prepared_auth = _prepare_headers_and_auth(
         config,

@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
+from mcp.client.oauth import OAuthError
 from mcp.shared.exceptions import MCPError
 from mcp_types import CallToolResult, TextContent, Tool
 
@@ -228,7 +229,7 @@ async def execute_events_tool(
         if action == "subscribe":
             return await _handle_subscribe(aggregator, payload)
         return await _handle_unsubscribe(aggregator, payload)
-    except (ValueError, LookupError, MCPError) as exc:
+    except (ValueError, LookupError, MCPError, OAuthError) as exc:
         return _error_result(str(exc) or type(exc).__name__)
 
 

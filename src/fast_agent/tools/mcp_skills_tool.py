@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
+from mcp.client.oauth import OAuthError
 from mcp.shared.exceptions import MCPError
 from mcp_types import (
     AudioContent,
@@ -427,5 +428,5 @@ async def execute_mcp_skills_tool(
         if read_result.content_kind == "text":
             return _format_companion_text_result(read_result)
         return _format_media_or_binary_result(read_result)
-    except (McpSkillError, ValueError, MCPError) as exc:
+    except (McpSkillError, ValueError, MCPError, OAuthError) as exc:
         return _error_result(str(exc))

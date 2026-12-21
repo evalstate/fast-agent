@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
+from mcp.client.oauth import OAuthError
 from mcp.shared.exceptions import MCPError
 from mcp_types import TextContent
 
@@ -271,6 +272,6 @@ async def handle_tasks(
 
         outcome.add_message(TASKS_USAGE, channel="error", right_info="tasks")
         return outcome
-    except (ValueError, LookupError, RuntimeError, MCPError) as exc:
+    except (ValueError, LookupError, RuntimeError, MCPError, OAuthError) as exc:
         outcome.add_message(manager.redact_all(str(exc)), channel="error", right_info="tasks")
         return outcome

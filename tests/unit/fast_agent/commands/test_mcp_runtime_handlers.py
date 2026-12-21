@@ -1,7 +1,7 @@
 from typing import cast
 
 import pytest
-from mcp.client.auth import OAuthFlowError, OAuthRegistrationError
+from mcp.client.oauth import OAuthError, PreRegistrationRequiredError
 
 from fast_agent.commands.context import CommandContext
 from fast_agent.commands.handlers import mcp_runtime
@@ -492,7 +492,7 @@ async def test_connect_alias_attaches_matching_central_config() -> None:
 @pytest.mark.asyncio
 async def test_connect_alias_configured_oauth_failure_uses_server_login_guidance() -> None:
     manager = _Manager(
-        attach_error=OAuthFlowError(
+        attach_error=OAuthError(
             "OAuth local callback server unavailable and paste fallback is disabled for this connection mode."
         )
     )
@@ -812,7 +812,7 @@ async def test_handle_mcp_connect_enables_oauth_paste_fallback_without_progress_
 @pytest.mark.asyncio
 async def test_handle_mcp_connect_oauth_failure_adds_noninteractive_recovery_guidance() -> None:
     manager = _Manager(
-        attach_error=OAuthFlowError(
+        attach_error=OAuthError(
             "OAuth local callback server unavailable and paste fallback is disabled for this connection mode."
         )
     )
@@ -860,7 +860,7 @@ async def test_emit_connect_progress_ignores_callback_failures() -> None:
 @pytest.mark.asyncio
 async def test_handle_mcp_connect_oauth_registration_404_adds_guidance() -> None:
     manager = _Manager(
-        attach_error=OAuthRegistrationError(
+        attach_error=PreRegistrationRequiredError(
             "Registration failed: HTTP 404 for https://api.githubcopilot.com/mcp/"
         )
     )

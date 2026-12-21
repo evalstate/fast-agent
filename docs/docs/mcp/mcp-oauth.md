@@ -67,6 +67,9 @@ Notes:
 - Proactive `auth mcp login` requires a writable keychain because an in-memory
   credential would disappear as soon as that command exits. Servers configured
   with `auth.persist: memory` authenticate only in the process that connects.
+- Credentials saved by earlier versions are reused if they still belong to the server's
+  authorization server. Some older ones can't be refreshed, so you may need to sign in
+  again when they expire.
 - Linux: ensure a Secret Service (gnome‑keyring) or KWallet is installed and running if you want persistence.
 
 ## CLI Quick Reference

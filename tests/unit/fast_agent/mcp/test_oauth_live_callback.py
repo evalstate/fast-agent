@@ -7,6 +7,7 @@ import socket
 from contextlib import suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING
+from urllib.parse import parse_qs, urlsplit
 
 import httpx2 as httpx
 import pytest
@@ -66,7 +67,7 @@ async def test_browser_callback_wins_and_dismisses_the_prompt() -> None:
             )
         result = await asyncio.wait_for(flow, 3)
 
-    assert (result.code, result.state) == ("c1", "s1")
+    assert result.endswith(f":{context.selected_redirect_port}/callback?code=c1&state=s1")
     assert dismissed.is_set()
 
 
@@ -78,7 +79,7 @@ async def test_pasted_url_completes_without_a_browser_callback() -> None:
     with use_live_oauth_callback_prompt(prompt):
         result = await asyncio.wait_for(_handle_oauth_callback(_context()), 3)
 
-    assert (result.code, result.state) == ("c2", "s2")
+    assert result.endswith("/callback?code=c2&state=s2")
 
 
 @pytest.mark.asyncio
@@ -169,7 +170,7 @@ async def test_queued_login_is_not_timed_until_its_link_is_shown(
             asyncio.gather(_handle_oauth_callback(first), _handle_oauth_callback(second)), 5
         )
 
-    assert [result.code for result in results] == ["demo", "second"]
+    assert [parse_qs(urlsplit(url).query)["code"] for url in results] == [["demo"], ["second"]]
 
 
 @pytest.mark.asyncio

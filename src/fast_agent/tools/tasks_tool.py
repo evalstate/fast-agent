@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
+from mcp.client.oauth import OAuthError
 from mcp.shared.exceptions import MCPError
 from mcp_types import CallToolResult, ContentBlock, TextContent, Tool
 
@@ -330,5 +331,5 @@ async def execute_tasks_tool(
                 server_display_name=aggregator.server_display_name(entry.server_name),
             )
         )
-    except (ValueError, LookupError, RuntimeError, MCPError) as exc:
+    except (ValueError, LookupError, RuntimeError, MCPError, OAuthError) as exc:
         return _error_result(manager.redact_all(str(exc)))

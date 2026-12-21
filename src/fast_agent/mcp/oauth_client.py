@@ -2,55 +2,52 @@
 OAuth v2.1 integration helpers for MCP client transports.
 
 Provides token storage (in-memory and OS keyring), a local callback server
-with paste-URL fallback, and a builder for OAuthClientProvider that can be
-passed to SSE/HTTP transports as the `auth` parameter.
+with paste-URL fallback, and a builder for the `mcp.client.oauth` client that can
+be passed to SSE/HTTP transports as the `auth` parameter.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import os
+import re
 import socket
 import sys
 import threading
 import time
+import zlib
 from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
-from urllib.parse import parse_qs, urlparse, urlunparse
+from urllib.parse import parse_qs, urlparse, urlsplit, urlunparse
 from weakref import WeakKeyDictionary
 
-from mcp.client.auth import (
-    AuthorizationCodeResult,
-    OAuthFlowError,
-    TokenStorage,
+import httpx2 as httpx
+from mcp.client.oauth import (
+    AuthContext,
+    AuthorizationFailedError,
+    Challenge,
+    Discovery,
+    InMemoryOAuthStore,
+    OAuthApp,
+    OAuthError,
+    OAuthSteps,
+    OAuthStore,
+    OAuthUnavailableError,
+    RegisteredClient,
+    ServerSettings,
+    StepContext,
+    StoreKey,
+    Tokens,
+    UserAuth,
 )
-from mcp.client.auth import OAuthClientProvider as _BaseOAuthClientProvider
-from mcp.client.auth.oauth2 import check_registration_usable
-from mcp.client.auth.utils import (
-    build_oauth_authorization_server_metadata_discovery_urls,
-    build_protected_resource_metadata_discovery_urls,
-    create_client_info_from_metadata_url,
-    create_client_registration_request,
-    create_oauth_metadata_request,
-    extract_field_from_www_auth,
-    extract_resource_metadata_from_www_auth,
-    extract_scope_from_www_auth,
-    get_client_metadata_scopes,
-    handle_protected_resource_response,
-    handle_registration_response,
-    should_use_client_metadata_url,
-)
-from mcp.shared.auth import (
-    OAuthClientInformationFull,
-    OAuthClientMetadata,
-    OAuthToken,
-)
-from mcp.shared.inbound import MCP_PROTOCOL_VERSION_HEADER
-from pydantic import AnyUrl
+from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+from mcp.shared.auth_utils import check_resource_allowed
 from rich.text import Text
 
 from fast_agent.core.keyring_utils import maybe_print_keyring_access_notice
@@ -60,6 +57,7 @@ from fast_agent.mcp.oauth_prompt import (
     OAuthCallbackPromptRequest,
     resolve_live_oauth_callback_prompt,
 )
+from fast_agent.net import SafeAsyncHTTPTransport
 from fast_agent.ui import console
 from fast_agent.utils.async_utils import run_in_thread
 from fast_agent.utils.env import env_flag
@@ -67,9 +65,7 @@ from fast_agent.utils.text import strip_to_none
 from fast_agent.utils.transports import uses_mcp_remote_transport
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
-
-    import httpx2 as httpx
+    from collections.abc import AsyncGenerator, Sequence
 
     from fast_agent.config import MCPServerSettings
     from fast_agent.mcp.oauth_prompt import LiveOAuthCallbackPromptFn
@@ -123,15 +119,16 @@ class OAuthEvent:
 OAuthEventHandler = Callable[[OAuthEvent], Awaitable[None]]
 
 
-class OAuthCallbackTimeoutError(TimeoutError):
+# These are `OAuthError`s so that the SDK passes them to the caller unchanged.
+class OAuthCallbackTimeoutError(AuthorizationFailedError):
     """Raised when OAuth authorization callback does not arrive in time."""
 
 
-class OAuthFlowCancelledError(RuntimeError):
+class OAuthFlowCancelledError(AuthorizationFailedError):
     """Raised when an in-flight OAuth flow is cancelled by the caller."""
 
 
-class OAuthCallbackRejectedError(RuntimeError):
+class OAuthCallbackRejectedError(AuthorizationFailedError):
     """The callback arrived without an authorization, e.g. the user denied access."""
 
 
@@ -162,7 +159,7 @@ class _OAuthProviderSettings:
     enabled: bool
     redirect_port: int
     redirect_path: str
-    scope: str | None
+    scopes: tuple[str, ...] | None
     persist_mode: str
     client_metadata_url: str | None
 
@@ -229,31 +226,9 @@ async def _emit_oauth_event(
         )
 
 
-class InMemoryTokenStorage(TokenStorage):
-    """Non-persistent token storage (process memory only)."""
-
-    def __init__(self) -> None:
-        self._tokens: OAuthToken | None = None
-        self._client_info: OAuthClientInformationFull | None = None
-
-    async def get_tokens(self) -> OAuthToken | None:
-        return self._tokens
-
-    async def set_tokens(self, tokens: OAuthToken) -> None:
-        self._tokens = tokens
-
-    async def get_client_info(self) -> OAuthClientInformationFull | None:
-        return self._client_info
-
-    async def set_client_info(self, client_info: OAuthClientInformationFull) -> None:
-        self._client_info = client_info
-
-
 @dataclass
 class _CallbackResult:
-    authorization_code: str | None = None
-    state: str | None = None
-    issuer: str | None = None
+    query: str | None = None
     error: str | None = None
 
 
@@ -276,9 +251,7 @@ class _CallbackHandler(BaseHTTPRequestHandler):
 
         params = parse_qs(parsed.query)
         if "code" in params:
-            self._result.authorization_code = params["code"][0]
-            self._result.state = params.get("state", [None])[0]
-            self._result.issuer = params.get("iss", [None])[0]
+            self._result.query = parsed.query
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             self.end_headers()
@@ -402,17 +375,14 @@ class _CallbackServer:
         self,
         timeout_seconds: int = 300,
         abort_event: threading.Event | None = None,
-    ) -> AuthorizationCodeResult:
+    ) -> str:
+        """Return the callback URL that the browser requested."""
         start = time.time()
         while time.time() - start < timeout_seconds:
             if abort_event is not None and abort_event.is_set():
                 raise OAuthFlowCancelledError("OAuth callback wait cancelled")
-            if self._result.authorization_code:
-                return AuthorizationCodeResult(
-                    code=self._result.authorization_code,
-                    state=self._result.state,
-                    iss=self._result.issuer,
-                )
+            if self._result.query:
+                return f"{self.get_redirect_uri()}?{self._result.query}"
             if self._result.error:
                 raise OAuthCallbackRejectedError(
                     "Authorization was denied or failed at the provider."
@@ -430,9 +400,9 @@ class _CallbackServer:
 def _select_preferred_redirect_port(preferred_port: int) -> int:
     """Pick a redirect port likely to be bindable for this OAuth attempt.
 
-    The MCP OAuth client currently uses the first redirect URI in metadata for the
-    authorization and token exchange. We therefore probe ports ahead of time and
-    choose a concrete primary port to keep redirect URI and callback listener aligned.
+    The authorization and token requests must name the same redirect URI. We therefore
+    probe ports ahead of time and choose a concrete primary port to keep redirect URI
+    and callback listener aligned.
     """
 
     ports_to_try = [preferred_port]
@@ -589,310 +559,242 @@ def oauth_resource_key_candidates(resource: str) -> tuple[str, ...]:
     return (canonical, legacy) if legacy and legacy != canonical else (canonical,)
 
 
-def _build_prm_discovery_urls(
-    *,
-    www_auth_resource_metadata_url: str | None,
-    server_url: str,
-    discovery_server_url: str,
-) -> list[str]:
+def _build_prm_discovery_urls(server_url: str) -> list[str]:
     """Build PRM discovery URLs without dropping endpoint-scoped lookups.
 
-    Order matters here:
-    1. Explicit ``resource_metadata`` from ``WWW-Authenticate``
-    2. Endpoint-path well-known URL for the concrete MCP resource
-    3. Parent-path well-known URL for deployments that publish at the base resource
-    4. Root well-known URL
+    The order is the concrete MCP endpoint, then its parent (for deployments that
+    publish at the base resource), then the root.
+    """
+    root = f"{_url_origin(server_url)}/.well-known/oauth-protected-resource"
+    parent = _derive_base_server_url(server_url) or server_url
+    paths = [urlsplit(url).path.rstrip("/") for url in (server_url, parent)]
+    return list(dict.fromkeys(root + path for path in (*paths, "")))
+
+
+def _url_origin(url: str) -> str:
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}"
+
+
+# The SDK applies the same limits to its own metadata requests.
+_MAX_METADATA_BYTES = 256 * 1024
+_METADATA_TIMEOUT_SECONDS = 30
+
+
+class _EndpointOAuthSteps(OAuthSteps):
+    """Also accept metadata that describes a parent of the MCP endpoint.
+
+    The SDK looks for Protected Resource Metadata at the endpoint and the root, and
+    accepts only those two as the `resource`. Deployments of `/api/mcp` may publish
+    it at `/api`, or name `/api` as the resource.
     """
 
-    ordered_urls: list[str] = []
-    seen: set[str] = set()
-    root_urls: list[str] = []
+    def __init__(self, http_client_factory: Callable[[], httpx.AsyncClient]) -> None:
+        self._http_client_factory = http_client_factory
 
-    def _record(url: str) -> None:
-        if url not in seen:
-            ordered_urls.append(url)
-            seen.add(url)
+    async def discover(self, ctx: StepContext, /) -> Discovery:
+        ctx = self._without_query(ctx)
+        server_url = _normalize_oauth_server_url(ctx.server_url) or ctx.server_url
+        urls = _build_prm_discovery_urls(server_url)
+        if ctx.challenge and (challenge_url := ctx.challenge.resource_metadata_url):
+            # Only the SDK checks whether a URL on another origin is safe to request.
+            if not challenge_url.startswith(f"{_url_origin(server_url)}/"):
+                return await super().discover(ctx)
+            urls.insert(0, challenge_url)
 
-    if www_auth_resource_metadata_url:
-        _record(www_auth_resource_metadata_url)
-
-    for candidate_server_url in (server_url, discovery_server_url):
-        for url in build_protected_resource_metadata_discovery_urls(
-            None,
-            candidate_server_url,
-        ):
-            if url.endswith("/.well-known/oauth-protected-resource"):
-                if url not in seen and url not in root_urls:
-                    root_urls.append(url)
+        for url in dict.fromkeys(urls):
+            metadata = await self._fetch_resource_metadata(url)
+            if metadata is None:
                 continue
-            _record(url)
+            params = {**(ctx.challenge.params if ctx.challenge else {}), "resource_metadata": url}
+            challenge = Challenge(server_url=ctx.server_url, params=params)
+            settings = ctx.settings
+            resource = metadata.get("resource")
+            if isinstance(resource, str) and check_resource_allowed(server_url, resource):
+                settings = replace(settings, resource=resource)
+            return await super().discover(replace(ctx, challenge=challenge, settings=settings))
 
-    for url in root_urls:
-        _record(url)
+        return await super().discover(ctx)
 
-    return ordered_urls
+    def _without_query(self, ctx: StepContext) -> StepContext:
+        """Keep the server URL's query, which may hold a secret, out of URLs derived from it.
 
+        The SDK's request for a challenge goes to the MCP server itself, so it keeps the query.
+        """
+        original_url = ctx.server_url
+        server_url = urlsplit(original_url)._replace(query="", fragment="").geturl()
+        if server_url == original_url:
+            return ctx
 
-class _ProtectedResourceDiscoveryOAuthClientProvider(_BaseOAuthClientProvider):
-    """Preserve endpoint validation while probing both endpoint and parent PRM URLs."""
+        async def restore_query(request: httpx.Request) -> None:
+            if request.method == "POST" and request.url == httpx.URL(server_url):
+                request.url = httpx.URL(original_url)
 
-    def __init__(self, *args: Any, discovery_server_url: str, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self._discovery_server_url = discovery_server_url
+        def http_client_factory() -> httpx.AsyncClient:
+            client = self._http_client_factory()
+            hooks = client.event_hooks
+            client.event_hooks = {**hooks, "request": [restore_query, *hooks["request"]]}
+            return client
 
-    def _prm_discovery_urls_from_response(self, response: httpx.Response) -> list[str]:
-        return _build_prm_discovery_urls(
-            www_auth_resource_metadata_url=extract_resource_metadata_from_www_auth(response),
-            server_url=self.context.server_url,
-            discovery_server_url=self._discovery_server_url,
+        challenge = ctx.challenge
+        return replace(
+            ctx,
+            server_url=server_url,
+            challenge=challenge and Challenge(server_url=server_url, params=challenge.params),
+            http_client_factory=http_client_factory,
         )
 
-    async def _store_client_info(self, client_information: OAuthClientInformationFull) -> None:
-        self.context.client_info = client_information
-        await self.context.storage.set_client_info(client_information)
+    async def get_client(
+        self, ctx: StepContext, discovery: Discovery, scopes: Sequence[str], /
+    ) -> RegisteredClient:
+        client = await super().get_client(ctx, discovery, scopes)
+        # Fail before the user signs in, not at the token request after it.
+        method = client.token_endpoint_auth_method
+        if method not in (None, "none", "client_secret_post", "client_secret_basic"):
+            raise OAuthError(f"The client was registered with unsupported {method!r:.50}")
+        if method not in (None, "none") and client.kind == "dynamic" and not client.client_secret:
+            raise OAuthError(f"The client was registered for {method!r} without a client_secret")
+        return client
 
-    async def _handle_prm_discovery_response(
-        self,
-        discovery_response: httpx.Response,
-        *,
-        url: str,
-    ) -> bool:
-        prm = await handle_protected_resource_response(discovery_response)
-        if not prm:
-            logger.debug(f"Protected resource metadata discovery failed: {_trace_url(url)}")
-            return False
+    async def _fetch_resource_metadata(self, url: str) -> dict[str, Any] | None:
+        headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
+        try:
+            async with (
+                asyncio.timeout(_METADATA_TIMEOUT_SECONDS),
+                self._http_client_factory() as client,
+                client.stream("GET", url, headers=headers) as response,
+            ):
+                body = await _read_metadata_body(response) if response.is_success else None
+            metadata = json.loads(body) if body else None
+        except (httpx.HTTPError, httpx.InvalidURL, TimeoutError, ValueError, RecursionError):
+            return None  # The SDK repeats the request, and reports an outage.
+        usable = isinstance(metadata, dict) and metadata.get("authorization_servers")
+        return metadata if usable else None
 
-        await self._validate_resource_match(prm)
-        self.context.protected_resource_metadata = prm
-        self.context.auth_server_url = str(prm.authorization_servers[0])
-        return True
 
-    def _update_client_metadata_scope(self, response: httpx.Response) -> None:
-        self.context.client_metadata.scope = get_client_metadata_scopes(
-            extract_scope_from_www_auth(response),
-            self.context.protected_resource_metadata,
-            self.context.oauth_metadata,
-            self.context.client_metadata.grant_types,
-        )
-
-    async def _client_registration_request_if_needed(
-        self,
-        discovered_issuer: str | None,
-    ) -> httpx.Request | None:
-        if self.context.client_info:
+async def _read_metadata_body(response: httpx.Response) -> bytes | None:
+    """Return the body, or `None` if it is too large before or after decompression."""
+    # Otherwise httpx decompresses each chunk before its size can be checked.
+    response.headers.pop("Content-Encoding", None)
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        body += chunk
+        if len(body) > _MAX_METADATA_BYTES:
             return None
+    try:  # Some servers compress regardless. Adding 32 detects gzip and deflate.
+        decompressed = zlib.decompressobj(zlib.MAX_WBITS + 32).decompress(
+            body, _MAX_METADATA_BYTES + 1
+        )
+    except zlib.error:
+        return bytes(body)
+    return decompressed if len(decompressed) <= _MAX_METADATA_BYTES else None
 
-        client_metadata_url = self.context.client_metadata_url
-        if (
-            should_use_client_metadata_url(
-                self.context.oauth_metadata,
-                client_metadata_url,
-            )
-            and client_metadata_url is not None
+
+async def _request_challenge(
+    server_url: str, http_client_factory: Callable[[], httpx.AsyncClient]
+) -> Challenge | None:
+    """Ask the MCP server which scopes and metadata a login needs."""
+    message = {"jsonrpc": "2.0", "id": 0, "method": "ping"}
+    headers = {"Accept": "application/json, text/event-stream"}
+    try:
+        async with (
+            http_client_factory() as client,
+            client.stream("POST", server_url, json=message, headers=headers) as response,
         ):
-            logger.debug(f"Using URL-based client ID (CIMD): {_trace_url(client_metadata_url)}")
-            client_information = create_client_info_from_metadata_url(
-                client_metadata_url,
-                redirect_uris=self.context.client_metadata.redirect_uris,
-            )
-            client_information.issuer = discovered_issuer
-            await self._store_client_info(client_information)
-            return None
+            return Challenge.from_response(response, server_url)
+    except httpx.HTTPError:
+        return None  # Discovery reports the outage.
 
-        return create_client_registration_request(
-            self.context.oauth_metadata,
-            self.context.client_metadata,
-            self.context.get_authorization_base_url(self.context.server_url),
-        )
 
-    async def _refresh_request_if_needed(self) -> httpx.Request | None:
-        if self.context.is_token_valid() or not self._may_refresh():
-            return None
-        return await self._refresh_token()  # pragma: no cover
+class FastAgentOAuth(httpx.Auth):
+    """Apply fast-agent's interactive-login policy to the SDK's OAuth client."""
 
-    async def _handle_refresh_attempt(self, refresh_response: httpx.Response) -> None:
-        if not await self._handle_refresh_response(refresh_response):  # pragma: no cover
-            self._initialized = False
-
-    @staticmethod
-    def _requires_scope_step_up(response: httpx.Response) -> bool:
-        return (
-            response.status_code == 403
-            and extract_field_from_www_auth(response, "error") == "insufficient_scope"
-        )
-
-    async def _unauthorized_auth_flow(
-        self,
-        request: httpx.Request,
-        response: httpx.Response,
-    ) -> AsyncGenerator[httpx.Request, httpx.Response]:
-        try:
-            for url in self._prm_discovery_urls_from_response(response):
-                discovery_request = create_oauth_metadata_request(url)
-                _trace_oauth_http("protected-resource request", discovery_request)
-                discovery_response = yield discovery_request
-                _trace_oauth_http(
-                    "protected-resource response",
-                    discovery_request,
-                    discovery_response,
-                )
-
-                if await self._handle_prm_discovery_response(
-                    discovery_response,
-                    url=url,
-                ):
-                    break
-
-            expected_issuer = self._expected_issuer()
-            self._discard_credentials_not_for(expected_issuer)
-
-            asm_discovery_urls = build_oauth_authorization_server_metadata_discovery_urls(
-                self.context.auth_server_url,
-                self._discovery_server_url,
-            )
-
-            for url in asm_discovery_urls:  # pragma: no cover
-                oauth_metadata_request = create_oauth_metadata_request(url)
-                _trace_oauth_http("authorization-server request", oauth_metadata_request)
-                oauth_metadata_response = yield oauth_metadata_request
-                _trace_oauth_http(
-                    "authorization-server response",
-                    oauth_metadata_request,
-                    oauth_metadata_response,
-                )
-
-                if await self._read_oauth_metadata(oauth_metadata_response, expected_issuer):
-                    break
-
-            # A stored token may outlive the discovered metadata. On a 401,
-            # refresh only after confirming its issuer and client, before login.
-            if "refresh_token" in self.context.client_metadata.grant_types and self._may_refresh():
-                refresh_request = await self._refresh_token()
-                _trace_oauth_http("refresh request", refresh_request)
-                refresh_response = yield refresh_request
-                _trace_oauth_http("refresh response", refresh_request, refresh_response)
-                if await self._handle_refresh_response(refresh_response):
-                    self._add_auth_header(request)
-                    response = yield request
-                    if response.status_code != 401 and not self._requires_scope_step_up(response):
-                        return
-                else:
-                    self._initialized = False
-
-            discovered_issuer = self.context.auth_server_url or (
-                str(self.context.oauth_metadata.issuer)
-                if self.context.oauth_metadata is not None
-                else None
-            )
-            self._update_client_metadata_scope(response)
-            registration_request = await self._client_registration_request_if_needed(
-                discovered_issuer
-            )
-            if registration_request is not None:
-                _trace_oauth_http("client-registration request", registration_request)
-                registration_response = yield registration_request
-                _trace_oauth_http(
-                    "client-registration response",
-                    registration_request,
-                    registration_response,
-                )
-                client_information = await handle_registration_response(registration_response)
-                check_registration_usable(client_information)
-                if (
-                    self.context.oauth_metadata is not None
-                    and discovered_issuer is not None
-                    and (
-                        self.context.oauth_metadata.registration_endpoint is not None
-                        or self.context.get_authorization_base_url(discovered_issuer)
-                        == self.context.get_authorization_base_url(self.context.server_url)
-                    )
-                ):
-                    client_information.issuer = discovered_issuer
-                await self._store_client_info(client_information)
-
-            token_request = await self._perform_authorization()
-            _trace_oauth_http("token request", token_request)
-            token_response = yield token_request
-            _trace_oauth_http("token response", token_request, token_response)
-            await self._handle_token_response(token_response)
-            # A failed refresh requested a reload, but login just replaced the tokens.
-            self._initialized = True
-        except Exception as exc:
-            # SDK exceptions can include authorization URLs or response contents.
-            logger.error("OAuth flow error", error_type=type(exc).__name__)
-            raise
-
-        self._add_auth_header(request)
-        yield request
-
-    async def _scope_step_up_auth_flow(
-        self,
-        request: httpx.Request,
-        response: httpx.Response,
-    ) -> AsyncGenerator[httpx.Request, httpx.Response]:
-        try:
-            self._update_client_metadata_scope(response)
-
-            token_request = await self._perform_authorization()
-            _trace_oauth_http("step-up token request", token_request)
-            token_response = yield token_request
-            _trace_oauth_http("step-up token response", token_request, token_response)
-            await self._handle_token_response(token_response)
-            self._initialized = True
-
-            self._add_auth_header(request)
-            yield request
-        except Exception as exc:
-            logger.error("OAuth step-up error", error_type=type(exc).__name__)
-            raise
+    def __init__(
+        self, *, interactive: UserAuth, silent: UserAuth, store: KeyringOAuthStore | None
+    ) -> None:
+        self._interactive = interactive
+        self._silent = silent
+        self._unimported_store = store
+        self._import_lock = asyncio.Lock()
 
     async def async_auth_flow(
-        self,
-        request: httpx.Request,
+        self, request: httpx.Request
     ) -> AsyncGenerator[httpx.Request, httpx.Response]:
-        """Mirror SDK auth flow but scope PRM discovery to the base protected resource."""
-        async with self.context.lock:
-            if not self._initialized:
-                await self._initialize()  # pragma: no cover
+        await self._import_previous_credentials()
+        auth = self._interactive if is_interactive_oauth_allowed() else self._silent
+        flow = auth.async_auth_flow(request)
+        try:
+            outgoing = await anext(flow)
+            while True:
+                _trace_oauth_http("protected MCP request", outgoing)
+                response = yield outgoing
+                _trace_oauth_http("protected MCP response", outgoing, response)
+                outgoing = await flow.asend(response)
+        except StopAsyncIteration:
+            return
+        finally:
+            await flow.aclose()
 
-            self.context.protocol_version = request.headers.get(MCP_PROTOCOL_VERSION_HEADER)
-
-            refresh_request = await self._refresh_request_if_needed()
-            if refresh_request is not None:
-                refresh_response = yield refresh_request  # pragma: no cover
-                await self._handle_refresh_attempt(refresh_response)
-
-            if self.context.is_token_valid():
-                self._add_auth_header(request)
-
-            _trace_oauth_http("protected MCP request", request)
-            response = yield request
-            _trace_oauth_http("protected MCP response", request, response)
-
-            if not _interactive_oauth_allowed.get():
-                followup_flow = None
-            elif response.status_code == 401:
-                followup_flow = self._unauthorized_auth_flow(request, response)
-            elif self._requires_scope_step_up(response):
-                followup_flow = self._scope_step_up_auth_flow(request, response)
-            else:
-                followup_flow = None
-
-            if followup_flow is not None:
+    async def _import_previous_credentials(self) -> None:
+        """Keep users signed in who logged in before fast-agent used `mcp.client.oauth`."""
+        async with self._import_lock:
+            if self._unimported_store is None:
+                return
+            token, client = self._unimported_store.load_previous_credentials()
+            if token is not None:
                 try:
-                    next_request = await anext(followup_flow)
-                except StopAsyncIteration:
+                    discovery = await self._silent.discover()
+                    if tokens := _convert_previous_credentials(token, client, discovery):
+                        await self._silent.set_tokens(tokens, overwrite=False)
+                except OAuthUnavailableError as exc:
+                    logger.warning("Could not check stored OAuth credentials", reason=exc.reason)
                     return
-
-                while True:
-                    followup_response = yield next_request
-                    try:
-                        next_request = await followup_flow.asend(followup_response)
-                    except StopAsyncIteration:
-                        break
+                except (OAuthError, ValueError) as exc:
+                    logger.info("Ignoring stored OAuth credentials", error_type=type(exc).__name__)
+            self._unimported_store = None
 
 
-OAuthClientProvider = _ProtectedResourceDiscoveryOAuthClientProvider
+def _is_same_issuer(a: str, b: str) -> bool:
+    """Compare issuers exactly, but ignore a trailing slash on one that has no path, as the SDK does."""
+    shorter, longer = sorted((a, b), key=len)
+    return a == b or (
+        longer == f"{shorter}/" and re.fullmatch(r"https?://[^/?#]+", shorter) is not None
+    )
+
+
+def _convert_previous_credentials(
+    token: OAuthToken, client: OAuthClientInformationFull | None, discovery: Discovery
+) -> Tokens | None:
+    """Convert credentials, unless they belong to another authorization server.
+
+    The refresh token is kept only if its issuer and client were recorded. Otherwise it
+    could be sent to a server that did not issue it.
+    """
+    server = discovery.authorization_server
+    client_issuer = client.issuer if client else None
+    for issuer in (token.bound_issuer, client_issuer):
+        if issuer and not _is_same_issuer(issuer, server.issuer):
+            return None
+
+    registered = None
+    if client and token.bound_issuer and token.bound_client_id == client.client_id:
+        is_document = client.client_id.startswith("https://") and not client.client_secret
+        registered = RegisteredClient(
+            kind="metadata_document" if is_document else "dynamic",
+            issuer=server.issuer,
+            client_id=client.client_id,
+            client_secret=client.client_secret,
+            client_secret_expires_at=client.client_secret_expires_at or None,
+            token_endpoint_auth_method=client.token_endpoint_auth_method,
+        )
+    return Tokens(
+        access_token=token.access_token,
+        refresh_token=token.refresh_token if registered else None,
+        scopes=tuple((token.scope or "").split()),
+        authorization_server=server,
+        resource=discovery.resource,
+        client=registered,
+    )
 
 
 def keyring_token_present(identity: str, service: str = "fast-agent-mcp") -> bool:
@@ -1079,11 +981,18 @@ def _callback_server_uri(server: _CallbackServer, context: _OAuthCallbackContext
         return f"http://127.0.0.1:{context.selected_redirect_port}{context.redirect_path}"
 
 
+def _pasted_callback_url(context: _OAuthCallbackContext, pasted: str) -> str:
+    """Return the redirect URI with the pasted URL's query, e.g. if a tunnel changed the address."""
+    _extract_oauth_callback_params(pasted)
+    query = urlsplit(pasted.strip()).query
+    return f"http://127.0.0.1:{context.selected_redirect_port}{context.redirect_path}?{query}"
+
+
 async def _wait_for_callback_or_paste(
     server: _CallbackServer,
     context: _OAuthCallbackContext,
     live_prompt: LiveOAuthCallbackPromptFn,
-) -> AuthorizationCodeResult:
+) -> str:
     """Offer the link and a paste field in the live UI while the listener waits.
 
     Whichever delivers the callback first wins; dismissing the prompt cancels.
@@ -1138,7 +1047,7 @@ async def _wait_for_callback_or_paste(
                 if pasted is None:
                     raise OAuthFlowCancelledError("OAuth authorization cancelled")
                 try:
-                    return _extract_oauth_callback_params(pasted.strip())
+                    return _pasted_callback_url(context, pasted)
                 except RuntimeError:
                     # Parser diagnostics may contain provider-controlled query values.
                     raise OAuthCallbackRejectedError(
@@ -1152,7 +1061,7 @@ async def _wait_for_callback_or_paste(
 
 async def _capture_local_oauth_callback(
     context: _OAuthCallbackContext,
-) -> AuthorizationCodeResult:
+) -> str:
     live_prompt = resolve_live_oauth_callback_prompt() if context.allow_paste_fallback else None
     if live_prompt is None:
         return await _listen_for_oauth_callback(context, None)
@@ -1167,10 +1076,9 @@ async def _capture_local_oauth_callback(
 async def _listen_for_oauth_callback(
     context: _OAuthCallbackContext,
     live_prompt: LiveOAuthCallbackPromptFn | None,
-) -> AuthorizationCodeResult:
-    # MCP python-sdk currently uses the first redirect URI from client metadata
-    # for both authorization and token exchange. Bind only the selected primary
-    # redirect port so the callback listener matches that fixed redirect URI.
+) -> str:
+    # Bind only the selected primary redirect port, because the authorization URL
+    # already names it.
     server = _CallbackServer(
         port=context.selected_redirect_port,
         path=context.redirect_path,
@@ -1255,7 +1163,7 @@ async def _capture_pasted_oauth_callback(
     context: _OAuthCallbackContext,
     *,
     reason: str = "",
-) -> AuthorizationCodeResult:
+) -> str:
     live_prompt = resolve_live_oauth_callback_prompt()
     wait_context = (
         replace(context, emit_console_output=False) if live_prompt is not None else context
@@ -1311,10 +1219,10 @@ async def _capture_pasted_oauth_callback(
 
     if read_error is not None:
         # Error reporters can inspect __context__ even if the traceback suppresses it.
-        raise RuntimeError(read_error)
+        raise OAuthCallbackRejectedError(read_error)
 
     try:
-        result = _extract_oauth_callback_params(callback_url)
+        result = _pasted_callback_url(context, callback_url)
     except RuntimeError:
         pass
     else:
@@ -1324,12 +1232,12 @@ async def _capture_pasted_oauth_callback(
     # Parser diagnostics may contain decoded, provider-controlled query values.
     message = "Invalid OAuth callback URL or authorization was denied."
     await _emit_oauth_error(context, message)
-    raise RuntimeError(message)
+    raise OAuthCallbackRejectedError(message)
 
 
 async def _handle_oauth_callback(
     context: _OAuthCallbackContext,
-) -> AuthorizationCodeResult:
+) -> str:
     try:
         return await _capture_local_oauth_callback(context)
     except (OAuthCallbackRejectedError, OAuthCallbackTimeoutError, OAuthFlowCancelledError):
@@ -1346,7 +1254,7 @@ async def _handle_oauth_callback(
             "for this connection mode."
         )
         await _emit_oauth_error(context, message)
-        raise OAuthFlowError(message)
+        raise OAuthError(message)
 
     message = f"{reason}; using paste URL fallback."
     logger.info(message)
@@ -1354,8 +1262,18 @@ async def _handle_oauth_callback(
     return await _capture_pasted_oauth_callback(context, reason=reason)
 
 
-class KeyringTokenStorage(TokenStorage):
-    """Token storage backed by the OS keychain using 'keyring'."""
+# Windows Credential Manager limits a value to 2560 bytes of UTF-16.
+_MAX_PLAIN_KEYRING_CHARS = 1280
+_keyring_lock = threading.Lock()
+
+
+class KeyringOAuthStore:
+    """An `OAuthStore` that keeps one server's tokens in the OS keychain using 'keyring'.
+
+    Pending logins stay in memory, and so do the tokens if the keyring can't be written.
+    Reads are cached, as some keychains prompt for each one. Every write first reads the
+    keyring again, so the SDK sees tokens that another process has refreshed.
+    """
 
     def __init__(
         self,
@@ -1365,70 +1283,119 @@ class KeyringTokenStorage(TokenStorage):
     ) -> None:
         self._service = service_name
         self._identity = server_identity
-        self._legacy_identity = (
-            legacy_identity if legacy_identity and legacy_identity != server_identity else None
+        self._identities = tuple(dict.fromkeys(filter(None, (server_identity, legacy_identity))))
+        self._transient = InMemoryOAuthStore()
+        self._tokens: str | None = None
+        self._loaded = False
+        self._persisted = True
+
+    async def get(self, key: StoreKey, /) -> str | None:
+        if key.kind != "tokens" or key.context is None:
+            return await self._transient.get(key)
+        if not self._loaded:
+            self._read_keyring(key.context)
+        return self._tokens
+
+    async def compare_and_set(
+        self, key: StoreKey, expected: str | None, value: str | None, ttl: int | None, /
+    ) -> bool:
+        if key.kind != "tokens" or key.context is None:
+            return await self._transient.compare_and_set(key, expected, value, ttl)
+        with _keyring_lock:
+            self._read_keyring(key.context)
+            if self._tokens != expected:
+                return False
+            self._persisted = self._write_keyring(value, is_new=expected is None)
+            self._tokens = value
+            self._loaded = True
+            return True
+
+    def load_previous_credentials(
+        self,
+    ) -> tuple[OAuthToken | None, OAuthClientInformationFull | None]:
+        """Return credentials that fast-agent saved before it used `mcp.client.oauth`."""
+        try:
+            maybe_print_keyring_access_notice(purpose="loading MCP OAuth tokens")
+            token = self._first_password("oauth:tokens")
+            if not token or "access_token" not in json.loads(token):
+                return None, None
+            client = self._first_password("oauth:client_info")
+            return (
+                OAuthToken.model_validate_json(token),
+                OAuthClientInformationFull.model_validate_json(client) if client else None,
+            )
+        except Exception:
+            return None, None
+
+    def _first_password(self, prefix: str) -> str | None:
+        import keyring
+
+        passwords = (
+            keyring.get_password(self._service, f"{prefix}:{identity}")
+            for identity in self._identities
         )
+        return next(filter(None, passwords), None)
 
-    @property
-    def _token_key(self) -> str:
-        return f"oauth:tokens:{self._identity}"
-
-    @property
-    def _client_key(self) -> str:
-        return f"oauth:client_info:{self._identity}"
-
-    async def get_tokens(self) -> OAuthToken | None:
+    def _read_keyring(self, context: AuthContext) -> None:
+        if not self._persisted:
+            return
         try:
             maybe_print_keyring_access_notice(purpose="loading MCP OAuth tokens")
             import keyring
 
-            identities = (self._identity, self._legacy_identity)
-            for identity in identities:
-                if identity is None:
-                    continue
-                payload = keyring.get_password(self._service, f"oauth:tokens:{identity}")
-                if payload:
-                    return OAuthToken.model_validate_json(payload)
-            return None
+            payload = keyring.get_password(self._service, f"oauth:tokens:{self._identity}")
         except Exception:
-            return None
+            return
+        self._tokens = _decode_stored_tokens(payload, context)
+        self._loaded = True
 
-    async def set_tokens(self, tokens: OAuthToken) -> None:
+    def _write_keyring(self, value: str | None, *, is_new: bool) -> bool:
+        if value is None:
+            clear_keyring_token(self._identity, self._service)
+            return True
         try:
             maybe_print_keyring_access_notice(purpose="saving MCP OAuth tokens")
             import keyring
 
-            keyring.set_password(self._service, self._token_key, tokens.model_dump_json())
-            # Update index
-            add_identity_to_index(self._service, self._identity)
-        except Exception:
-            pass
+            payload = _encode_stored_tokens(value)
+            keyring.set_password(self._service, f"oauth:tokens:{self._identity}", payload)
+        except Exception as exc:
+            logger.warning(
+                "Could not save MCP OAuth tokens in the keyring; keeping them in memory",
+                error_type=type(exc).__name__,
+            )
+            return False
+        add_identity_to_index(self._service, self._identity)
+        if is_new:
+            # The tokens now include their client, so drop a registration saved separately.
+            with suppress(Exception):
+                keyring.delete_password(self._service, f"oauth:client_info:{self._identity}")
+        return True
 
-    async def get_client_info(self) -> OAuthClientInformationFull | None:
-        try:
-            maybe_print_keyring_access_notice(purpose="loading MCP OAuth client info")
-            import keyring
 
-            identities = (self._identity, self._legacy_identity)
-            for identity in identities:
-                if identity is None:
-                    continue
-                payload = keyring.get_password(self._service, f"oauth:client_info:{identity}")
-                if payload:
-                    return OAuthClientInformationFull.model_validate_json(payload)
-            return None
-        except Exception:
-            return None
+def _encode_stored_tokens(value: str) -> str:
+    if len(value) <= _MAX_PLAIN_KEYRING_CHARS:
+        return value
+    return base64.b85encode(zlib.compress(value.encode())).decode()
 
-    async def set_client_info(self, client_info: OAuthClientInformationFull) -> None:
-        try:
-            maybe_print_keyring_access_notice(purpose="saving MCP OAuth client info")
-            import keyring
 
-            keyring.set_password(self._service, self._client_key, client_info.model_dump_json())
-            add_identity_to_index(self._service, self._identity)
-        except Exception:
-            pass
+def _decode_stored_tokens(payload: str | None, context: AuthContext) -> str | None:
+    """Return the SDK's value, or `None` if there is none or an older fast-agent wrote it."""
+    if not payload:
+        return None
+    try:
+        if not payload.startswith("{"):
+            payload = zlib.decompress(base64.b85decode(payload)).decode()
+        value = json.loads(payload)
+    except (ValueError, zlib.error):
+        return None
+    if "context" not in value:
+        return None
+    # Endpoints with the same OAuth resource share tokens, but the SDK expects its exact URL.
+    if value["context"] != asdict(context):
+        value["context"] = asdict(context)
+        return json.dumps(value)
+    return payload
 
 
 # --- Keyring index helpers (to enable cross-platform token enumeration) ---
@@ -1572,10 +1539,9 @@ def _default_client_metadata_url() -> str | None:
     return strip_to_none(env_client_metadata_url)
 
 
-def _configured_oauth_scope(scope: str | list[str] | None) -> str | None:
-    if isinstance(scope, list):
-        return " ".join(scope)
-    return scope
+def _configured_oauth_scopes(scope: str | list[str] | None) -> tuple[str, ...] | None:
+    scopes = " ".join(scope) if isinstance(scope, list) else scope or ""
+    return tuple(scopes.split()) or None
 
 
 def _oauth_provider_settings(server_config: MCPServerSettings) -> _OAuthProviderSettings:
@@ -1586,7 +1552,7 @@ def _oauth_provider_settings(server_config: MCPServerSettings) -> _OAuthProvider
             enabled=True,
             redirect_port=3030,
             redirect_path="/callback",
-            scope=None,
+            scopes=None,
             persist_mode="keyring",
             client_metadata_url=client_metadata_url,
         )
@@ -1598,7 +1564,7 @@ def _oauth_provider_settings(server_config: MCPServerSettings) -> _OAuthProvider
         enabled=auth_config.oauth,
         redirect_port=auth_config.redirect_port,
         redirect_path=auth_config.redirect_path,
-        scope=_configured_oauth_scope(auth_config.scope),
+        scopes=_configured_oauth_scopes(auth_config.scope),
         persist_mode=auth_config.persist,
         client_metadata_url=client_metadata_url,
     )
@@ -1618,7 +1584,7 @@ def _oauth_redirect_uris(
     selected_redirect_port: int,
     configured_redirect_port: int,
     redirect_path: str,
-) -> list[AnyUrl]:
+) -> list[str]:
     # Use 127.0.0.1 (loopback IP) for RFC 8252 compliance. Per RFC 8252
     # Section 7.3, authorization servers MUST allow any port for loopback IP
     # redirect URIs. Register fallback ports for servers that do not fully
@@ -1629,42 +1595,67 @@ def _oauth_redirect_uris(
     for port in _CallbackServer.FALLBACK_PORTS:
         if port != 0 and port not in ports_for_registration:
             ports_for_registration.append(port)
-    return [AnyUrl(f"http://127.0.0.1:{port}{redirect_path}") for port in ports_for_registration]
+    return [f"http://127.0.0.1:{port}{redirect_path}" for port in ports_for_registration]
 
 
-def _oauth_client_metadata(
+def _oauth_server_settings(
     settings: _OAuthProviderSettings,
     *,
+    server_url: str,
     selected_redirect_port: int,
-) -> OAuthClientMetadata:
-    metadata_kwargs: dict[str, Any] = {
-        "client_name": "fast-agent",
-        "redirect_uris": _oauth_redirect_uris(
-            selected_redirect_port=selected_redirect_port,
-            configured_redirect_port=settings.redirect_port,
-            redirect_path=settings.redirect_path,
-        ),
-        "grant_types": ["authorization_code", "refresh_token"],
-        "response_types": ["code"],
-    }
-    if settings.scope:
-        metadata_kwargs["scope"] = settings.scope
-    return OAuthClientMetadata.model_validate(metadata_kwargs)
+) -> ServerSettings:
+    redirect_uris = _oauth_redirect_uris(
+        selected_redirect_port=selected_redirect_port,
+        configured_redirect_port=settings.redirect_port,
+        redirect_path=settings.redirect_path,
+    )
+    return ServerSettings(
+        scopes=settings.scopes,
+        redirect_uri=redirect_uris[0],
+        # `redirect_path` is configurable, and published client metadata documents list
+        # it as it is. The SDK still checks `iss` if the authorization server sends it.
+        allow_fixed_redirect_uri=True,
+        registration_params={"redirect_uris": redirect_uris},
+        # Many servers support S256 without advertising it. Every login uses it.
+        assume_pkce_support=True,
+        # The user chose this URL. Other plain HTTP URLs are still refused.
+        allow_insecure_http=urlsplit(server_url).scheme.casefold() == "http",
+    )
 
 
-def _oauth_token_storage(
+def _oauth_store(
     server_config: MCPServerSettings,
     settings: _OAuthProviderSettings,
-) -> TokenStorage:
+) -> OAuthStore:
     if settings.persist_mode == "keyring":
         identities = compute_server_identity_candidates(server_config)
-        # Update index on write via storage methods; creation here doesn't modify index yet.
-        return KeyringTokenStorage(
+        return KeyringOAuthStore(
             service_name="fast-agent-mcp",
             server_identity=identities[0],
             legacy_identity=identities[1] if len(identities) > 1 else None,
         )
-    return InMemoryTokenStorage()
+    return InMemoryOAuthStore()
+
+
+def _oauth_http_client(server_config: MCPServerSettings) -> httpx.AsyncClient:
+    """Create the client for discovery, registration and token requests."""
+
+    async def trace_request(request: httpx.Request) -> None:
+        _trace_oauth_http("OAuth request", request)
+
+    async def trace_response(response: httpx.Response) -> None:
+        _trace_oauth_http("OAuth response", response.request, response)
+
+    client_kwargs: dict[str, Any] = {}
+    if server_config.disallow_private_networks:
+        client_kwargs["trust_env"] = False
+        client_kwargs["transport"] = SafeAsyncHTTPTransport(
+            allowed_local_origins=server_config.allowed_local_origins,
+            allowed_private_origins=server_config.allowed_private_origins,
+        )
+    return httpx.AsyncClient(
+        event_hooks={"request": [trace_request], "response": [trace_response]}, **client_kwargs
+    )
 
 
 def build_oauth_provider(
@@ -1674,9 +1665,9 @@ def build_oauth_provider(
     emit_console_output: bool = True,
     abort_event: threading.Event | None = None,
     allow_paste_fallback: bool = True,
-) -> OAuthClientProvider | None:
+) -> FastAgentOAuth | None:
     """
-    Build an OAuthClientProvider for the given server config if applicable.
+    Build the OAuth `httpx2.Auth` for the given server config if applicable.
 
     Returns None for unsupported transports, or when disabled via config.
     """
@@ -1684,20 +1675,12 @@ def build_oauth_provider(
         return None
 
     settings = _oauth_provider_settings(server_config)
-    if not settings.enabled:
-        return None
-
-    oauth_server_url = _normalize_oauth_server_url(server_config.url)
-    if not oauth_server_url:
-        # No usable URL -> cannot build provider
+    server_url = server_config.url
+    if not settings.enabled or not server_url:
         return None
 
     server_name = server_config.name or "default"
     selected_redirect_port = _select_oauth_redirect_port(settings.redirect_port)
-    client_metadata = _oauth_client_metadata(
-        settings,
-        selected_redirect_port=selected_redirect_port,
-    )
     if env_flag(_OAUTH_TRACE_ENV):
         _print_oauth_trace(
             f"[MCP OAuth] configured persistence={settings.persist_mode} "
@@ -1713,11 +1696,10 @@ def build_oauth_provider(
             ),
         )
 
-    # Local callback server handler
-    last_authorization_url: list[str | None] = [None]
+    def http_client_factory() -> httpx.AsyncClient:
+        return _oauth_http_client(server_config)
 
-    async def _redirect_handler(authorization_url: str) -> None:
-        last_authorization_url[0] = authorization_url
+    async def _show_authorization_url(authorization_url: str) -> None:
         await _emit_oauth_event(
             event_handler,
             OAuthEvent(
@@ -1738,33 +1720,55 @@ def build_oauth_provider(
                 show_link=not sheet,
             )
 
-    async def _callback_handler() -> AuthorizationCodeResult:
-        return await _handle_oauth_callback(
-            _OAuthCallbackContext(
-                event_handler=event_handler,
-                server_name=server_name,
-                emit_console_output=emit_console_output,
-                abort_event=abort_event,
-                selected_redirect_port=selected_redirect_port,
-                redirect_path=settings.redirect_path,
-                allow_paste_fallback=allow_paste_fallback,
-                authorization_url=last_authorization_url[0],
+    async def _authorize(auth: UserAuth, challenge: Challenge | None) -> None:
+        try:
+            if challenge is None:
+                challenge = await _request_challenge(auth.server_url, http_client_factory)
+            request = await auth.start_authorization(challenge)
+            await _show_authorization_url(request.url)
+            callback_url = await _handle_oauth_callback(
+                _OAuthCallbackContext(
+                    event_handler=event_handler,
+                    server_name=server_name,
+                    emit_console_output=emit_console_output,
+                    abort_event=abort_event,
+                    selected_redirect_port=selected_redirect_port,
+                    redirect_path=settings.redirect_path,
+                    allow_paste_fallback=allow_paste_fallback,
+                    authorization_url=request.url,
+                )
             )
+            await auth.finish_authorization(callback_url)
+        except Exception as exc:
+            # Messages can include authorization URLs or response contents.
+            logger.error("OAuth flow error", error_type=type(exc).__name__)
+            raise
+
+    store = _oauth_store(server_config, settings)
+
+    def _user_auth(*, interactive: bool) -> UserAuth:
+        app = OAuthApp(
+            "fast-agent",
+            store=store,
+            authorization_handler=_authorize if interactive else None,
+            client_metadata_url=settings.client_metadata_url,
+            server_settings={
+                server_url: _oauth_server_settings(
+                    settings,
+                    server_url=server_url,
+                    selected_redirect_port=selected_redirect_port,
+                )
+            },
+            steps=_EndpointOAuthSteps(http_client_factory),
+            http_client_factory=http_client_factory,
         )
+        # The SDK compares this with the URL that the transport was given.
+        return app.auth(server_url, user_id="local")
 
-    discovery_server_url = _derive_base_server_url(server_config.url) or oauth_server_url
-
-    return OAuthClientProvider(
-        # Keep the concrete MCP endpoint URL for validation and OAuth resource
-        # selection, but scope path-based PRM discovery to the parent protected
-        # resource URL so `/api/mcp` can still discover metadata published at `/api`.
-        # Token storage identity is normalized separately via
-        # compute_server_identity().
-        server_url=oauth_server_url,
-        discovery_server_url=discovery_server_url,
-        client_metadata=client_metadata,
-        storage=_oauth_token_storage(server_config, settings),
-        redirect_handler=_redirect_handler,
-        callback_handler=_callback_handler,
-        client_metadata_url=settings.client_metadata_url,
+    # The SDK shares a failed login with concurrent requests, so a background request
+    # that may not prompt needs a separate app.
+    return FastAgentOAuth(
+        interactive=_user_auth(interactive=True),
+        silent=_user_auth(interactive=False),
+        store=store if isinstance(store, KeyringOAuthStore) else None,
     )

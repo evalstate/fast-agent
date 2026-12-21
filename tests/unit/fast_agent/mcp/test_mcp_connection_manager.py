@@ -1,5 +1,4 @@
 import asyncio
-import logging
 import sys
 import time
 from collections.abc import Callable
@@ -8,6 +7,7 @@ from typing import TYPE_CHECKING, Any, cast
 import httpx2
 import pytest
 from anyio import CancelScope
+from mcp.client.oauth import OAuthError, PreRegistrationRequiredError
 from mcp.client.streamable_http import streamable_http_client
 from mcp.client.subscriptions import (
     ResourcesListChanged,
@@ -32,9 +32,9 @@ from fast_agent.mcp.client_gateway import (
 from fast_agent.mcp.mcp_connection_manager import (
     MCPConnectionManager,
     ServerConnection,
-    _format_oauth_registration_404_details,
-    _is_oauth_registration_404_message,
+    _format_oauth_registration_details,
     _is_oauth_timeout_message,
+    _requires_oauth_pre_registration,
     _run_subscription_loop,
     _server_lifecycle_task,
     _wait_for_initialized_with_startup_budget,
@@ -1388,14 +1388,11 @@ def test_is_oauth_timeout_message_requires_real_timeout_markers() -> None:
     )
 
 
-def test_is_oauth_registration_404_message_detects_registration_failures() -> None:
-    assert (
-        _is_oauth_registration_404_message(
-            "OAuthRegistrationError: Registration failed: 404 404 page not found"
-        )
-        is True
-    )
-    assert _is_oauth_registration_404_message("HTTP Error: 404 Not Found for URL: /mcp") is False
+def test_requires_oauth_pre_registration_finds_nested_registration_failures() -> None:
+    nested = ExceptionGroup("startup", [PreRegistrationRequiredError()])
+    assert _requires_oauth_pre_registration(nested) is True
+    assert _requires_oauth_pre_registration(OAuthError("Login failed")) is False
+    assert _requires_oauth_pre_registration(None) is False
 
 
 def test_is_http_auth_challenge_error_detects_401_responses() -> None:
@@ -1405,46 +1402,15 @@ def test_is_http_auth_challenge_error_detects_401_responses() -> None:
     assert _is_http_auth_challenge_error("HTTP Error: 404 Not Found for URL: /mcp") is False
 
 
-def test_format_oauth_registration_404_details_includes_copilot_hint() -> None:
-    details = _format_oauth_registration_404_details(
-        "OAuthRegistrationError: Registration failed: 404 404 page not found",
+def test_format_oauth_registration_details_includes_copilot_hint() -> None:
+    details = _format_oauth_registration_details(
+        "PreRegistrationRequiredError: Dynamic Client Registration is not allowed",
         "https://githubcopilot.com/mcp/",
     )
     assert "dynamic client registration" in details
     assert "--client-metadata-url" in details
     assert "--auth <token>" in details
     assert "GitHub Copilot MCP" in details
-
-
-def test_oauth_traceback_filter_suppresses_non_debug_oauth_flow_errors() -> None:
-    manager = MCPConnectionManager(server_registry=cast("Any", _DummyRegistry()))
-    oauth_logger = logging.getLogger("mcp.client.auth.oauth2")
-    initial_filter_count = len(oauth_logger.filters)
-    root_logger = logging.getLogger()
-    original_level = root_logger.level
-
-    try:
-        root_logger.setLevel(logging.INFO)
-        manager._suppress_mcp_oauth_cancel_errors()
-        added_filters = oauth_logger.filters[initial_filter_count:]
-        assert added_filters
-        oauth_filter = added_filters[-1]
-        assert isinstance(oauth_filter, logging.Filter)
-
-        record = logging.LogRecord(
-            name="mcp.client.auth.oauth2",
-            level=logging.ERROR,
-            pathname=__file__,
-            lineno=1,
-            msg="OAuth flow error",
-            args=(),
-            exc_info=(RuntimeError, RuntimeError("boom"), None),
-        )
-        assert oauth_filter.filter(record) is False
-    finally:
-        root_logger.setLevel(original_level)
-        for filt in oauth_logger.filters[initial_filter_count:]:
-            oauth_logger.removeFilter(filt)
 
 
 def test_apply_transport_status_refreshes_last_activity_for_push_notifications() -> None:

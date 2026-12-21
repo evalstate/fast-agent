@@ -25,6 +25,7 @@ from fast_agent.mcp.client_gateway import (
 )
 from fast_agent.mcp.connect_targets import redact_mcp_url
 from fast_agent.mcp.oauth_client import (
+    OAuthCallbackTimeoutError,
     _derive_base_server_url,
     add_identity_to_index,
     clear_keyring_token,
@@ -923,7 +924,7 @@ async def _run_login_session(
         return True
     except Exception as exc:
         if (
-            isinstance(exc, TimeoutError)
+            isinstance(exc, (TimeoutError, OAuthCallbackTimeoutError))
             or login_timeout.expired()
             or asyncio.get_running_loop().time() >= deadline
         ):

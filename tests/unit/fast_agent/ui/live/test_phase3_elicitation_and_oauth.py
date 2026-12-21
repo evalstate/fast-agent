@@ -687,8 +687,7 @@ async def test_live_oauth_prompt_resolution_and_capture_without_stdin_or_stderr(
         assert resolve_live_oauth_callback_prompt() is fake_prompt
         res = await _capture_pasted_oauth_callback(ctx, reason="port 3030 in use")
 
-    assert res.code == "live_code"
-    assert res.state == "st42"
+    assert res == "http://127.0.0.1:3030/callback?code=live_code&state=st42"
     assert len(seen_reqs) == 1
     assert seen_reqs[0].authorization_url == "https://linear.app/oauth/authorize"
     assert seen_reqs[0].redirect_uri == "http://localhost:3030/callback"

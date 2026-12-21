@@ -352,8 +352,7 @@ async def test_oauth_paste_callback_e2e_stream_and_workbench() -> None:
         )
         await session.handle_event(KeyEvent("enter"))
         result_s = await asyncio.wait_for(oauth_task_s, timeout=2.0)
-        assert result_s.code == "abc123"
-        assert result_s.state == "xyz789"
+        assert result_s == "http://127.0.0.1:8765/callback?code=abc123&state=xyz789"
 
     # --- WorkbenchApp Pilot ---
     store_wb = SessionActivityStore()
@@ -382,8 +381,7 @@ async def test_oauth_paste_callback_e2e_stream_and_workbench() -> None:
             await pilot.pause(0.05)
             await pilot.press("enter")
             result_wb = await asyncio.wait_for(oauth_task_wb, timeout=2.0)
-            assert result_wb.code == "wb-code"
-            assert result_wb.state == "wb-state"
+            assert result_wb == "http://127.0.0.1:8765/callback?code=wb-code&state=wb-state"
 
 
 # ---------------------------------------------------------------------------

@@ -19,12 +19,13 @@ from urllib.parse import urlsplit
 import httpx2
 from anyio import CancelScope, Event, Lock
 from httpx2 import HTTPStatusError
+from mcp.client.oauth import PreRegistrationRequiredError
 from mcp.client.subscriptions import SubscriptionLost
 from mcp.shared.exceptions import MCPError
 from mcp_types import JSONRPCNotification, SubscriptionFilter
 
 from fast_agent.context_dependent import ContextDependent
-from fast_agent.core.exceptions import ServerInitializationError
+from fast_agent.core.exceptions import ServerInitializationError, walk_exception_chain
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.event_progress import ProgressAction
 from fast_agent.mcp.client_callback_runtime import MCPClientCallbackRuntime
@@ -39,11 +40,6 @@ from fast_agent.mcp.client_gateway import (
     resolve_oauth_mode as _resolve_oauth_mode,
 )
 from fast_agent.mcp.failures import redact_mcp_failure_text
-from fast_agent.mcp.oauth_client import (
-    OAuthEvent,
-    OAuthEventHandler,
-    OAuthFlowCancelledError,
-)
 from fast_agent.mcp.transport_tracking import (
     ChannelEvent,
     ChannelName,
@@ -64,6 +60,7 @@ if TYPE_CHECKING:
     from fast_agent.context import Context
     from fast_agent.mcp.client_connection import MCPClientConnection
     from fast_agent.mcp.client_gateway import OAuthMode
+    from fast_agent.mcp.oauth_client import OAuthEvent, OAuthEventHandler
     from fast_agent.mcp_server_registry import ServerRegistry
 
 logger = get_logger(__name__)
@@ -872,17 +869,15 @@ def _is_oauth_timeout_message(message: str | None) -> bool:
     return any(phrase in normalized for phrase in oauth_timeout_phrases)
 
 
-def _is_oauth_registration_404_message(message: str | None) -> bool:
-    if not message:
-        return False
-    normalized = strip_casefold(message)
-    return "oauth" in normalized and "registration failed: 404" in normalized
+def _requires_oauth_pre_registration(error: BaseException | None) -> bool:
+    return error is not None and any(
+        isinstance(exc, PreRegistrationRequiredError) for exc in walk_exception_chain(error)
+    )
 
 
-def _format_oauth_registration_404_details(error_text: str, server_url: str | None) -> str:
+def _format_oauth_registration_details(error_text: str, server_url: str | None) -> str:
     details = (
-        "OAuth client registration failed with HTTP 404.\n"
-        "The server likely does not support dynamic client registration for this client.\n"
+        "The authorization server does not support dynamic client registration for this client.\n"
         "Try one of these options:\n"
         "- Configure a Client ID Metadata URL (CIMD): auth.client_metadata_url or --client-metadata-url\n"
         "- Use direct bearer authentication with --auth <token>\n"
@@ -978,7 +973,6 @@ class MCPConnectionManager(ContextDependent):
         self._owner_loop: asyncio.AbstractEventLoop | None = None
         self._mcp_sse_filter_added = False
         self._mcp_streamable_http_filter_added = False
-        self._mcp_oauth_cancel_filter_added = False
         self._oauth_required_servers: set[str] = set()
         self._server_oauth_mode: dict[str, OAuthMode] = {}
         self._server_oauth_active: dict[str, bool] = {}
@@ -1046,39 +1040,6 @@ class MCPConnectionManager(ContextDependent):
         mcp_http_logger = logging.getLogger("mcp.client.streamable_http")
         mcp_http_logger.addFilter(MCPStreamableHTTPErrorFilter())
         self._mcp_streamable_http_filter_added = True
-
-    def _suppress_mcp_oauth_cancel_errors(self) -> None:
-        """Suppress noisy OAuth flow tracebacks from MCP OAuth internals."""
-        if self._mcp_oauth_cancel_filter_added:
-            return
-
-        import logging
-
-        class MCPOAuthCancellationFilter(logging.Filter):
-            def filter(self, record):
-                if record.name != "mcp.client.auth.oauth2":
-                    return True
-                if "OAuth flow error" not in record.getMessage():
-                    return True
-                exc_info = getattr(record, "exc_info", None)
-                if not exc_info:
-                    return True
-                try:
-                    _exc_type, exc_value, _exc_tb = exc_info
-                except Exception:
-                    return True
-
-                # User-cancelled OAuth flows are expected.
-                if isinstance(exc_value, OAuthFlowCancelledError):
-                    return False
-
-                # Avoid traceback spam in normal operation. Keep full OAuth tracebacks
-                # visible when debug logging is enabled.
-                return logging.getLogger().isEnabledFor(logging.DEBUG)
-
-        oauth_logger = logging.getLogger("mcp.client.auth.oauth2")
-        oauth_logger.addFilter(MCPOAuthCancellationFilter())
-        self._mcp_oauth_cancel_filter_added = True
 
     def _build_oauth_event_handler(
         self,
@@ -1254,7 +1215,6 @@ class MCPConnectionManager(ContextDependent):
                 transport_metrics=transport_metrics,
                 suppress_sse_errors=self._suppress_mcp_sse_errors,
                 suppress_http_errors=self._suppress_mcp_streamable_http_errors,
-                suppress_oauth_errors=self._suppress_mcp_oauth_cancel_errors,
             )
             return create_client_connection(
                 server_name=server_name,
@@ -1476,10 +1436,10 @@ class MCPConnectionManager(ContextDependent):
                 server_name=server_name,
             ) from server_conn._lifecycle_error
 
-        if _is_oauth_registration_404_message(formatted_error):
+        if _requires_oauth_pre_registration(server_conn._lifecycle_error):
             raise ServerInitializationError(
                 f"MCP Server: '{server_name}': OAuth client registration failed.",
-                _format_oauth_registration_404_details(
+                _format_oauth_registration_details(
                     formatted_error,
                     server_conn.server_config.url,
                 ),
@@ -1622,10 +1582,10 @@ class MCPConnectionManager(ContextDependent):
             else:
                 formatted_error = str(error_msg)
 
-            if _is_oauth_registration_404_message(formatted_error):
+            if _requires_oauth_pre_registration(server_conn._lifecycle_error):
                 raise ServerInitializationError(
                     f"MCP Server: '{server_name}': OAuth client registration failed during reconnect.",
-                    _format_oauth_registration_404_details(
+                    _format_oauth_registration_details(
                         formatted_error, server_conn.server_config.url
                     ),
                     server_name=server_name,
