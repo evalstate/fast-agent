@@ -165,9 +165,10 @@ async def test_claude_vertex_aliases_stream_using_adc(
     betas = request.headers.get("anthropic-beta", "")
     assert "thinking-binding-controls-2026-08-01" in betas
     assert body["thinking"]["block_binding"]["prefix_mismatch_behavior"] == "drop_block"
+    tools = {tool["name"]: tool for tool in body.get("tools", [])}
+    if os.name == "posix" and wire_model in {"claude-opus-5-6", "claude-sonnet-5-6"}:
+        assert "exec_sandbox" in tools
     if "?web_search=on" in alias:
-        (tool,) = body["tools"]
-        assert tool["name"] == "web_search"
-        assert tool["type"] == "web_search_20250305"
+        assert tools["web_search"]["type"] == "web_search_20250305"
         assert "fine-grained-tool-streaming-2025-05-14" not in betas
         assert "code-execution-web-tools-2026-02-09" not in betas

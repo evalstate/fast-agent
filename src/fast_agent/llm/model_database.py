@@ -869,6 +869,7 @@ class ModelDatabase:
     # Opus and Sonnet 5.6 share always-on adaptive thinking and medium effort.
     ANTHROPIC_56 = _model_variant(
         ANTHROPIC_OPUS_55,
+        ptc_enabled=True,
         anthropic_task_budget_supported=True,
         anthropic_web_search_version="web_search_20260318",
         anthropic_web_fetch_version="web_fetch_20260318",

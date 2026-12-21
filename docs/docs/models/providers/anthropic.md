@@ -33,6 +33,10 @@ Both models have a 1M-token context and 128K maximum output. Use
 `anthropic-vertex.opus56` or `anthropic-vertex.sonnet56` on [Vertex](vertex.md).
 [Copilot](copilot.md) offers `copilot.sonnet56`; `copilot.opus` still selects 5.5.
 
+Programmatic tool calling (PTC) is on by default for both 5.6 models in supported
+local POSIX environments. Use `sonnet?ptc=off`, `opus?ptc=off` or `--no-ptc`
+to use direct tools instead. The 5.5 models still default to direct tools.
+
 Before switching from 5.5:
 
 - [Opus 5.6 requires 30-day data retention](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide#data-retention)
