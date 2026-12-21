@@ -122,6 +122,7 @@ BUILTIN_MODEL_ALIASES: Final[dict[str, str]] = {
     "muse": "metaai.muse-spark-1.3",
     "musecontrib": "metaai.muse-spark-1.3-contributor",
     "muse-spark": "metaai.muse-spark-1.3",
+    "cascade3": "hf.nvidia/Nemotron-Labs-Cascade-3-30B-A3B?temperature=1.0&top_p=0.95",
     "glimmer": ("hf.meta-models/Muse-Glimmer-30B:together?temperature=1.0&top_p=0.95&top_k=64"),
     "beam": "hf.reflection/Beam-1.0-501B-A23B:together",
     "inkling": "hf.thinkingmachines/Inkling-2-Small:deepinfra",

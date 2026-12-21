@@ -333,6 +333,31 @@ default should not be read as equivalent to the provider default. Use
 fast-agent --model "hf.google/gemma-4-31B-it?reasoning=on"
 ```
 
+## Nemotron Labs Cascade 3 on a dedicated endpoint
+
+Set `hf.base_url` to the endpoint's OpenAI-compatible `/v1` URL and serve
+[nvidia/Nemotron-Labs-Cascade-3-30B-A3B](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B)
+under that full model ID. The `cascade3` preset sets temperature 1.0 and
+`top_p=0.95`. It doesn't provision an endpoint.
+
+```bash
+fast-agent --model cascade3 --shell
+fast-agent --model "cascade3?ptc=off" --shell
+```
+
+Thinking and programmatic tool calling are on by default. `reasoning=off`
+sets `chat_template_kwargs.enable_thinking` to false. The dedicated route
+preserves reasoning history and leaves the output limit to the server unless
+you specify `max_tokens`.
+
+The model supports up to 1,048,576 tokens. If the server uses a smaller
+window, set `context_window` to match. Automatic compaction defaults to
+85% of that window; use `compact_at` to choose an earlier threshold.
+
+For vLLM 0.35, use the checkpoint's `nano_v3` reasoning plugin and
+`qwen3_coder` tool parser. `--enable-prefix-caching` also enables aligned
+Mamba caching; omit the [removed `--mamba-cache-mode` flag](https://github.com/vllm-project/vllm/pull/63830).
+
 ## Muse Glimmer 1.5 on a dedicated endpoint
 
 Set `hf.base_url` to your endpoint's OpenAI-compatible `/v1` URL and use

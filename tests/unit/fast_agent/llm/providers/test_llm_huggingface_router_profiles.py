@@ -99,6 +99,40 @@ def test_muse_glimmer_together_applies_top_level_effort(
     assert extra_body == {"top_k": 64}
 
 
+@pytest.mark.parametrize(
+    ("model", "thinking", "ptc"),
+    [
+        ("cascade3", True, True),
+        ("cascade3?reasoning=off&ptc=off", False, False),
+        ("hf.nvidia/nemotron-labs-cascade-3-30b-a3b", True, True),
+    ],
+)
+def test_cascade_3_dedicated_endpoint(model: str, thinking: bool, ptc: bool) -> None:
+    resolved = ModelFactory.resolve_model_spec(model)
+    assert resolved.context_window == 1_048_576
+    assert resolved.resolve_ptc_enabled() is ptc
+    llm = ModelFactory.create_factory_for_resolved_model(resolved)(
+        agent=LlmAgent(AgentConfig(name="cascade-3")),
+        context=Context(
+            config=Settings(
+                hf=HuggingFaceSettings(base_url="https://test.endpoints.huggingface.cloud/v1")
+            )
+        ),
+    )
+    assert isinstance(llm, HuggingFaceLLM)
+    request = llm._prepare_api_request(
+        [{"role": "user", "content": "hello"}], None, llm.default_request_params
+    )
+    assert request["model"] == "nvidia/Nemotron-Labs-Cascade-3-30B-A3B"
+    assert request["extra_body"]["chat_template_kwargs"] == {"enable_thinking": thinking}
+    assert "reasoning_effort" not in request
+    assert "max_tokens" not in request
+    if model.startswith("cascade3"):
+        assert request["temperature"] == 1.0
+        assert request["top_p"] == 0.95
+    assert llm._preserves_raw_reasoning_history(request["model"])
+
+
 @pytest.mark.parametrize("suffix", ["", "-NVFP4"])
 def test_glimmer_15_dedicated_endpoint_defaults_and_overrides(suffix: str) -> None:
     wire_id = f"meta-models/Muse-Glimmer-1.5-30B{suffix}"
