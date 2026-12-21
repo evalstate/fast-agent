@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from rich.text import Text
 
@@ -45,6 +45,7 @@ from fast_agent.ui.live.styles import (
     highlight_python_ansi16,
     resolve_glyph_set,
     resolve_style,
+    sanitize_display_text,
 )
 from fast_agent.ui.prompt.attachment_tokens import restage_tool_mentions
 from fast_agent.ui.sheet_hints import (
@@ -72,6 +73,8 @@ if TYPE_CHECKING:
     from fast_agent.mcp.aggregator_status import ServerStatus
     from fast_agent.mcp.definition_tags import ServerToolCacheMode, ServerToolCacheState
     from fast_agent.mcp.events_extension import EventDescriptor
+    from fast_agent.skills.mcp_registry import McpRegistrySkill
+    from fast_agent.skills.mcp_runtime import McpSkillListSkillsResult
     from fast_agent.tools.tool_surface import ToolContextCounts
 
 
@@ -1561,7 +1564,51 @@ class _McpToolList:
         return any(e.stageable for e in self.catalog)
 
 
-type _McpView = Literal["list", "connection", "activity", "cache", "tools", "prompts", "resources"]
+@dataclass(slots=True)
+class _McpSkillList:
+    """One load of one server's skills and previews.
+
+    A reload replaces the object, so results from an older load are discarded with it.
+    """
+
+    entries: tuple[McpRegistrySkill, ...] = ()
+    loading: bool = True
+    list_failed: bool = False
+    error: str = ""
+    open_uri: str | None = None
+    previews: dict[str, str] = field(default_factory=dict)
+    preview_errors: dict[str, str] = field(default_factory=dict)
+    preview_requests: dict[str, object] = field(default_factory=dict)
+
+    @property
+    def empty_message(self) -> str:
+        if self.loading:
+            return "loading…"
+        if self.error:
+            return f"error loading skills: {sanitize_display_text(self.error[:500])}"
+        if self.list_failed:
+            return "server failed to list its skills — ctrl+r to retry"
+        return "no skills"
+
+
+type _McpItemTab = Literal["tools", "prompts", "resources", "skills"]
+type _McpView = Literal["list", "connection", "activity", "cache"] | _McpItemTab
+_ITEM_TABS: tuple[_McpItemTab, ...] = ("tools", "prompts", "resources", "skills")
+# SKILL.md is untrusted and re-wrapped every frame, so bound what a preview holds.
+_SKILL_PREVIEW_MAX_CHARS = 40_000
+_SKILL_PREVIEW_MAX_LINES = 1_000
+
+
+def _bounded_skill_preview(text: str) -> str:
+    # Sanitize before counting lines: it turns carriage returns into newlines.
+    clean = sanitize_display_text(text[:_SKILL_PREVIEW_MAX_CHARS])
+    lines = clean.split("\n")
+    preview = "\n".join(lines[:_SKILL_PREVIEW_MAX_LINES])
+    if len(text) > _SKILL_PREVIEW_MAX_CHARS or len(lines) > _SKILL_PREVIEW_MAX_LINES:
+        preview += "\n… preview truncated"
+    return preview
+
+
 _CACHE_MODES: dict[str, ServerToolCacheMode] = {"t": "ttl", "o": "optimistic", "b": "bypass"}
 
 
@@ -1583,6 +1630,9 @@ class McpServerSheet:
         read_tools: Callable[[str], Awaitable[tuple[ToolEntry, ...]]] | None = None,
         list_prompts: Callable[[str], Awaitable[Sequence[Any]]] | None = None,
         list_resources: Callable[[str], Awaitable[Sequence[Any]]] | None = None,
+        list_skills: Callable[[str, bool], Awaitable[McpSkillListSkillsResult]] | None = None,
+        preview_skill: Callable[[str, str], Awaitable[str]] | None = None,
+        is_skill_active: Callable[[str, str], bool] | None = None,
         template_expected: bool = False,
         copy_fn: Callable[[str, str], tuple[bool, str]] | None = None,
         is_turn_active: Callable[[], bool] | None = None,
@@ -1600,6 +1650,9 @@ class McpServerSheet:
         self._show_tool_detail = True
         self._list_prompts = list_prompts
         self._list_resources = list_resources
+        self._list_skills = list_skills
+        self._preview_skill = preview_skill
+        self._is_skill_active = is_skill_active
         self._template_expected = template_expected
         self._copy_fn = copy_fn
         self._is_turn_active = is_turn_active
@@ -1615,6 +1668,7 @@ class McpServerSheet:
         self._resources_cache: dict[str, tuple[_McpResourceEntry, ...]] = {}
         self._resources_loading: set[str] = set()
         self._resources_error: dict[str, str] = {}
+        self._skills: dict[str, _McpSkillList] = {}
         self._last_cols = 120
         self._compact = False
         self._status_msg = ""
@@ -1673,6 +1727,12 @@ class McpServerSheet:
         elif self._view == "tools" and (srv := self._current_server_name()) is not None:
             reload_tools = self._tools_loader(srv, refresh=True)
             await reload_tools()
+        elif (
+            self._view == "skills"
+            and (srv := self._current_server_name()) is not None
+            and (effect := self._maybe_fetch_tab(srv, "skills").effect) is not None
+        ):
+            await effect()
 
     def _detail_tabs_for(self, srv: str) -> tuple[SheetTab, ...]:
         tabs: list[SheetTab] = [
@@ -1709,6 +1769,14 @@ class McpServerSheet:
                     str(len(self._resources_cache[srv])) if srv in self._resources_cache else ""
                 )
                 tabs.append(SheetTab("resources", key="resources", badge=r_badge))
+            if self._list_skills is not None and st.mcp_skills_enabled:
+                skills = self._skills.get(srv)
+                s_count = st.skills_count
+                if skills is not None and not skills.loading:
+                    failed = skills.error or skills.list_failed
+                    s_count = None if failed and not skills.entries else len(skills.entries)
+                s_badge = str(s_count) if s_count is not None else ""
+                tabs.append(SheetTab("skills", key="skills", badge=s_badge))
         return tuple(tabs)
 
     def _tools_loader(self, srv: str, *, refresh: bool = False) -> Callable[[], Awaitable[None]]:
@@ -1744,15 +1812,36 @@ class McpServerSheet:
 
         return load
 
+    def _skills_loader(self, srv: str, *, refresh: bool) -> Callable[[], Awaitable[None]]:
+        list_skills = self._list_skills
+        assert list_skills is not None
+        state = self._skills[srv] = _McpSkillList()
+
+        async def load() -> None:
+            try:
+                result = await list_skills(srv, refresh)
+                state.entries = result.skills
+                state.list_failed = result.list_failed
+            except Exception as exc:
+                state.error = str(exc) or type(exc).__name__
+            finally:
+                state.loading = False
+
+        return load
+
     def _maybe_fetch_tab(
         self,
         srv: str,
-        tab: Literal["tools", "prompts", "resources"],
+        tab: _McpItemTab,
         *,
         force: bool = False,
     ) -> SheetStep[str | None]:
         if tab == "tools":
             return SheetStep(effect=self._tools_loader(srv))
+        if tab == "skills":
+            if self._list_skills is None or (not force and srv in self._skills):
+                return SheetStep()
+            return SheetStep(effect=self._skills_loader(srv, refresh=force))
         if tab == "prompts":
             if self._list_prompts is None:
                 return SheetStep()
@@ -1827,7 +1916,7 @@ class McpServerSheet:
         self._set_view(tab)
         if tab == "cache":
             return SheetStep(effect=self._load_context)
-        if tab in ("tools", "prompts", "resources"):
+        if tab in _ITEM_TABS:
             return self._maybe_fetch_tab(srv, tab)
         return SheetStep()
 
@@ -1837,7 +1926,7 @@ class McpServerSheet:
             return SheetStep()
         srv = names[(self._cursor + delta) % len(names)]
         self._select_server_by_name(srv)
-        if self._view in ("tools", "prompts", "resources"):
+        if self._view in _ITEM_TABS:
             return self._maybe_fetch_tab(srv, self._view)
         return SheetStep()
 
@@ -1912,6 +2001,69 @@ class McpServerSheet:
             return None
         idx = max(0, min(self._item_cursor, len(entries) - 1))
         return entries[idx]
+
+    def _current_skill_entry(self, srv: str) -> McpRegistrySkill | None:
+        state = self._skills.get(srv)
+        if state is None or not state.entries:
+            return None
+        return state.entries[max(0, min(self._item_cursor, len(state.entries) - 1))]
+
+    def _toggle_skill_preview(self, srv: str) -> SheetStep[str | None]:
+        """Open or close SKILL.md for the current row, fetching it on first use."""
+        entry = self._current_skill_entry(srv)
+        preview_skill = self._preview_skill
+        if entry is None or preview_skill is None:
+            return SheetStep()
+        state = self._skills[srv]
+        uri = entry.uri
+        self._item_detail_scroll = 0
+        if state.open_uri == uri:
+            state.open_uri = None
+            return SheetStep()
+        state.open_uri = uri
+        # Ask again on every open: the runtime caches, and knows when text is outdated.
+        state.preview_errors.pop(uri, None)
+        state.previews.pop(uri, None)
+        request = state.preview_requests[uri] = object()
+
+        async def load() -> None:
+            try:
+                text = await preview_skill(srv, uri)
+            except Exception as exc:
+                if state.preview_requests[uri] is request:
+                    error = _bounded_skill_preview(str(exc) or type(exc).__name__)
+                    state.preview_errors[uri] = error
+            else:
+                if state.preview_requests[uri] is request:
+                    state.previews[uri] = _bounded_skill_preview(text)
+
+        return SheetStep(effect=load)
+
+    def close_inspection(self) -> None:
+        """The compact view left its inspector; the next Enter must reopen the preview."""
+        if self._view == "skills" and (srv := self._current_server_name()) in self._skills:
+            self._skills[srv].open_uri = None
+
+    def _build_skill_detail(self, state: _McpSkillList, entry: McpRegistrySkill) -> SheetDetail:
+        if (text := state.previews.get(entry.uri)) is not None:
+            body = Text(text or "(empty SKILL.md)", style=resolve_style("text"))
+        elif (error := state.preview_errors.get(entry.uri)) is not None:
+            body = Text(
+                f"error loading SKILL.md: {error}",
+                style=resolve_style("state.fail"),
+            )
+        else:
+            body = Text("loading SKILL.md…", style=resolve_style("muted"))
+        # Match the host's split pane when wide, or its full-width drawer otherwise.
+        width = int(self._last_cols * 0.56) - 6 if self._last_cols >= 96 else self._last_cols - 4
+        lines = _wrap_cell_text(body, max(20, width))
+        self._item_detail_scroll = max(0, min(len(lines) - 1, self._item_detail_scroll))
+        return SheetDetail(
+            lines=tuple(lines),
+            title=entry.name,
+            meta="SKILL.md",
+            scroll=self._item_detail_scroll,
+        )
 
     def _build_prompt_detail(self, srv: str, entry: _McpPromptEntry) -> SheetDetail:
         muted = resolve_style("muted")
@@ -2056,6 +2208,7 @@ class McpServerSheet:
             msg = await self._reconnect_server(target_srv)
             self._prompts_cache.pop(target_srv, None)
             self._resources_cache.pop(target_srv, None)
+            self._skills.pop(target_srv, None)
             await self._reload_after_change(target_srv, msg or f"reconnected {target_srv}")
 
         return SheetStep(effect=_do_reconnect)
@@ -2092,6 +2245,8 @@ class McpServerSheet:
             self._status_msg = "refreshing resources…"
             self._status_kind = "info"
             return self._maybe_fetch_tab(srv, "resources", force=True)
+        if self._view == "skills" and srv is not None:
+            return self._maybe_fetch_tab(srv, "skills", force=True)
         if self._refresh_status is None:
             return SheetStep()
         self._status_msg = "refreshing…"
@@ -2100,6 +2255,7 @@ class McpServerSheet:
         async def _do_refresh() -> None:
             self._prompts_cache.clear()
             self._resources_cache.clear()
+            self._skills.clear()
             await self._reload_status()
             self._status_msg = "refreshed"
             self._status_kind = "info"
@@ -2307,6 +2463,65 @@ class McpServerSheet:
                     status_kind=self._status_kind,
                     hints=r_hints,
                     empty_message=r_empty,
+                )
+
+            if self._view == "skills":
+                loaded = self._skills.get(cur_srv)
+                state = loaded or _McpSkillList()
+                self._item_cursor = max(0, min(self._item_cursor, len(state.entries) - 1))
+                skill_rows: list[SheetRow] = []
+                for skill in state.entries:
+                    active = self._is_skill_active is not None and self._is_skill_active(
+                        cur_srv, skill.uri
+                    )
+                    skill_rows.append(
+                        SheetRow(
+                            key=f"skill:{cur_srv}:{skill.uri}",
+                            label=skill.name,
+                            meta=_clean_single_line(sanitize_display_text(skill.description)),
+                            state_glyph=g.done_dot if active else g.idle,
+                            state_slot="state.ok_tick" if active else "muted",
+                            trail="active" if active else "",
+                        )
+                    )
+                cur_skill = self._current_skill_entry(cur_srv)
+                s_detail = (
+                    self._build_skill_detail(state, cur_skill)
+                    if cur_skill is not None and state.open_uri == cur_skill.uri
+                    else None
+                )
+                s_status, s_status_kind = self._status_msg, self._status_kind
+                if not s_status and state.list_failed and skill_rows:
+                    s_status = "server failed to list its skills — showing the previous list"
+                    s_status_kind = "warning"
+                s_actions = [action_hint("s", "/skills")]
+                if len(names) > 1:
+                    s_actions.append(action_hint("[ ]", "server"))
+                s_actions.append(action_hint("ctrl+r", "refresh"))
+                return SheetFrame(
+                    title=f"mcp · {self._statuses[cur_srv].server_name}",
+                    summary=f"{pos_prefix}{cur_insp.meta}",
+                    rows=tuple(skill_rows),
+                    cursor=self._item_cursor if skill_rows else -1,
+                    tabs=tabs,
+                    active_tab=active_tab,
+                    detail=s_detail,
+                    enter_inspects=True,
+                    tall=True,
+                    fill_height=True,
+                    status=s_status,
+                    status_kind=s_status_kind,
+                    hints=list_hints(
+                        move=bool(skill_rows),
+                        enter=("hide" if s_detail else "preview") if skill_rows else None,
+                        actions=s_actions,
+                        detail="preview" if skill_rows else False,
+                        show_scroll=s_detail is not None,
+                        in_subview=True,
+                    ),
+                    empty_message=loaded.empty_message
+                    if loaded
+                    else "skills not loaded — ctrl+r to load",
                 )
 
             view_lines = self._current_view_lines(cur_srv, cols=cols, glyphs=g)
@@ -2532,8 +2747,10 @@ class McpServerSheet:
         self._item_detail_scroll = 0
 
     def _handle_item_key(self, cur_srv: str, event: KeyEvent) -> SheetStep[str | None]:
-        """Tool, prompt and resource list actions after shared tab navigation."""
+        """Item list actions after shared tab navigation."""
         name = event.name
+        if self._view == "skills" and name in ("f1", "enter"):
+            return self._toggle_skill_preview(cur_srv)
         if name == "ctrl_f" and self._view == "tools" and self._tools.filterable:
             self._tools.state = self._tools.state.advance()
             self._item_cursor = self._item_detail_scroll = 0
@@ -2564,13 +2781,15 @@ class McpServerSheet:
             )
         ) is not None:
             showing = self._show_tool_detail if self._view == "tools" else self._show_item_detail
-            if showing:
+            if showing or self._view == "skills":
                 self._item_detail_scroll = max(0, self._item_detail_scroll + delta)
             return SheetStep()
         if self._view == "tools":
             count = len(self._tools.entries)
         elif self._view == "prompts":
             count = len(self._prompts_cache.get(cur_srv, ()))
+        elif self._view == "skills":
+            count = len(self._skills[cur_srv].entries) if cur_srv in self._skills else 0
         else:
             count = len(self._resources_cache.get(cur_srv, ()))
         new_cursor = step_list_cursor(
@@ -2624,7 +2843,13 @@ class McpServerSheet:
 
         if self._view != "list":
             cur_srv = self._current_server_name()
-            item_tab = self._view in ("tools", "prompts", "resources")
+            item_tab = self._view in _ITEM_TABS
+            if (
+                self._view == "skills"
+                and cur_srv is not None
+                and (is_space_event(event) or (isinstance(event, TextEvent) and event.text == "?"))
+            ):
+                return self._toggle_skill_preview(cur_srv)
             if is_space_event(event):
                 if self._view in ("tools", "resources"):
                     self._toggle_item_detail()
@@ -2652,8 +2877,8 @@ class McpServerSheet:
                 index = [tab.key for tab in tabs].index(self._view)
                 if (next_tab := step_tab_index(index, len(tabs), event)) is not None:
                     key = tabs[next_tab].key
-                    if key in ("connection", "activity", "cache", "tools", "prompts", "resources"):
-                        return self._switch_detail_tab(key)
+                    if key in ("connection", "activity", "cache", *_ITEM_TABS):
+                        return self._switch_detail_tab(cast("_McpView", key))
 
                 if item_tab:
                     return self._handle_item_key(cur_srv, event)

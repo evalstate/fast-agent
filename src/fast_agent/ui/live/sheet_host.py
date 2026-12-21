@@ -1597,7 +1597,12 @@ class SheetHost(Generic[T]):
             key = event.name if isinstance(event, KeyEvent) else ""
             if isinstance(event, TextEvent) and event.text == "?":
                 key = "?"
+            was_inspecting = self._compact.inspecting
             if self._compact.handle(key, detail_scroll_delta(event)):
+                if was_inspecting and not self._compact.inspecting:
+                    close = getattr(self.sheet, "close_inspection", None)
+                    if callable(close):
+                        close()
                 self._on_redraw()
                 return True
         if isinstance(event, TextEvent) and len(event.text) > 1:

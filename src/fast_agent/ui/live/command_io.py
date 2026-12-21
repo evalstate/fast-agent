@@ -133,6 +133,7 @@ if TYPE_CHECKING:
     from fast_agent.commands.handlers import events as events_handlers
     from fast_agent.commands.mcp_command_intents import ToolsCacheQuery
     from fast_agent.llm.usage_tracking import UsageAccumulator
+    from fast_agent.skills.mcp_runtime import McpSkillListSkillsResult, McpSkillRuntimeManager
     from fast_agent.skills.models import SkillUpdateInfo
     from fast_agent.types import PromptMessageExtended
     from fast_agent.ui.live.composer_sheets import QueueSheet
@@ -1272,6 +1273,27 @@ async def _handle_live_mcp_status(
 
                     list_resources_fn = _list_resources
 
+                skill_runtime: McpSkillRuntimeManager | None = getattr(agg, "mcp_skills", None)
+                if not getattr(getattr(agent_obj, "config", None), "mcp_skills", True):
+                    skill_runtime = None
+
+                def _require_attached(srv: str) -> None:
+                    # Exact match: the runtime's lenient lookup could reach a neighbour.
+                    if agg is None or srv not in agg.server_names:
+                        raise RuntimeError(f"MCP server '{srv}' is not attached.")
+
+                async def _list_skills(srv: str, refresh: bool) -> McpSkillListSkillsResult:
+                    assert skill_runtime is not None
+                    _require_attached(srv)
+                    if refresh:
+                        skill_runtime.mark_stale(srv)
+                    return await skill_runtime.list_skills(srv)
+
+                async def _preview_skill(srv: str, uri: str) -> str:
+                    assert skill_runtime is not None
+                    _require_attached(srv)
+                    return await skill_runtime.preview_skill_markdown(srv, uri)
+
                 sheet = McpServerSheet(
                     statuses,
                     refresh_status=read_status,
@@ -1281,6 +1303,9 @@ async def _handle_live_mcp_status(
                     read_tools=_read_tools if has_surfaces else None,
                     list_prompts=list_prompts_fn,
                     list_resources=list_resources_fn,
+                    list_skills=_list_skills if skill_runtime else None,
+                    preview_skill=_preview_skill if skill_runtime else None,
+                    is_skill_active=skill_runtime.is_skill_active if skill_runtime else None,
                     template_expected=tmpl_expected,
                     is_turn_active=turn_active_fn,
                 )
