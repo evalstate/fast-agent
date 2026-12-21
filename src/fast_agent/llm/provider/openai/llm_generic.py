@@ -27,10 +27,14 @@ class GenericLLM(OpenAILLM):
         if not apply_endpoint_effort(self, arguments):
             super()._apply_custom_endpoint_reasoning(arguments)
 
+    def _uses_prompt_image_limits(self) -> bool:
+        return True
+
     def _uses_extended_stream_timeouts(self) -> bool:
         return True
 
     def _provider_base_url(self) -> str | None:
-        if self.context.config and self.context.config.generic:
-            return self.context.config.generic.base_url
+        settings = self.context.config.generic if self.context.config else None
+        if settings is not None and not settings.image_policy_only:
+            return settings.base_url
         return super()._provider_base_url()

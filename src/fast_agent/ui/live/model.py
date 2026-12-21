@@ -765,6 +765,7 @@ class SessionActivityStore:
         self.next_sandbox_number: int = 1
         self.startup_dismissed: bool = False
         self.version: int = 0
+        self.stream_rollbacks: int = 0
         self._items_by_id: dict[str, TranscriptItem] = {}
         self._listeners: list[Callable[[int], None]] = []
 

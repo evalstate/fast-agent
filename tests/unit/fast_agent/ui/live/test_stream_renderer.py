@@ -886,7 +886,8 @@ async def test_real_pty_return_clears_icrnl_and_submits() -> None:
 
 
 @pytest.mark.asyncio
-async def test_hc_paste_preserves_unfinished_draft_and_open_elicitation() -> None:
+@pytest.mark.parametrize("multiline", [False, True])
+async def test_hc_paste_preserves_unfinished_draft_and_open_elicitation(multiline: bool) -> None:
     """P0-6: <hc> paste + 200ms \\r must NEVER corrupt a human draft or answer an elicitation."""
     stream = RecordingStream()
     store = SessionActivityStore()
@@ -908,6 +909,7 @@ async def test_hc_paste_preserves_unfinished_draft_and_open_elicitation() -> Non
         cols=90,
         rows=24,
         no_color=True,
+        initial_multiline=multiline,
     )
 
     run_task = asyncio.create_task(session.run())

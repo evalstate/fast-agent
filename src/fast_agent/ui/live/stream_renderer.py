@@ -225,6 +225,7 @@ class PrimaryStreamRenderer:
 
         # Permanent scrollback commit tracking (O(active uncommitted) cursors)
         self._committed_item_ids: set[str] = set()
+        self._stream_rollbacks = 0
         self._partial_prose_chars: dict[str, int] = {}
         self._committed_prose_prefixes: dict[str, str] = {}
         self._prose_scan_state: dict[str, tuple[str, str, int, bool, int, int]] = {}
@@ -833,6 +834,21 @@ class PrimaryStreamRenderer:
             grouped_entries.extend(uncommitted)
 
         to_commit: list[str] = []
+        if self._stream_rollbacks != store.stream_rollbacks:
+            self._stream_rollbacks = store.stream_rollbacks
+            # Native scrollback cannot be erased. Mark any withdrawn output
+            # that made it past the mutable tail, and forget cached drafts.
+            committed = self._committed_item_ids | self._partial_prose_chars.keys()
+            cached = (
+                committed | self._active_prose_tail_caches.keys() | self._prose_scan_state.keys()
+            )
+            discarded = {key for key in cached if store.get_item(key) is None}
+            if discarded & committed:
+                to_commit.append("[Previous streamed output discarded]")
+            for key in discarded:
+                self._committed_item_ids.discard(key)
+                self._clear_committed_prose_prefix(key)
+                self._evict_item_transient_caches(key)
         active_entries: list[TranscriptItem | list[TranscriptItem]] = []
         can_commit = True
         for e_idx, entry in enumerate(grouped_entries):

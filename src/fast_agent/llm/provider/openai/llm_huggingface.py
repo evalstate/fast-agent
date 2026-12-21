@@ -236,7 +236,7 @@ class HuggingFaceLLM(OpenAICompatibleLLM):
         self, request: _OpenAICompletionRequest
     ) -> _OpenAICompletionResponse:
         if not self._uses_huggingface_router():
-            # The size limit is the router's; custom endpoints get requests unchanged.
+            # Custom endpoints use only the shared Chat image-count policy.
             return await super()._run_openai_completion_request(request)
         budget = self._image_budget()
         fitted, report = self._fit_request_images(request, budget)
@@ -442,6 +442,9 @@ class HuggingFaceLLM(OpenAICompatibleLLM):
             model=normalized_model,
             backend=backend,
         )
+
+    def _uses_prompt_image_limits(self) -> bool:
+        return not self._uses_huggingface_router()
 
     def _uses_extended_stream_timeouts(self) -> bool:
         return not self._uses_huggingface_router()

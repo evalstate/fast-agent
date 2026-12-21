@@ -41,7 +41,8 @@ def build_herdr_tools(agent: McpAgent) -> tuple[FunctionTool, ...]:
         """Delegate to an interactive LLM worker, never a script, watcher or server (use hc run --bg).
         For fast-agent, omit model and template to inherit the model, or specify model.
         Only look up a template with herdr_list(templates=True) for a saved role.
-        Adds the reply address and returns after brief delivery. Do not wait or poll for reports.
+        Adds the reply address and returns after brief submission, not acceptance or completion.
+        `started` is a status hint, not an acknowledgment. Do not wait or poll for reports.
         """
         client = coordinator()
         context = agent.context
@@ -68,7 +69,14 @@ def build_herdr_tools(agent: McpAgent) -> tuple[FunctionTool, ...]:
         )
 
     async def herdr_send(target: str, message: str) -> HerdrSendResult:
-        """Message a live child agent by address or name (workers: your parent only)."""
+        """Send a message by address or name.
+
+        With this tool, coordinators can message their direct child agents; delegated
+        fast-agent workers can message their parent. `sent` means the text was submitted.
+        `started`: true if working or the turn advanced, false if neither was observed
+        during the check, null if status was unavailable. This does not confirm action
+        on the message. Inspect before retrying.
+        """
         if agent.herdr_role == "worker":
             settings = agent.context.config if agent.context else None
             if settings is None or not settings._herdr_worker_parent:

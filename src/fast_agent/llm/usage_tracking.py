@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from openai.types.responses.response_usage import ResponseUsage
 
     from fast_agent.llm.provider.request_images import ImageFitReport
+    from fast_agent.llm.repetition import RepetitionGuard
 
 
 TokenCount = Annotated[int, Field(ge=0)]
@@ -752,8 +753,9 @@ class RequestUsage:
 
     input_images: dict[str, int] | None = None
     image_fit: "ImageFitReport | None" = None
+    guard: "RepetitionGuard | None" = None
 
-    def begin_attempt(self, *, dispatch: bool = True) -> None:
+    def begin_attempt(self, *, dispatch: bool = True, cause: str = "original") -> None:
         """One identity across all snapshots and the terminal ATIF step."""
         self.attempt += 1
         self.input_images = None
@@ -762,12 +764,33 @@ class RequestUsage:
         self.failure = None
         self.pending = None
         self.partial = False
+        if self.guard:
+            # Chat knows the actual send boundary, after normalization/image fitting.
+            self.guard.cause = cause
+            self.guard.dispatched = False
+            self.guard.visible_match = None
+            dispatch = False
         self.attempt_started_at = trace.model_started(
             self.response_id, model=self.model, dispatch=dispatch
         )
         self.receipt_times.clear()
         if self.attempt_started_at is not None:
             self.attempt_clock = RequestTimingCapture(start_time=time.perf_counter())
+
+    def chat_dispatched(self) -> None:
+        if not self.guard or self.response_id is None:
+            return
+        self.guard.dispatched = True
+        self.attempt_started_at = trace.model_started(
+            self.response_id, model=self.model, dispatch=True
+        )
+        if self.attempt_started_at is not None:
+            self.attempt_clock = RequestTimingCapture(start_time=time.perf_counter())
+            trace.note(
+                "repetition.dispatch",
+                response_id=self.response_id,
+                **self.guard.metadata(self.request_id, self.attempt, opening=True),
+            )
 
     def observe(self, turn: TurnUsage, *, partial: bool) -> None:
         """Snapshots replace, never add. The final provider return takes precedence."""

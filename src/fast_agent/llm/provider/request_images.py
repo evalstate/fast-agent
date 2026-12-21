@@ -81,6 +81,7 @@ class ImageFitReport:
     # Best-effort wire projection, including anticipated URL uploads. None if disabled.
     over_budget: bool | None = None
     upload_fallback: bool = False
+    max_images: int | None = None
 
     @property
     def dimensions(self) -> list[str]:
@@ -187,7 +188,10 @@ class RequestImageFitter:
         *,
         update_watermark: bool = True,
     ) -> tuple[dict[str, Any], ImageFitReport]:
-        report = ImageFitReport()
+        # Mixed byte/count budgets (Copilot) keep their existing notices and trace shape.
+        report = ImageFitReport(
+            max_images=budget.max_images if budget.max_request_bytes is None else None
+        )
         list_key = "input" if self._wire_format == "responses" else "messages"
         items = arguments.get(list_key)
         if not isinstance(items, list) or not (slots := image_slots(items, self._wire_format)):
@@ -220,9 +224,12 @@ class RequestImageFitter:
             omitted.update((slot.orig_index, "url_count") for slot in urls[:excess_urls])
             surviving = [slot for slot in surviving if slot.orig_index not in omitted]
 
-        replacements = {
-            index: _build_placeholder(self._wire_format, slots[index].block) for index in omitted
-        }
+        replacements = {}
+        for index, reason in omitted.items():
+            text = IMAGE_OMITTED_PLACEHOLDER
+            if reason == "image_count" and report.max_images is not None:
+                text = _count_notice(index, report.max_images)
+            replacements[index] = _build_placeholder(self._wire_format, slots[index].block, text)
         normalized: dict[int, _NormalizedImage] = {}
         for slot in surviving:
             if slot.mime is not None and slot.b64 is not None:
@@ -511,13 +518,22 @@ def _build_inline_block(
     return {**original_block, "image_url": {**base_url_obj, "url": data_url}}
 
 
+def _count_notice(index: int, limit: int) -> str:
+    # Prompt-relative ordinals stay stable as new frames are appended.
+    return (
+        f"[Image {index + 1} omitted from this prompt (image limit: {limit}). "
+        f"Re-attach at most {limit} per turn if needed.]"
+    )
+
+
 def _build_placeholder(
     wire_format: WireImageFormat,
     original_block: dict[str, Any],
+    text: str = IMAGE_OMITTED_PLACEHOLDER,
 ) -> dict[str, Any]:
     if wire_format == "responses":
-        return {"type": "input_text", "text": IMAGE_OMITTED_PLACEHOLDER}
-    placeholder: dict[str, Any] = {"type": "text", "text": IMAGE_OMITTED_PLACEHOLDER}
+        return {"type": "input_text", "text": text}
+    placeholder: dict[str, Any] = {"type": "text", "text": text}
     if wire_format == "messages" and "cache_control" in original_block:
         placeholder["cache_control"] = original_block["cache_control"]
     return placeholder

@@ -1141,6 +1141,18 @@ class ModelDatabase:
     KIMI_K31 = _model_variant(KIMI_K3, ptc_enabled=True)
     KIMI_K31_HF = _model_variant(KIMI_K3_HF, ptc_enabled=True)
 
+    NEMOTRON_CASCADE_3 = ModelParameters(
+        context_window=1_048_576,
+        max_output_tokens=131_072,  # Client budget; no separate published output limit.
+        tokenizes=TEXT_ONLY,
+        json_mode=None,
+        reasoning="reasoning_content",
+        reasoning_effort_spec=GLM_REASONING_TOGGLE_SPEC,
+        default_provider=Provider.HUGGINGFACE,
+        default_temperature=1.0,
+        ptc_enabled=True,
+    )
+
     # Glimmer 1.5 has a 1M context and defaults to xhigh. Do not inherit
     # the original Glimmer's Together-specific streaming workaround.
     MUSE_GLIMMER_15 = ModelParameters(
@@ -1690,6 +1702,7 @@ class ModelDatabase:
         "moonshotai/kimi-k2.7-code": KIMI_MOONSHOT_27_CODE,
         "moonshotai/kimi-k3": KIMI_K3_HF,
         "moonshotai/kimi-k3.1-pro": KIMI_K31_HF,
+        "nvidia/nemotron-labs-cascade-3-30b-a3b": NEMOTRON_CASCADE_3,
         "meta-models/muse-glimmer-30b": MUSE_GLIMMER_HF,
         "meta-models/muse-glimmer-1.5-30b": MUSE_GLIMMER_15,
         "meta-models/muse-glimmer-1.5-30b-nvfp4": MUSE_GLIMMER_15,
@@ -1832,6 +1845,9 @@ class ModelDatabase:
         ),
         (Provider.HUGGINGFACE, "deepseek-ai/deepseek-v4.1-flash-1214"): (
             "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+        ),
+        (Provider.HUGGINGFACE, "nvidia/nemotron-labs-cascade-3-30b-a3b"): (
+            "nvidia/Nemotron-Labs-Cascade-3-30B-A3B"
         ),
         (Provider.HUGGINGFACE, "qwen/qwen3.8-27b"): "Qwen/Qwen3.8-27B",
         (Provider.HUGGINGFACE, "qwen/qwen3.8-2.4t-a95b"): "Qwen/Qwen3.8-2.4T-A95B",

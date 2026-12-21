@@ -185,7 +185,7 @@ async def test_interactive_startup_and_literal_brief_no_result_wait(hc, tmp_path
 async def test_delegate_records_each_launch_without_changing_template_argv(hc, tmp_path):
     output = tmp_path / "private run.atif.jsonl"
     hc.agent.context.config._fast_agent_no_home = True
-    async with trace.capture_run(output, include_tool_errors=True):
+    async with trace.capture_run(output, exclude_tool_errors=True):
         paths = []
         for _ in range(2):
             hc.replies(_CHILD, _IDLE, _AGENT, _SENT)
@@ -194,7 +194,7 @@ async def test_delegate_records_each_launch_without_changing_template_argv(hc, t
             run, _, _, send = hc.calls()
             path = Path(run[run.index("--atif2") + 1])
             assert path.parent == tmp_path / "private run.children"
-            assert "--atif2-tool-errors" not in run
+            assert "--atif2-exclude-tool-errors" not in run
             assert str(path) not in send[-1]
             paths.append(path)
         assert paths[0] != paths[1]

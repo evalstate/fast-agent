@@ -3,10 +3,18 @@
 import os
 import re
 import warnings
-from typing import Any, Final, Literal, Self
+from typing import Annotated, Any, Final, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
+from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import ReasoningEffortSetting
 from fast_agent.llm.structured_output_mode import StructuredOutputMode
 from fast_agent.llm.task_budget import parse_task_budget_tokens, validate_task_budget_tokens
@@ -20,6 +28,32 @@ MOONSHOT_DEFAULT_MODEL = "kimi-k3.1-pro"
 TENCENT_EVAL_DEFAULT_MODEL = "hy4-flash-dev"
 HUGGINGFACE_DEFAULT_MODEL = "moonshotai/Kimi-K3.1-Pro:together"
 DEFAULT_HUGGINGFACE_MAX_REQUEST_BYTES: Final = 10_485_760
+PROMPT_IMAGE_LIMIT_PROVIDERS: Final = frozenset(
+    {Provider.HUGGINGFACE, Provider.GENERIC, Provider.OPENRESPONSES}
+)
+
+
+def _parse_prompt_image_count(value: object) -> object:
+    # Nested environment settings arrive as strings. Do not coerce floats or bools.
+    if isinstance(value, str):
+        if value == "null":
+            return None
+        if re.fullmatch(r"[0-9]+", value):
+            return int(value)
+    return value
+
+
+MaxPromptImages = Annotated[
+    Annotated[int, Field(strict=True, gt=0)] | Literal["auto"] | None,
+    BeforeValidator(_parse_prompt_image_count),
+    Field(
+        description=(
+            "Maximum images across the outgoing prompt. 'auto' learns from an explicit "
+            "image-count rejection, a positive integer sets a fixed cap, null disables. "
+            "Does not apply to the HuggingFace router."
+        )
+    ),
+]
 
 
 def _default_hf_max_request_bytes() -> int | None:
@@ -451,6 +485,7 @@ class OpenAISettings(ResponsesProviderSettingsBase):
 class OpenResponsesSettings(_APIProviderSettingsBase):
     """Settings for using Open Responses models in the fast-agent application."""
 
+    max_prompt_images: MaxPromptImages = "auto"
     reasoning: ReasoningEffortSetting | str | int | bool | None = Field(
         default=None,
         description="Unified reasoning setting (effort level or budget)",
@@ -602,11 +637,17 @@ class MetaAISettings(_APIProviderSettingsBase):
 class GenericSettings(_APIProviderSettingsBase):
     """Settings for using generic OpenAI-compatible models (e.g., Ollama)."""
 
+    max_prompt_images: MaxPromptImages = "auto"
     api_key: str | None = Field(default=None, description="API key (default: 'ollama' for Ollama)")
     base_url: str | None = Field(
         default=None,
         description="API endpoint (default: http://localhost:11434/v1 for Ollama)",
     )
+
+    @property
+    def image_policy_only(self) -> bool:
+        """Setting only the image policy leaves endpoint selection to the provider."""
+        return self.model_fields_set == {"max_prompt_images"}
 
 
 class OpenRouterSettings(_APIProviderSettingsBase):
@@ -682,6 +723,7 @@ class BedrockSettings(_ProviderSettingsBase):
 class HuggingFaceSettings(_APIProviderSettingsBase):
     """Settings for HuggingFace Inference Providers."""
 
+    max_prompt_images: MaxPromptImages = "auto"
     api_key: str | None = Field(default=None, description="HuggingFace token (HF_TOKEN)")
     base_url: str | None = Field(
         default=None,

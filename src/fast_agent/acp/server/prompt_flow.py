@@ -29,6 +29,7 @@ from fast_agent.core.exceptions import ProviderKeyError
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.integrations.herdr_lifecycle import herdr_working
 from fast_agent.interfaces import AgentProtocol, StreamingAgentProtocol, ToolRunnerHookCapable
+from fast_agent.llm.repetition import prevent_repetition_replay
 from fast_agent.llm.structured_schema import validate_json_schema_definition
 from fast_agent.mcp.helpers.content_helpers import is_text_content
 from fast_agent.ptc.mentions import ToolMentionError, expand_agent_tool_mentions
@@ -207,7 +208,8 @@ class ACPPromptFlow:
             structured_output=structured_output is not None,
         )
         write_interactive_trace("acp.prompt.start", session_id=session_id)
-        with herdr_working():
+        # ACP session updates can already be in flight and cannot be retracted.
+        with herdr_working(), prevent_repetition_replay():
             await self._mark_prompt_active(session_id)
 
             try:

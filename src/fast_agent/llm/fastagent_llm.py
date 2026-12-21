@@ -68,6 +68,7 @@ from fast_agent.llm.reasoning_effort import (
     reasoning_setting_telemetry_value,
     validate_reasoning_setting,
 )
+from fast_agent.llm.repetition import RepetitionError, RepetitionGuard
 from fast_agent.llm.request_param_resolution import (
     apply_reasoning_streaming_timeout,
     get_provider_config,
@@ -163,6 +164,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
 
     # Base set of fields that should always be excluded
     BASE_EXCLUDE_FIELDS: ClassVar[set[str]] = {
+        "repetition_guard",
         PARAM_METADATA,
         PARAM_TOOL_HANDLER,
         PARAM_LOOP_PROGRESS,
@@ -802,6 +804,9 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             self._stream_attempt = (self._stream_call_sequence, attempt + 1, retries + 1)
             try:
                 result = await func(*args, **kwargs)
+            except RepetitionError:
+                # The provider already rolled back and sealed the interrupted attempt.
+                raise
             except Exception as e:
                 # A policy refusal is a terminal response, including when the SDK
                 # represents it as a generic fatal BadRequestError.
@@ -836,7 +841,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                         e, attempt=attempt, retries=retries, wait_time=wait_seconds
                     )
                     if request:
-                        request.begin_attempt()
+                        request.begin_attempt(cause="transport_retry")
             else:
                 self._notify_stream_listeners(StreamChunk(event="commit"))
                 self._append_retry_telemetry(result, retry_records)
@@ -1245,7 +1250,10 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             )
 
         with self._model_request(
-            prepared_request_params, prepared_messages, prepared_tools
+            prepared_request_params,
+            prepared_messages,
+            prepared_tools,
+            structured=final_request_params.structured_schema is not None,
         ) as finish:
             assistant_response = await self._execute_with_retry(
                 self._apply_prompt_provider_specific,
@@ -1268,6 +1276,15 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
     ) -> Generator[Callable[[PromptMessageExtended], TurnUsage | None]]:
         """Own response telemetry once, including requests whose output is discarded."""
         with self.usage_accumulator.capture_request(params.model or self.model_name) as request:
+            if self.provider in (Provider.OPENAI, Provider.GENERIC, Provider.HUGGINGFACE):
+                policy = getattr(self.context.config, "repetition_guard", None)
+                if policy and policy.enabled_for_request(params.repetition_guard):
+                    request.guard = RepetitionGuard(
+                        max_replacements=0 if warming else policy.max_replacements,
+                        structured=structured
+                        or params.structured_schema is not None
+                        or params.response_format is not None,
+                    )
             trace.note(
                 "model.request",
                 request_id=request.request_id,
@@ -1313,6 +1330,18 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             try:
                 yield finish
             except (Exception, asyncio.CancelledError) as error:
+                if isinstance(error, RepetitionError):
+                    trace.outcome("error", error_code=error.code)
+                    trace.note(
+                        "repetition.terminated",
+                        request_id=request.request_id,
+                        last_rejected_id=request.guard.last_rejected_id if request.guard else None,
+                        code=error.code,
+                        reason=error.reason,
+                        request_duration_ms=round(
+                            (time.perf_counter() - capture.start_time) * 1000, 2
+                        ),
+                    )
                 reason = (
                     LlmStopReason.CANCELLED
                     if isinstance(error, asyncio.CancelledError)
@@ -1364,7 +1393,9 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             if previous.images - previous.omitted != report.images:
                 return  # Cannot correlate slots across this retry.
             report = combine_image_fits(previous, report)
+        count_limit = {"max_images": report.max_images} if report.max_images is not None else {}
         summary = {
+            **count_limit,
             "before": report.images,
             "after": report.images - report.omitted,
             "omitted": report.omitted,
@@ -1395,19 +1426,20 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             fit_bytes_after=report.request_bytes_after or None,
             over_budget=report.over_budget,
             decisions=report.decisions,
+            **count_limit,
         )
 
     def _record_provider_retry(self, error: BaseException | None = None) -> None:
         """A provider-local replacement (e.g. a stream falling back to nonstreaming)."""
         if request := self._close_failed_attempt(error):
-            request.begin_attempt()
+            request.begin_attempt(cause="provider_fallback")
 
     def _record_retried_completion(self, response: PromptMessageExtended) -> None:
         """Identify a completed inference before the provider requests a replacement."""
         if request := self.usage_accumulator.current_request():
             request.commit_pending()
             self._record_inference(request, response)
-            request.begin_attempt()
+            request.begin_attempt(cause="empty_completion")
 
     @staticmethod
     def _record_inference(
@@ -1423,6 +1455,13 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         clock, request.attempt_clock = request.attempt_clock, None
         if response_id is None or not trace.enabled():
             return
+        if (
+            request.guard
+            and not request.guard.dispatched
+            and isinstance(request.failure, RepetitionError)
+        ):
+            # Preflight veto before the first byte of a replacement went out.
+            return
         # One native step per attempt. History still holds all turns; never
         # attribute an earlier receipt to a later (possibly unmetered) response.
         start_time = request.attempt_started_at
@@ -1430,7 +1469,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         if clock is not None and len(turns) - start <= 1:
             duration = (
                 request_duration_ms
-                if request.attempt == 1 and request_duration_ms is not None
+                if request.attempt == 1 and request_duration_ms is not None and not request.guard
                 else round((time.perf_counter() - clock.start_time) * 1000, 2)
             )
             attempt_timing = InferenceTiming(
@@ -1462,6 +1501,11 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             input_images=request.input_images if len(turns) - start <= 1 else None,
             usage=turns[-1] if start < len(turns) else request.pending,
             partial=request.partial,
+            repetition_guard=(
+                request.guard.metadata(request.request_id, request.attempt, failure=request.failure)
+                if request.guard and request.guard.dispatched
+                else None
+            ),
         )
 
     @property

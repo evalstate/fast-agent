@@ -562,6 +562,36 @@ async def test_idle_focused_composer_does_not_repaint_its_cursor(
 
 
 @pytest.mark.asyncio
+async def test_multiline_script_report_submits_separately_from_draft() -> None:
+    store = SessionActivityStore()
+    received: list[str] = []
+
+    async def fake_send(text: str, _agent: str) -> None:
+        received.append(text)
+
+    app = WorkbenchApp(
+        send_func=fake_send,
+        reducer=ActivityReducer(store),
+        store=store,
+        default_agent="dev",
+        initial_multiline=True,
+    )
+    async with app.run_test(size=(90, 30)) as pilot:
+        composer = app.query_one("#composer-input", TextArea)
+        composer.post_message(events.Paste("draft"))
+        await pilot.press("enter")
+        assert composer.text == "draft\n"
+        assert received == []
+
+        report = '<hc from="t4w">Ready</hc>'
+        composer.post_message(events.Paste(report))
+        await pilot.pause()
+        await pilot.press("enter")
+        assert received == [report]
+        assert composer.text == "draft\n"
+
+
+@pytest.mark.asyncio
 async def test_hc_paste_trailing_enter_preserves_draft_and_does_not_submit_elicitation() -> None:
     """P0-E: `<hc>` paste + trailing Enter preserves human draft and never submits open ElicitationSheet."""
     store = SessionActivityStore()

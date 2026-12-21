@@ -17,6 +17,7 @@ from fast_agent.acp.server.prompt_flow import ACPPromptFlow
 from fast_agent.acp.server.prompt_flow import PromptFlowHost as ACPPromptFlowHost
 from fast_agent.core.agent_app import AgentApp
 from fast_agent.interfaces import StreamingAgentProtocol
+from fast_agent.llm.repetition import repetition_replay_allowed
 from fast_agent.llm.stream_types import StreamChunk
 from fast_agent.tools.tool_surface import (
     ProgrammaticSurface,
@@ -190,6 +191,22 @@ async def test_acp_prompt_holds_herdr_working_scope_until_agent_completes(
     agent.release.set()
     await prompt_task
     assert active_depth == 0
+
+
+@pytest.mark.asyncio
+async def test_acp_prompt_disables_repetition_replay_and_restores_context() -> None:
+    observed = []
+
+    class RecordingAgent(EmptyStructuredAgent):
+        async def generate(self, *args: Any, **kwargs: Any) -> PromptMessageExtended:
+            observed.append(repetition_replay_allowed())
+            return await super().generate(*args, **kwargs)
+
+    flow = ACPPromptFlow(FakePromptFlowHost(RecordingAgent()))
+    await flow.prompt(prompt=[TextContentBlock(text="hello")], session_id="session-1")
+
+    assert observed == [False]
+    assert repetition_replay_allowed()
 
 
 @pytest.mark.asyncio

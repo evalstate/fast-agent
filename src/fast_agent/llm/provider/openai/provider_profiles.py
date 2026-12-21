@@ -2,10 +2,12 @@
 
 import os
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from fast_agent.llm.fastagent_llm import FastAgentLLM
+    from fast_agent.llm.provider.prompt_image_limits import PromptImageLimits
     from fast_agent.llm.reasoning_effort import ReasoningEffortSetting
 
 from fast_agent.llm.provider_types import Provider
@@ -89,6 +91,12 @@ class ProfiledOpenAIProvider:
         profile = cls.__dict__.get("provider_profile")
         if profile is not None and profile.config_section is not None:
             cls.config_section = profile.config_section
+
+    @cached_property
+    def _prompt_image_limits(self) -> "PromptImageLimits":
+        from fast_agent.llm.provider.prompt_image_limits import PromptImageLimits
+
+        return PromptImageLimits()
 
     def _default_provider_base_url(self) -> str | None:
         return os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1"

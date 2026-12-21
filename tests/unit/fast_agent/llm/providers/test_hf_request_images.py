@@ -327,7 +327,7 @@ def test_image_count_budget_omits_oldest_images_first() -> None:
     )
     assert report.images == 4
     assert report.omitted == 2
-    assert _placeholders(fitted_args) == 2
+    assert json.dumps(fitted_args).count("omitted from this prompt (image limit: 2)") == 2
     assert _image_urls(fitted_args) == _image_urls(request.arguments)[2:]
 
 

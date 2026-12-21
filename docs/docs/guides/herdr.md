@@ -85,13 +85,34 @@ Try asking:
 | `herdr_send` | Send a follow-up or reply to a parent. |
 | `herdr_close` | Stop and remove a worker. |
 
-`herdr_delegate` returns when it delivers the brief. The worker's reply
-wakes the parent, so there's no need to poll. Delegated fast-agent workers
-get only `herdr_send` and can reply only to their parent.
+`herdr_delegate` returns after submitting the brief. A reply can resume an
+interactive parent or queue during a turn. Collect child reports asynchronously.
+Even `started: true` can mean the recipient was already working. Verify
+completion from the report and artifacts, not the send receipt. With
+fast-agent’s built-in Herdr tools, a coordinator can message its direct child
+agents. A delegated fast-agent worker gets just one **Herdr tool**,
+`herdr_send`, which checks that the target is its parent.
+
+This restriction applies to `herdr_send`, not to the shell. A worker with shell
+access to `hc` can use `hc send` to message other terminals, including siblings.
 
 If the tools are missing, check `/events status`. You need `hc` on `PATH`,
 `HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET`. For a one-shot run (`-m` or `-p`),
 add `--herdr` explicitly. The command won't stay open for replies.
+
+### Reports from background scripts
+
+Herdr normally tags messages between agents, but a plain script can send
+untagged text. In multiline mode, Enter adds a newline to that text instead
+of submitting it. To report back to a fast-agent Live session, use this
+inside the child script, replacing `t3` with the parent's address:
+
+```sh
+hc send t3 "<hc from=\"$HC_TERMINAL_ID\">Ready</hc>"
+```
+
+The child expands its own address. Stream and Workbench handle the tagged
+report separately from any unfinished draft. Normal pastes are unchanged.
 
 ## Check your terminal
 
@@ -201,8 +222,12 @@ For a dev server, use a background terminal instead of a worker:
 hc run --bg --name preview --label role=service --outlive-parent --no-notify -- npm run dev
 ```
 
-The server stays up after the parent exits. It won't keep the parent
-waiting. Stop it with `hc kill preview` and remove it with `hc rm preview`.
+In this example, `--outlive-parent` keeps the server running after the parent
+exits. `--no-notify` suppresses its exit note. `role=service` lists it
+separately from jobs the parent is waiting on. Stop it with `hc kill preview`
+and remove it with `hc rm preview`.
+
+Leave the service label off finite jobs, including readiness checks.
 
 ## Work on another machine
 

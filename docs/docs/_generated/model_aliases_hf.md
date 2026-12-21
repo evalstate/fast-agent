@@ -2,6 +2,7 @@
 | --- | --- |
 | `amazon-fmr/ergo` | `amazon-fmr/ergo` |
 | `beam` | `hf.reflection/Beam-1.0-501B-A23B:together` |
+| `cascade3` | `hf.nvidia/Nemotron-Labs-Cascade-3-30B-A3B?temperature=1.0&top_p=0.95` |
 | `DeepSeek V4.1 Flash (novita)` | `hf.deepseek-ai/DeepSeek-V4.1-Flash:novita` |
 | `deepseek-ai/deepseek-v3.1` | `deepseek-ai/deepseek-v3.1` |
 | `deepseek-ai/deepseek-v3.2` | `deepseek-ai/deepseek-v3.2` |
@@ -60,6 +61,7 @@
 | `moonshotai/kimi-k2.7-code` | `moonshotai/kimi-k2.7-code` |
 | `moonshotai/kimi-k3` | `moonshotai/kimi-k3` |
 | `moonshotai/kimi-k3.1-pro` | `moonshotai/kimi-k3.1-pro` |
+| `nvidia/nemotron-labs-cascade-3-30b-a3b` | `nvidia/nemotron-labs-cascade-3-30b-a3b` |
 | `qwen/qwen3.5-397b-a17b` | `qwen/qwen3.5-397b-a17b` |
 | `qwen/qwen3.6-35b-a3b` | `qwen/qwen3.6-35b-a3b` |
 | `qwen/qwen3.8-2.4t-a95b` | `qwen/qwen3.8-2.4t-a95b` |

@@ -29,6 +29,7 @@ from fast_agent.constants import (
     REASONING,
 )
 from fast_agent.llm.provider.streaming_timeouts import StreamIdleTimeoutError
+from fast_agent.llm.repetition import RepetitionDetected
 from fast_agent.llm.usage_tracking import UsageSchema
 from fast_agent.session.trace_export_common import (
     base64_data_url,
@@ -179,12 +180,12 @@ def user_step(message: PromptMessageExtended | str) -> dict[str, Any]:
     return step
 
 
-def action_result(result: CallToolResult, *, include_tool_errors: bool = False) -> dict[str, Any]:
+def action_result(result: CallToolResult, *, exclude_tool_errors: bool = False) -> dict[str, Any]:
     """Map returned tool content, never a caught exception or the result envelope."""
     patch: dict[str, Any] = {"errored": bool(result.is_error)}
     if result.is_error:
         patch["error"] = {"code": "tool_error"}
-        if not include_tool_errors:
+        if exclude_tool_errors:
             if result.content or result.structured_content is not None:
                 patch["modified_fields"] = _omissions("output")
             return patch
@@ -356,6 +357,9 @@ def agent_step(
     elif isinstance(failure, asyncio.CancelledError):
         reason = LlmStopReason.CANCELLED
         error_code = "cancelled"
+    elif isinstance(failure, RepetitionDetected):
+        reason = LlmStopReason.ERROR
+        error_code = "repetition"
     elif failure is not None:
         reason = LlmStopReason.ERROR
         error_code = (
@@ -408,7 +412,13 @@ def agent_step(
             "source": "agent",
             "model": model_info or None,
             "content": content,
-            "modified_fields": _omissions("content", omitted) if omitted else None,
+            "modified_fields": (
+                _omissions("content")
+                if isinstance(failure, RepetitionDetected)
+                else _omissions("content", omitted)
+                if omitted
+                else None
+            ),
             "actions": actions or None,
             "metrics": metrics or None,
             "stop_reason": stop,

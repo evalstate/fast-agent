@@ -190,6 +190,15 @@ class _ResponsesCompletionContext:
 
 
 @dataclass(slots=True)
+class _ResponsesSseRequest:
+    arguments: dict[str, Any]
+    timeout_seconds: float | None
+    capture_filename: Any
+    image_report: ImageFitReport | None
+    image_trigger: str
+
+
+@dataclass(slots=True)
 class _ResponsesWsContext:
     model_name: str
     normalized_input: list[dict[str, Any]]
@@ -1814,6 +1823,21 @@ class ResponsesLLM(
                 normalized = fitted["input"]
         return normalized, report
 
+    def _open_responses_sse_request(self, client: AsyncOpenAI, request: _ResponsesSseRequest):
+        self.logger.debug("Responses request", data=request.arguments)
+        _save_stream_request(request.capture_filename, request.arguments)
+        if request.image_report is not None:
+            self._record_image_fit(
+                request.image_report,
+                wire_format="responses",
+                trigger=request.image_trigger,
+            )
+        return self._response_sse_stream(
+            client=client,
+            arguments=request.arguments,
+            timeout_seconds=request.timeout_seconds,
+        )
+
     async def _responses_completion_sse(
         self,
         *,
@@ -1842,24 +1866,24 @@ class ResponsesLLM(
                         **arguments.get("prompt_cache_options", {}),
                         "prewarm": True,
                     }
-                self.logger.debug("Responses request", data=arguments)
                 capture_filename = _stream_capture_filename(self.chat_turn())
-                _save_stream_request(capture_filename, arguments)
                 timeout = request_params.streaming_timeout
                 start_timeout = self._stream_start_timeout(request_params)
                 if image_report is None:
-                    image_report = responses_image_rewrites(input_items, arguments["input"])
-                if image_report is not None:
-                    self._record_image_fit(
-                        image_report,
-                        wire_format="responses",
-                        trigger="budget" if image_report.over_budget is not None else "provider",
-                    )
-                async with self._response_sse_stream(
-                    client=client,
+                    # A metadata override replaces the input, not a rewrite of prior slots.
+                    source = (request_params.metadata or {}).get("input", input_items)
+                    if isinstance(source, list):
+                        image_report = responses_image_rewrites(source, arguments["input"])
+                request = _ResponsesSseRequest(
                     arguments=arguments,
                     timeout_seconds=start_timeout,
-                ) as stream:
+                    capture_filename=capture_filename,
+                    image_report=image_report,
+                    image_trigger="budget"
+                    if image_report is not None and image_report.over_budget is not None
+                    else "provider",
+                )
+                async with self._open_responses_sse_request(client, request) as stream:
                     timed_stream = with_stream_idle_timeout(
                         stream,
                         idle_timeout_seconds=timeout,

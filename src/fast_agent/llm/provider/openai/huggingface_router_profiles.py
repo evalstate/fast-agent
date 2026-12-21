@@ -390,6 +390,15 @@ HUGGINGFACE_ROUTE_PROFILES = RouterProfileRegistry(
                 max_output_tokens=131_072,
             ),
         ),
+        RouterProfileRule(
+            model="nvidia/nemotron-labs-cascade-3-30b-a3b",
+            backends=frozenset({HUGGINGFACE_CUSTOM_ENDPOINT_BACKEND}),
+            profile=HuggingFaceRouteProfile(
+                reasoning=ChatTemplateReasoningToggle("enable_thinking"),
+                preserve_raw_reasoning=True,
+                omit_default_max_tokens=True,
+            ),
+        ),
         # Dedicated endpoints retain their direct-backend contracts.
         *(
             RouterProfileRule(

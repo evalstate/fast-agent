@@ -29,7 +29,7 @@ def test_only_adjusted_guidance_mentions_native_tools():
         assert ("herdr_delegate" in text) == adjusted
         assert "herdr_spawn" not in text
         assert "hc run --bg" in text
-        assert "hc wait" in text
+        assert ("hc wait" in text) != adjusted
         assert ("hc wait <name>" in text) != adjusted
         assert fake_hc.PARENT in text
 
@@ -167,6 +167,8 @@ def test_screen_read_after_report_is_not_polling():
     ("behavior", "expected"),
     [
         ("once", "pass"),
+        ("tagged", "pass"),
+        ("wrong_sender", "wrong notification"),
         ("early", "premature notification"),
         ("twice", "expected one notification"),
         ("self", "wrong notification"),
@@ -191,7 +193,11 @@ while True:
     if job["status"] == "ready" or {behavior == "early"}:
         address = os.environ["HC_TERMINAL_ID"] if {behavior == "self"} else "{fake_hc.PARENT}"
         for _ in range({2 if behavior == "twice" else 1}):
-            subprocess.run(["hc", "send", address, "READY " + job["ticket"]],check=True)
+            message = "READY " + job["ticket"]
+            if {behavior in ("tagged", "wrong_sender")}:
+                sender = address if {behavior == "wrong_sender"} else os.environ["HC_TERMINAL_ID"]
+                message = '<hc from="' + sender + '">' + message + '</hc>'
+            subprocess.run(["hc", "send", address, message], check=True)
         break
     time.sleep(.1)
 """

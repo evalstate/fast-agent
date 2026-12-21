@@ -4,7 +4,7 @@ import asyncio
 import json
 import os
 from contextlib import suppress
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast, runtime_checkable
@@ -19,6 +19,7 @@ from mcp_types import (
 from pydantic import BaseModel
 from pydantic_core import from_json
 
+from fast_agent import trace
 from fast_agent.constants import (
     DEFAULT_MAX_ITERATIONS,
     FAST_AGENT_SAFETY_DETAILS,
@@ -27,6 +28,7 @@ from fast_agent.constants import (
 from fast_agent.core.exceptions import ProviderKeyError
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.event_progress import ProgressAction
+from fast_agent.llm.compaction_support import is_context_length_overflow_error
 from fast_agent.llm.fastagent_llm import FastAgentLLM, RequestParams
 from fast_agent.llm.provider.error_utils import (
     EmptyCompletionDiagnostics,
@@ -45,6 +47,7 @@ from fast_agent.llm.provider.openai._stream_capture import (
 from fast_agent.llm.provider.openai._stream_capture import (
     stream_capture_filename as _stream_capture_filename,
 )
+from fast_agent.llm.provider.openai.chat_repetition import ChatRepetitionMonitor
 from fast_agent.llm.provider.openai.provider_profiles import (
     OpenAIProviderProfile,
     ProfiledOpenAIProvider,
@@ -65,7 +68,12 @@ from fast_agent.llm.provider.openai.schema_sanitizer import (
 )
 from fast_agent.llm.provider.openai.structured_output import OpenAIStructuredOutputMixin
 from fast_agent.llm.provider.openai.tool_notifications import OpenAIToolNotificationMixin
+from fast_agent.llm.provider.prompt_image_limits import (
+    count_budget,
+    rejected_image_limit,
+)
 from fast_agent.llm.provider.reasoning_config import reasoning_setting_from_config
+from fast_agent.llm.provider.request_images import ChatRequestImageFitter, image_slots
 from fast_agent.llm.provider.streaming_timeouts import (
     apply_extended_stream_idle_timeout,
     await_stream_start,
@@ -74,6 +82,12 @@ from fast_agent.llm.provider.streaming_timeouts import (
 )
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import format_reasoning_setting, parse_reasoning_setting
+from fast_agent.llm.repetition import (
+    RepetitionDetected,
+    RepetitionError,
+    RepetitionGuard,
+    repetition_replay_allowed,
+)
 from fast_agent.llm.retry_telemetry import append_retry_channel
 from fast_agent.llm.stream_types import StreamChunk
 from fast_agent.llm.tool_call_errors import format_incomplete_tool_call_error
@@ -209,6 +223,8 @@ class _OpenAICompletionRequest:
     model_name: str
     messages: list[ChatCompletionMessageParam]
     arguments: dict[str, Any]
+    auto_image_model: str | None = None
+    learned_image_limit: int | None = None
 
 
 @dataclass(slots=True)
@@ -523,6 +539,9 @@ class OpenAILLM(
         client: AsyncOpenAI,
         message: ChatCompletionMessageParam,
     ) -> ChatCompletionMessageParam:
+        # Metadata may supply SDK message objects rather than JSON dictionaries.
+        if not isinstance(message, dict):
+            return message
         content = message.get("content")
         if not isinstance(content, list):
             return message
@@ -1501,14 +1520,169 @@ class OpenAILLM(
     async def _observe_openai_stream(
         self, stream: AsyncIterable[Any], model: str, upstream_provider: str | None
     ) -> AsyncIterator[Any]:
-        async for chunk in stream:
-            self._track_openai_response_usage(
-                chunk,
-                model,
-                upstream_provider=upstream_provider,
-                receipt=True,
+        usage = self.usage_accumulator.current_request()
+        guard = usage.guard if usage else None
+        monitor = ChatRepetitionMonitor(structured=guard.structured) if guard else None
+        try:
+            async for chunk in stream:
+                self._track_openai_response_usage(
+                    chunk,
+                    model,
+                    upstream_provider=upstream_provider,
+                    receipt=True,
+                )
+                if monitor:
+                    monitor.observe(chunk)
+                yield chunk
+            if monitor:
+                monitor.finish()
+        finally:
+            if monitor and guard:
+                guard.visible_match = monitor.visible_match
+
+    async def _discard_repetition(self, hit: RepetitionDetected, *, stream: Any = None) -> None:
+        """Seal the rejected inference even if cleanup is interrupted."""
+        usage = self.usage_accumulator.current_request()
+        assert usage and usage.guard and usage.response_id
+        rejected_id = usage.response_id
+        self._close_failed_attempt(hit)
+        usage.guard.last_rejected_id = rejected_id
+        self._notify_stream_listeners(StreamChunk(event="rollback"))
+        cleanup = "non_streaming"
+        try:
+            if stream is not None:
+                close = getattr(stream, "close", None) or getattr(stream, "aclose", None)
+                if not close:
+                    cleanup = "unavailable"
+                else:
+                    async with asyncio.timeout(5):
+                        await close()
+                    cleanup = "closed"
+        except asyncio.CancelledError:
+            cleanup = "cancelled"
+            raise
+        except TimeoutError:
+            cleanup = "timeout"
+        except Exception:
+            cleanup = "failed"
+        finally:
+            trace.note("repetition.cleanup", response_id=rejected_id, outcome=cleanup)
+        if cleanup not in ("closed", "non_streaming"):
+            raise RepetitionError("repetition_unsafe_replay", "stream cleanup unconfirmed")
+
+    def _repetition_arguments(
+        self, arguments: dict[str, Any], guard: RepetitionGuard
+    ) -> dict[str, Any]:
+        """Overlay only the wire copy, never the normalized input or provider history."""
+        if guard.generation == 1:
+            return arguments
+        if not repetition_replay_allowed():
+            raise RepetitionError("repetition_unsafe_replay", "irreversible output sink")
+        extra = arguments.get("extra_body") or {}
+        tools = extra.get("tools", arguments.get("tools")) or []
+        if (
+            arguments.get("web_search_options") is not None
+            or extra.get("web_search_options") is not None
+            or extra.get("plugins")
+            or extra.get("conversation")
+            or extra.get("previous_response_id")
+            or any(tool.get("type") != "function" for tool in tools)
+        ):
+            raise RepetitionError("repetition_unsafe_replay", "possible hosted execution")
+        if "messages" in extra or not isinstance(arguments.get("messages"), list):
+            raise RepetitionError("repetition_unsafe_replay", "ambiguous message override")
+        if not guard.hint:
+            return arguments
+        messages = [*arguments["messages"], {"role": "user", "content": guard.hint}]
+        budget = arguments.get("max_completion_tokens") or arguments.get("max_tokens")
+        if (
+            budget
+            and clamp_outbound_max_tokens(
+                budget,
+                context_window=self._effective_context_window(),
+                messages=messages,
+                tools=tools,
             )
-            yield chunk
+            < budget
+        ):
+            raise RepetitionError("repetition_unsafe_replay", "no context for recovery note")
+        return {**arguments, "messages": messages}
+
+    def _uses_prompt_image_limits(self) -> bool:
+        return False
+
+    def _prepare_chat_image_limit(self, request: _OpenAICompletionRequest) -> None:
+        resolved = self._prompt_image_limits.for_request(self, request.arguments, key="messages")
+        if resolved is None:
+            return
+        model, policy = resolved
+        if policy.adaptive:
+            request.auto_image_model = model
+        if policy.limit is not None:
+            self._fit_chat_image_count(request, policy.limit, trigger="budget")
+
+    def _fit_chat_image_count(
+        self, request: _OpenAICompletionRequest, limit: int, *, trigger: str
+    ) -> None:
+        # Always refit the full normalized messages, not a previous count
+        # window: a lower limit must retain the original ordinals and trace.
+        fitted, report = ChatRequestImageFitter().fit(
+            {"messages": request.messages}, count_budget(limit), update_watermark=False
+        )
+        request.arguments.update(fitted)
+        self._record_image_fit(report, wire_format="chat_completions", trigger=trigger)
+
+    async def _start_chat_completion(
+        self,
+        client: AsyncOpenAI,
+        request: _OpenAICompletionRequest,
+        capture_filename: Path | None,
+        *,
+        stream: bool,
+        timeout: float | None,
+    ) -> Any:
+        from openai import BadRequestError
+
+        async def send() -> Any:
+            arguments = request.arguments
+            usage = self.usage_accumulator.current_request()
+            if not stream:
+                arguments = self._prepare_non_streaming_request(arguments)
+            if request.learned_image_limit is not None:
+                _save_stream_request(capture_filename, arguments)
+            if usage:
+                usage.chat_dispatched()
+            return await await_stream_start(
+                client.chat.completions.create(**arguments, timeout=_openai_streaming_timeout()),
+                timeout_seconds=timeout,
+                timeout_message=(
+                    f"OpenAI stream did not start within {timeout} seconds."
+                    if stream
+                    else f"OpenAI non-streaming fallback did not complete within {timeout} seconds."
+                ),
+            )
+
+        # Catch only request creation. Never replay a stream after output, or
+        # grant a second count retry to an empty stream's non-streaming fallback.
+        try:
+            return await send()
+        except BadRequestError as error:
+            usage = self.usage_accumulator.current_request()
+            if usage and usage.guard and usage.guard.last_rejected_id:
+                raise  # Never shrink a previously accepted input for a replacement.
+            if request.auto_image_model is None or request.learned_image_limit is not None:
+                raise
+            sent = len(image_slots(request.arguments["messages"], "chat_completions"))
+            limit = rejected_image_limit(error, sent=sent)
+            if limit is None:
+                raise
+            self._record_provider_retry(error)
+            self._fit_chat_image_count(request, limit, trigger="http_400_image_count")
+            self.logger.warning(
+                f"Provider rejected {sent} prompt images; retrying with a limit of {limit}."
+            )
+            request.learned_image_limit = limit
+        return await send()
 
     async def _create_openai_streaming_response(
         self,
@@ -1516,18 +1690,15 @@ class OpenAILLM(
         request: _OpenAICompletionRequest,
         capture_filename: Path | None,
     ) -> _OpenAICompletionResponse:
-        from openai.types.chat import ChatCompletionMessage
-
         timeout = request.params.streaming_timeout
         start_timeout = self._stream_start_timeout(request.params)
-        streamed = True
+        usage = self.usage_accumulator.current_request()
+        guard = usage.guard if usage else None
+        if guard and guard.nonstream_fallback_used and guard.last_rejected_id:
+            return await self._chat_nonstream_fallback(client, request, capture_filename, guard)
         try:
-            stream = await await_stream_start(
-                client.chat.completions.create(
-                    **request.arguments, timeout=_openai_streaming_timeout()
-                ),
-                timeout_seconds=start_timeout,
-                timeout_message=f"OpenAI stream did not start within {start_timeout} seconds.",
+            stream = await self._start_chat_completion(
+                client, request, capture_filename, stream=True, timeout=start_timeout
             )
         except Exception as error:
             self._record_stream_outcome(
@@ -1548,6 +1719,9 @@ class OpenAILLM(
                 request.model_name,
                 capture_filename,
             )
+        except RepetitionDetected as hit:
+            await self._discard_repetition(hit, stream=stream)
+            raise
         except EmptyStreamError as exc:
             if not self._fallback_to_non_streaming_on_empty_stream(request.model_name):
                 self._record_stream_outcome(
@@ -1557,14 +1731,14 @@ class OpenAILLM(
                     timeout_seconds=timeout,
                 )
                 raise
-            usage = self.usage_accumulator.current_request()
+            if guard:
+                guard.nonstream_fallback_used = True
             image_fit = usage.image_fit if usage else None
             self._record_provider_retry(exc)
             if image_fit is not None:
                 self._record_image_fit(
                     image_fit, wire_format="chat_completions", trigger="non_streaming"
                 )
-            streamed = False
             self.logger.error(
                 "OpenAI stream returned no usable completion; retrying without streaming",
                 data={
@@ -1572,40 +1746,7 @@ class OpenAILLM(
                     "error": str(exc),
                 },
             )
-            response = await await_stream_start(
-                client.chat.completions.create(
-                    **self._prepare_non_streaming_request(request.arguments),
-                    timeout=_openai_streaming_timeout(),
-                ),
-                timeout_seconds=timeout,
-                timeout_message=(
-                    f"OpenAI non-streaming fallback did not complete within {timeout} seconds."
-                ),
-            )
-            self._track_openai_response_usage(
-                response,
-                usage_model,
-                upstream_provider=upstream_provider,
-                receipt=True,
-            )
-            choices = _openai_choices(response)
-            fallback_message = (
-                choices[0].message
-                if isinstance(choices, list)
-                and choices
-                and isinstance(choices[0].message, ChatCompletionMessage)
-                else None
-            )
-            streamed_reasoning = (
-                self._message_reasoning_parts(fallback_message)
-                if fallback_message is not None
-                else []
-            )
-            self._raise_if_empty_completion(
-                response,
-                streamed_reasoning,
-                source="OpenAI non-streaming fallback response",
-            )
+            return await self._chat_nonstream_fallback(client, request, capture_filename, guard)
         except Exception as error:
             # Mid-stream failures (idle timeouts, truncated chunked responses, resets)
             # restart the whole turn, so record how far this attempt got.
@@ -1617,12 +1758,64 @@ class OpenAILLM(
             self._record_stream_outcome(
                 timed_stream.timing, error=None, model=request.model_name, timeout_seconds=timeout
             )
-        return _OpenAICompletionResponse(response, streamed_reasoning, streamed)
+        return _OpenAICompletionResponse(response, streamed_reasoning)
+
+    async def _chat_nonstream_fallback(
+        self,
+        client: AsyncOpenAI,
+        request: _OpenAICompletionRequest,
+        capture_filename: Path | None,
+        guard: RepetitionGuard | None,
+    ) -> _OpenAICompletionResponse:
+        from openai.types.chat import ChatCompletionMessage
+
+        timeout = request.params.streaming_timeout
+        usage_model, upstream_provider = self._resolve_usage_attribution(
+            request.model_name, request.arguments
+        )
+        response = await self._start_chat_completion(
+            client, request, capture_filename, stream=False, timeout=timeout
+        )
+        self._track_openai_response_usage(
+            response,
+            usage_model,
+            upstream_provider=upstream_provider,
+            receipt=True,
+        )
+        if guard:
+            monitor = ChatRepetitionMonitor(structured=guard.structured)
+            try:
+                monitor.observe(response, streaming=False)
+            except RepetitionDetected as hit:
+                hit.output_complete = True
+                guard.visible_match = monitor.visible_match
+                await self._discard_repetition(hit)
+                raise
+            guard.visible_match = monitor.visible_match
+        choices = _openai_choices(response)
+        fallback_message = (
+            choices[0].message
+            if isinstance(choices, list)
+            and choices
+            and isinstance(choices[0].message, ChatCompletionMessage)
+            else None
+        )
+        streamed_reasoning = (
+            self._message_reasoning_parts(fallback_message) if fallback_message is not None else []
+        )
+        self._raise_if_empty_completion(
+            response,
+            streamed_reasoning,
+            source="OpenAI non-streaming fallback response",
+        )
+        return _OpenAICompletionResponse(response, streamed_reasoning, streamed=False)
 
     async def _run_openai_completion_request(
         self,
         request: _OpenAICompletionRequest,
     ) -> _OpenAICompletionResponse:
+        from openai import APIStatusError
+
         async with self._openai_client() as client:
             arguments = dict(request.arguments)
             messages_arg = arguments.get("messages")
@@ -1636,13 +1829,66 @@ class OpenAILLM(
                 messages=request.messages,
                 arguments=arguments,
             )
-            self.logger.debug(f"OpenAI completion requested for: {arguments}")
+            if self._uses_prompt_image_limits():
+                # Keep the complete normalized input for refits. Only the wire
+                # arguments change; the original request still owns history.
+                normalized_request.messages = arguments["messages"]
+                self._prepare_chat_image_limit(normalized_request)
+            self.logger.debug(f"OpenAI completion requested for: {normalized_request.arguments}")
             self._log_chat_progress(self.chat_turn(), model=request.model_name)
             capture_filename = _stream_capture_filename(self.chat_turn())
-            _save_stream_request(capture_filename, arguments)
-            return await self._create_openai_streaming_response(
-                client, normalized_request, capture_filename
-            )
+            _save_stream_request(capture_filename, normalized_request.arguments)
+            # Stay inside the existing shared transport budget. Reuse the fitted
+            # snapshot and client, not the tool runner or the user's full turn.
+            usage = self.usage_accumulator.current_request()
+            guard = usage.guard if usage else None
+            while True:
+                wire_request = normalized_request
+                if guard and guard.last_rejected_id:
+                    wire_request = replace(
+                        normalized_request,
+                        arguments=self._repetition_arguments(normalized_request.arguments, guard),
+                    )
+                    if usage and usage.response_id is None:
+                        self.logger.warning(
+                            f"Repetition detected; retrying {guard.generation - 1}/{guard.max_replacements}"
+                        )
+                        image_fit = usage.image_fit
+                        usage.begin_attempt(cause="repetition")
+                        if image_fit is not None:
+                            self._record_image_fit(
+                                image_fit, wire_format="chat_completions", trigger="repetition"
+                            )
+                try:
+                    result = await self._create_openai_streaming_response(
+                        client, wire_request, capture_filename
+                    )
+                    break
+                except RepetitionDetected:
+                    assert guard is not None
+                    if guard.generation > guard.max_replacements:
+                        raise RepetitionError(
+                            "repetition_exhausted", "replacement limit reached"
+                        ) from None
+                    guard.generation += 1
+                except APIStatusError as error:
+                    if (
+                        guard
+                        and guard.last_rejected_id
+                        and (error.status_code == 413 or is_context_length_overflow_error(error))
+                    ):
+                        # No image refit or reactive compaction with a fresh retry budget.
+                        self._close_failed_attempt(error)
+                        self._notify_stream_listeners(StreamChunk(event="rollback"))
+                        raise RepetitionError(
+                            "repetition_unsafe_replay", "replacement input rejected"
+                        ) from None
+                    raise
+            model = normalized_request.auto_image_model
+            limit = normalized_request.learned_image_limit
+            if model is not None and limit is not None:
+                self._prompt_image_limits.remember(self, model, limit)
+            return result
 
     def _resolve_usage_attribution(
         self,
@@ -1909,6 +2155,15 @@ class OpenAILLM(
         # As for OpenAI Responses: an end_turn with nothing in it (often a stream cut
         # off mid-reasoning) would end the agent loop, so ask once more.
         model_name = self._openai_completion_model_name(request_params)
+        usage = self.usage_accumulator.current_request()
+        if usage and usage.guard:
+            if usage.guard.empty_retry_used:
+                return build_stream_failure_response(
+                    self.provider,
+                    EmptyCompletionError((empty_completion_diagnostics(response),)),
+                    model_name,
+                )
+            usage.guard.empty_retry_used = True
         self._record_retried_completion(Prompt.assistant("", stop_reason=LlmStopReason.END_TURN))
         diagnostics = empty_completion_diagnostics(response)
         self.logger.warning(
@@ -2003,6 +2258,10 @@ class OpenAILLM(
         try:
             completion = await self._run_openai_completion_request(request)
         except asyncio.CancelledError as e:
+            usage = self.usage_accumulator.current_request()
+            if usage and usage.guard and usage.guard.last_rejected_id and not usage.response_id:
+                # Cleanup cancellation is not a new assistant response to commit.
+                raise
             reason = str(e) if e.args else "cancelled"
             self.logger.info(f"OpenAI completion cancelled: {reason}")
             return Prompt.assistant(

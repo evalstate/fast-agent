@@ -333,6 +333,31 @@ default should not be read as equivalent to the provider default. Use
 fast-agent --model "hf.google/gemma-4-31B-it?reasoning=on"
 ```
 
+## Nemotron Labs Cascade 3 on a dedicated endpoint
+
+Set `hf.base_url` to the endpoint's OpenAI-compatible `/v1` URL and serve
+[nvidia/Nemotron-Labs-Cascade-3-30B-A3B](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B)
+under that full model ID. The `cascade3` preset sets temperature 1.0 and
+`top_p=0.95`. It doesn't provision an endpoint.
+
+```bash
+fast-agent --model cascade3 --shell
+fast-agent --model "cascade3?ptc=off" --shell
+```
+
+Thinking and programmatic tool calling are on by default. `reasoning=off`
+sets `chat_template_kwargs.enable_thinking` to false. The dedicated route
+preserves reasoning history and leaves the output limit to the server unless
+you specify `max_tokens`.
+
+The model supports up to 1,048,576 tokens. If the server uses a smaller
+window, set `context_window` to match. Automatic compaction defaults to
+85% of that window; use `compact_at` to choose an earlier threshold.
+
+For vLLM 0.35, use the checkpoint's `nano_v3` reasoning plugin and
+`qwen3_coder` tool parser. `--enable-prefix-caching` also enables aligned
+Mamba caching; omit the [removed `--mamba-cache-mode` flag](https://github.com/vllm-project/vllm/pull/63830).
+
 ## Muse Glimmer 1.5 on a dedicated endpoint
 
 Set `hf.base_url` to your endpoint's OpenAI-compatible `/v1` URL and use
@@ -350,7 +375,10 @@ limit to the server unless you set `max_tokens`.
 
 The model supports up to 1,048,576 tokens, but a deployment may serve less.
 Use `--model-url` for discovery or set `context_window` to the deployed
-limit. Check the server's image and video limits separately.
+limit. The context window doesn't specify a limit on images per prompt.
+For a known limit, set `hf.max_prompt_images` alongside the matching
+`hf.base_url` (for example, `4` or `HF__MAX_PROMPT_IMAGES=4`). The default
+for dedicated endpoints is [adaptive image count fitting](additional.md#images-per-prompt).
 
 ## Muse Glimmer via Together
 
@@ -624,8 +652,9 @@ it builds each request; the conversation history is never changed:
    when the text alone exceeds that target. See the
    [ATIF retry example](https://huggingface.co/buckets/evalstate/atif-v2-demo#retry-after-http-413).
 
-This applies to the Hugging Face router only; requests to a custom `hf.base_url`
-endpoint are sent unchanged. You can also set `HF_MAX_REQUEST_BYTES` in the environment
+These byte and resizing limits apply to the Hugging Face router only.
+Dedicated endpoints use a separate [image count limit](additional.md#images-per-prompt).
+You can also set `HF_MAX_REQUEST_BYTES` in the environment
 (an integer byte limit, or `none`/`0` to disable) when `hf.max_request_bytes` is not
 explicitly configured.
 
