@@ -18,8 +18,6 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, cast, runtime
 from urllib.parse import unquote
 
 from mcp_types import ResourceTemplate
-from prompt_toolkit.application.current import get_app_or_none
-from prompt_toolkit.completion import Completer, Completion
 
 from fast_agent.agents.agent_types import AgentType
 from fast_agent.command_actions.accessors import (
@@ -67,6 +65,7 @@ from fast_agent.ui.prompt.attachment_tokens import (
     encode_local_attachment_reference,
 )
 from fast_agent.ui.prompt.completion_sources import (
+    Completion,
     ToolCompletionEntry,
     _attached_mcp_servers_for_completion,
     make_tool_completion_entry,
@@ -92,6 +91,7 @@ if TYPE_CHECKING:
     from fast_agent.session.session_manager import SessionManager
     from fast_agent.tools.tool_surface import ToolLister
     from fast_agent.types import PromptMessageExtended
+    from fast_agent.ui.prompt.classic_completer import AgentCompleter as AgentCompleter
 
 
 logger = get_logger(__name__)
@@ -229,7 +229,7 @@ def _catalog_command_description(command_name: str) -> str:
     return f"{spec.summary} ({', '.join(dict.fromkeys(examples))})"
 
 
-class AgentCompleter(Completer):
+class CompletionEngine:
     """Provide completion for agent names and common commands."""
 
     _MENTION_RE = re.compile(r"(?:^|\s)(\^[^\s]*)$")
@@ -332,7 +332,7 @@ class AgentCompleter(Completer):
                     rebuilt[k] = v
             self.commands = rebuilt
         self.agent_types = agent_types or {}
-        self._mention_cache: dict[tuple[Any, ...], AgentCompleter._CacheEntry] = {}
+        self._mention_cache: dict[tuple[Any, ...], CompletionEngine._CacheEntry] = {}
         self._mention_cache_ttl_seconds = 3.0
         self._completion_wait_timeout_seconds = 1.5
         self._plugin_completer_cache: dict[
@@ -1161,7 +1161,7 @@ class AgentCompleter(Completer):
         return Completion(
             join_commandline([completion.text]),
             start_position=completion.start_position,
-            display=completion.display,
+            display=completion.display_text,
             display_meta=completion.display_meta,
         )
 
@@ -1506,13 +1506,13 @@ class AgentCompleter(Completer):
     def _resource_capability_enabled(capabilities: object | None) -> bool:
         if capabilities is None:
             return False
-        return AgentCompleter._feature_enabled(getattr(capabilities, "resources", None))
+        return CompletionEngine._feature_enabled(getattr(capabilities, "resources", None))
 
     @staticmethod
     def _resource_server_status_enabled(status: object) -> bool:
         return getattr(
             status, "is_connected", None
-        ) is True and AgentCompleter._resource_capability_enabled(
+        ) is True and CompletionEngine._resource_capability_enabled(
             getattr(status, "server_capabilities", None)
         )
 
@@ -1523,7 +1523,7 @@ class AgentCompleter(Completer):
         names = {
             str(server_name)
             for server_name, status in status_map.items()
-            if AgentCompleter._resource_server_status_enabled(status)
+            if CompletionEngine._resource_server_status_enabled(status)
         }
         return sorted(names)
 
@@ -2260,7 +2260,7 @@ class AgentCompleter(Completer):
 
         handlers: dict[
             str,
-            Callable[[AgentCompleter._MentionContext], list[Completion]],
+            Callable[[CompletionEngine._MentionContext], list[Completion]],
         ] = {
             "resource": self._mention_resource_completions,
             "argument_name": self._mention_argument_name_completions,
@@ -2302,12 +2302,12 @@ class AgentCompleter(Completer):
     def _shell_command_completions(
         self,
         text: str,
-        complete_event,
         *,
+        text_inserted: bool,
         completion_requested: bool,
     ) -> list[Completion] | None:
         if text.lstrip().startswith("!"):
-            if complete_event and complete_event.text_inserted:
+            if text_inserted:
                 return []
             # Text after "!" with leading/trailing whitespace stripped
             shell_text = text.lstrip()[1:].lstrip()
@@ -2329,6 +2329,9 @@ class AgentCompleter(Completer):
 
     def _events_capable_servers(self, aggregator: _EventsCompleterAggregator) -> list[str]:
         return sorted(dict.fromkeys(aggregator.events_capable_servers()))
+
+    def _invalidate_prompt(self) -> None:
+        """Allow the classic host to redraw when descriptors become available."""
 
     def _schedule_event_descriptor_fetch(
         self,
@@ -2353,9 +2356,7 @@ class AgentCompleter(Completer):
                 return
             finally:
                 self._event_descriptor_fetches.discard(fetch_key)
-            app = get_app_or_none()
-            if app is not None:
-                app.invalidate()
+            self._invalidate_prompt()
 
         try:
             running = asyncio.get_running_loop()
@@ -2962,15 +2963,14 @@ class AgentCompleter(Completer):
             if starts_with_casefold(agent, agent_name)
         ]
 
-    def get_completions(self, document, complete_event):
-        """Synchronous completions method - this is what prompt_toolkit expects by default"""
-        text = document.text_before_cursor
+    def complete(
+        self, text: str, *, completion_requested: bool, text_inserted: bool
+    ) -> Iterator[Completion]:
+        """Yield edits for text before the cursor in either prompt host."""
         text_lower = casefold_text(text)
-        completion_requested = bool(complete_event and complete_event.completion_requested)
-
         shell_completions = self._shell_command_completions(
             text,
-            complete_event,
+            text_inserted=text_inserted,
             completion_requested=completion_requested,
         )
         if shell_completions is not None:
@@ -3025,3 +3025,12 @@ class AgentCompleter(Completer):
         hash_completions = self._hash_agent_completions(text)
         if hash_completions is not None:
             yield from hash_completions
+
+
+def __getattr__(name: str):
+    # Preserve the classic import path without pulling its UI into Live.
+    if name == "AgentCompleter":
+        from fast_agent.ui.prompt.classic_completer import AgentCompleter
+
+        return AgentCompleter
+    raise AttributeError(name)

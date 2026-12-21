@@ -73,9 +73,14 @@ def test_scrollback_session_does_not_load_classic_prompt_ui() -> None:
         from fast_agent.config import Settings
         from fast_agent.ui.live import runner
         from fast_agent.ui.live.stream_session import StreamSession
+        from fast_agent.ui.prompt.completion_adapter import CompletionQuery
 
         async def exit_stream(self):
             assert "fast_agent.ui.enhanced_prompt" not in sys.modules
+            commands, _ = self._completion_adapter.query(CompletionQuery("/hel"))
+            assert any(c.text == "/help " and c.start == 0 and c.end == 4 for c in commands)
+            mentions, _ = self._completion_adapter.query(CompletionQuery("send @te"))
+            assert any(c.text == "test" and c.start == 6 and c.end == 8 for c in mentions)
             assert self.store.world.exec_cwd == os.getcwd()
             return "ctrl_d"
 
@@ -105,6 +110,7 @@ def test_scrollback_session_does_not_load_classic_prompt_ui() -> None:
 
         assert "fast_agent.ui.interactive_prompt" not in sys.modules
         assert "fast_agent.ui.prompt.input" not in sys.modules
+        assert "prompt_toolkit" not in sys.modules
         assert "fast_agent.ui.enhanced_prompt" not in sys.modules
         assert "Ctrl+D received; exiting fast-agent session." in tty.getvalue()
         assert "fast-agent --resume test-session" in tty.getvalue()
