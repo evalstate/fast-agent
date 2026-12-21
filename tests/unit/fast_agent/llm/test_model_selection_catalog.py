@@ -583,7 +583,8 @@ def test_catalog_entries_resolve_to_known_models() -> None:
 def test_current_sonnet_picker_defaults_and_limits() -> None:
     assert "claude-sonnet-5-6" in ModelSelectionCatalog.list_current_models(Provider.ANTHROPIC)
     copilot = ModelSelectionCatalog.list_current_models(Provider.COPILOT)
-    assert "copilot.claude-sonnet-5.6" in copilot
+    assert "copilot.claude-sonnet-5.5" in copilot
+    assert "copilot.claude-sonnet-5.6" not in copilot
     for model in ("claude-sonnet-5-6", "copilot.claude-sonnet-5.6"):
         params = ModelDatabase.get_model_params(model)
         assert params is not None

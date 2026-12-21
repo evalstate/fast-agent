@@ -126,8 +126,9 @@ not canonical and has no alias; use `copilot.claude-opus-5`.
 | `copilot.gemini-4-carbon` | Chat Completions (SSE) |
 | `copilot.gemini-4-hydrogen` | Chat Completions (SSE) |
 
-Sonnet 5.6 is listed in the Copilot gateway's model catalog. Availability may
-vary by account. Opus 5.6 is not currently supported by the fast-agent Copilot route.
+The Copilot picker shows Sonnet 5.5. To use Sonnet 5.6, specify `copilot.sonnet`
+or `copilot.sonnet56` directly. Availability varies by account. Opus 5.6 is not
+currently supported by the fast-agent Copilot route.
 
 Provider identity stays Copilot regardless of wire API; Anthropic/OpenAI API
 keys are not used for these models. The status bar prefixes Copilot model labels
