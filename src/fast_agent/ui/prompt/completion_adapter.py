@@ -1,4 +1,4 @@
-"""Toolkit-neutral async completion adapter wrapping ``AgentCompleter``.
+"""Toolkit-neutral async completion adapter wrapping ``CompletionEngine``.
 
 Used identically by ``StreamSession`` (inline ANSI stream mode) and ``LiveComposer``
 (Textual ``WorkbenchApp`` screen mode) with zero duplicated command/flag tables and
@@ -25,7 +25,7 @@ from fast_agent.commands.command_catalog import (
 from fast_agent.integrations.hc_children import hc_terminal_id
 from fast_agent.mcp.connect_targets import mcp_connect_flag_descriptions
 from fast_agent.ui.prompt.attachment_tokens import encode_local_attachment_reference
-from fast_agent.ui.prompt.completer import AgentCompleter
+from fast_agent.ui.prompt.completer import CompletionEngine
 from fast_agent.ui.prompt.herdr_completion import (
     HerdrCompletionIndex,
     HerdrReference,
@@ -102,21 +102,6 @@ class CompletionCandidate:
     def is_reference(self) -> bool:
         """Inline references accept the whole highlighted value, never a shared prefix."""
         return bool(self.model_spec or self.herdr_address)
-
-
-@dataclass(frozen=True, slots=True)
-class _ShimDocument:
-    text_before_cursor: str
-
-    @property
-    def text(self) -> str:
-        return self.text_before_cursor
-
-
-@dataclass(frozen=True, slots=True)
-class _ShimCompleteEvent:
-    completion_requested: bool = False
-    text_inserted: bool = True
 
 
 def _longest_common_prefix(items: Sequence[str]) -> str:
@@ -386,7 +371,7 @@ def _extract_active_token(line_before: str) -> tuple[int, str]:
 
 
 class CompletionAdapter:
-    """Unified thread-safe completion provider backed by ``AgentCompleter`` and ``PathIndex``."""
+    """Unified thread-safe completion provider backed by ``CompletionEngine`` and ``PathIndex``."""
 
     def __init__(
         self,
@@ -423,7 +408,7 @@ class CompletionAdapter:
         )
         self._custom_file_completer = file_completer
         self._path_index = path_index if path_index is not None else PathIndex(cwd or Path.cwd())
-        self._completer = AgentCompleter(
+        self._completer = CompletionEngine(
             agents=list(agents),
             current_agent=current_agent,
             agent_provider=agent_provider,
@@ -437,7 +422,7 @@ class CompletionAdapter:
         )
 
     @property
-    def completer(self) -> AgentCompleter:
+    def completer(self) -> CompletionEngine:
         return self._completer
 
     @property
@@ -539,21 +524,6 @@ class CompletionAdapter:
                 if resolved is not None and resolved[0].completer is not None:
                     return True
         return False
-
-    @staticmethod
-    def _plain_text(val: Any) -> str:
-        if val is None:
-            return ""
-        if isinstance(val, str):
-            return val
-        if isinstance(val, list):
-            return "".join(
-                str(part[1]) for part in val if isinstance(part, tuple) and len(part) >= 2
-            )
-        plain = getattr(val, "value", None)
-        if isinstance(plain, str):
-            return plain
-        return str(val)
 
     @staticmethod
     def _classify_kind(
@@ -859,12 +829,9 @@ class CompletionAdapter:
                 ]
                 seen_texts = {c.text.strip() for c in cands}
                 if needle:
-                    local_doc = _ShimDocument(text_before_cursor=active_tok)
-                    local_ev = _ShimCompleteEvent(
-                        completion_requested=True,
-                        text_inserted=q.inserted,
-                    )
-                    for comp in self._completer.get_completions(local_doc, local_ev):  # type: ignore[arg-type]
+                    for comp in self._completer.complete(
+                        active_tok, completion_requested=True, text_inserted=q.inserted
+                    ):
                         ins = comp.text
                         if not ins:
                             continue
@@ -879,8 +846,7 @@ class CompletionAdapter:
                             CompletionCandidate(
                                 text=final_text,
                                 display=f"^file:{raw_rel}",
-                                meta=self._plain_text(comp.display_meta)
-                                or ("dir" if is_dir else ""),
+                                meta=comp.display_meta_text or ("dir" if is_dir else ""),
                                 start=rep_token_start,
                                 end=len(full_before),
                                 kind="file",
@@ -890,24 +856,25 @@ class CompletionAdapter:
                         )
                 return (cands, None)
 
-        doc = _ShimDocument(text_before_cursor=line_before)
-        ev = _ShimCompleteEvent(
-            completion_requested=bool(q.requested),
-            text_inserted=q.inserted,
-        )
-
         candidates: list[CompletionCandidate] = []
         hint_from_completer: str | None = None
 
-        raw_completions = list(self._completer.get_completions(doc, ev))  # type: ignore[arg-type]
+        raw_completions = list(
+            self._completer.complete(
+                line_before, completion_requested=q.requested, text_inserted=q.inserted
+            )
+        )
         if not raw_completions and tok_start > 0 and active_tok.startswith(("@", "^")):
-            tok_doc = _ShimDocument(text_before_cursor=active_tok)
-            raw_completions = list(self._completer.get_completions(tok_doc, ev))  # type: ignore[arg-type]
+            raw_completions = list(
+                self._completer.complete(
+                    active_tok, completion_requested=q.requested, text_inserted=q.inserted
+                )
+            )
 
         for comp in raw_completions:
             ins = comp.text
-            disp = self._plain_text(comp.display) or ins
-            meta = self._plain_text(comp.display_meta)
+            disp = comp.display_text or ins
+            meta = comp.display_meta_text
             if ins == "" and comp.start_position == 0:
                 if hint_from_completer is None:
                     hint_part = disp.strip()
