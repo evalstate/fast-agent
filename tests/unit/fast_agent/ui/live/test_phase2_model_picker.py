@@ -10,14 +10,18 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from rich.cells import cell_len
 
+from fast_agent.llm import model_overlays
+from fast_agent.llm.model_overlays import load_model_overlay_registry
 from fast_agent.llm.model_selection import CatalogModelEntry
 from fast_agent.llm.provider_types import Provider
 from fast_agent.ui.live.model_picker_sheet import (
     LlamaCppProbeResult,
     ModelPickerOutcome,
     ModelPickerSheet,
+    persist_llamacpp_overlay,
     run_live_model_selection,
 )
 from fast_agent.ui.live.sheet_host import (
@@ -420,6 +424,107 @@ def test_inline_custom_model_sub_mode() -> None:
     assert done_step.done is True
     assert isinstance(done_step.result, ModelPickerOutcome)
     assert done_step.result.resolved_model == "generic.llama3.2"
+
+
+@pytest.mark.asyncio
+async def test_llamacpp_picker_persists_a_distinct_alias_for_a_session_only_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAST_AGENT_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(model_overlays, "_EPHEMERAL_MODEL_OVERLAYS", {})
+    model = LocalLlamaCppModel(
+        model_id="vision", spec="openresponses.vision", server_url="http://example.test"
+    )
+    temporary = model_overlays.LoadedModelOverlay(
+        model_overlays.ModelOverlayManifest(
+            name="llamacpp-vision",
+            provider=Provider.OPENRESPONSES,
+            model=model.model_id,
+            connection=model_overlays.ModelOverlayConnection(base_url="http://example.test/v1"),
+        ),
+        Path("<local>"),
+    )
+    model_overlays.register_ephemeral_model_overlay(temporary)
+    name = await persist_llamacpp_overlay(model, start_path=tmp_path)
+    assert name != temporary.name
+    assert await persist_llamacpp_overlay(model, start_path=tmp_path) == name
+
+    model_overlays.clear_ephemeral_model_overlays()
+    saved = load_model_overlay_registry(start_path=tmp_path).by_name()[name]
+    assert saved.manifest_path.is_file()
+    assert saved.model_name == model.model_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["llamacpp-vision", "my-vision"])
+async def test_llamacpp_picker_reuses_saved_overlay_without_rewriting_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    monkeypatch.setenv("FAST_AGENT_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "model-overlays" / f"{name}.yaml"
+    path.parent.mkdir()
+    original = f"""# Keep this local configuration.
+name: {name}
+provider: openresponses
+model: vision
+connection:
+  base_url: http://example.test/v1/
+  auth: env
+  api_key_env: MY_VISION_TOKEN
+  default_headers:
+    X-Deployment: private
+  max_prompt_images: null
+defaults:
+  temperature: 0.4
+metadata:
+  context_window: 8192
+picker:
+  label: Custom vision
+"""
+    path.write_text(original, encoding="utf-8")
+    model = LocalLlamaCppModel(
+        model_id="vision",
+        spec="openresponses.vision",
+        server_url="http://example.test",
+        runtime_context_window=16384,
+    )
+    assert await persist_llamacpp_overlay(model, start_path=tmp_path) == name
+    assert path.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [3, "auto", None, "omitted"])
+async def test_llamacpp_picker_reimport_preserves_prompt_image_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: int | str | None
+) -> None:
+    monkeypatch.setenv("FAST_AGENT_HOME", str(tmp_path))
+    model = LocalLlamaCppModel(
+        model_id="vision", spec="openresponses.vision", server_url="http://example.test"
+    )
+    name = await persist_llamacpp_overlay(model, start_path=tmp_path)
+    path = load_model_overlay_registry(start_path=tmp_path).by_name()[name].manifest_path
+    manifest = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert "max_prompt_images" not in manifest["connection"]
+    if limit != "omitted":
+        manifest["connection"]["max_prompt_images"] = limit
+        path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+
+    assert await persist_llamacpp_overlay(model, start_path=tmp_path) == name
+    saved = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert saved["connection"].get("max_prompt_images", "omitted") == limit
+
+    if limit == 3:
+        other = LocalLlamaCppModel(
+            model_id="other/vision", spec="openresponses.other/vision", server_url=model.server_url
+        )
+        other_name = await persist_llamacpp_overlay(other, start_path=tmp_path)
+        assert other_name != name
+        registry = load_model_overlay_registry(start_path=tmp_path)
+        other_path = registry.by_name()[other_name].manifest_path
+        other_saved = yaml.safe_load(other_path.read_text(encoding="utf-8"))
+        assert "max_prompt_images" not in other_saved["connection"]
 
 
 def test_inline_llamacpp_discovery_sub_mode_resolves_real_overlay(

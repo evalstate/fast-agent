@@ -179,12 +179,12 @@ def user_step(message: PromptMessageExtended | str) -> dict[str, Any]:
     return step
 
 
-def action_result(result: CallToolResult, *, include_tool_errors: bool = False) -> dict[str, Any]:
+def action_result(result: CallToolResult, *, exclude_tool_errors: bool = False) -> dict[str, Any]:
     """Map returned tool content, never a caught exception or the result envelope."""
     patch: dict[str, Any] = {"errored": bool(result.is_error)}
     if result.is_error:
         patch["error"] = {"code": "tool_error"}
-        if not include_tool_errors:
+        if exclude_tool_errors:
             if result.content or result.structured_content is not None:
                 patch["modified_fields"] = _omissions("output")
             return patch

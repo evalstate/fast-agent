@@ -846,13 +846,10 @@ def go(
             "Both files must be new and may contain sensitive prompts and tool data."
         ),
     ),
-    atif2_tool_errors: bool = typer.Option(
+    atif2_exclude_tool_errors: bool = typer.Option(
         False,
-        "--atif2-tool-errors",
-        help=(
-            "Include failed tools' returned output in both --atif2 files. "
-            "May contain sensitive exception text."
-        ),
+        "--atif2-exclude-tool-errors",
+        help="Omit failed tools' returned output from both --atif2 files. Keep error codes.",
     ),
     trajectory_format: str = typer.Option(
         "atif",
@@ -1008,8 +1005,10 @@ def go(
     )
     effective_home = resolved_home
 
-    if atif2_tool_errors and atif2_output is None:
-        raise typer.BadParameter("Requires --atif2-output.", param_hint="--atif2-tool-errors")
+    if atif2_exclude_tool_errors and atif2_output is None:
+        raise typer.BadParameter(
+            "Requires --atif2-output.", param_hint="--atif2-exclude-tool-errors"
+        )
     if atif2_output is not None:
         from fast_agent.cli.runtime.output_paths import preflight_atif2
 
@@ -1154,7 +1153,7 @@ def go(
         result_file=results,
         trajectory_output=trajectory_output,
         atif2_output=atif2_output,
-        atif2_tool_errors=atif2_tool_errors,
+        atif2_exclude_tool_errors=atif2_exclude_tool_errors,
         trajectory_format="atif",
         resume=resume,
         npx=npx,

@@ -390,6 +390,11 @@ class Settings(BaseSettings):
     _plugin_tools: tuple[PluginToolSpec, ...] = PrivateAttr(default=())
 
     def __init__(self, **values: Any) -> None:
+        # BaseSettings expands nested models to all defaults before merging env
+        # values. Keep a policy-only section equivalent to its YAML form.
+        generic = values.get("generic")
+        if isinstance(generic, GenericSettings) and generic.image_policy_only:
+            values["generic"] = generic.model_dump(exclude_unset=True)
         raw_mcp = values.get("mcp")
         source_declarations = (
             dict(raw_mcp.server_declarations) if isinstance(raw_mcp, MCPSettings) else None

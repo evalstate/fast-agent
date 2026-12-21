@@ -1364,7 +1364,9 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             if previous.images - previous.omitted != report.images:
                 return  # Cannot correlate slots across this retry.
             report = combine_image_fits(previous, report)
+        count_limit = {"max_images": report.max_images} if report.max_images is not None else {}
         summary = {
+            **count_limit,
             "before": report.images,
             "after": report.images - report.omitted,
             "omitted": report.omitted,
@@ -1395,6 +1397,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             fit_bytes_after=report.request_bytes_after or None,
             over_budget=report.over_budget,
             decisions=report.decisions,
+            **count_limit,
         )
 
     def _record_provider_retry(self, error: BaseException | None = None) -> None:

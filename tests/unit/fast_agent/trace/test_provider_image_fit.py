@@ -76,14 +76,20 @@ async def _run(
     *,
     max_request_bytes: int | None = None,
     reject_above_bytes: int | None = None,
+    dedicated_image_limit: int | None = None,
     empty_stream: bool = False,
     prompt: str = "Compare.",
 ) -> tuple[list[bytes], list[dict[str, Any]], list[Step]]:
+    base_url = (
+        "https://dedicated.example.invalid/v1"
+        if dedicated_image_limit is not None
+        else HUGGINGFACE_BASE_URL
+    )
     llm = HuggingFaceLLM(
         context=Context(
             config=Settings(
                 hf=HuggingFaceSettings(
-                    base_url=HUGGINGFACE_BASE_URL,
+                    base_url=base_url,
                     image_max_dimension=64,
                     image_reencode_min_bytes=None,
                     max_request_bytes=max_request_bytes,
@@ -97,9 +103,14 @@ async def _run(
 
     def respond(request: httpx2.Request) -> httpx2.Response:
         assert request.method == "POST"
-        assert str(request.url) == f"{HUGGINGFACE_BASE_URL}/chat/completions"
+        assert str(request.url) == f"{base_url}/chat/completions"
         sent.append(request.content)
         assert json.loads(request.content)["stream"] is (not empty_stream or len(sent) == 1)
+        if dedicated_image_limit is not None:
+            count = sum(part["type"] == "image_url" for part in _parts(request.content))
+            if count > dedicated_image_limit:
+                message = f"At most {dedicated_image_limit} image(s) may be provided in one prompt."
+                return httpx2.Response(400, json={"error": {"message": message, "param": "image"}})
         if reject_above_bytes is not None and len(request.content) > reject_above_bytes:
             return httpx2.Response(413, json={"error": {"message": "Request body too large"}})
         common = {
@@ -147,13 +158,13 @@ async def _run(
         sse = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
         return httpx2.Response(200, headers={"content-type": "text/event-stream"}, text=sse)
 
-    # A fresh client for each provider attempt, with the real router URL and no network.
+    # Exercise the SDK with the configured endpoint but no network.
     monkeypatch.setattr(
         llm,
         "_openai_client",
         lambda: AsyncOpenAI(
             api_key="offline-test",
-            base_url=HUGGINGFACE_BASE_URL,
+            base_url=base_url,
             http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
             max_retries=0,
         ),
@@ -300,6 +311,43 @@ async def test_provider_budget_trace_matches_omitted_resized_and_kept_images(
         wire=wire,
         actions=["omitted", "resized", "unchanged", "unchanged"],
     )
+
+
+async def test_dedicated_hf_http_400_trace_matches_count_limited_resend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dropped, kept = _png((8, 8)), _png((96, 48))
+    sent, notes, steps = await _run(
+        tmp_path / "count.atif.jsonl",
+        monkeypatch,
+        [_image(dropped), _image(kept)],
+        dedicated_image_limit=1,
+    )
+
+    first_body, retry_body = sent
+    first_text, *first_wire = _parts(first_body)
+    retry_text, *retry_wire = _parts(retry_body)
+    assert first_text == retry_text == {"type": "text", "text": "Compare."}
+    assert [_decode_image(p["image_url"]["url"])[1] for p in first_wire] == [dropped, kept]
+    assert "Image 1 omitted" in retry_wire[0]["text"]
+
+    user, failed, succeeded = steps
+    _assert_original_images(user, [dropped, kept])
+    assert failed.error and succeeded.error is None
+    [retry] = notes
+    _assert_trace_matches_wire(
+        retry,
+        succeeded,
+        attempt=2,
+        trigger="http_400_image_count",
+        sources=[dropped, kept],
+        wire=retry_wire,
+        actions=["omitted", "unchanged"],
+    )
+    assert retry["decisions"][0]["reason"] == "image_count"
+    assert succeeded.extensions
+    summary = succeeded.extensions[_NAMESPACE]["input_images"]
+    assert summary["max_images"] == retry["max_images"] == retry["wire_images"] == 1
 
 
 async def test_provider_http_413_trace_matches_smaller_resend(

@@ -114,7 +114,8 @@ def test_ordered_content_scoped_actions_and_out_of_order_receipts() -> None:
             content=[TextContent(text="Exception: CANARY")],
             structured_content={"error": "CANARY"},
             is_error=True,
-        )
+        ),
+        exclude_tool_errors=True,
     )
     assert "CANARY" not in json.dumps([user, step, success, failure])
     session = _fold(

@@ -168,32 +168,24 @@ def _persist_llamacpp_overlay_sync(
     base_url = endpoints.request_base_url
 
     registry = load_model_overlay_registry(start_path=start_path)
-    existing_names: set[str] = set()
-    overlay_name: str | None = None
-    replace_existing = False
     for existing in registry.overlays:
-        existing_names.add(existing.name)
         if (
-            existing.provider == Provider.OPENRESPONSES
+            not is_ephemeral_model_overlay(existing.name)
+            and existing.provider == Provider.OPENRESPONSES
             and existing.model_name == model.model_id
             and (existing.manifest.connection.base_url or "").rstrip("/") == base_url.rstrip("/")
         ):
-            overlay_name = existing.name
-            replace_existing = True
-            break
+            # Selecting a model is not a refresh. Keep auth, defaults, and user edits intact.
+            return existing.name
 
-    if overlay_name is None:
-        base_name = default_overlay_name_for_model(model.model_id)
-        overlay_name = uniquify_overlay_name(base_name, existing_names=existing_names)
-
+    overlay_name = uniquify_overlay_name(
+        default_overlay_name_for_model(model.model_id), existing_names=set(registry.by_name())
+    )
     manifest = ModelOverlayManifest(
         name=overlay_name,
         provider=Provider.OPENRESPONSES,
         model=model.model_id,
-        connection=ModelOverlayConnection(
-            base_url=base_url,
-            auth="none",
-        ),
+        connection=ModelOverlayConnection(base_url=base_url, auth="none"),
         metadata=ModelOverlayMetadata(
             context_window=model.effective_context_window,
         ),
@@ -203,11 +195,7 @@ def _persist_llamacpp_overlay_sync(
             current=True,
         ),
     )
-    write_model_overlay_manifest(
-        manifest,
-        start_path=start_path,
-        replace=replace_existing,
-    )
+    write_model_overlay_manifest(manifest, start_path=start_path)
     return overlay_name
 
 

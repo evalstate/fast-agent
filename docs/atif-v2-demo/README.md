@@ -158,8 +158,9 @@ it does not supply a download location.
 If the recorder withholds content, check `modified_fields` on the owning
 step or action. For example, a returned tool error can have
 `modified_fields.output` even though the agent received the error text.
-The [tool error policy](https://fast-agent.ai/guides/atif/#diagnose-a-failed-tool) controls that
-omission. The v1.8 exporter can include error text present in the saved
+The recorder includes returned errors by default. Use
+[`--atif2-exclude-tool-errors`](https://fast-agent.ai/guides/atif/#diagnose-a-failed-tool)
+to omit them. The v1.8 exporter can include error text present in the saved
 result. Before sharing, review each file independently: a model input
 limit does not redact the original receipt.
 

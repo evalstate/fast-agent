@@ -350,7 +350,10 @@ limit to the server unless you set `max_tokens`.
 
 The model supports up to 1,048,576 tokens, but a deployment may serve less.
 Use `--model-url` for discovery or set `context_window` to the deployed
-limit. Check the server's image and video limits separately.
+limit. The context window doesn't specify a limit on images per prompt.
+For a known limit, set `hf.max_prompt_images` alongside the matching
+`hf.base_url` (for example, `4` or `HF__MAX_PROMPT_IMAGES=4`). The default
+for dedicated endpoints is [adaptive image count fitting](additional.md#images-per-prompt).
 
 ## Muse Glimmer via Together
 
@@ -624,8 +627,9 @@ it builds each request; the conversation history is never changed:
    when the text alone exceeds that target. See the
    [ATIF retry example](https://huggingface.co/buckets/evalstate/atif-v2-demo#retry-after-http-413).
 
-This applies to the Hugging Face router only; requests to a custom `hf.base_url`
-endpoint are sent unchanged. You can also set `HF_MAX_REQUEST_BYTES` in the environment
+These byte and resizing limits apply to the Hugging Face router only.
+Dedicated endpoints use a separate [image count limit](additional.md#images-per-prompt).
+You can also set `HF_MAX_REQUEST_BYTES` in the environment
 (an integer byte limit, or `none`/`0` to disable) when `hf.max_request_bytes` is not
 explicitly configured.
 

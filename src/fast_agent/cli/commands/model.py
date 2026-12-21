@@ -44,6 +44,7 @@ from fast_agent.llm.model_overlays import (
     build_model_overlay_manifest_from_database,
     load_model_overlay_registry,
     load_model_overlay_secret_entries,
+    model_overlay_manifest_payload,
     serialize_model_overlay_manifest,
     write_model_overlay_manifest,
 )
@@ -1293,6 +1294,10 @@ async def _run_llamacpp_import(
         include_sampling_defaults=include_sampling_defaults,
     )
     manifest.connection.default_headers = dict(persisted_auth.default_headers)
+    if reused_overlay is not None:
+        previous = reused_overlay.manifest.connection
+        if "max_prompt_images" in previous.model_fields_set:
+            manifest.connection.max_prompt_images = previous.max_prompt_images
     overlay_yaml = serialize_model_overlay_manifest(manifest)
     output_path = None
     if not dry_run:
@@ -1308,7 +1313,7 @@ async def _run_llamacpp_import(
         discovered_model=discovered_model,
         action=selection.action,
         overlay_name=overlay_name,
-        manifest_payload=manifest.model_dump(mode="json", exclude_none=True),
+        manifest_payload=model_overlay_manifest_payload(manifest),
         overlay_yaml=overlay_yaml,
         output_path=output_path,
     )

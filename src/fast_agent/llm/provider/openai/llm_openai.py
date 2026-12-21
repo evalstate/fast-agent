@@ -65,7 +65,12 @@ from fast_agent.llm.provider.openai.schema_sanitizer import (
 )
 from fast_agent.llm.provider.openai.structured_output import OpenAIStructuredOutputMixin
 from fast_agent.llm.provider.openai.tool_notifications import OpenAIToolNotificationMixin
+from fast_agent.llm.provider.prompt_image_limits import (
+    count_budget,
+    rejected_image_limit,
+)
 from fast_agent.llm.provider.reasoning_config import reasoning_setting_from_config
+from fast_agent.llm.provider.request_images import ChatRequestImageFitter, image_slots
 from fast_agent.llm.provider.streaming_timeouts import (
     apply_extended_stream_idle_timeout,
     await_stream_start,
@@ -209,6 +214,8 @@ class _OpenAICompletionRequest:
     model_name: str
     messages: list[ChatCompletionMessageParam]
     arguments: dict[str, Any]
+    auto_image_model: str | None = None
+    learned_image_limit: int | None = None
 
 
 @dataclass(slots=True)
@@ -523,6 +530,9 @@ class OpenAILLM(
         client: AsyncOpenAI,
         message: ChatCompletionMessageParam,
     ) -> ChatCompletionMessageParam:
+        # Metadata may supply SDK message objects rather than JSON dictionaries.
+        if not isinstance(message, dict):
+            return message
         content = message.get("content")
         if not isinstance(content, list):
             return message
@@ -1510,6 +1520,76 @@ class OpenAILLM(
             )
             yield chunk
 
+    def _uses_prompt_image_limits(self) -> bool:
+        return False
+
+    def _prepare_chat_image_limit(self, request: _OpenAICompletionRequest) -> None:
+        resolved = self._prompt_image_limits.for_request(self, request.arguments, key="messages")
+        if resolved is None:
+            return
+        model, policy = resolved
+        if policy.adaptive:
+            request.auto_image_model = model
+        if policy.limit is not None:
+            self._fit_chat_image_count(request, policy.limit, trigger="budget")
+
+    def _fit_chat_image_count(
+        self, request: _OpenAICompletionRequest, limit: int, *, trigger: str
+    ) -> None:
+        # Always refit the full normalized messages, not a previous count
+        # window: a lower limit must retain the original ordinals and trace.
+        fitted, report = ChatRequestImageFitter().fit(
+            {"messages": request.messages}, count_budget(limit), update_watermark=False
+        )
+        request.arguments.update(fitted)
+        self._record_image_fit(report, wire_format="chat_completions", trigger=trigger)
+
+    async def _start_chat_completion(
+        self,
+        client: AsyncOpenAI,
+        request: _OpenAICompletionRequest,
+        capture_filename: Path | None,
+        *,
+        stream: bool,
+        timeout: float | None,
+    ) -> Any:
+        from openai import BadRequestError
+
+        async def send() -> Any:
+            arguments = request.arguments
+            if not stream:
+                arguments = self._prepare_non_streaming_request(arguments)
+            if request.learned_image_limit is not None:
+                _save_stream_request(capture_filename, arguments)
+            return await await_stream_start(
+                client.chat.completions.create(**arguments, timeout=_openai_streaming_timeout()),
+                timeout_seconds=timeout,
+                timeout_message=(
+                    f"OpenAI stream did not start within {timeout} seconds."
+                    if stream
+                    else f"OpenAI non-streaming fallback did not complete within {timeout} seconds."
+                ),
+            )
+
+        # Catch only request creation. Never replay a stream after output, or
+        # grant a second count retry to an empty stream's non-streaming fallback.
+        try:
+            return await send()
+        except BadRequestError as error:
+            if request.auto_image_model is None or request.learned_image_limit is not None:
+                raise
+            sent = len(image_slots(request.arguments["messages"], "chat_completions"))
+            limit = rejected_image_limit(error, sent=sent)
+            if limit is None:
+                raise
+            self._record_provider_retry(error)
+            self._fit_chat_image_count(request, limit, trigger="http_400_image_count")
+            self.logger.warning(
+                f"Provider rejected {sent} prompt images; retrying with a limit of {limit}."
+            )
+            request.learned_image_limit = limit
+        return await send()
+
     async def _create_openai_streaming_response(
         self,
         client: AsyncOpenAI,
@@ -1522,12 +1602,8 @@ class OpenAILLM(
         start_timeout = self._stream_start_timeout(request.params)
         streamed = True
         try:
-            stream = await await_stream_start(
-                client.chat.completions.create(
-                    **request.arguments, timeout=_openai_streaming_timeout()
-                ),
-                timeout_seconds=start_timeout,
-                timeout_message=f"OpenAI stream did not start within {start_timeout} seconds.",
+            stream = await self._start_chat_completion(
+                client, request, capture_filename, stream=True, timeout=start_timeout
             )
         except Exception as error:
             self._record_stream_outcome(
@@ -1572,15 +1648,8 @@ class OpenAILLM(
                     "error": str(exc),
                 },
             )
-            response = await await_stream_start(
-                client.chat.completions.create(
-                    **self._prepare_non_streaming_request(request.arguments),
-                    timeout=_openai_streaming_timeout(),
-                ),
-                timeout_seconds=timeout,
-                timeout_message=(
-                    f"OpenAI non-streaming fallback did not complete within {timeout} seconds."
-                ),
+            response = await self._start_chat_completion(
+                client, request, capture_filename, stream=False, timeout=timeout
             )
             self._track_openai_response_usage(
                 response,
@@ -1636,13 +1705,23 @@ class OpenAILLM(
                 messages=request.messages,
                 arguments=arguments,
             )
-            self.logger.debug(f"OpenAI completion requested for: {arguments}")
+            if self._uses_prompt_image_limits():
+                # Keep the complete normalized input for refits. Only the wire
+                # arguments change; the original request still owns history.
+                normalized_request.messages = arguments["messages"]
+                self._prepare_chat_image_limit(normalized_request)
+            self.logger.debug(f"OpenAI completion requested for: {normalized_request.arguments}")
             self._log_chat_progress(self.chat_turn(), model=request.model_name)
             capture_filename = _stream_capture_filename(self.chat_turn())
-            _save_stream_request(capture_filename, arguments)
-            return await self._create_openai_streaming_response(
+            _save_stream_request(capture_filename, normalized_request.arguments)
+            result = await self._create_openai_streaming_response(
                 client, normalized_request, capture_filename
             )
+            model = normalized_request.auto_image_model
+            limit = normalized_request.learned_image_limit
+            if model is not None and limit is not None:
+                self._prompt_image_limits.remember(self, model, limit)
+            return result
 
     def _resolve_usage_attribution(
         self,

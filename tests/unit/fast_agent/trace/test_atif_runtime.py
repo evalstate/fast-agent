@@ -55,9 +55,9 @@ async def test_separate_overlapping_routes_with_reused_action_ids(tmp_path: Path
         assert result["text"] == prompt["content"][0]["text"]
 
 
-@pytest.mark.parametrize("include_errors", [True, False])
+@pytest.mark.parametrize("exclude_errors", [True, False])
 async def test_failure_output_policy_for_native_and_nested_tools(
-    tmp_path: Path, include_errors: bool
+    tmp_path: Path, exclude_errors: bool
 ) -> None:
     output = tmp_path / "errors.atif.jsonl"
     failure = CallToolResult(
@@ -66,7 +66,7 @@ async def test_failure_output_policy_for_native_and_nested_tools(
         structured_content={"retry": True, "headers": {"Authorization": "PRIVATE_KEY"}},
         meta={"debug": "PRIVATE_META"},
     )
-    async with trace.capture_run(output, include_tool_errors=include_errors):
+    async with trace.capture_run(output, exclude_tool_errors=exclude_errors):
         with trace.invocation("agent", ["lookup"]):
             request, _ = _exchange(1)
             trace.model_returned(request)
@@ -81,7 +81,7 @@ async def test_failure_output_policy_for_native_and_nested_tools(
     for path in (journal_path(output), output):
         raw = path.read_text()
         assert "PRIVATE_" not in raw
-        assert ("retry the new dataset" in raw) is include_errors
+        assert ("retry the new dataset" in raw) is not exclude_errors
     [native] = _rows(output, "step")[1]["actions"]
     [inner] = [
         row["data"]
@@ -90,7 +90,7 @@ async def test_failure_output_policy_for_native_and_nested_tools(
     ]
     for action in (native, inner):
         assert action["errored"] and action["error"]["code"] == "tool_error"
-        if include_errors:
+        if not exclude_errors:
             text, data = action["output"]
             assert text["text"] == "Moved: retry the new dataset"
             assert data["data"] == {"retry": True, "headers": {"Authorization": "[redacted]"}}

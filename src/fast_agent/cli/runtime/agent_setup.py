@@ -877,7 +877,7 @@ async def _run_cli_flow(
                 request.atif2_output,
                 agent_name=request.target_agent_name or default_name,
                 session_id=request.atif_session_id,
-                include_tool_errors=request.atif2_tool_errors,
+                exclude_tool_errors=request.atif2_exclude_tool_errors,
                 parent=request.atif_parent,
             ) as capture,
             AsyncExitStack() as stack,

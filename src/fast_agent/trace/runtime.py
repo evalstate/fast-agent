@@ -97,14 +97,14 @@ class Capture:
         journal: Journal,
         session_id: str | None,
         *,
-        include_tool_errors: bool = False,
+        exclude_tool_errors: bool = False,
         parent: TraceContext | None = None,
     ) -> None:
         from fast_agent.session.trace_export_common import resolve_package_version
 
         self.agent_version = resolve_package_version()
         self.journal = journal
-        self.include_tool_errors = include_tool_errors
+        self.exclude_tool_errors = exclude_tool_errors
         self.session_id = session_id or uuid4().hex
         self.lock = threading.RLock()
         self.sealed = False
@@ -245,13 +245,13 @@ async def capture_run(
     *,
     agent_name: str = "fast-agent",
     session_id: str | None = None,
-    include_tool_errors: bool = False,
+    exclude_tool_errors: bool = False,
     parent: TraceContext | None = None,
 ) -> AsyncGenerator[Capture | None, None]:
     """Capture one run. None is a no-op and preserves an enclosing SDK capture.
 
-    include_tool_errors retains failed tools' returned output, which can contain
-    sensitive diagnostics. It never converts raised exceptions into receipts.
+    Failed tools' returned output can contain sensitive diagnostics. Set
+    exclude_tool_errors to omit it. Raised exceptions never become receipts.
     """
     if output is None:
         yield None
@@ -262,7 +262,7 @@ async def capture_run(
         journal = Journal(output)
         try:
             run = Capture(
-                journal, session_id, include_tool_errors=include_tool_errors, parent=parent
+                journal, session_id, exclude_tool_errors=exclude_tool_errors, parent=parent
             )
         except BaseException:
             journal.close()
@@ -678,7 +678,7 @@ def action(
             from fast_agent.trace.mapping import action_result
 
             received = True
-            fields = action_result(result, include_tool_errors=run.include_tool_errors)
+            fields = action_result(result, exclude_tool_errors=run.exclude_tool_errors)
             if native:
                 run.event(trajectory, action={"action_id": uid, "end_time": _now(), **fields})
             else:

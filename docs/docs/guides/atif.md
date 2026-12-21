@@ -45,9 +45,16 @@ journal exclusively and publishes the validated trajectory without overwriting
 an existing file.
 
 **Storage and privacy.** Both files may contain prompts, reasoning, tool
-arguments, results and inline media. The [privacy filter](privacy_filter.md)
+arguments, results (including [returned errors](#diagnose-a-failed-tool))
+and inline media. The [privacy filter](privacy_filter.md)
 for saved-session exports does not apply to live capture. Review the journal,
 the trajectory and any worker files separately before sharing them.
+
+**System prompts.** ATIF v2 defines an optional
+[`trajectory.agent.system_instructions`](https://github.com/harbor-framework/atif/blob/main/spec/v2.0/SPEC.md#agent-metadata)
+field. fast-agent's native v2 recorder does not populate it. To retain the
+initial system prompt for comparison, also [record v1.8](../ref/go_command.md#native-atif-v2-capture)
+and look for a step with `source: "system"` in that file.
 
 ## Example recordings
 
@@ -243,8 +250,9 @@ rather than the default directory.
 Automatic discovery does not apply to a remote, resumed, isolated or
 `--no-home` child. Use an explicit recording path for independent captures.
 Other programs do not inherit ATIF recording. The coordinator records its
-interactions with them, not their internal work. `--atif2-tool-errors` is
-local to each process.
+interactions with them, not their internal work. `--atif2-exclude-tool-errors`
+only affects the process that receives it. Workers record returned errors
+by default, even when the coordinator excludes them.
 
 ## Compare latency and elapsed time
 
@@ -309,15 +317,17 @@ size, not a provider usage report.
 | Local executor raised before returning | The native action has `end_time` and `error.code: tool_exception`, without a result or exception text. |
 | Wait cancelled or remote connection lost | An `action.interrupted` extension. The remote operation may still be running. |
 
-To include returned error content in both the journal and the trajectory:
+By default, the journal and trajectory include returned error output for
+both native and nested calls. It can contain credentials, paths and
+tracebacks. To omit this output while keeping the failure status and code:
 
 ```bash
-fast-agent go --atif2 debug.atif.jsonl --atif2-tool-errors
+fast-agent go --atif2 run.atif.jsonl --atif2-exclude-tool-errors
 ```
 
-This applies to native and nested calls in this process. Error output can
-contain credentials, paths and tracebacks. The option cannot recover an
-exception that produced no result.
+This option only affects the recorded result. The agent still receives
+the error and may quote it in a later message. An exception that produces
+no result has no output to record.
 
 For an older recording, match the session and the action's
 `extensions["ai.fast-agent"].provider_call_id` to the v1 observation's
@@ -337,7 +347,7 @@ identifies changes at three stages:
 | --- | --- |
 | `tool_result` | Text preview or file page, with byte counts. |
 | `capability` | Content removed because the model does not accept that input type. |
-| `provider` | Image fitting on instrumented routes. Match `response_id` to `step.metrics.response_id`. A retry after HTTP 413 has the same `request_id` but a new `response_id`. |
+| `provider` | Image fitting on instrumented routes. Match `response_id` to `step.metrics.response_id`. A retry after an image-count rejection (`http_400_image_count`) or oversized body (`http_413`) has the same `request_id` but a new `response_id`. |
 
 For `stage: tool_result`, match `call_id` to the action's
 `extensions["ai.fast-agent"].provider_call_id` within that batch.
@@ -352,6 +362,8 @@ counts retained images. `wire_images` can be smaller when a stateful WebSocket
 sends only the new suffix. `fit_bytes_before` and `fit_bytes_after` measure
 the portion being fitted, not necessarily the full HTTP body.
 `step.extensions["ai.fast-agent"].input_images` summarizes the attempt.
+For count-only fitting, both the provider event and this summary include
+`max_images`, the limit used on that attempt.
 
 Image fitting records use byte counts and SHA-256 digests rather than
 image bytes or signed URLs. A missing record does not establish
@@ -375,8 +387,8 @@ async with fast.run() as agent:
         await agent("Review the last test failure.")
 ```
 
-Set `include_tool_errors=True` on `capture_run` to include returned tool
-errors. The same file naming and privacy rules apply as for
+Set `exclude_tool_errors=True` on `capture_run` to omit returned tool
+error output. The same file naming and privacy rules apply as for
 [`fast-agent go --atif2`](../ref/go_command.md#native-atif-v2-capture).
 
 ## fast-agent extensions in ATIF v2

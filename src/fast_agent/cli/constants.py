@@ -145,7 +145,7 @@ GO_SPECIFIC_OPTIONS = {
     "--trajectory-output",
     "--atif2-output",
     "--atif2",
-    "--atif2-tool-errors",
+    "--atif2-exclude-tool-errors",
     "--trajectory-format",
     "--servers",
     "--auth",

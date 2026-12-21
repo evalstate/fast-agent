@@ -171,7 +171,7 @@ async def test_failed_spawn_still_has_a_child_without_exporting_the_exception(
     await parent.attach_llm(_offline)
     output = tmp_path / "failed.atif.jsonl"
     try:
-        async with capture_run(output):
+        async with capture_run(output, exclude_tool_errors=True):
             await parent.generate(
                 '***CALL_TOOL agent__worker {"message": "delegated"}',
                 RequestParams(tool_result_mode="passthrough"),

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+from mcp_types import CallToolResult, TextContent
 from typer.testing import CliRunner
 
 from fast_agent import trace
@@ -35,7 +36,7 @@ def _workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize(
     "options",
     [
-        ["--atif2-tool-errors"],
+        ["--atif2-exclude-tool-errors"],
         ["--atif2", "run.jsonl"],
         ["--atif2", "run.atif.jsonl", "--results", "run.atif-e.jsonl"],
         ["--atif2", "run.atif.jsonl", "--results", "run.atif.jsonl/out.json"],
@@ -89,25 +90,26 @@ def test_preflight_checks_aliases_and_existing_journal(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("exclude_errors", [False, True])
 async def test_live_has_one_journal_across_turns_and_normal_exit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exclude_errors: bool
 ) -> None:
     requests: list[AgentRunRequest] = []
     monkeypatch.setattr(go, "run_request", requests.append)
     output = tmp_path / "run.atif.jsonl"
     journal = tmp_path / "run.atif-e.jsonl"
+    policy = ["--atif2-exclude-tool-errors"] if exclude_errors else []
     result = CliRunner().invoke(
         app,
-        ["go", "--model", "passthrough", "--live", "--atif2", str(output), "--atif2-tool-errors"],
+        ["go", "--model", "passthrough", "--live", "--atif2", str(output), *policy],
     )
     assert result.exit_code == 0, result.output
     (request,) = requests
-    assert request.atif2_tool_errors
     for args in (("--atif2", str(output)), (f"--atif2-output={output}",)):
         resume = build_cli_resume_command(
             request,
             "real-session",
-            raw_argv=("fast-agent", "go", "--live", *args, "--atif2-tool-errors"),
+            raw_argv=("fast-agent", "go", "--live", *args, *policy),
         )
         assert resume is not None
         assert resume.argv[-4:] == ("go", "--live", "--resume", "real-session")
@@ -118,6 +120,10 @@ async def test_live_has_one_journal_across_turns_and_normal_exit(
             with trace.invocation("agent", [prompt]):
                 assert prompt in journal.read_text()
                 assert not output.exists()
+                with trace.action("lookup", "lookup") as receipt:
+                    receipt(
+                        CallToolResult(is_error=True, content=[TextContent(text="retry later")])
+                    )
         raise PromptExitError("done")
 
     with pytest.raises(PromptExitError):
@@ -132,6 +138,10 @@ async def test_live_has_one_journal_across_turns_and_normal_exit(
     assert len(trajectories) == 1
     assert trajectories[0]["session_id"] == "real-session"
     assert trajectories[0]["trajectory"]["status"] == "completed"
+    for path in (journal, output):
+        raw = path.read_text()
+        assert "tool_error" in raw
+        assert ("retry later" in raw) is not exclude_errors
     assert [r["step"]["content"][0]["text"] for r in records if r["type"] == "step"] == [
         "first turn",
         "next turn",

@@ -273,7 +273,7 @@ async def test_ptc_failure_reconciles_with_v1_without_replaying_the_tool(tmp_pat
     assert request.tool_calls
     request.tool_calls["outer"].params.arguments = {"code": "await lookup(dataset='old')"}
     try:
-        async with trace.capture_run(output, session_id="test", include_tool_errors=True):
+        async with trace.capture_run(output, session_id="test"):
             trace.model_returned(request)
             result = await agent.run_tools(request)
     finally:
@@ -296,7 +296,7 @@ async def test_ptc_failure_reconciles_with_v1_without_replaying_the_tool(tmp_pat
     assert "old moved; use new-name" in end["output"][0]["text"]
 
 
-async def test_local_error_result_is_received_without_exception_text(tmp_path: Path) -> None:
+async def test_local_error_result_includes_returned_diagnostic_by_default(tmp_path: Path) -> None:
     def local() -> str:
         raise ValueError("private detail")
 
@@ -312,7 +312,7 @@ async def test_local_error_result_is_received_without_exception_text(tmp_path: P
     assert receipt["action_id"] == dispatch["action_id"]
     assert receipt["errored"] and "end_time" in receipt
     assert not any(n["kind"] == "action.interrupted" for n in notes)
-    assert "private detail" not in journal_path(output).read_text()
+    assert "private detail" in receipt["output"][0]["text"]
 
 
 async def test_agent_tool_clone_links_to_the_one_executed_action(
