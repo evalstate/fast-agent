@@ -71,6 +71,8 @@ def _gemini_model(model_id: str) -> CopilotModelSpec:
 
 COPILOT_PICKER_MODELS: Final = (
     _messages_model("claude-fable-5.2", False),
+    _messages_model("claude-opus-5.6", False, threshold_compaction=False),
+    _messages_model("claude-sonnet-5.6", False, threshold_compaction=False),
     _messages_model("claude-opus-5.5", False),
     _messages_model("claude-sonnet-5.5", False),
     _messages_model("claude-haiku-5.5", True),
@@ -104,8 +106,6 @@ COPILOT_MODELS: Final[Mapping[str, CopilotModelSpec]] = MappingProxyType(
         spec.model_id: spec
         for spec in (
             *COPILOT_PICKER_MODELS,
-            # Sonnet 5.6 is available by slug only; threshold compaction is unverified.
-            _messages_model("claude-sonnet-5.6", False, threshold_compaction=False),
             # Existing configurations and saved sessions can still select these routes.
             _messages_model("claude-fable-5.1", False),
             _messages_model("claude-opus-4-8", True),

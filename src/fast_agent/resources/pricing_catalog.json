@@ -1,6 +1,6 @@
 {
   "schema": "fast-agent.pricing/v1",
-  "catalog_version": "2026-12-21.1",
+  "catalog_version": "2026-12-21.2",
   "currency": "USD",
   "unit": "usd_per_million_tokens",
   "rules": [
@@ -2852,14 +2852,16 @@
       "match": {
         "model": {
           "values": [
-            "claude-opus-5-6"
+            "claude-opus-5-6",
+            "claude-opus-5.6"
           ],
           "strip_prefixes": [
             "anthropic."
           ]
         },
         "providers": [
-          "anthropic"
+          "anthropic",
+          "copilot"
         ],
         "service_tiers": [
           "standard",

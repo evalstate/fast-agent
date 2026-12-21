@@ -54,6 +54,7 @@ def test_explicit_false_overrides_preset_ptc_default() -> None:
         ("sonnet", True),
         ("anthropic-vertex.opus56", True),
         ("anthropic-vertex.sonnet56", True),
+        ("copilot.opus56", True),
         ("copilot.sonnet56", True),
         ("opus56?ptc=off", False),
         ("sonnet56?ptc=off", False),

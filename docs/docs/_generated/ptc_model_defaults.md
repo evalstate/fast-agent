@@ -36,6 +36,7 @@ PTC defaults to **on** for these catalog model IDs, including aliases that resol
 
 Provider-specific defaults override the list above:
 
+- `copilot.claude-opus-5.6`: **on**
 - `copilot.claude-sonnet-5.6`: **on**
 - `openai.gpt-6.3-astra`: **off**
 

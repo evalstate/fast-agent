@@ -61,6 +61,7 @@ BUILTIN_MODEL_ALIASES: Final[dict[str, str]] = {
     "opus56": "claude-opus-5-6",
     "opus55": "claude-opus-5-5",
     "copilot.opus": "copilot.claude-opus-5.5",
+    "copilot.opus56": "copilot.claude-opus-5.6",
     "copilot.opus55": "copilot.claude-opus-5.5",
     "opus4": "claude-opus-4-8",
     "opus5": "claude-opus-5",
