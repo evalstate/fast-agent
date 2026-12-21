@@ -24,6 +24,7 @@ PTC defaults to **on** for these catalog model IDs, including aliases that resol
 - `gpt-6.3-astra`
 - `kimi-k3.1-pro`
 - `moonshotai/kimi-k3.1-pro`
+- `nvidia/nemotron-labs-cascade-3-30b-a3b`
 - `qwen/qwen3.8-2.4t-a95b`
 - `qwen/qwen4-35b-a3b`
 - `qwen/qwen4-35b-a3b-fp8`
