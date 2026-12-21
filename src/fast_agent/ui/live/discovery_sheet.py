@@ -21,6 +21,7 @@ import inspect
 import json
 import textwrap
 from dataclasses import dataclass, field
+from http.client import HTTPConnection
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit, urlunsplit
 
@@ -34,7 +35,6 @@ from fast_agent.commands.renderers.discover_markdown import (
     party_words,
     provenance_words,
     resource_endpoint_url,
-    resource_host,
     safe_command_url,
     section_for_kind,
     url_host,
@@ -52,8 +52,7 @@ from fast_agent.mcp.oauth_callback_parse import (
     parse_safe_http_url,
 )
 from fast_agent.net import normalize_http_origin
-from fast_agent.ui.live.clipboard import copy_text_with_fallback_file
-from fast_agent.ui.live.host_services import open_external_url
+from fast_agent.ui.live.clipboard import copy_text_pure, copy_text_with_fallback_file
 from fast_agent.ui.live.markdown import _wrap_cell_text
 from fast_agent.ui.live.sheet_host import (
     FilterListNav,
@@ -72,6 +71,7 @@ from fast_agent.ui.live.sheet_host import (
     compact_viewport,
     detail_scroll_delta,
     step_tab_index,
+    terminal_url_link,
 )
 from fast_agent.ui.live.styles import (
     make_link_style,
@@ -99,6 +99,7 @@ if TYPE_CHECKING:
         ResourceKind,
         SiteStreamEvent,
     )
+    from fast_agent.mcp.oauth_callback_parse import SafeHttpUrlInfo
     from fast_agent.ui.live.styles import GlyphSet
 
 type LiveSearchMode = Literal["same-site", "explicit", "off"]
@@ -161,7 +162,8 @@ class DiscoveryConnectReporter:
 
     on_status: Callable[[str], None]
     on_oauth_url: Callable[[str], None]
-    on_callback_wait: Callable[[str | None, str], None]
+    on_callback_wait: Callable[[str | None], None]
+    on_oauth_status: Callable[[Literal["callback_received", "wait_end", "oauth_error"]], None]
 
 
 @dataclass(slots=True)
@@ -169,8 +171,10 @@ class _PendingConnect:
     resource_id: str
     name: str
     status: str = ""
-    auth_url: str | None = None
+    oauth_started: bool = False
+    auth_link: SafeHttpUrlInfo | None = None
     callback_uri: str | None = None
+    delivering_callback: bool = False
     task: asyncio.Task[None] | None = None
 
 
@@ -380,6 +384,35 @@ def _registry_target_from_resource(
     )
 
 
+def _resource_link(resource: DiscoveredResource) -> SafeHttpUrlInfo | None:
+    if resource.kind == "registry":
+        return parse_safe_http_url(resource.resolved_registry_search_url)
+    return parse_safe_http_url(resource_endpoint_url(resource) or resource.artifact.url)
+
+
+def _loopback_callback_uri(url: str | None) -> str | None:
+    safe = parse_safe_http_url(url)
+    if safe is None or safe.scheme != "http" or safe.host not in {"localhost", "127.0.0.1", "::1"}:
+        return None
+    parsed = urlsplit(safe.url)
+    if parsed.port is None or parsed.query or parsed.fragment:
+        return None
+    return safe.url
+
+
+def _deliver_loopback_callback(uri: str, query: str) -> bool:
+    # Contact the known listener directly: don't proxy or follow redirects carrying the code.
+    parsed = urlsplit(uri)
+    connection = HTTPConnection(parsed.netloc, timeout=5.0)
+    try:
+        connection.request("GET", urlunsplit(("", "", parsed.path or "/", query, "")))
+        with connection.getresponse() as response:
+            response.read(4096)
+            return 200 <= response.status < 300
+    finally:
+        connection.close()
+
+
 def _wrap_lines(text: str, *, width: int = 66, slot: str = "text") -> list[Text]:
     cleaned = sanitize_display_text(text, preserve_newlines=True).strip()
     style = resolve_style(slot)
@@ -394,10 +427,11 @@ def _wrap_lines(text: str, *, width: int = 66, slot: str = "text") -> list[Text]
     return out
 
 
-def _kv(key: str, value: str, *, slot: str = "text") -> Text:
+def _kv(key: str, value: str, *, slot: str = "text", link: SafeHttpUrlInfo | None = None) -> Text:
     row = Text()
     row.append(f"{key:<11} ", style=resolve_style("muted"))
-    row.append(sanitize_display_text(value, preserve_newlines=False), style=resolve_style(slot))
+    style = make_link_style(link.url) if link is not None else resolve_style(slot)
+    row.append(sanitize_display_text(value, preserve_newlines=False), style=style)
     return row
 
 
@@ -449,7 +483,7 @@ class DiscoverySheet(FilterListNavMixin):
         install_target_display: str = "",
         disclosed_origins: set[str] | None = None,
         copy_fn: Callable[[str, str], tuple[bool, str]] | None = None,
-        open_url_fn: Callable[[str], bool] | None = None,
+        copy_link_fn: Callable[[str], bool] | None = None,
         is_turn_active: Callable[[], bool] | None = None,
         debounce_s: float = SEARCH_DEBOUNCE_S,
         private_notice: str | None = None,
@@ -480,7 +514,8 @@ class DiscoverySheet(FilterListNavMixin):
         self._install_target_display = install_target_display
         self._disclosed_origins = disclosed_origins if disclosed_origins is not None else set()
         self._copy_fn = copy_fn
-        self._open_url_fn = open_url_fn
+        # Link targets may contain secrets; this hook must never write a fallback file.
+        self._copy_link_fn = copy_link_fn if copy_link_fn is not None else copy_text_pure
         self._is_turn_active = is_turn_active
         self._debounce_s = debounce_s
 
@@ -1464,14 +1499,15 @@ class DiscoverySheet(FilterListNavMixin):
         pending = self._pending_connect
         is_connecting = pending is not None and pending.resource_id == res.resource_id
         state = (
-            ("authorize in browser" if pending and pending.auth_url else "connecting…")
+            ("OAuth sign-in" if pending and pending.auth_link else "connecting…")
             if is_connecting
             else self._state_text(res)
         )
         row_label = sanitize_display_text(
             res.name or res.identifier or "(unnamed)", preserve_newlines=False
         )
-        host = resource_host(res)
+        destination = _resource_link(res) or parse_safe_http_url(res.fetch_origin)
+        host = destination.host if destination is not None else ""
         if res.first_party:
             # In single-site scope, first-party is the norm; avoid repeating truncated badges.
             badge, badge_slot = (
@@ -1487,7 +1523,7 @@ class DiscoverySheet(FilterListNavMixin):
             badge, badge_slot = (ext_badge, "muted")
         state_glyph = glyphs.idle if is_connecting else (glyphs.done_dot if state else "")
         state_slot = (
-            ("role.system" if pending and pending.auth_url else "muted")
+            ("role.system" if pending and pending.auth_link else "muted")
             if is_connecting
             else "state.ok_tick"
         )
@@ -1537,16 +1573,37 @@ class DiscoverySheet(FilterListNavMixin):
             out.append(Text(f"… +{len(items) - limit} more", style=muted))
         return out
 
-    def _detail(self, node: _Node | None, page: _Page) -> SheetDetail | None:
-        if not self._show_detail or node is None:
+    def _node_link(self, node: _Node | None) -> SafeHttpUrlInfo | None:
+        if node is None:
             return None
+        if node.resource is not None:
+            return _resource_link(node.resource)
+        if node.role == "search" and (search := self._active_search()) is not None:
+            return parse_safe_http_url(search.target.url)
+        return None
+
+    def _detail(self, node: _Node | None, page: _Page) -> SheetDetail | None:
+        pending = self._pending_connect
+        oauth_active = pending is not None and pending.oauth_started
+        show_selection = self._show_detail and node is not None
+        if not show_selection:
+            if pending is not None and oauth_active:
+                return SheetDetail(
+                    lines=tuple(self._oauth_detail_lines(pending)),
+                    selectable=False,
+                    scroll=self._detail_scroll,
+                    keep_at_narrow=True,
+                )
+            return None
+        assert node is not None
         muted = resolve_style("muted")
         lines: list[Text] = []
-        pending = self._pending_connect
+        if pending is not None and (
+            oauth_active or (node.resource and pending.resource_id == node.resource.resource_id)
+        ):
+            lines.extend(self._oauth_detail_lines(pending))
+            lines.append(Text(""))
         if node.resource is None:
-            if pending is not None and pending.auth_url:
-                lines.extend(self._oauth_detail_lines(pending))
-                lines.append(Text(""))
             detail_meta = ""
             if node.role == "preset" and node.preset is not None:
                 preset = node.preset
@@ -1587,8 +1644,9 @@ class DiscoverySheet(FilterListNavMixin):
                 search = self._active_search()
                 if search is not None:
                     tgt = search.target
+                    link = self._node_link(node)
+                    lines.append(_kv("endpoint", tgt.url, link=link))
                     lines.append(_kv("service", "ARD /search (external POST query)"))
-                    lines.append(_kv("endpoint", tgt.url))
                     origin = "first-party" if tgt.first_party else f"third-party: {tgt.host}"
                     if tgt.configured_not_advertised:
                         origin += " · configured locally, not advertised by the site"
@@ -1683,14 +1741,20 @@ class DiscoverySheet(FilterListNavMixin):
                 title=node.label,
                 meta=detail_meta,
                 scroll=self._detail_scroll,
+                keep_at_narrow=oauth_active,
+                selectable=not oauth_active,
             )
 
         res = node.resource
-        pending = self._pending_connect
-        if pending is not None and (pending.resource_id == res.resource_id or pending.auth_url):
-            lines.extend(self._oauth_detail_lines(pending))
-            lines.append(Text(""))
+        link = self._node_link(node)
+        ep_url = resource_endpoint_url(res) if res.kind != "registry" else None
+        destination_type = "endpoint" if ep_url else "url"
+        value = link.url if link is not None else "(no valid HTTP(S) link)"
+        lines.append(_kv(destination_type, value, link=link))
+        if ep_url and ep_url != res.artifact.url:
+            lines.append(_kv("card", res.artifact.url or "(inline data)"))
         if res.description:
+            lines.append(Text(""))
             lines.extend(_wrap_lines(res.description))
             lines.append(Text(""))
         lines.append(_kv("kind", kind_badge_label(res.kind)))
@@ -1706,13 +1770,6 @@ class DiscoverySheet(FilterListNavMixin):
         parent_card_name = (res.metadata or {}).get("parent_card_name")
         if isinstance(parent_card_name, str) and parent_card_name:
             lines.append(_kv("server group", parent_card_name))
-        url = res.resolved_registry_search_url if res.kind == "registry" else res.artifact.url
-        ep_url = resource_endpoint_url(res)
-        if ep_url and ep_url != url:
-            lines.append(_kv("endpoint", ep_url))
-            lines.append(_kv("card", url or "(inline data)"))
-        else:
-            lines.append(_kv("url", url or "(inline data)"))
         digest_slot = "state.fail" if res.digest_state == "invalid" else "muted"
         lines.append(_kv("integrity", _digest_short(res), slot=digest_slot))
         if res.auth_hint == "oauth":
@@ -1735,7 +1792,7 @@ class DiscoverySheet(FilterListNavMixin):
             reason = "digest mismatch" if res.digest_state == "invalid" else "not supported here"
             lines.append(_kv("actions", f"none — {reason}", slot="state.fail_dim"))
         else:
-            action_parts = [f"{h.key} {h.verb}" for h in self._row_actions(res)]
+            action_parts = [f"{h.key} {h.verb}" for h in self._row_actions(node)]
             if node.fold_key:
                 fold_verb = (
                     f"space / → expand {node.child_count} endpoints"
@@ -1752,13 +1809,16 @@ class DiscoverySheet(FilterListNavMixin):
             title=sanitize_display_text(res.name, preserve_newlines=False),
             meta=kind_badge_label(res.kind),
             scroll=self._detail_scroll,
+            keep_at_narrow=oauth_active,
+            selectable=not oauth_active,
         )
 
-    def _row_actions(self, res: DiscoveredResource) -> list[SheetHint]:
-        if not res.is_actionable:
-            return []
+    def _row_actions(self, node: _Node | None) -> list[SheetHint]:
+        actions = [action_hint("ctrl+y", "copy link")] if self._node_link(node) else []
+        res = node.resource if node is not None else None
+        if res is None or not res.is_actionable:
+            return actions
         callbacks = self._top_page().actions
-        actions: list[SheetHint] = []
         if res.kind == "mcp":
             if self._connected_state(res) is not None:
                 actions.append(action_hint("o", "open in /mcp"))
@@ -1830,45 +1890,23 @@ class DiscoverySheet(FilterListNavMixin):
         return "inspect"
 
     def _oauth_detail_lines(self, pending: _PendingConnect) -> list[Text]:
-        glyphs = resolve_glyph_set()
         out: list[Text] = []
-        if pending.auth_url:
-            heading = Text(
-                f"Authorize {pending.name} in browser",
-                style=resolve_style("role.system"),
-            )
-            out.append(heading)
-            safe_auth = parse_safe_http_url(pending.auth_url)
-            url_line = Text()
-            url_line.append(f"{glyphs.ext_link} ", style=resolve_style("role.user"))
-            if safe_auth is not None:
-                url_line.append(safe_auth.display_host, style=resolve_style("strong"))
-                url_line.append("  ")
-                url_line.append("open link", style=make_link_style(safe_auth.url))
-            else:
-                url_line.append(
-                    sanitize_display_text(pending.auth_url, preserve_newlines=False),
-                    style=resolve_style("muted"),
-                )
-            out.append(url_line)
-            out.append(
-                Text(
-                    "ctrl+o open browser · ctrl+y copy full link · esc cancel connect",
-                    style=resolve_style("strong"),
+        if link := pending.auth_link:
+            out.append(terminal_url_link(link, "Authorize"))
+            out.append(Text("Follow in terminal or ctrl+y copy link", style=resolve_style("muted")))
+        if pending.callback_uri:
+            out.extend(
+                _wrap_lines(
+                    "If the browser cannot reach the listener, paste the redirect URL here.",
+                    slot="muted",
                 )
             )
-            if pending.callback_uri:
-                out.extend(
-                    _wrap_lines(
-                        f"Waiting at {pending.callback_uri} (over SSH, paste redirect URL here).",
-                        slot="muted",
-                    )
-                )
-            elif pending.status:
-                out.extend(_wrap_lines(pending.status, slot="muted"))
         elif pending.status:
-            out.append(Text(pending.status, style=resolve_style("muted")))
+            out.extend(_wrap_lines(pending.status, slot="muted"))
         return out
+
+    def _oauth_copy_actions(self, pending: _PendingConnect) -> tuple[SheetHint, ...]:
+        return (action_hint("ctrl+y", "copy link"),) if pending.auth_link else ()
 
     def _hints(self, node: _Node | None) -> tuple[SheetHint, ...]:
         if self._armed_install is not None:
@@ -1876,10 +1914,9 @@ class DiscoverySheet(FilterListNavMixin):
         if self._pending_disclosure is not None:
             return (enter_hint("confirm send"), esc_hint("cancel"))
         pending = self._pending_connect
-        if pending is not None and pending.auth_url:
+        if pending is not None and pending.oauth_started:
             return (
-                action_hint("ctrl+o", "open link"),
-                action_hint("ctrl+y", "copy link"),
+                *self._oauth_copy_actions(pending),
                 move_hint(),
                 esc_hint("cancel" if not self._query else "clear"),
             )
@@ -1894,8 +1931,7 @@ class DiscoverySheet(FilterListNavMixin):
                     "endpoints" if node.folded_state is True else "fold",
                 )
             )
-        if node is not None and node.resource is not None:
-            items.extend(self._row_actions(node.resource))
+        items.extend(self._row_actions(node))
         if self._top_page().actions.stream_site_fn is not None:
             items.append(action_hint("g", "go to url", priority=2))
         if len(self._scope_cycle()) > 1 and self._at_root():
@@ -2027,15 +2063,8 @@ class DiscoverySheet(FilterListNavMixin):
         status, status_kind = self._status, self._status_kind
         if not status and self._pending_connect is not None:
             pending = self._pending_connect
-            if pending.auth_url:
-                status = (
-                    f"authorize '{pending.name}' in browser · "
-                    "ctrl+o open · ctrl+y copy link · esc cancel"
-                )
-                status_kind = "warning"
-            else:
-                status = pending.status or f"connecting {pending.name}…"
-                status_kind = "info"
+            status = pending.status
+            status_kind = "warning" if pending.auth_link else "info"
         if self._edit is not None:
             edit = self._edit
             if _origin_of(edit.buf.strip()) not in ("", _origin_of(edit.original_url)):
@@ -2089,15 +2118,18 @@ class DiscoverySheet(FilterListNavMixin):
             empty = f"inspection failed: {page.error}"
         else:
             empty = "nothing found — try ctrl+t to change scope" if self._at_root() else "(empty)"
-        if self._pending_connect is not None and self._pending_connect.auth_url:
-            actions = (
-                action_hint("ctrl+o", "open link"),
-                action_hint("ctrl+y", "copy link"),
-            )
+        pending = self._pending_connect
+        if pending is not None and pending.oauth_started:
+            actions = self._oauth_copy_actions(pending)
         else:
-            actions = (
-                tuple(self._row_actions(cur.resource)) if cur is not None and cur.resource else ()
-            )
+            actions = tuple(self._row_actions(cur))
+        detail = self._detail(cur, page)
+        link_line = None
+        if self._reader_width is not None and detail is not None and not detail.keep_at_narrow:
+            if link := self._node_link(cur):
+                # Keep the destination visible even when the detail pane is hidden.
+                link_line = terminal_url_link(link, "Link")
+                detail = None
         return SheetFrame(
             title=self._title(),
             summary=self._summary(),
@@ -2112,7 +2144,8 @@ class DiscoverySheet(FilterListNavMixin):
             empty_message=empty,
             tabs=self._tabs(),
             active_tab=self._kind_idx,
-            detail=self._detail(cur, page),
+            detail=detail,
+            link_line=link_line,
             echo=echo or None,
             tall=True,
             fill_height=True,
@@ -2488,45 +2521,67 @@ class DiscoverySheet(FilterListNavMixin):
             self._set_status(f"cancelled connection to {pending.name}")
         return True
 
-    def _open_url(self, url: str, label: str = "link") -> SheetStep[DiscoverySheetResult | None]:
-        safe = parse_safe_http_url(url)
-        if safe is None:
-            self._set_status("only http:// and https:// links can be opened", "error")
+    def _copy_link(self, link: SafeHttpUrlInfo | None) -> SheetStep[DiscoverySheetResult | None]:
+        if link is None:
+            self._set_status("no valid HTTP(S) link to copy", "warning")
             return SheetStep()
-        opened = open_external_url(safe.url, open_url_fn=self._open_url_fn)
-        if opened:
-            self._set_status(f"opened {label} in browser")
+        try:
+            copied = self._copy_link_fn(link.url)
+        except Exception:
+            copied = False
+        if copied:
+            self._set_status("copied link")
         else:
-            self._set_status("could not open browser — press ctrl+y to copy link", "warning")
+            self._set_status("could not copy link — use your terminal’s link action", "warning")
         return SheetStep()
 
-    def _try_deliver_oauth_paste(
-        self, pasted: str
-    ) -> SheetStep[DiscoverySheetResult | None] | None:
-        pending = self._pending_connect
-        if pending is None or not pending.callback_uri:
-            return None
-        candidate = pasted.strip()
-        if not candidate or not callback_uri_matches_expected(candidate, pending.callback_uri):
-            return None
-        try:
-            extract_oauth_callback_params(candidate)
-        except RuntimeError as exc:
-            self._set_status(f"invalid OAuth callback URL: {exc}", "error")
+    def _deliver_oauth_paste(
+        self, pending: _PendingConnect, pasted: str
+    ) -> SheetStep[DiscoverySheetResult | None]:
+        callback_uri = pending.callback_uri
+        if callback_uri is None:
+            self._set_status("not ready to accept an OAuth callback here", "warning")
             return SheetStep()
-        expected = urlsplit(pending.callback_uri)
-        query = urlsplit(candidate).query
-        loopback_url = urlunsplit((expected.scheme, expected.netloc, expected.path, query, ""))
+        if pending.delivering_callback:
+            self._set_status("delivering OAuth callback…")
+            return SheetStep()
+        candidate = parse_safe_http_url(pasted.strip(" \t\r\n"))
+        if candidate is None or not callback_uri_matches_expected(candidate.url, callback_uri):
+            self._set_status("OAuth callback URL does not match the expected redirect", "error")
+            return SheetStep()
+        redirected = urlsplit(candidate.url)
+        if redirected.fragment:
+            self._set_status("OAuth callback URL does not match the expected redirect", "error")
+            return SheetStep()
+        try:
+            extract_oauth_callback_params(candidate.url)
+        except RuntimeError:
+            self._set_status("invalid OAuth callback URL", "error")
+            return SheetStep()
+        pending.delivering_callback = True
         self._set_status("delivering OAuth callback…")
 
         async def _deliver() -> None:
-            import urllib.request
-
-            def _get() -> None:
-                with urllib.request.urlopen(loopback_url, timeout=5.0) as resp:
-                    resp.read(4096)
-
-            await asyncio.to_thread(_get)
+            try:
+                if self._pending_connect is not pending or pending.callback_uri != callback_uri:
+                    return
+                try:
+                    delivered = await asyncio.to_thread(
+                        _deliver_loopback_callback, callback_uri, redirected.query
+                    )
+                except Exception:
+                    delivered = False
+                if self._pending_connect is pending and pending.callback_uri == callback_uri:
+                    if delivered:
+                        pending.callback_uri = None
+                        pending.status = "OAuth callback sent — finishing connection…"
+                        self._set_status(pending.status)
+                    else:
+                        self._set_status(
+                            "could not deliver OAuth callback — paste again to retry", "error"
+                        )
+            finally:
+                pending.delivering_callback = False
 
         return SheetStep(effect=_deliver)
 
@@ -2564,25 +2619,54 @@ class DiscoverySheet(FilterListNavMixin):
         self._set_status(pending.status)
 
         def _on_status(msg: str) -> None:
+            if (
+                self._pending_connect is pending
+                and not pending.oauth_started
+                and res.auth_hint != "oauth"
+            ):
+                pending.status = sanitize_display_text(msg, preserve_newlines=False)
+                self._set_status(pending.status)
+                self._redraw()
+
+        def _on_oauth_status(
+            phase: Literal["callback_received", "wait_end", "oauth_error"],
+        ) -> None:
             if self._pending_connect is not pending:
                 return
-            pending.status = sanitize_display_text(msg, preserve_newlines=False)
-            if not pending.auth_url:
-                self._set_status(pending.status)
+            pending.oauth_started = True
+            pending.callback_uri = None
+            if phase == "callback_received":
+                pending.auth_link = None
+                pending.status = "OAuth approved — completing token exchange…"
+            elif phase == "oauth_error":
+                pending.auth_link = None
+                pending.status = "OAuth authorization failed"
+            self._status = ""
             self._redraw()
 
         def _on_oauth_url(url: str) -> None:
             if self._pending_connect is not pending:
                 return
-            pending.auth_url = url.strip()
+            pending.oauth_started = True
+            pending.auth_link = parse_safe_http_url(url)
+            pending.status = (
+                "authorize in your browser — follow the terminal link or ctrl+y copy"
+                if pending.auth_link
+                else "invalid OAuth authorization link"
+            )
+            self._detail_scroll = 0
             self._status = ""
             self._redraw()
 
-        def _on_callback_wait(callback_uri: str | None, msg: str) -> None:
+        def _on_callback_wait(callback_uri: str | None) -> None:
             if self._pending_connect is not pending:
                 return
-            pending.callback_uri = callback_uri
-            pending.status = sanitize_display_text(msg, preserve_newlines=False)
+            pending.oauth_started = True
+            pending.callback_uri = _loopback_callback_uri(callback_uri)
+            if pending.auth_link is not None:
+                pending.status = "waiting for OAuth authorization"
+            elif pending.callback_uri is not None:
+                pending.status = "paste the OAuth redirect URL here"
             self._status = ""
             self._redraw()
 
@@ -2590,6 +2674,7 @@ class DiscoverySheet(FilterListNavMixin):
             on_status=_on_status,
             on_oauth_url=_on_oauth_url,
             on_callback_wait=_on_callback_wait,
+            on_oauth_status=_on_oauth_status,
         )
         try:
             accepts_reporter = len(inspect.signature(fn).parameters) >= 3
@@ -2604,18 +2689,26 @@ class DiscoverySheet(FilterListNavMixin):
                     if accepts_reporter
                     else await fn(res, edited_url)
                 )
+            except Exception:
+                # Don't pass runtime/provider exceptions to the sheet host.
+                if self._pending_connect is pending:
+                    self._set_status("connection failed", "error")
+                return
             finally:
                 if self._pending_connect is pending:
                     self._pending_connect = None
+            oauth = pending.oauth_started or res.auth_hint == "oauth"
             if outcome.ok:
                 server = outcome.name or res.name
                 self._connected[res.resource_id] = (server, outcome.tool_count)
                 if server not in self._connected_order:
                     self._connected_order.append(server)
                 tools = f" · {outcome.tool_count} tools" if outcome.tool_count is not None else ""
-                self._set_status(outcome.message or f"connected {server}{tools} · o open in /mcp")
+                message = f"connected {server}{tools} · o open in /mcp"
+                self._set_status(message if oauth else outcome.message or message)
             else:
-                self._set_status(outcome.message or f"failed to connect {res.name}", "error")
+                message = f"failed to connect {clean_name}"
+                self._set_status(message if oauth else outcome.message or message, "error")
 
         return SheetStep(effect=_do)
 
@@ -2784,7 +2877,7 @@ class DiscoverySheet(FilterListNavMixin):
         if node is None or node.resource is None:
             return None
         res = node.resource
-        keys = {hint.key for hint in self._row_actions(res)}
+        keys = {hint.key for hint in self._row_actions(node)}
         if ch not in keys:
             if ch in "ceauior" and not res.is_actionable and res.kind != "registry":
                 self._set_status(
@@ -2998,6 +3091,9 @@ class DiscoverySheet(FilterListNavMixin):
         return SheetStep()
 
     def handle(self, event: InputEvent) -> SheetStep[DiscoverySheetResult | None]:
+        pending = self._pending_connect
+        if isinstance(event, PasteEvent) and pending is not None:
+            return self._deliver_oauth_paste(pending, event.text)
         top = self._views[-1]
         if isinstance(top, _Reader):
             self._status = ""
@@ -3039,9 +3135,6 @@ class DiscoverySheet(FilterListNavMixin):
 
         if isinstance(event, PasteEvent):
             pasted = " ".join(event.text.splitlines()).strip()
-            oauth_step = self._try_deliver_oauth_paste(pasted)
-            if oauth_step is not None:
-                return oauth_step
             if self._nav.append_query(pasted):
                 return self._on_query_changed()
             return SheetStep()
@@ -3105,30 +3198,10 @@ class DiscoverySheet(FilterListNavMixin):
         handled, mutated = self._nav.handle_filter_key(name)
         if handled:
             return self._on_query_changed() if mutated else SheetStep()
-        if name == "ctrl_o":
-            if self._pending_connect is not None and self._pending_connect.auth_url:
-                return self._open_url(self._pending_connect.auth_url, "OAuth authorization link")
-            cur = self._current_node(nodes)
-            if cur is not None and cur.resource is not None:
-                res = cur.resource
-                url = (
-                    res.resolved_registry_search_url
-                    if res.kind == "registry"
-                    else (resource_endpoint_url(res) or res.artifact.url)
-                )
-                return self._open_url(url or "", f"{res.name} URL")
-            return SheetStep()
         if name == "ctrl_y":
-            if self._pending_connect is not None and self._pending_connect.auth_url:
-                return self._copy(self._pending_connect.auth_url, "OAuth authorization URL")
-            cur = self._current_node(nodes)
-            if cur is not None and cur.resource is not None:
-                res = cur.resource
-                url = (
-                    res.resolved_registry_search_url if res.kind == "registry" else res.artifact.url
-                )
-                return self._copy(url or "", f"{res.name} URL")
-            return self._copy("", "")
+            if pending is not None and pending.oauth_started:
+                return self._copy_link(pending.auth_link)
+            return self._copy_link(self._node_link(self._current_node(nodes)))
         if name == "enter":
             return self._on_enter(nodes)
         return SheetStep()

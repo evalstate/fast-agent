@@ -840,6 +840,8 @@ class AgentApp:
             request_params: Optional request parameters including MCP metadata
             session_manager: Optional session manager for session-backed interactive runs
             harness_session: Optional harness session that owns this interactive run
+            live: Override the configured renderer; False selects the legacy TUI.
+            live_mode: Override the live layout (fullscreen or scrollback).
 
         Returns:
             The result of the interactive session
@@ -853,11 +855,6 @@ class AgentApp:
 
         available_names = self.visible_agent_names(force_include=agent_name)
         agent_types = self.visible_agent_types(force_include=agent_name)
-
-        # Create the interactive prompt
-        from fast_agent.ui.interactive_prompt import InteractivePrompt
-
-        prompt = InteractivePrompt(agent_types=agent_types)
 
         def current_session_id() -> str | None:
             if session_manager is not None and session_manager.current_session is not None:
@@ -1003,8 +1000,12 @@ class AgentApp:
                 session_manager=session_manager,
                 harness_session=harness_session,
                 live_mode=resolved_mode,
+                settings=settings,
             )
 
+        from fast_agent.ui.interactive_prompt import InteractivePrompt
+
+        prompt = InteractivePrompt(agent_types=agent_types)
         return await prompt.prompt_loop(
             send_func=send_wrapper,
             quiet_send_func=quiet_send_wrapper,

@@ -104,7 +104,6 @@ class LiveFrontendView(Protocol):
         on_receipt: Callable[[str], None] | None = None,
         kind: Literal["user", "blocking"] = "user",
     ) -> Any: ...
-    def open_external_url(self, url: str) -> bool: ...
     def copy_text(self, text: str) -> bool: ...
     async def edit_text_externally(
         self,
@@ -206,7 +205,7 @@ async def resolve_live_turn_input(
     cwd: Path | None = None
     if prompt_provider is not None:
         with suppress(Exception):
-            from fast_agent.ui.prompt.input import resolve_shell_working_dir
+            from fast_agent.ui.prompt.shell_context import resolve_shell_working_dir
 
             cwd = resolve_shell_working_dir(agent_name=agent_name, agent_provider=prompt_provider)
     if cwd is None:
@@ -506,6 +505,7 @@ class LiveSessionController:
         if self.current_agent not in self.available_agents:
             self.available_agents.insert(0, self.current_agent)
         self.last_response: str = ""
+        self.last_response_turn_id: str | None = None
         self.active_view: LiveFrontendView | None = None
         self.review_rules: ToolReviewSessionRules = ToolReviewSessionRules()
         self.plugin_keymap: PluginKeymap = PluginKeymap(bindings=())
@@ -596,7 +596,7 @@ class LiveSessionController:
         target = agent_name or self.current_agent
         if self.prompt_provider is not None:
             with suppress(Exception):
-                from fast_agent.ui.prompt.input import resolve_shell_working_dir
+                from fast_agent.ui.prompt.shell_context import resolve_shell_working_dir
 
                 resolved = resolve_shell_working_dir(
                     agent_name=target,
@@ -746,7 +746,6 @@ class LiveSessionController:
             try:
                 sheet = OAuthCallbackSheet(
                     request,
-                    open_url_fn=view.open_external_url,
                     copy_fn=view.copy_text,
                 )
                 result = await view.run_sheet(sheet, kind="blocking")
@@ -1086,14 +1085,14 @@ class LiveSessionController:
                 return 1
 
         if is_wake:
-            self.reducer.begin_wake_turn(send_payload, agent_name=target_agent_name)
+            turn = self.reducer.begin_wake_turn(send_payload, agent_name=target_agent_name)
         else:
             if isinstance(raw_input, PromptMessageExtended):
                 prompt_label, structured_attachments = build_user_message_display([raw_input])
                 attachment_labels = structured_attachments or []
                 if raw_input.role == "user":
                     authored_text = raw_input.first_text()
-            self.reducer.begin_turn(
+            turn = self.reducer.begin_turn(
                 prompt_label,
                 agent_name=target_agent_name,
                 attachments=attachment_labels,
@@ -1143,6 +1142,7 @@ class LiveSessionController:
                     self.reducer.add_notice("error", error_summary)
                 elif isinstance(res, str):
                     self.last_response = res
+                    self.last_response_turn_id = turn.turn_id
         except asyncio.CancelledError:
             if cancel_uncancels_task:
                 cur = asyncio.current_task()

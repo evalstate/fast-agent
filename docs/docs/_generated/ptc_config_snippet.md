@@ -8,6 +8,7 @@ ptc:
   direct_tools: []
   nested_tools: []
   tool_format: 'auto'
+  inherit_env: []
   type_check: true
   output_guidance: 'auto'
   max_duration_seconds: 30.0

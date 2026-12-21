@@ -21,6 +21,7 @@ from fast_agent.ui.startup_screen import startup_screen
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
+    from fast_agent.config import Settings
     from fast_agent.ui.live.workbench_app import WorkbenchApp
 
 
@@ -58,7 +59,11 @@ class StartupWorkbench:
 
 @asynccontextmanager
 async def startup_workbench(
-    *, default_agent: str, status: str = "Starting agent", model: str | None = None
+    *,
+    default_agent: str,
+    status: str = "Starting agent",
+    model: str | None = None,
+    settings: Settings | None = None,
 ) -> AsyncGenerator[StartupWorkbench]:
     """Mount before agent startup without moving initialization out of its owning task."""
     from fast_agent.ui.live.workbench_app import WorkbenchApp
@@ -66,11 +71,14 @@ async def startup_workbench(
     screen = startup_screen.get()
     owner = asyncio.current_task()
     assert screen is not None and owner is not None
-    settings = get_settings()
+    if settings is None:
+        settings = get_settings()
     prepare_workbench_size()
     store = SessionActivityStore()
     with suppress(PackageNotFoundError):
         store.world.version = version("fast-agent-mcp")
+    with suppress(OSError):
+        store.world.exec_cwd = os.getcwd()
     store.world.herdr_terminal_id = os.environ.get("HC_TERMINAL_ID")
     reducer = ActivityReducer(
         store,
@@ -93,7 +101,9 @@ async def startup_workbench(
         store=store,
         reducer=reducer,
         default_agent=default_agent,
+        settings=settings,
     )
+    app.disclosure = settings.tui.detail
     prepare_live_terminal(settings, app)
     startup = StartupWorkbench(app)
     errors: list[str] = []

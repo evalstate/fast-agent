@@ -23,6 +23,7 @@ from fast_agent.integrations.hc_children import (
     is_hc_message,
     unwrap_hc_message,
 )
+from fast_agent.ui.live.chrome import ChromeStatic, DetailStatic
 from fast_agent.ui.live.command_io import (
     LIVE_EXTRA_COMMANDS,
     draft_token_style_slot,
@@ -115,11 +116,13 @@ from fast_agent.ui.live.styles import (
     width_tier,
 )
 from fast_agent.ui.prompt.completion_adapter import (
+    COMPLETION_DRAFT_ROWS,
     CompletionAdapter,
     CompletionCandidate,
     CompletionQuery,
     completion_frame,
 )
+from fast_agent.ui.prompt.herdr_completion import herdr_reference
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -233,20 +236,6 @@ def _widget_ready(widget: Widget, required_selector: str) -> bool:
     return bool(widget.query(required_selector))
 
 
-def _maybe_open_clicked_link(widget: Widget, event: events.Click) -> bool:
-    """Open external/local ``http(s)://`` or ``file://`` links on click when no drag selection is active."""
-    link = getattr(event.style, "link", None)
-    if not isinstance(link, str) or not link.startswith(("http://", "https://", "file://")):
-        return False
-    with suppress(Exception):
-        if getattr(widget.screen, "selections", None):
-            return False
-    with suppress(Exception):
-        widget.app.open_url(link)
-        return True
-    return False
-
-
 def _fmt_duration(seconds: float | None, *, omit_tiny: bool = False) -> str:
     if seconds is None:
         return ""
@@ -268,32 +257,6 @@ class CopyArtifactRequested(Message):
     def __init__(self, artifact: CopyArtifact) -> None:
         super().__init__()
         self.artifact = artifact
-
-
-class ChromeStatic(Static):
-    """Non-selectable structural chrome (headers, chips, footers, receipts, hints)."""
-
-    ALLOW_SELECT = False
-
-    DEFAULT_CSS = """
-    ChromeStatic {
-        width: 100%;
-        height: auto;
-        padding: 0;
-        margin: 0;
-        background: ansi_default;
-        text-wrap: nowrap;
-        text-overflow: ellipsis;
-    }
-    ChromeStatic.multiline-chrome {
-        text-wrap: wrap;
-        text-overflow: fold;
-    }
-    """
-
-    def on_click(self, event: events.Click) -> None:
-        if _maybe_open_clicked_link(self, event):
-            event.stop()
 
 
 def _apply_hover_state(
@@ -521,10 +484,6 @@ class PayloadStatic(Static):
         background: ansi_default;
     }
     """
-
-    def on_click(self, event: events.Click) -> None:
-        if _maybe_open_clicked_link(self, event):
-            event.stop()
 
 
 _USER_BLOCKQUOTE_RE = re.compile(r"^\s*(>+)\s?(.*)$")
@@ -4236,7 +4195,7 @@ class InspectorPanel(Widget):
     def compose(self) -> ComposeResult:
         yield ChromeStatic("", id="inspector-tabs", classes="inspector-tabs")
         with VerticalScroll(id="inspector-scroll", can_focus=False):
-            yield ChromeStatic("", id="inspector-body")
+            yield DetailStatic("", id="inspector-body")
         yield ChromeStatic("", id="inspector-footer", classes="inspector-footer")
 
     def on_resize(self, _event: events.Resize) -> None:
@@ -4287,7 +4246,7 @@ class InspectorPanel(Widget):
             glyphs=resolve_glyph_set(),
         )
         self.query_one("#inspector-tabs", ChromeStatic).update(tabs)
-        self.query_one("#inspector-body", ChromeStatic).update(Text("\n").join(body))
+        self.query_one("#inspector-body", DetailStatic).update_detail(Text("\n").join(body))
         self.query_one("#inspector-footer", ChromeStatic).update(self._render_footer())
 
     def _selected_turn(self) -> TurnRecord | None:
@@ -4786,7 +4745,7 @@ class LiveComposer(Widget):
         height: auto;
         max-height: 8;
         background: ansi_default;
-        color: ansi_bright_black;
+        color: ansi_default;
     }
     LiveComposer TextArea, LiveComposer TextArea:focus {
         border: none;
@@ -4867,11 +4826,14 @@ class LiveComposer(Widget):
         self._last_prompt_key = (prompt_t.plain, str(prompt_t.style))
         with Horizontal(classes="composer-row"):
             yield ChromeStatic(prompt_t, id="composer-prompt", classes="composer-prompt")
-            yield _ComposerTextArea(
+            editor = _ComposerTextArea(
                 soft_wrap=True,
                 show_line_numbers=False,
                 id="composer-input",
             )
+            # A steady cursor keeps a ready terminal silent until input arrives.
+            editor.cursor_blink = False
+            yield editor
 
     def _refresh_top_rule(self) -> None:
         rule_t = self._render_top_rule()
@@ -5116,6 +5078,14 @@ class LiveComposer(Widget):
     def has_selected_completion(self) -> bool:
         return bool(self._current_candidates) and self._menu_idx is not None
 
+    def selected_herdr_address(self) -> str:
+        if self._menu_idx is None or not self._current_candidates:
+            return ""
+        selected = self._current_candidates[self._menu_idx]
+        if selected.herdr_address and self.get_caret() == selected.end:
+            return selected.herdr_address
+        return ""
+
     def dismiss_completion_menu(self) -> bool:
         if not self._current_candidates:
             return False
@@ -5241,18 +5211,19 @@ class LiveComposer(Widget):
             toast_fn("attached as ^file: · Ctrl+Z undo")
         return True
 
-    def insert_token_at_cursor(self, token: str) -> None:
+    def insert_token_at_cursor(self, token: str, *, replace_from: int | None = None) -> None:
         ta = self.query_one("#composer-input", _ComposerTextArea)
         cur_offset = self._cursor_offset(ta)
         old_text = ta.text
-        lead = " " if cur_offset > 0 and not old_text[cur_offset - 1].isspace() else ""
+        start = cur_offset if replace_from is None else replace_from
+        lead = " " if start > 0 and not old_text[start - 1].isspace() else ""
         insert = f"{lead}{token}"
         loc = self._offset_to_location(old_text, cur_offset)
         self._menu_idx = None
         self._menu_dismissed_buf = None
         self._force_open = False
-        ta.replace(insert, loc, loc)
-        ta.move_cursor(self._offset_to_location(ta.text, cur_offset + len(insert)))
+        ta.replace(insert, self._offset_to_location(old_text, start), loc)
+        ta.move_cursor(self._offset_to_location(ta.text, start + len(insert)))
         self._update_completion_hint(ta.text)
         if self.is_mounted:
             self._refresh_top_rule()
@@ -5294,12 +5265,13 @@ class LiveComposer(Widget):
                 CompletionQuery(text_before_cursor=before, requested=True, inserted=False)
             )
         if not cands:
-            if before and self._completion_adapter.needs_async_warmup(before):
+            if before and self._completion_adapter.needs_async_warmup(before, requested=True):
+                self._force_open = True
                 self._schedule_async_warmup(before)
                 return True
             return False
         old_text = ta.text
-        edit = CompletionAdapter.resolve_edit(old_text, cur_offset, cands, self._menu_idx)
+        edit = self._completion_adapter.accept_edit(old_text, cur_offset, cands, self._menu_idx)
         if edit is None:
             return False
         rep_start, rep_end, replacement = edit
@@ -5361,6 +5333,17 @@ class LiveComposer(Widget):
         if self.is_mounted:
             self.query_one("#composer-input", _ComposerTextArea).focus()
 
+    def on_text_area_selection_changed(self, event: TextArea.SelectionChanged) -> None:
+        ta = event.text_area
+        if not isinstance(ta, _ComposerTextArea):
+            return
+        # TextArea.Changed does not fire on cursor movement or mouse clicks.
+        before = ta.text[: self._cursor_offset(ta)]
+        if (
+            self._current_candidates and self._current_candidates[0].herdr_address
+        ) or herdr_reference(before):
+            self._update_completion_hint(ta.text)
+
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         if event.text_area.id == "composer-input":
             text = event.text_area.text
@@ -5411,6 +5394,8 @@ class LiveComposer(Widget):
             cands = []
         self._current_candidates = cands
         if cands:
+            if cands[0].is_reference and self._menu_idx is None:
+                self._menu_idx = 0
             if self._menu_idx is not None:
                 self._menu_idx = self._menu_idx % len(cands)
         else:
@@ -5422,7 +5407,9 @@ class LiveComposer(Widget):
 
         if self._async_comp_task is not None and not self._async_comp_task.done():
             self._async_comp_task.cancel()
-        if not before or not self._completion_adapter.needs_async_warmup(before):
+        if not before or not self._completion_adapter.needs_async_warmup(
+            before, requested=self._force_open
+        ):
             return
         ta = self.query_one("#composer-input", _ComposerTextArea)
         snap = ta.text
@@ -5487,6 +5474,8 @@ class LiveComposer(Widget):
             )
         )
         self._apply_completion_results(cands, ghost, text=text, before=before)
+        if not cands and herdr_reference(before) and self._menu_dismissed_buf != text:
+            self._schedule_async_warmup(before)
 
     def _render_completion_box(
         self,
@@ -5500,6 +5489,10 @@ class LiveComposer(Widget):
             hint = self.query_one("#composer-hint", ChromeStatic)
         except NoMatches:
             return
+        if bool(cands) != bool(self._completion_menu_rows):
+            editor = self.query_one("#composer-input", _ComposerTextArea)
+            editor.styles.max_height = COMPLETION_DRAFT_ROWS if cands else None
+            self.call_after_refresh(editor.scroll_cursor_visible)
         cols = max(32, self._effective_width())
         if cands:
             natural_rows = min(7, len(cands) + 1 + (1 if len(cands) > 6 else 0))

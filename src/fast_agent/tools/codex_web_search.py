@@ -14,7 +14,6 @@ from pydantic import ValidationError
 from fast_agent.core.exceptions import ModelConfigError, ProviderKeyError
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.llm.provider_types import Provider
-from fast_agent.tools.web_search import SearchCommands, WebSearchError
 
 logger = get_logger(__name__)
 
@@ -34,6 +33,8 @@ SEARCH_SESSION_META = "fast-agent/web-search-session"
 
 
 def _validation_feedback(exc: ValidationError) -> str:
+    from fast_agent.tools.web_search import SearchCommands
+
     # Locations can contain arbitrary extra-field names. Only emit schema-owned names.
     schema = SearchCommands.model_json_schema()
     fields = set(schema["properties"])
@@ -228,13 +229,13 @@ class CodexWebSearchAdapter:
         return None
 
     def sync(self) -> None:
-        from fast_agent.tools.web_search import WEB_SEARCH_DESCRIPTION, commands_schema
-
         enabled = self._enabled_llm() is not None
         if enabled and self.tool is None:
             # Never replace a user-supplied function with the built-in.
             if WEB_RUN_TOOL_NAME in self.agent._execution_tools:
                 return
+            from fast_agent.tools.web_search import WEB_SEARCH_DESCRIPTION, commands_schema
+
             self.tool = FunctionTool(
                 name=WEB_RUN_TOOL_NAME,
                 description=WEB_SEARCH_DESCRIPTION,
@@ -283,6 +284,8 @@ class CodexWebSearchAdapter:
             return ToolResult(
                 content=[TextContent(type="text", text="Web search is disabled.")], is_error=True
             )
+        from fast_agent.tools.web_search import WebSearchError
+
         identity = self.session_id()
         try:
             response = await llm.run_standalone_web_search(

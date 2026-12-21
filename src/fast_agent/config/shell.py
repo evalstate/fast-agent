@@ -412,8 +412,9 @@ class ProgrammaticToolCallingSettings(BaseModel):
     Override with `--ptc` / `--no-ptc` or the `ptc` model query. Local POSIX only."""
 
     search: bool = True
-    """Defer non-built-in sandbox function stubs behind `search_tools()` when more than three
-    extra functions are present. `--ptc-all` disables this and includes all function stubs upfront."""
+    """With canonical names, defer extra stubs behind `search_tools()` when their combined
+    UTF-8 size exceeds 32 KiB. Built-ins and directly exposed tools stay upfront.
+    `--ptc-search` forces deferral; `--ptc-all` includes all stubs upfront."""
 
     # ptc-vocab-v0: remove the temporary comparison setting after matched rollout.
     function_names: Literal["canonical", "profile"] = "canonical"
@@ -433,6 +434,9 @@ class ProgrammaticToolCallingSettings(BaseModel):
     """How the code tool receives source: `json` sends a `{"code": ...}` function argument;
     `freeform` sends raw Python as a Responses custom (grammar) tool, avoiding JSON escaping.
     `auto` uses the model's default (freeform for GPT-6)."""
+
+    inherit_env: list[str] = Field(default_factory=list)
+    """Additional exact host variable names visible to sandbox Python with local shell access."""
 
     type_check: bool = True
     """Type-check code against generated tool stubs before running it."""

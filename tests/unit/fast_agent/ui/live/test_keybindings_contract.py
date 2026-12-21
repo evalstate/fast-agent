@@ -154,6 +154,17 @@ def test_plugin_keymap_reserves_builtin_ctrl_x_second_keys() -> None:
     assert all("^X e" in c for c in km.conflicts)
 
 
+def test_shortcuts_card_shows_herdr_address_only_when_present() -> None:
+    world = SessionActivityStore().world
+    assert not any("herdr:" in row.plain for row in render_shortcuts_card(world, cols=80))
+
+    world.herdr_terminal_id = " t42 "
+    for mode in ("fullscreen", "scrollback"):
+        rows = render_shortcuts_card(world, cols=80, view_mode=mode, max_rows=12)
+        footer = " ".join(row.plain for row in rows).partition("env ")[2]
+        assert "herdr: t42" in footer
+
+
 def test_shortcuts_card_grouped_by_intent_and_macos_hints() -> None:
     """Shortcuts card renders a framed multi-column layout without truncating sections."""
     store = _make_store_with_cards()
@@ -167,6 +178,17 @@ def test_shortcuts_card_grouped_by_intent_and_macos_hints() -> None:
     # ^X chords and version wrap instead of being clipped with ellipsis.
     assert "0-9 = F-keys" in plain
     assert "fast-agent 0.10.82" in plain
+
+    normal_card = " ".join(plain.split())
+    assert "enter send" in normal_card
+    assert "ctrl+j newline" in normal_card
+
+    multiline_card = " ".join(
+        " ".join(row.plain.split())
+        for row in render_shortcuts_card(store.world, cols=110, multiline=True)
+    )
+    assert "ctrl+j send" in multiline_card
+    assert "enter newline" in multiline_card
 
     # Tight vertical budget still preserves the frame and stays within max_rows.
     capped = render_shortcuts_card(store.world, cols=80, view_mode="scrollback", max_rows=12)

@@ -1,0 +1,4 @@
+!scenarios/*.jsonl
+/runs/
+!scripts.jsonl
+!controls.jsonl

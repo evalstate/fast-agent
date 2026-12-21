@@ -1157,11 +1157,11 @@ async def test_server_tools_are_read_only_and_ignore_late_results() -> None:
                 stub=f"def {name}() -> str: ...",
                 stub_tokens=23,
                 context_tokens=0,
-                seen=False,
+                seen=name == "second",
                 deferred=True,
                 discovered=True,
                 in_draft=False,
-                call_count=3,
+                call_count=3 if name == "first" else 0,
             )
             for name in ("first", "second")
         )
@@ -1194,15 +1194,27 @@ async def test_server_tools_are_read_only_and_ignore_late_results() -> None:
     assert frame.tabs[frame.active_tab].key == "tools"
     assert [r.label for r in frame.rows] == ["first", "second"]
     assert all(r.marked is None and r.depth == 0 for r in frame.rows)
-    assert frame.rows[0].badge_slot == "state.ok"
-    assert "3" in frame.rows[0].badge
-    assert frame.rows[0].trail == "+23"
+    rendered = layout_frame(frame, 120, max_rows=20)
+    first_row = next(
+        line.plain.split("│")[0] for line, _ in rendered if "first" in line.plain.split("│")[0]
+    )
+    assert "×3  ○" in first_row and "+23" in first_row and "☐" not in first_row
+    sheet.handle(KeyEvent("ctrl_f"))
+    assert [r.label for r in sheet.frame().rows] == ["second"]
+    assert sheet.frame().tabs[frame.active_tab].badge == "1/2 · in context"
+    sheet.handle(KeyEvent("ctrl_y"))
+    assert copied.pop() == "def second() -> str: ..."
+    sheet.handle(KeyEvent("ctrl_f"))
+    assert [r.label for r in sheet.frame().rows] == ["first"]
+    sheet.handle(KeyEvent("ctrl_f"))
+    assert [r.label for r in sheet.frame().rows] == ["first"]
+    sheet.handle(KeyEvent("ctrl_f"))
     sheet.handle(KeyEvent("down"))
     detail = sheet.frame().detail
     assert detail
     text = "\n".join(line.plain for line in detail.lines)
     assert "def second()" in text and "Read second from internal" in text
-    assert "in context" in text and "retained history" in text
+    assert "In context" in text and "retained history" in text
     sheet.handle(KeyEvent("ctrl_y"))
     assert copied == ["def second() -> str: ..."]
     step = sheet.handle(KeyEvent("enter"))

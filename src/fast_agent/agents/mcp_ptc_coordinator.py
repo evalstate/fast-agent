@@ -2,6 +2,7 @@
 
 import asyncio
 import fnmatch
+import os
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import suppress
@@ -12,6 +13,7 @@ from typing import Any, Final, TypeAlias
 from fastmcp.tools import FunctionTool
 from mcp_types import CallToolResult, TextContent, Tool
 
+from fast_agent import trace
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.subagent_labels import requested_subagent_display_label
 from fast_agent.agents.tool_loop_progress import notify_tool_start
@@ -430,10 +432,16 @@ class McpPtcCoordinator:
             return None
         return SandboxFileReads(code_tool=PTC_TOOL_NAME)
 
-    def with_batching_instruction(self, instruction: str) -> str:
+    @property
+    def batching_instruction(self) -> str:
         runtime = self.runtime()
-        if runtime is not None and runtime.batching_instruction not in instruction:
-            return "\n\n".join(filter(None, (instruction, runtime.batching_instruction)))
+        return runtime.batching_instruction if runtime is not None else ""
+
+    def with_batching_instruction(self, instruction: str) -> str:
+        """Keep guidance for templates that omit {{ptcInstructions}}."""
+        guidance = self.batching_instruction
+        if guidance and guidance not in instruction:
+            return "\n\n".join(filter(None, (instruction, guidance)))
         return instruction
 
     def owns_tool(self, tool_name: str) -> bool:
@@ -492,6 +500,11 @@ class McpPtcCoordinator:
         """Move an installed user function aside before installing a canonical PTC built-in."""
         if not self.canonical:
             return False
+        self.displace_for_builtin(name)
+        return True
+
+    def displace_for_builtin(self, name: str) -> None:
+        """Keep the local function callable under a stable, non-conflicting alias."""
         tool = self._execution_tools[name]
         alias = f"{name}_tool"
         suffix = 2
@@ -501,8 +514,7 @@ class McpPtcCoordinator:
         displaced = tool.model_copy(update={"name": alias})
         self._displaced_functions[name] = displaced
         self._displace_local_tool(name, displaced)
-        self._logger.warning(f"PTC tool '{name}' conflicts with a built-in; exposed as '{alias}'")
-        return True
+        self._logger.warning(f"Tool '{name}' conflicts with a built-in; exposed as '{alias}'")
 
     def unavailable_tool_hint(
         self,
@@ -638,6 +650,20 @@ class McpPtcCoordinator:
                 unavailable[name] = "no functions loaded"
         return unavailable
 
+    def _sandbox_environment(self) -> dict[str, str]:
+        """Snapshot only model-visible values, never the shell's full environment."""
+        from fast_agent.integrations.hc_children import hc_terminal_id
+
+        assert self._context is not None and self._context.config is not None
+        config = self._context.config
+        names = ("USER", "LOGNAME", *config.ptc.inherit_env)
+        env = config.child_environment(
+            base={key: os.environ[key] for key in names if key in os.environ}
+        )
+        if terminal := hc_terminal_id():
+            env["HC_TERMINAL_ID"] = terminal
+        return env
+
     def build_model_tools(
         self,
         runtime: ProgrammaticToolRuntime,
@@ -685,6 +711,7 @@ class McpPtcCoordinator:
             events_sources=events_sources,
             skills_sources=skills_sources,
             routes=routes,
+            environment=self._sandbox_environment if shell_runtime_enabled else None,
             file_read=shell_runtime_enabled or READ_TEXT_FILE_TOOL_NAME in filesystem_tools,
             file_write=shell_runtime_enabled or WRITE_TEXT_FILE_TOOL_NAME in filesystem_tools,
             tool_format=runtime.resolve_tool_format(
@@ -829,6 +856,7 @@ class McpPtcCoordinator:
         tool_use_id: str | None,
         *,
         request_params: RequestParams | None = None,
+        parent_call_started_at: float | None = None,
     ) -> CallToolResult:
         """Run the code tool, reporting it to ACP as the parent of its nested calls."""
         # Local import: the fast_agent.acp package is only needed on this path.
@@ -880,7 +908,7 @@ class McpPtcCoordinator:
                         result: CallToolResult | None = None
                         cancelled = False
                         try:
-                            result = await self._call_tool_route(
+                            result = await self._dispatch_nested_tool(
                                 nested_name,
                                 route,
                                 nested_arguments,
@@ -949,6 +977,7 @@ class McpPtcCoordinator:
                 dispatch,
                 catalog=catalog,
                 parent_call_id=tool_use_id,
+                parent_call_started_at=parent_call_started_at,
                 cwd=self._working_directory_provider(),
                 on_search=on_search,
             )
@@ -970,6 +999,25 @@ class McpPtcCoordinator:
                     error,
                 )
         return result
+
+    async def _dispatch_nested_tool(
+        self,
+        name: str,
+        route: ToolRoute | None,
+        arguments: dict[str, Any],
+        call_id: str,
+        request_params: RequestParams | None,
+    ) -> CallToolResult:
+        # Both display paths must commit the receipt before rendering or cleanup.
+        with trace.action(call_id, name, arguments=arguments) as receipt:
+            if route is None:
+                result = await self._call_unrouted_tool(name, arguments, call_id, request_params)
+            else:
+                result = await self._call_tool_route(
+                    name, route, arguments, call_id, request_params
+                )
+            receipt(result)
+            return result
 
     async def call_nested_tool(
         self,
@@ -1012,12 +1060,9 @@ class McpPtcCoordinator:
         result: CallToolResult | None = None
         cancelled = False
         try:
-            if route is None:
-                result = await self._call_unrouted_tool(name, arguments, call_id, request_params)
-            else:
-                result = await self._call_tool_route(
-                    name, route, arguments, call_id, request_params
-                )
+            result = await self._dispatch_nested_tool(
+                name, route, arguments, call_id, request_params
+            )
         except asyncio.CancelledError:
             cancelled = True
             raise

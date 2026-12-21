@@ -39,21 +39,21 @@
       "rationale": "Model configuration and frozen query overrides intentionally expose parallel typed fields with distinct semantics."
     },
     {
-      "tokens": 115,
+      "tokens": 131,
       "paths": [
         "fast_agent/cli/runtime/request_builders.py",
         "fast_agent/cli/runtime/request_builders.py"
       ],
-      "code_hash": "c6812ecd4c82d2a114e9cbb623e48a642f10663ef0847931c96156377a120459",
+      "code_hash": "9c9d2f2f4c29cba17f17018400f84b94f04a3c8c4d299babd9bb949489a487a1",
       "rationale": "Public request-building boundaries intentionally retain explicit typed keyword signatures."
     },
     {
-      "tokens": 107,
+      "tokens": 121,
       "paths": [
         "fast_agent/cli/runtime/request_builders.py",
         "fast_agent/cli/runtime/request_builders.py"
       ],
-      "code_hash": "c0307832b13397b0ddd1ffe7b812267d87adad10c63153bc774d88ccdb4e65f8",
+      "code_hash": "134f397eaf9213fb6553d6fb6fb4e74bf1bed00143b878e26f3dacf8d8d04400",
       "rationale": "Public request-building boundaries intentionally retain explicit typed keyword signatures."
     }
   ]

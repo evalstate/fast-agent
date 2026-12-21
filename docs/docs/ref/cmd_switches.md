@@ -24,6 +24,7 @@ When running a **fast-agent** application (typically `uv run agent.py`), you hav
 | `-m, --message MESSAGE` | Send a single message to the agent and exit | `--message "Hello world"` |
 | `-p, --prompt-file <path-or-uri>` | Load and apply a prompt file from a path, HTTP(S) URL, `file://` URI, or `hf://` URI | `--prompt-file conversation.txt` |
 | `--quiet` | Disable progress display, tool and message logging | `--quiet` |
+| `--tui` | Use the classic interactive interface (removed in 0.12.0) | `--tui` |
 | `--version` | Show version and exit | `--version` |
 | `--transport {http,stdio,acp,a2a}` | Transport protocol; enabling it also turns on server mode | `--transport http` |
 | `--port PORT` | Port for HTTP server (default: 8000) | `--port 8080` |
@@ -35,7 +36,11 @@ When running a **fast-agent** application (typically `uv run agent.py`), you hav
 | `--dump DIR` | Export loaded agents as Markdown AgentCards | `--dump ./agent-cards` |
 | `--dump-yaml DIR` | Export loaded agents as YAML AgentCards | `--dump-yaml ./agent-cards` |
 
-`--transport` implies server mode when running a Python module directly. Without `--transport`, the module runs in interactive/message mode.
+`--transport` implies server mode when running a Python module directly. Without
+`--transport`, the module runs in interactive/message mode. One-shot script runs
+with `-m` or `-p` can use Live scrollback on a capable terminal; a script's
+redirected output is unchanged. For the packaged CLI's output rules, see
+[`fast-agent go`](go_command.md#terminal-display).
 
 ### Examples
 
@@ -82,10 +87,17 @@ This is particularly useful when:
 - Building GUI applications where command line arguments aren't relevant
 - Creating applications with custom argument parsing requirements
 
+For the classic prompt from Python during 0.11.x, call
+`await agent.interactive(live=False)` on the agent app.
+
 
 ## fast-agent go Command
 
-The `fast-agent go` command lets you run an interactive agent directly without creating a Python file. Read the guide [here](go_command/)
+The `fast-agent go` command runs interactive agents and one-shot prompts
+without creating a Python file. On a capable interactive terminal it defaults
+to Live fullscreen; use `--live-mode scrollback` for native terminal history
+or `--tui` for the classic interactive interface during 0.11.x. See the
+[`go` terminal display options](go_command.md#terminal-display).
 
 For ephemeral runs with no implicit home side effects, use `--no-home`.
 
@@ -118,8 +130,8 @@ For card-based loading and the distinction between `--agent-cards` and `--card-t
 
 ## fast-agent export Command
 
-Use `fast-agent export` to list persisted sessions or export one as a Codex-style
-JSONL trace.
+Use `fast-agent export` to list saved sessions or export one as a Codex-style
+JSONL trace or an [ATIF v1.8 trajectory](../guides/agent-traces.md#export-atif-v18).
 
 ```bash
 # List recent sessions

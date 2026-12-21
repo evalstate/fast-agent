@@ -138,6 +138,7 @@ if TYPE_CHECKING:
     from fast_agent.ui.live.composer_sheets import QueueSheet
     from fast_agent.ui.live.picker_sheets import ToolCapabilitySheet
     from fast_agent.ui.live.skill_sheet import SkillCapabilitySheet
+    from fast_agent.ui.model_picker_common import ProviderActivation
     from fast_agent.ui.tool_capabilities import ToolEntry, ToolStagingResult
 
 
@@ -656,18 +657,11 @@ class LiveCommandIO:
                 _add(spec)
         for spec in self._recent_models:
             _add(spec)
-        if self.store is not None:
-            _add(self.store.world.model)
-        sm = self._session_manager
-        if sm is not None:
-            cur = getattr(sm, "current_session", None)
-            info = getattr(cur, "info", None)
-            meta = getattr(info, "metadata", None)
-            if isinstance(meta, dict):
-                _add(meta.get("model"))
+        # Only recorded selections identify a route. The status bar and session
+        # metadata can contain bare wire IDs shared by several providers.
         return tuple(seen)
 
-    async def _activate_model_provider(self, activation: Any) -> bool:
+    async def activate_model_provider(self, activation: ProviderActivation) -> bool:
         from fast_agent.auth.providers import get_oauth_provider
         from fast_agent.core.exceptions import ProviderKeyError, format_fast_agent_error
         from fast_agent.llm.provider_types import Provider
@@ -837,18 +831,22 @@ class LiveCommandIO:
     ) -> str | None:
         self._last_selected_model = None
         if self.has_sheet_host:
+            from fast_agent.paths import resolve_home_dir, resolve_settings_start_path
             from fast_agent.ui.live.model_picker_sheet import run_live_model_selection
+            from fast_agent.ui.model_recents import load_recents
 
             settings = get_settings()
             config_path = getattr(settings, "_config_file", None)
-            env_dir = getattr(settings, "environment_dir", None)
+            env_dir = resolve_settings_start_path(settings)
+            home = None if settings._fast_agent_no_home else resolve_home_dir(settings)
+            recents = await asyncio.to_thread(load_recents, home)
             kwargs: dict[str, Any] = {
                 "config_path": config_path,
                 "env_dir": env_dir,
                 "initial_provider": initial_provider,
                 "default_model": default_model,
-                "recent_models": self._collect_recent_models(),
-                "activate_provider_fn": self._activate_model_provider,
+                "recent_models": tuple(dict.fromkeys((*self._collect_recent_models(), *recents))),
+                "activate_provider_fn": self.activate_model_provider,
                 "agent_name": self.agent_name,
             }
             if "is_turn_active" in inspect.signature(run_live_model_selection).parameters:
@@ -1035,7 +1033,10 @@ def _live_help_markdown(
     plugin_keymap: Any | None = None,
 ) -> str:
     common_cmds = (
+        "- Input (`Ctrl+T` toggles multiline): in normal mode, `Enter` sends and `Ctrl+J` inserts a newline; in multiline mode, `Enter` inserts a newline and `Ctrl+J` sends.\n"
         "- `/clear` clear transcript · `/inspector` or `F4` toggle inspector · `/minimal` / `/calm` / `/detail` or `F3` disclosure · `/copy` or `Ctrl+Y` copy latest · `/queue` or `Alt+Q` mid-turn queue · `/exit` quit\n"
+        "- Model references: `^m:` / `^model:` or `Ctrl+Space` after “model ” · `^delegate:` Herdr snippet · `Ctrl+X i` insert a model · `Ctrl+X m` switch chat model\n"
+        "- Herdr terminals: `^h:` / `^herdr:` · `Tab` insert address · `Ctrl+P` peek · `Ctrl+G` go to\n"
         "- Composer & search: `Alt+T` stage `^tool:` functions · `Ctrl+P` find file · `Ctrl+R` history search · `Ctrl+E` external editor · `Tab` / `Ctrl+Space` complete · `Ctrl+A` attach file as `^file:` · `Ctrl+W` pop path segment · `F10` clear attachments\n"
         "- MCP: `/mcp` servers · `/mcp cache` tool catalog cache · `/mcp connect <target> [--name <n>]` (alias `/connect`) · `/mcp attach|disconnect|reconnect <server>` · `/a2a` remote agents\n"
         "- Standard commands: `/model` / `/model switch`, `/image-gen`, `/tools` / `/tools select`, `/a2a`, `/tasks`, `/events`, `/process`, `/skills`, `/session`, `/compact`, `/warm`, `/prompts`, `/system`, `/usage`, `/subagents`, `/card`, `/agent`, `/plugins` (`/plugins review`), `/reload`, `/attach`, `!` / `!cmd` / `!!` / `!!!cmd`\n"
@@ -1052,7 +1053,7 @@ def _live_help_markdown(
         return (
             "Live stream commands & keys:\n"
             + common_cmds
-            + "- Keys: `Ctrl+O` full-screen view · `Ctrl+T` multiline · `Shift+Enter` newline · `Ctrl+Z` undo · `Alt+R` reflow · `Ctrl+L` redraw · `Esc` stop/close"
+            + "- Keys: `Ctrl+O` full-screen view · `Shift+Enter` newline · `Ctrl+Z` undo · `Alt+R` reflow · `Ctrl+L` redraw · `Esc` stop/close"
             + plugin_line
         )
     return (
@@ -3640,9 +3641,17 @@ async def _live_model_switch(
                     initial_provider = getattr(prov, "config_name", None) or (
                         str(prov) if prov else None
                     )
-                    default_model = getattr(llm, "model_name", None)
+                    from fast_agent.commands.model_capabilities import resolve_resolved_model
+
+                    resolved = resolve_resolved_model(llm)
+                    default_model = (
+                        resolved.selected_model_name
+                        if resolved
+                        else getattr(llm, "model_name", None)
+                    )
         if default_model is None and args.store is not None:
             default_model = args.store.world.model
+            initial_provider = initial_provider or args.store.world.provider or None
 
         if live_io is not None:
             selected = await live_io.prompt_model_selection(
@@ -3696,7 +3705,15 @@ async def _live_model_switch(
             switched_spec = live_io._last_selected_model
         if switched_spec:
             if live_io is not None:
+                from fast_agent.paths import resolve_home_dir
+                from fast_agent.ui.model_recents import record_recent
+
                 live_io.record_recent_model(switched_spec)
+                settings = get_settings()
+                if not settings._fast_agent_no_home:
+                    await asyncio.to_thread(
+                        record_recent, resolve_home_dir(settings), switched_spec
+                    )
             elif args.store is not None:
                 args.store.record_recent_model(switched_spec)
     return out

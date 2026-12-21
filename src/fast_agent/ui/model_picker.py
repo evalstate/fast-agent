@@ -28,6 +28,7 @@ from fast_agent.ui.model_picker_common import (
     GENERIC_CUSTOM_MODEL_SENTINEL,
     LLAMACPP_PROVIDER_KEY,
     REFER_TO_DOCS_PROVIDERS,
+    VERTEX_DOCTOR_COMMANDS,
     ModelAvailability,
     ModelOption,
     ModelSource,
@@ -503,6 +504,15 @@ class _SplitListPicker:
         model_count = len(models)
         model_position = self.state.model_index + 1 if model_count > 0 else 0
 
+        doctor_command = VERTEX_DOCTOR_COMMANDS.get(provider.option_key)
+        vertex_hint = (
+            f"{doctor_command} · {provider.disabled_reason or status}"
+            if doctor_command and not provider.active
+            else None
+        )
+        if provider.provider is Provider.ANTHROPIC_VERTEX and provider.active:
+            status = "ADC found · model access not checked"
+
         if self._is_narrow():
             width = self._terminal_cols()
             if self._models_focused():
@@ -515,19 +525,17 @@ class _SplitListPicker:
                 status_line = f"{scope.capitalize()} · {model_count} models · {status}"
                 keys = "↑↓ Enter/→ models c scope q"
             return [
-                ("class:focus", truncate_picker_text(status_line, width) + "\n"),
+                ("class:focus", truncate_picker_text(vertex_hint or status_line, width) + "\n"),
                 ("class:muted", truncate_picker_text(keys, width)),
             ]
 
+        status_line = vertex_hint or (
+            f"Provider: {provider_name} ({status}) | "
+            f"Scope: {scope} | Focus: {self._focused_panel_name()} | "
+            f"Model: {model_position}/{model_count}{warning}"
+        )
         return [
-            (
-                "class:focus",
-                (
-                    f"Provider: {provider_name} ({status}) | "
-                    f"Scope: {scope} | Focus: {self._focused_panel_name()} | "
-                    f"Model: {model_position}/{model_count}{warning}\n"
-                ),
-            ),
+            ("class:focus", status_line + "\n"),
             (
                 "class:muted",
                 (

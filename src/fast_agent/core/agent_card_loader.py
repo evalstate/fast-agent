@@ -525,6 +525,9 @@ def _build_agent_data(
     )
     if "subagent_model" in raw and subagent_model is None:
         raise AgentConfigError(f"'subagent_model' must be a non-empty string in {path}")
+    herdr = raw.get("herdr")
+    if "herdr" in raw and not isinstance(herdr, bool):
+        raise AgentConfigError(f"'herdr' must be a boolean in {path}")
     image_gen_value = raw.get("image_gen")
     image_gen: bool | str | None = None
     if "image_gen" in raw:
@@ -569,6 +572,7 @@ def _build_agent_data(
         tool_only=tool_only,
         subagents=subagents,
         subagent_model=subagent_model,
+        herdr=herdr,
         image_gen=image_gen,
         harness_tools=harness_tools,
         api_key=api_key,
@@ -1094,6 +1098,7 @@ def _serialize_optional_common_fields(
         ("tool_only", True, config.tool_only),
         ("subagents", config.subagents, config.subagents is not None),
         ("subagent_model", config.subagent_model, config.subagent_model is not None),
+        ("herdr", config.herdr, config.herdr is not None),
         ("image_gen", config.image_gen, config.image_gen is not None),
         ("harness_tools", True, config.harness_tools),
         ("description", config.description, bool(config.description)),

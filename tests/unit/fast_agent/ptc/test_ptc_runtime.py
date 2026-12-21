@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import random
 import re
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -12,6 +15,8 @@ import pytest_asyncio
 from mcp_types import (
     AudioContent,
     BlobResourceContents,
+    CallToolRequest,
+    CallToolRequestParams,
     CallToolResult,
     ContentBlock,
     EmbeddedResource,
@@ -31,6 +36,7 @@ from fast_agent.agents.tool_result_channels import build_tool_result_message
 from fast_agent.agents.tool_runner import ToolRunner
 from fast_agent.config import ProgrammaticToolCallingSettings, Settings, ShellSettings
 from fast_agent.constants import (
+    FAST_AGENT_PENDING_MEDIA_ATTACHMENTS,
     FAST_AGENT_PTC_CALLS,
     FAST_AGENT_PTC_VALUE,
     FAST_AGENT_URL_ELICITATION_CHANNEL,
@@ -51,11 +57,10 @@ from fast_agent.ptc.values import MediaStore
 from fast_agent.tools.invocation_context import is_programmatic_tool_call, outer_tool_call_id
 from fast_agent.tools.local_shell_executor import LocalEnvironment
 from fast_agent.tools.shell_program_value import programmatic_shell_tool
+from fast_agent.types import PromptMessageExtended
 from fast_agent.ui import console
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from fast_agent.ptc.runtime import PtcToolFormat
 
 pytest.importorskip("pydantic_monty")
@@ -578,9 +583,34 @@ def test_instructions_show_a_concrete_tool_call_for_io() -> None:
         },
     )
 
-    code_tool, *_ = runtime.model_tools([TOOLS[0], shell])
-
+    code_tool, *_ = runtime.model_tools([TOOLS[0], programmatic_shell_tool(shell)])
     assert "e.g. `r = await bash(command=...)`" in (code_tool.description or "")
+
+    # An arbitrary first function, even one named like a shell, isn't an I/O example.
+    code_tool, *_ = runtime.model_tools([TOOLS[0], shell])
+    prose = (code_tool.description or "").split("Available functions:")[0]
+    assert "await bash(" not in prose and "await orders__get_orders(" not in prose
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read,write", [(True, False), (False, True), (True, True), (False, False)])
+async def test_io_guidance_follows_file_access(tmp_path: Path, read: bool, write: bool) -> None:
+    runtime = ProgrammaticToolRuntime(ProgrammaticToolCallingSettings(enabled=True))
+    tool = runtime.model_tools([], file_read=read, file_write=write)[0]
+    prose = (tool.description or "").split("Available functions:")[0]
+    files = prose.partition("`os` for ")[2].partition(".")[0]
+    (tmp_path / "in").write_text("test")
+    try:
+        for code, advertised in [
+            ('open("in").read()', "reading" in files),
+            ('open("out", "w").write("ok")', "writing" in files),
+            ('slice_file("in")', "slice_file(" in prose),
+        ]:
+            result = await runtime.execute({"code": code}, RecordingDispatcher(), cwd=str(tmp_path))
+            assert advertised == (not result.is_error), (code, _text(result))
+        assert ("read(n)" in prose) is read
+    finally:
+        await runtime.close()
 
 
 def test_instructions_point_runs_at_the_store_for_shared_state() -> None:
@@ -1519,6 +1549,96 @@ async def test_media_feedback_tracks_each_script_and_outbound_blocks(media_agent
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("padding", [5, 9000], ids=["short", "oversized"])
+async def test_ptc_budgets_printed_text_without_losing_staged_pngs(
+    media_agent: McpAgent, tmp_path: Path, padding: int
+) -> None:
+    # Use a distinct PNG larger than the default text budget.
+    second = tmp_path / "another.png"
+    pixels = random.Random(0).randbytes(96 * 96 * 3)
+    PILImage.frombytes("RGB", (96, 96), pixels).save(second)
+
+    async def run_code(call_id: str, code: str) -> PromptMessageExtended:
+        return await media_agent.run_tools(
+            PromptMessageExtended(
+                role="assistant",
+                tool_calls={
+                    call_id: CallToolRequest(
+                        params=CallToolRequestParams(name=PTC_TOOL_NAME, arguments={"code": code})
+                    ),
+                },
+            )
+        )
+
+    runner = ToolRunner(agent=media_agent, messages=[])
+    runner._stage_tool_response(
+        await run_code(
+            "budget",
+            "print('OUTPUT_HEAD_SENTINEL')\n"
+            f"print('a' * {padding})\n"
+            "await attach_media(source='pixel.png')\n"
+            "print('OUTPUT_MIDDLE_SENTINEL')\n"
+            "await attach_media(source='another.png')\n"
+            f"print('z' * {padding})\n"
+            "print('OUTPUT_TAIL_SENTINEL')",
+        )
+    )
+
+    tool_message, media_message = runner.delta_messages
+    assert tool_message.content == []
+    assert FAST_AGENT_PENDING_MEDIA_ATTACHMENTS not in (tool_message.channels or {})
+    assert tool_message.tool_results is not None
+    assert list(tool_message.tool_results) == ["budget"]
+    result = tool_message.tool_results["budget"]
+    assert not result.is_error, _text(result)
+    assert [block.type for block in result.content] == ["text"]
+    text = _text(result)
+    assert media_message.role == "user"
+    assert not media_message.tool_results
+    assert len(media_message.content) == 2
+    for block, path in zip(media_message.content, [tmp_path / "pixel.png", second], strict=True):
+        assert isinstance(block, ImageContent)
+        assert block.mime_type == "image/png"
+        assert base64.b64decode(block.data, validate=True) == path.read_bytes()
+
+    assert "Media: 2 staged for next turn." in text
+    assert "[Printed output truncated]" not in text
+    if padding == 5:
+        assert "OUTPUT_MIDDLE_SENTINEL" in text
+        assert "[Tool result truncated:" not in text
+        assert not media_agent._consume_pending_media_attachments()
+        return
+
+    head, notice, tail = text.partition("[Tool result truncated:")
+    assert notice and text.count(notice) == 1
+    assert "OUTPUT_HEAD_SENTINEL" in head
+    assert "OUTPUT_TAIL_SENTINEL" in tail
+    assert "OUTPUT_MIDDLE_SENTINEL" not in text
+    locator = re.search(r"available during this session at ([^\n]+?\.txt)\.", tail)
+    assert locator is not None, text
+    retained_bytes = Path(locator[1]).stat().st_size
+    assert retained_bytes < second.stat().st_size
+    assert f"of {retained_bytes} bytes" in tail
+
+    runner._stage_tool_response(
+        await run_code(
+            "recover",
+            f"lines = open({locator[1]!r}).read().splitlines()\n"
+            "print([line for line in lines if line.startswith('OUTPUT_MIDDLE_')])",
+        )
+    )
+    (recovery_message,) = runner.delta_messages
+    assert recovery_message.content == []
+    assert recovery_message.tool_results is not None
+    recovery = recovery_message.tool_results["recover"]
+    assert not recovery.is_error, _text(recovery)
+    assert [block.type for block in recovery.content] == ["text"]
+    assert "OUTPUT_MIDDLE_SENTINEL" in _text(recovery)
+    assert "[Tool result truncated:" not in _text(recovery)
+    assert not media_agent._consume_pending_media_attachments()
+
+
+@pytest.mark.asyncio
 async def test_printed_receipt_does_not_duplicate_attachment(media_agent: McpAgent) -> None:
     await media_agent.list_tools()
     result = await media_agent.call_tool(
@@ -2076,6 +2196,43 @@ async def test_nested_ptc_calls_record_start_offset_and_timing_ms(runtime) -> No
 
 
 @pytest.mark.asyncio
+async def test_error_hints_do_not_invent_a_shell(runtime) -> None:
+    runtime.model_tools([])
+    for code in ("import subprocess", "def f():\n    yield 1"):
+        result = await runtime.execute({"code": code}, RecordingDispatcher())
+        assert result.is_error
+        assert "Hint:" in _text(result)
+        assert "shell(" not in _text(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "hint"),
+    [
+        ("import re\nre.search(b'a', b'abc')", "bytes pattern"),
+        ("b'abc'.decode('latin1')", "Latin-1"),
+    ],
+)
+async def test_binary_data_errors_suggest_system_python_only_with_shell(
+    code: str, hint: str
+) -> None:
+    from fast_agent.tools.shell_tool_definitions import build_ptc_shell_tool
+
+    shell = programmatic_shell_tool(build_ptc_shell_tool(shell_name="bash"))
+    rt = ProgrammaticToolRuntime(ProgrammaticToolCallingSettings(enabled=True))
+    try:
+        for tools in ([], [shell]):
+            rt.model_tools(tools)
+            result = await rt.execute({"code": code}, RecordingDispatcher())
+            assert result.is_error
+            _, marker, guidance = _text(result).partition("Hint:")
+            assert marker and hint in guidance
+            assert ('await shell(command="python3 script.py")' in guidance) == bool(tools)
+    finally:
+        await rt.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("type_check", [True, False])
 async def test_monty_1_7_error_hints_for_unsupported_imports_and_syntax(
     type_check: bool,
@@ -2086,15 +2243,18 @@ async def test_monty_1_7_error_hints_for_unsupported_imports_and_syntax(
     rt = ProgrammaticToolRuntime(
         ProgrammaticToolCallingSettings(enabled=True, type_check=type_check)
     )
-    rt.model_tools([shell_tool])
+    rt.model_tools([shell_tool], file_read=True)
     dispatcher = RecordingDispatcher()
     try:
-        # subprocess import
-        sub_res = await rt.execute({"code": "import subprocess"}, dispatcher)
-        assert sub_res.is_error
+        # A pre-bound shell needs no subprocess import, even with file access enabled.
+        sub_res = await rt.execute(
+            {"code": 'import subprocess, textwrap\nawait shell(command="true")'}, dispatcher
+        )
+        assert sub_res.is_error and not dispatcher.calls
         sub_text = _text(sub_res)
-        assert "Hint:" in sub_text
+        assert "Remove the `subprocess` import" in sub_text
         assert "await shell(command=...)" in sub_text
+        assert "open()" not in sub_text
 
         # Unsupported stdlib modules
         for mod in ("io", "string", "difflib", "heapq", "struct"):

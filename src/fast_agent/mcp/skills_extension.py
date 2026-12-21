@@ -1,6 +1,9 @@
-"""Local wire models for the stable MCP Skills extension.
+"""Lightweight SEP-2640 capability checks and strict single-page wire models.
 
-The pinned MCP SDK does not yet provide Skills Extension request/result types.
+Keep the UI independent of the SDK's server imports. SDK Skill validation runs
+per entry in the registry, not on the whole page: a nonconforming URI or
+ambiguous skill must not hide valid siblings. Resource sizes must be JSON integers (the
+SDK model alone also accepts booleans and numeric strings).
 """
 
 from __future__ import annotations
@@ -10,10 +13,7 @@ from typing import Annotated, Any, Literal
 
 from mcp_types import (
     CacheableResult,
-    PaginatedRequestParams,
     PaginatedResult,
-    Request,
-    RequestParams,
     Resource,
     ServerCapabilities,
 )
@@ -73,17 +73,6 @@ class SkillEntry(BaseModel):
     meta: dict[str, Any] | None = Field(default=None, alias="_meta")
 
 
-class ListSkillsRequestParams(PaginatedRequestParams):
-    """Parameters for the ``skills/list`` request."""
-
-
-class ListSkillsRequest(Request[ListSkillsRequestParams, Literal["skills/list"]]):
-    """Request for the SEP-2640 skills listing."""
-
-    method: Literal["skills/list"] = "skills/list"
-    params: ListSkillsRequestParams
-
-
 class ListSkillsResult(PaginatedResult, CacheableResult):
     """The paginated, cacheable response to ``skills/list``."""
 
@@ -91,39 +80,11 @@ class ListSkillsResult(PaginatedResult, CacheableResult):
     result_type: Literal["complete"] = Field(default="complete", alias="resultType")
 
 
-class GetSkillRequestParams(RequestParams):
-    """Parameters for the ``skills/get`` request."""
-
-    uri: str = Field(alias="uri")
-
-
-class GetSkillRequest(Request[GetSkillRequestParams, Literal["skills/get"]]):
-    """Request for a single SEP-2640 skill entry."""
-
-    method: Literal["skills/get"] = "skills/get"
-    params: GetSkillRequestParams
-
-
 class GetSkillResult(CacheableResult):
     """The response to ``skills/get``."""
 
     skill: SkillEntry = Field(alias="skill")
     result_type: Literal["complete"] = Field(default="complete", alias="resultType")
-
-
-class ReadResourceDirectoryRequestParams(PaginatedRequestParams):
-    """Parameters for the SEP-2640 ``resources/directory/read`` method."""
-
-    uri: str = Field(alias="uri")
-
-
-class ReadResourceDirectoryRequest(
-    Request[ReadResourceDirectoryRequestParams, Literal["resources/directory/read"]]
-):
-    """Request for the SEP-2640 directory-read extension."""
-
-    method: Literal["resources/directory/read"] = "resources/directory/read"
-    params: ReadResourceDirectoryRequestParams
 
 
 class ReadResourceDirectoryResult(PaginatedResult, CacheableResult):

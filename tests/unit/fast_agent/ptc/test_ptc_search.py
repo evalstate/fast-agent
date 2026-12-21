@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -12,6 +13,7 @@ from mcp_types import CallToolResult, TextContent, Tool
 
 from fast_agent.config import ProgrammaticToolCallingSettings, Settings, ShellSettings
 from fast_agent.constants import FAST_AGENT_PTC_CALLS
+from fast_agent.ptc import runtime as ptc_runtime
 from fast_agent.ptc.runtime import ProgrammaticToolRuntime
 from fast_agent.ptc.search import (
     _CELL_SEARCH_BYTE_BUDGET,
@@ -200,8 +202,8 @@ def test_search_without_upfront_tool_functions() -> None:
     description = _description(runtime, [*GITHUB, *HF])
 
     assert runtime.catalog.search_active and not runtime.catalog.upfront
-    assert "call the function of the same name here" in description
-    assert "network, find them with `search_tools`" in description
+    assert "corresponding Python function" in description
+    assert "Find available functions with `search_tools`" in description
     for tool in [*GITHUB, *HF]:
         assert tool.name not in description
 
@@ -281,6 +283,65 @@ async def test_search_tools_runs_in_sandbox_and_is_recorded() -> None:
     assert search.text.strip() in text
     assert search.top_match == "github__list_issues"
     assert search.status.startswith("2 of ")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search_fails", [False, True])
+async def test_parallel_shell_and_search_use_parent_clock(
+    search_fails: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = _runtime()
+    runtime.model_tools([*_shell_tools(tmp_path), *GITHUB])
+    clock = 10.25  # 250 ms of outer invocation setup has already passed.
+    monkeypatch.setattr(ptc_runtime, "time", SimpleNamespace(perf_counter=lambda: clock))
+
+    def search(*args: Any, **kwargs: Any) -> ToolSearchResult:
+        nonlocal clock
+        clock += 0.030
+        if search_fails:
+            raise RuntimeError("lookup failed")
+        return run_tool_search(*args, **kwargs)
+
+    def observe(call_id: str, arguments: dict[str, Any], result: ToolSearchResult) -> None:
+        nonlocal clock
+        clock += 0.100  # Display work should not count toward search latency.
+
+    async def dispatch(name: str, arguments: dict[str, Any], call_id: str) -> CallToolResult:
+        nonlocal clock
+        assert name == "bash"
+        await asyncio.sleep(0)
+        clock += 0.050
+        return await _ok(name, arguments, call_id)
+
+    monkeypatch.setattr(ptc_runtime, "run_tool_search", search)
+    try:
+        result = await runtime.execute(
+            {
+                "code": (
+                    "import asyncio\n"
+                    "await asyncio.gather(bash(command='echo ok'), "
+                    "settle(search_tools(query='repository issues')))"
+                )
+            },
+            dispatch,
+            parent_call_started_at=10.0,
+            on_search=observe,
+        )
+    finally:
+        await runtime.close()
+
+    text = _text(result)
+    assert not result.is_error, text
+    assert text.startswith(f"Script completed in {'0.08' if search_fails else '0.18'}s")
+    records = {c["tool"]: c for c in (result.meta or {})[FAST_AGENT_PTC_CALLS]}
+    assert records.keys() == {"search_tools", "bash"}
+    assert records["bash"]["start_offset_ms"] >= 250.0
+    assert records["bash"]["timing_ms"] >= 50.0
+    receipt = records["search_tools"]
+    assert receipt["start_offset_ms"] >= 250.0
+    assert receipt["timing_ms"] == 30.0
+    assert receipt["status"] == ("raised" if search_fails else "completed")
+    assert receipt["is_error"] is search_fails
 
 
 def test_search_summary_distinguishes_repeated_and_empty_searches() -> None:

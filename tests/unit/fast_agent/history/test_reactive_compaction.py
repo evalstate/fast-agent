@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 import pytest
-from mcp_types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent
+from mcp_types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent, Tool
 from openai import BadRequestError as OpenAIBadRequestError
 
 from fast_agent.agents.agent_types import AgentConfig
@@ -105,6 +105,8 @@ class _ReactiveFakeLLM:
     provider: Any = None
     model_info: Any = None
     default_max_tokens: int | None = None
+    supports_compaction_tool_schemas: bool = False
+    call_tools: list[list[Tool] | None] = field(default_factory=list)
     calls: list[list[PromptMessageExtended]] = field(default_factory=list)
     call_params: list[RequestParams | None] = field(default_factory=list)
     stream_listeners: list[Any] = field(default_factory=list)
@@ -143,6 +145,7 @@ class _ReactiveFakeLLM:
     ) -> PromptMessageExtended:
         self.calls.append(list(messages))
         self.call_params.append(request_params)
+        self.call_tools.append(tools)
         item = self.responses.pop(0)
         if isinstance(item, Exception):
             raise item
@@ -611,8 +614,10 @@ class TestReactiveCompactionEndToEnd:
         assert llm._context_window_override is None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("supports_schemas", [True, False])
     async def test_client_summary_retries_once_with_tighter_budget_when_summary_overflows(
         self,
+        supports_schemas: bool,
     ) -> None:
         from fast_agent.history.compaction import _client_summary, estimate_tokens
 
@@ -628,7 +633,9 @@ class TestReactiveCompactionEndToEnd:
             ],
             context_window=65_536,
             current_context_tokens=50_000,
+            supports_compaction_tool_schemas=supports_schemas,
         )
+        tools = [Tool(name="search", input_schema={"type": "object"})]
         dense_code = [Prompt.user("def f():\n" + ("    x = 1 + 2\n" * 1_500)) for _ in range(12)]
 
         checkpoint = await _client_summary(
@@ -637,7 +644,12 @@ class TestReactiveCompactionEndToEnd:
             "Summarize conversation.",
             "Summarize conversation.",
             context_window=65_536,
+            tools=tools,
         )
+        assert llm.call_tools == ([tools, tools] if supports_schemas else [None, None])
+        for params in llm.call_params:
+            assert params is not None
+            assert params.sampling_tool_choice == ("none" if supports_schemas else None)
         assert checkpoint.text == "Tighter retried checkpoint summary."
         assert len(llm.calls) == 2
         assert estimate_tokens(llm.calls[1]) < estimate_tokens(llm.calls[0])

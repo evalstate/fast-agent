@@ -5,6 +5,7 @@ import time
 from hashlib import sha256
 from typing import Any
 
+import frontmatter
 import pytest
 from mcp_types import (
     AudioContent,
@@ -417,6 +418,7 @@ async def test_dynamic_skill_verifies_frontmatter_and_lists_via_paginated_read_d
         "---\n"
         "name: dynamic-demo\n"
         "description: dynamic description\n"
+        "on: yes\n"
         "allowed-tools: bash\n"
         "---\n"
         "# Dynamic Skill\n"
@@ -427,6 +429,7 @@ async def test_dynamic_skill_verifies_frontmatter_and_lists_via_paginated_read_d
         frontmatter={
             "name": "dynamic-demo",
             "description": "dynamic description",
+            "on": "yes",
             "allowed-tools": "bash",
         },
         dynamic=True,
@@ -462,6 +465,7 @@ async def test_dynamic_skill_verifies_frontmatter_and_lists_via_paginated_read_d
     read_res = await agg.mcp_skills.read_skill_or_file("dyn", uri=entry.uri)
     assert read_res.manifest_kind == "dynamic"
     assert read_res.text is not None and "allowed-tools" not in read_res.text
+    assert frontmatter.loads(read_res.text)["on"] == "yes"
 
     listed = await agg.mcp_skills.list_files("dyn", entry.uri)
     assert listed.manifest_kind == "dynamic"

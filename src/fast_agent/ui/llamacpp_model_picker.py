@@ -252,15 +252,20 @@ class _LlamaCppModelPicker:
             return self._training_context_by_model[model.model_id]
         return model.training_context_window
 
-    def _runtime_context_label(self, model_id: str) -> str:
+    def _runtime_context_label(self, model: "LlamaCppModelListing") -> str:
+        model_id = model.model_id
+        runtime_context = (
+            self._runtime_context_by_model.get(model_id) or model.runtime_context_window
+        )
+        if runtime_context is not None:
+            return str(runtime_context)
         if model_id in self._runtime_context_errors:
             return "unavailable"
         if model_id in self._runtime_context_loading:
             return "loading..."
         if model_id not in self._runtime_context_loaded:
             return "not loaded"
-        runtime_context = self._runtime_context_by_model.get(model_id)
-        return "?" if runtime_context is None else str(runtime_context)
+        return "?"
 
     def _ensure_runtime_context_loading(self) -> None:
         model_id = self.current_model.model_id
@@ -435,9 +440,15 @@ class _LlamaCppModelPicker:
             "train ",
             "",
         )
-        runtime_context = self._runtime_context_label(model.model_id)
+        runtime_context = self._runtime_context_label(model)
+        configured_context = model.configured_context_window
         if self._is_narrow():
             width = self._terminal_cols()
+            context_line = f"Ctx: {training_context} / {runtime_context}"
+            if configured_context is not None:
+                context_line = (
+                    f"Ctx: cfg {configured_context} / {training_context} / {runtime_context}"
+                )
             keys = (
                 "Enter action · Esc quit"
                 if self._models_focused()
@@ -447,19 +458,18 @@ class _LlamaCppModelPicker:
                 ("", truncate_picker_text(model.model_id, width) + "\n"),
                 (
                     "class:focus",
-                    truncate_picker_text(f"Ctx: {training_context} / {runtime_context}", width)
-                    + "\n",
+                    truncate_picker_text(context_line, width) + "\n",
                 ),
                 ("class:muted", truncate_picker_text(action.label.rstrip(), width) + "\n"),
                 ("class:muted", truncate_picker_text(keys, width)),
             ]
         focus_hint = "models" if self._models_focused() else "actions"
+        context_line = f"context: training: {training_context} / runtime: {runtime_context}"
+        if configured_context is not None:
+            context_line += f" / configured: {configured_context}"
         return [
             ("", f"{model.model_id}\n"),
-            (
-                "class:focus",
-                f"context: training: {training_context} / runtime: {runtime_context}\n",
-            ),
+            ("class:focus", f"{context_line}\n"),
             ("class:muted", f"selected action: {action.label} — {action.summary}\n"),
             ("class:muted", "Import writes a reusable overlay for this model.\n"),
             (

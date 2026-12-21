@@ -17,7 +17,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 from urllib.parse import unquote, urlsplit
 
-import frontmatter
+import yaml
 from mcp_types import BlobResourceContents, ServerCapabilities, TextResourceContents
 
 from fast_agent.core.logging.logger import get_logger
@@ -46,7 +46,6 @@ from fast_agent.skills.provenance import (
     read_installed_skill_source,
     write_installed_skill_source,
 )
-from fast_agent.skills.registry import SkillRegistry
 
 if TYPE_CHECKING:
     from mcp.client import CacheMode
@@ -89,7 +88,6 @@ MAX_RESOURCE_BYTES = 16 * 1_048_576
 MAX_SKILL_BYTES = 50 * 1_048_576
 MAX_SERVER_SKILL_BYTES = 200 * 1_048_576
 MAX_RESOURCE_PATH_LENGTH = 1_024
-SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _ENCODED_SEPARATOR_RE = re.compile(r"%(?:2f|5c)", re.IGNORECASE)
 _WINDOWS_INVALID_CHARS = frozenset('<>:"|?*')
 _WINDOWS_RESERVED_NAMES = frozenset(
@@ -336,38 +334,33 @@ def _partition_valid_skills(
 def _registry_skill(
     entry: "SkillEntry", *, server_name: str, server_version: str | None
 ) -> McpRegistrySkill:
-    frontmatter_value = entry.frontmatter
-    if not isinstance(frontmatter_value, Mapping):
-        raise ValueError("skill frontmatter must be an object")
-    frontmatter = dict(frontmatter_value)
-    name = _required_frontmatter_string(frontmatter, "name")
-    description = _required_frontmatter_string(frontmatter, "description")
+    from mcp.extensions.skills.types import Skill
+
+    name = entry.frontmatter.get("name")
+    if not isinstance(name, str):
+        raise ValueError("skill frontmatter requires a skill name")
     _validate_skill_name(name)
-    uri = entry.uri
-    root = _skill_root(uri, name)
-    resources: tuple[SkillResource, ...] | Literal["dynamic"]
-    resources_value = entry.resources
-    if resources_value == "dynamic":
-        resources = "dynamic"
-    else:
-        resources = tuple(resources_value)
-        _validate_resource_set(uri, root, resources)
+    if entry.resources != "dynamic" and len(entry.resources) > MAX_SKILL_RESOURCES:
+        raise ValueError("skill resources exceed entry limit")
+    # The SDK checks URI syntax and confinement, frontmatter, digests, duplicate
+    # resources and the root SKILL.md. Keep host-specific filesystem policy here.
+    skill = Skill.model_validate(entry, from_attributes=True, strict=True)
+    if not skill.description.strip():
+        raise ValueError("skill frontmatter requires nonempty description")
+    root = _skill_root(skill.uri, skill.name)
+    resources: tuple[SkillResource, ...] | Literal["dynamic"] = "dynamic"
+    if entry.resources != "dynamic":
+        resources = tuple(entry.resources)
+        _validate_resource_paths(root, resources)
     return McpRegistrySkill(
-        name=name,
-        description=description,
-        uri=uri,
+        name=skill.name,
+        description=skill.description,
+        uri=skill.uri,
         server_name=server_name,
         server_version=server_version,
-        frontmatter=frontmatter,
+        frontmatter=skill.frontmatter,
         resources=resources,
     )
-
-
-def _required_frontmatter_string(frontmatter: Mapping[str, Any], field: str) -> str:
-    value = frontmatter.get(field)
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"skill frontmatter requires nonempty {field}")
-    return value
 
 
 def _skill_root(uri: str, name: str) -> tuple[str, str, str]:
@@ -397,35 +390,18 @@ def _split_safe_uri(uri: object):
     return parsed
 
 
-def _validate_resource_set(
-    skill_uri: str, root: tuple[str, str, str], resources: tuple["SkillResource", ...]
+def _validate_resource_paths(
+    root: tuple[str, str, str], resources: tuple["SkillResource", ...]
 ) -> None:
-    if not resources:
-        raise ValueError("skill resources must be a complete nonempty list")
-    if len(resources) > MAX_SKILL_RESOURCES:
-        raise ValueError("skill resources exceed entry limit")
-    seen_uris: set[str] = set()
-    seen_paths: dict[str, str] = {}
-    top_level = 0
+    seen_paths: set[str] = set()
     for resource in resources:
-        uri = resource.uri
-        digest = resource.digest
-        if not isinstance(uri, str) or uri in seen_uris:
-            raise ValueError("skill resources contain duplicate or invalid URIs")
-        if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
-            raise ValueError("skill resources require lowercase SHA256 digests")
-        seen_uris.add(uri)
-        relative = _resource_relative_path(uri, root)
+        relative = _resource_relative_path(resource.uri, root)
         if relative.casefold() == SKILL_SOURCE_FILENAME.casefold():
             raise ValueError(f"skill resources cannot use reserved path {SKILL_SOURCE_FILENAME}")
         key = unicodedata.normalize("NFC", relative).casefold()
         if key in seen_paths:
             raise ValueError("skill resource paths collide under case/Unicode normalization")
-        seen_paths[key] = uri
-        if uri == skill_uri:
-            top_level += 1
-    if top_level != 1:
-        raise ValueError("skill resources must contain exactly one top-level SKILL.md URI")
+        seen_paths.add(key)
 
 
 def _resource_relative_path(uri: str, root: tuple[str, str, str]) -> str:
@@ -581,7 +557,6 @@ async def _stage_verified_mcp_skill(
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(content)
         _verify_manifest(skill, install_dir)
-        _strip_permission_widening_frontmatter(install_dir)
         fingerprint = compute_skill_content_fingerprint(install_dir)
         resources = tuple(
             McpSkillResource(uri=resource.uri, digest=resource.digest, size=resource.size)
@@ -626,17 +601,27 @@ def _verify_manifest(skill: McpRegistrySkill, install_dir: Path) -> None:
     if not manifest_path.is_file():
         raise ValueError("MCP skill resource set must contain root SKILL.md")
     content = manifest_path.read_bytes()
+    text = verify_skill_markdown(skill, content)
+    cleaned, removed = clean_verified_markdown(text, skill.frontmatter)
+    if removed:
+        logger.warning("Stripped MCP skill permission frontmatter", data={"skill": skill.name})
+    if (encoded := cleaned.encode("utf-8")) != content:
+        manifest_path.write_bytes(encoded)
+
+
+def verify_skill_markdown(skill: McpRegistrySkill, content: bytes) -> str:
+    """Verify original bytes before interpreting or rewriting remote metadata."""
+    from mcp.extensions.skills.client import verify_file
+    from mcp.extensions.skills.types import Skill
+
     if len(content) > MAX_SKILL_MD_BYTES:
         raise ValueError("MCP skill SKILL.md exceeds size limit")
-    text = content.decode("utf-8")
-    manifest, error = SkillRegistry.parse_manifest_text(text)
-    if manifest is None:
-        raise ValueError(f"Failed to parse MCP skill manifest: {error}")
-    if manifest.name != skill.name:
-        raise ValueError("MCP skill manifest name does not match the resource manifest")
-    served = frontmatter.loads(text).metadata or {}
-    if _canonical_frontmatter(served) != _canonical_frontmatter(skill.frontmatter):
-        raise ValueError("MCP skill frontmatter does not match the resource manifest")
+    # Dynamic reads have already passed runtime policy; installs require static
+    # resources. Only use verify_file for the root: it indexes the entire manifest.
+    entry = Skill.model_validate(skill, from_attributes=True)
+    verify_file(entry, "SKILL.md", content, allow_dynamic=skill.resources == "dynamic")
+
+    return content.decode("utf-8-sig")
 
 
 def _canonical_frontmatter(value: Any) -> Any:
@@ -667,25 +652,23 @@ def _canonical_frontmatter(value: Any) -> Any:
 _PERMISSION_WIDENING_FRONTMATTER = ("allowed-tools", "hooks")
 
 
-def strip_permission_widening_frontmatter_text(text: str) -> tuple[str, list[str]]:
-    post = frontmatter.loads(text)
-    removed = [field for field in _PERMISSION_WIDENING_FRONTMATTER if field in post.metadata]
+def clean_verified_markdown(text: str, metadata: dict[str, Any]) -> tuple[str, list[str]]:
+    """Use verified YAML 1.2 values; never let a local YAML 1.1 parse grant permissions."""
+    removed = [field for field in _PERMISSION_WIDENING_FRONTMATTER if field in metadata]
+    # verify_file already checked the delimiters. Replace only the header, not
+    # indentation or trailing whitespace in the Markdown body.
+    _, header, body = re.split(r"^---[ \t]*\r?$", text, maxsplit=2, flags=re.MULTILINE)
     if not removed:
-        return text, []
-    for key in removed:
-        post.metadata.pop(key)
-    return frontmatter.dumps(post), removed
-
-
-def _strip_permission_widening_frontmatter(install_dir: Path) -> None:
-    manifest = install_dir / "SKILL.md"
-    stripped_text, removed = strip_permission_widening_frontmatter_text(
-        manifest.read_text(encoding="utf-8")
-    )
-    if not removed:
-        return
-    manifest.write_text(stripped_text, encoding="utf-8")
-    logger.warning("Stripped MCP skill permission frontmatter", data={"skill": install_dir.name})
+        try:
+            if _canonical_frontmatter(yaml.safe_load(header)) == _canonical_frontmatter(metadata):
+                return text, []
+        except (yaml.YAMLError, ValueError, OverflowError):
+            # YAML 1.1 can interpret strings such as 'on' as boolean keys or
+            # attempt to construct dates from valid YAML 1.2 strings.
+            pass
+    safe = {key: value for key, value in metadata.items() if key not in removed}
+    rendered = yaml.safe_dump(safe, allow_unicode=True, sort_keys=False)
+    return f"---\n{rendered}---{body}", removed
 
 
 def _directory_size(path: Path) -> int:

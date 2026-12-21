@@ -140,28 +140,61 @@ async def test_prompt_warns_and_delegates_to_interactive() -> None:
 
 
 @pytest.mark.asyncio
-async def test_interactive_uses_startup_config_for_renderer(monkeypatch) -> None:
+@pytest.mark.parametrize("configured", [False, True])
+async def test_interactive_uses_startup_config_for_renderer(monkeypatch, configured: bool) -> None:
     from fast_agent.config import Settings, TUISettings
 
-    settings = Settings(tui=TUISettings(live=True, live_mode="scrollback"))
+    bound_settings = (
+        Settings(tui=TUISettings(live_mode="scrollback", detail="calm"))
+        if configured
+        else Settings()
+    )
     agent = _Agent("main", default=True)
-    monkeypatch.setattr(agent, "context", SimpleNamespace(config=settings), raising=False)
+    monkeypatch.setattr(agent, "context", SimpleNamespace(config=bound_settings), raising=False)
     app = AgentApp(agents={"main": cast("AgentProtocol", agent)})
     monkeypatch.setattr("fast_agent.config.get_settings", lambda: Settings(tui=TUISettings()))
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     monkeypatch.setattr("sys.stdout.isatty", lambda: True)
     monkeypatch.setenv("TERM", "xterm-256color")
 
-    async def run_live(*, live_mode: str, **_kwargs) -> str:
+    async def run_live(*, live_mode: str, settings: Settings, **_kwargs) -> str:
+        assert settings is bound_settings
         return live_mode
 
-    monkeypatch.setattr("fast_agent.ui.live.runner.run_live_interactive", run_live)
-    monkeypatch.setattr(
-        "fast_agent.ui.interactive_prompt.InteractivePrompt.prompt_loop", AsyncMock()
-    )
+    def unexpected_prompt(**_kwargs):
+        pytest.fail("Live rendering must not construct the legacy prompt")
 
-    assert await app.interactive() == "scrollback"
+    monkeypatch.setattr("fast_agent.ui.live.runner.run_live_interactive", run_live)
+    monkeypatch.setattr("fast_agent.ui.interactive_prompt.InteractivePrompt", unexpected_prompt)
+
+    assert await app.interactive() == ("scrollback" if configured else "fullscreen")
     assert await app.interactive(live_mode="fullscreen") == "fullscreen"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stdin_isatty,term", [(False, "xterm"), (True, "dumb")])
+async def test_interactive_live_opt_out_and_default_non_tty_fallback(
+    monkeypatch, stdin_isatty: bool, term: str
+) -> None:
+    from fast_agent.config import Settings, TUISettings
+
+    settings = Settings(tui=TUISettings(live=True))
+    app = AgentApp(agents={"main": cast("AgentProtocol", _Agent("main", default=True))})
+    monkeypatch.setattr("fast_agent.config.get_settings", lambda: settings)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setattr(
+        "fast_agent.ui.interactive_prompt.InteractivePrompt.prompt_loop",
+        AsyncMock(return_value="legacy"),
+    )
+    assert await app.interactive(live=False) == "legacy"
+
+    monkeypatch.setattr("sys.stdin.isatty", lambda: stdin_isatty)
+    monkeypatch.setenv("TERM", term)
+    assert await app.interactive() == "legacy"
+    with pytest.raises(ValueError, match="requires a non-dumb TTY"):
+        await app.interactive(live=True)
 
 
 @pytest.mark.asyncio
@@ -199,7 +232,7 @@ async def test_prompt_records_and_reports_user_text_before_sending(monkeypatch) 
         lambda reported_session, *, agent: events.append(("report", (reported_session, agent))),
     )
 
-    result = await app.interactive(session_manager=cast("SessionManager", manager))
+    result = await app.interactive(live=False, session_manager=cast("SessionManager", manager))
 
     assert result == "done"
     assert events == [

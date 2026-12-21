@@ -21,8 +21,10 @@ from fast_agent.human_input.tool_review_prompt import use_tool_review_prompt
 from fast_agent.integrations.herdr_lifecycle import release_agent
 from fast_agent.llm.response_telemetry import observe_requests
 from fast_agent.mcp.oauth_prompt import use_live_oauth_callback_prompt
+from fast_agent.mcp.tasks_context import use_interactive_task_detach
 from fast_agent.types.llm_stop_reason import LlmStopReason
 from fast_agent.ui.console import capture_console_for_live, ensure_blocking_console
+from fast_agent.ui.display_suppression import display_chat_enabled
 from fast_agent.ui.live.command_io import (
     LIVE_EXTRA_COMMANDS,
     LiveCommandIO,
@@ -45,7 +47,10 @@ from fast_agent.ui.live.display_adapter import LiveDisplay, LiveProgressBusListe
 from fast_agent.ui.live.model import SessionActivityStore
 from fast_agent.ui.live.reducer import ActivityReducer
 from fast_agent.ui.live.stream_renderer import PrimaryStreamRenderer
+from fast_agent.ui.live.styles import sanitize_display_text
+from fast_agent.ui.markdown.renderables import build_markdown_renderable
 from fast_agent.ui.progress_display import progress_display
+from fast_agent.ui.session_exit import format_session_exit_message
 from fast_agent.ui.startup_screen import startup_screen
 from fast_agent.ui.terminal_streams import (
     ensure_blocking_tty_outputs,
@@ -97,9 +102,10 @@ def _drain_queued_startup_notices(reducer: ActivityReducer) -> None:
     them as separate pre-turn notices.
     """
     try:
-        from fast_agent.ui import enhanced_prompt
-        from fast_agent.ui.prompt import input as prompt_input
-
+        # Queuing a notice already loads prompt.input. Don't load either classic
+        # prompt module just to inspect its otherwise-empty queue.
+        prompt_input = sys.modules.get("fast_agent.ui.prompt.input")
+        enhanced_prompt = sys.modules.get("fast_agent.ui.enhanced_prompt")
         notices = list(getattr(prompt_input, "_startup_notices", ()) or ())
         if hasattr(prompt_input, "_startup_notices"):
             prompt_input._startup_notices.clear()
@@ -515,6 +521,25 @@ def prepare_workbench_size() -> None:
                     os.environ.pop(key)
 
 
+def _print_exit_reply(response: str, settings: Settings) -> None:
+    from fast_agent.ui.console import rich_print
+
+    text = sanitize_display_text(response).strip("\n")
+    if not text.strip():
+        return
+    rich_print(
+        build_markdown_renderable(
+            text,
+            code_theme=settings.logger.code_theme,
+            escape_xml=True,
+            render_fences_with_syntax=settings.logger.render_fences_with_syntax,
+            code_word_wrap=settings.logger.code_word_wrap,
+        ),
+        soft_wrap=True,
+    )
+    rich_print()
+
+
 async def run_live_interactive(
     *,
     prompt_provider: Any,
@@ -528,10 +553,10 @@ async def run_live_interactive(
     session_manager: Any | None = None,
     harness_session: Any | None = None,
     live_mode: Literal["fullscreen", "scrollback"] = "fullscreen",
+    settings: Settings | None = None,
 ) -> str:
-    """Run an interactive `--live` TUI session (`workbench` or `stream`)."""
+    """Run an interactive live TUI session (fullscreen or scrollback)."""
     from fast_agent.human_input.elicitation_handler import use_live_elicitation_prompt
-    from fast_agent.mcp.tasks_manager import use_interactive_task_detach
 
     del agent_types, pinned_agent
 
@@ -543,7 +568,8 @@ async def run_live_interactive(
     if unwrap_tty_stream(output) is None or os.environ.get("TERM", "").lower() == "dumb":
         raise ValueError("live interactive mode requires a non-dumb TTY stdout")
 
-    settings = get_settings()
+    if settings is None:
+        settings = get_settings()
     tui_settings = settings.tui
 
     if startup is None:
@@ -717,6 +743,7 @@ async def run_live_interactive(
     )
 
     final_exit_reason: str | None = None
+    scrollback_reply_id: str | None = None
     with ExitStack() as stack:
         # Register display restoration before swapping any agent/LLM display so
         # startup failures always recover original displays.
@@ -812,6 +839,8 @@ async def run_live_interactive(
 
         loop = asyncio.get_running_loop()
         shared_completion_adapter = CompletionAdapter(
+            settings=settings,
+            recent_models=lambda: store.recent_models,
             agents=controller.available_agents,
             current_agent=controller.current_agent,
             agent_provider=prompt_provider,
@@ -846,10 +875,12 @@ async def run_live_interactive(
                         detail=handoff.detail,
                         shared_renderer=shared_stream_renderer,
                         completion_adapter=shared_completion_adapter,
+                        settings=settings,
                     )
                     pending_prompt = ""
                     handoff.handoff_turn_task = None
                     if stream_handoff.reason == "switch_to_workbench":
+                        scrollback_reply_id = controller.last_response_turn_id
                         handoff = stream_handoff
                         active_mode = "fullscreen"
                         continue
@@ -887,10 +918,11 @@ async def run_live_interactive(
                             adopted_turn_task=handoff.handoff_turn_task,
                             completion_adapter=shared_completion_adapter,
                             plugin_keymap=controller.plugin_keymap,
+                            settings=settings,
                             **controller.build_shortcut_callbacks(),
                         )
+                        app.disclosure = handoff.detail
                     handoff.handoff_turn_task = None
-                    app.disclosure = handoff.detail
 
                     wake_task = asyncio.create_task(
                         background_wake_pump(
@@ -960,6 +992,18 @@ async def run_live_interactive(
             release_agent()
 
     if final_exit_reason != "terminal_hangup":
+        # The alternate screen is gone. Don't repeat a reply already in scrollback
+        # or bring back text from a cleared or replaced transcript.
+        reply_id = controller.last_response_turn_id
+        if (
+            active_mode == "fullscreen"
+            and reply_id != scrollback_reply_id
+            and settings.logger.show_chat
+            and display_chat_enabled()
+            and any(turn.turn_id == reply_id for turn in reversed(store.turns))
+        ):
+            _print_exit_reply(controller.last_response, settings)
+
         if final_exit_reason == "ctrl_d":
             exit_lead: str | None = "Ctrl+D received; "
         elif final_exit_reason == "ctrl_c":
@@ -970,7 +1014,6 @@ async def run_live_interactive(
             exit_lead = None
         if exit_lead is not None:
             from fast_agent.ui.console import rich_print
-            from fast_agent.ui.interactive_prompt import format_session_exit_message
 
             rich_print(
                 format_session_exit_message(
@@ -995,6 +1038,7 @@ async def _run_stream_mode(
     detail: DisclosureLevel,
     shared_renderer: PrimaryStreamRenderer | None = None,
     completion_adapter: Any | None = None,
+    settings: Settings | None = None,
 ) -> HostHandoff:
     from fast_agent.ui.live.sheet_host import TextSheet, make_selection_sheet
     from fast_agent.ui.live.stream_session import StreamSession
@@ -1104,6 +1148,8 @@ async def _run_stream_mode(
         output_stream=sys.stdout,
         agent_completions=controller.available_agents,
         completion_adapter=completion_adapter,
+        settings=settings,
+        activate_model_provider=command_io.activate_model_provider,
         allow_mode_switch=True,
         initial_multiline=initial_multiline,
         initial_history=initial_history,

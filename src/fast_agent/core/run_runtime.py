@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import sys
 from argparse import Namespace
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import asynccontextmanager, suppress
 from typing import TYPE_CHECKING, Any, cast
 
 from fast_agent.core.exceptions import (
@@ -28,6 +28,7 @@ from fast_agent.core.server_runtime import (
 from fast_agent.core.shutdown import TUI_SHUTDOWN_TIMEOUT_SECONDS, ShutdownBudget
 from fast_agent.mcp.prompts.prompt_load import load_prompt
 from fast_agent.tools.environment_registry import UnknownEnvironmentError, environment_name
+from fast_agent.ui.one_shot import one_shot_display
 from fast_agent.ui.usage_display import finalize_usage_report
 from fast_agent.utils.transports import uses_protocol_stdio
 
@@ -45,6 +46,7 @@ if TYPE_CHECKING:
     from fast_agent.interfaces import AgentProtocol
     from fast_agent.tools.environment_registry import EnvironmentSelection
     from fast_agent.types import PromptMessageExtended
+    from fast_agent.ui.live.one_shot import OneShotScrollback
 
 logger = get_logger(__name__)
 
@@ -137,10 +139,23 @@ class FastAgentRunMixin:
             raise SystemExit(1)
         return wrapper._agent(agent_name)
 
-    @contextmanager
-    def _one_shot_agent(self, state: ManagedRunState, agent_name: str | None):
+    @asynccontextmanager
+    async def _one_shot_agent(
+        self,
+        state: ManagedRunState,
+        settings: RunSettings,
+        agent_name: str | None,
+        prompt_payload: str | list[PromptMessageExtended],
+    ) -> AsyncGenerator[tuple[AgentProtocol, OneShotScrollback | None]]:
         try:
-            yield self._get_selected_agent(state.wrapper, state.active_agents, agent_name)
+            agent = self._get_selected_agent(state.wrapper, state.active_agents, agent_name)
+            async with one_shot_display(
+                state.wrapper,
+                agent,
+                prompt_payload,
+                enabled=not settings.quiet_mode and not settings.server_mode,
+            ) as view:
+                yield agent, view
         except Exception as exc:
             display_agent = agent_name or "<default>"
             print(f"\n\nError sending message to agent '{display_agent}': {exc!s}")
@@ -157,9 +172,11 @@ class FastAgentRunMixin:
             return
 
         agent_name = getattr(self.args, "agent", None)
-        with self._one_shot_agent(state, agent_name) as agent:
+        async with self._one_shot_agent(state, settings, agent_name, message) as (agent, view):
             response = await agent.send(message)
-            if settings.quiet_mode:
+            if view is not None:
+                view.finish(response)
+            elif settings.quiet_mode:
                 print(f"{response}")
 
     async def _handle_prompt_file_mode(
@@ -173,9 +190,11 @@ class FastAgentRunMixin:
 
         agent_name = getattr(self.args, "agent", None)
         prompt: list[PromptMessageExtended] = load_prompt(prompt_file)
-        with self._one_shot_agent(state, agent_name) as agent:
+        async with self._one_shot_agent(state, settings, agent_name, prompt) as (agent, view):
             prompt_result = await agent.generate(prompt)
-            if settings.quiet_mode:
+            if view is not None:
+                view.finish(prompt_result.last_text() or "")
+            elif settings.quiet_mode:
                 print(f"{prompt_result.last_text()}")
 
     async def _stop_watch_task(self) -> None:

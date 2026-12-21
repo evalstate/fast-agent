@@ -9,8 +9,8 @@ social:
 
 ## Compatibility
 
-`fast-agent` implements the stable
-[Skills Extension](https://github.com/modelcontextprotocol/ext-skills/blob/main/specification/stable/skills.mdx)
+`fast-agent` implements the provisional
+[Skills Extension](https://github.com/modelcontextprotocol/ext-skills/blob/main/specification/beta/skills.mdx)
 (`io.modelcontextprotocol/skills`) for **live runtime MCP skills** as well as
 optional local-copy installation.
 
@@ -24,6 +24,11 @@ an MCP-backed skills registry. Opening `/skills registry` calls the paginated
 `resources/read`, and requires each downloaded file to match its declared
 byte size and SHA-256 digest before writing the local copy. Sidecar metadata
 records the host-assigned MCP server identity, skill URI, and resource manifest.
+
+The MCP Python SDK verifies `SKILL.md` against the advertised frontmatter
+using YAML 1.2. Quote ambiguous strings such as `yes` for compatibility with
+local YAML 1.1 readers. Avoid duplicate keys, aliases and tags. The SDK limits
+the YAML header to 65,536 characters and 32 levels of nesting.
 
 !!! warning "Integrity is not trust"
 
@@ -51,7 +56,7 @@ revisions.
 
 ## Trying it
 
-Run or connect to a server using the stable Skills wire format described above.
+Run or connect to a server using the Skills wire format described above.
 This example uses the hosted Hugging Face MCP Server:
 
 ```text
@@ -73,12 +78,19 @@ Listings show `integrity: SHA-256 manifest; checked on install` when the server
 supplies a complete resource manifest. A listing has not yet checked the served
 file bytes.
 
+The fullscreen Live demo uses a local `field-guide` MCP server with three sample
+skills. It opens the catalog from `/mcp`, searches for `field-notes`, and installs
+a local copy to demonstrate the manifest check. For normal use, leave MCP skills
+on the server and use them live at runtime.
+
 <div
   class="fa-terminal-demo"
+  role="group"
+  aria-label="Fullscreen Live demo: browse an MCP skills catalog and verify a local copy"
   data-fa-asciinema-cast="../../assets/tui/skills-over-mcp.cast"
   data-fa-asciinema-cols="96"
-  data-fa-asciinema-rows="22"
-  data-fa-asciinema-poster="npt:0:02"
+  data-fa-asciinema-rows="26"
+  data-fa-asciinema-poster="npt:0:08.4"
   data-fa-asciinema-speed="1"
   data-fa-asciinema-idle-time-limit="1.3"
   data-fa-asciinema-fit="width"

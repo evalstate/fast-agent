@@ -129,6 +129,75 @@ async def test_catalog_ptc_contract(model: str, profile: ShellToolProfile) -> No
         await agent.shutdown()
 
 
+@pytest.mark.parametrize("shell_name", ["pwsh", "PowerShell.exe", "cmd", "bash"])
+def test_canonical_help_tracks_the_execution_shell(
+    monkeypatch: pytest.MonkeyPatch, shell_name: str
+) -> None:
+    import logging
+
+    from fast_agent.ptc import ProgrammaticToolRuntime
+    from fast_agent.tools.shell_runtime import ShellRuntime
+
+    monkeypatch.setattr(
+        "fast_agent.tools.local_shell_executor.shell_runtime_info",
+        lambda: {"name": shell_name, "path": None},
+    )
+    shell = ShellRuntime(
+        activation_reason="test",
+        logger=logging.getLogger(__name__),
+        canonical_ptc=True,
+        process_poll_max_wait_seconds=75,
+    )
+    runtime = ProgrammaticToolRuntime(ProgrammaticToolCallingSettings())
+    shell.set_process_poll_default_wait_seconds(25)
+    description = runtime.model_tools(shell.tools, file_read=True)[0].description or ""
+    assert f"in {shell_name}." in description
+    assert "0–75 seconds (default 25" in description
+    assert "background=True" in description
+    assert "check: True waits and raises" in description
+    if shell_name == "bash":
+        assert "head -c" in description and "nohup" in description
+        assert "PowerShell" not in description
+    else:
+        assert "head -c" not in description and "nohup" not in description
+        assert 'command="python script.py"' in description
+        if shell_name == "cmd":
+            assert "Do not detach with start." in description
+        else:
+            assert "Get-Content" in description and "Format-Hex" in description
+            assert "Start-Job" in description and "trailing &" in description
+
+
+@pytest.mark.asyncio
+async def test_compact_help_retains_argument_semantics_and_single_staging_rule() -> None:
+    agent = McpAgent(
+        AgentConfig(name="docs", servers=[], shell=True, model="passthrough"),
+        context=Context(
+            config=Settings(shell_execution=ShellSettings(enable_attach_media="on")),
+            ptc_enabled=True,
+        ),
+    )
+    try:
+        surface = await agent.tool_surface()
+        for name in ("shell", "process", "edit_file", "write_text_file", "attach_media"):
+            entry = surface.find(name)
+            assert entry is not None and entry.stub is not None
+            assert "Args:" in entry.stub
+            for arg in entry.tool.input_schema["properties"]:
+                assert f"        {arg}: " in entry.stub
+        description = (await agent.list_tools()).tools[0].description or ""
+        assert "overwrite" in description and "fails if the file exists" in description
+        assert "non-overlapping matches" in description
+        assert "Assign the final call's result to a variable to suppress its output." in description
+        assert "Suppresses normal auto-yield" in description
+        assert "combined text in `content`" in description
+        assert description.count("receipt, not a media handle") == 1
+        assert "Printing handles does not attach them" in description
+        assert "no embedded MIME types advertised" in description
+    finally:
+        await agent.shutdown()
+
+
 def test_canonical_timeout_schema_matches_enforced_limit() -> None:
     tool = build_ptc_shell_tool(shell_name="bash")
     timeout = tool.input_schema["properties"]["timeout"]
@@ -169,8 +238,10 @@ async def test_canonical_stubs_keep_enums_but_not_schema_bounds_or_shell_aliases
         command = surface.find("shell")
         assert command is not None and command.stub is not None
         assert "For longer work, omit timeout" in command.stub
-        assert "process(action='wait')" in command.stub
-        assert "background=true for servers or services" in command.stub
+        assert "wait action of `process`" in command.stub
+        assert "stop action of `process`" in command.stub
+        assert "background=True for servers or services" in command.stub
+        assert not re.search(r"background=(true|false)\b", command.stub)
         descriptions = [tool.description or "" for tool in (await agent.list_tools()).tools]
         assert any("await shell(" in text for text in descriptions)  # the code tool's text
         assert not any("Instructions may call the shell" in text for text in descriptions)

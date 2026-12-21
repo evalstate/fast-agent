@@ -1,0 +1,419 @@
+---
+title: ATIF v2
+description: Record and inspect ATIF v2 event logs and trajectories, including subagent calls, Herdr workers, retries and tool results.
+social:
+  title: ATIF v2
+  tagline: Record model calls, tool results and worker trajectories.
+  description: Inspect live event logs and consolidated trajectories from fast-agent.
+  alt: fast-agent social card — ATIF v2
+---
+
+# ATIF v2
+
+`fast-agent go --atif2` records an execution in the
+[Agent Trajectory Interchange Format](https://github.com/harbor-framework/atif)
+(ATIF v2.0). It writes events during the run and consolidates them into
+trajectories when recording ends. A trajectory groups the steps and tool
+actions of one agent. A single run can contain several trajectories.
+
+[Download example recordings](#example-recordings) or
+[record a new run](#record-a-new-run).
+
+<a id="export-a-saved-session"></a>
+
+Recording a resumed session captures only new work. To export previously
+saved turns as ATIF v1.8, see [Agent Traces](agent-traces.md#export-atif-v18).
+
+## Record a new run
+
+```bash
+fast-agent go --atif2 run.atif.jsonl
+```
+
+Enter prompts as usual and use `/exit` to finish. For a one-shot run, add
+`-m "..."`. Recording is independent of the terminal interface and works
+with `--no-home`.
+
+| File | Contents | Availability |
+| --- | --- | --- |
+| `run.atif-e.jsonl` | Append-only event journal, including intermediate usage reports and tool dispatches. | During and after execution. |
+| `run.atif.jsonl` | Consolidated session, trajectories, steps, actions and metrics. | After fast-agent validates both files and publishes the result. |
+
+The output name must end in `.atif.jsonl`. **Both paths must be unused.**
+Use a local filesystem that supports hard links. The recorder creates the
+journal exclusively and publishes the validated trajectory without overwriting
+an existing file.
+
+**Storage and privacy.** Both files may contain prompts, reasoning, tool
+arguments, results and inline media. The [privacy filter](privacy_filter.md)
+for saved-session exports does not apply to live capture. Review the journal,
+the trajectory and any worker files separately before sharing them.
+
+## Example recordings
+
+The [ATIF examples bucket](https://huggingface.co/buckets/evalstate/atif-v2-demo) contains unmodified fast-agent output
+from offline tests. The inputs and provider responses are synthetic.
+The bucket README links each example to its files and includes the
+commands to inspect and reproduce them.
+
+| Example | Compare |
+| --- | --- |
+| [File paging](https://huggingface.co/buckets/evalstate/atif-v2-demo#1-tool-output-limits-and-file-paging) | The original tool result in v2 and the page saved in v1.8 from the same run. |
+| [Image fitting](https://huggingface.co/buckets/evalstate/atif-v2-demo#2-images-in-a-provider-request) | Staged attachments, capability filtering and the images prepared for each request. |
+| [Streaming retries](https://huggingface.co/buckets/evalstate/atif-v2-demo#3-streaming-failures-and-usage) | A failed attempt with reported usage and one with unknown usage. |
+| [Compaction](https://huggingface.co/buckets/evalstate/atif-v2-demo#4-context-compaction) | Summary calls with and without a committed context replacement. |
+| [Interrupted tools](https://huggingface.co/buckets/evalstate/atif-v2-demo#5-interrupted-tool-batches) | The same two calls on completion, Ctrl-C and `SIGKILL`. |
+| [Subagents](https://huggingface.co/buckets/evalstate/atif-v2-demo#6-in-process-subagents) and [Herdr](https://huggingface.co/buckets/evalstate/atif-v2-demo#7-herdr-workers) | In-process child trajectories and independent worker recordings. |
+| [Code Mode](https://huggingface.co/buckets/evalstate/atif-v2-demo#8-code-mode) and [MCP events](https://huggingface.co/buckets/evalstate/atif-v2-demo#9-mcp-events-tasks-and-sampling) | Nested dispatches, task resumption and event delivery. |
+
+```bash
+hf buckets sync hf://buckets/evalstate/atif-v2-demo ./atif-v2-demo
+```
+
+## Inspect a trajectory
+
+Use the [ATIF CLI](https://github.com/harbor-framework/atif) to inspect a
+completed run, validate both files and compare the consolidated steps with
+the journal:
+
+```bash
+uvx --from "atif[cli]" atif inspect run.atif.jsonl
+uvx --from "atif[cli]" atif validate run.atif.jsonl run.atif-e.jsonl
+uvx --from "atif[cli]" atif diff run.atif.jsonl run.atif-e.jsonl
+```
+
+Each line is a JSON object. In the consolidated file, select records by
+`type`. For example, this `jq` command prints one row per trajectory:
+
+```bash
+jq -r 'select(.type == "trajectory") |
+  [.trajectory_id, .trajectory.agent.name, .trajectory.status,
+   .trajectory.step_count] | @tsv' run.atif.jsonl
+```
+
+Use `trajectory_id` to select the corresponding `step` records. Step numbers
+are local to a trajectory. The `meta` record also contains a manifest; do not
+count its entries again. A [v1.8 export and a v2 recording](agent-traces.md#record-atif-v2)
+of the same execution can have different trajectory IDs.
+
+Each `step.event_ids` entry refers to an `event.event_id` in the journal.
+Use those IDs to locate the original updates. The order of steps in a
+consolidated file does not show how concurrent agents interleaved their work.
+
+### Recover an interrupted recording
+
+An abrupt exit can leave only the journal. fast-agent flushes each event to
+the operating system but does not call `fsync` for every record. The last
+line may be incomplete. Preserve the original and consolidate to a new file:
+
+```bash
+uvx --from "atif[cli]" atif consolidate run.atif-e.jsonl -o recovered.atif.jsonl
+uvx --from "atif[cli]" atif validate recovered.atif.jsonl
+```
+
+Check the CLI diagnostics for discarded or incomplete records. A valid
+recovered file can still describe unfinished work. **A dispatch without a
+result has an unknown outcome.** Check the target system before repeating
+an action with side effects.
+
+## Record in-process subagents
+
+Enable the built-in `subagent` tool on the parent:
+
+```bash
+fast-agent go --subagents --atif2 review.atif.jsonl
+```
+
+`--subagents` makes the tool available; the model decides whether to call
+it. For example, give the parent this instruction:
+
+> Use a subagent to identify a missing boundary test for `return age >= 18`.
+> Return the subagent's proposed input and expected result.
+
+Each call creates a child trajectory in the same recording. This also
+applies to a [named agent exposed as a tool](subagents.md#2-user-defined).
+No child recording flag is required.
+
+List the subagent trajectories and their calling actions:
+
+```bash
+jq -r 'select(.type == "trajectory" and .trajectory.parent_reason == "subagent") |
+  [.trajectory_id, .trajectory.parent_trajectory_id,
+   .trajectory.parent_step_id, .trajectory.parent_action_id] | @tsv' review.atif.jsonl
+```
+
+1. Find the parent trajectory by `parent_trajectory_id`. Within it, locate
+   the step whose `step.step_id` matches `parent_step_id`.
+2. Match `parent_action_id` to `step.actions[].action_id`. The action's
+   `output` records the tool result before
+   [preview limits or hook edits](#tool-output-and-model-input).
+   The child's steps contain the delegated input, model calls and tool results.
+3. Check the child's `trajectory.status` separately. A failed spawn can
+   produce a child trajectory even if the child made no model calls.
+
+For a nested call through [Code Mode](ptc.md), `parent_action_id` points
+to the nearest declared ATIF action. The `action.child` extension links
+the inner dispatch to `child_trajectory_id` when the inner call has no
+native action of its own.
+
+`session.final_metrics` includes the in-process trajectories. Do not add
+child token counts to the session total a second time.
+
+## Record local Herdr workers
+
+A Herdr worker runs in a separate process. In a
+[Herdr terminal](herdr.md#built-in-worker-tools) with `hc` on `PATH`,
+start the coordinator with local shell access:
+
+```bash
+fast-agent go --shell --herdr --atif2 coordinator.atif.jsonl
+```
+
+Request a worker explicitly, for example:
+
+> Use `herdr_delegate` to start a worker named `review`. Ask it to check
+> the current diff for missing tests and report back without editing files.
+
+`herdr_delegate` returns after delivering the brief. The worker reports
+back separately. Keep the coordinator interactive to receive the reply;
+a one-shot command does not wait for it.
+
+### Worker files and lifecycle
+
+For a built-in fast-agent worker, `herdr_delegate` passes a new `--atif2`
+path to the child. Each launch gets a unique filename, even if the name
+`review` is reused. The default layout for one worker is:
+
+```text
+coordinator.atif-e.jsonl
+coordinator.atif.jsonl
+coordinator.children/
+    <id>.atif-e.jsonl
+    <id>.atif.jsonl
+```
+
+The worker publishes its trajectory on exit, not when it sends a reply.
+While it runs, or if it was killed, only the journal may be present. The
+coordinator can exit first. Its totals exclude worker usage. To count
+tokens across processes, sum each recording's session totals once.
+
+Built-in delegated workers can reply but cannot delegate again. For a
+nested coordinator, the next level of files goes in `<id>.children/`.
+Let fast-agent create these directories. On POSIX they must be
+owned by the current user and inaccessible to group and other users.
+Symbolic links are not accepted.
+
+### Link a worker to the coordinator
+
+The coordinator records the terminal ID and generated filename in
+`hc.launch`. To list the launches after the coordinator exits:
+
+```bash
+jq -r 'select(.type == "extension" and .extension.namespace == "ai.fast-agent"
+              and .extension.data.kind == "hc.launch") |
+  .extension.data | [.action_id, .terminal_id, .child_file] | @tsv' coordinator.atif.jsonl
+```
+
+For a built-in worker, resolve `child_file` relative to
+`coordinator.children/`. This link is available even without a shared
+session. It identifies a launch, not successful completion. For a template
+launch, `child_file` can be null.
+
+When fast-agent verifies the live parent session, the recordings also
+contain run IDs. Compare the coordinator and its direct children:
+
+```bash
+jq -r 'select(.type == "session") | .session.extensions["ai.fast-agent"] |
+  [input_filename, .run_id, .parent_run_id, .root_run_id] | @tsv' \
+  coordinator.atif.jsonl coordinator.children/*.atif.jsonl
+```
+
+Match the child's `parent_run_id` to the coordinator's `run_id`.
+`root_run_id` groups linked recordings across generations. These IDs
+identify recordings, not terminal names or filenames.
+
+### Templates and independent launches
+
+fast-agent does not rewrite a template's command line. A fresh interactive
+fast-agent process started by a template or `hc run` can inherit capture
+when it joins a verified live local parent session. An explicit child
+`--atif2` path takes precedence. In that case, check the specified location
+rather than the default directory.
+
+Automatic discovery does not apply to a remote, resumed, isolated or
+`--no-home` child. Use an explicit recording path for independent captures.
+Other programs do not inherit ATIF recording. The coordinator records its
+interactions with them, not their internal work. `--atif2-tool-errors` is
+local to each process.
+
+## Compare latency and elapsed time
+
+A provider request can include several attempts. For example, a two-second
+failed attempt, five seconds of backoff and a three-second successful attempt
+produce two inference durations (2,000 and 3,000 ms) and one request duration
+(10,000 ms).
+
+| Interval | Field | Scope |
+| --- | --- | --- |
+| Inference | `step.metrics.duration_ms` | One observed attempt. Tool execution can extend the step beyond this interval. |
+| First token | `step.metrics.time_to_first_token_ms` | Time from the start of the streaming attempt. Resets on retry. |
+| Request | `step.extensions["ai.fast-agent"].request_duration_ms` | Includes retries and backoff. Recorded on the final response. |
+| Recorded work | `final_metrics.total_duration_ms` on the trajectory or session | Span from first to last recorded work. Includes gaps and counts overlapping intervals once. |
+| Capture | `session.extensions["ai.fast-agent"].capture_duration_ms` | Includes idle time and interrupted waits. Ends before consolidation. |
+
+If several completions share one observed dispatch, fast-agent records
+the responses without assigning an inferred duration to each. Older traces
+can have `step.metrics.extensions["ai.fast-agent"].timing_scope: request`;
+in those traces `duration_ms` covers the request, not the attempt.
+
+## Account for interrupted requests
+
+A provider attempt has a `step.metrics.response_id`. Streaming events for
+the same ID update one step. Usage snapshots are cumulative: **do not sum
+journal events**. A retry has a new ID. If a timed-out attempt reports 77
+input tokens and its retry reports 11, the consolidated total is 88.
+
+Inspect `step.extensions["ai.fast-agent"]` alongside the native metrics:
+
+- `in_progress: true` means the recorder has not observed a terminal result.
+  A stream idle timeout appears as `step.error.code: stream_idle`, with
+  `stream_events_received` and `timeout_seconds` in the extension.
+- `usage_status` is `reported`, `partial` or `unknown`. A missing count is
+  distinct from a reported zero. Input totals already include cache tokens;
+  output totals already include reasoning tokens.
+
+When `provider_usage_complete` is `false` on the trajectory or session
+extension, token totals are **observed lower bounds**. Treat unfinished
+journals the same way. A missing cost does not mean the request was free.
+SDK or gateway retries may not be visible to fast-agent. Use provider
+billing records to reconcile incomplete usage.
+
+## Context compaction
+
+A summary inference has its own child trajectory (`parent_reason: compaction`).
+The child accounts for the summary tokens, even if the context
+replacement later fails. A committed replacement adds a system step to the
+parent. Follow `step.compaction.compaction_trajectory_id` to the summary
+trajectory. Its inference duration excludes preparation time.
+
+The [compaction](compaction.md) offsets describe the message history before
+replacement, not ATIF step numbers. This matters when the agent resumed with
+history from before capture. `tokens_after_estimate` is an estimate of context
+size, not a provider usage report.
+
+## Diagnose a failed tool
+
+| Outcome | Recorded evidence |
+| --- | --- |
+| Tool returned an error | `errored: true` and `error.code: tool_error`. `modified_fields.output` marks any withheld result. |
+| Local executor raised before returning | The native action has `end_time` and `error.code: tool_exception`, without a result or exception text. |
+| Wait cancelled or remote connection lost | An `action.interrupted` extension. The remote operation may still be running. |
+
+To include returned error content in both the journal and the trajectory:
+
+```bash
+fast-agent go --atif2 debug.atif.jsonl --atif2-tool-errors
+```
+
+This applies to native and nested calls in this process. Error output can
+contain credentials, paths and tracebacks. The option cannot recover an
+exception that produced no result.
+
+For an older recording, match the session and the action's
+`extensions["ai.fast-agent"].provider_call_id` to the v1 observation's
+`source_call_id` or the saved tool result. If neither retained the output,
+the error code alone cannot reconstruct it.
+
+<a id="check-what-happened-to-an-image"></a>
+
+## Tool output and model input
+
+`action.output` records the tool result. The input to a later model call can
+differ. For example, `tool_media` records that fast-agent staged an image,
+not that the provider received it. The `model.input_transform` extension
+identifies changes at three stages:
+
+| `stage` | Evidence |
+| --- | --- |
+| `tool_result` | Text preview or file page, with byte counts. |
+| `capability` | Content removed because the model does not accept that input type. |
+| `provider` | Image fitting on instrumented routes. Match `response_id` to `step.metrics.response_id`. A retry after HTTP 413 has the same `request_id` but a new `response_id`. |
+
+For `stage: tool_result`, match `call_id` to the action's
+`extensions["ai.fast-agent"].provider_call_id` within that batch.
+`before_bytes` and `after_bytes` measure UTF-8 text, excluding attachments.
+The preview size includes any recovery notice. A `file_paging` preview
+keeps whole lines and identifies the next line to read. `text_truncation`
+keeps a head and tail. The byte counts alone cannot reconstruct the preview.
+A `tool_observation` can also record an edit by an `after_tool_call` hook.
+
+Provider decisions follow image occurrences in input order. `images_after`
+counts retained images. `wire_images` can be smaller when a stateful WebSocket
+sends only the new suffix. `fit_bytes_before` and `fit_bytes_after` measure
+the portion being fitted, not necessarily the full HTTP body.
+`step.extensions["ai.fast-agent"].input_images` summarizes the attempt.
+
+Image fitting records use byte counts and SHA-256 digests rather than
+image bytes or signed URLs. A missing record does not establish
+that the input was unchanged. Request preparation does not rewrite the
+original trace content. If the recorder itself omits media, it marks the
+affected `content` or `output` array in
+[`modified_fields`](https://github.com/harbor-framework/atif/blob/python-v2.0.0/spec/v2.0/SPEC.md#field-modifications).
+
+## Record from Python
+
+Use `capture_run` to limit recording to calls inside an async context.
+Exiting the context finalizes the recording. In an
+[existing fast-agent app](../agents/defining/python_api.md):
+
+```python
+from pathlib import Path
+from fast_agent.trace import capture_run
+
+async with fast.run() as agent:
+    async with capture_run(Path("review.atif.jsonl")):
+        await agent("Review the last test failure.")
+```
+
+Set `include_tool_errors=True` on `capture_run` to include returned tool
+errors. The same file naming and privacy rules apply as for
+[`fast-agent go --atif2`](../ref/go_command.md#native-atif-v2-capture).
+
+## fast-agent extensions in ATIF v2
+
+fast-agent uses one namespace, `ai.fast-agent`, with `version: 1` inside it.
+This is the extension version, not the ATIF schema version. Standard ATIF
+readers can ignore it. Fields are optional and appear on the object they
+describe, under `extensions["ai.fast-agent"]`:
+
+| Object | Additional fields |
+| --- | --- |
+| Session | `run_id`, `root_run_id`, `parent_run_id`, `capture_duration_ms` |
+| Session and trajectory | `provider_usage_complete`, `token_totals` for incomplete accounting |
+| Agent step | `usage_status`, `input_images`, `in_progress`, `receipt` (stream snapshot), `stop_reason`, `phase`, `empty_response`, `error_content_omitted`, `order_inferred`, `stream_events_received`, `timeout_seconds`, `request_duration_ms` |
+| Step metrics | `timing_scope`, `time_to_response_ms` (first non-reasoning activity), `usage_schema`, `upstream_provider`, `requested_service_tier`, `service_tier`, `tool_use_prompt_tokens`, `observed_cost_usd_lower_bound`, `excluded_subsets` (inconsistent cache or reasoning counts) |
+| Action | `provider_call_id` links the native, unique action ID to the original call |
+| Step compaction | `strategy`, `template_messages`, `compacted_messages`, `retained_prompt_index`, `retained_prompt_messages`, `tail_messages`, `tokens_after_estimate` |
+
+Standalone records have `type: "extension"` and
+`extension.namespace: "ai.fast-agent"`. Read `extension.data.kind` to identify
+them. The data includes a timestamp, session and trajectory IDs, and the action
+ID when applicable. These records do not add steps, tokens or elapsed time to
+ATIF totals.
+
+| Source | Built-in kinds |
+| --- | --- |
+| Request, replay or resumed turn | `model.request`, `model.input_transform`, `model.replay`, `turn.resumed` |
+| Rejection, interruption, nested or undeclared execution | `action.rejected`, `action.interrupted`, `action.dispatched`, `action.received`, `action.child` |
+| Tool loop, transformed observations and generated final messages | `interrupted_tool_repair`, `tool_loop_error`, `tool_observation`, `tool_media`, `structured_finalization`, `synthetic_final` |
+| Herdr workers | `hc.launch`, `hc.worker`, `hc.message` |
+| MCP sampling | `mcp.sampling` |
+| MCP tasks (`mcp.task.` prefix) | `created`, `resumed`, `detached`, `pushed`, `polled`, `queued`, `delivered`, `acknowledged`, `cancel_requested`, `expired` |
+| MCP subscriptions (`mcp.subscription.` prefix) | `created`, `resumed`, `updated`, `switched`, `polled`, `unsubscribed`, `completed`, `terminated` |
+| MCP events (`mcp.event.` prefix) | `queued`, `dropped`, `delivered` |
+
+A native tool call normally appears in `step.actions[]`. For a nested call
+without a native action, match `action.dispatched` to `action.received` by
+`action_id`. A receipt is not another model turn. Similarly, `hc.message`
+and deliveries from [MCP tasks](../mcp/tasks.md) or [events](../mcp/events.md)
+are not additional user prompts.

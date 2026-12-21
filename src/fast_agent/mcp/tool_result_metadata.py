@@ -21,6 +21,13 @@ _MEDIA_PREVIEW_META_KEY = "fast_agent/media_preview_content"
 _DISPLAY_META_KEY = "fast_agent/display"
 
 
+class ProcessPreviewResult(CallToolResult):
+    """In-process result of a budgeted preview, including its status and recovery notice.
+
+    Not a wire metadata flag: ordinary MCP results cannot opt out of generic budgeting.
+    """
+
+
 class ToolResultDisplayMetadata(TypedDict, total=False):
     suppress_display: bool
     hide_output: bool

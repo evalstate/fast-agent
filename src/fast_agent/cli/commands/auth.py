@@ -18,6 +18,7 @@ from rich.table import Table
 from fast_agent.cli.command_support import get_settings_or_exit
 from fast_agent.cli.display import print_detail_line
 from fast_agent.core.keyring_utils import get_keyring_status
+from fast_agent.llm.provider_types import Provider
 from fast_agent.mcp.client_gateway import (
     resolve_effective_mcp_auth_mode,
     resolve_oauth_mode,
@@ -467,7 +468,7 @@ def main(
 def provider_list(
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON"),
 ) -> None:
-    """List model-provider credential status."""
+    """List stored OAuth and environment credentials for model providers."""
     views = _provider_views()
     if json_output:
         _emit_json({"providers": [asdict(view) for view in views]})
@@ -477,10 +478,50 @@ def provider_list(
 
 @provider_app.command("show")
 def provider_show(
-    provider: str = typer.Argument(..., help="Provider name: xai, codex, or copilot"),
+    provider: str = typer.Argument(
+        ..., help="Provider name: xai, codex, copilot, google-vertex, or anthropic-vertex"
+    ),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON"),
+    config_path: str | None = typer.Option(
+        None, "--config-path", "-c", help="Config file or URI (Vertex providers only)"
+    ),
 ) -> None:
-    """Show one model-provider credential."""
+    """Show one model-provider credential or Vertex setup status."""
+    from fast_agent.llm.provider.google.vertex_config import (
+        diagnose_vertex,
+        google_vertex_diagnostic_lines,
+        vertex_diagnostic_name,
+        vertex_provider_from_token,
+    )
+
+    vertex_provider = vertex_provider_from_token(provider)
+    if vertex_provider is not None:
+        name = vertex_diagnostic_name(vertex_provider)
+        status = diagnose_vertex(
+            get_settings_or_exit(config_path), provider=vertex_provider, check_cli_account=True
+        )
+        if json_output:
+            _emit_json(
+                {
+                    "provider": {
+                        "id": vertex_provider.config_name,
+                        "name": name,
+                        "state": "ready" if status.ready else "not_configured",
+                        "source": (
+                            "Application Default Credentials" if status.adc_available else None
+                        ),
+                        "expires_at": None,
+                        "access_checked": False,
+                        **asdict(status),
+                    }
+                }
+            )
+        else:
+            typer.echo(name)
+            for line in google_vertex_diagnostic_lines(status):
+                typer.echo(line)
+        return
+    _reject_non_vertex_config_path(config_path)
     view = _provider_view_for(provider)
     if json_output:
         _emit_json({"provider": asdict(view)})
@@ -493,16 +534,100 @@ class ProviderLoginMethod(str, Enum):
     BROWSER = "browser"
 
 
+def _reject_non_vertex_config_path(config_path: str | None) -> None:
+    if config_path is not None:
+        typer.echo("--config-path is only used for Vertex providers.", err=True)
+        raise typer.Exit(2)
+
+
+def _login_vertex(provider: Provider, config_path: str | None) -> None:
+    import os
+    import shutil
+    import subprocess
+
+    from fast_agent.llm.provider.google.vertex_config import (
+        ANTHROPIC_VERTEX_MODEL_GARDEN_GUIDANCE,
+        diagnose_vertex,
+        google_adc_file,
+    )
+
+    status = diagnose_vertex(get_settings_or_exit(config_path), provider=provider)
+    if status.adc_available:
+        typer.echo("Google Application Default Credentials are already available; no login needed.")
+        if status.guidance:
+            typer.echo(status.guidance)
+        return
+    if os.getenv("GOOGLE_APPLICATION_CREDENTIALS"):
+        typer.echo(
+            "GOOGLE_APPLICATION_CREDENTIALS is set, but Google Application Default Credentials "
+            "are unavailable. Fix or unset it before logging in with gcloud.",
+            err=True,
+        )
+        raise typer.Exit(1)
+    if google_adc_file().exists():
+        typer.echo(
+            "An existing gcloud Application Default Credentials file could not be used. "
+            "Check it before logging in; fast-agent will not replace it.",
+            err=True,
+        )
+        raise typer.Exit(1)
+
+    gcloud = shutil.which("gcloud")
+    if gcloud is None:
+        typer.echo(
+            "gcloud is not available on PATH. Install the Google Cloud CLI or configure "
+            "Application Default Credentials separately.",
+            err=True,
+        )
+        raise typer.Exit(1)
+    if not sys.stdin.isatty():
+        typer.echo("Vertex ADC login requires an interactive terminal.", err=True)
+        raise typer.Exit(1)
+    try:
+        result = subprocess.run([gcloud, "auth", "application-default", "login"], check=False)
+    except OSError as exc:
+        typer.echo("Could not run the Google Cloud CLI. Check that gcloud is installed.", err=True)
+        raise typer.Exit(1) from exc
+    if result.returncode:
+        typer.echo(
+            f"gcloud Application Default Credentials login exited with status {result.returncode}.",
+            err=True,
+        )
+        raise typer.Exit(1)
+    typer.echo(
+        "gcloud Application Default Credentials login completed. "
+        f"Run `fast-agent auth provider show {provider.config_name}` to check setup."
+    )
+    if provider is Provider.ANTHROPIC_VERTEX:
+        typer.echo(ANTHROPIC_VERTEX_MODEL_GARDEN_GUIDANCE)
+
+
 @provider_app.command("login")
 def provider_login(
-    provider: str = typer.Argument(..., help="Provider name: xai, codex, or copilot"),
-    method: ProviderLoginMethod = typer.Option(
-        ProviderLoginMethod.DEVICE,
+    provider: str = typer.Argument(
+        ..., help="Provider name: xai, codex, copilot, google-vertex, or anthropic-vertex"
+    ),
+    method: ProviderLoginMethod | None = typer.Option(
+        None,
         "--method",
-        help="Login method. Browser login is available for Codex accounts without device auth.",
+        help="OAuth login method (default: device). Browser login is available for Codex only.",
+    ),
+    config_path: str | None = typer.Option(
+        None, "--config-path", "-c", help="Config file or URI (Vertex providers only)"
     ),
 ) -> None:
-    """Authenticate with a model provider using device auth by default."""
+    """Log in with OAuth or use gcloud to set up Vertex credentials."""
+    from fast_agent.llm.provider.google.vertex_config import vertex_provider_from_token
+
+    vertex_provider = vertex_provider_from_token(provider)
+    if vertex_provider is not None:
+        if method is not None:
+            typer.echo("Omit --method for Vertex providers; login is handled by gcloud.", err=True)
+            raise typer.Exit(2)
+        _login_vertex(vertex_provider, config_path)
+        return
+    _reject_non_vertex_config_path(config_path)
+
     from fast_agent.auth.providers import get_oauth_provider
     from fast_agent.core.exceptions import ProviderKeyError, format_fast_agent_error
 

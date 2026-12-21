@@ -418,8 +418,13 @@ async def test_tool_search_provenance_and_live_tools_select_without_tui_warning(
     model = build_tool_capability_model(None, surface, discovered=store.discovered_tools)
     sheet = ToolCapabilitySheet(model, intent="stage")
     f0 = sheet.frame()
-    assert next(r for r in f0.rows if r.label == "create_issue").badge == "Discovered"
     assert f0.detail is not None  # Stage mode shows detail stub by default
+    sheet.handle(TextEvent("create_issue"))
+    detail = sheet.frame().detail
+    assert detail is not None
+    assert any("Discovered" in line.plain for line in detail.lines)
+    assert any("Not in context" in line.plain for line in detail.lines)
+    sheet.handle(KeyEvent("escape"))
 
     # Toggle detail off & back on with `?`
     sheet.handle(TextEvent("?"))

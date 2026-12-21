@@ -12,14 +12,28 @@ social:
 
 ## `fast-agent go` command
 
-The `go` command allows you to run an interactive agent directly from the command line without
-creating a dedicated agent.py file.
+The `go` command runs an interactive agent or a one-shot prompt without creating
+an `agent.py` file.
 
 ### Usage
 
 ```bash
 fast-agent go [OPTIONS]
 ```
+
+### Terminal display
+
+On a capable interactive terminal, Live fullscreen is the default with minimal
+detail. Use `--live-mode scrollback` to start in native terminal history, or
+press **Ctrl+O** during a Live session to switch views. `--tui` selects the
+classic interactive interface in 0.11.x; it will be removed in 0.12.0. Quiet
+or non-TTY interactive sessions keep their compatibility fallback.
+
+With `--message` or `--prompt-file`, a capable stdout TTY gets output-only Live
+scrollback, even if stdin is redirected. If stdout is redirected, `TERM=dumb`,
+or `--quiet` is set, the final text is printed once without the Live display.
+Structured output still writes only JSON to stdout. See
+[Migrating to 0.11](../guides/migrating-to-0-11.md) for the mode matrix.
 
 ### Options
 
@@ -49,6 +63,8 @@ fast-agent go [OPTIONS]
 - `--results <path>`: Write the resulting history to a file, or per-model suffixed files in comparison mode
 - `--trajectory-output <path>`: Write a self-contained ATIF v1.8 JSON trajectory for a one-shot run
 - `--trajectory-format atif`: Select the direct trajectory format (currently ATIF)
+- `--atif2-output`, `--atif2 <path.atif.jsonl>`: Capture a native ATIF v2 event journal and consolidated trajectory. Both paths must be new.
+- `--atif2-tool-errors`: With `--atif2`, retain failed tools' returned output in both files, including potentially sensitive diagnostic text. Off by default.
 
 For Harbor-style one-shot execution, keep the Fast-Agent result artifact and
 the interoperability trajectory separate:
@@ -84,9 +100,13 @@ not need to inspect Fast-Agent session files or private message channels.
 - `-xx`: Enable both local shell access and built-in subagents
 - `--no-shell`: Disable local shell/filesystem tools, even when skills or agent config request them
 - `--ptc` / `--no-ptc`: Enable or disable [programmatic tool calling](config_file.md#programmatic-tool-calling-ptc), overriding the model string, YAML configuration and model default. Local POSIX environments only.
-- `--ptc-all`: Enable programmatic tool calling with all function stubs upfront instead of deferring them behind `search_tools()`. Cannot be combined with `--no-ptc`.
+- `--ptc-search`: Enable PTC and force [tool search](config_file.md#tool-search) for eligible functions even when their stubs total 32 KiB or less. Cannot be combined with `--ptc-all` or `--no-ptc`.
+- `--ptc-all`: Enable PTC with all function stubs upfront. Cannot be combined with `--ptc-search` or `--no-ptc`.
 - `--reload`: Enable manual AgentCard reloads with `/reload`
 - `--watch`: Watch AgentCard paths and reload automatically
+- `--live`: Explicitly request Live mode. Requires interactive TTY stdin and stdout and a non-dumb terminal; cannot be combined with `--quiet` or one-shot options.
+- `--live-mode <fullscreen|scrollback>`: Choose the starting Live view; implies `--live` and has the same constraints.
+- `--tui`: Use the classic interactive interface (deprecated; removed in 0.12.0). Cannot be combined with Live or one-shot options.
 - `--timeout`, `-t <seconds>`: Maximum one-shot execution duration for `--message` or `--prompt-file` runs
 
 --8<-- "_generated/ptc_model_defaults.md"
@@ -183,6 +203,47 @@ fast-agent go -x
 fast-agent go --environment ubuntu -x
 
 ```
+
+### Native ATIF v2 capture
+
+The built-in v2 recorder is opt-in. It works with a
+one-shot command or an interactive session, independently of `--live` (the
+terminal UI). To compare v1 and v2 on **one** execution:
+
+```bash
+fast-agent go --message "$INSTRUCTION" --shell \
+  --trajectory-output logs/trajectory.json \
+  --atif2 logs/trajectory.atif.jsonl
+```
+
+- `trajectory.json` remains the self-contained v1.8 file. Leave that option
+  enabled for consumers that expect v1, including the Harbor v1 viewer.
+- `trajectory.atif-e.jsonl` is the live journal. Each event is flushed to the
+  OS before returning to the caller, not synced to durable storage. On hard
+  termination, the last line may be incomplete. A dispatched action without a
+  receipt has an **unknown** outcome; never automatically retry it.
+- `trajectory.atif.jsonl` is published after validation and consolidation on
+  exit, including handled cancellation. Use a local filesystem supporting hard
+  links. A recording error fails the requested export, not the tool call.
+
+See [Agent Traces](../guides/agent-traces.md) for format selection and
+[ATIF v2](../guides/atif.md) for inspection, recovery and Python capture.
+
+Capture starts with this execution, not the full history of a resumed agent.
+Use a new destination on every run. Runtime hooks record new inputs, model
+returns and per-tool receipts. The `ai.fast-agent` extensions distinguish
+lifecycle notifications, hook edits, synthetic replies and nested programmatic
+tool calls from new user turns or model calls. Local fast-agent herdr workers
+can [inherit capture](../guides/atif.md#record-local-herdr-workers) and write
+separate journals under `<stem>.children/`. Template commands are not rewritten.
+Background tasks that started before capture may have only their later inbox
+delivery recorded. Token totals with incomplete usage are lower bounds.
+
+**Keep both files private.** They can contain prompts, reasoning, command
+arguments, media and tool output. The recorder excludes internal replay
+channels and masks selected credential keys, but it does not sanitize
+arbitrary text. The persisted export command's `--privacy-filter` does not
+apply here. Do not upload these files without a separate privacy review.
 
 ### Machine-readable JSON output
 
@@ -330,7 +391,7 @@ fast-agent --model-url http://localhost:8000 --model "?reasoning=medium" --url h
 
 How `--model-url` resolves the endpoint:
 
-- **URL normalization and backend detection:** Accepts a bare origin or `.../v1` (schemeless `*.endpoints.huggingface.cloud` defaults to `https://`; embedded URL userinfo is rejected), probes `GET <base_url>/models`, and auto-detects **llama.cpp** (`owned_by == "llamacpp"` or `GET /props`), **vLLM** (`owned_by == "vllm"` or `max_model_len`, plus optional `GET /version`), or a **generic OpenAI-compatible** endpoint.
+- **URL normalization and backend detection:** Accepts a bare origin or `.../v1` (schemeless `*.endpoints.huggingface.cloud` defaults to `https://`; embedded URL userinfo is rejected), probes `GET <base_url>/models`, and auto-detects **llama.cpp** (`owned_by == "llamacpp"` or `GET /props`), **vLLM** (`owned_by == "vllm"`, plus optional `GET /version`), or a **generic OpenAI-compatible** endpoint.
 - **Multi-model selection:** When an endpoint serves multiple models, `--model-url` defaults to the first model marked `loaded`, or otherwise the first listed model. Pass `--model <model-id>` (or `--model "<model-id>?reasoning=medium"`) to choose a specific served model.
 - **Model metadata and live limits:** Matches `(id, root, aliases)` against the built-in `ModelDatabase` while preserving the exact discovered wire model ID, and overrides `context_window` (and clamps live `max_output_tokens`) using live server truth (`max_model_len` on vLLM, `n_ctx` / `n_predict` on llama.cpp) inside an ephemeral in-memory overlay.
 - **Fail-closed authentication precedence:**

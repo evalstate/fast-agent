@@ -5,6 +5,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from google.genai import types
 
 from fast_agent.config import Settings
 from fast_agent.context import Context
@@ -86,14 +87,11 @@ async def test_google_completion_injects_search_tool() -> None:
     llm.set_web_search_enabled(True)
 
     # Mock the client generate_content call
-    mock_response = MagicMock()
-    mock_candidate = MagicMock()
-    mock_candidate.content = MagicMock(
-        parts=[MagicMock(text="Hello", thought=False, function_call=None)]
+    mock_response = types.GenerateContentResponse(
+        candidates=[
+            types.Candidate(content=types.Content(role="model", parts=[types.Part(text="Hello")]))
+        ]
     )
-    mock_candidate.finish_reason = "STOP"
-    mock_response.candidates = [mock_candidate]
-    mock_response.usage_metadata = None
 
     mock_client = MagicMock()
     mock_client.aio = AsyncMock()
@@ -125,14 +123,11 @@ async def test_google_completion_injects_search_tool_with_custom_tools() -> None
     llm = _build_llm(model="gemini-3.5-flash")
     llm.set_web_search_enabled(True)
 
-    mock_response = MagicMock()
-    mock_candidate = MagicMock()
-    mock_candidate.content = MagicMock(
-        parts=[MagicMock(text="Hello", thought=False, function_call=None)]
+    mock_response = types.GenerateContentResponse(
+        candidates=[
+            types.Candidate(content=types.Content(role="model", parts=[types.Part(text="Hello")]))
+        ]
     )
-    mock_candidate.finish_reason = "STOP"
-    mock_response.candidates = [mock_candidate]
-    mock_response.usage_metadata = None
 
     mock_client = MagicMock()
     mock_client.aio = AsyncMock()

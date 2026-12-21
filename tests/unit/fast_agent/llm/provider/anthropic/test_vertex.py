@@ -1,10 +1,13 @@
+import httpx2
 import pytest
+from anthropic import APIStatusError
 from anthropic.types.beta import BetaToolParam
+from mcp import Tool
 from pydantic import BaseModel
 
 from fast_agent.config import AnthropicSettings, AnthropicVertexSettings, Settings
 from fast_agent.context import Context
-from fast_agent.core.exceptions import ProviderKeyError
+from fast_agent.core.exceptions import ProviderAccessError, ProviderKeyError
 from fast_agent.llm.provider.anthropic.llm_anthropic import AnthropicLLM
 from fast_agent.llm.provider.anthropic.llm_anthropic_vertex import AnthropicVertexLLM
 from fast_agent.llm.provider.anthropic.vertex_config import (
@@ -187,7 +190,9 @@ def test_vertex_client_requires_google_adc(monkeypatch) -> None:
         lambda: GoogleAdcStatus(available=False, error=RuntimeError("missing")),
     )
 
-    with pytest.raises(ProviderKeyError, match="Google ADC not found"):
+    with pytest.raises(ProviderAccessError, match="Google ADC not found"):
+        llm.validate_provider_credentials()
+    with pytest.raises(ProviderAccessError, match="Google ADC not found"):
         llm._initialize_anthropic_client()
 
 
@@ -221,7 +226,7 @@ def test_vertex_beta_support_is_selective() -> None:
     assert "structured-outputs-2025-11-13" not in beta_flags
     assert "context-1m-2025-08-07" in beta_flags
     assert "fine-grained-tool-streaming-2025-05-14" in beta_flags
-    assert "code-execution-web-tools-2026-02-09" in beta_flags
+    assert "code-execution-web-tools-2026-02-09" not in beta_flags
 
 
 def test_vertex_supports_web_search_but_not_web_fetch() -> None:
@@ -262,3 +267,79 @@ def test_vertex_auto_structured_output_mode_falls_back_to_tool_use() -> None:
     )
 
     assert structured_mode == "tool_use"
+
+
+def test_vertex_validation_requires_project_even_with_anthropic_key(monkeypatch) -> None:
+    llm = _build_vertex_llm(Settings(anthropic=AnthropicSettings(api_key="unused")))
+    monkeypatch.setattr(
+        "fast_agent.llm.provider.anthropic.llm_anthropic_vertex.detect_google_adc",
+        lambda: GoogleAdcStatus(available=True, credentials=object()),
+    )
+    monkeypatch.setattr(
+        "fast_agent.llm.provider.anthropic.vertex_config._env_setting", lambda _: None
+    )
+    with pytest.raises(ProviderAccessError, match="Google Cloud project"):
+        llm.validate_provider_credentials()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "override", "native"),
+    [
+        ("claude-sonnet-5-5", None, True),
+        ("claude-opus-5-5", None, True),
+        ("claude-fable-5-2", None, True),
+        ("claude-haiku-5-5", None, False),
+        ("claude-sonnet-4-6", None, False),
+        ("claude-sonnet-4-6", "json", True),
+    ],
+)
+async def test_vertex_structured_output_uses_legal_wire_format(
+    monkeypatch, model: str, override: str | None, native: bool
+) -> None:
+    llm = AnthropicVertexLLM(
+        context=Context(config=Settings()), model=model, structured_output_mode=override
+    )
+    monkeypatch.setattr(llm, "_initialize_anthropic_client", object)
+    request = await llm._build_anthropic_wire_request(
+        {"role": "user", "content": "Say hi."}, structured_model=_StructuredResponse
+    )
+    args = request.arguments
+    assert "structured-outputs-2025-11-13" not in args.get("betas", [])
+    if native:
+        assert args["output_config"]["format"]["type"] == "json_schema"
+        assert "tool_choice" not in args
+    else:
+        assert args["tool_choice"]["type"] == "tool"
+        assert "strict" not in args["tools"][0]
+
+
+@pytest.mark.asyncio
+async def test_current_vertex_tools_use_per_tool_streaming(monkeypatch) -> None:
+    llm = AnthropicVertexLLM(context=Context(config=Settings()))
+    monkeypatch.setattr(llm, "_initialize_anthropic_client", object)
+    request = await llm._build_anthropic_wire_request(
+        {"role": "user", "content": "Say hi."},
+        tools=[Tool(name="demo", input_schema={"type": "object"})],
+    )
+    assert request.model == "claude-sonnet-5-5"
+    assert request.arguments["tools"][0]["eager_input_streaming"] is True
+    assert "fine-grained-tool-streaming-2025-05-14" not in request.arguments.get("betas", [])
+
+
+@pytest.mark.parametrize("status", [401, 403, 404, 429])
+@pytest.mark.asyncio
+async def test_vertex_distinguishes_access_from_rate_limits(monkeypatch, status: int) -> None:
+    async def reject(*args, **kwargs):
+        response = httpx2.Response(status, request=httpx2.Request("POST", "https://example.test"))
+        raise APIStatusError("test", response=response, body=None)
+
+    monkeypatch.setattr(AnthropicLLM, "_execute_anthropic_stream", reject)
+    llm = _build_vertex_llm(Settings())
+    if status == 429:
+        with pytest.raises(APIStatusError):
+            await llm._execute_anthropic_stream()
+    else:
+        with pytest.raises(ProviderAccessError, match=f"HTTP {status}") as error:
+            await llm._execute_anthropic_stream()
+        assert "Model Garden" in str(error.value.details)

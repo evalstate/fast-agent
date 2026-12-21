@@ -1,13 +1,13 @@
 import json
 import logging
-import os
 import secrets
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Any, Literal, cast
+from typing import Any, ClassVar, Literal, cast
 
 from google import genai
+from google.auth.exceptions import DefaultCredentialsError, RefreshError
 from google.genai import (
     errors,
     types,
@@ -20,12 +20,14 @@ from mcp_types import (
 )
 from mcp_types import Tool as McpTool
 
+from fast_agent.config import GoogleSettings, GoogleVertexSettings
 from fast_agent.constants import (
     DEFAULT_MAX_ITERATIONS,
     FAST_AGENT_SAFETY_DETAILS,
+    GOOGLE_SIGNED_PARTS,
     REASONING,
 )
-from fast_agent.core.exceptions import ModelConfigError, ProviderKeyError
+from fast_agent.core.exceptions import ModelConfigError, ProviderAccessError, ProviderKeyError
 from fast_agent.llm.fastagent_llm import FastAgentLLM
 from fast_agent.llm.model_database import ModelDatabase
 from fast_agent.llm.prompt_cache import (
@@ -38,6 +40,12 @@ from fast_agent.llm.provider.google._stream_capture import (
     stream_capture_filename,
 )
 from fast_agent.llm.provider.google.google_converter import GoogleConverter, GoogleToolResult
+from fast_agent.llm.provider.google.signed_parts import signed_layout
+from fast_agent.llm.provider.google.vertex_config import (
+    google_vertex_settings,
+    vertex_location,
+    vertex_project,
+)
 from fast_agent.llm.provider.streaming_timeouts import (
     await_stream_start,
     with_stream_idle_timeout,
@@ -67,6 +75,18 @@ _GOOGLE_FLEX_VERTEX_MAX_TIMEOUT = 1800.0
 _GOOGLE_VERTEX_REQUEST_TYPE_HEADER = "X-Vertex-AI-LLM-Request-Type"
 _GOOGLE_VERTEX_SHARED_REQUEST_TYPE_HEADER = "X-Vertex-AI-LLM-Shared-Request-Type"
 _GOOGLE_VERTEX_PARTNER_MODEL_PREFIXES = ("claude",)
+_VERTEX_DOCTOR_HINT = "Run `fast-agent model doctor --provider google-vertex` to check your setup."
+_VERTEX_ACCESS_MESSAGES = {
+    401: (
+        "Google Vertex could not authenticate the request (401). "
+        "Check Application Default Credentials (ADC)."
+    ),
+    403: "Google Vertex denied access (403). Check IAM permissions and model access.",
+    404: (
+        "Google Vertex could not find the requested resource (404). "
+        "Check the model, location, and project access."
+    ),
+}
 GoogleServiceTier = Literal["flex"]
 _GOOGLE_FINISH_REASON_MAP: dict[str, LlmStopReason] = {
     "STOP": LlmStopReason.END_TURN,
@@ -142,6 +162,8 @@ class _GoogleToolBuffer:
 @dataclass(slots=True)
 class _GoogleStreamState:
     model: str
+    requested_service_tier: GoogleServiceTier | None = None
+    finish_reported: bool = False
     timeline: list["GoogleTimelineEntry"] = field(default_factory=list)
     tracker: ToolCallTracker = field(default_factory=ToolCallTracker)
     tool_buffers: dict[str, _GoogleToolBuffer] = field(default_factory=dict)
@@ -160,10 +182,21 @@ GoogleTimelineEntry = (
 )
 
 
+def _vertex_credentials_error(exc: DefaultCredentialsError | RefreshError) -> ProviderAccessError:
+    action = "refresh" if isinstance(exc, RefreshError) else "load"
+    return ProviderAccessError(
+        f"Google Vertex could not {action} Application Default Credentials (ADC).",
+        _VERTEX_DOCTOR_HINT,
+    )
+
+
 class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
     """
     Google LLM provider using the native google.genai library.
     """
+
+    _google_provider: ClassVar[Provider] = Provider.GOOGLE
+    _google_default_model: ClassVar[str] = DEFAULT_GOOGLE_MODEL
 
     def __init__(self, **kwargs) -> None:
         kwargs.pop("provider", None)
@@ -171,7 +204,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         self._web_search_override: bool | None = (
             bool(web_search_override) if isinstance(web_search_override, bool) else None
         )
-        super().__init__(provider=Provider.GOOGLE, **kwargs)
+        super().__init__(provider=self._google_provider, **kwargs)
         # Initialize the converter
         self._converter = GoogleConverter()
         self._init_reasoning(kwargs)
@@ -214,7 +247,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         if not model:
             return ()
         model_id = model.rsplit("/models/", maxsplit=1)[-1]
-        return ModelDatabase.get_google_service_tiers(model_id)
+        return ModelDatabase.get_google_service_tiers(model_id, vertex=self._vertex_cfg()[0])
 
     def _ensure_google_service_tier(
         self,
@@ -230,12 +263,12 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
             return value
         allowed = ", ".join(available) or "none"
         raise ModelConfigError(
-            f"Google model '{model or 'unknown'}' does not support service tier '{value}' "
+            f"{self.provider.display_name} model '{model or 'unknown'}' does not support service tier '{value}' "
             f"from {source}. Allowed values: {allowed} or unset (standard)."
         )
 
     def _configure_service_tier(self) -> None:
-        config = self.context.config.google if self.context.config else None
+        config = self._google_request_settings()
         service_tier_configured = bool(
             self._init_request_params
             and "service_tier" in self._init_request_params.model_fields_set
@@ -300,7 +333,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
     def _init_reasoning(self, kwargs: dict) -> None:
         """Wire up reasoning/thinking from kwargs or config."""
         raw_setting = kwargs.get("reasoning_effort")
-        model_name = self.default_request_params.model or DEFAULT_GOOGLE_MODEL
+        model_name = self.default_request_params.model or self._google_default_model
 
         if raw_setting is None:
             google_cfg = getattr(getattr(self.context, "config", None), "google", None)
@@ -370,23 +403,14 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
                 thinking_budget, thinking_level = None, None
         return thinking_budget, thinking_level
 
+    def _google_request_settings(self) -> GoogleSettings | GoogleVertexSettings | None:
+        return self.context.config.google if self.context.config else None
+
     def _vertex_cfg(self) -> tuple[bool, str | None, str | None]:
-        """(enabled, project_id, location) for Vertex config; supports dict/mapping or object."""
-        google_cfg = getattr(getattr(self.context, "config", None), "google", None)
-        vertex = (
-            (google_cfg or {}).get("vertex_ai")
-            if isinstance(google_cfg, Mapping)
-            else getattr(google_cfg, "vertex_ai", None)
-        )
-        if not vertex:
-            return (False, None, None)
-        if isinstance(vertex, Mapping):
-            return (bool(vertex.get("enabled")), vertex.get("project_id"), vertex.get("location"))
-        return (
-            bool(getattr(vertex, "enabled", False)),
-            getattr(vertex, "project_id", None),
-            getattr(vertex, "location", None),
-        )
+        settings = google_vertex_settings(self.context.config)
+        if self.provider is not Provider.GOOGLE_VERTEX and not settings.enabled:
+            return False, None, None
+        return True, vertex_project(settings), vertex_location(settings)
 
     def _resolve_model_name(self, model: str) -> str:
         """Resolve model name; for Vertex, expand first-party short ids.
@@ -414,11 +438,11 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         return f"projects/{project_id}/locations/{location}/publishers/google/models/{model}"
 
     def _provider_base_url(self) -> str | None:
-        config = self.context.config.google if self.context.config else None
+        config = self._google_request_settings()
         return config.base_url if config else None
 
     def _provider_default_headers(self) -> dict[str, str] | None:
-        config = self.context.config.google if self.context.config else None
+        config = self._google_request_settings()
         return config.default_headers if config else None
 
     def _google_http_options(
@@ -430,11 +454,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
     ) -> types.HttpOptions | None:
         base_url = self._base_url()
         headers = self._default_headers()
-        # SDK 3 defaults to v1. Keep preview models and beta features working,
-        # but let the SDK interpret explicit overrides (including 'beta').
         api_version = None
-        if not vertex_enabled and not os.environ.get("GOOGLE_GENAI_API_VERSION"):
-            api_version = "v1beta"
         timeout: int | None = None
         if service_tier == "flex":
             timeout = round(
@@ -506,15 +526,20 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
             )
         except ModelConfigError:
             raise
+        except (DefaultCredentialsError, RefreshError) as e:
+            raise _vertex_credentials_error(e) from None
         except Exception as e:
-            # Catch potential initialization errors and raise ProviderKeyError
+            if vertex_enabled:
+                raise ProviderAccessError(
+                    "Failed to initialize the Google Vertex client.", _VERTEX_DOCTOR_HINT
+                ) from None
             raise ProviderKeyError("Failed to initialize Google GenAI client.", str(e)) from e
 
     def _initialize_default_params(self, kwargs: dict) -> RequestParams:
         """Initialize Google-specific default parameters."""
         chosen_model = (
-            self._resolve_default_model_name(kwargs.get("model"), DEFAULT_GOOGLE_MODEL)
-            or DEFAULT_GOOGLE_MODEL
+            self._resolve_default_model_name(kwargs.get("model"), self._google_default_model)
+            or self._google_default_model
         )
         # Gemini models have different max output token limits; for example,
         # gemini-2.0-flash only supports up to 8192 output tokens.
@@ -547,6 +572,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         config: types.GenerateContentConfig,
         client: genai.Client,
         timeout_seconds: float | None,
+        requested_service_tier: GoogleServiceTier | None = None,
     ) -> types.GenerateContentResponse | None:
         """Stream Gemini responses and return the final aggregated completion."""
         capture_base = stream_capture_filename(self.chat_turn())
@@ -568,9 +594,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
                 timeout_seconds=timeout_seconds,
                 timeout_message=f"Google stream did not start within {timeout_seconds} seconds.",
             )
-        except TimeoutError:
-            raise
-        except errors.APIError:
+        except (TimeoutError, errors.APIError, DefaultCredentialsError, RefreshError):
             raise
         except Exception as exc:  # pragma: no cover - defensive fallback
             self.logger.warning(
@@ -587,6 +611,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
             timed_stream,
             model=model,
             capture_base=capture_base,
+            requested_service_tier=requested_service_tier,
         )
 
     @staticmethod
@@ -776,15 +801,25 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         *,
         capture_base,
     ) -> types.Candidate | None:
-        save_stream_chunk(capture_base, chunk)
-        state.last_chunk = chunk
-        if getattr(chunk, "usage_metadata", None):
+        candidate = chunk.candidates[0] if chunk.candidates else None
+        # A usage-only tail must not discard the candidate's finish reason or grounding.
+        if candidate is not None or state.last_chunk is None:
+            state.last_chunk = chunk
+        finish_reason = getattr(candidate, "finish_reason", None)
+        state.finish_reported |= finish_reason not in (
+            None,
+            types.FinishReason.FINISH_REASON_UNSPECIFIED,
+        )
+        if chunk.usage_metadata is not None:
             state.usage_metadata = chunk.usage_metadata
-
-        candidates = chunk.candidates
-        if not candidates:
-            return None
-        return candidates[0]
+            self._track_google_usage(
+                chunk,
+                state.model,
+                requested_service_tier=state.requested_service_tier,
+                partial=not state.finish_reported,
+            )
+        save_stream_chunk(capture_base, chunk)
+        return candidate
 
     def _handle_google_stream_part(
         self,
@@ -1056,6 +1091,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         response_mime_type: str | None,
         response_schema: object | None,
         streaming_timeout: float | None,
+        requested_service_tier: GoogleServiceTier | None = None,
     ) -> types.GenerateContentResponse:
         async with client.aio:
             api_response = None
@@ -1067,12 +1103,21 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
                     config=generate_content_config,
                     client=client,
                     timeout_seconds=streaming_timeout,
+                    requested_service_tier=requested_service_tier,
                 )
+                if api_response is None:
+                    self._record_provider_retry()
             if api_response is None:
                 api_response = await client.aio.models.generate_content(
                     model=model_name,
                     contents=cast("types.ContentListUnion", conversation_history),
                     config=generate_content_config,
+                )
+                self._track_google_usage(
+                    api_response,
+                    model_name,
+                    requested_service_tier=requested_service_tier,
+                    partial=False,
                 )
             return api_response
 
@@ -1082,6 +1127,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         model_name: str,
         *,
         requested_service_tier: GoogleServiceTier | None,
+        partial: bool | None = None,
     ) -> None:
         usage_metadata = getattr(api_response, "usage_metadata", None)
         if not usage_metadata:
@@ -1090,11 +1136,16 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
             turn_usage = usage_from_google_generate_content(
                 usage_metadata,
                 model=model_name,
+                provider=self.provider,
             )
-            self._finalize_turn_usage(
-                turn_usage,
-                requested_service_tier=requested_service_tier,
-            )
+            if partial is not None:
+                turn_usage.requested_service_tier = requested_service_tier
+                self._observe_stream_usage(turn_usage, partial=partial)
+            else:
+                self._finalize_turn_usage(
+                    turn_usage,
+                    requested_service_tier=requested_service_tier,
+                )
         except Exception as e:
             self.logger.warning(f"Failed to track usage: {e}")
 
@@ -1208,8 +1259,8 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         self.logger.debug("Tool call results processed.")
         return tool_calls
 
-    @staticmethod
     def _google_assistant_with_reasoning(
+        self,
         responses: list[ContentBlock],
         *,
         stop_reason: LlmStopReason,
@@ -1219,7 +1270,17 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
     ) -> PromptMessageExtended:
         assistant = Prompt.assistant(*responses, stop_reason=stop_reason, tool_calls=tool_calls)
         channels = dict(assistant.channels or {})
-        reasoning_blocks = GoogleNativeLLM._extract_reasoning_blocks(candidate_content)
+        parts = candidate_content.parts if candidate_content and candidate_content.parts else []
+        if any(part.thought_signature is not None for part in parts):
+            channels[GOOGLE_SIGNED_PARTS] = [signed_layout(parts)]
+            # Keep original boundaries and whitespace for signed reasoning.
+            reasoning_blocks = [
+                TextContent(type="text", text=part.text)
+                for part in parts
+                if part.thought and part.text
+            ]
+        else:
+            reasoning_blocks = GoogleNativeLLM._extract_reasoning_blocks(candidate_content)
         if reasoning_blocks:
             channels[REASONING] = reasoning_blocks
         if stop_reason == LlmStopReason.SAFETY:
@@ -1227,7 +1288,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
             channels[FAST_AGENT_SAFETY_DETAILS] = [
                 TextContent(
                     type="text",
-                    text=json.dumps({"provider": "google", "reason": reason}),
+                    text=json.dumps({"provider": self.provider.config_name, "reason": reason}),
                 )
             ]
         if channels:
@@ -1250,9 +1311,10 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         *,
         model: str,
         capture_base=None,
+        requested_service_tier: GoogleServiceTier | None = None,
     ) -> types.GenerateContentResponse | None:
         """Consume the async streaming iterator and aggregate the final response."""
-        state = _GoogleStreamState(model=model)
+        state = _GoogleStreamState(model=model, requested_service_tier=requested_service_tier)
 
         try:
             # Cancellation is handled via asyncio.Task.cancel() which raises CancelledError
@@ -1311,7 +1373,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         # Caller supplies the full set of messages to send (history + turn)
         conversation_history: list[types.Content] = list(message or [])
 
-        self.logger.debug(f"Google completion requested with messages: {conversation_history}")
+        self.logger.debug(f"Google completion requested with {len(conversation_history)} messages")
         self._log_chat_progress(self.chat_turn(), model=request_params.model)
 
         suppress_tools = self._google_suppress_tools(request_params, tools, suppress_tools)
@@ -1337,7 +1399,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
             service_tier=service_tier,
             timeout_seconds=request_params.streaming_timeout,
         )
-        model_name = self._resolve_model_name(request_params.model or DEFAULT_GOOGLE_MODEL)
+        model_name = self._resolve_model_name(request_params.model or self._google_default_model)
         try:
             api_response = await self._call_google_generate_content(
                 client=client,
@@ -1347,15 +1409,23 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
                 response_mime_type=response_mime_type,
                 response_schema=response_schema,
                 streaming_timeout=request_params.streaming_timeout,
+                requested_service_tier=service_tier,
             )
-            self.logger.debug("Google generate_content response:", data=api_response)
             self._track_google_usage(
                 api_response,
                 model_name,
                 requested_service_tier=service_tier,
             )
+        except (DefaultCredentialsError, RefreshError) as e:
+            # The SDK can defer ADC lookup until the first request.
+            raise _vertex_credentials_error(e) from None
         except errors.APIError as e:
-            # Handle specific Google API errors
+            if vertex_enabled:
+                if access_message := _VERTEX_ACCESS_MESSAGES.get(e.code):
+                    raise ProviderAccessError(access_message, _VERTEX_DOCTOR_HINT) from None
+                raise ProviderAccessError(
+                    f"Google Vertex API error: {e.code}", e.message or ""
+                ) from e
             self.logger.error(f"Google API Error: {e.code} - {e.message}")
             raise ProviderKeyError(f"Google API Error: {e.code}", e.message or "") from e
         except Exception as e:
@@ -1486,11 +1556,9 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         request_params: RequestParams,
     ) -> list[types.Content]:
         conversation_history: list[types.Content] = []
-        provider_history = self.history.get()
-        if request_params.use_history and provider_history and len(multipart_messages) > 1:
-            conversation_history.extend(provider_history)
-            conversation_history.extend(self._new_messages_since_last_assistant(multipart_messages))
-        elif request_params.use_history and len(multipart_messages) > 1:
+        # Provider memory is diagnostic only; a reload, edit or compaction can replace
+        # the supplied prefix independently of the last request.
+        if request_params.use_history and len(multipart_messages) > 1:
             conversation_history.extend(self._convert_to_provider_format(multipart_messages[:-1]))
         conversation_history.extend(
             self._google_turn_messages(
@@ -1500,20 +1568,6 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         )
         return conversation_history
 
-    def _new_messages_since_last_assistant(
-        self,
-        multipart_messages: list[PromptMessageExtended],
-    ) -> list[types.Content]:
-        last_assistant_index = -1
-        for idx, message in enumerate(multipart_messages):
-            if message.role == "assistant":
-                last_assistant_index = idx
-
-        new_messages = multipart_messages[last_assistant_index + 1 : -1]
-        if not new_messages:
-            return []
-        return self._convert_to_provider_format(new_messages)
-
     def _google_turn_messages(
         self,
         multipart_messages: list[PromptMessageExtended],
@@ -1521,7 +1575,17 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         model: str,
     ) -> list[types.Content]:
         last_message = multipart_messages[-1]
-        turn_messages = self._google_tool_result_messages(multipart_messages, last_message)
+        turn_messages: list[types.Content] = []
+        if last_message.tool_results:
+            calls = next(
+                (
+                    m.tool_calls
+                    for m in reversed(multipart_messages)
+                    if m.role == "assistant" and m.tool_calls
+                ),
+                {},
+            )
+            turn_messages = self._google_tool_result_messages(last_message, calls)
         if last_message.content:
             turn_messages.extend(self._converter.convert_to_google_content([last_message]))
         if not turn_messages:
@@ -1548,84 +1612,37 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
 
     def _google_tool_result_messages(
         self,
-        multipart_messages: list[PromptMessageExtended],
-        last_message: PromptMessageExtended,
+        message: PromptMessageExtended,
+        calls: Mapping[str, CallToolRequest],
     ) -> list[types.Content]:
-        if not last_message.tool_results:
-            return []
-
-        id_to_name = self._last_assistant_tool_names(multipart_messages)
-        tool_results_pairs: list[GoogleToolResult] = []
-        for call_id, result in last_message.tool_results.items():
-            tool_name = id_to_name.get(call_id)
-            if not tool_name:
+        results = message.tool_results or {}
+        for call_id in results:
+            if call_id not in calls:
                 raise ValueError(
                     f"Google FunctionResponse cannot resolve function name for call '{call_id}'."
                 )
-            tool_results_pairs.append((tool_name, call_id, result))
-        if not tool_results_pairs:
-            return []
-        return self._converter.convert_function_results_to_google(tool_results_pairs)
 
-    @staticmethod
-    def _last_assistant_tool_names(
-        multipart_messages: list[PromptMessageExtended],
-    ) -> dict[str, str]:
-        for message in reversed(multipart_messages):
-            if message.role != "assistant" or not message.tool_calls:
-                continue
-
-            id_to_name: dict[str, str] = {}
-            for call_id, call in message.tool_calls.items():
-                with suppress(Exception):
-                    id_to_name[call_id] = call.params.name
-            return id_to_name
-        return {}
+        # Parallel tools may finish out of order. Gemini expects the original call order.
+        pairs: list[GoogleToolResult] = [
+            (call.params.name, call_id, results[call_id])
+            for call_id, call in calls.items()
+            if call_id in results
+        ]
+        return self._converter.convert_function_results_to_google(pairs)
 
     def _convert_extended_messages_to_provider(
         self, messages: list[PromptMessageExtended]
     ) -> list[types.Content]:
-        """
-        Convert PromptMessageExtended list to Google types.Content format.
-        This is called fresh on every API call from _convert_to_provider_format().
-
-        Args:
-            messages: List of PromptMessageExtended objects
-
-        Returns:
-            List of Google types.Content objects
-        """
-        # Build mapping of tool call ID to tool name from all assistant messages in the history
-        id_to_name: dict[str, str] = {}
-        for msg in messages:
-            if msg.role == "assistant" and msg.tool_calls:
-                for call_id, call in msg.tool_calls.items():
-                    with suppress(Exception):
-                        id_to_name[call_id] = call.params.name
-
+        """Rebuild the native history from the supplied transcript, in order."""
+        calls: Mapping[str, CallToolRequest] = {}
         converted: list[types.Content] = []
-        for msg in messages:
-            if msg.tool_results:
-                tool_results_pairs: list[GoogleToolResult] = []
-                for call_id, result in msg.tool_results.items():
-                    tool_name = id_to_name.get(call_id)
-                    if not tool_name:
-                        raise ValueError(
-                            "Google FunctionResponse cannot resolve function name "
-                            f"for call '{call_id}'."
-                        )
-                    tool_results_pairs.append((tool_name, call_id, result))
-
-                if tool_results_pairs:
-                    converted.extend(
-                        self._converter.convert_function_results_to_google(tool_results_pairs)
-                    )
-                # If there is also direct content in this message, convert and append it
-                if msg.content:
-                    converted.extend(self._converter.convert_to_google_content([msg]))
-            else:
-                converted.extend(self._converter.convert_to_google_content([msg]))
-
+        for message in messages:
+            # Generated IDs may recur after a restart. Only use the preceding batch.
+            if message.role == "assistant" and message.tool_calls:
+                calls = message.tool_calls
+            if message.tool_results:
+                converted.extend(self._google_tool_result_messages(message, calls))
+            converted.extend(self._converter.convert_to_google_content([message]))
         return converted
 
     def _map_finish_reason(self, finish_reason: object) -> LlmStopReason:
@@ -1676,10 +1693,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         # distinct and match downstream SDK behavior.
         response_schema = model
 
-        # Convert the last user message to provider-native content for the current turn
-        turn_messages: list[types.Content] = []
-        if last_message:
-            turn_messages = self._converter.convert_to_google_content([last_message])
+        turn_messages = self._google_conversation_history(multipart_messages, request_params)
 
         # Delegate to unified completion with structured options enabled (no tools)
         assistant_msg = await self._google_completion(
@@ -1707,9 +1721,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
 
         request_params = self.get_request_params(request_params)
 
-        turn_messages: list[types.Content] = []
-        if last_message:
-            turn_messages = self._converter.convert_to_google_content([last_message])
+        turn_messages = self._google_conversation_history(multipart_messages, request_params)
 
         assistant_msg = await self._google_completion(
             turn_messages,
@@ -1783,3 +1795,13 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         if not uri:
             return None
         return f"[{index + 1}]({uri})"
+
+
+class GoogleVertexLLM(GoogleNativeLLM):
+    """Explicit ADC route, independent of Developer API credentials and request defaults."""
+
+    _google_provider = Provider.GOOGLE_VERTEX
+    _google_default_model = "gemini-4-neon"
+
+    def _google_request_settings(self) -> GoogleVertexSettings:
+        return google_vertex_settings(self.context.config)

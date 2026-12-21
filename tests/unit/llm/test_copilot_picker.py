@@ -47,6 +47,7 @@ def test_picker_contract(source):
         "copilot.gpt-5.6-sol",
         "copilot.gpt-5.6-terra",
         "copilot.gpt-5.6-luna",
+        "copilot.gemini-4-hydrogen",
     }.isdisjoint(specs)
     last_claude_or_gpt = max(
         i for i, spec in enumerate(specs) if spec.startswith(("copilot.claude-", "copilot.gpt-"))
@@ -54,7 +55,7 @@ def test_picker_contract(source):
     assert specs[last_claude_or_gpt + 1 : last_claude_or_gpt + 5] == [
         "copilot.gemini-4-carbon",
         "copilot.gemini-4-neon",
-        "copilot.gemini-4-hydrogen",
+        "copilot.gemini-helium",
         "copilot.gemini-4-argon",
     ]
     assert all(option.activation_action is not None for option in options)

@@ -448,8 +448,13 @@ class ResponsesStreamingBaseMixin(OpenAIToolNotificationMixin):
         stream: Any,
         capture_filename: Path | None,
         handle_event: Callable[[Any], Awaitable[None]],
+        model: str,
     ) -> None:
+        # The streaming mixins also run without a Responses output processor.
+        observe_usage = getattr(self, "_observe_responses_stream_event_usage", None)
         async for event in stream:
+            if observe_usage is not None:
+                observe_usage(event, model)
             _save_stream_chunk(capture_filename, event)
             await handle_event(event)
 

@@ -12,9 +12,9 @@ import asyncio
 import inspect
 import time
 import unicodedata
-import webbrowser
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeVar
+from urllib.parse import urlsplit
 
 from rich.cells import cell_len
 from rich.text import Text
@@ -253,6 +253,14 @@ def _build_sheet_header_rule(
     return truncate_text_cells(line, max(1, cols), ellipsis=glyphs.ellipsis)
 
 
+def _row_mark(row: SheetRow, glyphs: GlyphSet) -> str:
+    if row.square_mark:
+        if glyphs.rail == "|":
+            return "[x]" if row.marked else "[ ]"
+        return "☑" if row.marked else "☐"
+    return glyphs.done_dot if row.marked else glyphs.idle
+
+
 def _row_prefix_width(row: SheetRow, *, glyphs: GlyphSet) -> int:
     """Measure a row's leading indent + glyph prefix width from column 0."""
     w = 2 * max(0, row.depth)
@@ -265,10 +273,8 @@ def _row_prefix_width(row: SheetRow, *, glyphs: GlyphSet) -> int:
         w += cell_len(f"{row.state_glyph} ")
     else:
         w += 2
-    if row.marked is True:
-        w += cell_len(f"{glyphs.done_dot} ")
-    elif row.marked is False:
-        w += cell_len(f"{glyphs.idle} ")
+    if row.marked is not None:
+        w += cell_len(_row_mark(row, glyphs)) + 1
     if row.state_glyph and not inline_leaf_state:
         w += cell_len(f"{row.state_glyph} ")
     return w
@@ -308,11 +314,9 @@ def _format_sheet_row(
         lead = f"{glyphs.menu_cursor} " if (selected and no_color) else "  "
         line.append(lead, style=cursor_s if selected else text_s)
 
-    if row.marked is True:
-        mark_s = cursor_s if selected else resolve_style("role.user_strong", no_color=no_color)
-        line.append(f"{glyphs.done_dot} ", style=mark_s)
-    elif row.marked is False:
-        line.append(f"{glyphs.idle} ", style=cursor_s if selected else muted_s)
+    if row.marked is not None:
+        mark_s = resolve_style("role.user_strong", no_color=no_color) if row.marked else muted_s
+        line.append(f"{_row_mark(row, glyphs)} ", style=cursor_s if selected else mark_s)
 
     if row.state_glyph and not inline_leaf_state:
         st_s = cursor_s if selected else resolve_style(row.state_slot, no_color=no_color)
@@ -332,11 +336,17 @@ def _format_sheet_row(
         line.append(f"{row.badge}  ", style=b_s)
 
     trail = row.trail
-    trail_w = cell_len(trail) if trail else 0
+    trail_w = cell_len(trail) + sum(cell_len(text) for text, _ in row.trail_prefix)
     show_trail = bool(trail) and content_cols >= trail_w + 6
     if show_trail and CARET_SENTINEL in row.meta and content_cols - trail_w < content_cols // 2 + 8:
         show_trail = False
-    if show_trail and cols < 48 and not selected and row.trail_slot == "muted":
+    if (
+        show_trail
+        and cols < 48
+        and not selected
+        and row.trail_slot == "muted"
+        and not row.trail_prefix
+    ):
         show_trail = False
     left_limit = (content_cols - trail_w - 2) if show_trail else content_cols
 
@@ -368,6 +378,10 @@ def _format_sheet_row(
         cur_w = cell_len(fitted.plain.replace(CARET_SENTINEL, ""))
         gap = max(2, content_cols - cur_w - trail_w)
         fitted.append(" " * gap, style=cursor_s if selected else "")
+        for text, slot in row.trail_prefix:
+            fitted.append(
+                text, style=cursor_s if selected else resolve_style(slot, no_color=no_color)
+            )
         trail_s = cursor_s if selected else resolve_style(row.trail_slot, no_color=no_color)
         fitted.append(trail, style=trail_s)
         final_w = cell_len(fitted.plain.replace(CARET_SENTINEL, ""))
@@ -601,7 +615,11 @@ def _render_tabs_strip(
     widths: list[int] = []
     for idx, tab in enumerate(tabs):
         tok = Text()
-        if idx == active_idx:
+        if tab.label_slot and not no_color:
+            tok.append(tab.label, style=resolve_style(tab.label_slot))
+            if idx == active_idx:
+                tok.stylize("bold underline")
+        elif idx == active_idx:
             tok.append(f"[{tab.label}]" if no_color else tab.label, style=active_s)
         else:
             tok.append(tab.label, style=muted_s)
@@ -731,6 +749,8 @@ def _layout_list_body(
             h = len(_wrap_row_lines(r, prov_meta_col))
         else:
             h = 1
+        if r.section and height > 1:
+            h += 1
         row_heights[idx] = h
         return h
 
@@ -782,7 +802,9 @@ def _layout_list_body(
 
     # When the whole list fits twice, spend the spare lines on taller tap targets.
     roomy = (
-        frame.compact_controls and total * 2 <= height and not any(r.wrap_meta for r in frame.rows)
+        frame.compact_controls
+        and total * 2 <= height
+        and not any(r.wrap_meta or r.section for r in frame.rows)
     )
 
     def append_row(line: Text, index: int) -> None:
@@ -796,6 +818,10 @@ def _layout_list_body(
     for abs_idx in range(lo, hi + 1):
         r = frame.rows[abs_idx]
         is_sel = abs_idx == sel
+        if r.section and list_budget > 1:
+            heading = Text(f"  {r.section}", style=muted_s)
+            heading.truncate(width)
+            body_lines.append((heading, False))
         if r.wrap_meta and r.meta and not is_sel:
             wrapped_meta = _wrap_row_lines(r, meta_col)
             st_slot = r.meta_slot if r.meta_slot != "muted" else r.state_slot
@@ -855,6 +881,8 @@ def _layout_detail_lines(
     glyphs: GlyphSet,
     no_color: bool,
     is_drawer: bool,
+    origin: tuple[int, int],
+    place_detail: Callable[[int, int, int, Text], None] | None,
     full_pane: bool = False,
 ) -> list[Text]:
     """Lay out ``detail`` header and windowed content lines into ``(width, height)``."""
@@ -932,13 +960,20 @@ def _layout_detail_lines(
     indent = "  " if (is_drawer or full_pane) else ""
     scroll_hint = _format_hint_key("↑↓ scroll" if full_pane else "shift+↑↓", glyphs)
 
-    for ln in all_lines[scroll : scroll + visible_count]:
-        if indent:
-            row_ln = Text(indent)
-            row_ln.append_text(ln)
-            out.append(truncate_text_cells(row_ln, width, ellipsis=glyphs.ellipsis))
-        else:
-            out.append(truncate_text_cells(ln, width, ellipsis=glyphs.ellipsis))
+    body_width = width - len(indent)
+    body = [
+        truncate_text_cells(ln, body_width, ellipsis=glyphs.ellipsis)
+        for ln in all_lines[scroll : scroll + visible_count]
+    ]
+    if detail.selectable and place_detail is not None and body:
+        # Reserve the rows but keep the header, scroll hint and padding out of the selection.
+        x, y = origin
+        place_detail(x + len(indent), y + len(out), body_width, Text("\n").join(body))
+        out.extend(Text() for _ in body)
+    elif indent:
+        out.extend(Text(indent).append_text(line) for line in body)
+    else:
+        out.extend(body)
 
     if needs_indicator:
         remaining = max(0, len(all_lines) - (scroll + visible_count))
@@ -964,6 +999,16 @@ def _layout_detail_lines(
     return out[:height]
 
 
+def terminal_url_link(info: SafeHttpUrlInfo, label: str) -> Text:
+    host = f"[{info.host}]" if ":" in info.host else info.display_host
+    port = urlsplit(info.url).port
+    endpoint = host if port is None else f"{host}:{port}"
+    return Text(
+        f"{resolve_glyph_set().ext_link} {endpoint} · {label}",
+        style=make_link_style(info.url),
+    )
+
+
 def layout_frame(
     frame: SheetFrame,
     cols: int,
@@ -971,8 +1016,9 @@ def layout_frame(
     *,
     glyphs: GlyphSet | None = None,
     no_color: bool = False,
+    place_detail: Callable[[int, int, int, Text], None] | None = None,
 ) -> list[tuple[Text, bool]]:
-    """Render ``frame`` into ``(line_text, has_caret)`` pairs within ``(cols, max_rows)``."""
+    """Render rows, optionally placing selectable detail separately at (x, y, width, text)."""
     g = glyphs or resolve_glyph_set()
     safe_cols = max(12, cols - 1)
     budget = max(4, max_rows)
@@ -985,6 +1031,7 @@ def layout_frame(
     query_lines: list[tuple[Text, bool]] = []
     tab_lines: list[tuple[Text, bool]] = []
     input_lines: list[tuple[Text, bool]] = []
+    link_lines: list[tuple[Text, bool]] = []
     echo_lines: list[tuple[Text, bool]] = []
     status_lines: list[tuple[Text, bool]] = []
     hint_lines: list[tuple[Text, bool]] = []
@@ -1007,7 +1054,9 @@ def layout_frame(
         tab = frame.tabs[frame.active_tab]
         label = f"{tab.label} {tab.badge}".strip()
         prev = "<" if g.rail == "|" else "←"
-        controls = [("left", f"{prev} prev"), ("", label), ("right", f"next {g.arrow_right}")]
+        # In editable filters, arrow keys belong to the caret, not the tab strip.
+        back, forward = ("shift_tab", "tab") if frame.query_caret is not None else ("left", "right")
+        controls = [(back, f"{prev} prev"), ("", label), (forward, f"next {g.arrow_right}")]
         tab_lines.append((_control_bar(controls, safe_cols, glyphs=g, no_color=no_color), False))
     elif frame.tabs:
         tab_line = Text("  ")
@@ -1025,7 +1074,17 @@ def layout_frame(
     if frame.query is not None:
         q_line = Text()
         q_line.append(f"  {frame.query_label}: ", style=muted_s)
-        if frame.query:
+        if frame.query and frame.query_caret is not None:
+            before, after = _caret_window(
+                frame.query[: frame.query_caret],
+                frame.query[frame.query_caret :],
+                max(1, safe_cols - q_line.cell_len - 1),
+                g,
+            )
+            q_line.append(before, style=text_s)
+            q_line.append(CARET_SENTINEL)
+            q_line.append(after, style=text_s)
+        elif frame.query:
             q_line.append(
                 _left_elide_cells(frame.query, safe_cols - q_line.cell_len - 1, g.elision),
                 style=text_s,
@@ -1128,6 +1187,11 @@ def layout_frame(
         )
         hint_lines.append((truncate_text_cells(hint_line, safe_cols, ellipsis=g.ellipsis), False))
 
+    if frame.link_line is not None:
+        line = Text("  ")
+        line.append_text(frame.link_line)
+        link_lines.append((truncate_text_cells(line, safe_cols, ellipsis=g.ellipsis), False))
+
     min_body = 0 if frame.input_value is not None else 1
     max_chrome = max(0, budget - min_body)
 
@@ -1137,6 +1201,7 @@ def layout_frame(
             + len(query_lines)
             + len(tab_lines)
             + len(input_lines)
+            + len(link_lines)
             + len(echo_lines)
             + len(status_lines)
             + len(hint_lines)
@@ -1151,7 +1216,7 @@ def layout_frame(
             break
         bucket.clear()
 
-    top_lines = [*header_lines, *tab_lines, *query_lines, *input_lines]
+    top_lines = [*header_lines, *tab_lines, *query_lines, *input_lines, *link_lines]
     bottom_lines = [*echo_lines, *status_lines, *hint_lines]
     avail_mid = max(0, budget - len(top_lines) - len(bottom_lines))
     target_total = (
@@ -1200,6 +1265,11 @@ def layout_frame(
         if preview_lines and len(kept_body) + len(preview_lines) < target_mid:
             pad_n = target_mid - len(kept_body) - len(preview_lines)
             kept_body = [*kept_body, *((Text(""), False) for _ in range(pad_n))]
+        if place_detail is not None and frame.preview_selectable and len(preview_lines) > 1:
+            # Short list previews (events, copy picker) have a separator and two-cell margin.
+            preview_text = Text("\n").join(line[2:] for line, _ in preview_lines[1:])
+            place_detail(2, len(top_lines) + len(kept_body) + 1, safe_cols - 2, preview_text)
+            preview_lines[1:] = [(Text(), False) for _ in preview_lines[1:]]
         trimmed_mid = _pad_mid([*kept_body, *preview_lines])
         return [*top_lines, *trimmed_mid, *bottom_lines][:budget]
 
@@ -1214,6 +1284,8 @@ def layout_frame(
                 glyphs=g,
                 no_color=no_color,
                 is_drawer=True,
+                origin=(0, len(top_lines)),
+                place_detail=place_detail,
             )
         ]
         return [*top_lines, *_pad_mid(drawer_lines), *bottom_lines][:budget]
@@ -1230,6 +1302,8 @@ def layout_frame(
                 no_color=no_color,
                 is_drawer=False,
                 full_pane=True,
+                origin=(0, len(top_lines)),
+                place_detail=place_detail,
             )
         ]
         return [*top_lines, *_pad_mid(full_lines), *bottom_lines][:budget]
@@ -1254,6 +1328,8 @@ def layout_frame(
             glyphs=g,
             no_color=no_color,
             is_drawer=False,
+            origin=(left_w + 3, len(top_lines)),
+            place_detail=place_detail,
         )
         natural_mid = min(avail_mid, max(len(left_lines), len(right_lines)))
         n_mid = min(avail_mid, max(natural_mid, target_mid))
@@ -1341,6 +1417,8 @@ def layout_frame(
                     glyphs=g,
                     no_color=no_color,
                     is_drawer=True,
+                    origin=(0, len(top_lines) + len(narrow_list)),
+                    place_detail=place_detail,
                 )
             ]
             if drawer_h >= 2
@@ -1391,6 +1469,8 @@ def layout_frame(
             glyphs=g,
             no_color=no_color,
             is_drawer=True,
+            origin=(0, len(top_lines) + len(list_lines)),
+            place_detail=place_detail,
         )
     ]
     stacked_mid = _pad_mid([*list_lines, *drawer_lines])
@@ -1866,12 +1946,10 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
         self,
         request: ElicitationSheetRequest,
         *,
-        open_url_fn: Callable[[str], object] | None = None,
         copy_fn: Callable[[str], bool | None] | None = None,
         edit_fn: Callable[[str, int], Awaitable[tuple[str, int] | str | None]] | None = None,
     ) -> None:
         self.request = request
-        self._open_url_fn = open_url_fn
         self._copy_fn = copy_fn
         self._edit_fn = edit_fn
         self._focus_idx = 0
@@ -1885,7 +1963,7 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
         self._status = ""
         self._status_kind: Literal["info", "warning", "error"] = "info"
         self._confirm_disable = False
-        self._url_opened = False
+        self._pending_url: str | None = None
         self._compact = False
 
         for idx, fld in enumerate(request.fields):
@@ -2207,23 +2285,23 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
             _, col, lines = _caret_line_col(raw, self._carets[fld.name])
             self._carets[fld.name] = _line_col_to_caret(lines, line, col)
 
-    def _compact_hints(self) -> tuple[list[SheetHint], list[SheetHint]]:
+    def _compact_hints(self, *, has_safe_url: bool) -> tuple[list[SheetHint], list[SheetHint]]:
         hints: list[SheetHint] = []
         field_actions: list[SheetHint] = []
-        has_url = self.request.mode == "url" and bool(self.request.url)
         fld = self.current_field
-        if has_url and fld is None:
-            if self._url_opened:
-                hints.append(enter_hint("done"))
-            elif self._open_url_fn is not None:
-                hints.append(enter_hint("open"))
-            else:
-                hints.extend((action_hint("ctrl+o", "open"), enter_hint("accept")))
-            hints.append(action_hint("ctrl+y", "copy"))
+        if has_safe_url:
+            field_actions.append(action_hint("ctrl+y", "copy"))
+        if self.request.mode == "url" and fld is None:
+            if has_safe_url:
+                # Keep Accept away from Review's tap target.
+                if self._pending_url is None:
+                    hints.extend((enter_hint("review"), SheetHint("")))
+                else:
+                    hints.extend((SheetHint("", "reviewed"), enter_hint("accept")))
         else:
-            hints.append(action_hint("ctrl+s", "submit") if fld else enter_hint("submit"))
-            if has_url:
-                hints.extend((action_hint("ctrl+o", "open"), action_hint("ctrl+y", "copy")))
+            verb = self._submit_verb() if self.request.mode == "url" else "submit"
+            if self.request.mode != "url" or has_safe_url:
+                hints.append(action_hint("ctrl+s", verb) if fld else enter_hint(verb))
             if len(self.request.fields) > 1:
                 field_actions.extend(
                     (action_hint("shift+tab", "prev field"), action_hint("tab", "next field"))
@@ -2249,7 +2327,7 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
         hints.append(SheetHint("decline"))
         if self.request.can_disable_server:
             disable = action_hint("ctrl+x", "confirm" if self._confirm_disable else "disable")
-            if len(hints) < 4:
+            if len(hints) < 4 and self.request.mode != "url":
                 hints.append(disable)
             elif len(field_actions) < 5:
                 field_actions.append(disable)
@@ -2260,61 +2338,32 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
         rows: list[SheetRow] = []
         preview: list[Text] = []
         cursor = -1
+        is_url = self.request.mode == "url"
+        safe_url = self._safe_url() if is_url else None
+        link_line = terminal_url_link(safe_url, "consent link") if safe_url is not None else None
 
-        if self.request.mode == "url" and not self.request.fields:
+        if is_url and not self.request.fields:
             title = f"{self.request.server_name} needs you to open a link"
             summary = (
                 f"{self.request.agent_name} · url consent"
                 if self.request.agent_name
                 else "url consent"
             )
-            url = self.request.url
-            safe_url = self._safe_url()
-            if self.request.message and not self._compact:
-                rows.append(SheetRow(key="message", label=self.request.message))
+            if self.request.message:
+                rows.append(
+                    SheetRow(
+                        key="message",
+                        label="" if self._compact else self.request.message,
+                        meta=self.request.message if self._compact else "",
+                        wrap_meta=self._compact,
+                    )
+                )
+            hint_items: list[SheetHint] = []
             if safe_url is not None:
-                rows.append(
-                    SheetRow(
-                        key="host",
-                        label="Host",
-                        meta=safe_url.display_host,
-                        meta_slot="strong",
-                        wrap_meta=self._compact,
-                    )
+                hint_items.extend(
+                    [enter_hint(self._submit_verb()), action_hint("ctrl+y", "copy URL")]
                 )
-                if not self._compact:
-                    g = resolve_glyph_set()
-                    url_line = Text()
-                    url_line.append(f"{g.ext_link} ", style=resolve_style("role.user"))
-                    url_line.append(safe_url.display_host, style=resolve_style("strong"))
-                    url_line.append("  ")
-                    url_line.append(safe_url.url, style=make_link_style(safe_url.url))
-                    preview.append(url_line)
-            if self._compact and self.request.message:
-                rows.append(
-                    SheetRow(key="message", label="", meta=self.request.message, wrap_meta=True)
-                )
-            if url and (self._compact or safe_url is None):
-                rows.append(
-                    SheetRow(
-                        key="url",
-                        label="URL",
-                        meta=safe_url.url if safe_url is not None else url,
-                        wrap_meta=self._compact,
-                    )
-                )
-            if self._url_opened:
-                url_enter_verb = "done"
-            elif self._open_url_fn is not None:
-                url_enter_verb = "open link"
-            else:
-                url_enter_verb = "accept"
-            hint_items: list[SheetHint] = [
-                enter_hint(url_enter_verb),
-                action_hint("ctrl+o", "open in browser"),
-                action_hint("ctrl+y", "copy URL"),
-                action_hint("ctrl+d", "decline"),
-            ]
+            hint_items.append(action_hint("ctrl+d", "decline"))
             if self.request.can_disable_server:
                 hint_items.append(action_hint("ctrl+x", "disable server"))
             hint_items.append(esc_hint("cancel"))
@@ -2330,19 +2379,6 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
 
             if self.request.message:
                 preview.append(Text(self.request.message))
-            if self.request.mode == "url" and self.request.url:
-                safe_url = self._safe_url()
-                g = resolve_glyph_set()
-                url_line = Text()
-                url_line.append(f"{g.ext_link} ", style=resolve_style("role.user"))
-                if safe_url is not None:
-                    url_line.append(safe_url.display_host, style=resolve_style("strong"))
-                    url_line.append("  ")
-                    url_line.append(safe_url.url, style=make_link_style(safe_url.url))
-                else:
-                    url_line.append(self.request.url, style=resolve_style("muted"))
-                preview.append(url_line)
-
             if self.request.fields:
                 rows, _, cursor = self._form_rows()
             else:
@@ -2375,12 +2411,11 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
                 )
             else:
                 hint_items.append(enter_hint("submit"))
-            if self.request.fields:
-                hint_items.append(action_hint("ctrl+s", "submit", priority=PRIO_ANCHOR))
-            if self.request.mode == "url" and self.request.url:
-                hint_items.extend(
-                    [action_hint("ctrl+o", "open URL"), action_hint("ctrl+y", "copy URL")]
-                )
+            if self.request.fields and (not is_url or safe_url is not None):
+                verb = self._submit_verb() if is_url else "submit"
+                hint_items.append(action_hint("ctrl+s", verb, priority=PRIO_ANCHOR))
+            if safe_url is not None:
+                hint_items.append(action_hint("ctrl+y", "copy URL"))
             if fld is not None and fld.kind == "string" and self._edit_fn is not None:
                 hint_items.append(action_hint("ctrl+e", "editor"))
             hint_items.append(action_hint("ctrl+d", "decline"))
@@ -2390,17 +2425,28 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
 
         compact_actions: list[SheetHint] = []
         if self._compact:
-            hint_items, compact_actions = self._compact_hints()
+            hint_items, compact_actions = self._compact_hints(has_safe_url=safe_url is not None)
         status = self._error or self._status
         status_kind: Literal["info", "warning", "error"] = (
             "error" if self._error else self._status_kind
         )
+        if is_url and not status:
+            if safe_url is None:
+                status = "Blocked URL: a valid HTTP(S) link is required."
+                status_kind = "error"
+            elif self._pending_url is not None:
+                status = "Accept only when you are ready to continue."
+            else:
+                status = "Follow the link using your terminal."
         return SheetFrame(
             title=title,
             summary=summary,
             rows=rows,
             cursor=cursor,
+            empty_message="" if is_url else "(no matching items)",
             preview=preview,
+            preview_selectable=False,
+            link_line=link_line,
             status=status,
             status_kind=status_kind,
             hints=tuple(hint_items),
@@ -2451,14 +2497,23 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
 
         return out, None
 
+    def _submit_verb(self) -> str:
+        return "accept" if self._pending_url is not None else "review"
+
     def _submit(self) -> SheetStep[ElicitationResponsePayload]:
-        if self.request.mode == "url" and not self.request.fields:
-            if self._open_url_fn is not None and not self._url_opened and self.request.url:
-                return self._open_url()
-            return SheetStep(done=True, result=ElicitationResponsePayload(action="accept", data={}))
+        safe_url = None
+        if self.request.mode == "url":
+            safe_url = self._safe_url()
+            if safe_url is None:
+                self._pending_url = None
+                self._error = "Blocked URL: a valid HTTP(S) link is required."
+                return SheetStep()
         data, err = self.validate_and_build_data()
         if err is not None:
             self._error = err
+            return SheetStep()
+        if safe_url is not None and self._pending_url != safe_url.url:
+            self._pending_url = safe_url.url
             return SheetStep()
         return SheetStep(
             done=True,
@@ -2471,41 +2526,22 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
 
         return parse_safe_http_url(self.request.url)
 
-    def _open_url(self) -> SheetStep[ElicitationResponsePayload]:
-        if self.request.mode != "url" or not self.request.url:
-            return SheetStep()
+    def _copy_url(self) -> SheetStep[ElicitationResponsePayload]:
         safe_url = self._safe_url()
         if safe_url is None:
-            self._error = "Blocked URL: only http:// and https:// links can be opened."
-            return SheetStep()
-        try:
-            opener = self._open_url_fn or webbrowser.open
-            opened = bool(opener(safe_url.url))
-            if not opened:
-                self._status = "Could not open browser — press ctrl+y to copy link"
-                self._status_kind = "warning"
-                return SheetStep()
-            self._url_opened = True
-            self._status = "opened in browser · enter when done"
-            self._status_kind = "info"
-        except Exception as exc:
-            self._error = f"Failed to open URL: {exc}"
-        return SheetStep()
-
-    def _copy_url(self) -> SheetStep[ElicitationResponsePayload]:
-        if self.request.mode != "url" or not self.request.url:
+            self._error = "Blocked URL: a valid HTTP(S) link is required."
             return SheetStep()
         if self._copy_fn is None:
             self._error = "Clipboard copy is unavailable."
             return SheetStep()
         try:
-            res = self._copy_fn(self.request.url)
+            res = self._copy_fn(safe_url.url)
             if res is False:
                 self._error = "Failed to copy URL."
             else:
                 self._status = "copied URL"
-        except Exception as exc:
-            self._error = f"Failed to copy URL: {exc}"
+        except Exception:
+            self._error = "Failed to copy URL."
         return SheetStep()
 
     def _handle_text_field_key(self, fld: ElicitationFieldSpec, k: str) -> bool:
@@ -2701,12 +2737,8 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
             if k == "ctrl_s":
                 return self._submit()
 
-            if k == "ctrl_o":
-                if self.request.mode == "url" and self.request.url:
-                    return self._open_url()
-                return SheetStep()
             if k == "ctrl_y":
-                if self.request.mode == "url" and self.request.url:
+                if self.request.mode == "url":
                     return self._copy_url()
                 return SheetStep()
 

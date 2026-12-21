@@ -11,7 +11,12 @@ from urllib.parse import urlsplit
 
 import httpx2
 from mcp.client.auth import OAuthFlowError, OAuthRegistrationError
-from mcp.shared.exceptions import MCPError
+from mcp.shared.exceptions import (
+    ConnectionClosedError,
+    MCPError,
+    RequestTimeoutError,
+    SessionNotFoundError,
+)
 
 from fast_agent.core.exceptions import (
     FastAgentError,
@@ -140,6 +145,9 @@ def _select_typed_cause(exceptions: list[BaseException]) -> BaseException:
         OAuthCallbackTimeoutError,
         OAuthRegistrationError,
         OAuthFlowError,
+        SessionNotFoundError,
+        RequestTimeoutError,
+        ConnectionClosedError,
         httpx2.HTTPStatusError,
         TimeoutError,
         MCPError,
@@ -170,11 +178,13 @@ def _failure_kind_and_stage(
         if cause.response.status_code in {401, 403}:
             return "unauthorized", "auth"
         return ("server" if cause.response.status_code >= 500 else "transport"), default_stage
-    if isinstance(cause, TimeoutError):
+    if isinstance(cause, (TimeoutError, RequestTimeoutError)):
         return "timeout", default_stage
+    if isinstance(cause, SessionNotFoundError):
+        return "session_lost", default_stage
+    if isinstance(cause, ConnectionClosedError):
+        return "transport", default_stage
     if isinstance(cause, MCPError):
-        if cause.code == -32600 and cause.message == "Session terminated":
-            return "session_lost", default_stage
         return "protocol", default_stage
     if isinstance(cause, (FileNotFoundError, PermissionError)):
         return "process", "launch"

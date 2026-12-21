@@ -10,9 +10,10 @@ social:
 
 For each model provider, you can configure parameters either through environment variables or in your `fast-agent.yaml` file.
 
-Be sure to run `fast-agent check` to troubleshoot API Key issues:
+Run `fast-agent check` to see which provider keys come from the environment or
+your configuration. The screenshot uses placeholder keys.
 
-![Key Check](check.png)
+![The API Keys section of fast-agent check, listing providers and their environment, config, and masked active key statuses](check.png)
 
 ## Common Configuration Format
 
@@ -38,6 +39,7 @@ The `default_headers` option is available for OpenAI-compatible providers (inclu
 | [GitHub Copilot](providers/copilot/) | `copilot` | Native device login via `fast-agent auth provider login copilot` | Included in base install; stored provider credentials or `COPILOT_GITHUB_TOKEN`; direct Messages/Responses inference |
 | Anthropic | `anthropic` | `ANTHROPIC_API_KEY` or Anthropic SDK credentials | Claude Messages API, prompt caching, web tools |
 | Google | `google` | `GOOGLE_API_KEY` | Native Gemini API |
+| [Vertex AI](providers/vertex.md) | `google.vertex_ai` or `anthropic.vertex_ai` | Google Application Default Credentials | `google-vertex.*` for Gemini, `anthropic-vertex.*` for Claude |
 | Azure OpenAI | `azure` | `AZURE_OPENAI_API_KEY` | Azure deployments and optional DefaultAzureCredential |
 | Bedrock | `bedrock` | AWS credentials | Amazon Bedrock models |
 | Groq | `groq` | `GROQ_API_KEY` | Additional provider; OpenAI-compatible hosted inference |
@@ -63,6 +65,7 @@ See [Additional Providers](providers/additional/) for the long-tail reference wi
 - [OpenAI](providers/openai/) for Responses, Chat Completions, Codex Responses, web tools, connectors, and transport options.
 - [Anthropic](providers/anthropic/) for Claude, prompt caching, reasoning, structured outputs, and Anthropic web tools.
 - [Google](providers/google/) for native Gemini configuration and aliases.
+- [Vertex AI](providers/vertex.md) for Google Cloud authentication, project selection, and troubleshooting.
 - [Azure OpenAI](providers/azure/) for Azure deployments, authentication modes, and regional availability.
 - [AWS Bedrock](providers/bedrock/) for Bedrock model IDs, AWS authentication, and capability caveats.
 - [xAI / Grok](providers/xai/) for Grok models, reasoning, web search, and X Search.

@@ -333,6 +333,25 @@ default should not be read as equivalent to the provider default. Use
 fast-agent --model "hf.google/gemma-4-31B-it?reasoning=on"
 ```
 
+## Muse Glimmer 1.5 on a dedicated endpoint
+
+Set `hf.base_url` to your endpoint's OpenAI-compatible `/v1` URL and use
+the full ID of the deployed checkpoint. The `glimmer` preset still selects
+the original 30B model on Together.
+
+```bash
+fast-agent --model "hf.meta-models/Muse-Glimmer-1.5-30B?reasoning=high&ptc=on"
+```
+
+For the NVFP4 checkpoint, use `hf.meta-models/Muse-Glimmer-1.5-30B-NVFP4`.
+The dedicated endpoint profile passes `low`, `medium`, `high` or `xhigh`
+(default) via `chat_template_kwargs.reasoning_effort`. It leaves the output
+limit to the server unless you set `max_tokens`.
+
+The model supports up to 1,048,576 tokens, but a deployment may serve less.
+Use `--model-url` for discovery or set `context_window` to the deployed
+limit. Check the server's image and video limits separately.
+
 ## Muse Glimmer via Together
 
 `glimmer` routes [Muse Glimmer 30B](https://huggingface.co/meta-models/Muse-Glimmer-30B)
@@ -600,8 +619,10 @@ it builds each request; the conversation history is never changed:
 2. If the request is still larger than `max_request_bytes` (default 10 MiB, or
    `HF_MAX_REQUEST_BYTES`), the oldest images are replaced with a short text placeholder
    until it fits.
-3. If the router still answers 413, the request is resent once with the images trimmed
-   to half its size.
+3. If the router still answers 413, fast-agent removes older images, aiming for
+   half the previous request size. It retries once if the body is smaller, even
+   when the text alone exceeds that target. See the
+   [ATIF retry example](https://huggingface.co/buckets/evalstate/atif-v2-demo#retry-after-http-413).
 
 This applies to the Hugging Face router only; requests to a custom `hf.base_url`
 endpoint are sent unchanged. You can also set `HF_MAX_REQUEST_BYTES` in the environment

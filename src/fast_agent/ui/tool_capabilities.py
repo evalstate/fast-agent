@@ -76,6 +76,13 @@ class ToolEntry:
         )
 
     @property
+    def stub_in_context(self) -> bool:
+        """Upfront stubs live in the sandbox description, not the conversation."""
+        return (
+            self.stageable and not self.changed and (self.seen or not (self.deferred or self.late))
+        )
+
+    @property
     def net_tokens(self) -> int:
         """Net prompt tokens added to the next request when staging this entry."""
         return self.stub_tokens if (self.deferred and not self.seen) else 0

@@ -18,6 +18,7 @@ from openai.types.beta.beta_responses_server_event import (
 from websockets.exceptions import ConnectionClosedError
 from websockets.frames import Close
 
+from fast_agent import trace
 from fast_agent.config import Settings
 from fast_agent.constants import (
     FAST_AGENT_ERROR_CHANNEL,
@@ -1927,6 +1928,41 @@ async def test_websocket_completion_ws_uses_previous_response_id_on_second_turn(
     assert second_payload["type"] == RESPONSES_CREATE_EVENT_TYPE
     assert second_payload["previous_response_id"] == "resp_1"
     assert second_payload["input"] == _ws_input_items("next")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("budgeted", [True, False])
+async def test_websocket_image_trace_counts_only_the_transmitted_suffix(
+    tmp_path: Path, budgeted: bool
+) -> None:
+    harness = (
+        _ContinuationConnectionLifecycleHarness() if budgeted else _ConnectionLifecycleHarness()
+    )
+    params = RequestParams(model="gpt-5.3-codex")
+    original = _ws_input_items("hello")
+    original[0]["content"].append({"type": "input_image", "image_url": "https://private.invalid/i"})
+    output = tmp_path / "continuation.atif.jsonl"
+    async with trace.capture_run(output):
+        for items in (original, [*original, *_ws_input_items("next")]):
+            with harness.usage_accumulator.capture_request(params.model) as usage:
+                usage.begin_attempt()
+                await _run_ws_turn(harness, params, items)
+                harness._record_inference(usage, Prompt.assistant("ws"))
+
+    first, second = map(json.loads, _sent_payloads(harness._release_manager.connection))
+    assert first["input"] == original
+    assert second["input"] == _ws_input_items("next")
+    records = [json.loads(line) for line in output.read_text().splitlines()]
+    notes = [
+        row["extension"]["data"]
+        for row in records
+        if row["type"] == "extension"
+        and row["extension"]["data"]["kind"] == "model.input_transform"
+    ]
+    assert [n["images_after"] for n in notes] == [1, 1]
+    assert [n["wire_images"] for n in notes] == [1, 0]
+    assert all(n["trigger"] == ("budget" if budgeted else "provider") for n in notes)
+    assert "private.invalid" not in json.dumps(notes)
 
 
 @pytest.mark.asyncio

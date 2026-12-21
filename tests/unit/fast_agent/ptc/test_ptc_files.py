@@ -633,6 +633,7 @@ async def test_local_environment_filesystem_cwd_without_a_shell(tmp_path) -> Non
     try:
         await agent.list_tools()
         assert _value_text(await _run(agent, "open('notes').read()")) == "local environment"
+        assert _value(await _run(agent, "dict(os.environ)")) == {"HOME": Path.home().as_posix()}
     finally:
         await agent.shutdown()
         await environment.close()
@@ -794,9 +795,44 @@ async def test_expanduser_works_without_exposing_other_env_vars(tmp_path: Path) 
         assert not expanded.is_error, _text(expanded)
         assert _value_text(expanded) == f"{expected_home}/.fast-agent"
 
-        blocked = await _run(agent, "os.getenv('PATH')")
-        assert blocked.is_error
-        assert "not supported" in _text(blocked)
+        assert _value_text(await _run(agent, "os.getenv('PATH', 'missing')")) == "missing"
+
+
+@pytest.mark.asyncio
+async def test_shell_environment_is_allowlisted_and_refreshed_per_run(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("HC_TERMINAL_ID", "t25k")
+    monkeypatch.setenv("HC_TERMINAL_SOCKET", "/run/example.sock")
+    monkeypatch.setenv("EXAMPLE_API_KEY", "secret")
+    monkeypatch.setenv("BUILD_ID", "first")
+    monkeypatch.setenv("USER", "demo")
+    async with _agent(tmp_path) as (agent, _):
+        assert agent.context is not None
+        settings = agent.context.config
+        assert settings is not None
+        settings._fast_agent_home = tmp_path
+        settings.ptc.inherit_env = ["BUILD_ID", "EXAMPLE_*"]
+        result = await _run(
+            agent,
+            """[dict(os.environ), os.getenv("HC_TERMINAL_ID"), os.getenv("EXAMPLE_API_KEY")]""",
+        )
+        env, terminal, secret = _value(result)
+        assert env["HC_TERMINAL_ID"] == terminal == "t25k"
+        assert env["HOME"] == Path.home().as_posix()
+        assert env["USER"] == "demo"
+        assert env["FAST_AGENT_RUNTIME_HOME"] == str(tmp_path)
+        assert env["BUILD_ID"] == "first"
+        assert secret is None
+        assert not {"EXAMPLE_API_KEY", "PATH", "HC_TERMINAL_SOCKET"} & env.keys()
+
+        monkeypatch.delenv("HC_TERMINAL_SOCKET")
+        monkeypatch.setenv("BUILD_ID", "second")
+        settings._fast_agent_no_home = True
+        second = _value(await _run(agent, "dict(os.environ)"))
+        assert second["BUILD_ID"] == "second"
+        assert "FAST_AGENT_RUNTIME_HOME" not in second
+        assert "HC_TERMINAL_ID" not in second
 
 
 @pytest.mark.asyncio
@@ -886,6 +922,7 @@ async def test_slice_file_absent_without_file_read() -> None:
         assert code_tool.description is not None
         assert "slice_file" not in code_tool.description
 
+        assert _value(await _run(agent, "dict(os.environ)")) == {}
         result = await _run(agent, "slice_file('sample.py')")
         assert result.is_error
         assert "slice_file" in _text(result)

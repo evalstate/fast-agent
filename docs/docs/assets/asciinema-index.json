@@ -4,27 +4,183 @@
       "embedded": [
         {
           "autoplay": false,
-          "cols": 96,
+          "cols": 82,
           "fit": "width",
-          "idle_time_limit": 1.0,
+          "idle_time_limit": 3.0,
           "page": "docs/docs/a2a/client.md",
-          "poster": null,
+          "poster": "npt:0:04",
           "reference": "../../assets/a2a/a2a-client-input-required.cast",
-          "rows": 18
+          "rows": 22
         }
       ],
-      "height": 18,
-      "idle_time_limit": 1.0,
-      "line_count": 3,
-      "notes": "Deterministic turn-continuation transcript; regenerated with the A2A batch.",
+      "height": 22,
+      "idle_time_limit": 3.0,
+      "line_count": 56,
+      "notes": "Live session with a local A2A test server; inspect, answer and verify task completion.",
       "path": "docs/docs/assets/a2a/a2a-client-input-required.cast",
       "present": true,
       "problems": [],
       "record_command": "uv run scripts/a2a_docs_pipeline.py record",
       "recorder": "a2a-client-input-required",
-      "timestamp": 1780860643,
-      "title": "fast-agent A2A input-required continuation",
-      "width": 96
+      "timestamp": 1797639533,
+      "title": "fast-agent Live: continue a pending A2A task",
+      "width": 82
+    },
+    {
+      "embedded": [
+        {
+          "autoplay": false,
+          "cols": 82,
+          "fit": "width",
+          "idle_time_limit": 2.5,
+          "page": "docs/docs/a2a/server.md",
+          "poster": "npt:0:04.5",
+          "reference": "../../assets/a2a/a2a-server-card.cast",
+          "rows": 22
+        }
+      ],
+      "height": 22,
+      "idle_time_limit": 2.5,
+      "line_count": 7,
+      "notes": "Local A2A server card recorded with curl and jq.",
+      "path": "docs/docs/assets/a2a/a2a-server-card.cast",
+      "present": true,
+      "problems": [],
+      "record_command": "uv run scripts/a2a_docs_pipeline.py record",
+      "recorder": "a2a-server-card",
+      "timestamp": 1797639549,
+      "title": "fast-agent A2A: inspect a local AgentCard",
+      "width": 82
+    },
+    {
+      "embedded": [
+        {
+          "autoplay": false,
+          "cols": 120,
+          "fit": "width",
+          "idle_time_limit": 2.8,
+          "page": "docs/docs/guides/herdr.md",
+          "poster": "npt:0:07",
+          "reference": "../../assets/herdr/herdr-wake-loop.cast",
+          "rows": 23
+        }
+      ],
+      "height": 23,
+      "idle_time_limit": 2.8,
+      "line_count": 115,
+      "notes": "Manual recording in an isolated hc session: a local model fixture launches two checks, opens the Live task inspector, and wakes on their reports. No provider cache is used.",
+      "path": "docs/docs/assets/herdr/herdr-wake-loop.cast",
+      "present": true,
+      "problems": [],
+      "record_command": "asciinema rec --cols 120 --rows 23 --idle-time-limit 2.8 -c 'hc attach lead' docs/docs/assets/herdr/herdr-wake-loop.cast",
+      "recorder": "herdr-wake-loop",
+      "timestamp": null,
+      "title": "fast-agent 0.11: launch, wait, and wake with hc",
+      "width": 120
+    },
+    {
+      "embedded": [
+        {
+          "autoplay": false,
+          "cols": 92,
+          "fit": "width",
+          "idle_time_limit": 1.3,
+          "page": "docs/docs/mcp/elicitations.md",
+          "poster": "npt:0:06.65",
+          "reference": "../../assets/mcp/elicitation-sandbox.cast",
+          "rows": 24
+        }
+      ],
+      "height": 24,
+      "idle_time_limit": 1.3,
+      "line_count": 86,
+      "notes": "Runs the local t4-small quickstart server in fullscreen Live with passthrough.",
+      "path": "docs/docs/assets/mcp/elicitation-sandbox.cast",
+      "present": true,
+      "problems": [],
+      "record_command": "uv run scripts/docs.py cast-build elicitation-sandbox",
+      "recorder": "elicitation-sandbox",
+      "timestamp": 1797639603,
+      "title": "Modern request-scoped MCP elicitation",
+      "width": 92
+    },
+    {
+      "embedded": [
+        {
+          "autoplay": false,
+          "cols": 120,
+          "fit": "width",
+          "idle_time_limit": 1.3,
+          "page": "docs/docs/mcp/mcp-inspect-transport.md",
+          "poster": "npt:0:07.82",
+          "reference": "../../assets/mcp/mcp-inspect-legacy.cast",
+          "rows": 29
+        }
+      ],
+      "height": 29,
+      "idle_time_limit": 1.3,
+      "line_count": 91,
+      "notes": "Deterministic local legacy Streamable HTTP server; demonstrates MCP-Session-Id capture, health pings, and a high-resolution timeline.",
+      "path": "docs/docs/assets/mcp/mcp-inspect-legacy.cast",
+      "present": true,
+      "problems": [],
+      "record_command": "uv run scripts/docs.py cast-build mcp-inspect-legacy",
+      "recorder": "mcp-inspect-legacy",
+      "timestamp": 1797639547,
+      "title": "fast-agent legacy remote MCP status",
+      "width": 120
+    },
+    {
+      "embedded": [
+        {
+          "autoplay": false,
+          "cols": 100,
+          "fit": "width",
+          "idle_time_limit": 3.0,
+          "page": "docs/docs/models/providers/llamacpp.md",
+          "poster": "npt:0:05.0",
+          "reference": "../../../assets/models/llamacpp-local.cast",
+          "rows": 20
+        }
+      ],
+      "height": 20,
+      "idle_time_limit": 3.0,
+      "line_count": 152,
+      "notes": "Live inference. Requires a single llama.cpp model on localhost:19931 (SSH forwarding works). Warms the model before capture.",
+      "path": "docs/docs/assets/models/llamacpp-local.cast",
+      "present": true,
+      "problems": [],
+      "record_command": "uv run scripts/docs.py cast-build llamacpp-local",
+      "recorder": "llamacpp-local",
+      "timestamp": 1797788500,
+      "title": "Connect to llama.cpp in the fast-agent model picker",
+      "width": 100
+    },
+    {
+      "embedded": [
+        {
+          "autoplay": false,
+          "cols": 90,
+          "fit": "width",
+          "idle_time_limit": 3.0,
+          "page": "docs/docs/models/providers/llamacpp.md",
+          "poster": "npt:0:07.788999",
+          "reference": "../../../assets/models/llamacpp-quickstart.cast",
+          "rows": 18
+        }
+      ],
+      "height": 18,
+      "idle_time_limit": 3.0,
+      "line_count": 103,
+      "notes": "Live inference. Warms up the active model on a locally discoverable llama.cpp server.",
+      "path": "docs/docs/assets/models/llamacpp-quickstart.cast",
+      "present": true,
+      "problems": [],
+      "record_command": "uv run scripts/docs.py cast-build llamacpp-quickstart",
+      "recorder": "llamacpp-quickstart",
+      "timestamp": 1797791544,
+      "title": "Start a chat with fast-agent local",
+      "width": 90
     },
     {
       "embedded": [
@@ -32,217 +188,87 @@
           "autoplay": false,
           "cols": 104,
           "fit": "width",
-          "idle_time_limit": 1.0,
-          "page": "docs/docs/a2a/server.md",
-          "poster": null,
-          "reference": "../../assets/a2a/a2a-server-card.cast",
-          "rows": 20
-        }
-      ],
-      "height": 20,
-      "idle_time_limit": 1.0,
-      "line_count": 4,
-      "notes": "Deterministic A2A server card recording; regenerated with the A2A batch.",
-      "path": "docs/docs/assets/a2a/a2a-server-card.cast",
-      "present": true,
-      "problems": [],
-      "record_command": "uv run scripts/a2a_docs_pipeline.py record",
-      "recorder": "a2a-server-card",
-      "timestamp": 1780860643,
-      "title": "fast-agent A2A server card and transports",
-      "width": 104
-    },
-    {
-      "embedded": [
-        {
-          "autoplay": true,
-          "cols": 100,
-          "fit": "width",
-          "idle_time_limit": 1.5,
-          "page": "docs/docs/guides/herdr.md",
-          "poster": "npt:0:09.8",
-          "reference": "../../assets/herdr/herdr-wake-loop.cast",
-          "rows": 28
-        }
-      ],
-      "height": 28,
-      "idle_time_limit": 1.5,
-      "line_count": 251,
-      "notes": "Live recording of fast-agent launching an hc worker, idling on waiting status, and waking on report-back.",
-      "path": "docs/docs/assets/herdr/herdr-wake-loop.cast",
-      "present": true,
-      "problems": [],
-      "record_command": "asciinema rec docs/docs/assets/herdr/herdr-wake-loop.cast",
-      "recorder": "herdr-wake-loop",
-      "timestamp": 1795957898,
-      "title": "fast-agent launching an hc child, waiting, and waking on its report",
-      "width": 100
-    },
-    {
-      "embedded": [
-        {
-          "autoplay": true,
-          "cols": 96,
-          "fit": "width",
-          "idle_time_limit": 1.3,
-          "page": "docs/docs/mcp/elicitations.md",
-          "poster": "npt:0:03",
-          "reference": "../../assets/mcp/elicitation-sandbox.cast",
-          "rows": 24
-        }
-      ],
-      "height": 24,
-      "idle_time_limit": 1.3,
-      "line_count": 42,
-      "notes": "Runs the simulated t4-small quickstart with modern MCP request retries.",
-      "path": "docs/docs/assets/mcp/elicitation-sandbox.cast",
-      "present": true,
-      "problems": [],
-      "record_command": "uv run scripts/docs.py cast-build elicitation-sandbox",
-      "recorder": "elicitation-sandbox",
-      "timestamp": 1785691534,
-      "title": "Modern request-scoped MCP elicitation",
-      "width": 96
-    },
-    {
-      "embedded": [
-        {
-          "autoplay": false,
-          "cols": 112,
-          "fit": "width",
-          "idle_time_limit": 1.3,
-          "page": "docs/docs/mcp/mcp-inspect-transport.md",
-          "poster": "npt:0:15",
-          "reference": "../../assets/mcp/mcp-inspect-legacy.cast",
-          "rows": 30
-        }
-      ],
-      "height": 30,
-      "idle_time_limit": 1.3,
-      "line_count": 122,
-      "notes": "Deterministic local legacy Streamable HTTP server; demonstrates MCP-Session-Id capture, health pings, and a high-resolution timeline.",
-      "path": "docs/docs/assets/mcp/mcp-inspect-legacy.cast",
-      "present": true,
-      "problems": [],
-      "record_command": "uv run scripts/docs.py cast-build mcp-inspect-legacy",
-      "recorder": "mcp-inspect-legacy",
-      "timestamp": 1785830023,
-      "title": "fast-agent legacy remote MCP status",
-      "width": 112
-    },
-    {
-      "embedded": [
-        {
-          "autoplay": true,
-          "cols": 96,
-          "fit": "width",
-          "idle_time_limit": 1.3,
-          "page": "docs/docs/models/providers/llamacpp.md",
-          "poster": "npt:0:04",
-          "reference": "../../../assets/models/llamacpp-local.cast",
-          "rows": 24
-        }
-      ],
-      "height": 24,
-      "idle_time_limit": 1.3,
-      "line_count": 376,
-      "notes": "Live recording of llama server startup and fast-agent local auto-discovery.",
-      "path": "docs/docs/assets/models/llamacpp-local.cast",
-      "present": true,
-      "problems": [],
-      "record_command": "fast-agent local -m 'What is MCP in one sentence?'",
-      "recorder": "llamacpp-local",
-      "timestamp": 1795264016,
-      "title": "fast-agent local with llama.cpp",
-      "width": 96
-    },
-    {
-      "embedded": [
-        {
-          "autoplay": true,
-          "cols": 96,
-          "fit": "width",
           "idle_time_limit": 1.3,
           "page": "docs/docs/models/index.md",
-          "poster": "npt:0:03",
+          "poster": "npt:0:06.3",
           "reference": "../../assets/models/model-picker.cast",
-          "rows": 21
+          "rows": 22
         }
       ],
-      "height": 21,
+      "height": 22,
       "idle_time_limit": 1.3,
-      "line_count": 25,
-      "notes": "",
+      "line_count": 32,
+      "notes": "Fullscreen picker with placeholder environment keys; no inference requests.",
       "path": "docs/docs/assets/models/model-picker.cast",
       "present": true,
       "problems": [],
       "record_command": "uv run scripts/docs.py cast-build model-picker",
       "recorder": "model-picker",
-      "timestamp": 1780593766,
+      "timestamp": 1797782159,
       "title": "fast-agent model picker",
-      "width": 96
+      "width": 104
     },
     {
       "embedded": [
         {
           "autoplay": false,
-          "cols": 120,
+          "cols": 106,
           "fit": "width",
-          "idle_time_limit": 1.3,
-          "page": "docs/docs/guides/tui.md",
-          "poster": "npt:0:42.3",
+          "idle_time_limit": 2.5,
+          "page": "docs/docs/mcp/mcp-inspect-transport.md",
+          "poster": "npt:0:15.8",
           "reference": "../../assets/tui/hf-image-generation.cast",
-          "rows": 34
+          "rows": 32
         },
         {
           "autoplay": false,
-          "cols": 120,
+          "cols": 106,
           "fit": "width",
-          "idle_time_limit": 1.3,
-          "page": "docs/docs/mcp/mcp-inspect-transport.md",
-          "poster": "npt:0:61.39",
+          "idle_time_limit": 2.5,
+          "page": "docs/docs/ref/terminal.md",
+          "poster": "npt:0:09.7",
           "reference": "../../assets/tui/hf-image-generation.cast",
-          "rows": 34
+          "rows": 32
         }
       ],
-      "height": 34,
-      "idle_time_limit": 1.3,
-      "line_count": 905,
-      "notes": "",
+      "height": 32,
+      "idle_time_limit": 2.5,
+      "line_count": 177,
+      "notes": "Local modern Streamable HTTP fixture and scripted model. Renders the earlier Z-Image Turbo sample and inspects JSON, SSE, and progress.",
       "path": "docs/docs/assets/tui/hf-image-generation.cast",
       "present": true,
       "problems": [],
       "record_command": "uv run scripts/docs.py cast-build hf-image-generation",
       "recorder": "hf-image-generation",
-      "timestamp": 1785837831,
-      "title": "fast-agent Hugging Face image generation",
-      "width": 120
+      "timestamp": 1797639647,
+      "title": "fast-agent Live \u00b7 MCP image and transport activity",
+      "width": 106
     },
     {
       "embedded": [
         {
           "autoplay": false,
-          "cols": 110,
+          "cols": 88,
           "fit": "width",
           "idle_time_limit": 3.0,
-          "page": "docs/docs/guides/tui.md",
-          "poster": "npt:0:08",
+          "page": "docs/docs/ref/terminal.md",
+          "poster": "npt:0:10.7",
           "reference": "../../assets/tui/mcp-tool-schema.cast",
-          "rows": 32
+          "rows": 28
         }
       ],
-      "height": 32,
+      "height": 28,
       "idle_time_limit": 3.0,
-      "line_count": 207,
-      "notes": "Live MCP connection; defaults to the Hugging Face MCP server at http://localhost:3000/mcp and inspects hf_whoami.",
+      "line_count": 61,
+      "notes": "Lists two local MCP fixture tools and inspects the input and output of hf_whoami.",
       "path": "docs/docs/assets/tui/mcp-tool-schema.cast",
       "present": true,
       "problems": [],
       "record_command": "uv run scripts/docs.py cast-build mcp-tool-schema",
       "recorder": "mcp-tool-schema",
-      "timestamp": 1785964543,
-      "title": "fast-agent MCP structured output schema",
-      "width": 110
+      "timestamp": 1797782281,
+      "title": "Inspect MCP tools and their schemas in Live",
+      "width": 88
     },
     {
       "embedded": [
@@ -252,21 +278,21 @@
           "fit": "width",
           "idle_time_limit": 1.3,
           "page": "docs/docs/guides/skills.md",
-          "poster": "npt:0:01",
+          "poster": "npt:0:05.3",
           "reference": "../../assets/tui/skills-direct-install.cast",
-          "rows": 20
+          "rows": 24
         }
       ],
-      "height": 20,
+      "height": 24,
       "idle_time_limit": 1.3,
-      "line_count": 285,
+      "line_count": 150,
       "notes": "",
       "path": "docs/docs/assets/tui/skills-direct-install.cast",
       "present": true,
       "problems": [],
       "record_command": "uv run scripts/docs.py cast-build skills-direct-install",
       "recorder": "skills-direct-install",
-      "timestamp": 1780593777,
+      "timestamp": 1797639451,
       "title": "fast-agent direct skill install",
       "width": 96
     },
@@ -278,21 +304,21 @@
           "fit": "width",
           "idle_time_limit": 1.3,
           "page": "docs/docs/mcp/skills-over-mcp.md",
-          "poster": "npt:0:02",
+          "poster": "npt:0:08.4",
           "reference": "../../assets/tui/skills-over-mcp.cast",
-          "rows": 22
+          "rows": 26
         }
       ],
-      "height": 22,
+      "height": 26,
       "idle_time_limit": 1.3,
-      "line_count": 341,
-      "notes": "Live Hugging Face stable-v2 connection; demonstrates the SEP-2640 Skills Extension Draft (d7490ecd) resource-manifest workflow, not legacy index/archive servers.",
+      "line_count": 219,
+      "notes": "Default fullscreen Live, with a loopback SEP-2640 Skills fixture; searches an MCP registry and verifies its resource manifest on install.",
       "path": "docs/docs/assets/tui/skills-over-mcp.cast",
       "present": true,
       "problems": [],
       "record_command": "uv run scripts/docs.py cast-build skills-over-mcp",
       "recorder": "skills-over-mcp",
-      "timestamp": 1785792371,
+      "timestamp": 1797639703,
       "title": "fast-agent Skills over MCP",
       "width": 96
     },
@@ -304,49 +330,127 @@
           "fit": "width",
           "idle_time_limit": 1.3,
           "page": "docs/docs/guides/skills.md",
-          "poster": "npt:0:05",
+          "poster": "npt:0:08.6",
           "reference": "../../assets/tui/skills-slash-commands.cast",
-          "rows": 24
+          "rows": 29
         }
       ],
-      "height": 24,
+      "height": 29,
       "idle_time_limit": 1.3,
-      "line_count": 298,
+      "line_count": 158,
       "notes": "",
       "path": "docs/docs/assets/tui/skills-slash-commands.cast",
       "present": true,
       "problems": [],
       "record_command": "uv run scripts/docs.py cast-build skills-slash-commands",
       "recorder": "skills-slash-commands",
-      "timestamp": 1785670453,
+      "timestamp": 1797639451,
       "title": "fast-agent skills slash commands",
       "width": 96
     },
     {
       "embedded": [
         {
-          "autoplay": true,
-          "cols": 96,
+          "autoplay": false,
+          "cols": 88,
           "fit": "width",
-          "idle_time_limit": 1.3,
+          "idle_time_limit": 2.0,
           "page": "docs/docs/guides/tui.md",
-          "poster": "npt:0:03",
-          "reference": "../../assets/tui/tui-shell.cast",
-          "rows": 22
+          "poster": "npt:0:06.7",
+          "reference": "../../assets/tui/tui-history.cast",
+          "rows": 23
         }
       ],
-      "height": 22,
-      "idle_time_limit": 1.3,
-      "line_count": 114,
-      "notes": "",
+      "height": 23,
+      "idle_time_limit": 2.0,
+      "line_count": 59,
+      "notes": "Live with a scripted local model and a tmux caption showing each shortcut.",
+      "path": "docs/docs/assets/tui/tui-history.cast",
+      "present": true,
+      "problems": [],
+      "record_command": "uv run scripts/docs.py cast-build tui-history",
+      "recorder": "tui-history",
+      "timestamp": 1797781633,
+      "title": "Find and edit an earlier prompt",
+      "width": 88
+    },
+    {
+      "embedded": [
+        {
+          "autoplay": false,
+          "cols": 88,
+          "fit": "width",
+          "idle_time_limit": 1.5,
+          "page": "docs/docs/guides/tui.md",
+          "poster": "npt:0:04.8",
+          "reference": "../../assets/tui/tui-shell.cast",
+          "rows": 27
+        }
+      ],
+      "height": 27,
+      "idle_time_limit": 1.5,
+      "line_count": 83,
+      "notes": "Offline shell walkthrough with a temporary Git repository and no model requests.",
       "path": "docs/docs/assets/tui/tui-shell.cast",
       "present": true,
       "problems": [],
       "record_command": "uv run scripts/docs.py cast-build tui-shell",
       "recorder": "tui-shell",
-      "timestamp": 1780593730,
-      "title": "fast-agent TUI shell commands",
-      "width": 96
+      "timestamp": 1797639320,
+      "title": "Review local changes in fast-agent Live",
+      "width": 88
+    },
+    {
+      "embedded": [
+        {
+          "autoplay": false,
+          "cols": 100,
+          "fit": "width",
+          "idle_time_limit": 2.0,
+          "page": "docs/docs/guides/tui.md",
+          "poster": "npt:0:10.2",
+          "reference": "../../assets/tui/tui-tools.cast",
+          "rows": 24
+        }
+      ],
+      "height": 24,
+      "idle_time_limit": 2.0,
+      "line_count": 60,
+      "notes": "Live with a scripted local model and a tmux caption showing each shortcut.",
+      "path": "docs/docs/assets/tui/tui-tools.cast",
+      "present": true,
+      "problems": [],
+      "record_command": "uv run scripts/docs.py cast-build tui-tools",
+      "recorder": "tui-tools",
+      "timestamp": 1797782281,
+      "title": "Select tool definitions for the next prompt",
+      "width": 100
+    },
+    {
+      "embedded": [
+        {
+          "autoplay": false,
+          "cols": 88,
+          "fit": "width",
+          "idle_time_limit": 2.0,
+          "page": "docs/docs/guides/tui.md",
+          "poster": "npt:0:13.6",
+          "reference": "../../assets/tui/tui-transcript.cast",
+          "rows": 27
+        }
+      ],
+      "height": 27,
+      "idle_time_limit": 2.0,
+      "line_count": 66,
+      "notes": "Live with a scripted local model and a tmux caption showing each shortcut.",
+      "path": "docs/docs/assets/tui/tui-transcript.cast",
+      "present": true,
+      "problems": [],
+      "record_command": "uv run scripts/docs.py cast-build tui-transcript",
+      "recorder": "tui-transcript",
+      "timestamp": 1797781633,
+      "title": "Inspect a tool search and its Python code",
+      "width": 88
     }
   ],
   "description": "Internal review index for committed asciinema docs recordings.",

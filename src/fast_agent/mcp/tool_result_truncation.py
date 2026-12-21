@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from mcp_types import CallToolResult, ContentBlock, TextContent
+from mcp_types import CallToolResult, ContentBlock, ResourceLink, TextContent
 
 from fast_agent.mcp.helpers.content_helpers import (
     canonicalize_tool_result_content_for_llm,
     get_text,
 )
+from fast_agent.mcp.mime_utils import DOCUMENT_MIME_TYPES, guess_mime_type, normalize_mime_type
 from fast_agent.tools.output_truncation import truncate_text_output
 from fast_agent.utils.numeric import positive_int_or_none
 
@@ -19,6 +20,17 @@ if TYPE_CHECKING:
 _TOOL_RESULT_TRUNCATION_GUIDANCE = (
     "Use a narrower query or request a smaller result to retain the relevant content."
 )
+
+
+def tool_result_budget_text(block: ContentBlock) -> str | None:
+    """Extract budgeted text, leaving linked attachments intact for provider conversion."""
+    if isinstance(block, ResourceLink):
+        mime = normalize_mime_type(block.mime_type or guess_mime_type(str(block.uri)))
+        if mime and (
+            mime.startswith(("image/", "audio/", "video/")) or mime in DOCUMENT_MIME_TYPES
+        ):
+            return None
+    return get_text(block)
 
 
 async def bound_tool_result_for_llm(
@@ -33,8 +45,15 @@ async def bound_tool_result_for_llm(
     and return guidance pointing at it, replacing the default advice.
     """
 
-    canonical = canonicalize_tool_result_content_for_llm(result)
-    text = "\n".join(text for block in canonical if (text := get_text(block)) is not None)
+    text_blocks: list[str] = []
+    passthrough: list[ContentBlock] = []
+    for block in canonicalize_tool_result_content_for_llm(result):
+        text = tool_result_budget_text(block)
+        if text is None:
+            passthrough.append(block)
+        else:
+            text_blocks.append(text)
+    text = "\n".join(text_blocks)
     if len(text.encode("utf-8")) <= byte_limit:
         return result
     truncated = truncate_text_output(
@@ -45,8 +64,7 @@ async def bound_tool_result_for_llm(
     )
     assert truncated is not None
 
-    content: list[ContentBlock] = [TextContent(type="text", text=truncated.text)]
-    content.extend(block for block in canonical if get_text(block) is None)
+    content: list[ContentBlock] = [TextContent(type="text", text=truncated.text), *passthrough]
     return result.model_copy(
         update={
             "content": content,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -168,7 +169,9 @@ def test_go_model_url_omitting_model_folds_profile_and_prints_banner(
     assert f"profile: {PROFILE_ID}" in result.output
 
 
-def _patch_local_llamacpp_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
+def _patch_local_llamacpp_discovery(
+    monkeypatch: pytest.MonkeyPatch, *, with_multiple_tty_models: bool = False
+) -> None:
     listing = LlamaCppModelListing(
         model_id="my-local-lora.gguf",
         owned_by="llamacpp",
@@ -180,9 +183,12 @@ def _patch_local_llamacpp_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
         server_url="http://127.0.0.1:8080",
         request_base_url="http://127.0.0.1:8080/v1",
     )
+    models = (listing,)
+    if with_multiple_tty_models:
+        models = (listing, replace(listing, model_id="other.gguf"))
     catalog = LlamaCppDiscoveryCatalog(
         endpoints=endpoints,
-        models=(listing,),
+        models=models,
         models_url="http://127.0.0.1:8080/v1/models",
         router_mode=False,
     )
@@ -201,6 +207,9 @@ def _patch_local_llamacpp_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
     async def _fake_discover(*, url: str | None = None):
+        if with_multiple_tty_models:
+            monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+            monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
         return catalog
 
     async def _fake_interrogate(*, catalog, model_id: str, autoload=None):
@@ -215,6 +224,30 @@ def _patch_local_llamacpp_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
         "fast_agent.llm.llamacpp_discovery.interrogate_llamacpp_model",
         _fake_interrogate,
     )
+
+
+@pytest.mark.parametrize("prompt_args", [["-m", "hello"], ["-p", "prompt.md"]])
+def test_local_one_shot_does_not_open_model_picker_on_tty(
+    monkeypatch: pytest.MonkeyPatch, prompt_args: list[str]
+) -> None:
+    _patch_local_llamacpp_discovery(monkeypatch, with_multiple_tty_models=True)
+    captured: list[AgentRunRequest] = []
+    monkeypatch.setattr(go_command, "run_request", captured.append)
+
+    async def fail_picker(*_args: Any, **_kwargs: Any) -> None:
+        pytest.fail("An unattended request must not open a model picker")
+
+    monkeypatch.setattr(
+        "fast_agent.ui.llamacpp_model_picker.run_llamacpp_model_picker_async", fail_picker
+    )
+
+    result = CliRunner().invoke(go_command.local_app, ["--no-home", *prompt_args])
+
+    assert result.exit_code == 0, result.output
+    assert len(captured) == 1
+    assert not captured[0].is_repl
+    assert result.stdout == ""
+    assert result.stderr == ""
 
 
 def test_go_local_forwards_query_params_and_folds_model_profile(
