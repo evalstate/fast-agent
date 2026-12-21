@@ -162,6 +162,9 @@ class _ToolFilter(StrEnum):
         return action_hint("ctrl+f", f"state: {self}", priority=PRIO_ACTION)
 
 
+_ACTIVITY_TABS = {"called": _ToolFilter.CALLED, "context": _ToolFilter.SHOWN}
+
+
 def _tool_summary(entries: Sequence[ToolEntry], summary: str, width: int) -> str:
     stubs = [entry for entry in entries if entry.stageable]
     if not stubs:
@@ -423,22 +426,15 @@ class ToolCapabilitySheet(FilterListNavMixin):
                     mapping[entry.python_name] = entry
         return mapping
 
-    def _tier_counts(self) -> dict[str, int]:
-        counts: dict[str, int] = {"all": 0}
-        for tier in _TIER_ORDER:
-            counts[tier] = 0
-        for group in self._model.groups:
-            for entry in group.entries:
-                counts["all"] += 1
-                counts[entry.tier] += 1
-        return counts
-
     def _tabs(self) -> tuple[tuple[str, int], ...]:
-        counts = self._tier_counts()
-        tabs: list[tuple[str, int]] = [("all", counts["all"])]
-        for tier in _TIER_ORDER:
-            if counts[tier] > 0:
-                tabs.append((tier, counts[tier]))
+        entries = self._model.entries
+        counts: dict[str, int] = dict.fromkeys(_TIER_ORDER, 0)
+        for entry in entries:
+            counts[entry.tier] += 1
+        for key, state in _ACTIVITY_TABS.items():
+            counts[key] = sum(map(state.matches, entries))
+        tabs = [("all", len(entries))]
+        tabs.extend((key, count) for key, count in counts.items() if count)
         return tuple(tabs)
 
     def _default_tab_key(self, tabs: Sequence[tuple[str, int]]) -> str:
@@ -470,6 +466,7 @@ class ToolCapabilitySheet(FilterListNavMixin):
 
     def _visible_rows(self) -> list[_DisplayRow]:
         tab = self._active_tab_key()
+        activity = _ACTIVITY_TABS.get(tab)
         query = self._query.strip()
         rows: list[_DisplayRow] = []
 
@@ -477,7 +474,7 @@ class ToolCapabilitySheet(FilterListNavMixin):
             matching = [
                 entry
                 for entry in group.entries
-                if (tab == "all" or entry.tier == tab)
+                if (activity.matches(entry) if activity else tab == "all" or entry.tier == tab)
                 and self._tool_filter.matches(entry)
                 and (not query or entry.matches(query))
             ]
@@ -801,7 +798,7 @@ class ToolCapabilitySheet(FilterListNavMixin):
         cur = visible[cursor] if visible else None
 
         raw_tabs = self._tabs()
-        labels = {"sent": "API"}
+        labels = {"sent": "API", **_ACTIVITY_TABS}
         if not any(e.late and e.tier == "callable" for e in self._model.entries):
             labels["callable"] = "upfront"
         tabs = tuple(SheetTab(label=labels.get(k, k), badge=str(cnt), key=k) for k, cnt in raw_tabs)

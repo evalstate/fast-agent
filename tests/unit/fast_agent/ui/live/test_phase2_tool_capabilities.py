@@ -390,6 +390,42 @@ def test_tool_activity_remains_visible_in_detail_when_row_badges_clip() -> None:
     assert "Called ×2 in retained history" in rendered
 
 
+def test_tool_activity_tabs_distinguish_calls_from_current_definitions() -> None:
+    listing, surface = _make_sample_surface_and_listing()
+    listing.model[0].call_count = 1
+    for tool in listing.programmatic:
+        if tool.python_name in ("get_repo_file", "repo_files_diff"):
+            tool.call_count = 2
+    sheet = ToolCapabilitySheet(build_tool_capability_model(listing, surface))
+
+    # Wrap back from All. Upfront definitions count even without a discovery event.
+    sheet.handle(KeyEvent("shift_tab"))
+    frame = sheet.frame()
+    tab = frame.tabs[frame.active_tab]
+    assert (tab.label, tab.badge) == ("in context", "2")
+    assert {r.label for r in frame.rows if r.folded is None} == {"read_text", "repo_files_diff"}
+
+    sheet.handle(KeyEvent("left"))
+    frame = sheet.frame()
+    tab = frame.tabs[frame.active_tab]
+    assert (tab.label, tab.badge) == ("called", "3")
+    assert {r.label for r in frame.rows if r.folded is None} == {
+        "exec_sandbox",
+        "get_repo_file",
+        "repo_files_diff",
+    }
+
+    # Search and state filters narrow the tab without losing the query.
+    sheet.handle(TextEvent("repo"))
+    sheet.handle(KeyEvent("ctrl_f"))  # In context
+    frame = sheet.frame()
+    assert [r.label for r in frame.rows if r.folded is None] == ["repo_files_diff"]
+    sheet.handle(KeyEvent("ctrl_f"))  # Not shown
+    frame = sheet.frame()
+    assert frame.query == "repo"
+    assert [r.label for r in frame.rows if r.folded is None] == ["get_repo_file"]
+
+
 def test_staging_is_independent_of_stub_visibility_and_state_filter() -> None:
     sheet = ToolCapabilitySheet(_make_sample_model(draft=""))
     assert [tab.label for tab in sheet.frame().tabs][:3] == ["all", "API", "upfront"]
@@ -952,7 +988,7 @@ def test_tool_capability_sheet_shared_chrome_hints_badges_and_explore_enter() ->
     f = sheet.frame()
 
     # Tab counts live in SheetTab.badge, never baked into label.
-    assert all(" " not in t.label and t.badge.isdigit() for t in f.tabs)
+    assert all(not any(c.isdigit() for c in t.label) and t.badge.isdigit() for t in f.tabs)
 
     # Structured hints: no ctrl+c, no tab-switch item, truthful esc close.
     assert isinstance(f.hints, tuple) and all(isinstance(h, SheetHint) for h in f.hints)

@@ -328,8 +328,14 @@ The model already has the definition for **dataset rows**.
 Checking a box doesn't fill the dot. The model gets the definition when you
 send the mention or when `search_tools()` returns it.
 
+In `/tools`, use **Tab** or **Shift+Tab** to browse **Called** (tools that ran
+in retained history) and **In context** (functions whose current definitions
+the model has). These tabs appear when they have matches.
+
 Press **Ctrl+F** to cycle **All → In context → Not shown → Called**.
-This works alongside text search. To inspect a single server, use
+This works alongside text search within each tab. For example, choose **Called**
+and filter by **Not shown** to find functions that ran but whose definitions
+aren't in context now. To inspect a single server, use
 [the Tools tab in `/mcp`](../mcp/client-servers.md#inspect-tools-by-server).
 
 ### What the model receives
