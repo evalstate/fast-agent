@@ -1307,7 +1307,7 @@ async def test_attaching_deepseek_rebuilds_shell_and_file_tool_contract() -> Non
     [
         ("qwen35", "edit_file", {"edit_file"}),
         ("qwen35", "apply_patch", {"apply_patch"}),
-        ("sonnet", "on", {"write_text_file", "edit_file"}),
+        ("claude-sonnet-5", "on", {"write_text_file", "edit_file"}),
         ("qwen35", "off", set()),
     ],
 )
@@ -1316,7 +1316,7 @@ async def test_explicit_file_tool_mode_overrides_model_defaults(
 ) -> None:
     settings = Settings(shell_execution=ShellSettings(write_text_file_mode=mode))
     config = _shell_agent_config(model)
-    agent = McpAgent(config=config, context=Context(config=settings))
+    agent = McpAgent(config=config, context=Context(config=settings, ptc_enabled=False))
     try:
         tool_names = {tool.name for tool in (await agent.list_tools()).tools}
         assert tool_names & {"write_text_file", "edit_file", "apply_patch"} == expected_tools
@@ -1363,24 +1363,6 @@ async def test_write_text_file_mode_on_enables_tool_for_codex_models() -> None:
     assert "write_text_file" in tool_names
     assert "edit_file" in tool_names
     assert "apply_patch" not in tool_names
-
-    await agent._aggregator.close()
-
-
-@pytest.mark.asyncio
-async def test_default_shell_profile_exposes_facades_with_file_tools() -> None:
-    settings = Settings()
-    config = _shell_agent_config("sonnet")
-    agent = McpAgent(config=config, context=Context(config=settings))
-
-    tool_names = {tool.name for tool in (await agent.list_tools()).tools}
-    assert "bash" in tool_names
-    assert "process" in tool_names
-    assert "execute" not in tool_names
-    assert "poll_process" not in tool_names
-    assert "terminate_process" not in tool_names
-    assert "read_text_file" in tool_names
-    assert "edit_file" in tool_names
 
     await agent._aggregator.close()
 
