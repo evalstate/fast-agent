@@ -161,6 +161,21 @@ When upgrading any dependency listed below:
     running `App` instance, or switch to a public Textual context-check API if added.
   - Tests: `tests/unit/fast_agent/ui/live/test_workbench_context_boundary.py`.
 
+- **Inline `TextArea` editing and cursor key dispatch (`src/fast_agent/ui/live/widgets.py`)**
+  - `_ComposerTextArea._dispatch_inline_edit_key()` reads the private
+    `DOMNode._bindings.key_to_bindings` map and runs non-priority bindings inline via
+    `await self.app.run_action(binding.action, self)` inside `_on_key`, stopping event
+    propagation when handled.
+  - Why: in Textual 8.2.8, `TextArea._on_key` inserts printable keys synchronously, while
+    `TextArea.BINDINGS` actions run only after `Key` events bubble up to `App._on_key`.
+    During rapid bursts (such as mobile IME autocorrect sending backspaces followed
+    immediately by replacement characters), inline inserts overtake bubbled deletions
+    and scramble the draft.
+  - Check on upgrade: verify `DOMNode._bindings.key_to_bindings` and `App.run_action`
+    return semantics, and check whether Textual processes `TextArea` bindings in strict
+    FIFO order with printable inserts so `_dispatch_inline_edit_key()` can be removed.
+  - Tests: `tests/unit/fast_agent/ui/live/test_composer_ime_key_order.py`.
+
 ---
 
 ## `textual-image`
