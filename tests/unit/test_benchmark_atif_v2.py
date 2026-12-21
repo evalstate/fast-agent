@@ -1,0 +1,106 @@
+"""The published benchmark must use the recording the review actually scanned."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from docs.benchmark_data import fetch_runs, moments
+
+
+def test_v2_uses_session_not_child_or_v1_totals(tmp_path: Path) -> None:
+    trial = tmp_path / "task__trial"
+    agent = trial / "agent"
+    agent.mkdir(parents=True)
+    result = {
+        "id": "id",
+        "task_name": "terminal-bench/task",
+        "verifier_result": {"rewards": {"reward": 1}},
+        "agent_result": {
+            "n_input_tokens": 70,
+            "metadata": {"fast_agent_accounting": {"provider_usage_complete": False}},
+        },
+    }
+    (trial / "result.json").write_text(json.dumps(result))
+    (agent / "trajectory.json").write_text("not the selected format")
+    (agent / "trajectory.atif-e.jsonl").write_text("private")
+    rows = [
+        {"type": "meta", "meta": {"document_type": "trajectories", "schema_version": "ATIF-v2.0"}},
+        {
+            "type": "session",
+            "session": {
+                "final_metrics": {
+                    "total_input_tokens": 70,
+                    "total_cache_read_tokens": 30,
+                    "total_output_tokens": 25,
+                }
+            },
+        },
+        {"type": "trajectory", "trajectory": {"trajectory_depth": 0, "agent": {"version": "1"}}},
+        {"type": "step", "step": {"model": {"name": "main"}}},
+        {
+            "type": "trajectory",
+            "trajectory": {"trajectory_depth": 1, "final_metrics": {"total_input_tokens": 10}},
+        },
+    ]
+    (agent / "trajectory.atif.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    (row,) = fetch_runs.bucket_trials(tmp_path, None, v2=True)
+    assert row["model_name"] == "main" and row["agent_version"] == "1"
+    assert row["input_tokens"] == 70 and row["cache_tokens"] == 30 and row["output_tokens"] == 25
+    assert row["reward"] == 1 and row["usage_complete"] is False
+    assert row["cost_usd"] is None
+    with pytest.raises(ValueError, match="disagrees with Harbor"):
+        fetch_runs._v2_trial(agent / "trajectory.atif.jsonl", {"n_input_tokens": 71})
+
+
+def test_v2_scan_requires_one_matching_recording() -> None:
+    tokens = {"input_tokens": 10, "output_tokens": 3, "cache_tokens": 0}
+    trial = {"scan_key": "t__1", "task_name": "terminal-bench/t", "reward": 1, **tokens}
+    item = {
+        "input_id": "t__1/agent",
+        "input_status": "available",
+        "task": "t",
+        "reward": 1,
+        "atif_v2": {"document_type": "trajectories", "errors": [], "gaps": ["missing_output"]},
+        **tokens,
+    }
+    fetch_runs._check_v2_scan({"inputs": [item]}, [trial])
+    for invalid in ([], [item, item], [dict(item, reward=0)], [dict(item, atif_v2=None)]):
+        with pytest.raises(ValueError):
+            fetch_runs._check_v2_scan({"inputs": invalid}, [trial])
+
+
+def test_trial_links_keep_legacy_default() -> None:
+    trial = {"path": "jobs/job/task__1"}
+    _, legacy = moments.trial_links(trial, "org/bucket")
+    _, native = moments.trial_links(dict(trial, atif_version=2), "org/bucket")
+    assert legacy and legacy.endswith("/agent/trajectory.json")
+    assert native and native.endswith("/agent/trajectory.atif.jsonl")
+
+
+def test_release_requires_the_specific_scored_v2_bytes(tmp_path: Path) -> None:
+    base = tmp_path / "repo" / "run"
+    folder = base / "jobs/job/t__1"
+    agent = folder / "agent"
+    agent.mkdir(parents=True)
+    result = folder / "result.json"
+    result.write_text("{}")
+    (agent / "trajectory.json").write_text("{}")
+    (agent / "trajectory.atif-e.jsonl").write_text("{}")
+    (agent / "trajectory.atif.jsonl").write_text("changed")
+    trial = {
+        "job": "job",
+        "trial": "t__1",
+        "files": [
+            {"path": "result.json", "sha256": fetch_runs.file_sha256(result)},
+            {"path": "agent/trajectory.atif.jsonl", "sha256": "0" * 64},
+        ],
+    }
+    release = {
+        "schema": "bench-run.release/v1",
+        "cohorts": [{"cohort": "test", "trials": [trial]}],
+    }
+    (base / "manifest.json").write_text(json.dumps(release))
+    bucket = {"repo": "repo", "path": "run", "release": "manifest.json", "atif_version": 2}
+    with pytest.raises(SystemExit, match="mismatched release digest"):
+        fetch_runs.select_release_trials({"bucket": bucket}, tmp_path)

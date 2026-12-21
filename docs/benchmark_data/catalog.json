@@ -343,6 +343,10 @@
     "qwen4-35b-a3b-high-ptc-6h": {
       "family": "qwen",
       "status": "PTC"
+    },
+    "muse-glimmer-15-30b-high-ptc-6h": {
+      "family": "muse",
+      "status": "PTC"
     }
   },
   "claims": [

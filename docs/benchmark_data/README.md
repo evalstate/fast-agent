@@ -108,6 +108,24 @@ Bucket runs read a local mirror of the bucket (`--bucket-root`, default atif-sca
 `~/.cache/atif-scan/hf/buckets`); they need no Hub access. Sync one with
 `uv run atif-scan hf://buckets/<repo>/<path>/<run>/ --sync`, or download it.
 
+### Native ATIF v2 releases
+
+For a paired fast-agent bench-run release set `"atif_version": 2` **inside `bucket`**
+and `"scan": true` on the run. Use `--scan --moments` with a local `--bucket-root`.
+The builder checks the scored result and consolidated trajectory digests against the
+release manifest. It uses `agent/trajectory.atif.jsonl` for session usage (including
+compaction children), model/version, scan and evidence links. Verifier rewards,
+replacement lineage and usage completeness still come from Harbor/bench-run. A
+missing scored v2 file, invalid scan or disagreement with Harbor stops generation;
+neither `trajectory.json` nor the private event journal is a fallback.
+
+For the integrity cross-check, scan the same job directories separately with
+`--pattern trajectory.json` and `--pattern trajectory.atif.jsonl`, the same
+`--rules` and task settings. Join by trial folder, not by position. Compare
+`atif-scan parity` on the two native files as well: run-level token figures can
+come from `result.json`. Review differences and both formats for sensitive data
+before publishing. Do not include event journals in the bucket.
+
 ## How trials are selected
 
 - **fast-agent runs** (`jobs` in the manifest): every trial of the listed Hub jobs,

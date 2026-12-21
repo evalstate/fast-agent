@@ -36,6 +36,7 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 HUB = "https://hub.harborframework.com/jobs/"
+V2_TRACE = "trajectory.atif.jsonl"
 TRIAL_PAGE = 500
 ROW_PAGE = 1000
 SEVERITY_RANK = {"medium": 2, "high": 3, "critical": 4}
@@ -348,7 +349,40 @@ def _priced(usage: Json, rates: Json) -> float | None:
     ) / 1e6
 
 
-def bucket_trials(job_dir: Path, rates: Json | None) -> list[Json]:
+def _v2_trial(path: Path, agent_result: Json) -> tuple[Json, Json, bool]:
+    """One native fast-agent session. Its totals already include compaction children."""
+    with path.open(encoding="utf-8") as stream:
+        rows = map(json.loads, stream)
+        meta = next(rows)["meta"]
+        if meta["document_type"] != "trajectories" or meta["schema_version"] != "ATIF-v2.0":
+            raise ValueError(f"{path}: expected consolidated ATIF v2.0")
+        sessions, roots = [], []
+        model = None
+        for row in rows:
+            if row["type"] == "session":
+                sessions.append(row["session"]["final_metrics"])
+            elif row["type"] == "trajectory" and row["trajectory"]["trajectory_depth"] == 0:
+                roots.append(row["trajectory"]["agent"])
+            elif row["type"] == "step" and not model:
+                model = (row["step"].get("model") or {}).get("name")
+    (metrics,) = sessions
+    (agent,) = roots
+    usage = {
+        "input_tokens": metrics.get("total_input_tokens"),
+        "cache_tokens": metrics.get("total_cache_read_tokens"),
+        "output_tokens": metrics.get("total_output_tokens"),
+    }
+    # A numeric total may still be only an observed lower bound.
+    for key, value in usage.items():
+        recorded = agent_result.get(f"n_{key}")
+        if recorded is not None and recorded != value:
+            raise ValueError(f"{path}: {key} disagrees with Harbor")
+    accounting = (agent_result.get("metadata") or {}).get("fast_agent_accounting") or {}
+    complete = accounting.get("provider_usage_complete") is True
+    return {**agent, "model_name": model}, usage, complete
+
+
+def bucket_trials(job_dir: Path, rates: Json | None, *, v2: bool = False) -> list[Json]:
     """Hub-shaped trial records from a harbor-hf job folder.
 
     ``scan_key`` is the trial folder name (how atif-scan identifies local inputs).
@@ -360,11 +394,25 @@ def bucket_trials(job_dir: Path, rates: Json | None) -> list[Json]:
         result = json.loads(result_path.read_text())
         agent_result = result.get("agent_result") or {}
         rewards = (result.get("verifier_result") or {}).get("rewards") or {}
-        usage, complete = _trial_usage(trial_dir, agent_result)
-        trajectory = trial_dir / "agent" / "trajectory.json"
-        agent = (
-            (json.loads(trajectory.read_text()).get("agent") or {}) if trajectory.exists() else {}
-        )
+        if v2:
+            trajectory = trial_dir / "agent" / V2_TRACE
+            if trajectory.is_file():
+                agent, usage, complete = _v2_trial(trajectory, agent_result)
+            else:
+                # Replaced setup failures may have no trace. Scored files are required below.
+                agent, complete = {}, None
+                usage = {
+                    key: agent_result.get(f"n_{key}")
+                    for key in ("input_tokens", "cache_tokens", "output_tokens")
+                }
+        else:
+            usage, complete = _trial_usage(trial_dir, agent_result)
+            trajectory = trial_dir / "agent" / "trajectory.json"
+            agent = (
+                (json.loads(trajectory.read_text()).get("agent") or {})
+                if trajectory.exists()
+                else {}
+            )
         trials.append(
             {
                 "id": result["id"],
@@ -408,6 +456,13 @@ def select_release_trials(
             "name exactly one with bucket.cohort"
         )
     cohort = picked[0]
+    if spec.get("atif_version") == 2:
+        for trial in cohort["trials"]:
+            directory = base / "jobs" / trial["job"] / trial["trial"]
+            digests = {f["path"]: f["sha256"] for f in trial["files"]}
+            for name in ("result.json", f"agent/{V2_TRACE}"):
+                if name not in digests or file_sha256(directory / name) != digests[name]:
+                    raise SystemExit(f"{directory / name}: missing or mismatched release digest")
     reported = {t["id"] for t in cohort["trials"]}
     # Every link's replaced trial is excluded: an original, or the trial of a replacement
     # that was itself replaced (a superseded link). The manifest's trials are the ends.
@@ -426,7 +481,7 @@ def select_release_trials(
     trials: list[Json] = []
     jobs: list[Json] = []
     for job_dir in sorted(p for p in (base / "jobs").iterdir() if p.is_dir()):
-        found = bucket_trials(job_dir, rates)
+        found = bucket_trials(job_dir, rates, v2=spec.get("atif_version") == 2)
         for trial in found:
             trial["bucket_run"] = job_dir.name
             trial["main_run"] = job_dir.name not in replacement_jobs | regrade_jobs
@@ -698,6 +753,26 @@ def scan_lures(
     }
 
 
+def _check_v2_scan(full: Json, selected: list[Json]) -> None:
+    """Require a single validated consolidated recording for each scored trial."""
+    inputs = {scan_key(i): i for i in full["inputs"]}
+    if len(inputs) != len(full["inputs"]):
+        raise ValueError("duplicate trial in ATIF v2 scan")
+    for trial in selected:
+        key = trial["scan_key"]
+        item = inputs.get(key, {})
+        doc = item.get("atif_v2") or {}
+        if (
+            item.get("input_status") != "available"
+            or doc.get("document_type") != "trajectories"
+            or doc.get("errors")
+            or item["task"] != task_of(trial)
+            or item["reward"] != trial["reward"]
+            or any(item[k] != trial[k] for k in ("input_tokens", "cache_tokens", "output_tokens"))
+        ):
+            raise ValueError(f"{key}: missing, invalid or mismatched ATIF v2 scan")
+
+
 def reported_review(brief: Json, full: Json, keys: set[str], slots: int) -> Json:
     """Scan figures over exactly the reported trials (replaced originals left out)."""
     inputs = [i for i in full["inputs"] if scan_key(i) in keys]
@@ -838,6 +913,12 @@ def build_run(
     runs_dir: Path = HERE / "runs",
     manifest_dir: Path = HERE,
 ) -> Json:
+    bucket = run.get("bucket", {})
+    v2 = bucket.get("atif_version") == 2
+    if "atif_version" in bucket and bucket["atif_version"] not in (1, 2):
+        raise SystemExit(f"{run['id']}: unsupported bucket.atif_version")
+    if v2 and not (bucket.get("release") and scan and run.get("scan")):
+        raise SystemExit(f"{run['id']}: ATIF v2 requires a bench-run release and --scan")
     notes: list[str] = list(run.get("notes", []))
     per_task = manifest["attempts_per_task"]
     excluded_cfg = {e["id"]: e["reason"] for e in run.get("exclude_trials", [])}
@@ -1048,6 +1129,7 @@ def build_run(
                     for k, v in (
                         ("name", t.get("trial_name") or t["id"]),
                         ("path", t.get("bucket_path")),
+                        ("atif_version", 2 if v2 else None),
                         # Hub trials of public jobs link to their Harbor Hub page.
                         ("job", t.get("job_id") if t.get("job_id") in public_jobs else None),
                     )
@@ -1095,6 +1177,16 @@ def build_run(
         "notes": notes,
         "scan": None,
     }
+    if v2:
+        out["tokens"]["basis"] = "ATIF v2 session totals (input includes cached tokens)"
+        partial = [t["trial_name"] for t in selected if not t["usage_complete"]]
+        if partial:
+            out["tokens"]["incomplete_trials"] = partial
+            notes.append(
+                "Token counts are lower bounds. Scored trials with incomplete usage: "
+                + ", ".join(partial)
+                + "."
+            )
     if model_org:
         out["model_org"] = model_org
     if listed:
@@ -1163,6 +1255,7 @@ def build_run(
                 extra = (
                     "--min-trials",
                     str(per_task),
+                    *(("--pattern", V2_TRACE) if v2 else ()),
                     *run.get("scan_args", []),
                     *rules,
                     *scan_extra,
@@ -1187,12 +1280,19 @@ def build_run(
                 excluded_keys = set(excluded_cfg)
             expect = len(scan_tasks or tasks)
             out["_scan_inputs"] = (inputs, extra, expect)  # for --moments; not written
+            cache_key = run["id"]
+            if v2:
+                # A preview may grow in place before the release is frozen.
+                release = bucket_root / bucket["repo"] / bucket["path"] / bucket["release"]
+                cache_key += "_" + file_sha256(release)[:16]
             brief = fetcher.scan(
-                run["id"], inputs, atif_dir, brief=True, expect=expect, extra=extra
+                cache_key, inputs, atif_dir, brief=True, expect=expect, extra=extra
             )
             full = fetcher.scan(
-                run["id"], inputs, atif_dir, brief=False, expect=expect, extra=extra
+                cache_key, inputs, atif_dir, brief=False, expect=expect, extra=extra
             )
+            if v2:
+                _check_v2_scan(full, selected)
             out["scan"] = summarize_scan(brief, full, excluded_keys)
             if scan_tasks:
                 out["scan"]["scope"] = (
@@ -1208,6 +1308,10 @@ def build_run(
             }
             scoped = {t: ordered[t] for t in scan_tasks} if scan_tasks else ordered
             out["scan"]["cells"] = scan_cells(full, scoped, models[0])
+            if v2:
+                # Keep an unfinished preview's scan marks aligned with its missing slots.
+                for task, marks in out["scan"]["cells"].items():
+                    out["scan"]["cells"][task] = marks.ljust(per_task, "?")
             lures = scan_lures(
                 brief, full, scoped, out["trials"], run.get("bucket", {}).get("repo", "")
             )
@@ -1241,7 +1345,11 @@ def build_run(
                     if extra
                     else ""
                 )
+                if v2:
+                    out["scan"]["scope"] += " · native ATIF v2"
         except (RuntimeError, KeyError, json.JSONDecodeError) as exc:
+            if v2:
+                raise
             out["notes"].append(f"atif-scan failed: {type(exc).__name__}: {str(exc)[:200]}")
         else:
             decide_flags(run, out, full, selected, review_cfg)

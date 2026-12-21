@@ -87,7 +87,8 @@ def trial_links(record: Json, bucket_repo: str) -> tuple[str | None, str | None]
     into the bucket; a Hub trial to its Harbor Hub page, which opens on the trajectory."""
     if path := record.get("path"):
         folder = f"https://huggingface.co/buckets/{bucket_repo}/tree/{path}"
-        return folder, f"{folder}/agent/trajectory.json"  # the Hub's trace viewer
+        filename = "trajectory.atif.jsonl" if record.get("atif_version") == 2 else "trajectory.json"
+        return folder, f"{folder}/agent/{filename}"
     if job := record.get("job"):
         page = f"{HUB_JOBS}{job}/trials/{record['name']}"
         return f"{page}?tab=artifacts", page

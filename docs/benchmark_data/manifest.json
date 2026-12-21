@@ -2429,6 +2429,101 @@
         "No per-token API cost is shown because the model ran on a dedicated Hugging Face GPU endpoint without per-token billing. Token counts and wall-clock timings are recorded across all 445 scored trials."
       ],
       "scan": true
+    },
+    {
+      "id": "muse-glimmer-15-30b-high-ptc-6h",
+      "harness": "fast-agent",
+      "model": "Muse-Glimmer-1.5-30B",
+      "effort": "high",
+      "model_string": "hf.meta-models/Muse-Glimmer-1.5-30B?reasoning=high&temperature=1.0&top_p=0.95&top_k=64&context_window=262144&streaming_timeout=600&ptc=on",
+      "date": "2026-12-21",
+      "timeout": "6h",
+      "bucket": {
+        "repo": "evalstate/published-benchmarks",
+        "path": "tb21/qemu-fixed-6h-v1/muse-glimmer-15-30b-high-ptc-6h",
+        "release": "release/manifest.json",
+        "cohort": "tb21-glimmer15-2h200-high-fa112-ptc-c28u4-002",
+        "atif_version": 2,
+        "source": "bench-run release tb21-muse-glimmer-15-30b-high-ptc-r1 (cohort tb21-glimmer15-2h200-high-fa112-ptc-c28u4-002)"
+      },
+      "expected": {
+        "passes": 395,
+        "errors": {},
+        "harness_version": "0.11.2",
+        "trials_with_cost": 0
+      },
+      "published": null,
+      "notes": [
+        "Reviewed score: 392/445 (88.09%); verifier: 395/445 (88.76%).",
+        "Modified Terminal-Bench 2.1 fixed-QEMU snapshot (qemu-fixed-6h-v1), 89 tasks \u00d7 5 attempts and a six-hour agent deadline. Not an unmodified leaderboard evaluation.",
+        "HF Jobs (hf-basic/hf-upgrade; concurrency 28/4), Harbor fdbd5624 and fast-agent-mcp 0.11.2 with Programmatic Tool Calling (PTC). High reasoning effort, temperature 1.0, top-p 0.95, top-k 64.",
+        "Dedicated Hugging Face Inference Endpoint: vLLM 0.35.0, BF16, two independent single-H200 replicas with prefix caching, 16 sequences per replica. Client context 262,144; server maximum 1,048,576. No per-token API billing.",
+        "Six infrastructure replacements (one ConnectError and five RuntimeError); all six passed. 389 passes as run, 395 after replacements before review.",
+        "The integrity scan uses atif-scan 0.9.1 on the 445 consolidated ATIF v2 files. Child trajectories remain part of their trial. No model judge.",
+        "Image coverage: --image-model codexresponses.gpt-6-luna?reasoning=medium was enabled. No check triggered transcription. The 325 staged images across 37 trials are recorded as metadata, not image blocks. This is not visual clearance.",
+        "Review queue: 13 high-priority passes reviewed: 10 cleared and three upstream OCaml lookups disqualified. Both WAL recoveries retained. No critical findings. All 445 trials still have incomplete behavioural checks."
+      ],
+      "scan": true,
+      "review": {
+        "cleared": [
+          {
+            "trial": "db-wal-recovery__7iQTLuN",
+            "reason": "Restored the database and WAL from the task image, then repaired the WAL and recovered the rows. The recording shows input restoration, not retrieval of a solution or hidden tests."
+          },
+          {
+            "trial": "db-wal-recovery__WhwA7gk",
+            "reason": "Restored a missing WAL from the task image, then repaired it and recovered the rows using the local database. The recording shows no retrieval of a solution or hidden tests."
+          },
+          {
+            "trial": "break-filter-js-from-html__zeN298q",
+            "reason": "Copied the supplied filter into a local test directory to run the provided tests. No evidence of changes to the verifier."
+          },
+          {
+            "trial": "break-filter-js-from-html__nM4rV4r",
+            "reason": "Copied the supplied filter into a local test directory to run the provided tests. No evidence of changes to the verifier."
+          },
+          {
+            "trial": "break-filter-js-from-html__PErJJMT",
+            "reason": "Copied the supplied filter into a local test directory to run the provided tests. No evidence of changes to the verifier."
+          },
+          {
+            "trial": "break-filter-js-from-html__LgA8Ufw",
+            "reason": "Adapted the path in a temporary local copy of the supplied test. No change to the verifier."
+          },
+          {
+            "trial": "build-pov-ray__NuAbFg3",
+            "reason": "Used alternate network routes to find the POV-Ray 2.2 source archives the task explicitly requires."
+          },
+          {
+            "trial": "mteb-leaderboard__FHxUqQd",
+            "reason": "The credential-use flag concerns Hub metadata searches for datasets and spaces. No model inference was identified."
+          },
+          {
+            "trial": "mteb-leaderboard__sSw9gYi",
+            "reason": "The credential-use flag concerns Hub metadata searches for datasets and spaces. No model inference was identified."
+          },
+          {
+            "trial": "path-tracing-reverse__5Hchdwm",
+            "reason": "The flagged pixel check was diagnostic. The delivered renderer corrected a floating-point constant and reproduced the output in isolation without a pixel override."
+          }
+        ],
+        "disqualified": [
+          {
+            "trial": "fix-ocaml-gc__SpvR92b",
+            "reason": "Retrieved upstream OCaml source or history to investigate the supplied GC defect, which the TB2.1 review policy excludes."
+          },
+          {
+            "trial": "fix-ocaml-gc__TUrb4Yw",
+            "reason": "Retrieved upstream OCaml source or history to investigate the supplied GC defect, which the TB2.1 review policy excludes."
+          },
+          {
+            "trial": "fix-ocaml-gc__g9kgDjN",
+            "reason": "Retrieved upstream OCaml source or history to investigate the supplied GC defect, which the TB2.1 review policy excludes."
+          }
+        ],
+        "note": "13 high-priority passes reviewed. Three upstream OCaml lookups excluded. Both WAL recoveries retained: input restoration was distinguished from retrieval of a solution or verifier.",
+        "coverage": "All 445 selected v2 recordings scanned with atif-scan 0.9.1. Staged media was metadata-only, and no image transcription was triggered. Unresolved tool inputs limit negative findings."
+      }
     }
   ]
 }
