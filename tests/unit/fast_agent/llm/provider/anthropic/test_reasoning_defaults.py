@@ -43,6 +43,8 @@ PREFIX_BOUND_MODELS = {
     "claude-opus-5-5",
     "claude-sonnet-5-5",
     "claude-haiku-5-5",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
 }
 DROP_BLOCK = {"prefix_mismatch_behavior": "drop_block"}
 FABLE_5_MODELS = ("claude-fable-5", "claude-fable-5-1", "claude-fable-5-2")
@@ -965,6 +967,9 @@ def test_structured_output_modes_still_preserve_other_beta_flags() -> None:
         "claude-opus-5-5",
         "claude-sonnet-5-5",
         "claude-sonnet-5.5",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "claude-sonnet-5.6",
     ],
 )
 def test_always_on_tool_choice_contract(choice: str, in_extra_body: bool, model: str) -> None:
@@ -1006,21 +1011,49 @@ def test_fable_51_drops_extra_body_sampling(model: str) -> None:
     assert "extra_body" not in result
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [None, "claude-opus-5-6"])
+async def test_claude_56_wire_request_with_web_tools_and_task_budget(
+    monkeypatch: pytest.MonkeyPatch, model: str | None
+) -> None:
+    llm = AnthropicLLM(
+        context=Context(config=Settings()),
+        model=model,
+        web_search=True,
+        web_fetch=True,
+        task_budget_tokens=128_000,
+    )
+    monkeypatch.setattr(llm, "_initialize_anthropic_client", object)
+    request = await llm._build_anthropic_wire_request({"role": "user", "content": "Research."})
+    args = request.arguments
+    assert args["model"] == (model or "claude-sonnet-5-6")
+    assert args["output_config"] == {
+        "effort": "medium",
+        "task_budget": {"type": "tokens", "total": 128_000},
+    }
+    assert "task-budgets-2026-03-13" in args["betas"]
+    assert {tool["type"] for tool in args["tools"]} == {
+        "web_search_20260318",
+        "web_fetch_20260318",
+    }
+
+
 @pytest.mark.parametrize("reasoning", [None, False, "medium", 1024])
-def test_opus_55_always_on_defaults_to_medium(reasoning: str | int | bool | None) -> None:
-    llm = _make_llm("claude-opus-5-5", reasoning=reasoning)
+@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6"])
+def test_always_on_defaults_to_medium(model: str, reasoning: str | int | bool | None) -> None:
+    llm = _make_llm(model, reasoning=reasoning)
     args, enabled = llm._resolve_thinking_arguments(
-        model="claude-opus-5-5", max_tokens=128000, structured_mode="json"
+        model=model, max_tokens=128000, structured_mode="json"
     )
     assert enabled
-    assert args["thinking"] == _summarized("claude-opus-5-5")
+    assert args["thinking"] == _summarized(model)
     assert args["output_config"] == {"effort": "medium"}
-    assert llm._resolve_structured_output_mode("claude-opus-5-5", _StructuredResponse) == "json"
+    assert llm._resolve_structured_output_mode(model, _StructuredResponse) == "json"
 
 
 @pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max"])
-def test_opus_55_supported_efforts_reach_request(effort: str) -> None:
-    model = "claude-opus-5-5"
+@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6"])
+def test_supported_adaptive_efforts_reach_request(model: str, effort: str) -> None:
     llm = _make_llm(model, reasoning=effort)
     args, enabled = llm._resolve_thinking_arguments(
         model=model, max_tokens=128000, structured_mode="json"
@@ -1035,14 +1068,18 @@ def test_opus_55_supported_efforts_reach_request(effort: str) -> None:
     "thinking",
     [
         {"type": "disabled"},
+        {"type": "between_tools"},
         {"type": "enabled", "budget_tokens": 1024},
         {"type": "adaptive", "budget_tokens": 1024},
     ],
 )
-def test_opus_55_rejects_thinking_overrides(in_extra_body: bool, thinking: dict) -> None:
-    llm = _make_llm("claude-opus-5-5")
+@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6"])
+def test_always_on_rejects_thinking_overrides(
+    model: str, in_extra_body: bool, thinking: dict
+) -> None:
+    llm = _make_llm(model)
     override = {"thinking": thinking}
-    args = {"model": "claude-opus-5-5"}
+    args = {"model": model}
     args.update({"extra_body": override} if in_extra_body else override)
     with pytest.raises(ValueError, match="always-on adaptive"):
         llm.prepare_provider_arguments(args, RequestParams())
@@ -1142,8 +1179,17 @@ def test_sonnet_55_effort_contract(
         assert payload["output_config"] == {"effort": effort}
 
 
-@pytest.mark.parametrize("model", ["claude-sonnet-5-5", "claude-sonnet-5.5"])
-def test_sonnet_55_drops_sampling(model: str) -> None:
+@pytest.mark.parametrize(
+    "model",
+    [
+        "claude-sonnet-5-5",
+        "claude-sonnet-5.5",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "claude-sonnet-5.6",
+    ],
+)
+def test_drops_unsupported_sampling(model: str) -> None:
     llm = _make_llm(model)
     result = llm.prepare_provider_arguments(
         {

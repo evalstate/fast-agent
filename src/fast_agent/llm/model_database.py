@@ -866,6 +866,15 @@ class ModelDatabase:
         anthropic_thinking_prefix_binding=True,
     )
 
+    # Opus and Sonnet 5.6 share always-on adaptive thinking and medium effort.
+    ANTHROPIC_56 = _model_variant(
+        ANTHROPIC_OPUS_55,
+        anthropic_task_budget_supported=True,
+        anthropic_web_search_version="web_search_20260318",
+        anthropic_web_fetch_version="web_fetch_20260318",
+        anthropic_required_betas=None,
+    )
+
     ANTHROPIC_FABLE_5 = _model_variant(
         ANTHROPIC_OPUS_48,
         model_specific=None,
@@ -1632,6 +1641,7 @@ class ModelDatabase:
         "claude-sonnet-4-6": ANTHROPIC_SONNET_46,
         "claude-sonnet-5": ANTHROPIC_SONNET_5,
         "claude-sonnet-5-5": ANTHROPIC_SONNET_55,
+        "claude-sonnet-5-6": ANTHROPIC_56,
         "claude-opus-4-0": ANTHROPIC_OPUS_4_LEGACY,
         "claude-opus-4-1": ANTHROPIC_OPUS_4_VERSIONED,
         "claude-opus-4-5": ANTHROPIC_OPUS_4_VERSIONED,
@@ -1640,6 +1650,7 @@ class ModelDatabase:
         "claude-opus-4-8": ANTHROPIC_OPUS_48,
         "claude-opus-5": ANTHROPIC_OPUS_5,
         "claude-opus-5-5": ANTHROPIC_OPUS_55,
+        "claude-opus-5-6": ANTHROPIC_56,
         "claude-fable-5": ANTHROPIC_FABLE_5,
         "claude-fable-5-1": ANTHROPIC_FABLE_51,
         "claude-fable-5-2": ANTHROPIC_FABLE_52,
@@ -2653,14 +2664,10 @@ COPILOT_ROUTE_OVERRIDE_FIELDS: Final[frozenset[str]] = frozenset(
 )
 
 for _copilot_spec in COPILOT_MODELS.values():
-    _base_name = {
-        "claude-haiku-4.5": "claude-haiku-4-5",
-        "claude-fable-5.1": "claude-fable-5-1",
-        "claude-fable-5.2": "claude-fable-5-2",
-        "claude-opus-5.5": "claude-opus-5-5",
-        "claude-sonnet-5.5": "claude-sonnet-5-5",
-        "claude-haiku-5.5": "claude-haiku-5-5",
-    }.get(_copilot_spec.model_id, _copilot_spec.model_id)
+    _base_name = _copilot_spec.model_id
+    if _base_name.startswith("claude-"):
+        # Copilot uses dotted Claude versions; the native catalog uses hyphens.
+        _base_name = _base_name.replace(".", "-")
     _base_params = ModelDatabase.MODELS.get(_base_name)
     if _base_params is not None:
         ModelDatabase._PROVIDER_MODEL_OVERRIDES[(Provider.COPILOT, _copilot_spec.model_id)] = (

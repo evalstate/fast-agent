@@ -225,9 +225,14 @@ When upgrading any dependency listed below:
   - Why: the pinned Anthropic SDK still installs environment proxy mounts even
     when `trust_env=False`, and merges `ANTHROPIC_CUSTOM_HEADERS` during
     construction.
-  - Check on upgrade: verify whether `DefaultAsyncHttpxClient(trust_env=False)`
-    no longer installs proxy mounts and whether `AsyncAnthropic._custom_headers`
-    behavior changed.
+  - Rechecked with [2.24.0](https://github.com/anthropics/anthropic-sdk-python/releases/tag/v2.24.0)
+    on 2026-12-21: `trust_env=False` now prevents proxy mounts, but ambient custom
+    headers still merge. On upgrade remove `_mounts.clear()` and keep the header
+    isolation test and override. Do not remove the mount workaround on 1.17.0.
+  - The [2.x migration](https://platform.claude.com/docs/en/api/migration-2026-10-21)
+    also changes API versions, authentication and legacy sampling behavior. Convert
+    `BetaMessageParam(...)` constructors to role-specific dictionaries (now a union)
+    and handle SDK `APITimeoutError` in stream tests before switching the pin.
 
 ---
 

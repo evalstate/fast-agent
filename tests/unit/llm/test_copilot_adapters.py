@@ -1459,6 +1459,35 @@ async def test_claude55_json_output_wire_contract(
 
 
 @pytest.mark.asyncio
+async def test_sonnet56_uses_messages_json_schema_without_threshold_compaction(
+    broker: FakeBroker, context: Context, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    requests = _record_sse_requests(
+        monkeypatch, "messages", target="fast_agent.llm.provider.copilot.messages.AsyncAnthropic"
+    )
+    llm = CopilotMessagesLLM(context=context, model="claude-sonnet-5.6")
+    schema = {
+        "type": "object",
+        "properties": {"answer": {"type": "string"}},
+        "required": ["answer"],
+        "additionalProperties": False,
+    }
+
+    await llm.generate(
+        [Prompt.user("Answer using the schema")],
+        request_params=RequestParams(max_tokens=16000, structured_schema=schema),
+    )
+
+    (request,) = requests
+    body = json.loads(request.content)
+    assert request.url.path == "/v1/messages"
+    assert body["model"] == "claude-sonnet-5.6"
+    assert body["output_config"]["format"] == {"type": "json_schema", "schema": schema}
+    assert body.get("tool_choice", {"type": "auto"})["type"] == "auto"
+    assert "context_management" not in body
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("model", "mode"),
     [

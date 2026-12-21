@@ -257,7 +257,7 @@ selection.
 
 ```bash
 fast-agent --model sonnet
-fast-agent --model "sonnet?reasoning=4096"
+fast-agent --model "sonnet?reasoning=high"
 fast-agent --model "opus?reasoning=auto"
 fast-agent --model "opus?reasoning=xhigh"
 fast-agent --model "opus?web_search=on"
@@ -267,7 +267,7 @@ fast-agent --model "opus?task_budget=128k"
 
 Useful query parameters and config:
 
-- `reasoning=auto|low|medium|high|max|off` on adaptive-thinking models
+- `reasoning=auto|low|medium|high|max` on adaptive-thinking models; `off` only where supported
 - `reasoning=xhigh` on Opus models that advertise it, such as `opus`, `opus48`, and `opus47`
 - `reasoning=<tokens>` on older budget-thinking models, for example `reasoning=4096`
 - `web_search=on|off`
@@ -277,7 +277,10 @@ Useful query parameters and config:
 - `anthropic.cache_ttl: 5m|1h`
 - `poll_period=10..3600` for the default managed-process wait
 
-`opus` and `opus55` resolve to `claude-opus-5-5`; `opus5` remains pinned to
+`opus` / `opus56` resolve to `claude-opus-5-6`; `sonnet` / `claude` / `sonnet56`
+resolve to `claude-sonnet-5-6`. Both use always-on adaptive thinking. Check
+[retention and migration requirements](providers/anthropic.md#claude-opus-56-and-sonnet-56)
+or pin `opus55` / `sonnet55` to stay on 5.5. `opus5` remains pinned to
 `claude-opus-5`. Use `opus48`, `opus47`, or `opus46` to pin an older
 Opus generation. Opus 5 does not support `web_fetch`, so use `web_search` alone or pin `opus48`
 when fetch is required. Claude Opus 4.7+ uses adaptive reasoning rather than fixed thinking budgets:
@@ -419,7 +422,7 @@ Examples:
 - `responses.gpt-5.5?streaming_timeout=300`
 - `responses.gpt-5.5?poll_period=240`
 - `responses.gpt-5.5?web_search=on`
-- `sonnet?reasoning=4096`
+- `sonnet?reasoning=high`
 - `opus?web_search=on`
 - `opus48?web_search=on&web_fetch=on`
 - `gemini3?reasoning=auto`
@@ -585,7 +588,7 @@ and otherwise fail with `No model configured`.
 You can also set reasoning directly in the model string query. This is especially useful for provider-specific reasoning modes:
 
 - `responses.gpt-5.5?reasoning=medium`
-- `sonnet?reasoning=4096` (budget tokens)
+- `sonnet?reasoning=low` (adaptive effort)
 - `opus?reasoning=auto` (adaptive default)
 - `opus?reasoning=xhigh&task_budget=128k` (adaptive Opus + task budget)
 - `gemini3?reasoning=high`

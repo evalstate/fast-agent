@@ -337,6 +337,39 @@ def test_bundled_astra_63_has_no_price_for_unsupported_tier(tier: str) -> None:
     assert price_turn_usage(attempt, catalog=catalog).status == "unpriced"
 
 
+@pytest.mark.parametrize(
+    ("model", "standard_cost"),
+    [("claude-opus-5-6", 4.99), ("claude-sonnet-5-6", 2.495)],
+)
+@pytest.mark.parametrize(("tier", "factor"), [("standard", 1.0), ("batch", 0.5)])
+def test_bundled_claude_56_batch_discount_stacks_with_cache_pricing(
+    model: str, standard_cost: float, tier: str, factor: float
+) -> None:
+    catalog = pricing.load_catalog(pricing.BUNDLED_CATALOG_PATH)
+    assert catalog is not None
+    # 600k base input + 200k cache hits + 50k 5-minute writes + 100k 1-hour writes
+    # + 75k output. Anthropic's Batch API discounts every bucket by 50%.
+    attempt = _attempt(
+        model,
+        provider=Provider.ANTHROPIC,
+        service_tier=tier,
+        prompt=950_000,
+        completion=75_000,
+        cache_read=200_000,
+        cache_write=150_000,
+        raw_usage={
+            "cache_creation": {
+                "ephemeral_5m_input_tokens": 50_000,
+                "ephemeral_1h_input_tokens": 100_000,
+            }
+        },
+    )
+
+    priced = price_turn_usage(attempt, catalog=catalog)
+    assert priced.status == "priced"
+    assert priced.cost_usd == pytest.approx(standard_cost * factor)
+
+
 def test_rollup_statuses() -> None:
     def rollup(*attempts: TurnUsage) -> pricing.PricedRollup:
         return aggregate_priced_attempts(attempts, catalog=CATALOG)
