@@ -7,8 +7,9 @@ Supports both direct callables and string specs like "module.py:function_name".
 
 import inspect
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 from types import NoneType, UnionType
 from typing import (
@@ -55,10 +56,63 @@ FunctionToolConfig: TypeAlias = (
 
 
 def _set_signature(wrapper: Callable[..., Any], source: Callable[..., Any]) -> None:
+    signature = inspect.signature(source)
     signature_wrapper = cast("Any", wrapper)
-    signature_wrapper.__signature__ = inspect.signature(source)
+    signature_wrapper.__signature__ = signature
+    if isinstance(source, partial) or not inspect.isroutine(source):
+        with suppress(NameError, TypeError):
+            # Resolve string annotations in the callable's own module, not this one.
+            signature = inspect.signature(source, eval_str=True)
+        signature = _without_bound_keywords(signature, source)
+        signature_wrapper.__signature__ = signature
+        _describe_callable_object(signature_wrapper, source, signature)
+        return
     if getattr(source, "__annotate__", None) is None and source.__annotations__:
         wrapper.__annotations__ = dict(source.__annotations__)
+
+
+def _without_bound_keywords(
+    signature: inspect.Signature, source: Callable[..., Any]
+) -> inspect.Signature:
+    """Drop parameters a ``functools.partial`` binds by keyword. Python leaves them
+    overridable with the bound value as default, which would put that value in the tool
+    schema and let the model replace it."""
+    bound: set[str] = set()
+    target: Any = source
+    while isinstance(target, partial):
+        bound.update(target.keywords)
+        target = target.func
+    if not bound:
+        return signature
+    return signature.replace(
+        parameters=[p for name, p in signature.parameters.items() if name not in bound]
+    )
+
+
+def _describe_callable_object(
+    wrapper: Any, source: Callable[..., Any], signature: inspect.Signature
+) -> None:
+    """Name, document and annotate ``wrapper`` for a ``functools.partial`` or callable
+    instance the way FastMCP does; ``functools.wraps`` finds none of this on them."""
+    annotations = {
+        name: parameter.annotation
+        for name, parameter in signature.parameters.items()
+        if parameter.annotation is not inspect.Parameter.empty
+    }
+    if signature.return_annotation is not inspect.Signature.empty:
+        annotations["return"] = signature.return_annotation
+    wrapper.__annotations__ = annotations
+
+    target: Any = source
+    while isinstance(target, partial):
+        target = target.func
+    if inspect.isroutine(target) or inspect.isclass(target):
+        wrapper.__name__ = target.__name__
+        wrapper.__doc__ = target.__doc__
+    else:
+        wrapper.__name__ = type(target).__name__
+        wrapper.__doc__ = type(target).__doc__ or target.__call__.__doc__
+    wrapper.__qualname__ = wrapper.__name__
 
 
 _NOT_JSON: Final = object()
