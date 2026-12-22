@@ -1932,18 +1932,23 @@ async def test_websocket_completion_ws_uses_previous_response_id_on_second_turn(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("budgeted", [True, False])
+@pytest.mark.parametrize("append_image", [True, False])
 async def test_websocket_image_trace_counts_only_the_transmitted_suffix(
-    tmp_path: Path, budgeted: bool
+    tmp_path: Path, budgeted: bool, append_image: bool
 ) -> None:
     harness = (
         _ContinuationConnectionLifecycleHarness() if budgeted else _ConnectionLifecycleHarness()
     )
     params = RequestParams(model="gpt-5.3-codex")
     original = _ws_input_items("hello")
-    original[0]["content"].append({"type": "input_image", "image_url": "https://private.invalid/i"})
+    image = {"type": "input_image", "image_url": "https://private.invalid/i"}
+    original[0]["content"].append(image)
+    suffix = _ws_input_items("next")
+    if append_image:
+        suffix[0]["content"].append(dict(image))  # Distinct occurrence, identical reference.
     output = tmp_path / "continuation.atif.jsonl"
     async with trace.capture_run(output):
-        for items in (original, [*original, *_ws_input_items("next")]):
+        for items in (original, [*original, *suffix]):
             with harness.usage_accumulator.capture_request(params.model) as usage:
                 usage.begin_attempt()
                 await _run_ws_turn(harness, params, items)
@@ -1951,7 +1956,7 @@ async def test_websocket_image_trace_counts_only_the_transmitted_suffix(
 
     first, second = map(json.loads, _sent_payloads(harness._release_manager.connection))
     assert first["input"] == original
-    assert second["input"] == _ws_input_items("next")
+    assert second["input"] == suffix
     records = [json.loads(line) for line in output.read_text().splitlines()]
     notes = [
         row["extension"]["data"]
@@ -1959,10 +1964,88 @@ async def test_websocket_image_trace_counts_only_the_transmitted_suffix(
         if row["type"] == "extension"
         and row["extension"]["data"]["kind"] == "model.input_transform"
     ]
-    assert [n["images_after"] for n in notes] == [1, 1]
-    assert [n["wire_images"] for n in notes] == [1, 0]
+    first_note, second_note = notes
+    assert [n["images_after"] for n in notes] == [1, 1 + append_image]
+    assert [n["wire_images"] for n in notes] == [1, int(append_image)]
+    assert all(n["coverage"] == "complete" for n in notes)
+    assert first_note["decisions"][0]["wire_slot"] == 0
+    reused, *wire = second_note["decisions"]
+    assert reused["slot"] == 0 and reused["delivery"] == "prior_context"
+    assert "wire_slot" not in reused and "wire_position" not in reused
+    if append_image:
+        [sent] = wire
+        assert sent["slot"] == 1 and sent["wire_slot"] == 0
+        assert sent["wire_position"] == [0, "content", suffix[0]["content"].index(image)]
+    else:
+        assert not wire
     assert all(n["trigger"] == ("budget" if budgeted else "provider") for n in notes)
     assert "private.invalid" not in json.dumps(notes)
+
+
+@pytest.mark.asyncio
+async def test_codex_image_positions_include_developer_prefix_before_continuation(
+    tmp_path: Path,
+) -> None:
+    harness = _CodexRoutingContextHarness()
+    params = RequestParams(model="gpt-6.2-sol", system_prompt="Use the provided tool.")
+    initial = _ws_input_items("look")
+    suffix = [
+        {"type": "function_call_output", "call_id": "call", "output": "attached"},
+        {
+            "role": "user",
+            "content": [{"type": "input_image", "image_url": "https://private.invalid/img"}],
+        },
+    ]
+    output = tmp_path / "prefixed.atif.jsonl"
+    async with trace.capture_run(output):
+        for items in (initial, [*initial, *suffix], [*initial, *suffix, *_ws_input_items("next")]):
+            with harness.usage_accumulator.capture_request(params.model) as usage:
+                usage.begin_attempt()
+                await _run_ws_turn(harness, params, items)
+                harness._record_inference(usage, Prompt.assistant("ws"))
+
+    first, sent, reused = map(json.loads, _sent_payloads(harness.connection))
+    assert first["input"][0]["role"] == "developer"
+    assert sent["input"] == suffix
+    assert reused["input"] == _ws_input_items("next")
+    notes = [
+        row["extension"]["data"]
+        for row in map(json.loads, output.read_text().splitlines())
+        if row["type"] == "extension"
+        and row["extension"]["data"]["kind"] == "model.input_transform"
+    ]
+    transmitted, prior = notes
+    assert transmitted["coverage"] == "complete"
+    assert transmitted["decisions"][0]["wire_position"] == [1, "content", 0]
+    assert prior["decisions"][0]["delivery"] == "prior_context"
+    assert "wire_position" not in prior["decisions"][0]
+
+
+@pytest.mark.asyncio
+async def test_websocket_reports_converter_losses_with_no_image_report(tmp_path: Path) -> None:
+    harness = _ConnectionLifecycleHarness()
+    params = RequestParams(model="gpt-5.3-codex")
+    inputs = _ws_input_items("Text left by the converter.")
+    output = tmp_path / "ws-converter-loss.atif.jsonl"
+    async with trace.capture_run(output):
+        with harness.usage_accumulator.capture_request(params.model) as usage:
+            usage.begin_attempt()
+            usage.converter_image_losses = 1
+            await _run_ws_turn(harness, params, inputs)
+            harness._record_inference(usage, Prompt.assistant("ws"))
+
+    [wire] = map(json.loads, _sent_payloads(harness._release_manager.connection))
+    assert wire["input"] == inputs
+    records = [json.loads(line) for line in output.read_text().splitlines()]
+    [note] = [
+        row["extension"]["data"]
+        for row in records
+        if row["type"] == "extension"
+        and row["extension"]["data"]["kind"] == "model.input_transform"
+    ]
+    assert note["converter_image_losses"] == 1
+    assert note["images_after"] == note["wire_images"] == 0
+    assert note["coverage"] == "partial" and note["decisions"] == []
 
 
 @pytest.mark.asyncio

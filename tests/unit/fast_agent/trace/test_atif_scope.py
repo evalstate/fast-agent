@@ -19,6 +19,7 @@ from fast_agent.llm.internal.passthrough import PassthroughLLM
 from fast_agent.mcp.helpers.content_helpers import text_content
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.trace import capture_run
+from fast_agent.trace.writer import journal_path
 from fast_agent.types import RequestParams
 from fast_agent.types.llm_stop_reason import LlmStopReason
 
@@ -47,6 +48,24 @@ def _notes(output: Path, kind: str) -> list[dict[str, Any]]:
 
 def lookup() -> str:
     return "original receipt"
+
+
+async def test_initial_resolved_instructions_are_recorded_once(tmp_path: Path) -> None:
+    agent = LlmAgent(AgentConfig("worker", instruction="Workspace: {{workspaceRoot}}"))
+    agent.set_instruction_context({"workspaceRoot": "demo-fixture"})
+    await agent.attach_llm(_offline)
+    output = tmp_path / "instructions.atif.jsonl"
+    async with capture_run(output):
+        await agent.send("go")
+        assert "Workspace: demo-fixture" in journal_path(output).read_text()
+        agent.set_instruction("Replacement instructions")
+        await agent.send("continue")
+
+    (trajectory,) = _records(output, "trajectory")
+    assert trajectory["agent"]["name"] == "worker"
+    assert trajectory["agent"]["system_instructions"] == "Workspace: demo-fixture"
+    assert journal_path(output).read_text().count("Workspace: demo-fixture") == 1
+    assert [s["source"] for s in _records(output, "step")] == ["user", "agent"] * 2
 
 
 async def test_turn_only_records_new_input_including_repeated_interventions(tmp_path: Path) -> None:
@@ -135,9 +154,9 @@ async def test_unsaved_clone_links_to_the_declaring_action(tmp_path: Path, built
         assert install_subagent_tool(agent)
         name = SUBAGENT_TOOL_NAME
     else:
-        child = LlmAgent(AgentConfig("worker", save_trajectory=False))
+        child = LlmAgent(AgentConfig("worker", instruction="Inspect", save_trajectory=False))
         await child.attach_llm(_offline)
-        agent = AgentsAsToolsAgent(AgentConfig("parent"), [child])
+        agent = AgentsAsToolsAgent(AgentConfig("parent", instruction="Delegate"), [child])
         name = "agent__worker"
     await agent.attach_llm(_offline)
     output = tmp_path / "child.atif.jsonl"
@@ -149,6 +168,9 @@ async def test_unsaved_clone_links_to_the_declaring_action(tmp_path: Path, built
 
     parent, clone = _records(output, "trajectory")
     assert parent["agent"]["name"] == "parent"
+    if not builtin:
+        assert parent["agent"]["system_instructions"] == "Delegate"
+        assert clone["agent"]["system_instructions"] == "Inspect"
     assert clone["status"] == "completed"
     assert clone["parent_reason"] == "subagent"
     steps = _records(output, "step")

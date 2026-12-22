@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
+from mcp.client.oauth import OAuthError
 from mcp.shared.exceptions import MCPError
 
 from fast_agent.commands.command_catalog import command_usage_lines
@@ -257,7 +258,7 @@ async def handle_events(
             _add_markdown(outcome, message, "events unsubscribe")
         else:
             outcome.add_message(EVENTS_USAGE, channel="error", right_info="events")
-    except (ValueError, MCPError) as exc:
+    except (ValueError, MCPError, OAuthError) as exc:
         outcome.add_message(str(exc), channel="error", right_info=f"events {action}")
     return outcome
 

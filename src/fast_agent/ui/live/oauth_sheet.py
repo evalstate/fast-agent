@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import parse_qs, urlparse
 
@@ -38,12 +39,14 @@ class OAuthCallbackSheet(InteractiveSheet[str | None]):
         request: OAuthCallbackPromptRequest,
         *,
         copy_fn: Callable[[str], bool | None] | None = None,
+        show_url_fn: Callable[[str], object] | None = None,
     ) -> None:
         self.request = request
         self._authorization = parse_safe_http_url(request.authorization_url)
         redirect = parse_safe_http_url(request.redirect_uri)
         self._expected_display = redirect.url.split("?", 1)[0].split("#", 1)[0] if redirect else ""
         self._copy_fn = copy_fn
+        self._show_url_fn = show_url_fn
         self._value = ""
         self._caret = 0
         self._status = ""
@@ -55,8 +58,12 @@ class OAuthCallbackSheet(InteractiveSheet[str | None]):
         self._compact = compact_viewport(cols, rows)
 
     def _default_info_status(self) -> str:
+        if self._authorization is not None and self.request.awaiting_browser:
+            return (
+                "Authorize in your browser. If it can't reach fast-agent, paste the callback URL."
+            )
         if self._authorization is not None:
-            return "Follow the terminal link, authorize, then paste the callback URL."
+            return "Open the link, authorize, then paste the callback URL."
         if self.request.authorization_url:
             return "No valid authorization link. Paste the callback URL."
         return "Paste the callback URL from your browser."
@@ -93,7 +100,8 @@ class OAuthCallbackSheet(InteractiveSheet[str | None]):
 
         return SheetFrame(
             title=f"authorize {self.request.server_name}",
-            summary="oauth · paste callback URL",
+            summary="oauth · "
+            + ("waiting for browser" if self.request.awaiting_browser else "paste callback URL"),
             cursor=-1,
             input_value=(self._value, self._caret),
             input_placeholder=placeholder,
@@ -120,21 +128,22 @@ class OAuthCallbackSheet(InteractiveSheet[str | None]):
             self._status = "No valid authorization link."
             self._status_kind = "error"
             return SheetStep()
-        if self._copy_fn is None:
-            self._status = "Clipboard copy is unavailable."
-            self._status_kind = "warning"
-            return SheetStep()
-        try:
-            res = self._copy_fn(self._authorization.url)
-            if res is False:
-                self._status = "Failed to copy URL."
-                self._status_kind = "error"
+        copied = False
+        if self._copy_fn is not None:
+            with suppress(Exception):
+                copied = self._copy_fn(self._authorization.url) is not False
+        if copied:
+            self._status = "copied URL"
+            self._status_kind = "info"
+        else:
+            # The link may not be clickable either, so show the URL itself. The
+            # sheet truncates long text; the transcript wraps it in full.
+            if self._show_url_fn is not None:
+                self._show_url_fn(self._authorization.url)
+                self._status = "Couldn't copy. The full URL is shown above."
             else:
-                self._status = "copied URL"
-                self._status_kind = "info"
-        except Exception:
-            self._status = "Failed to copy URL."
-            self._status_kind = "error"
+                self._status = "Couldn't copy the URL."
+            self._status_kind = "warning"
         return SheetStep()
 
     def _submit(self) -> SheetStep[str | None]:
@@ -155,7 +164,7 @@ class OAuthCallbackSheet(InteractiveSheet[str | None]):
             extract_oauth_callback_params(candidate)
         except RuntimeError:
             if parse_qs(urlparse(candidate).query).get("error"):
-                self._status = "Authorization denied. Follow the terminal link to retry."
+                self._status = "Authorization denied. Open the authorization link to retry."
             else:
                 self._status = "Callback URL missing authorization code."
             self._status_kind = "error"

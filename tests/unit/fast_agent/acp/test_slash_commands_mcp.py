@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from acp.schema import ToolCallProgress, ToolCallStart
-from mcp.client.auth import OAuthFlowError
+from mcp.client.oauth import OAuthError
 
 from fast_agent import config as config_module
 from fast_agent.acp.slash.handlers import mcp as mcp_handler_module
@@ -181,7 +181,7 @@ class _FailingMcpApp(_App):
 class _OAuthFailingMcpApp(_App):
     async def attach_mcp_server(self, _agent_name, server_name, server_config=None, options=None):
         del server_name, server_config, options
-        raise OAuthFlowError("OAuth callback could not be completed")
+        raise OAuthError("OAuth callback could not be completed")
 
 
 class _FakeACPContext:

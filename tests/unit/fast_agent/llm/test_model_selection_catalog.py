@@ -560,7 +560,8 @@ def test_current_opus_picker_defaults_and_limits() -> None:
     copilot = ModelSelectionCatalog.list_current_models(Provider.COPILOT)
     assert "claude-opus-5-6" in anthropic
     assert "copilot.claude-opus-5.5" in copilot
-    for model in ("claude-opus-5-6", "copilot.claude-opus-5.5"):
+    assert "copilot.claude-opus-5.6" in copilot
+    for model in ("claude-opus-5-6", "copilot.claude-opus-5.5", "copilot.claude-opus-5.6"):
         params = ModelDatabase.get_model_params(model)
         assert params is not None
         assert params.context_window == 1_000_000
@@ -583,6 +584,7 @@ def test_catalog_entries_resolve_to_known_models() -> None:
 def test_current_sonnet_picker_defaults_and_limits() -> None:
     assert "claude-sonnet-5-6" in ModelSelectionCatalog.list_current_models(Provider.ANTHROPIC)
     copilot = ModelSelectionCatalog.list_current_models(Provider.COPILOT)
+    assert "copilot.claude-sonnet-5.5" in copilot
     assert "copilot.claude-sonnet-5.6" in copilot
     for model in ("claude-sonnet-5-6", "copilot.claude-sonnet-5.6"):
         params = ModelDatabase.get_model_params(model)

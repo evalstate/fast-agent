@@ -1009,7 +1009,8 @@ class McpPtcCoordinator:
         request_params: RequestParams | None,
     ) -> CallToolResult:
         # Both display paths must commit the receipt before rendering or cleanup.
-        with trace.action(call_id, name, arguments=arguments) as receipt:
+        local = route is not None and route.origin in ("local", "builtin")
+        with trace.action(call_id, name, arguments=arguments, local=local) as receipt:
             if route is None:
                 result = await self._call_unrouted_tool(name, arguments, call_id, request_params)
             else:

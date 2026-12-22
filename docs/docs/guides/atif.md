@@ -39,6 +39,12 @@ with `--no-home`.
 | `run.atif-e.jsonl` | Append-only event journal, including intermediate usage reports and tool dispatches. | During and after execution. |
 | `run.atif.jsonl` | Consolidated session, trajectories, steps, actions and metrics. | After fast-agent validates both files and publishes the result. |
 
+When the run retains binary media, both files also depend on a sibling
+`blobs/sha256/<first-two-hex-digits>/<sha256>` tree. The URI is relative to
+the JSONL file, not the current directory. Each digest covers the decoded
+bytes. Repeated occurrences can share a file. Older recordings can contain
+inline data URIs instead.
+
 The output name must end in `.atif.jsonl`. **Both paths must be unused.**
 Use a local filesystem that supports hard links. The recorder creates the
 journal exclusively and publishes the validated trajectory without overwriting
@@ -46,25 +52,56 @@ an existing file.
 
 **Storage and privacy.** Both files may contain prompts, reasoning, tool
 arguments, results (including [returned errors](#diagnose-a-failed-tool))
-and inline media. The [privacy filter](privacy_filter.md)
+and references to **raw media**. Record each run in a private directory.
+Keep that directory together when moving it, including any workers' own
+blob trees. Without the blobs the JSONL still describes the media, but
+does not contain the payload. Do not share a whole `blobs/` directory from
+a shared output location: it can include other runs or interrupted writes.
+The [privacy filter](privacy_filter.md)
 for saved-session exports does not apply to live capture. Review the journal,
-the trajectory and any worker files separately before sharing them.
+the trajectory, blobs and any worker files separately before sharing them.
 
-**System prompts.** ATIF v2 defines an optional
-[`trajectory.agent.system_instructions`](https://github.com/harbor-framework/atif/blob/main/spec/v2.0/SPEC.md#agent-metadata)
-field. fast-agent's native v2 recorder does not populate it. To retain the
-initial system prompt for comparison, also [record v1.8](../ref/go_command.md#native-atif-v2-capture)
-and look for a step with `source: "system"` in that file.
+Native images, audio, video and binary documents use ATIF content parts.
+`source.media_type`, `size_bytes` and `digest` describe the retained bytes.
+A part's `extensions["ai.fast-agent"]` carries `media_version: 1`, origin,
+retention and an `occurrence_id` for this use of those bytes. The recorder
+checks each referenced file before publication. The limits are 64 MiB per
+blob and 256 MiB of distinct blobs per recording. Missing, changed or
+oversized dependencies fail publication rather than silently dropping media.
+
+**Filenames.** File mentions and binary `attach_media` calls keep the input
+basename in `source.filename`, not the directory or a tool display label.
+It is optional metadata, not a path. Two files with different names can
+share a blob. Use `source.media_type` for the retained format: for example,
+an input named `picture.bmp` may be stored as `image/png`. Clipboard
+captures do not record the temporary filename. Review filenames along
+with the rest of the trace before sharing.
+
+**System prompts.** Starting in fast-agent 0.11.3, both files include the
+resolved system prompt from each trajectory's first model request in
+[`trajectory.agent.system_instructions`](https://github.com/harbor-framework/atif/blob/main/spec/v2.0/SPEC.md#agent-metadata).
+Child trajectories record their own instructions. The field is absent if
+there is no model request or the initial prompt is empty. Later changes do
+not overwrite it. Check for private context from instruction templates before
+sharing either file.
 
 ## Example recordings
 
-The [ATIF examples bucket](https://huggingface.co/buckets/evalstate/atif-v2-demo) contains unmodified fast-agent output
-from offline tests. The inputs and provider responses are synthetic.
-The bucket README links each example to its files and includes the
-commands to inspect and reproduce them.
+The [ATIF examples bucket](https://huggingface.co/buckets/evalstate/atif-v2-demo) contains offline
+recordings with synthetic inputs and provider responses. Groups 1–9 at
+the root are the historical **0.11.0** collection. The separate
+[0.11.3 development examples](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/dev-0.11.3)
+show how to recover prepared attachments and compare them with a mock
+provider request. [Browse the retained examples](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/dev-0.11.3/previews)
+as PNGs and a PDF without renaming any blobs.
+
+To generate the full development collection, including direct-capture
+provenance, resolved instructions and failure-policy comparisons, see the
+[demo guide](https://github.com/evalstate/fast-agent/tree/dev/0.11.3/docs/atif-v2-demo).
 
 | Example | Compare |
 | --- | --- |
+| [Retained attachments](https://huggingface.co/buckets/evalstate/atif-v2-demo/resolve/dev-0.11.3/README.md) | An unchanged PNG, a resized request, format conversion, a PDF, duplicate and nested calls and an excluded error. |
 | [File paging](https://huggingface.co/buckets/evalstate/atif-v2-demo#1-tool-output-limits-and-file-paging) | The original tool result in v2 and the page saved in v1.8 from the same run. |
 | [Image fitting](https://huggingface.co/buckets/evalstate/atif-v2-demo#2-images-in-a-provider-request) | Staged attachments, capability filtering and the images prepared for each request. |
 | [Streaming retries](https://huggingface.co/buckets/evalstate/atif-v2-demo#3-streaming-failures-and-usage) | A failed attempt with reported usage and one with unknown usage. |
@@ -75,6 +112,7 @@ commands to inspect and reproduce them.
 
 ```bash
 hf buckets sync hf://buckets/evalstate/atif-v2-demo ./atif-v2-demo
+(cd atif-v2-demo/dev-0.11.3 && sha256sum -c SHA256SUMS)
 ```
 
 ## Inspect a trajectory
@@ -313,13 +351,29 @@ size, not a provider usage report.
 
 | Outcome | Recorded evidence |
 | --- | --- |
+| Tool unavailable before dispatch | `errored: true`, `error.code: tool_unavailable`, reason `unavailable`. |
+| Tool-call review denied the request | `errored: true`, `error.code: tool_review_denied`, reason `review`. |
 | Tool returned an error | `errored: true` and `error.code: tool_error`. `modified_fields.output` marks any withheld result. |
 | Local executor raised before returning | The native action has `end_time` and `error.code: tool_exception`, without a result or exception text. |
 | Wait cancelled or remote connection lost | An `action.interrupted` extension. The remote operation may still be running. |
 
-By default, the journal and trajectory include returned error output for
-both native and nested calls. It can contain credentials, paths and
-tracebacks. To omit this output while keeping the failure status and code:
+A pre-dispatch rejection updates the original action, preserving the requested
+name and arguments. Its `extensions["ai.fast-agent"]` includes
+`dispatch_status: "rejected"`, `reason` and the original `provider_call_id`.
+There is no execution `start_time`, dispatch or receipt. The action's `output`
+is the rejection shown to the model. Consolidation can derive an `end_time`
+from that output; it does not mean the tool ran.
+
+The standalone `action.rejected` record describes the same rejection. Its
+`call_id` is the provider ID, which can repeat across turns. Join on the
+trajectory and `action_id` when present, not on `call_id` alone. Older
+recordings may only have the standalone record.
+
+By default in 0.11.3, both files include rejection messages and returned
+error output for native and nested calls. Returned errors have been included
+by default since 0.11.2. This can include credentials, paths and
+tracebacks. To omit this output while retaining the error status, code and
+a `modified_fields.output` omission marker:
 
 ```bash
 fast-agent go --atif2 run.atif.jsonl --atif2-exclude-tool-errors
@@ -340,13 +394,33 @@ the error code alone cannot reconstruct it.
 
 `action.output` records the tool result. The input to a later model call can
 differ. For example, `tool_media` records that fast-agent staged an image,
-not that the provider received it. The `model.input_transform` extension
-identifies changes at three stages:
+not that the provider received it. The tool receipt stays text; staging
+does not add a second human turn.
+
+For binary `attach_media` inputs, including Code Mode, the recorder saves
+the **prepared attachment** in the sibling blob tree. In the `ai.fast-agent`
+extension with `kind: tool_media`, look for `media[].retention: blob`.
+Resolve that item's `source.uri` relative to the JSONL file and verify
+`source.digest` and `source.size_bytes`. Match `occurrence_id` to provider
+decisions. The attachment may differ from the original file or a resized
+provider input; their transform descriptors do not archive extra copies.
+Treat the prepared bytes as sensitive even if no request was sent.
+
+Remote links and older `digest_only` observations do not carry a file.
+When tool error output is excluded, a batch containing an error withholds
+the staged media rather than saving bytes from a potentially excluded result.
+
+`media.generated` distinguishes the saved original, a returned
+preview and a display-only preview. Only an actual media result is retained
+as tool output. Descriptors alone cannot recover the original.
+
+The `model.input_transform` extension identifies changes at these stages:
 
 | `stage` | Evidence |
 | --- | --- |
 | `tool_result` | Text preview or file page, with byte counts. |
 | `capability` | Content removed because the model does not accept that input type. |
+| `converter` | Observed omissions and placeholders, including unsupported audio and documents. Positions are local to conversion, not the final request. |
 | `provider` | Image fitting on instrumented routes. Match `response_id` to `step.metrics.response_id`. A retry after an image-count rejection (`http_400_image_count`) or oversized body (`http_413`) has the same `request_id` but a new `response_id`. |
 
 For `stage: tool_result`, match `call_id` to the action's
@@ -364,6 +438,12 @@ the portion being fitted, not necessarily the full HTTP body.
 `step.extensions["ai.fast-agent"].input_images` summarizes the attempt.
 For count-only fitting, both the provider event and this summary include
 `max_images`, the limit used on that attempt.
+
+`phase: prepared` describes an observed request, not delivery or acceptance.
+`coverage` describes the observed preparation; `occurrence_coverage` describes
+links back to input parts. Match by `occurrence_id`, not digest. Missing
+links and partial coverage are possible, for example after conversion or
+an upload that substitutes a URL.
 
 Image fitting records use byte counts and SHA-256 digests rather than
 image bytes or signed URLs. A missing record does not establish
@@ -391,6 +471,32 @@ Set `exclude_tool_errors=True` on `capture_run` to omit returned tool
 error output. The same file naming and privacy rules apply as for
 [`fast-agent go --atif2`](../ref/go_command.md#native-atif-v2-capture).
 
+## Identify a direct recording
+
+In fast-agent 0.11.3, the live recorder writes this declaration at
+`event.session.extensions["ai.fast-agent"].producer` in the journal and
+`session.extensions["ai.fast-agent"].producer` in the consolidated file:
+
+```json
+{"name":"fast-agent","version":"0.11.3","capture_mode":"direct","event_producer":true}
+```
+
+`producer.version` is the installed `fast-agent-mcp` distribution version
+(`"unknown"` if no distribution metadata is available). The surrounding
+namespace's `version: 1` is the extension schema version, not the
+producer version. Session patches for timing or incomplete usage keep the
+producer declaration, lineage and media version.
+
+`direct` means fast-agent emitted the events as the run happened.
+Consolidating that event journal does not change its origin. An adaptation
+from `native_logs` builds an ATIF representation from a runner's own logs;
+a major-version conversion translates an existing ATIF document, for example
+v1.8 → v2. Neither creates evidence of direct capture. Importers and converters
+should not add this declaration or use a copied declaration to label their
+derived output direct. If it is absent, the origin is not stated here (older
+fast-agent recordings can still be direct). This is a fast-agent extension,
+not a standard ATIF field or cryptographic proof of origin.
+
 ## fast-agent extensions in ATIF v2
 
 fast-agent uses one namespace, `ai.fast-agent`, with `version: 1` inside it.
@@ -400,11 +506,11 @@ describe, under `extensions["ai.fast-agent"]`:
 
 | Object | Additional fields |
 | --- | --- |
-| Session | `run_id`, `root_run_id`, `parent_run_id`, `capture_duration_ms` |
+| Session | [`producer`](#identify-a-direct-recording), `media_version`, `run_id`, `root_run_id`, `parent_run_id`, `capture_duration_ms` |
 | Session and trajectory | `provider_usage_complete`, `token_totals` for incomplete accounting |
 | Agent step | `usage_status`, `input_images`, `in_progress`, `receipt` (stream snapshot), `stop_reason`, `phase`, `empty_response`, `error_content_omitted`, `order_inferred`, `stream_events_received`, `timeout_seconds`, `request_duration_ms` |
 | Step metrics | `timing_scope`, `time_to_response_ms` (first non-reasoning activity), `usage_schema`, `upstream_provider`, `requested_service_tier`, `service_tier`, `tool_use_prompt_tokens`, `observed_cost_usd_lower_bound`, `excluded_subsets` (inconsistent cache or reasoning counts) |
-| Action | `provider_call_id` links the native, unique action ID to the original call |
+| Action | `provider_call_id` links the native, unique action ID to the original call; `dispatch_status` and `reason` identify pre-dispatch rejections |
 | Step compaction | `strategy`, `template_messages`, `compacted_messages`, `retained_prompt_index`, `retained_prompt_messages`, `tail_messages`, `tokens_after_estimate` |
 
 Standalone records have `type: "extension"` and
@@ -417,7 +523,7 @@ ATIF totals.
 | --- | --- |
 | Request, replay or resumed turn | `model.request`, `model.input_transform`, `model.replay`, `turn.resumed` |
 | Rejection, interruption, nested or undeclared execution | `action.rejected`, `action.interrupted`, `action.dispatched`, `action.received`, `action.child` |
-| Tool loop, transformed observations and generated final messages | `interrupted_tool_repair`, `tool_loop_error`, `tool_observation`, `tool_media`, `structured_finalization`, `synthetic_final` |
+| Tool loop, transformed observations and generated final messages | `interrupted_tool_repair`, `tool_loop_error`, `tool_observation`, `tool_media`, `media.generated`, `structured_finalization`, `synthetic_final` |
 | Herdr workers | `hc.launch`, `hc.worker`, `hc.message` |
 | MCP sampling | `mcp.sampling` |
 | MCP tasks (`mcp.task.` prefix) | `created`, `resumed`, `detached`, `pushed`, `polled`, `queued`, `delivered`, `acknowledged`, `cancel_requested`, `expired` |

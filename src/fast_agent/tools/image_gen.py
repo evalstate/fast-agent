@@ -15,11 +15,13 @@ from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal
 from urllib.parse import parse_qs, urlparse
+from uuid import uuid4
 
 import httpx
 from mcp_types import CallToolResult, ContentBlock, ImageContent, TextContent, Tool
-from PIL import Image, UnidentifiedImageError
+from PIL import Image
 
+from fast_agent import trace
 from fast_agent.constants import IMAGE_DISPLAY_META
 from fast_agent.core.exceptions import ProviderKeyError
 from fast_agent.core.logging.logger import get_logger
@@ -30,12 +32,14 @@ from fast_agent.llm.provider_key_manager import ProviderKeyManager
 from fast_agent.llm.provider_types import Provider
 from fast_agent.mcp.tool_result_metadata import set_tool_result_media_preview
 from fast_agent.paths import resolve_home_dir
+from fast_agent.trace.runtime import current_staging
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from fast_agent.config import Settings
     from fast_agent.mcp.tool_execution_handler import ToolExecutionHandler
+    from fast_agent.trace.staging import StagedMedia
 
 logger = get_logger(__name__)
 
@@ -240,6 +244,20 @@ class _GeneratedImageData:
     data: bytes
     mime_type: str
     revised_prompt: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _ImageInspection:
+    width: int | None = None
+    height: int | None = None
+    animated: bool = False
+    actual_mime: str | None = None
+
+    @property
+    def dimensions(self) -> dict[str, int]:
+        if self.width is not None and self.height is not None:
+            return {"width": self.width, "height": self.height}
+        return {}
 
 
 def _has_openai_api_key(settings: Settings | None) -> bool:
@@ -874,10 +892,14 @@ def _extract_error_message(response: httpx.Response) -> str:
     return f"HTTP {response.status_code}: {response.text.strip()[:240]}"
 
 
-def _inspect_image(data: bytes, mime_type: str) -> tuple[int | None, int | None, bool]:
-    """Return ``(width, height, is_animated)`` for raster images, or ``(None, None, False)``."""
+_OPTIONAL_IMAGE_ERRORS = (OSError, SyntaxError, ValueError, Image.DecompressionBombError)
+
+
+def _inspect_image(data: bytes, mime_type: str) -> _ImageInspection:
+    """Inspect raster geometry without treating an unreadable preview as a tool error."""
     if mime_type == "image/svg+xml":
-        return None, None, False
+        actual_mime = mime_type if _sniff_image_mime(data) == mime_type else None
+        return _ImageInspection(actual_mime=actual_mime)
     try:
         with Image.open(BytesIO(data)) as img:
             width, height = img.size
@@ -887,24 +909,33 @@ def _inspect_image(data: bytes, mime_type: str) -> tuple[int | None, int | None,
                 is_animated = True
             except EOFError:
                 is_animated = False
-            return width, height, is_animated
-    except (UnidentifiedImageError, OSError):
-        return None, None, False
+            actual_mime = Image.MIME.get(img.format) if img.format is not None else None
+            return _ImageInspection(width, height, is_animated, actual_mime)
+    except _OPTIONAL_IMAGE_ERRORS:
+        return _ImageInspection()
 
 
 def _build_preview_block(data: bytes, mime_type: str) -> ImageContent | None:
     """Create a size-bounded raster preview block for model/terminal display."""
     if mime_type == "image/svg+xml":
         return None
-    if mime_type == "image/gif" and len(data) <= DEFAULT_PREVIEW_MAX_BYTES:
-        return ImageContent(
-            type="image",
-            data=base64.b64encode(data).decode("ascii"),
-            mime_type="image/gif",
-        )
     try:
         with Image.open(BytesIO(data)) as img:
             width, height = img.size
+            # The unchanged preview must describe the bytes we actually
+            # return, even when a provider mislabels the original.
+            if img.format:
+                mime_type = Image.MIME.get(img.format) or mime_type
+            if (
+                mime_type == "image/gif"
+                and img.format == "GIF"
+                and len(data) <= DEFAULT_PREVIEW_MAX_BYTES
+            ):
+                return ImageContent(
+                    type="image",
+                    data=base64.b64encode(data).decode("ascii"),
+                    mime_type="image/gif",
+                )
             needs_resize = max(width, height) > DEFAULT_PREVIEW_MAX_EDGE
             needs_reencode = len(data) > DEFAULT_PREVIEW_MAX_BYTES or mime_type not in {
                 "image/png",
@@ -949,8 +980,97 @@ def _build_preview_block(data: bytes, mime_type: str) -> ImageContent | None:
                 data=base64.b64encode(preview_bytes).decode("ascii"),
                 mime_type=out_mime,
             )
-    except (UnidentifiedImageError, OSError):
+    except _OPTIONAL_IMAGE_ERRORS:
         return None
+
+
+def _generation_observation(
+    staging: StagedMedia,
+    item: _GeneratedImageData,
+    inspected: _ImageInspection,
+    preview: ImageContent | None,
+    *,
+    ordinal: int,
+    returned: bool,
+) -> dict[str, object]:
+    from fast_agent.trace.mapping import describe_media_bytes, normalize_media_type
+
+    original_mime = inspected.actual_mime
+    occurrence_id = uuid4().hex
+    observation: dict[str, object] = {
+        "ordinal": ordinal,
+        "origin": "image_generation",
+        "occurrence_id": occurrence_id,
+        "disposition": (
+            "saved_only"
+            if preview is None
+            else "returned_preview"
+            if returned
+            else "display_only_preview"
+        ),
+    }
+    if (
+        not original_mime
+        or not original_mime.startswith("image/")
+        or not (source := describe_media_bytes(original_mime, item.data))
+    ):
+        observation["reason"] = "unrecognized_generated_image"
+        return observation
+    dimensions = inspected.dimensions
+    observation.update(source=source, retention="digest_only", **dimensions)
+    if (declared := normalize_media_type(item.mime_type)) and declared != original_mime:
+        observation["declared_mime_type"] = declared
+    if preview is None:
+        observation["reason"] = (
+            "non_raster_output" if original_mime == "image/svg+xml" else "preview_unavailable"
+        )
+        return observation
+
+    # The preview is size-bounded by the tool and these are the exact returned bytes.
+    preview_bytes = base64.b64decode(preview.data)
+    unchanged = preview_bytes == item.data
+    preview_dimensions = (
+        dimensions if unchanged else _inspect_image(preview_bytes, preview.mime_type).dimensions
+    )
+    preview_source = (
+        source
+        if unchanged and preview.mime_type == original_mime
+        else describe_media_bytes(preview.mime_type, preview_bytes)
+    )
+    if preview_source is None:
+        return observation
+
+    changes = []
+    if dimensions and preview_dimensions and dimensions != preview_dimensions:
+        changes.append("resize")
+    if not unchanged:
+        changes.append("transcode" if original_mime != preview_source["media_type"] else "reencode")
+    facts: dict[str, object] = {
+        "origin": "image_generation",
+        "parent_occurrence_id": occurrence_id,
+        **preview_dimensions,
+        "transforms": [
+            {
+                "stage": "image_generation",
+                "operation": "create_preview",
+                "reason": "reuse_generated_bytes" if unchanged else "raster_preview_constraints",
+                "changes": changes,
+                "before": {"source": source, **dimensions},
+                "after": {"source": preview_source, **preview_dimensions},
+            }
+        ],
+    }
+    if returned:
+        bound = staging.register_native(preview, facts)
+        observation["preview_occurrence_id"] = bound["occurrence_id"]
+    else:
+        observation["preview"] = {
+            **facts,
+            "occurrence_id": uuid4().hex,
+            "source": preview_source,
+            "retention": "digest_only",
+        }
+    return observation
 
 
 class ImageGenRuntime:
@@ -1587,12 +1707,15 @@ class ImageGenRuntime:
         summary_lines: list[str] = []
         inline_svg_blocks: list[str] = []
         revised_prompt: str | None = None
+        staging = current_staging() if trace.current_action_id() is not None else None
+        prepared_media: list[tuple[_GeneratedImageData, _ImageInspection, ImageContent | None]] = []
 
         for item, dest in zip(generated, saved_paths, strict=True):
             dest.write_bytes(item.data)
-            width, height, is_animated = _inspect_image(item.data, item.mime_type)
+            inspected = _inspect_image(item.data, item.mime_type)
+            width, height = inspected.width, inspected.height
             fmt_label = item.mime_type.split("/", 1)[-1].replace("+xml", "")
-            if is_animated:
+            if inspected.animated:
                 fmt_label = f"animated {fmt_label}"
             dims = f"{width}x{height} " if width and height else ""
             try:
@@ -1614,6 +1737,7 @@ class ImageGenRuntime:
             if item.revised_prompt and revised_prompt is None:
                 revised_prompt = item.revised_prompt
 
+            preview = None
             if item.mime_type == "image/svg+xml":
                 if len(item.data) <= INLINE_SVG_MAX_BYTES:
                     inline_svg_blocks.append(item.data.decode("utf-8", errors="replace"))
@@ -1628,6 +1752,8 @@ class ImageGenRuntime:
                         },
                     }
                     image_blocks.append(preview)
+            if staging is not None:
+                prepared_media.append((item, inspected, preview))
 
         if summary_lines:
             summary_lines[0] = (
@@ -1663,6 +1789,17 @@ class ImageGenRuntime:
             # Keep the summary with the display-only previews, as the model-facing result has it.
             set_tool_result_media_preview(
                 result, [*image_blocks, TextContent(type="text", text=summary_text)]
+            )
+        if staging is not None:
+            trace.note(
+                "media.generated",
+                media_version=1,
+                media=[
+                    _generation_observation(
+                        staging, item, inspected, preview, ordinal=ordinal, returned=vision_ok
+                    )
+                    for ordinal, (item, inspected, preview) in enumerate(prepared_media)
+                ],
             )
         return result
 

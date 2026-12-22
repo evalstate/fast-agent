@@ -130,6 +130,7 @@ class EnvironmentFilesystemRuntime(FilesystemRuntimeBase):
                     name=parsed_args.name,
                     description=parsed_args.description,
                     model_info=self._model_info,
+                    trace_staging=True,
                 )
             else:
                 environment_path = _environment_path_from_source(source)
@@ -142,6 +143,7 @@ class EnvironmentFilesystemRuntime(FilesystemRuntimeBase):
                     name=parsed_args.name,
                     model_info=self._model_info,
                     max_bytes=self._attach_media_max_bytes,
+                    trace_staging=True,
                 )
         except Exception as exc:
             return text_result(str(exc), is_error=True)

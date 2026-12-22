@@ -21,6 +21,7 @@ from mcp_types import (
 from PIL import Image
 from pydantic import ByteSize
 
+from fast_agent import trace
 from fast_agent.constants import FAST_AGENT_PTC_VALUE, IMAGE_DISPLAY_META
 from fast_agent.io.path_uri import file_uri_to_path
 from fast_agent.llm.provider_types import Provider
@@ -37,6 +38,7 @@ from fast_agent.tools.filesystem_tool_args import (
     coerce_tool_arguments,
 )
 from fast_agent.tools.invocation_context import is_programmatic_tool_call
+from fast_agent.trace.runtime import current_staging
 from fast_agent.utils.numeric import positive_int_or_none
 from fast_agent.utils.text import strip_casefold
 
@@ -64,6 +66,7 @@ ATTACHABLE_MIME_TYPES = [
 ]
 
 type SourceKind = Literal["link", "local"]
+type NativeAttachmentOrigin = Literal["file_mention", "clipboard"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +97,18 @@ class _SourceInfo:
     mime_type: str
     display_name: str
     local_path: Path | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedMedia:
+    data: bytes
+    mime_type: str
+    original_mime_type: str
+    dimensions: tuple[int, int] | None = None
+
+    @property
+    def converted_from_mime_type(self) -> str | None:
+        return self.original_mime_type if self.original_mime_type != self.mime_type else None
 
 
 _ATTACH_MEDIA_OPTIONAL_STRING_FIELDS = ("mime_type", "name", "description")
@@ -153,6 +168,8 @@ def build_attach_media(
     description: str | None = None,
     model_info: ModelInfo | None = None,
     max_bytes: int = DEFAULT_ATTACH_MEDIA_MAX_BYTES,
+    trace_staging: bool = False,
+    native_origin: NativeAttachmentOrigin | None = None,
 ) -> AttachMediaResult:
     """Create an MCP attachment block for a local file or provider-fetchable URI."""
     max_byte_limit = normalize_attach_media_max_bytes(max_bytes)
@@ -163,42 +180,19 @@ def build_attach_media(
         name=name,
     )
 
-    resource_source = "link" if source_info.kind == "link" else "embedded"
-    if source_info.kind == "link" or (
+    if source_info.kind == "link":
+        return _build_resolved_link(
+            source_info, description=description, model_info=model_info, trace_staging=trace_staging
+        )
+
+    if (
         not is_image_mime_type(source_info.mime_type)
         and source_info.mime_type != "application/octet-stream"
     ):
         _validate_attachment(
             mime_type=source_info.mime_type,
-            resource_source=resource_source,
+            resource_source="embedded",
             model_info=model_info,
-        )
-
-    if (
-        resource_source == "link"
-        and model_info is not None
-        and model_info.provider in {Provider.GOOGLE, Provider.GOOGLE_VERTEX}
-        and source_info.mime_type == "application/pdf"
-    ):
-        raise ValueError(
-            "Error: Google attachments do not support arbitrary remote PDF links yet; "
-            "attach a local PDF file instead"
-        )
-
-    if source_info.kind == "link":
-        block = ResourceLink(
-            type="resource_link",
-            uri=source_info.resolved_source,
-            name=source_info.display_name,
-            mime_type=source_info.mime_type,
-            description=description,
-        )
-        return AttachMediaResult(
-            block=block,
-            source=source_info.resolved_source,
-            mime_type=source_info.mime_type,
-            display_name=source_info.display_name,
-            linked=True,
         )
 
     if source_info.local_path is None:
@@ -212,10 +206,13 @@ def build_attach_media(
     return build_attach_media_from_bytes(
         source=source_info.resolved_source,
         data=data,
-        mime_type=source_info.mime_type,
+        mime_type=mime_type,
+        inferred_mime_type=source_info.mime_type,
         name=source_info.display_name,
         model_info=model_info,
         max_bytes=max_byte_limit,
+        trace_staging=trace_staging,
+        native_origin=native_origin,
     )
 
 
@@ -226,6 +223,7 @@ def build_attach_media_link(
     name: str | None = None,
     description: str | None = None,
     model_info: ModelInfo | None = None,
+    trace_staging: bool = False,
 ) -> AttachMediaResult:
     """Create an MCP attachment block for a provider-fetchable URI."""
     raw_source = source.strip()
@@ -244,9 +242,7 @@ def build_attach_media_link(
             "internal:// or MCP resource URIs"
         )
 
-    resolved_mime = normalize_mime_type(mime_type) if mime_type else _infer_remote_mime(raw_source)
-    if resolved_mime is None:
-        resolved_mime = "application/octet-stream"
+    resolved_mime = normalize_mime_type(mime_type) or _infer_remote_mime(raw_source)
     source_info = _SourceInfo(
         raw_source=raw_source,
         resolved_source=raw_source,
@@ -254,6 +250,18 @@ def build_attach_media_link(
         mime_type=resolved_mime,
         display_name=name or _remote_display_name(raw_source),
     )
+    return _build_resolved_link(
+        source_info, description=description, model_info=model_info, trace_staging=trace_staging
+    )
+
+
+def _build_resolved_link(
+    source_info: _SourceInfo,
+    *,
+    description: str | None,
+    model_info: ModelInfo | None,
+    trace_staging: bool,
+) -> AttachMediaResult:
     _validate_attachment(
         mime_type=source_info.mime_type,
         resource_source="link",
@@ -276,6 +284,8 @@ def build_attach_media_link(
         mime_type=source_info.mime_type,
         description=description,
     )
+    if trace_staging:
+        _record_staged_link(block)
     return AttachMediaResult(
         block=block,
         source=source_info.resolved_source,
@@ -290,9 +300,12 @@ def build_attach_media_from_bytes(
     source: str,
     data: bytes,
     mime_type: str | None = None,
+    inferred_mime_type: str | None = None,
     name: str | None = None,
     model_info: ModelInfo | None = None,
     max_bytes: int = DEFAULT_ATTACH_MEDIA_MAX_BYTES,
+    trace_staging: bool = False,
+    native_origin: NativeAttachmentOrigin | None = None,
 ) -> AttachMediaResult:
     """Create an embedded MCP attachment block from already-read bytes."""
     max_byte_limit = normalize_attach_media_max_bytes(max_bytes)
@@ -300,28 +313,32 @@ def build_attach_media_from_bytes(
     if not raw_source:
         raise ValueError("Error: 'source' argument is required and must be a non-empty string")
 
-    resolved_mime = normalize_mime_type(mime_type) if mime_type else guess_mime_type(raw_source)
-    if resolved_mime is None:
-        resolved_mime = "application/octet-stream"
+    declared_mime = normalize_mime_type(mime_type) if mime_type else None
+    resolved_mime = (
+        declared_mime
+        or inferred_mime_type
+        or ("application/octet-stream" if mime_type else guess_mime_type(raw_source))
+    )
     size = len(data)
     if size > max_byte_limit:
         _raise_attachment_too_large(size, max_byte_limit)
 
-    data, resolved_mime, converted_from_mime = _prepare_image_bytes(
+    prepared = _prepare_image_bytes(
         raw_source,
         data,
         resolved_mime,
         model_info,
     )
+    resolved_mime = prepared.mime_type
     _validate_attachment(
         mime_type=resolved_mime,
         resource_source="embedded",
         model_info=model_info,
     )
-    if len(data) > max_byte_limit:
-        _raise_attachment_too_large(len(data), max_byte_limit)
+    if len(prepared.data) > max_byte_limit:
+        _raise_attachment_too_large(len(prepared.data), max_byte_limit)
 
-    encoded = base64.b64encode(data).decode("ascii")
+    encoded = base64.b64encode(prepared.data).decode("ascii")
     display_name = name or _source_display_name(raw_source)
     if is_image_mime_type(resolved_mime):
         block = ImageContent(
@@ -340,14 +357,109 @@ def build_attach_media_from_bytes(
             ),
         )
 
+    if trace_staging:
+        _record_staged_bytes(block, data, prepared, declared_mime, raw_source)
+    if native_origin is not None and (staging := current_staging()) is not None:
+        facts = _preparation_facts(data, prepared, declared_mime)
+        if native_origin == "clipboard":
+            facts["first_observed"] = "clipboard_png"
+        elif filename := _attachment_filename(raw_source):
+            facts["filename"] = filename
+        staging.register_native(block, {"origin": native_origin, **facts})
     return AttachMediaResult(
         block=block,
         source=raw_source,
         mime_type=resolved_mime,
         display_name=display_name,
         linked=False,
-        converted_from_mime_type=converted_from_mime,
+        converted_from_mime_type=prepared.converted_from_mime_type,
     )
+
+
+def _record_staged_link(block: ResourceLink) -> None:
+    action_id = trace.current_action_id()
+    if action_id is None or (staging := current_staging()) is None:
+        return
+    from fast_agent.trace.mapping import media_observation
+
+    if (observation := media_observation(block)) is not None:
+        staging.record(block, action_id, observation)
+
+
+def _attachment_filename(source: str) -> str | None:
+    """Record the input basename, not a display label, URL or clipboard temp path."""
+    parsed = urlparse(source)
+    if parsed.scheme and parsed.scheme != "file":
+        return None
+    path = unquote(parsed.path) if parsed.scheme else source
+    name = path.replace("\\", "/").rsplit("/", 1)[-1]
+    return name if name not in {"", ".", ".."} else None
+
+
+def _record_staged_bytes(
+    block: ContentBlock,
+    original: bytes,
+    prepared: _PreparedMedia,
+    declared_mime: str | None,
+    raw_source: str,
+) -> None:
+    action_id = trace.current_action_id()
+    if action_id is None or (staging := current_staging()) is None:
+        return
+    from fast_agent.trace.mapping import describe_media_bytes
+
+    observation: dict[str, object] = {"source_kind": "inline"}
+    source = describe_media_bytes(prepared.mime_type, prepared.data)
+    if source is not None:
+        # Keep input metadata off the shared transform descriptor.
+        name = _attachment_filename(raw_source)
+        observation.update(
+            source={**source, "filename": name} if name else source,
+            mime_type=source["media_type"],
+            size_bytes=source["size_bytes"],
+            sha256=source["digest"].removeprefix("urn:sha256:"),
+            # Keep the sidecar byte-free until the batch passes error exclusion.
+            retention="digest_only",
+        )
+
+    observation.update(_preparation_facts(original, prepared, declared_mime, after_source=source))
+    staging.record(block, action_id, observation)
+
+
+def _preparation_facts(
+    original: bytes,
+    prepared: _PreparedMedia,
+    declared_mime: str | None,
+    *,
+    after_source: dict[str, Any] | None = None,
+) -> dict[str, object]:
+    from fast_agent.trace.mapping import describe_media_bytes, normalize_media_type
+
+    facts: dict[str, object] = {}
+    if declared_mime and (declared := normalize_media_type(declared_mime)):
+        if declared != prepared.original_mime_type:
+            facts["declared_mime_type"] = declared
+    dimensions = {}
+    if prepared.dimensions is not None:
+        width, height = prepared.dimensions
+        dimensions = {"width": width, "height": height}
+        facts.update(dimensions)
+    if original == prepared.data:
+        return facts
+
+    after = after_source or describe_media_bytes(prepared.mime_type, prepared.data)
+    if after and (before := describe_media_bytes(prepared.original_mime_type, original)):
+        transcoded = prepared.converted_from_mime_type is not None
+        facts["transforms"] = [
+            {
+                "stage": "attach_media",
+                "operation": "transcode" if transcoded else "reencode",
+                "reason": "attachment_format_selection" if transcoded else "png_resave",
+                "before": {"source": before, **dimensions},
+                "after": {"source": after, **dimensions},
+            }
+        ]
+    return facts
 
 
 def _classify_source(
@@ -490,17 +602,17 @@ def _prepare_image_bytes(
     data: bytes,
     mime_type: str,
     model_info: ModelInfo | None,
-) -> tuple[bytes, str, str | None]:
+) -> _PreparedMedia:
     declared_image = is_image_mime_type(mime_type)
     if not declared_image and mime_type != "application/octet-stream":
-        return data, mime_type, None
+        return _PreparedMedia(data, mime_type, mime_type)
 
     display_name = _source_display_name(source)
     try:
         image = Image.open(BytesIO(data))
     except (OSError, SyntaxError, ValueError) as exc:
         if not declared_image:
-            return data, mime_type, None
+            return _PreparedMedia(data, mime_type, mime_type)
         raise ValueError(
             f"Error: image attachment '{display_name}' does not contain valid '{mime_type}' data"
         ) from exc
@@ -509,16 +621,16 @@ def _prepare_image_bytes(
         with image:
             actual_mime = _pillow_image_mime(image)
             target_mime = _image_target_mime(mime_type, actual_mime, model_info)
+            dimensions = image.size
             if actual_mime == target_mime and target_mime != "image/png":
                 image.verify()
-                return data, target_mime, None
+                return _PreparedMedia(data, target_mime, actual_mime, dimensions)
 
             image.load()
             output = BytesIO()
             converted = image.convert("RGB") if target_mime == "image/jpeg" else image
             converted.save(output, format=_PILLOW_OUTPUT_FORMATS[target_mime])
-            converted_from_mime = actual_mime if actual_mime != target_mime else None
-            return output.getvalue(), target_mime, converted_from_mime
+            return _PreparedMedia(output.getvalue(), target_mime, actual_mime, dimensions)
     except (OSError, SyntaxError, ValueError) as exc:
         raise ValueError(
             f"Error: image attachment '{display_name}' does not contain valid '{mime_type}' data"

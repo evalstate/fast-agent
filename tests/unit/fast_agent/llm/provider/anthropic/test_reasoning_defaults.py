@@ -969,6 +969,7 @@ def test_structured_output_modes_still_preserve_other_beta_flags() -> None:
         "claude-sonnet-5.5",
         "claude-opus-5-6",
         "claude-sonnet-5-6",
+        "claude-opus-5.6",
         "claude-sonnet-5.6",
     ],
 )
@@ -1186,6 +1187,7 @@ def test_sonnet_55_effort_contract(
         "claude-sonnet-5.5",
         "claude-opus-5-6",
         "claude-sonnet-5-6",
+        "claude-opus-5.6",
         "claude-sonnet-5.6",
     ],
 )

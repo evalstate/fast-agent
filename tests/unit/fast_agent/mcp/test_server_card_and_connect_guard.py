@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx2
 import pytest
-from mcp.client.auth import OAuthRegistrationError
+from mcp.client.oauth import PreRegistrationRequiredError
 
 from fast_agent.commands.context import CommandContext
 from fast_agent.commands.handlers.mcp_runtime import handle_mcp_connect, handle_mcp_connect_settings
@@ -298,7 +298,9 @@ async def test_root_site_connect_failures_suggest_discovery(error):
 @pytest.mark.asyncio
 async def test_root_oauth_registration_failure_keeps_auth_remediation():
     manager = _manager()
-    manager.attach_mcp_server.side_effect = OAuthRegistrationError("Registration failed: HTTP 404")
+    manager.attach_mcp_server.side_effect = PreRegistrationRequiredError(
+        "Registration failed: HTTP 404"
+    )
     outcome = await handle_mcp_connect(
         _context(),
         manager=manager,

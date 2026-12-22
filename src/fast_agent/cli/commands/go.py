@@ -849,7 +849,7 @@ def go(
     atif2_exclude_tool_errors: bool = typer.Option(
         False,
         "--atif2-exclude-tool-errors",
-        help="Omit failed tools' returned output from both --atif2 files. Keep error codes.",
+        help="Omit tool rejection messages and error output from both --atif2 files. Keep error codes.",
     ),
     trajectory_format: str = typer.Option(
         "atif",

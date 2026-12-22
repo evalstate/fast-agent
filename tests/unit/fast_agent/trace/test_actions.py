@@ -9,18 +9,22 @@ from importlib.metadata import version
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
+import atif
 import pytest
-from mcp_types import CallToolRequest, CallToolRequestParams
+from mcp_types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent
 
 from fast_agent import trace
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.mcp_agent import McpAgent
 from fast_agent.agents.tool_agent import ToolAgent
+from fast_agent.agents.workflow.agents_as_tools_agent import AgentsAsToolsAgent
 from fast_agent.config import Settings
 from fast_agent.constants import FAST_AGENT_PTC_CALLS
 from fast_agent.context import Context
+from fast_agent.mcp.helpers.content_helpers import get_text
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.ptc import PTC_TOOL_NAME
+from fast_agent.session.trace_export_atif import write_atif_trajectory
 from fast_agent.trace.writer import journal_path
 from fast_agent.types import PromptMessageExtended
 from tests.unit.fast_agent.history.test_atif_reconstruction import _trajectory
@@ -53,10 +57,12 @@ def _request(**calls: str) -> PromptMessageExtended:
 
 @asynccontextmanager
 async def _turn(
-    agent: ToolAgent, request: PromptMessageExtended, output: Path
+    agent: ToolAgent, request: PromptMessageExtended, output: Path, *, exclude_errors: bool = False
 ) -> AsyncGenerator[None]:
     try:
-        async with trace.capture_run(output, agent_name=agent.name):
+        async with trace.capture_run(
+            output, agent_name=agent.name, exclude_tool_errors=exclude_errors
+        ):
             trace.model_returned(request)
             yield
     finally:
@@ -193,29 +199,161 @@ async def test_lost_remote_connection_does_not_claim_tool_completion(tmp_path: P
     assert "private detail" not in journal_path(output).read_text()
 
 
+@pytest.mark.parametrize("cls", [ToolAgent, McpAgent])
+@pytest.mark.parametrize("exclude_errors", [False, True])
 async def test_denied_or_unavailable_calls_do_not_dispatch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    cls: type[ToolAgent], exclude_errors: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def restricted() -> str:
         pytest.fail("denied tool was executed")
 
-    agent = _agent(ToolAgent, restricted)
+    agent = _agent(cls, restricted)
     output = tmp_path / "review.atif.jsonl"
-    request = _request(unknown="absent", denied="restricted")
+    request = _request(unknown="absent", denied="RESTRICTED")
+    assert request.tool_calls
+    request.tool_calls["unknown"].params.arguments = {"query": "example"}
     monkeypatch.setattr(
         agent, "_review_tool_calls", AsyncMock(return_value={"denied": "private detail"})
     )
-    async with _turn(agent, request, output):
+    async with _turn(agent, request, output, exclude_errors=exclude_errors):
         result = await agent.run_tools(request)
+        if exclude_errors:
+            trace.observation("tool_observation", result)
 
-    assert result.tool_results and all(r.is_error for r in result.tool_results.values())
-    actions, notes = _events(output)
-    assert not actions
-    assert [(n["call_id"], n["reason"]) for n in notes if n["kind"] == "action.rejected"] == [
+    assert result.tool_results
+    assert get_text(result.tool_results["denied"].content[0]) == "private detail"
+    for path in (journal_path(output), output):
+        assert not atif.validate(path)
+        assert ("private detail" in path.read_text()) is not exclude_errors
+
+    updates, notes = _events(output)
+    assert not any(n["kind"] in ("action.dispatched", "action.received") for n in notes)
+    rejected = [n for n in notes if n["kind"] == "action.rejected"]
+    rows = [json.loads(line) for line in output.read_bytes().splitlines()]
+    [actions] = [r["step"]["actions"] for r in rows if r["type"] == "step"]
+    assert actions[0]["arguments"] == {"query": "example"}
+    assert [a["name"] for a in actions] == ["absent", "RESTRICTED"]
+    assert [a["error"]["code"] for a in actions] == ["tool_unavailable", "tool_review_denied"]
+    assert [(n["call_id"], n["reason"]) for n in rejected] == [
         ("unknown", "unavailable"),
         ("denied", "review"),
     ]
-    assert "private detail" not in journal_path(output).read_text()
+    for action, update, note in zip(actions, updates, rejected, strict=True):
+        cid = note["call_id"]
+        feedback = result.tool_results[cid]
+        assert feedback.is_error
+        assert note["name"] == action["name"]
+        assert action["action_id"] == update["action_id"] == note["action_id"] != cid
+        for record in (update, action):
+            assert "start_time" not in record
+            assert record["errored"] and record["error"] == action["error"]
+            assert record["extensions"]["ai.fast-agent"] == {
+                "version": 1,
+                "provider_call_id": cid,
+                "dispatch_status": "rejected",
+                "reason": note["reason"],
+            }
+            if exclude_errors:
+                assert not record.get("output")
+                [redaction] = record["modified_fields"]["output"]["redactions"]
+                assert redaction == {"strategy": "omitted", "reason": "policy"}
+            else:
+                assert record["output"] == [{"type": "text", "text": get_text(feedback.content[0])}]
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_mcp_pre_dispatch_guard_records_the_bounded_feedback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mixed: bool
+) -> None:
+    def local() -> str:
+        return "ok"
+
+    def blocked() -> str:
+        pytest.fail("blocked tool was executed")
+
+    agent = _agent(McpAgent, local, blocked)
+    hint = "Try code mode instead. " * 200
+    monkeypatch.setattr(agent, "_unavailable_tool_hint", lambda n: hint if n == "blocked" else None)
+    monkeypatch.setattr(agent, "_model_tool_output_byte_limit", lambda: 1024)
+    monkeypatch.setattr(agent, "_retain_full_tool_result", AsyncMock(return_value=None))
+    output = tmp_path / "guard.atif.jsonl"
+    request = _request(b="blocked", a="local") if mixed else _request(b="blocked")
+    async with _turn(agent, request, output):
+        result = await agent.run_tools(request)
+
+    assert result.tool_results and result.tool_results["b"].is_error
+    text = get_text(result.tool_results["b"].content[0])
+    assert text and text != hint
+    updates, notes = _events(output)
+    [note] = [n for n in notes if n["kind"] == "action.rejected"]
+    [rejection] = [a for a in updates if a["action_id"] == note["action_id"]]
+    assert rejection["error"]["code"] == "tool_unavailable"
+    assert rejection["output"][0]["text"] == text
+    assert len(updates) == (3 if mixed else 1)
+
+
+@pytest.mark.parametrize("removed_after_listing", [False, True])
+async def test_mixed_agent_tools_review_and_availability_are_recorded_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, removed_after_listing: bool
+) -> None:
+    def local() -> str:
+        return "ok"
+
+    child = ToolAgent(AgentConfig("child"))
+    agent = AgentsAsToolsAgent(AgentConfig("parent", servers=[]), [child], tools=[local])
+    monkeypatch.setattr(agent, "_tool_call_review_enabled", lambda: True)
+    review = AsyncMock(return_value={"deny": "no child", "deny_local": "no local"})
+    monkeypatch.setattr(agent, "_review_tool_calls", review)
+
+    async def available_children() -> set[str]:
+        if removed_after_listing:
+            monkeypatch.setattr(agent, "_resolve_child_agent", lambda name: None)
+            return {"agent__child"}
+        return set()
+
+    monkeypatch.setattr(agent, "_available_child_tool_names", available_children)
+    request = _request(deny="child", deny_local="local", missing="agent__child", ok="local")
+    output = tmp_path / "mixed.atif.jsonl"
+    async with _turn(agent, request, output):
+        result = await agent.run_tools(request)
+
+    review.assert_awaited_once()
+    assert result.tool_results and not result.tool_results["ok"].is_error
+    updates, notes = _events(output)
+    rejected = [n for n in notes if n["kind"] == "action.rejected"]
+    assert [n["call_id"] for n in rejected] == ["deny", "deny_local", "missing"]
+    assert len(updates) == 5
+    for note in rejected:
+        [update] = [a for a in updates if a["action_id"] == note["action_id"]]
+        feedback = result.tool_results[note["call_id"]]
+        assert feedback.is_error and update["output"][0]["text"] == get_text(feedback.content[0])
+    start, receipt = updates[-2:]
+    assert "start_time" in start and start["action_id"] == receipt["action_id"]
+    assert not receipt["errored"] and receipt["output"][0]["text"] == "ok"
+
+
+async def test_nested_rejection_cannot_consume_a_sibling_or_reused_call_id(tmp_path: Path) -> None:
+    output = tmp_path / "reuse.atif.jsonl"
+    error = CallToolResult(is_error=True, content=[TextContent(text="no")])
+    ok = CallToolResult(content=[TextContent(text="ok")])
+    async with trace.capture_run(output):
+        trace.model_returned(_request(outer="program", shared="absent"))
+        with trace.action("outer", "program") as receipt:
+            trace.reject_action("shared", "inner", error, reason="review")
+            receipt(ok)
+        trace.reject_action("shared", "absent", error, reason="unavailable")
+        trace.model_returned(_request(shared="local"))
+        with trace.action("shared", "local") as receipt:
+            receipt(ok)
+
+    updates, notes = _events(output)
+    outer, done, rejection, local, success = updates
+    nested, sibling = [n for n in notes if n["kind"] == "action.rejected"]
+    assert "action_id" not in nested
+    assert nested["parent_action_id"] == outer["action_id"] == done["action_id"]
+    assert rejection["action_id"] == sibling["action_id"] != local["action_id"]
+    assert rejection["error"]["code"] == "tool_unavailable"
+    assert success["action_id"] == local["action_id"] and not success["errored"]
 
 
 async def test_ptc_search_and_local_call_are_nested_not_extra_agent_steps(tmp_path: Path) -> None:
@@ -263,8 +401,14 @@ async def test_ptc_search_and_local_call_are_nested_not_extra_agent_steps(tmp_pa
     assert sum(r["type"] == "step" for r in steps) == 1
 
 
-async def test_ptc_failure_reconciles_with_v1_without_replaying_the_tool(tmp_path: Path) -> None:
+@pytest.mark.parametrize("exclude_errors", [False, True], ids=["default", "excluded"])
+async def test_ptc_failure_reconciles_with_v1_without_replaying_the_tool(
+    tmp_path: Path, exclude_errors: bool
+) -> None:
+    calls = []
+
     def lookup(dataset: str) -> str:
+        calls.append(dataset)
         raise ValueError(f"{dataset} moved; use new-name")
 
     agent = _agent(McpAgent, lookup, ptc=True)
@@ -273,27 +417,45 @@ async def test_ptc_failure_reconciles_with_v1_without_replaying_the_tool(tmp_pat
     assert request.tool_calls
     request.tool_calls["outer"].params.arguments = {"code": "await lookup(dataset='old')"}
     try:
-        async with trace.capture_run(output, session_id="test"):
+        capture = (
+            trace.capture_run(output, session_id="test", exclude_tool_errors=True)
+            if exclude_errors
+            else trace.capture_run(output, session_id="test")
+        )
+        async with capture:
             trace.model_returned(request)
             result = await agent.run_tools(request)
     finally:
         await agent.shutdown()
 
-    v1 = _trajectory([request, result], tmp_path).to_json_dict()
+    legacy_path = tmp_path / "trajectory.json"
+    write_atif_trajectory(_trajectory([request, result], tmp_path), legacy_path)
+    assert calls == ["old"]
+    v1 = json.loads(legacy_path.read_bytes())
     [legacy] = v1["steps"][0]["observation"]["results"]
     [child] = legacy["extra"]["ptc_calls"]
     records = [json.loads(line) for line in output.read_bytes().splitlines()]
     [native] = [row["step"]["actions"][0] for row in records if row["type"] == "step"]
     assert native["extensions"]["ai.fast-agent"]["provider_call_id"] == legacy["source_call_id"]
     assert native["errored"] is legacy["extra"]["is_error"] is True
-    assert native["output"][0]["text"] == legacy["content"]
+    assert "old moved; use new-name" in legacy["content"]
     start, end = [row["extension"]["data"] for row in records if row["type"] == "extension"]
     assert start["provider_call_id"] == child["id"]
     assert start["arguments"] == child["arguments"] == {"dataset": "old"}
     assert start["parent_action_id"] == native["action_id"]
     assert start["action_id"] == end["action_id"]
     assert end["errored"] is child["is_error"] is True
-    assert "old moved; use new-name" in end["output"][0]["text"]
+    if exclude_errors:
+        for receipt in (native, end):
+            assert not receipt.get("output")
+            assert receipt["modified_fields"]["output"]["redactions"] == [
+                {"strategy": "omitted", "reason": "policy"}
+            ]
+    else:
+        assert native["output"][0]["text"] == legacy["content"]
+        assert "old moved; use new-name" in end["output"][0]["text"]
+    for path in (output, journal_path(output)):
+        assert ("old moved; use new-name" in path.read_text()) is not exclude_errors
 
 
 async def test_local_error_result_includes_returned_diagnostic_by_default(tmp_path: Path) -> None:

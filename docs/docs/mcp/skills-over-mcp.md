@@ -70,7 +70,9 @@ This example uses the hosted Hugging Face MCP Server:
 
 `/mcp` shows when a server advertises the
 `io.modelcontextprotocol/skills` extension and points you to the one-shot
-`/skills available --registry <server>` browse command. Use
+`/skills available --registry <server>` browse command. Select the server and
+open its **skills** tab to see what it offers and preview a `SKILL.md` with
+`Enter` or `F1`; previewing does not activate the skill for the model. Use
 `/skills registry <server>` when you want to make that server the active source
 for subsequent skills commands.
 

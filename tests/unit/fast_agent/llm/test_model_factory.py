@@ -1947,6 +1947,7 @@ def test_grok_47_fast_selection(selection: str) -> None:
         ("opus55", "claude-opus-5-5", Provider.ANTHROPIC),
         ("opus5", "claude-opus-5", Provider.ANTHROPIC),
         ("copilot.opus", "claude-opus-5.5", Provider.COPILOT),
+        ("copilot.opus56", "claude-opus-5.6", Provider.COPILOT),
         ("copilot.opus55", "claude-opus-5.5", Provider.COPILOT),
         ("copilot.claude-opus-5", "claude-opus-5", Provider.COPILOT),
     ],

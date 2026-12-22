@@ -149,6 +149,33 @@ async def test_live_has_one_journal_across_turns_and_normal_exit(
     assert not trace.enabled()
 
 
+def test_native_instructions_match_v1_system_step(tmp_path: Path) -> None:
+    (tmp_path / "role.md").write_text("Check each answer carefully.")
+    result = CliRunner().invoke(
+        app,
+        [
+            "go",
+            "--isolated",
+            "--model",
+            "passthrough",
+            "--instruction",
+            "role.md",
+            "-m",
+            "hello",
+            "--atif2",
+            "run.atif.jsonl",
+            "--trajectory-output",
+            "v1.json",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    first = json.loads((tmp_path / "v1.json").read_text())["steps"][0]
+    assert first["source"] == "system" and "Check each answer carefully." in first["message"]
+    records = map(json.loads, (tmp_path / "run.atif.jsonl").read_text().splitlines())
+    (agent,) = [row["trajectory"]["agent"] for row in records if row["type"] == "trajectory"]
+    assert agent["system_instructions"] == first["message"]
+
+
 def test_parallel_prompt_file_captures_all_branches_even_if_results_fail(
     tmp_path: Path,
 ) -> None:

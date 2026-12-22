@@ -104,6 +104,7 @@ not canonical and has no alias; use `copilot.claude-opus-5`.
 | `copilot.claude-sonnet-5.5` (`copilot.sonnet55`) | Messages |
 | `copilot.claude-sonnet-5` (pinned older version) | Messages |
 | `copilot.claude-opus-4-8` | Messages |
+| `copilot.claude-opus-5.6` (`copilot.opus56`) | Messages |
 | `copilot.claude-opus-5.5` (`copilot.opus`, `copilot.opus55`) | Messages |
 | `copilot.claude-opus-5` (pinned older version) | Messages |
 | `copilot.claude-fable-5` | Messages |
@@ -126,8 +127,9 @@ not canonical and has no alias; use `copilot.claude-opus-5`.
 | `copilot.gemini-4-carbon` | Chat Completions (SSE) |
 | `copilot.gemini-4-hydrogen` | Chat Completions (SSE) |
 
-Sonnet 5.6 is listed in the Copilot gateway's model catalog. Availability may
-vary by account. Opus 5.6 is not currently supported by the fast-agent Copilot route.
+The Copilot picker lists Opus and Sonnet 5.6 ahead of their 5.5 versions.
+Availability varies by account. Use `copilot.opus56` or `copilot.sonnet56` to pin 5.6.
+`copilot.sonnet` selects Sonnet 5.6; `copilot.opus` remains on Opus 5.5.
 
 Provider identity stays Copilot regardless of wire API; Anthropic/OpenAI API
 keys are not used for these models. The status bar prefixes Copilot model labels
@@ -195,9 +197,8 @@ GPT-6 Astra/Sol/Luna and GPT-6.1 Sol/Terra use Responses JSON schema (`text.form
 Opus 5.5 and Sonnet 5.5 select Messages JSON schema (`output_config.format`)
 automatically, without direct Anthropic beta headers. Regular tools can coexist
 with the schema; explicit `structured_tool_policy` overrides remain supported.
-Legacy forced-tool output mode is rejected for Claude 5.5.
-The gateway catalog also advertises structured outputs for Sonnet 5.6;
-fast-agent selects Messages JSON schema for it.
+Opus and Sonnet 5.6 also use Messages JSON schema. These models reject legacy
+forced-tool output mode.
 Fable 5.1 and 5.2 also select Messages JSON schema, since Copilot rejects forced
 tool choice for them; both passed schema-only and tool-call-to-schema live smoke
 tests on November 10, 2026.
@@ -306,8 +307,7 @@ request cache controls are still forwarded even when automatic planning is off.
 
 ## Compaction
 
-Claude Messages models, except `copilot.claude-haiku-4.5` and
-`copilot.claude-sonnet-5.6`, use Anthropic's
+Claude Messages models, except Haiku 4.5, Opus 5.6 and Sonnet 5.6, use Anthropic's
 **server-side threshold compaction**: when a request's input reaches
 `compaction.threshold` of the context window (at least 50,000 tokens, the API
 minimum), Claude summarizes the earlier conversation into a `compaction` block and
@@ -321,8 +321,8 @@ aside for these models, so the two never compete.
 - Set `compaction.strategy: client` to use fast-agent's summary instead, or
   `compaction.auto: false` to turn automatic compaction off.
 
-Sonnet 5.6 uses client compaction because threshold compaction on its Copilot
-route is not yet verified.
+Opus and Sonnet 5.6 use client compaction because threshold compaction on their
+Copilot routes is not yet verified.
 
 GPT models, including GPT-6.3 Astra, use OpenAI
 [provider-native checkpoints](../../guides/compaction.md#openai-provider-native-checkpoints)

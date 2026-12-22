@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 import atif
 import pytest
 from mcp_types import (
+    AudioContent,
     BlobResourceContents,
     CallToolRequest,
     CallToolRequestParams,
@@ -64,28 +65,41 @@ def _documents(output: Path, *private: str) -> tuple[list[dict[str, Any]], list[
     return read(events), read(output)
 
 
-async def test_omitted_links_are_recorded_on_owning_content_and_output(tmp_path: Path) -> None:
+async def test_omitted_media_is_recorded_on_owning_content_and_output(tmp_path: Path) -> None:
     output = tmp_path / "redactions.atif.jsonl"
-    image = ImageContent(data="YWJj", mime_type="image/png", meta={"display": _PRIVATE_PATH})
+    image = ImageContent(
+        data="YWJj", mime_type=f"Image/PNG; name={_PRIVATE_NAME}", meta={"display": _PRIVATE_PATH}
+    )
     link = _link()
+    malformed = AudioContent(data="B64_CANARY", mime_type="audio/wav")
+    hidden = b"PRIVATE_BYTES_CANARY"
+    bad_mime = ImageContent(
+        data=base64.b64encode(hidden).decode(), mime_type=f"image/pn:g; name={_PRIVATE_NAME}"
+    )
     async with trace.capture_run(output):
         trace.input_message(
             PromptMessageExtended(
-                role="user", content=[TextContent(text="question"), link, image, link]
+                role="user", content=[TextContent(text="question"), link, image, link, malformed]
             )
         )
         trace.model_returned(
             PromptMessageExtended(
                 role="assistant",
-                content=[image, link, TextContent(text="checking")],
+                content=[image, link, TextContent(text="checking"), bad_mime],
                 stop_reason=LlmStopReason.TOOL_USE,
                 tool_calls={"call": CallToolRequest(params=CallToolRequestParams(name="look"))},
             )
         )
         with trace.action("call", "look") as receive:
-            receive(CallToolResult(content=[image, link, TextContent(text="receipt"), link]))
+            receive(
+                CallToolResult(
+                    content=[image, link, TextContent(text="receipt"), link, malformed, bad_mime]
+                )
+            )
 
-    events, consolidated = _documents(output)
+    events, consolidated = _documents(
+        output, malformed.data, bad_mime.data, hashlib.sha256(hidden).hexdigest()
+    )
     event_steps = [row["event"]["step"] for row in events if "step" in row.get("event", {})]
     (event_receipt,) = [
         row["event"]["action"]
@@ -98,19 +112,85 @@ async def test_omitted_links_are_recorded_on_owning_content_and_output(tmp_path:
         assert [part["type"] for part in user["content"]] == ["text", "image"]
         assert [part["type"] for part in assistant["content"]] == ["image", "text", "action"]
         assert [part["type"] for part in receipt["output"]] == ["image", "text"]
-        for owner, field, count in (
-            (user, "content", 2),
-            (assistant, "content", 1),
-            (receipt, "output", 2),
+        for owner, field, withheld, malformed_count in (
+            (user, "content", 2, 1),
+            (assistant, "content", 1, 1),
+            (receipt, "output", 2, 2),
         ):
             assert owner["modified_fields"] == {
-                field: {"redactions": [{"strategy": "omitted", "reason": "policy", "count": count}]}
+                field: {
+                    "redactions": [
+                        {"strategy": "omitted", "reason": "policy", "count": withheld},
+                        {
+                            "strategy": "omitted",
+                            "reason": "other",
+                            "code": "malformed_media",
+                            "count": malformed_count,
+                        },
+                    ]
+                }
             }
             part = next(part for part in owner[field] if part["type"] == "image")
-            assert part["source"] == {
+            assert part["source"]["media_type"] == "image/png"
+            assert part["source"]["digest"] == f"urn:sha256:{hashlib.sha256(b'abc').hexdigest()}"
+            assert part["source"]["size_bytes"] == 3
+
+
+async def test_hook_snapshot_is_stable_and_descriptor_only(tmp_path: Path) -> None:
+    output = tmp_path / "hook.atif.jsonl"
+    image_bytes = b"unretained snapshot content"
+    private_bytes = b"omitted error content"
+    image = ImageContent(
+        data=base64.b64encode(image_bytes).decode(),
+        mime_type="image/png",
+        meta={"path": _PRIVATE_PATH},
+    )
+    private = ImageContent(data=base64.b64encode(private_bytes).decode(), mime_type="image/png")
+    message = PromptMessageExtended(
+        role="user",
+        content=[_link(), image],
+        tool_results={
+            "success": CallToolResult(content=[TextContent(text="result"), image]),
+            "failure": CallToolResult(is_error=True, content=[private]),
+        },
+    )
+    assert trace.observation_snapshot(message) is None
+
+    async with trace.capture_run(output, exclude_tool_errors=True):
+        trace.input_message("Look at a picture")
+        before = trace.observation_snapshot(message)
+        assert before is not None and before == trace.observation_snapshot(
+            message.model_copy(deep=True)
+        )
+        trace.observation("tool_observation", message)
+
+    assert not (tmp_path / "blobs").exists()
+    events, consolidated = _documents(
+        output, image.data, private.data, hashlib.sha256(private_bytes).hexdigest()
+    )
+    for rows in (events, consolidated):
+        (snapshot,) = [
+            row["extension"]["data"]
+            for row in rows
+            if row["type"] == "extension" and row["extension"]["data"]["kind"] == "tool_observation"
+        ]
+        (part,) = snapshot["content"]
+        assert part == {
+            "type": "image",
+            "source": {
                 "media_type": "image/png",
-                "uri": "data:image/png;base64,YWJj",
-            }
+                "digest": f"urn:sha256:{hashlib.sha256(image_bytes).hexdigest()}",
+                "size_bytes": len(image_bytes),
+            },
+            "extensions": {
+                "ai.fast-agent": {"version": 1, "media_version": 1, "retention": "digest_only"}
+            },
+        }
+        assert snapshot["results"]["success"]["output"] == [
+            {"type": "text", "text": "result"},
+            part,
+        ]
+        assert "output" not in snapshot["results"]["failure"]
 
 
 class _StagingAgent(ToolAgent):
@@ -223,6 +303,12 @@ async def test_staged_media_is_an_ordered_observation_not_native_content(
             "mime_type": "image/png",
             "sha256": hashlib.sha256(image_bytes).hexdigest(),
             "size_bytes": len(image_bytes),
+            "source": {
+                "media_type": "image/png",
+                "size_bytes": len(image_bytes),
+                "digest": f"urn:sha256:{hashlib.sha256(image_bytes).hexdigest()}",
+            },
+            "retention": "digest_only",
         }
         assert note["media"] == [
             {"index": 0, **inline},
@@ -234,5 +320,11 @@ async def test_staged_media_is_an_ordered_observation_not_native_content(
                 "mime_type": "application/pdf",
                 "sha256": hashlib.sha256(pdf_bytes).hexdigest(),
                 "size_bytes": len(pdf_bytes),
+                "source": {
+                    "media_type": "application/pdf",
+                    "size_bytes": len(pdf_bytes),
+                    "digest": f"urn:sha256:{hashlib.sha256(pdf_bytes).hexdigest()}",
+                },
+                "retention": "digest_only",
             },
         ]

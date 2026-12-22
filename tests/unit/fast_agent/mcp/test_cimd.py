@@ -3,11 +3,9 @@
 import socket
 import threading
 import urllib.request
-from collections.abc import Awaitable, Callable, Mapping
-from typing import Any, Literal, TypeAlias, cast
 
 import pytest
-from mcp.client.auth import AuthorizationCodeResult, OAuthFlowError
+from mcp.client.oauth import OAuthError
 from pydantic import ValidationError
 
 from fast_agent.config import MCPServerAuthSettings, MCPServerSettings
@@ -15,41 +13,24 @@ from fast_agent.core.keyring_utils import KeyringStatus
 from fast_agent.mcp.oauth_client import (
     OAuthFlowCancelledError,
     _CallbackServer,
+    _handle_oauth_callback,
+    _OAuthCallbackContext,
     _print_authorization_link,
     _read_callback_url_with_abort,
     build_oauth_provider,
 )
 
-AsyncCallbackHandler: TypeAlias = Callable[[], Awaitable[AuthorizationCodeResult]]
 
-
-def _callback_handler(captured_kwargs: Mapping[str, object]) -> AsyncCallbackHandler:
-    """Return the async callback handler captured from OAuthClientProvider kwargs."""
-    callback_handler = captured_kwargs.get("callback_handler")
-    assert callable(callback_handler)
-    return cast("AsyncCallbackHandler", callback_handler)
-
-
-def _capture_provider_kwargs(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
-    """Replace OAuthClientProvider and return the kwargs it gets constructed with."""
-    captured_kwargs: dict[str, object] = {}
-
-    class MockOAuthClientProvider:
-        def __init__(self, **kwargs):
-            captured_kwargs.update(kwargs)
-
-    monkeypatch.setattr("fast_agent.mcp.oauth_client.OAuthClientProvider", MockOAuthClientProvider)
-    return captured_kwargs
-
-
-def _http_config(**kwargs) -> MCPServerSettings:
-    return MCPServerSettings(name="test", transport="http", url="https://example.com/mcp", **kwargs)
-
-
-def _redirect_uris(captured_kwargs: Mapping[str, object]) -> list[str]:
-    client_metadata = captured_kwargs.get("client_metadata")
-    assert client_metadata is not None
-    return [str(uri) for uri in cast("Any", client_metadata).redirect_uris]
+def _callback_context(*, allow_paste_fallback: bool = True) -> _OAuthCallbackContext:
+    return _OAuthCallbackContext(
+        event_handler=None,
+        server_name="test",
+        emit_console_output=True,
+        abort_event=None,
+        selected_redirect_port=0,
+        redirect_path="/callback",
+        allow_paste_fallback=allow_paste_fallback,
+    )
 
 
 class TestCIMDConfigValidation:
@@ -84,45 +65,7 @@ class TestCIMDConfigValidation:
 
 
 class TestCIMDOAuthProvider:
-    """Test that CIMD URL is passed to OAuthClientProvider."""
-
-    @pytest.mark.parametrize(
-        ("transport", "url"),
-        [("http", "https://example.com/mcp"), ("sse", "https://example.com/sse")],
-    )
-    def test_build_oauth_provider_with_cimd_url(
-        self, monkeypatch, transport: Literal["http", "sse"], url: str
-    ):
-        """build_oauth_provider should pass client_metadata_url to OAuthClientProvider."""
-        captured_kwargs = _capture_provider_kwargs(monkeypatch)
-        auth = MCPServerAuthSettings(client_metadata_url="https://example.com/client.json")
-
-        build_oauth_provider(
-            MCPServerSettings(name="test", transport=transport, url=url, auth=auth)
-        )
-
-        assert captured_kwargs.get("client_metadata_url") == "https://example.com/client.json"
-
-    def test_build_oauth_provider_without_cimd_url(self, monkeypatch):
-        """build_oauth_provider should use the default CIMD URL when not configured."""
-        captured_kwargs = _capture_provider_kwargs(monkeypatch)
-
-        build_oauth_provider(_http_config())
-
-        assert (
-            captured_kwargs.get("client_metadata_url")
-            == "https://fast-agent.ai/oauth/client-v3.json"
-        )
-
-    @pytest.mark.parametrize("env_value", ["", "   "])
-    def test_build_oauth_provider_can_disable_default_cimd_with_env(self, monkeypatch, env_value):
-        """Setting FAST_AGENT_OAUTH_CLIENT_METADATA_URL to empty should disable default CIMD."""
-        captured_kwargs = _capture_provider_kwargs(monkeypatch)
-        monkeypatch.setenv("FAST_AGENT_OAUTH_CLIENT_METADATA_URL", env_value)
-
-        build_oauth_provider(_http_config())
-
-        assert captured_kwargs.get("client_metadata_url") is None
+    """Test which servers use OAuth. See test_oauth_provider_urls.py for the login itself."""
 
     @pytest.mark.parametrize(
         "config",
@@ -148,45 +91,9 @@ class TestCIMDOAuthProvider:
         """build_oauth_provider returns None when the server does not use OAuth."""
         assert build_oauth_provider(config) is None
 
-    def test_build_oauth_provider_uses_loopback_ip(self, monkeypatch):
-        """build_oauth_provider should use 127.0.0.1 (loopback IP) for RFC 8252 compliance."""
-        captured_kwargs = _capture_provider_kwargs(monkeypatch)
 
-        build_oauth_provider(_http_config())
-
-        # Check that redirect_uris use 127.0.0.1 instead of localhost
-        redirect_uris = _redirect_uris(captured_kwargs)
-        assert all("127.0.0.1" in uri for uri in redirect_uris)
-        assert not any("localhost" in uri for uri in redirect_uris)
-
-    def test_build_oauth_provider_registers_fallback_ports(self, monkeypatch):
-        """build_oauth_provider should register multiple ports for fallback support."""
-        captured_kwargs = _capture_provider_kwargs(monkeypatch)
-
-        build_oauth_provider(_http_config())
-
-        redirect_uris = _redirect_uris(captured_kwargs)
-        # Should have multiple redirect URIs for port fallback
-        assert len(redirect_uris) >= 3
-        # Should include default port 3030
-        assert any(":3030/" in uri for uri in redirect_uris)
-
-    def test_build_oauth_provider_uses_selected_primary_redirect_port(self, monkeypatch):
-        """Primary redirect URI should use the pre-selected callback port."""
-        captured_kwargs = _capture_provider_kwargs(monkeypatch)
-        monkeypatch.setattr(
-            "fast_agent.mcp.oauth_client._select_preferred_redirect_port",
-            lambda _preferred: 31337,
-        )
-
-        build_oauth_provider(_http_config())
-
-        redirect_uris = _redirect_uris(captured_kwargs)
-        assert redirect_uris[0].startswith("http://127.0.0.1:31337/")
-
-
-class TestCallbackServerPortFallback:
-    """Test RFC 8252 compliant port fallback in _CallbackServer."""
+class TestCallbackServer:
+    """Test the loopback listener after the redirect URI has been chosen."""
 
     def test_callback_server_uses_loopback_ip(self):
         """_CallbackServer binds an ephemeral port on 127.0.0.1 (RFC 8252)."""
@@ -213,26 +120,13 @@ class TestCallbackServerPortFallback:
         finally:
             server.stop()
 
-    def test_callback_server_port_fallback(self):
-        """_CallbackServer should fall back to next port if preferred is in use."""
-        # Occupy the preferred port
-        blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            blocker.bind(("127.0.0.1", 13030))  # Use unusual port to avoid conflicts
+    def test_callback_server_does_not_switch_ports_after_redirect(self):
+        with socket.socket() as blocker:
+            blocker.bind(("127.0.0.1", 0))
             blocker.listen(1)
-
-            # Try to start server on blocked port
-            server = _CallbackServer(port=13030, path="/callback")
-            try:
+            server = _CallbackServer(port=blocker.getsockname()[1], path="/callback")
+            with pytest.raises(OSError):
                 server.start()
-                # Should have fallen back to a different port
-                assert server._server is not None
-                assert server._server.server_address[1] != 13030
-            finally:
-                server.stop()
-        finally:
-            blocker.close()
 
     def test_callback_server_get_redirect_uri_before_start_raises(self):
         """get_redirect_uri should raise if called before start()."""
@@ -250,11 +144,7 @@ class TestCallbackServerPortFallback:
             with urllib.request.urlopen(callback_url) as response:
                 assert response.status == 200
 
-            assert server.wait(timeout_seconds=1) == AuthorizationCodeResult(
-                code="abc",
-                state="xyz",
-                iss="https://issuer.example",
-            )
+            assert server.wait(timeout_seconds=1) == callback_url
         finally:
             server.stop()
 
@@ -324,17 +214,8 @@ def test_read_callback_url_with_abort_event() -> None:
 
 @pytest.mark.asyncio
 async def test_callback_handler_does_not_fallback_to_paste_flow_on_cancel(monkeypatch) -> None:
-    captured_kwargs = _capture_provider_kwargs(monkeypatch)
-
-    config = _http_config()
-    provider = build_oauth_provider(config)
-    assert provider is not None
-
     monkeypatch.setattr("fast_agent.mcp.oauth_client._safe_console_print", lambda *_, **__: None)
     monkeypatch.setattr("fast_agent.mcp.oauth_client._safe_stderr_write", lambda *_: None)
-
-    monkeypatch.setattr("fast_agent.mcp.oauth_client._CallbackServer.start", lambda _self: None)
-    monkeypatch.setattr("fast_agent.mcp.oauth_client._CallbackServer.stop", lambda _self: None)
 
     def _cancel_wait(*_args, **_kwargs):
         raise OAuthFlowCancelledError("cancelled")
@@ -349,20 +230,12 @@ async def test_callback_handler_does_not_fallback_to_paste_flow_on_cancel(monkey
         _unexpected_paste_flow,
     )
 
-    callback_handler = _callback_handler(captured_kwargs)
-
     with pytest.raises(OAuthFlowCancelledError):
-        await callback_handler()
+        await _handle_oauth_callback(_callback_context())
 
 
 @pytest.mark.asyncio
 async def test_callback_handler_disables_paste_fallback_when_configured(monkeypatch) -> None:
-    captured_kwargs = _capture_provider_kwargs(monkeypatch)
-
-    config = _http_config()
-    provider = build_oauth_provider(config, allow_paste_fallback=False)
-    assert provider is not None
-
     monkeypatch.setattr(
         "fast_agent.mcp.oauth_client._CallbackServer.start",
         lambda _self: (_ for _ in ()).throw(RuntimeError("bind failed")),
@@ -381,9 +254,7 @@ async def test_callback_handler_disables_paste_fallback_when_configured(monkeypa
         _unexpected_paste,
     )
 
-    callback_handler = _callback_handler(captured_kwargs)
-
-    with pytest.raises(OAuthFlowError, match="paste fallback is disabled"):
-        await callback_handler()
+    with pytest.raises(OAuthError, match="paste fallback is disabled"):
+        await _handle_oauth_callback(_callback_context(allow_paste_fallback=False))
 
     assert called["paste"] is False

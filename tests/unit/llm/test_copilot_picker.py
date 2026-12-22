@@ -36,7 +36,10 @@ def test_picker_contract(source):
     options = model_options_for_provider(snapshot, Provider.COPILOT, source=source)
     specs = [option.spec for option in options]
     assert "copilot.gpt-6.3-astra" in specs
-    assert "copilot.claude-sonnet-5.6" in specs
+    for family in ("opus", "sonnet"):
+        assert specs.index(f"copilot.claude-{family}-5.6") < specs.index(
+            f"copilot.claude-{family}-5.5"
+        )
     assert {
         "copilot.claude-fable-5.1",
         "copilot.claude-opus-4-8",

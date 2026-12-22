@@ -54,7 +54,7 @@ from fast_agent.llm.provider.error_utils import (
     is_empty_completion,
     provider_policy_code,
 )
-from fast_agent.llm.provider.image_observations import responses_image_rewrites
+from fast_agent.llm.provider.image_observations import align_responses_fit, responses_image_rewrites
 from fast_agent.llm.provider.openai._stream_capture import (
     save_stream_request as _save_stream_request,
 )
@@ -1826,12 +1826,11 @@ class ResponsesLLM(
     def _open_responses_sse_request(self, client: AsyncOpenAI, request: _ResponsesSseRequest):
         self.logger.debug("Responses request", data=request.arguments)
         _save_stream_request(request.capture_filename, request.arguments)
-        if request.image_report is not None:
-            self._record_image_fit(
-                request.image_report,
-                wire_format="responses",
-                trigger=request.image_trigger,
-            )
+        self._record_image_fit(
+            request.image_report,
+            wire_format="responses",
+            trigger=request.image_trigger,
+        )
         return self._response_sse_stream(
             client=client,
             arguments=request.arguments,
@@ -1869,7 +1868,11 @@ class ResponsesLLM(
                 capture_filename = _stream_capture_filename(self.chat_turn())
                 timeout = request_params.streaming_timeout
                 start_timeout = self._stream_start_timeout(request_params)
-                if image_report is None:
+                if image_report is not None:
+                    image_report = align_responses_fit(
+                        image_report, normalized_input, arguments["input"]
+                    )
+                else:
                     # A metadata override replaces the input, not a rewrite of prior slots.
                     source = (request_params.metadata or {}).get("input", input_items)
                     if isinstance(source, list):
@@ -1999,7 +2002,9 @@ class ResponsesLLM(
             timeout=request_params.streaming_timeout,
             started_at=started_at,
             phase_timings=phase_timings,
-            image_report=image_report or responses_image_rewrites(input_items, arguments["input"]),
+            image_report=align_responses_fit(image_report, normalized_input, arguments["input"])
+            if image_report is not None
+            else responses_image_rewrites(input_items, arguments["input"]),
         )
 
     async def _acquire_responses_ws_attempt(
@@ -2061,15 +2066,29 @@ class ResponsesLLM(
         )
 
         phase_started_at = time.perf_counter()
-        if context.image_report is not None and trace.enabled():
-            wire = image_slots(planned_request.arguments.get("input", []), "responses")
+        usage = self.usage_accumulator.current_request()
+        if trace.enabled() and (
+            context.image_report is not None or (usage and usage.converter_image_losses)
+        ):
+            wire_input = planned_request.arguments.get("input")
+            full_input = context.arguments.get("input")
+            wire_items = wire_input if isinstance(wire_input, list) else []
+            # The stateful planner only removes a leading prefix, including replayed
+            # assistant items. Use its item offset, not a digest match or image count.
+            skipped_items = len(full_input) - len(wire_items) if isinstance(full_input, list) else 0
             self._record_image_fit(
                 context.image_report,
                 wire_format="responses",
                 trigger="reconnect"
                 if reconnected
-                else ("budget" if context.image_report.over_budget is not None else "provider"),
-                transmitted_images=len(wire),
+                else (
+                    "budget"
+                    if context.image_report is not None
+                    and context.image_report.over_budget is not None
+                    else "provider"
+                ),
+                transmitted=image_slots(wire_items, "responses"),
+                skipped_items=skipped_items,
             )
         await send_response_request(attempt_state.connection.websocket, planned_request)
         self._record_ws_phase(context.phase_timings, "send_request", phase_started_at)

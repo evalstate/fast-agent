@@ -9,9 +9,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 from urllib.parse import parse_qs, urlparse, urlsplit
 
-from mcp.client.auth import AuthorizationCodeResult
-
 from fast_agent.utils.links import parse_link_uri
+
+
+@dataclass(frozen=True)
+class OAuthCallbackParams:
+    """The authorization response in a callback URL."""
+
+    code: str
+    state: str | None = None
+    iss: str | None = None
 
 
 @dataclass(frozen=True)
@@ -51,7 +58,7 @@ def parse_safe_http_url(url: str | None) -> SafeHttpUrlInfo | None:
     return SafeHttpUrlInfo(url=url, scheme=parsed.scheme, host=host, display_host=display_host)
 
 
-def extract_oauth_callback_params(callback_url: str) -> AuthorizationCodeResult:
+def extract_oauth_callback_params(callback_url: str) -> OAuthCallbackParams:
     """Parse ``code``, ``state``, and ``iss`` from a pasted OAuth callback URL."""
     try:
         parsed = urlparse(callback_url.strip())
@@ -67,7 +74,7 @@ def extract_oauth_callback_params(callback_url: str) -> AuthorizationCodeResult:
     code = params.get("code", [None])[0]
     if not code:
         raise RuntimeError("Callback URL missing authorization code")
-    return AuthorizationCodeResult(
+    return OAuthCallbackParams(
         code=code,
         state=params.get("state", [None])[0],
         iss=params.get("iss", [None])[0],
@@ -112,12 +119,9 @@ def callback_uri_matches_expected(callback_url: str, expected_redirect_uri: str)
     )
 
 
-_extract_oauth_callback_params = extract_oauth_callback_params
-
 __all__ = [
-    "AuthorizationCodeResult",
+    "OAuthCallbackParams",
     "SafeHttpUrlInfo",
-    "_extract_oauth_callback_params",
     "callback_uri_matches_expected",
     "extract_oauth_callback_params",
     "parse_safe_http_url",

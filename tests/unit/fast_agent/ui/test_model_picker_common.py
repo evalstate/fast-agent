@@ -950,7 +950,7 @@ def test_current_claude_picker_places_sonnet_immediately_after_opus() -> None:
     snapshot = build_snapshot()
     for provider, opus, sonnet in (
         (Provider.ANTHROPIC, "claude-opus-5-6", "claude-sonnet-5-6"),
-        (Provider.COPILOT, "copilot.claude-opus-5.5", "copilot.claude-sonnet-5.6"),
+        (Provider.COPILOT, "copilot.claude-opus-5.6", "copilot.claude-sonnet-5.6"),
     ):
         options = model_options_for_provider(snapshot, provider, source="curated")
         specs = [option.spec for option in options]

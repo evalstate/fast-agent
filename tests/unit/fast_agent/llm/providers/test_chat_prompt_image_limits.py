@@ -79,9 +79,8 @@ def _mock(monkeypatch: pytest.MonkeyPatch, llm: OpenAILLM, *responses: str) -> l
         sent.append(body)
         result = responses[len(sent) - 1]
         if result not in {"ok", "empty"}:
-            return httpx2.Response(
-                413 if result == "too large" else 400, json={"error": {"message": result}}
-            )
+            status = {"too large": 413, "temporary failure": 500}.get(result, 400)
+            return httpx2.Response(status, json={"error": {"message": result}})
         common = {"id": "reply", "created": 0, "model": body["model"]}
         choice = {"index": 0, "finish_reason": "stop"}
         message = {"role": "assistant", "content": "OK"}
@@ -179,10 +178,10 @@ async def test_lower_server_limit_refits_original_history_and_replaces_learned_l
         for r in rows
         if r["type"] == "extension" and r["extension"]["data"]["kind"] == "model.input_transform"
     ]
-    assert [n["max_images"] for n in notes] == [2, 2, 1, 1]
+    assert [n.get("max_images") for n in notes] == [None, 2, 2, 1, 1]
     assert all(n["images_before"] == 5 for n in notes)
-    assert notes[2]["trigger"] == "http_400_image_count"
-    assert notes[2]["decisions"] == notes[3]["decisions"]
+    assert notes[3]["trigger"] == "http_400_image_count"
+    assert notes[3]["decisions"] == notes[4]["decisions"]
 
 
 async def test_auto_uses_sent_count_not_original_when_limit_already_learned(
@@ -326,9 +325,14 @@ async def test_messages_overrides_only_conflict_with_fixed_cap(
             (_COUNT, "empty", "ok"),
             [True, True, False],
             [5, 2, 2],
-            ["http_400_image_count", "non_streaming"],
+            ["provider", "http_400_image_count", "non_streaming"],
         ),
-        (("empty", _COUNT, "ok"), [True, False, False], [5, 5, 2], ["http_400_image_count"]),
+        (
+            ("empty", _COUNT, "ok"),
+            [True, False, False],
+            [5, 5, 2],
+            ["provider", "non_streaming", "http_400_image_count"],
+        ),
     ],
 )
 async def test_nonstreaming_fallback_and_adaptation_are_separate_attempts(
@@ -365,11 +369,74 @@ async def test_nonstreaming_fallback_and_adaptation_are_separate_attempts(
         if r["type"] == "extension" and r["extension"]["data"]["kind"] == "model.input_transform"
     ]
     assert [n["trigger"] for n in notes] == [*triggers, "budget"]
-    assert [n["attempt"] for n in notes] == [*range(4 - len(triggers), 4), 1]
-    for note, step in zip(notes, steps[-len(notes) :], strict=True):
+    assert [n["attempt"] for n in notes] == [1, 2, 3, 1]
+    for note, step, count in zip(notes, steps, [*counts, 2], strict=True):
         assert note["response_id"] == step["metrics"]["response_id"]
-        assert (note["images_before"], note["images_after"], note["max_images"]) == (5, 2, 2)
+        assert (note["images_before"], note["images_after"]) == (5, count)
+        assert note.get("max_images") == (2 if count == 2 else None)
     assert _REMOTE not in json.dumps(notes)
+
+
+@pytest.mark.parametrize(
+    ("failure", "streams", "triggers"),
+    [
+        ("empty", [True, False, True], ["provider", "non_streaming"]),
+        ("temporary failure", [True, True, True], ["provider", "provider"]),
+    ],
+)
+async def test_converter_image_losses_follow_the_prepared_payload_on_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    streams: list[bool],
+    triggers: list[str],
+) -> None:
+    # No count budget or router fitter can observe an image lost from assistant history.
+    llm = _llm(GenericLLM, limit=None)
+    if failure == "temporary failure":
+        llm.retry_count = 1
+        monkeypatch.setattr(llm, "_retry_wait_seconds", lambda _: 0)
+    sent = _mock(monkeypatch, llm, failure, "ok", "ok")
+    image = ImageContent(data="aW1hZ2U=", mime_type="image/png")
+    text = PromptMessageExtended(role="user", content=[TextContent(text="Describe it.")])
+    assistant = PromptMessageExtended(
+        role="assistant", content=[TextContent(text="A drawing."), image]
+    )
+    output = tmp_path / "all-converter-omitted.atif.jsonl"
+    async with trace.capture_run(output):
+        await llm.generate([assistant, text])
+        await llm.generate([text])
+
+    assert [body["stream"] for body in sent] == streams
+    assert all(_urls(body) == [] for body in sent)
+    assert sent[0]["messages"] == sent[1]["messages"] != sent[2]["messages"]
+    provider_notes = []
+    steps_by_response = {}
+    for line in output.read_text().splitlines():
+        row = json.loads(line)
+        if row["type"] == "extension":
+            data = row["extension"]["data"]
+            if data.get("kind") == "model.input_transform" and data.get("stage") == "provider":
+                provider_notes.append(data)
+        elif row["type"] == "step" and (
+            response_id := row["step"].get("metrics", {}).get("response_id")
+        ):
+            steps_by_response[response_id] = row["step"]
+    first, retry = provider_notes
+    assert (
+        first["request_id"] == retry["request_id"] and first["response_id"] != retry["response_id"]
+    )
+    for attempt, note, trigger in zip((1, 2), provider_notes, triggers, strict=True):
+        assert note["attempt"] == attempt and note["trigger"] == trigger
+        assert note["coverage"] == "partial" and note["phase"] == "prepared"
+        assert note["converter_image_losses"] == 1
+        assert note["occurrence_coverage"] == "partial"
+        assert (note["images_before"], note["images_after"], note["wire_images"]) == (0, 0, 0)
+        assert note["decisions"] == []
+        summary = steps_by_response[note["response_id"]]["extensions"]["ai.fast-agent"][
+            "input_images"
+        ]
+        assert summary["converter_image_losses"] == 1 and summary["omitted"] == 0
 
 
 @pytest.mark.parametrize("limit", [2, "auto", None])

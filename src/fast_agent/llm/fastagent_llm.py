@@ -100,7 +100,12 @@ from fast_agent.llm.text_verbosity import (
     TextVerbositySpec,
     validate_text_verbosity,
 )
-from fast_agent.llm.usage_tracking import InferenceTiming, TurnUsage, UsageAccumulator
+from fast_agent.llm.usage_tracking import (
+    InferenceTiming,
+    TurnUsage,
+    UsageAccumulator,
+    current_inference,
+)
 from fast_agent.mcp.helpers.content_helpers import get_text
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.mcp.provider_management import ProviderManagedMCPState
@@ -128,7 +133,7 @@ _RETRYABLE_CLIENT_ERROR_STATUSES = frozenset({408, 409, 429})
 # Forward reference for type annotations
 if TYPE_CHECKING:
     from fast_agent.context import Context
-    from fast_agent.llm.provider.request_images import ImageFitReport, WireImageFormat
+    from fast_agent.llm.provider.request_images import ImageFitReport, WireImageFormat, _ImageSlot
     from fast_agent.llm.resolved_model import ResolvedModelSpec
     from fast_agent.llm.usage_tracking import RequestUsage
 
@@ -1285,10 +1290,16 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                         or params.structured_schema is not None
                         or params.response_format is not None,
                     )
-            trace.note(
-                "model.request",
+            trace.model_request(
+                # Native Google requests use the merged parameter directly.
+                system_instructions=(
+                    params.system_prompt
+                    if self.provider in (Provider.GOOGLE, Provider.GOOGLE_VERTEX)
+                    else self.instruction or params.system_prompt
+                ),
                 request_id=request.request_id,
                 message_count=len(history),
+                history=history,
                 tool_count=len(tools or ()),
                 structured=structured or params.structured_schema is not None,
                 warming=warming,
@@ -1373,44 +1384,60 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
 
     def _record_image_fit(
         self,
-        report: "ImageFitReport",
+        report: "ImageFitReport | None",
         *,
         wire_format: "WireImageFormat",
         trigger: str = "budget",
         previous: "ImageFitReport | None" = None,
-        transmitted_images: int | None = None,
+        transmitted: "list[_ImageSlot] | None" = None,
+        skipped_items: int = 0,
     ) -> None:
         """Record preparation for the current attempt, not proof of provider acceptance."""
-        if not trace.enabled() or not report.images:
+        if not trace.enabled():
             return
-        request = self.usage_accumulator.current_request()
+        request = current_inference()
         if request is None or request.response_id is None:
             return
+        losses = request.converter_image_losses
+        if not (losses or (report and (report.images or report.images_after)) or previous):
+            return
 
+        from fast_agent.llm.provider.image_observations import (
+            combine_image_fits,
+            prepared_image_evidence,
+        )
+        from fast_agent.llm.provider.request_images import ImageFitReport
+
+        if report is None:
+            report = ImageFitReport()
         if previous is not None:
-            from fast_agent.llm.provider.image_observations import combine_image_fits
-
-            if previous.images - previous.omitted != report.images:
-                return  # Cannot correlate slots across this retry.
             report = combine_image_fits(previous, report)
         count_limit = {"max_images": report.max_images} if report.max_images is not None else {}
         summary = {
             **count_limit,
             "before": report.images,
-            "after": report.images - report.omitted,
+            "after": report.images_after,
             "omitted": report.omitted,
             "resized": report.resized,
             "reencoded": report.reencoded,
             "uploaded": sum(d.get("delivery") in ("url", "file") for d in report.decisions),
         }
-        if transmitted_images is not None:
+        if transmitted is not None:
             # A stateful websocket may send only the suffix of the fitted input.
-            summary["wire"] = transmitted_images
+            summary["wire"] = len(transmitted)
+        evidence = prepared_image_evidence(
+            report, transmitted=transmitted, skipped_items=skipped_items
+        )
+        if losses:
+            summary["converter_image_losses"] = losses
+            evidence.update(coverage="partial", converter_image_losses=losses)
         request.input_images = summary
         request.image_fit = report
         trace.note(
             "model.input_transform",
             stage="provider",
+            media_version=1,
+            phase="prepared",
             request_id=request.request_id,
             attempt=request.attempt,
             response_id=request.response_id,
@@ -1425,7 +1452,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             fit_bytes_before=report.request_bytes_before or None,
             fit_bytes_after=report.request_bytes_after or None,
             over_budget=report.over_budget,
-            decisions=report.decisions,
+            **evidence,
             **count_limit,
         )
 

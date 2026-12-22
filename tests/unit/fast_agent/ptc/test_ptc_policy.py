@@ -50,6 +50,16 @@ def test_explicit_false_overrides_preset_ptc_default() -> None:
 @pytest.mark.parametrize(
     ("model", "enabled"),
     [
+        ("opus", True),
+        ("sonnet", True),
+        ("anthropic-vertex.opus56", True),
+        ("anthropic-vertex.sonnet56", True),
+        ("copilot.opus56", True),
+        ("copilot.sonnet56", True),
+        ("opus56?ptc=off", False),
+        ("sonnet56?ptc=off", False),
+        ("opus55", False),
+        ("sonnet55", False),
         ("glm53flash", True),
         ("zaiglm53flash", True),
         ("zai.glm-5.3-flash", True),

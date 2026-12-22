@@ -35,6 +35,7 @@ class ArithmeticResult(BaseModel):
         "copilot.gpt-6.1-sol",
         "copilot.gpt-6-sol",
         "copilot.gpt-6-luna",
+        "copilot.opus56",
         "copilot.opus55",
         "copilot.sonnet56",
         "copilot.sonnet55",

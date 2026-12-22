@@ -26,6 +26,10 @@ class OAuthCallbackPromptRequest:
     redirect_uri: str
     abort_event: threading.Event | None
     reason: str
+    awaiting_browser: bool = False
+    """The local callback server is still listening; pasting is optional."""
+    on_shown: Callable[[], None] | None = None
+    """Handlers call this once the link is visible; the login deadline starts then."""
 
 
 LiveOAuthCallbackPromptFn = Callable[

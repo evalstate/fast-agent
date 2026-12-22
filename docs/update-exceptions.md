@@ -265,18 +265,23 @@ the remaining differences in behavior and the import measurements.
   - Tests: `tests/unit/fast_agent/ui/live/test_live_startup_imports.py` and
     `tests/unit/fast_agent/llm/test_provider_key_manager_hf.py`.
 
-- **Interactive OAuth discovery (`src/fast_agent/mcp/oauth_client.py`)**
-  - The `OAuthClientProvider` subclass preserves endpoint/parent discovery,
-    callback paste and cancellation, and fast-agent's interactive-login policy.
-    With 2.4, use `_expected_issuer`, `_discard_credentials_not_for`,
-    `_read_oauth_metadata` and `_may_refresh` alongside the existing private
-    token exchange hooks. A stored refresh token must not go to an unverified
-    issuer or a different client, including after restart.
-  - Check on upgrade: migrate the deprecated provider to `mcp.client.oauth`
-    when the flow can preserve these UI and discovery contracts. Test issuer
-    changes, metadata fallback, credential persistence, scope step-up and
-    confidential-client refresh retries without a duplicate `client_id`.
-  - Tests: `tests/unit/fast_agent/mcp/test_oauth_provider_urls.py`.
+- **Interactive OAuth (`src/fast_agent/mcp/oauth_client.py`)**
+  - Uses only the public `mcp.client.oauth` API. `_EndpointOAuthSteps` overrides
+    `OAuthSteps.discover` to accept Protected Resource Metadata published at, or
+    naming, a parent of the endpoint, and `OAuthSteps.get_client` to reject an
+    unusable registration before login. `KeyringOAuthStore` keeps the SDK's
+    `StoredTokens` JSON under the existing `oauth:tokens:<resource>` key.
+  - `ServerSettings` keeps the fixed `redirect_path` that published client metadata
+    documents list, and accepts servers that do not advertise PKCE support.
+  - `FastAgentOAuth` imports credentials that versions using the deprecated
+    `OAuthClientProvider` saved. A refresh token is kept only if its issuer and
+    client were recorded and still match.
+  - Check on upgrade: remove the `discover` override if the SDK accepts parent
+    resources. Verify that `StoredTokens` still has a top-level `context`, and that
+    older stored values still load. The credential import can be removed once
+    upgrades from 0.11.2 and earlier no longer matter.
+  - Tests: `tests/unit/fast_agent/mcp/test_oauth_provider_urls.py` and
+    `tests/integration/mcp_2026/test_oauth_login.py`.
 
 - **Intermediate stale markers (`src/fast_agent/mcp/client_connection.py`)**
   - The SDK's `Client.call_tool()` returns only the final result. The fast-agent

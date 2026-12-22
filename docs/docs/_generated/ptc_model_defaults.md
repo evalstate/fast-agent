@@ -2,6 +2,8 @@
 
 PTC defaults to **on** for these catalog model IDs, including aliases that resolve to them:
 
+- `claude-opus-5-6`
+- `claude-sonnet-5-6`
 - `deepseek-ai/deepseek-v4-flash-0731`
 - `deepseek-ai/deepseek-v4.1-flash`
 - `deepseek-ai/deepseek-v4.1-flash-1017`
@@ -34,6 +36,8 @@ PTC defaults to **on** for these catalog model IDs, including aliases that resol
 
 Provider-specific defaults override the list above:
 
+- `copilot.claude-opus-5.6`: **on**
+- `copilot.claude-sonnet-5.6`: **on**
 - `openai.gpt-6.3-astra`: **off**
 
 Other models default to **off**. Model defaults apply only in supported local POSIX environments; unsupported environments fall back to direct tools.
