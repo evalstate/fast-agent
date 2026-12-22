@@ -73,6 +73,8 @@ def _walk(record: _Object, visit: Callable[[_Object], _Object], *, writing: bool
         return _object(_object(value, "step", step), "action", action)
 
     def receipt(data: _Object) -> _Object:
+        if data.get("kind") == "tool_media":
+            return _staged_media(data, visit, writing=writing)
         if data.get("kind") != "action.received":
             return data
         output = data.get("output", [])
@@ -101,6 +103,51 @@ def _walk(record: _Object, visit: Callable[[_Object], _Object], *, writing: bool
             return _object(record, "extension", extension)
         case _:
             return record
+
+
+def _staged_media(data: _Object, visit: Callable[[_Object], _Object], *, writing: bool) -> _Object:
+    # Only the prepared source owns bytes, never its transform history.
+    def attachment(item: _Object) -> _Object:
+        source = item.get("source")
+        retention = item.get("retention")
+        if retention not in ("blob", "inline") and not (
+            isinstance(source, dict) and "uri" in source
+        ):
+            return item  # Historical observations and remote links have no payload.
+        _check_version(data.get("version"))
+        _check_version(data.get("media_version"))
+        if (
+            not isinstance(source, dict)
+            or source.keys() - {"filename"} != {"media_type", "digest", "size_bytes", "uri"}
+            or ("filename" in source and not isinstance(source["filename"], str))
+            or not isinstance(uri := source.get("uri"), str)
+            or item.get("origin") != "attach_media"
+            or "type" in item
+            or "extensions" in item
+            or not all(type(item.get(k)) is int and item[k] >= 0 for k in ("index", "ordinal"))
+            or not all(
+                isinstance(item.get(k), str) and item[k].strip()
+                for k in ("action_id", "occurrence_id")
+            )
+            or item.get("source_kind") != "inline"
+            or item.get("mime_type") != source.get("media_type")
+            or item.get("sha256") != _hex_digest(source.get("digest"))
+            or _size(item.get("size_bytes")) != _size(source.get("size_bytes"))
+        ):
+            raise ValueError("Invalid staged ATIF media reference")
+        inline = uri[:5].lower() == "data:"
+        if (inline and not writing) or retention != ("inline" if inline else "blob"):
+            raise ValueError("Invalid staged ATIF media retention")
+        # Reuse native source validation and budgets without adding native
+        # part extensions to the flat tool_media observation.
+        updated = visit({"source": source})
+        if not inline:
+            return item
+        return {**item, "source": updated["source"], "retention": "blob"}
+
+    if not isinstance(data.get("media", []), list):
+        raise ValueError("ATIF staged media must be an array")
+    return _array(data, "media", attachment)
 
 
 def _provenance(owner: _Object) -> _Object:

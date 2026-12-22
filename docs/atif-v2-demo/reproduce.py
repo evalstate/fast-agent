@@ -49,6 +49,14 @@ CASES = {
     "11-tool-failures/returned-default": f"{UNIT}/test_actions.py::test_ptc_failure_reconciles_with_v1_without_replaying_the_tool[default]",
     "11-tool-failures/returned-excluded": f"{UNIT}/test_actions.py::test_ptc_failure_reconciles_with_v1_without_replaying_the_tool[excluded]",
     "11-tool-failures/exception": f"{UNIT}/test_actions.py::test_raised_dispatch_is_not_the_error_result_synthesized_by_mcp",
+    "12-attachments/png-resave": f"{UNIT}/test_media_attachment.py::test_attachment_trace_describes_prepared_image[png-resave]",
+    "12-attachments/bmp-to-png": f"{UNIT}/test_media_attachment.py::test_attachment_trace_describes_prepared_image[bmp-to-png]",
+    "12-attachments/document": f"{UNIT}/test_media_attachment.py::test_binary_attachment_retains_prepared_document_only",
+    "12-attachments/parallel": f"{UNIT}/test_media_attachment.py::test_parallel_equal_bytes_are_distinct_staged_occurrences",
+    "12-attachments/nested": f"{UNIT}/test_media_attachment.py::test_nested_attachments_reference_nested_action_receipts[False]",
+    "12-attachments/excluded": f"{UNIT}/test_media_attachment.py::test_nested_attachments_reference_nested_action_receipts[True]",
+    "12-attachments/unchanged": f"{UNIT}/test_provider_image_fit.py::test_attachment_blob_precedes_request_fitting[unchanged]",
+    "12-attachments/resized": f"{UNIT}/test_provider_image_fit.py::test_attachment_blob_precedes_request_fitting[resized]",
 }
 
 
@@ -142,6 +150,29 @@ def collect(work: Path, destination: Path) -> None:
         staged.rename(destination)
 
 
+def write_attachment_previews(root: Path) -> None:
+    """Make browsable copies for the synthetic fixtures, outside the evidence tree."""
+    previews = root / "previews"
+    previews.mkdir()
+    for case in (root / "12-attachments").iterdir():
+        (trace,) = case.glob("*.atif.jsonl")
+        uris = verify_media(trace)
+        if not uris:  # Excluded tool error.
+            continue
+        (uri,) = uris  # Each fixture retains at most one distinct blob.
+        source = case / uri
+        # Use fixture names and the actual format, never a recorded filename.
+        with source.open("rb") as stream:
+            signature = stream.read(8)
+        if signature == b"\x89PNG\r\n\x1a\n":
+            suffix = ".png"
+        elif signature.startswith(b"%PDF-"):
+            suffix = ".pdf"
+        else:
+            raise ValueError("Unexpected attachment fixture format")
+        shutil.copyfile(source, previews / (case.name + suffix))
+
+
 def write_checksums(root: Path) -> None:
     with (root / "SHA256SUMS").open("x", encoding="utf-8", newline="\n") as sums:
         for path in sorted(root.rglob("*")):
@@ -190,6 +221,7 @@ def main() -> None:
             collect(outputs.paths[node], bundle / name)
         paged_read(work / "cli")
         collect(work / "cli", bundle / "01-tool-truncation/cli")
+        write_attachment_previews(bundle)
         write_checksums(bundle)
         bundle.rename(destination)
 

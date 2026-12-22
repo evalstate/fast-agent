@@ -358,11 +358,13 @@ def build_attach_media_from_bytes(
         )
 
     if trace_staging:
-        _record_staged_bytes(block, data, prepared, declared_mime)
+        _record_staged_bytes(block, data, prepared, declared_mime, raw_source)
     if native_origin is not None and (staging := current_staging()) is not None:
         facts = _preparation_facts(data, prepared, declared_mime)
         if native_origin == "clipboard":
             facts["first_observed"] = "clipboard_png"
+        elif filename := _attachment_filename(raw_source):
+            facts["filename"] = filename
         staging.register_native(block, {"origin": native_origin, **facts})
     return AttachMediaResult(
         block=block,
@@ -384,8 +386,22 @@ def _record_staged_link(block: ResourceLink) -> None:
         staging.record(block, action_id, observation)
 
 
+def _attachment_filename(source: str) -> str | None:
+    """Record the input basename, not a display label, URL or clipboard temp path."""
+    parsed = urlparse(source)
+    if parsed.scheme and parsed.scheme != "file":
+        return None
+    path = unquote(parsed.path) if parsed.scheme else source
+    name = path.replace("\\", "/").rsplit("/", 1)[-1]
+    return name if name not in {"", ".", ".."} else None
+
+
 def _record_staged_bytes(
-    block: ContentBlock, original: bytes, prepared: _PreparedMedia, declared_mime: str | None
+    block: ContentBlock,
+    original: bytes,
+    prepared: _PreparedMedia,
+    declared_mime: str | None,
+    raw_source: str,
 ) -> None:
     action_id = trace.current_action_id()
     if action_id is None or (staging := current_staging()) is None:
@@ -395,11 +411,14 @@ def _record_staged_bytes(
     observation: dict[str, object] = {"source_kind": "inline"}
     source = describe_media_bytes(prepared.mime_type, prepared.data)
     if source is not None:
+        # Keep input metadata off the shared transform descriptor.
+        name = _attachment_filename(raw_source)
         observation.update(
-            source=source,
+            source={**source, "filename": name} if name else source,
             mime_type=source["media_type"],
             size_bytes=source["size_bytes"],
             sha256=source["digest"].removeprefix("urn:sha256:"),
+            # Keep the sidecar byte-free until the batch passes error exclusion.
             retention="digest_only",
         )
 

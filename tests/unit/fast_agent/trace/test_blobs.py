@@ -151,6 +151,69 @@ def test_only_known_media_owners_are_visited(tmp_path: Path) -> None:
             store.verify(record)
 
 
+def test_staged_media_only_owns_the_prepared_blob(tmp_path: Path) -> None:
+    store = MediaStore(tmp_path)
+    raw = b"prepared pdf"
+    source = _reference(raw)
+    item = {
+        "source_kind": "inline",
+        "origin": "attach_media",
+        "index": 0,
+        "action_id": "a1",
+        "ordinal": 0,
+        "occurrence_id": "m1",
+        "mime_type": _MIME,
+        "size_bytes": len(raw),
+        "sha256": sha256(raw).hexdigest(),
+        "source": {**source, **_inline(raw)["source"]},
+        "retention": "inline",
+        "transforms": [{"before": {"source": _reference(b"not retained")}}],
+    }
+
+    def record(**changes: object) -> dict[str, Any]:
+        return _receipt(
+            [], kind="tool_media", version=1, media_version=1, media=[{**item, **changes}]
+        )
+
+    written = store.externalize(record())
+    (entry,) = written["extension"]["data"]["media"]
+    assert entry == {**item, "source": source, "retention": "blob"}
+    store.verify(written)
+    assert store.verified_blob_uris() == (source["uri"],)
+    assert store.externalize(written) is written
+    for changes in (
+        {"sha256": "0" * 64},
+        {"size_bytes": 100},
+        {"mime_type": "image/png"},
+        {"source_kind": "url"},
+        {"origin": "other"},
+        {"action_id": ""},
+        {"ordinal": False},
+        {"occurrence_id": None},
+        {"source": {**source, "url": "ignored"}},
+        {"source": {**source, "filename": 1}},
+        {"retention": "digest_only"},
+        {"source": {**source, "uri": "../untrusted"}},
+    ):
+        with pytest.raises(ValueError):
+            store.verify(record(**{**entry, **changes}))
+    for key in ("media_version", "version"):
+        bad = deepcopy(written)
+        del bad["extension"]["data"][key]
+        with pytest.raises(ValueError):
+            store.verify(bad)
+    with pytest.raises(ValueError):
+        store.verify(record())  # transient inline content is never a valid staged recording
+    blob = tmp_path / source["uri"]
+    assert blob.read_bytes() == raw
+    blob.write_bytes(b"x" * len(raw))
+    with pytest.raises(ValueError):
+        MediaStore(tmp_path).verify(written)
+    blob.unlink()
+    with pytest.raises((FileNotFoundError, ValueError)):
+        MediaStore(tmp_path).verify(written)
+
+
 def test_text_and_digest_only_do_not_create_a_blob_tree(tmp_path: Path) -> None:
     store = MediaStore(tmp_path)
     for part in (

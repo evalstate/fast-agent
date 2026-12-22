@@ -1,10 +1,11 @@
-"""Attachment preparation keeps private bytes out of staged-media trace records."""
+"""Retain prepared attachments, not extra copies of pre-conversion originals."""
 
 from __future__ import annotations
 
 import base64
 import hashlib
 import json
+import shutil
 from functools import partial
 from io import BytesIO
 from typing import TYPE_CHECKING, Any
@@ -43,6 +44,7 @@ from fast_agent.tools.image_gen import (
 )
 from fast_agent.tools.local_filesystem_runtime import LocalFilesystemRuntime
 from fast_agent.tools.local_shell_executor import LocalEnvironment
+from fast_agent.trace.blobs import MediaStore
 from fast_agent.trace.writer import journal_path
 from fast_agent.types import LlmStopReason
 from fast_agent.ui.prompt import clipboard_image
@@ -72,7 +74,7 @@ class _ImagePassthrough(PassthroughLLM):
             provider=Provider.GENERIC,
             context_window=None,
             max_output_tokens=None,
-            tokenizes=["text/plain", "image/png"],
+            tokenizes=["text/plain", "image/png", "application/pdf"],
             json_mode=None,
             reasoning=None,
             fallback_to_model_database=False,
@@ -81,12 +83,12 @@ class _ImagePassthrough(PassthroughLLM):
 
 @pytest.mark.parametrize("source_format", ["PNG", "BMP"], ids=["png-resave", "bmp-to-png"])
 async def test_attachment_trace_describes_prepared_image(
-    tmp_path: Path, source_format: str
+    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, source_format: str
 ) -> None:
     metadata_canary = "PRIVATE_PNG_COMMENT"
     source_dir = tmp_path / "private-source-dir"
     source_dir.mkdir()
-    source = source_dir / f"picture.{source_format.lower()}"
+    source = source_dir / f"picture #1.{source_format.lower()}"
     pixels = Image.new("RGB", (9, 5), (23, 40, 59))
     metadata = PngInfo()
     metadata.add_text("Comment", metadata_canary)
@@ -97,7 +99,7 @@ async def test_attachment_trace_describes_prepared_image(
         assert metadata_canary.encode() in original
 
     output = tmp_path / "attachment.atif.jsonl"
-    async with McpAgent(AgentConfig("media")) as agent:
+    async with McpAgent(AgentConfig("media", instruction="Attach files.")) as agent:
         await agent.attach_llm(lambda agent, **kwargs: _ImagePassthrough(name=agent.name, **kwargs))
         agent.set_filesystem_runtime(
             LocalFilesystemRuntime(
@@ -163,12 +165,17 @@ async def test_attachment_trace_describes_prepared_image(
         assert media["action_id"] == action["action_id"]
         assert media["ordinal"] == 0
         assert media["occurrence_id"] not in continuation.model_dump_json()
-        assert media["retention"] == "digest_only"
-        assert media["source"] == _source("image/png", prepared)
+        assert media["retention"] == "blob"
+        uri = f"blobs/sha256/{digest[:2]}/{digest}"
+        assert media["source"] == {
+            **_source("image/png", prepared),
+            "uri": uri,
+            "filename": source.name,
+        }
         (transform,) = media["transforms"]
         assert transform["stage"] == "attach_media"
         assert transform["after"] == {
-            "source": media["source"],
+            "source": _source("image/png", prepared),
             "width": 9,
             "height": 5,
         }
@@ -190,6 +197,22 @@ async def test_attachment_trace_describes_prepared_image(
         assert sum(step["source"] == "user" for step in steps) == 1
         assert action["output"] == [{"type": "text", "text": text.text}]
 
+    # A reviewer has just the relocated v2 evidence, not the original
+    # file, v1 history, provider request or private event journal.
+    source.unlink()
+    moved = tmp_path_factory.mktemp("review")
+    shutil.copytree(tmp_path / "blobs", moved / "blobs")
+    trace_path = shutil.copyfile(output, moved / output.name)
+    store = MediaStore(moved)
+    for row in atif.iter_raw_records(trace_path):
+        store.verify(row)
+    (stored_uri,) = store.verified_blob_uris()
+    assert (moved / stored_uri).read_bytes() == prepared
+    assert [p for p in moved.rglob("*") if p.is_file() and p != trace_path] == [moved / stored_uri]
+    with Image.open(moved / stored_uri) as restored:
+        assert restored.tobytes() == pixels.tobytes()
+        assert "Comment" not in restored.info
+
 
 def _source(mime: str, raw: bytes) -> dict[str, Any]:
     return {
@@ -207,10 +230,35 @@ def _tool_media(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
+async def test_binary_attachment_retains_prepared_document_only(tmp_path: Path) -> None:
+    report = tmp_path / "report.pdf"
+    Image.new("RGB", (64, 48), "teal").save(report, creationDate=None, modDate=None)
+    raw = report.read_bytes()
+    output = tmp_path / "document.atif.jsonl"
+    async with McpAgent(AgentConfig("media", instruction="Attach files.")) as agent:
+        await agent.attach_llm(lambda agent, **kwargs: _ImagePassthrough(name=agent.name, **kwargs))
+        agent.set_filesystem_runtime(
+            LocalFilesystemRuntime(
+                agent.logger, working_directory=tmp_path, model_info=agent.llm.model_info
+            )
+        )
+        async with trace.capture_run(output):
+            await agent.generate('***CALL_TOOL attach_media {"source": "report.pdf"}')
+
+    for document, rows, _, _ in _captured_receipts(output):
+        (observation,) = _tool_media(rows)
+        (item,) = observation["media"]
+        assert item["retention"] == "blob"
+        assert item["mime_type"] == "application/pdf"
+        assert item["source"]["filename"] == "report.pdf"
+        assert (tmp_path / item["source"]["uri"]).read_bytes() == raw
+        assert base64.b64encode(raw).decode() not in document
+
+
 async def test_parallel_equal_bytes_are_distinct_staged_occurrences(tmp_path: Path) -> None:
-    path = tmp_path / "picture.png"
-    Image.new("RGB", (4, 3), "red").save(path)
     names = ("first.png", "second.png")
+    for name in names:
+        Image.new("RGB", (4, 3), "red").save(tmp_path / name)
 
     class ParallelAttachments(_ImagePassthrough):
         async def _apply_prompt_provider_specific(
@@ -231,7 +279,7 @@ async def test_parallel_equal_bytes_are_distinct_staged_occurrences(tmp_path: Pa
                 tool_calls={
                     name: CallToolRequest(
                         params=CallToolRequestParams(
-                            name="attach_media", arguments={"source": path.name, "name": name}
+                            name="attach_media", arguments={"source": name}
                         )
                     )
                     for name in names
@@ -239,7 +287,7 @@ async def test_parallel_equal_bytes_are_distinct_staged_occurrences(tmp_path: Pa
             )
 
     output = tmp_path / "parallel.atif.jsonl"
-    async with McpAgent(AgentConfig("media")) as agent:
+    async with McpAgent(AgentConfig("media", instruction="Attach files.")) as agent:
         await agent.attach_llm(
             lambda agent, **kwargs: ParallelAttachments(name=agent.name, **kwargs)
         )
@@ -262,7 +310,12 @@ async def test_parallel_equal_bytes_are_distinct_staged_occurrences(tmp_path: Pa
         (observation,) = _tool_media(rows)
         assert observation["count"] == 2
         first, second = observation["media"]
-        assert first["source"] == second["source"]
+        assert first["source"]["uri"] == second["source"]["uri"]
+        assert {first["source"]["filename"], second["source"]["filename"]} == set(names)
+        assert first["retention"] == second["retention"] == "blob"
+        (blob,) = (tmp_path / "blobs" / "sha256").glob("*/*")
+        assert blob == tmp_path / first["source"]["uri"]
+        assert hashlib.sha256(blob.read_bytes()).hexdigest() == first["sha256"]
         assert first["occurrence_id"] != second["occurrence_id"]
         assert first["action_id"] != second["action_id"]
 
@@ -270,13 +323,17 @@ async def test_parallel_equal_bytes_are_distinct_staged_occurrences(tmp_path: Pa
             block = continuation.content[media["index"]]
             assert isinstance(block, ImageContent) and block.meta
             name = block.meta[IMAGE_DISPLAY_META]["label"]
+            assert media["source"]["filename"] == name
             (action,) = [action for action in actions if name in action["output"][0]["text"]]
             assert media["action_id"] == action["action_id"]
             assert media["ordinal"] == 0
             assert "transforms" not in media
 
 
-async def test_nested_attachments_reference_nested_action_receipts(tmp_path: Path) -> None:
+@pytest.mark.parametrize("exclude_error", [False, True])
+async def test_nested_attachments_reference_nested_action_receipts(
+    tmp_path: Path, exclude_error: bool
+) -> None:
     image = tmp_path / "picture.png"
     Image.new("RGB", (4, 3), "red").save(image)
     environment = LocalEnvironment(logger=get_logger(__name__), working_directory=tmp_path)
@@ -287,7 +344,7 @@ async def test_nested_attachments_reference_nested_action_receipts(tmp_path: Pat
     output = tmp_path / "nested.atif.jsonl"
     try:
         async with McpAgent(
-            AgentConfig(name="media", servers=[], shell=True),
+            AgentConfig(name="media", instruction="Attach files.", servers=[], shell=True),
             shell_environment=environment,
             context=Context(config=settings, server_registry=ServerRegistry(settings)),
         ) as agent:
@@ -301,17 +358,30 @@ async def test_nested_attachments_reference_nested_action_receipts(tmp_path: Pat
                     "'done'"
                 )
             }
-            async with trace.capture_run(output):
+            if exclude_error:
+                args["code"] += "\nraise RuntimeError('excluded')"
+            async with trace.capture_run(output, exclude_tool_errors=exclude_error):
                 await agent.generate(f"***CALL_TOOL {PTC_TOOL_NAME} {json.dumps(args)}")
     finally:
         await environment.close()
 
     for _, rows, _, actions in _captured_receipts(output):
-        (outer,) = actions
         (observation,) = _tool_media(rows)
+        if exclude_error:
+            assert observation["reason"] == "excluded_tool_error"
+            assert observation["media"] == []
+            assert hashlib.sha256(image.read_bytes()).hexdigest() not in json.dumps(rows)
+            assert not (tmp_path / "blobs").exists()
+            continue
+        (outer,) = actions
         assert observation["count"] == 2
         first, second = observation["media"]
         assert first["source"] == second["source"]
+        assert first["source"]["filename"] == image.name  # Not the nested display label.
+        assert first["retention"] == second["retention"] == "blob"
+        (blob,) = (tmp_path / "blobs" / "sha256").glob("*/*")
+        assert blob == tmp_path / first["source"]["uri"]
+        assert hashlib.sha256(blob.read_bytes()).hexdigest() == first["sha256"]
         assert first["occurrence_id"] != second["occurrence_id"]
         assert first["action_id"] != second["action_id"]
         nested_receipts = {
@@ -553,6 +623,9 @@ async def test_file_mention_and_clipboard_png_bind_provenance_at_user_ingress(
 
         mention_provenance = mention["extensions"]["ai.fast-agent"]
         assert mention_provenance["origin"] == "file_mention"
+        assert mention["source"]["filename"] == "original.bmp"
+        assert mention["source"]["media_type"] == "image/png"
+        assert "filename" not in mention_provenance
         (transform,) = mention_provenance["transforms"]
         assert transform["operation"] == "transcode"
         assert transform["before"] == {
@@ -570,6 +643,7 @@ async def test_file_mention_and_clipboard_png_bind_provenance_at_user_ingress(
 
         clipboard_provenance = clipboard["extensions"]["ai.fast-agent"]
         assert clipboard_provenance["origin"] == "clipboard"
+        assert "filename" not in clipboard["source"]
         assert clipboard_provenance["first_observed"] == "clipboard_png"
         assert clipboard_provenance["occurrence_id"] != mention_provenance["occurrence_id"]
         assert "transforms" not in clipboard_provenance

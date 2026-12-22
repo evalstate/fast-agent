@@ -69,6 +69,14 @@ checks each referenced file before publication. The limits are 64 MiB per
 blob and 256 MiB of distinct blobs per recording. Missing, changed or
 oversized dependencies fail publication rather than silently dropping media.
 
+**Filenames.** File mentions and binary `attach_media` calls keep the input
+basename in `source.filename`, not the directory or a tool display label.
+It is optional metadata, not a path. Two files with different names can
+share a blob. Use `source.media_type` for the retained format: for example,
+an input named `picture.bmp` may be stored as `image/png`. Clipboard
+captures do not record the temporary filename. Review filenames along
+with the rest of the trace before sharing.
+
 **System prompts.** Starting in fast-agent 0.11.3, both files include the
 resolved system prompt from each trajectory's first model request in
 [`trajectory.agent.system_instructions`](https://github.com/harbor-framework/atif/blob/main/spec/v2.0/SPEC.md#agent-metadata).
@@ -79,19 +87,21 @@ sharing either file.
 
 ## Example recordings
 
-The [ATIF examples bucket](https://huggingface.co/buckets/evalstate/atif-v2-demo) is a historical snapshot
-of unmodified **fast-agent 0.11.0** output from offline tests. The inputs and
-provider responses are synthetic. The bucket README has the commands for
-that snapshot.
+The [ATIF examples bucket](https://huggingface.co/buckets/evalstate/atif-v2-demo) contains offline
+recordings with synthetic inputs and provider responses. Groups 1–9 at
+the root are the historical **0.11.0** collection. The separate
+[0.11.3 development examples](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/dev-0.11.3)
+show how to recover prepared attachments and compare them with a mock
+provider request. [Browse the retained examples](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/dev-0.11.3/previews)
+as PNGs and a PDF without renaming any blobs.
 
-To generate the newer examples from a **0.11.3 development checkout**, see
-the [local demo guide](https://github.com/evalstate/fast-agent/tree/dev/0.11.3/docs/atif-v2-demo).
-It adds direct-capture provenance, resolved instructions, failure-policy
-comparisons and externalized media. Those recordings are generated locally,
-not hosted in the historical bucket.
+To generate the full development collection, including direct-capture
+provenance, resolved instructions and failure-policy comparisons, see the
+[demo guide](https://github.com/evalstate/fast-agent/tree/dev/0.11.3/docs/atif-v2-demo).
 
 | Example | Compare |
 | --- | --- |
+| [Retained attachments](https://huggingface.co/buckets/evalstate/atif-v2-demo/resolve/dev-0.11.3/README.md) | An unchanged PNG, a resized request, format conversion, a PDF, duplicate and nested calls and an excluded error. |
 | [File paging](https://huggingface.co/buckets/evalstate/atif-v2-demo#1-tool-output-limits-and-file-paging) | The original tool result in v2 and the page saved in v1.8 from the same run. |
 | [Image fitting](https://huggingface.co/buckets/evalstate/atif-v2-demo#2-images-in-a-provider-request) | Staged attachments, capability filtering and the images prepared for each request. |
 | [Streaming retries](https://huggingface.co/buckets/evalstate/atif-v2-demo#3-streaming-failures-and-usage) | A failed attempt with reported usage and one with unknown usage. |
@@ -102,6 +112,7 @@ not hosted in the historical bucket.
 
 ```bash
 hf buckets sync hf://buckets/evalstate/atif-v2-demo ./atif-v2-demo
+(cd atif-v2-demo/dev-0.11.3 && sha256sum -c SHA256SUMS)
 ```
 
 ## Inspect a trajectory
@@ -383,9 +394,23 @@ the error code alone cannot reconstruct it.
 
 `action.output` records the tool result. The input to a later model call can
 differ. For example, `tool_media` records that fast-agent staged an image,
-not that the provider received it. `attach_media` staging records a digest
-and any observed preparation changes, not a second user message or a copy
-of the file. `media.generated` distinguishes the saved original, a returned
+not that the provider received it. The tool receipt stays text; staging
+does not add a second human turn.
+
+For binary `attach_media` inputs, including Code Mode, the recorder saves
+the **prepared attachment** in the sibling blob tree. In the `ai.fast-agent`
+extension with `kind: tool_media`, look for `media[].retention: blob`.
+Resolve that item's `source.uri` relative to the JSONL file and verify
+`source.digest` and `source.size_bytes`. Match `occurrence_id` to provider
+decisions. The attachment may differ from the original file or a resized
+provider input; their transform descriptors do not archive extra copies.
+Treat the prepared bytes as sensitive even if no request was sent.
+
+Remote links and older `digest_only` observations do not carry a file.
+When tool error output is excluded, a batch containing an error withholds
+the staged media rather than saving bytes from a potentially excluded result.
+
+`media.generated` distinguishes the saved original, a returned
 preview and a display-only preview. Only an actual media result is retained
 as tool output. Descriptors alone cannot recover the original.
 
@@ -395,7 +420,8 @@ The `model.input_transform` extension identifies changes at these stages:
 | --- | --- |
 | `tool_result` | Text preview or file page, with byte counts. |
 | `capability` | Content removed because the model does not accept that input type. |
-| `converter` | Observed omissions and placeholders, including unsupported audio and documents. Positions are local to conversion, not the final request. |\n| `provider` | Image fitting on instrumented routes. Match `response_id` to `step.metrics.response_id`. A retry after an image-count rejection (`http_400_image_count`) or oversized body (`http_413`) has the same `request_id` but a new `response_id`. |
+| `converter` | Observed omissions and placeholders, including unsupported audio and documents. Positions are local to conversion, not the final request. |
+| `provider` | Image fitting on instrumented routes. Match `response_id` to `step.metrics.response_id`. A retry after an image-count rejection (`http_400_image_count`) or oversized body (`http_413`) has the same `request_id` but a new `response_id`. |
 
 For `stage: tool_result`, match `call_id` to the action's
 `extensions["ai.fast-agent"].provider_call_id` within that batch.

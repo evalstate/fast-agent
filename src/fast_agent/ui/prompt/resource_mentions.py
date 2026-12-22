@@ -415,7 +415,7 @@ def _resolve_local_content_block(path_text: str) -> ContentBlock:
     else:
         content = MCPFile(path=path)["content"]
         if not isinstance(content, TextContent) and (staging := current_staging()) is not None:
-            staging.register_native(content, {"origin": "file_mention"})
+            staging.register_native(content, {"origin": "file_mention", "filename": path.name})
     meta = dict(getattr(content, "meta", None) or {})
     meta["fast_agent_source_uri"] = path.as_uri()
     content.meta = meta

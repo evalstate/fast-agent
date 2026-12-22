@@ -67,6 +67,8 @@ class MediaBindings:
             details = part["extensions"]["ai.fast-agent"]
             if facts := self.staging.native(block):
                 details.update(facts)
+                if filename := details.pop("filename", None):
+                    part["source"]["filename"] = filename
                 facts.pop("occurrence_id", None)
             link = (details["occurrence_id"], part["source"]["digest"].removeprefix("urn:sha256:"))
             self.staging.remember(block, link)

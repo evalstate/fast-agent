@@ -45,10 +45,11 @@ from fast_agent.types import LlmStopReason
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-    from mcp_types import CallToolResult
+    from mcp_types import CallToolResult, ContentBlock
 
     from fast_agent.llm.usage_tracking import InferenceTiming, TurnUsage
     from fast_agent.trace.occurrences import MediaBindings
+    from fast_agent.trace.staging import StagedMedia
     from fast_agent.types import PromptMessageExtended
 
 
@@ -74,6 +75,33 @@ _MIME_TYPE = re.compile(
     r"/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}",
     re.IGNORECASE | re.ASCII,
 )
+
+
+def staged_media(block: ContentBlock, staging: StagedMedia) -> dict[str, object] | None:
+    """Offer only registered, prepared attachments to the journal's blob store.
+
+    Called after the batch exclusion check. Never read the original URI or
+    mutate the sidecar: transform descriptors may share its source object.
+    """
+    observation = staging.lookup(block)
+    if observation is None:
+        return media_observation(block)
+    source = observation.get("source")
+    if not isinstance(source, dict):
+        return observation
+    if isinstance(block, ImageContent):
+        encoded = block.data
+    elif isinstance(block, EmbeddedResource) and not isinstance(
+        block.resource, TextResourceContents
+    ):
+        encoded = block.resource.blob
+    else:
+        return observation
+    return {
+        **observation,
+        "retention": "inline",
+        "source": {**source, "uri": base64_data_url(source["media_type"], encoded)},
+    }
 
 
 def media_observation(block: object) -> dict[str, object] | None:

@@ -1,19 +1,29 @@
 # fast-agent ATIF trace examples
 
 [Recording reference](https://fast-agent.ai/guides/atif/) ·
-[Historical 0.11.0 bucket](https://huggingface.co/buckets/evalstate/atif-v2-demo)
+[Attachment examples](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/dev-0.11.3) ·
+[Historical 0.11.0 collection](https://huggingface.co/buckets/evalstate/atif-v2-demo)
 
-This guide describes a **local collection generated from fast-agent 0.11.3
-development source**. It is not a release or an update of the online bucket.
+This guide describes **fast-agent 0.11.3 development source**, not a
+release. Generate the full collection locally, or download just
+[group 12](#12-retained-attachments) with its own checksums:
+
+```bash
+hf buckets sync hf://buckets/evalstate/atif-v2-demo/dev-0.11.3 ./atif-attachments
+cd atif-attachments
+sha256sum -c SHA256SUMS
+```
+
 The recordings are unmodified output: synthetic inputs, local processes,
 mock provider transports and simulated usage. Model names, token counts,
 costs and timings are test data, not benchmark results.
 
-The online bucket is the historical **0.11.0** collection from
+Groups 1–9 at the bucket root are the separate historical **0.11.0**
+collection from
 [commit `a1d273db7`](https://github.com/evalstate/fast-agent/tree/a1d273db73bb8e26801c8c9979269d5d0d17b56e).
-Use its own [README](https://huggingface.co/buckets/evalstate/atif-v2-demo)
+Use the root [README](https://huggingface.co/buckets/evalstate/atif-v2-demo)
 and [reproduction script](https://huggingface.co/buckets/evalstate/atif-v2-demo/resolve/reproduce.py)
-with that snapshot. The paths and commands below are for the new local collection.
+only with that snapshot. The paths below refer to the development examples.
 
 | Directory | What to inspect |
 | --- | --- |
@@ -28,6 +38,7 @@ with that snapshot. The paths and commands below are for the new local collectio
 | [09-mcp-events](#9-mcp-events-tasks-and-sampling) | Queueing, delivery, task resumption and sampling |
 | [10-capture-metadata](#10-direct-capture-and-first-request-instructions) | Producer declaration and resolved system instructions |
 | [11-tool-failures](#11-rejected-calls-returned-errors-and-exceptions) | Rejection, returned errors, executor exceptions and output policy |
+| [12-attachments](#12-retained-attachments) | Recoverable PNG and PDF attachments, request fitting, shared blobs and exclusion |
 
 ## Generate and inspect locally
 
@@ -55,9 +66,9 @@ paired Code Mode failure exports in group 11.
 The generator runs the listed fixtures with an empty home and an allowlisted
 environment, copies the trace bytes as written, and includes only blobs
 referenced in those files. It validates their relative paths, byte lengths
-and SHA-256 digests. `SHA256SUMS` lists all copied traces and blobs. The current
-fixtures yield 33 journals, 32 consolidated files, five v1.8 exports and
-eight blobs. Check behavior rather than expecting byte-identical reruns:
+and SHA-256 digests. `SHA256SUMS` covers the traces, blobs and seven
+byte-for-byte copies in `previews/`. The current fixtures yield 41
+journals, 40 consolidated files, five v1.8 exports and 15 blobs. Check behavior rather than expecting byte-identical reruns:
 IDs, timestamps and measured durations can change.
 
 The comparisons describe fast-agent's exporter. Other v1.8 writers can
@@ -211,8 +222,12 @@ differently: include the handle in the script's final expression to select
 that image. Printing the handle only prints its identifier.
 
 **ATIF v2.** `tool_media` lists staged items in order. For the inline items, compare
-the byte counts and SHA-256 digests. These are digest-only descriptors:
-the staging example does not create downloadable blobs. `call_ids` identifies the batch;
+the byte counts and SHA-256 digests. This fixture injects synthetic blocks
+without calling the attachment tool, so its descriptors are digest-only.
+A [captured binary `attach_media` call](#12-retained-attachments) instead retains the prepared bytes at
+`media[].source.uri` with `retention: blob`. Repeated attachments can share
+one file. A transform descriptor alone does not retain another copy.
+`call_ids` identifies the batch;
 it does not assign each image to an individual tool. fast-agent passes the
 attachments on a continuation message without counting another human
 prompt. If the selected model cannot accept images, look for
@@ -675,3 +690,78 @@ Both print `true`. The v2 omission policy changes what the recorder writes,
 not what the model sees or what v1.8 can export later. Even when using the
 [CLI opt-out](https://fast-agent.ai/guides/atif/#diagnose-a-failed-tool), review
 subsequent model messages, the journal and the media before sharing.
+
+## 12. Retained attachments
+
+These eight offline examples call `attach_media` with generated files.
+The **prepared attachment** is what the tool stages, after any conversion
+and before provider fitting. Its `source.uri` is relative to the recording,
+not the original working directory. Keep the sibling `blobs/` tree when
+copying a case. Each case has both a journal and a consolidated trace.
+
+[Browse the seven retained files](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/dev-0.11.3/previews)
+or open `previews/` locally. These are exact copies, not thumbnails or
+additional evidence. The two boards below show the staged PNGs **before**
+provider fitting.
+
+| Unchanged request | Resized request |
+| --- | --- |
+| ![48 by 48 board](https://huggingface.co/buckets/evalstate/atif-v2-demo/resolve/dev-0.11.3/previews/unchanged.png) | ![128 by 128 board](https://huggingface.co/buckets/evalstate/atif-v2-demo/resolve/dev-0.11.3/previews/resized.png) |
+
+`source.filename` is the original basename, not the display label, the
+blob's location or a guarantee of its format. Follow `source.uri` for
+the bytes and use `source.media_type` when choosing an extension. Never
+use a filename supplied by a trace as an output path.
+
+| Case | What the trace and files show |
+| --- | --- |
+| `unchanged/board.atif.jsonl` | The 48 × 48 PNG in the blob matches the image serialized by the mock SDK transport. |
+| `resized/board.atif.jsonl` | The blob is the 128 × 128 PNG. The request uses a 64 × 64 variant, described but not saved separately. |
+| `png-resave/attachment.atif.jsonl` | Re-saving strips a PNG comment. The pixels match, but the original digest differs. |
+| `bmp-to-png/attachment.atif.jsonl` | `source.filename` is `picture #1.bmp`, but the retained file is `image/png`. |
+| `document/document.atif.jsonl` | The retained bytes are a one-page PDF. |
+| `parallel/parallel.atif.jsonl` | `first.png` and `second.png` have distinct action and occurrence IDs but share one blob. |
+| `nested/nested.atif.jsonl` | Two Code Mode calls share one blob. Their `action_id` values identify the nested receipts, not the outer script. |
+| `excluded/nested.atif.jsonl` | The script raises after both calls. With tool-error exclusion enabled, `reason` is `excluded_tool_error`, `media` is empty and there is no blob. |
+
+From the parent of `12-attachments/`, compare the two boards:
+
+```bash
+for case in unchanged resized; do
+  jq -c '
+    select(.type == "extension" and .extension.namespace == "ai.fast-agent")
+    | .extension.data
+    | if .kind == "tool_media" then
+        .media[] | {occurrence_id, retention, source}
+      elif .kind == "model.input_transform" and .stage == "provider" then
+        .decisions[] | {occurrence_id, action, output_width, output_height, output_sha256}
+      else empty end
+  ' "12-attachments/$case/board.atif.jsonl"
+done
+```
+
+Match the two rows by `occurrence_id` within each run. Compare the hex
+part of `source.digest` with `output_sha256`. The fixture checks the latter
+against the actual serialized request at a mock HTTP endpoint. It does not
+establish delivery to a live provider.
+
+To inspect the retained board after verifying the collection checksums:
+
+```bash
+file 12-attachments/resized/blobs/sha256/*/*
+sha256sum 12-attachments/resized/blobs/sha256/*/* previews/resized.png
+```
+
+Both hashes match the blob filename. With a development build of
+`atif-scan` that supports `--extract`, try the converted BMP:
+
+```bash
+atif-scan verify-media 12-attachments/bmp-to-png/attachment.atif.jsonl --extract ./converted
+file converted/*.png
+```
+
+Use a new directory. The result is `<sha256>.png`, not `picture #1.bmp`.
+A digest without a URI, as in the older staging example, cannot be used
+to reconstruct missing bytes.
+Excluding an error does not redact unrelated messages: the script itself
+and later model text may still describe the failure.

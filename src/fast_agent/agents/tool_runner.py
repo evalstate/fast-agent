@@ -832,7 +832,7 @@ class ToolRunner:
         if channels and FAST_AGENT_PENDING_MEDIA_ATTACHMENTS in channels:
             pending_media = channels[FAST_AGENT_PENDING_MEDIA_ATTACHMENTS]
             if (staging := current_staging()) is not None:
-                from fast_agent.trace.mapping import media_observation
+                from fast_agent.trace.mapping import staged_media
 
                 # Nested attachments need not share the outer call ID. Withhold
                 # the batch rather than fingerprint a potentially excluded error.
@@ -842,8 +842,7 @@ class ToolRunner:
                 media = [
                     {"index": index, **observation}
                     for index, block in enumerate(() if withheld else pending_media)
-                    if (observation := staging.lookup(block) or media_observation(block))
-                    is not None
+                    if (observation := staged_media(block, staging)) is not None
                 ]
                 trace.note(
                     "tool_media",

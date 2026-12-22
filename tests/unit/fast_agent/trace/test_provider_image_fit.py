@@ -20,10 +20,12 @@ from PIL import Image
 from fast_agent import trace
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.llm_decorator import LlmDecorator
+from fast_agent.agents.mcp_agent import McpAgent
 from fast_agent.config import HuggingFaceSettings, Settings
 from fast_agent.context import Context
 from fast_agent.llm.provider.openai.llm_huggingface import HUGGINGFACE_BASE_URL, HuggingFaceLLM
 from fast_agent.llm.provider.request_images import ChatRequestImageFitter
+from fast_agent.tools.local_filesystem_runtime import LocalFilesystemRuntime
 from fast_agent.trace.writer import journal_path
 from fast_agent.types import PromptMessageExtended
 
@@ -82,6 +84,7 @@ async def _run(
     dedicated_image_limit: int | None = None,
     empty_stream: bool = False,
     through_agent: bool = False,
+    attachment: Path | None = None,
     prompt: str = "Compare.",
 ) -> tuple[list[bytes], list[dict[str, Any]], list[Step]]:
     base_url = (
@@ -123,14 +126,26 @@ async def _run(
             "model": _MODEL,
             "object": "chat.completion.chunk",
         }
+        delta: dict[str, Any] = {"role": "assistant", "content": "OK"}
+        if attachment is not None and len(sent) == 1:
+            call = {
+                "index": 0,
+                "id": "attach",
+                "type": "function",
+                "function": {
+                    "name": "attach_media",
+                    "arguments": json.dumps({"source": attachment.name}),
+                },
+            }
+            delta = {"role": "assistant", "tool_calls": [call]}
         chunks = [
             {
                 **common,
                 "choices": [
                     {
                         "index": 0,
-                        "delta": {"role": "assistant", "content": "OK"},
-                        "finish_reason": "stop",
+                        "delta": delta,
+                        "finish_reason": "tool_calls" if "tool_calls" in delta else "stop",
                     }
                 ],
             },
@@ -176,7 +191,19 @@ async def _run(
     message = PromptMessageExtended(role="user", content=[TextContent(text=prompt), *images])
     events_path = journal_path(output)
     async with trace.capture_run(output):
-        if through_agent:
+        if attachment is not None:
+            config = AgentConfig("vision", model=_MODEL, instruction="Attach files.")
+            async with McpAgent(config) as media_agent:
+                await media_agent.attach_llm(lambda agent, **kwargs: llm)
+                media_agent.set_filesystem_runtime(
+                    LocalFilesystemRuntime(
+                        media_agent.logger,
+                        working_directory=attachment.parent,
+                        model_info=llm.model_info,
+                    )
+                )
+                reply = await media_agent.generate(message)
+        elif through_agent:
             agent = LlmDecorator(AgentConfig("vision", model=_MODEL))
             await agent.attach_llm(lambda agent, **kwargs: llm)
             await agent.generate(message)
@@ -207,6 +234,48 @@ async def _run(
     notes = transforms(live)
     assert transforms(document) == notes
     return sent, notes, trajectory.steps
+
+
+@pytest.mark.parametrize("width", [48, 128], ids=["unchanged", "resized"])
+async def test_attachment_blob_precedes_request_fitting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, width: int
+) -> None:
+    source = tmp_path / "board.png"
+    board = Image.new("RGB", (width, width), "ivory")
+    tile = width // 8
+    for row in range(8):
+        for col in range(8):
+            if (row + col) % 2:
+                board.paste("teal", (col * tile, row * tile, (col + 1) * tile, (row + 1) * tile))
+    board.save(source)
+    output = tmp_path / "board.atif.jsonl"
+    sent, notes, _ = await _run(
+        output, monkeypatch, [], attachment=source, prompt="Attach board.png."
+    )
+    _, followup = sent
+    [url] = [
+        part["image_url"]["url"]
+        for message in json.loads(followup)["messages"]
+        if isinstance(message.get("content"), list)
+        for part in message["content"]
+        if part["type"] == "image_url"
+    ]
+    _, wire = _decode_image(url)
+    [attachment] = [
+        item
+        for record in atif.iter_raw_records(output)
+        if record["type"] == "extension"
+        and (data := record["extension"]["data"])["kind"] == "tool_media"
+        for item in data["media"]
+    ]
+    [blob] = (tmp_path / "blobs" / "sha256").glob("*/*")
+    assert blob == tmp_path / attachment["source"]["uri"]
+    assert blob.read_bytes() == source.read_bytes()
+    [decision] = [d for note in notes if note.get("wire_images") for d in note["decisions"]]
+    assert decision["occurrence_id"] == attachment["occurrence_id"]
+    assert decision["output_sha256"] == hashlib.sha256(wire).hexdigest()
+    assert decision["action"] == ("resized" if width > 64 else "unchanged")
+    assert (wire == blob.read_bytes()) is (width <= 64)
 
 
 def _assert_trace_matches_wire(
