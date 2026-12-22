@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from fast_agent.session.trajectory import TrajectoryRecord
 
 from mcp_types import (
+    AudioContent,
     CallToolResult,
     ContentBlock,
     EmbeddedResource,
@@ -53,6 +54,7 @@ from fast_agent.constants import (
     FAST_AGENT_ALERT_CHANNEL,
     FAST_AGENT_ERROR_CHANNEL,
     FAST_AGENT_REMOVED_METADATA_CHANNEL,
+    FAST_AGENT_TOOL_MEDIA_MESSAGE,
 )
 from fast_agent.context import Context
 from fast_agent.core.cache_warmer import CacheWarmer
@@ -74,8 +76,10 @@ from fast_agent.llm.structured_schema import validate_json_schema_definition
 from fast_agent.llm.usage_tracking import TurnUsage, UsageAccumulator
 from fast_agent.mcp.common import AgentSamplingTarget
 from fast_agent.mcp.helpers.content_helpers import normalize_to_extended_list, text_content
-from fast_agent.mcp.mime_utils import is_text_mime_type
+from fast_agent.mcp.mime_utils import is_text_mime_type, normalize_mime_type
 from fast_agent.mcp.prompt_metadata import prompt_display_name
+from fast_agent.trace.capability import CapabilityRemoval, record_capability_removals
+from fast_agent.trace.runtime import copy_for_inference
 from fast_agent.types import PromptMessageExtended, RequestParams
 from fast_agent.types.llm_stop_reason import LlmStopReason
 from fast_agent.utils.count_display import plural_label
@@ -165,6 +169,8 @@ class _RemovedBlock:
     source: str
     tool_id: str | None
     block: ContentBlock
+    ordinal: int
+    placeholder: bool = False
 
 
 @dataclass(frozen=True)
@@ -892,7 +898,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         for msg in multipart_messages:
             msg.is_template = True
 
-        self._message_history = [msg.model_copy(deep=True) for msg in multipart_messages]
+        self._message_history = [copy_for_inference(msg) for msg in multipart_messages]
 
         return await llm.apply_prompt_template(prompt_result, prompt_name)
 
@@ -939,7 +945,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
             self._message_history = []
         else:
             template_prefix = self._template_prefix_messages()
-            self._message_history = [msg.model_copy(deep=True) for msg in template_prefix]
+            self._message_history = [copy_for_inference(msg) for msg in template_prefix]
 
     async def structured(
         self,
@@ -1285,7 +1291,10 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         self, messages: list[PromptMessageExtended], request_params: RequestParams | None = None
     ) -> _CallContext:
         """Normalize template/history handling for both generate and structured."""
-        sanitized_messages, summary = self._sanitize_messages_for_llm(messages)
+        capability_removals: list[CapabilityRemoval] | None = [] if run_trace.enabled() else None
+        sanitized_messages, summary = self._sanitize_messages_for_llm(
+            messages, capability_removals=capability_removals
+        )
         self._timestamp_messages(sanitized_messages)
         final_request_params = self._require_llm().get_request_params(request_params)
 
@@ -1295,17 +1304,12 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
             call_params.use_history = True
 
         base_history = self._message_history if use_history else self._template_prefix_messages()
-        full_history = [msg.model_copy(deep=True) for msg in base_history]
+        full_history = [copy_for_inference(msg) for msg in base_history]
         full_history.extend(sanitized_messages)
         full_history = self._merge_trailing_tool_result_turn(full_history)
 
-        if summary is not None:
-            run_trace.note(
-                "model.input_transform",
-                stage="capability",
-                reason="unsupported_content",
-                removed_counts=summary.counts,
-            )
+        if capability_removals:
+            record_capability_removals(capability_removals)
 
         return _CallContext(
             full_history=full_history,
@@ -1323,7 +1327,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         if len(messages) < 2:
             return messages
 
-        merged_messages = [msg.model_copy(deep=True) for msg in messages]
+        merged_messages = [copy_for_inference(msg) for msg in messages]
         previous = merged_messages[-2]
         current = merged_messages[-1]
         if (
@@ -1381,7 +1385,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
     @staticmethod
     def _strip_removed_metadata(message: PromptMessageExtended) -> PromptMessageExtended:
         """Remove per-turn removed-content metadata before persisting to history."""
-        msg_copy = message.model_copy(deep=True)
+        msg_copy = copy_for_inference(message)
         if msg_copy.channels and FAST_AGENT_REMOVED_METADATA_CHANNEL in msg_copy.channels:
             channels = dict(msg_copy.channels)
             channels.pop(FAST_AGENT_REMOVED_METADATA_CHANNEL, None)
@@ -1389,7 +1393,10 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         return msg_copy
 
     def _sanitize_messages_for_llm(
-        self, messages: list[PromptMessageExtended]
+        self,
+        messages: list[PromptMessageExtended],
+        *,
+        capability_removals: list[CapabilityRemoval] | None = None,
     ) -> tuple[list[PromptMessageExtended], RemovedContentSummary | None]:
         """Filter out content blocks that the current model cannot tokenize."""
         if not messages:
@@ -1398,10 +1405,39 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         removed_blocks: list[_RemovedBlock] = []
         sanitized_messages: list[PromptMessageExtended] = []
 
-        for message in messages:
+        for message_index, message in enumerate(messages):
             sanitized, removed = self._sanitize_message_for_llm(message)
             sanitized_messages.append(sanitized)
             removed_blocks.extend(removed)
+            if capability_removals is not None and removed:
+                tool_results = message.tool_results or {}
+                # Synthetic attachment continuations are separate messages;
+                # mirror the staging batch's conservative exclusion policy.
+                staged_error = FAST_AGENT_TOOL_MEDIA_MESSAGE in (message.channels or {}) and any(
+                    result.is_error
+                    for source in messages
+                    for result in (source.tool_results or {}).values()
+                )
+                tool_indices = {tool_id: index for index, tool_id in enumerate(tool_results)}
+                for item in removed:
+                    tool_id = item.tool_id
+                    result = tool_results[tool_id] if tool_id is not None else None
+                    blocks = result.content if result is not None else message.content
+                    capability_removals.append(
+                        CapabilityRemoval(
+                            # Lookup by occurrence on the original, not the sanitized copy.
+                            block=blocks[item.ordinal],
+                            ordinal=item.ordinal,
+                            message_index=message_index,
+                            source="tool" if result is not None else "user",
+                            category=item.category,
+                            tool_result_index=tool_indices[tool_id]
+                            if tool_id is not None
+                            else None,
+                            tool_error=staged_error or bool(result is not None and result.is_error),
+                            placeholder=item.placeholder,
+                        )
+                    )
 
         summary = self._build_removed_summary(removed_blocks)
         if summary:
@@ -1426,12 +1462,14 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         self, message: PromptMessageExtended
     ) -> tuple[PromptMessageExtended, list[_RemovedBlock]]:
         """Return a sanitized copy of a message and any removed content blocks."""
-        msg_copy = message.model_copy(deep=True)
+        msg_copy = copy_for_inference(message)
         removed: list[_RemovedBlock] = []
 
-        msg_copy.content = self._filter_block_list(
-            list(msg_copy.content or []), removed, source="message"
-        )
+        content = self._filter_block_list(msg_copy.content, removed, source="message")
+        if removed:
+            # Position bindings belong to the original layout. A new owner
+            # keeps only unambiguous block identities after slots shift.
+            msg_copy = msg_copy.model_copy(update={"content": content})
 
         if msg_copy.tool_results:
             new_tool_results: dict[str, CallToolResult] = {}
@@ -1481,7 +1519,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         model_name = self.llm.model_name if self.llm else None
         model_display = model_name or "current model"
 
-        for block in blocks or []:
+        for ordinal, block in enumerate(blocks):
             mime_type, category = self._extract_block_metadata(block)
             if self._block_supported(block, mime_type, category):
                 kept.append(block)
@@ -1492,6 +1530,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
                     source=source,
                     tool_id=tool_id,
                     block=block,
+                    ordinal=ordinal,
                 )
                 removed.append(removed_block)
                 removed_in_this_call.append(removed_block)
@@ -1500,7 +1539,12 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         # This prevents ACP client hangs when content would be empty
         if not kept and removed_in_this_call:
             # Summarize what was removed
-            categories = {r.category for r in removed_in_this_call}
+            removed_in_this_call[0].placeholder = True
+            # Keep the provider-facing fallback text for embedded audio and video stable.
+            categories = {
+                "document" if r.category in ("audio", "video") else r.category
+                for r in removed_in_this_call
+            }
             category_label = ", ".join(self._category_label(c) for c in sorted(categories))
             placeholder = text_content(
                 f"[{category_label} content was removed - "
@@ -1566,6 +1610,12 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
             mime = getattr(block, "mime_type", None) or "image/*"
             return mime, "vision"
 
+        if isinstance(block, AudioContent):
+            mime = normalize_mime_type(block.mime_type)
+            if mime and mime.startswith("audio/") and mime != "audio/*":
+                return block.mime_type, "audio"
+            return None, "audio"
+
         return None
 
     def _embedded_resource_metadata(
@@ -1584,6 +1634,9 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
             return "vision"
         if mime and is_text_mime_type(mime):
             return "text"
+        media_type = normalize_mime_type(mime)
+        if media_type and media_type.startswith(("audio/", "video/")):
+            return media_type.split("/", 1)[0]
         return "document"
 
     def _build_error_channel_entries(self, removed: list[_RemovedBlock]) -> list[ContentBlock]:
@@ -1662,7 +1715,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         model_name = self.llm.model_name if self.llm else None
         model_display = model_name or "current model"
 
-        category_order = ("vision", "document", "other", "text")
+        category_order = ("vision", "document", "audio", "video", "other", "text")
         ordered_categories = [category for category in category_order if category in counts]
         ordered_categories.extend(category for category in counts if category not in category_order)
         segments = [
@@ -1676,20 +1729,11 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
 
         detail = "; ".join(segments) if segments else "unknown content"
 
-        capability_labels = []
-        for flag in alert_flags:
-            match flag:
-                case "V":
-                    capability_labels.append("vision")
-                case "D":
-                    capability_labels.append("document")
-                case "T":
-                    capability_labels.append("text")
-
         capability_note = ""
-        if capability_labels:
-            unique_caps = ", ".join(sorted(set(capability_labels)))
-            capability_note = f" Missing capability: {unique_caps}."
+        if capabilities := sorted(
+            category for category in counts if self._category_to_flag(category)
+        ):
+            capability_note = f" Missing capability: {', '.join(capabilities)}."
 
         message = (
             f"Removed unsupported content before sending to {model_display}: {detail}."
@@ -1706,7 +1750,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
 
     @staticmethod
     def _category_to_flag(category: str) -> str | None:
-        mapping = {"text": "T", "document": "D", "vision": "V"}
+        mapping = {"text": "T", "document": "D", "vision": "V", "audio": "D", "video": "D"}
         return mapping.get(category)
 
     @staticmethod
@@ -1717,6 +1761,8 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
             return "document"
         if category == "text":
             return "text"
+        if category in ("audio", "video"):
+            return category
         return "content"
 
     @staticmethod
@@ -1752,7 +1798,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         Templates are identified via the is_template flag and are expected to
         appear as a contiguous prefix of the history.
         """
-        return [msg.model_copy(deep=True) for msg in self._template_prefix_messages()]
+        return [copy_for_inference(msg) for msg in self._template_prefix_messages()]
 
     def _template_prefix_messages(self) -> list[PromptMessageExtended]:
         """Return the leading messages marked as templates (non-copy)."""
@@ -1773,7 +1819,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         if clear_state:
             self.clear(clear_prompts=True)
         msgs = messages or []
-        self._message_history = [msg.model_copy(deep=True) for msg in msgs]
+        self._message_history = [copy_for_inference(msg) for msg in msgs]
         for message in self._message_history:
             normalize_compaction_notice(message)
 
@@ -1784,7 +1830,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         from fast_agent.history.compaction import normalize_compaction_notice
 
         for msg in messages:
-            copied = msg.model_copy(deep=True)
+            copied = copy_for_inference(msg)
             normalize_compaction_notice(copied)
             self._message_history.append(copied)
 

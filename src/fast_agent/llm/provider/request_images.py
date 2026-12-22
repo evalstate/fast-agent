@@ -49,6 +49,7 @@ _KEEP_FORMATS: Final[dict[str, str]] = {
 }
 
 WireImageFormat = Literal["chat_completions", "messages", "responses"]
+IMAGE_DESCRIPTOR_FIELDS = ("sha256", "mime_type", "size_bytes", "width", "height")
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +83,14 @@ class ImageFitReport:
     over_budget: bool | None = None
     upload_fallback: bool = False
     max_images: int | None = None
+    # When mapping is uncertain, preserve independently observed input and wire slots.
+    uncorrelated: dict[str, list[dict[str, object]]] | None = None
+
+    @property
+    def images_after(self) -> int:
+        if self.uncorrelated is not None:
+            return len(self.uncorrelated["wire"])
+        return self.images - self.omitted
 
     @property
     def dimensions(self) -> list[str]:
@@ -125,6 +134,13 @@ class _ImagePath:
     nested_key: str | None = None
     nested_index: int | None = None
 
+    def position(self) -> list[int | str]:
+        """JSON array path relative to the request's messages/input list."""
+        position: list[int | str] = [self.item_index, self.slot_key, self.part_index]
+        if self.nested_key is not None and self.nested_index is not None:
+            position.extend((self.nested_key, self.nested_index))
+        return position
+
 
 @dataclass(slots=True)
 class _ImageSlot:
@@ -138,7 +154,9 @@ class _ImageSlot:
 
     def observation(self) -> dict[str, object]:
         """Describe this unmodified wire image without exposing its payload or reference."""
-        return _image_decision(self, None, None, trace.enabled())
+        decision = _image_decision(self, None, None, include_digests=True)
+        decision.update(wire_slot=self.orig_index, wire_position=self.path.position())
+        return decision
 
 
 class RequestImageFitter:
@@ -254,11 +272,18 @@ class RequestImageFitter:
             byte_omitted = sum(reason == "request_bytes" for reason in omitted.values())
 
         include_digests = trace.enabled()
+        wire_index = 0
         for slot in slots:
             idx = slot.orig_index
             norm = normalized.get(idx)
             decision = _image_decision(slot, norm, omitted.get(idx), include_digests)
             report.decisions.append(decision)
+            if include_digests:
+                if idx in omitted:
+                    decision["placeholder"] = slot.path.position()
+                else:
+                    decision.update(wire_slot=wire_index, wire_position=slot.path.position())
+                    wire_index += 1
             if decision["action"] == "omitted":
                 report.omitted += 1
             elif decision["action"] == "resized":
@@ -561,6 +586,11 @@ def _image_decision(
         decision["mime_type"] = slot.mime
     size = norm.size_bytes if norm else None
     dimensions = norm.dimensions if norm else None
+    if include_digests:
+        from fast_agent.llm.usage_tracking import current_inference
+
+        request = current_inference()
+        include_digests = not (request and request.withhold_media)
     if include_digests and slot.b64 is not None:
         try:
             raw = base64.b64decode(slot.b64, validate=True)
@@ -587,6 +617,10 @@ def _image_decision(
             decision["output_width"], decision["output_height"] = norm.output_dimensions
         if include_digests:
             decision["output_sha256"] = hashlib.sha256(base64.b64decode(norm.b64)).hexdigest()
+    elif action == "unchanged" and "sha256" in decision:
+        for key in IMAGE_DESCRIPTOR_FIELDS:
+            if key in decision:
+                decision[f"output_{key}"] = decision[key]
     return decision
 
 

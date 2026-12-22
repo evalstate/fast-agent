@@ -25,6 +25,7 @@ from anthropic.types.beta import (
     BetaURLPDFSourceParam,
 )
 from mcp_types import (
+    AudioContent,
     BlobResourceContents,
     CallToolResult,
     ContentBlock,
@@ -44,6 +45,7 @@ from fast_agent.constants import (
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.interfaces import ModelDumpable
 from fast_agent.llm.provider.anthropic.web_tools import is_server_tool_trace_payload
+from fast_agent.llm.provider.converter_media import record_converter_media
 from fast_agent.mcp.helpers.content_helpers import (
     canonicalize_tool_result_content_for_llm,
     get_image_data,
@@ -126,7 +128,7 @@ class AnthropicConverter:
         if multipart_msg.content:
             # Convert content blocks
             anthropic_blocks = AnthropicConverter._convert_content_items(
-                multipart_msg.content, document_mode=True
+                multipart_msg.content, document_mode=True, assistant_text_only=role == "assistant"
             )
 
             if role == "assistant":
@@ -163,6 +165,7 @@ class AnthropicConverter:
             anthropic_blocks = AnthropicConverter._convert_content_items(
                 multipart_msg.content,
                 document_mode=True,
+                assistant_text_only=True,
             )
             all_content_blocks.extend(AnthropicConverter._assistant_text_blocks(anthropic_blocks))
 
@@ -423,6 +426,8 @@ class AnthropicConverter:
     def _convert_content_items(
         content_items: Sequence[ContentBlock],
         document_mode: bool = True,
+        *,
+        assistant_text_only: bool = False,
     ) -> list[BetaContentBlockParam]:
         """
         Convert a list of content items to Anthropic content blocks.
@@ -436,7 +441,7 @@ class AnthropicConverter:
         """
         anthropic_blocks: list[BetaContentBlockParam] = []
 
-        for content_item in content_items:
+        for slot, content_item in enumerate(content_items):
             if is_text_content(content_item):
                 # Handle text content
                 text = get_text(content_item)
@@ -459,6 +464,14 @@ class AnthropicConverter:
                 else:
                     image_data = get_image_data(image_content)
                     if image_data and mime_type in SUPPORTED_IMAGE_MIME_TYPES:
+                        if assistant_text_only:
+                            record_converter_media(
+                                image_content,
+                                converter="anthropic",
+                                action="omitted",
+                                reason="assistant_text_only",
+                                slot=slot,
+                            )
                         anthropic_blocks.append(
                             BetaImageBlockParam(
                                 type="image",
@@ -473,13 +486,37 @@ class AnthropicConverter:
                             )
                         )
 
-            elif is_resource_content(content_item):
-                # Handle embedded resource
-                block = AnthropicConverter._convert_embedded_resource(content_item, document_mode)
+            elif is_resource_content(content_item) or is_resource_link(content_item):
+                block = (
+                    AnthropicConverter._convert_embedded_resource(content_item, document_mode)
+                    if isinstance(content_item, EmbeddedResource)
+                    else AnthropicConverter._convert_resource_link(content_item, document_mode)
+                )
+                if isinstance(block, dict) and block.get("type") == "text":
+                    record_converter_media(
+                        content_item,
+                        converter="anthropic",
+                        action="placeholder",
+                        reason="media_to_text",
+                        slot=slot,
+                        placeholder_slot=len(anthropic_blocks) if not assistant_text_only else None,
+                    )
+                elif assistant_text_only:
+                    record_converter_media(
+                        content_item,
+                        converter="anthropic",
+                        action="omitted",
+                        reason="assistant_text_only",
+                        slot=slot,
+                    )
                 anthropic_blocks.append(block)
-            elif is_resource_link(content_item):
-                anthropic_blocks.append(
-                    AnthropicConverter._convert_resource_link(content_item, document_mode)
+            elif isinstance(content_item, AudioContent):
+                record_converter_media(
+                    content_item,
+                    converter="anthropic",
+                    action="omitted",
+                    reason="unsupported_audio",
+                    slot=slot,
                 )
 
         return anthropic_blocks
@@ -820,26 +857,39 @@ class AnthropicConverter:
             tool_result_blocks: list[Any] = []
 
             # Process each content item in the result
-            for item in canonicalize_tool_result_content_for_llm(
-                result,
-                logger=_logger,
-                source="anthropic",
+            for slot, item in enumerate(
+                canonicalize_tool_result_content_for_llm(result, logger=_logger, source="anthropic")
             ):
                 if isinstance(item, (TextContent, ImageContent)):
                     blocks = AnthropicConverter._convert_content_items([item], document_mode=False)
                     tool_result_blocks.extend(blocks)
-                elif isinstance(item, EmbeddedResource):
-                    resource_content = item.resource
-                    document_mode: bool = not isinstance(resource_content, TextResourceContents)
-                    # With  Anthropic SDK 0.66, documents can be inside tool results
-                    # Text resources remain inline within the tool_result
-                    block = AnthropicConverter._convert_embedded_resource(
-                        item, document_mode=document_mode
+                elif isinstance(item, (EmbeddedResource, ResourceLink)):
+                    if isinstance(item, EmbeddedResource):
+                        # Documents can be inside tool results; text resources remain inline.
+                        document_mode = not isinstance(item.resource, TextResourceContents)
+                        block = AnthropicConverter._convert_embedded_resource(
+                            item, document_mode=document_mode
+                        )
+                    else:
+                        block = AnthropicConverter._convert_resource_link(item, document_mode=True)
+                    if isinstance(block, dict) and block.get("type") == "text":
+                        record_converter_media(
+                            item,
+                            converter="anthropic",
+                            action="placeholder",
+                            reason="media_to_text",
+                            slot=slot,
+                            placeholder_slot=len(tool_result_blocks),
+                        )
+                    tool_result_blocks.append(block)
+                elif isinstance(item, AudioContent):
+                    record_converter_media(
+                        item,
+                        converter="anthropic",
+                        action="omitted",
+                        reason="unsupported_audio",
+                        slot=slot,
                     )
-                    tool_result_blocks.append(block)
-                elif isinstance(item, ResourceLink):
-                    block = AnthropicConverter._convert_resource_link(item, document_mode=True)
-                    tool_result_blocks.append(block)
 
             # Create the tool result block if we have content
             if tool_result_blocks:

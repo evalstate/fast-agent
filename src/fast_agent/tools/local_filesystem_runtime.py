@@ -168,6 +168,7 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
                 description=parsed_args.description,
                 model_info=self._model_info,
                 max_bytes=self._attach_media_max_bytes,
+                trace_staging=True,
             )
         except Exception as exc:
             self._logger.exception("Error attaching resource")

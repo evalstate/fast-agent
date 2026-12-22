@@ -8,6 +8,8 @@ from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
+from fast_agent.trace.blobs import MediaStore
+
 if TYPE_CHECKING:
     from pathlib import Path
     from typing import BinaryIO
@@ -51,7 +53,10 @@ class Journal:
     """One execution's private journal. The caller serializes writes and finalization."""
 
     def __init__(self, output: Path) -> None:
-        self._output = output.absolute()
+        # Resolve only the caller-selected directory, never the output filename
+        # or any path component supplied by a recording.
+        self._output = output.parent.resolve() / output.name
+        self._media = MediaStore(self._output.parent)
         self._events = journal_path(self._output)
         from atif import EventWriter
 
@@ -70,7 +75,18 @@ class Journal:
 
     def write(self, record: dict[str, Any]) -> None:
         """Serialize and flush one complete record to the kernel (not fsync)."""
-        self._writer.write(record)
+        if self._stream.closed:
+            raise ValueError("ATIF v2 journal is already closed")
+        self._writer.write(self._media.externalize(record))
+
+    def _verify_media(self, path: Path | str) -> None:
+        # Verify persisted references, not the pre-serialization objects. Use
+        # fresh state for each pass: files can change between the two reads.
+        import atif
+
+        store = MediaStore(self._output.parent)
+        for record in atif.iter_raw_records(path, unknown="error", on_finding=_check_finding):
+            store.verify(record)
 
     def close(self) -> None:
         """Close without publishing; retain the journal even on failure."""
@@ -86,6 +102,7 @@ class Journal:
 
         for finding in atif.validate(self._events, format="v2_events"):
             _check_finding(finding)
+        self._verify_media(self._events)
         records = atif.iter_records(
             self._events, format="v2_events", unknown="error", on_finding=_check_finding
         )
@@ -96,5 +113,6 @@ class Journal:
             staging.close()
             for finding in atif.validate(staging.name, format="v2_trajectories"):
                 _check_finding(finding)
+            self._verify_media(staging.name)
             # Unlike replace(), link fails atomically if another writer won the race.
             self._output.hardlink_to(staging.name)

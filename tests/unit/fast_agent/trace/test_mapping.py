@@ -8,11 +8,14 @@ import atif
 import pytest
 from mcp_types import (
     AudioContent,
+    BlobResourceContents,
     CallToolRequest,
     CallToolRequestParams,
     CallToolResult,
+    EmbeddedResource,
     ImageContent,
     TextContent,
+    TextResourceContents,
 )
 
 from fast_agent.constants import (
@@ -30,7 +33,7 @@ from fast_agent.llm.usage_tracking import (
     UsageReport,
     UsageSchema,
 )
-from fast_agent.trace.mapping import action_result, agent_step, user_step
+from fast_agent.trace.mapping import action_result, agent_step, media_observation, user_step
 from fast_agent.types import LlmStopReason, PromptMessageExtended
 
 
@@ -140,6 +143,100 @@ def test_ordered_content_scoped_actions_and_out_of_order_receipts() -> None:
     assert [c.type for c in lookup.output] == ["text", "audio", "image", "data"]
     assert lookup.output[-1].data["color"] == "blue"
     assert other.errored and other.error.code == "tool_error" and not other.output
+
+
+@pytest.mark.parametrize("invalid", ["aGVsbG9=", "YWJj====", "YWJj\n", "é", "YQ"])
+def test_invalid_base64_drops_the_part_and_preserves_its_text_neighbor(invalid: str) -> None:
+    step = user_step(
+        PromptMessageExtended(
+            role="user",
+            content=[
+                ImageContent(data=invalid, mime_type="image/png"),
+                EmbeddedResource(
+                    resource=TextResourceContents(
+                        uri="file:///private",
+                        text="an ordinary text resource",
+                        mime_type="text/plain",
+                    )
+                ),
+            ],
+        )
+    )
+    assert step["content"] == [{"type": "text", "text": "an ordinary text resource"}]
+    assert step["modified_fields"]["content"]["redactions"] == [
+        {"strategy": "omitted", "reason": "other", "code": "malformed_media", "count": 1}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("block", "mime"),
+    [
+        (ImageContent(data="aGVsbG9=", mime_type="image/png"), "image/png"),
+        (AudioContent(data="YWJj", mime_type="image/jpeg"), "image/jpeg"),
+        (
+            EmbeddedResource(resource=BlobResourceContents(uri="file:///private", blob="YWJj====")),
+            "application/octet-stream",
+        ),
+        (
+            EmbeddedResource(
+                resource=BlobResourceContents(uri="file:///private", blob="YWJj", mime_type="")
+            ),
+            None,
+        ),
+    ],
+)
+def test_media_omitted_at_ingress_has_no_observed_fingerprint(
+    block: AudioContent | ImageContent | EmbeddedResource, mime: str | None
+) -> None:
+    step = user_step(PromptMessageExtended(role="user", content=[block]))
+    assert not step["content"]
+    assert step["modified_fields"]["content"]["redactions"][0]["code"] == "malformed_media"
+    assert media_observation(block) == {
+        "source_kind": "inline",
+        **({"mime_type": mime} if mime else {}),
+    }
+
+
+def test_direct_media_checks_mcp_family_and_keeps_safe_audio_parameters() -> None:
+    result = action_result(
+        CallToolResult(
+            content=[
+                AudioContent(
+                    data="YWJj",
+                    mime_type='Audio/L16; rate="24000"; channels=2; name=PRIVATE_CANARY',
+                ),
+                ImageContent(data="eHl6", mime_type="audio/l16"),
+                AudioContent(data="eHl6", mime_type="image/png"),
+            ]
+        )
+    )
+    (audio,) = result["output"]
+    assert audio["type"] == "audio"
+    assert audio["source"]["media_type"] == "audio/l16"
+    assert audio["extensions"]["ai.fast-agent"]["audio_parameters"] == {
+        "rate": 24000,
+        "channels": 2,
+    }
+    assert "PRIVATE_CANARY" not in json.dumps(result)
+    assert "eHl6" not in json.dumps(result)
+    assert result["modified_fields"]["output"]["redactions"] == [
+        {"strategy": "omitted", "reason": "other", "code": "malformed_media", "count": 2}
+    ]
+
+
+def test_binary_resource_without_declared_mime_is_an_opaque_document() -> None:
+    result = action_result(
+        CallToolResult(
+            content=[
+                EmbeddedResource(resource=BlobResourceContents(uri="file:///private", blob="YQ=="))
+            ]
+        )
+    )
+    (document,) = result["output"]
+    assert document["type"] == "document"
+    assert document["source"]["media_type"] == "application/octet-stream"
+    assert document["source"]["size_bytes"] == 1
+    assert "private" not in json.dumps(document)
 
 
 def test_charged_empty_attempts_are_not_merged_or_counted_as_transport_retries() -> None:

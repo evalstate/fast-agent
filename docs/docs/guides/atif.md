@@ -39,6 +39,12 @@ with `--no-home`.
 | `run.atif-e.jsonl` | Append-only event journal, including intermediate usage reports and tool dispatches. | During and after execution. |
 | `run.atif.jsonl` | Consolidated session, trajectories, steps, actions and metrics. | After fast-agent validates both files and publishes the result. |
 
+When the run retains binary media, both files also depend on a sibling
+`blobs/sha256/<first-two-hex-digits>/<sha256>` tree. The URI is relative to
+the JSONL file, not the current directory. Each digest covers the decoded
+bytes. Repeated occurrences can share a file. Older recordings can contain
+inline data URIs instead.
+
 The output name must end in `.atif.jsonl`. **Both paths must be unused.**
 Use a local filesystem that supports hard links. The recorder creates the
 journal exclusively and publishes the validated trajectory without overwriting
@@ -46,9 +52,22 @@ an existing file.
 
 **Storage and privacy.** Both files may contain prompts, reasoning, tool
 arguments, results (including [returned errors](#diagnose-a-failed-tool))
-and inline media. The [privacy filter](privacy_filter.md)
+and references to **raw media**. Record each run in a private directory.
+Keep that directory together when moving it, including any workers' own
+blob trees. Without the blobs the JSONL still describes the media, but
+does not contain the payload. Do not share a whole `blobs/` directory from
+a shared output location: it can include other runs or interrupted writes.
+The [privacy filter](privacy_filter.md)
 for saved-session exports does not apply to live capture. Review the journal,
-the trajectory and any worker files separately before sharing them.
+the trajectory, blobs and any worker files separately before sharing them.
+
+Native images, audio, video and binary documents use ATIF content parts.
+`source.media_type`, `size_bytes` and `digest` describe the retained bytes.
+A part's `extensions["ai.fast-agent"]` carries `media_version: 1`, origin,
+retention and an `occurrence_id` for this use of those bytes. The recorder
+checks each referenced file before publication. The limits are 64 MiB per
+blob and 256 MiB of distinct blobs per recording. Missing, changed or
+oversized dependencies fail publication rather than silently dropping media.
 
 **System prompts.** Starting in fast-agent 0.11.3, both files include the
 resolved system prompt from each trajectory's first model request in
@@ -357,14 +376,19 @@ the error code alone cannot reconstruct it.
 
 `action.output` records the tool result. The input to a later model call can
 differ. For example, `tool_media` records that fast-agent staged an image,
-not that the provider received it. The `model.input_transform` extension
-identifies changes at three stages:
+not that the provider received it. `attach_media` staging records a digest
+and any observed preparation changes, not a second user message or a copy
+of the file. `media.generated` distinguishes the saved original, a returned
+preview and a display-only preview. Only an actual media result is retained
+as tool output. Descriptors alone cannot recover the original.
+
+The `model.input_transform` extension identifies changes at these stages:
 
 | `stage` | Evidence |
 | --- | --- |
 | `tool_result` | Text preview or file page, with byte counts. |
 | `capability` | Content removed because the model does not accept that input type. |
-| `provider` | Image fitting on instrumented routes. Match `response_id` to `step.metrics.response_id`. A retry after an image-count rejection (`http_400_image_count`) or oversized body (`http_413`) has the same `request_id` but a new `response_id`. |
+| `converter` | Observed omissions and placeholders, including unsupported audio and documents. Positions are local to conversion, not the final request. |\n| `provider` | Image fitting on instrumented routes. Match `response_id` to `step.metrics.response_id`. A retry after an image-count rejection (`http_400_image_count`) or oversized body (`http_413`) has the same `request_id` but a new `response_id`. |
 
 For `stage: tool_result`, match `call_id` to the action's
 `extensions["ai.fast-agent"].provider_call_id` within that batch.
@@ -381,6 +405,12 @@ the portion being fitted, not necessarily the full HTTP body.
 `step.extensions["ai.fast-agent"].input_images` summarizes the attempt.
 For count-only fitting, both the provider event and this summary include
 `max_images`, the limit used on that attempt.
+
+`phase: prepared` describes an observed request, not delivery or acceptance.
+`coverage` describes the observed preparation; `occurrence_coverage` describes
+links back to input parts. Match by `occurrence_id`, not digest. Missing
+links and partial coverage are possible, for example after conversion or
+an upload that substitutes a URL.
 
 Image fitting records use byte counts and SHA-256 digests rather than
 image bytes or signed URLs. A missing record does not establish
@@ -434,7 +464,7 @@ ATIF totals.
 | --- | --- |
 | Request, replay or resumed turn | `model.request`, `model.input_transform`, `model.replay`, `turn.resumed` |
 | Rejection, interruption, nested or undeclared execution | `action.rejected`, `action.interrupted`, `action.dispatched`, `action.received`, `action.child` |
-| Tool loop, transformed observations and generated final messages | `interrupted_tool_repair`, `tool_loop_error`, `tool_observation`, `tool_media`, `structured_finalization`, `synthetic_final` |
+| Tool loop, transformed observations and generated final messages | `interrupted_tool_repair`, `tool_loop_error`, `tool_observation`, `tool_media`, `media.generated`, `structured_finalization`, `synthetic_final` |
 | Herdr workers | `hc.launch`, `hc.worker`, `hc.message` |
 | MCP sampling | `mcp.sampling` |
 | MCP tasks (`mcp.task.` prefix) | `created`, `resumed`, `detached`, `pushed`, `polled`, `queued`, `delivered`, `acknowledged`, `cancel_requested`, `expired` |

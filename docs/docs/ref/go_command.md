@@ -63,7 +63,7 @@ Structured output still writes only JSON to stdout. See
 - `--results <path>`: Write the resulting history to a file, or per-model suffixed files in comparison mode
 - `--trajectory-output <path>`: Write a self-contained ATIF v1.8 JSON trajectory for a one-shot run
 - `--trajectory-format atif`: Select the direct trajectory format (currently ATIF)
-- `--atif2-output`, `--atif2 <path.atif.jsonl>`: Capture a native ATIF v2 event journal and consolidated trajectory. Both paths must be new.
+- `--atif2-output`, `--atif2 <path.atif.jsonl>`: Capture a native ATIF v2 event journal and consolidated trajectory. Both paths must be new. Retained media uses a [sibling `blobs/` directory](../guides/atif.md#record-a-new-run).
 - `--atif2-exclude-tool-errors`: With `--atif2`, omit pre-dispatch rejection messages and failed tools' returned output from both files, keeping the error status and code. By default, both files include [returned error output](../guides/atif.md#diagnose-a-failed-tool), which can contain sensitive diagnostics.
 
 For Harbor-style one-shot execution, keep the Fast-Agent result artifact and
@@ -239,7 +239,7 @@ separate journals under `<stem>.children/`. Template commands are not rewritten.
 Background tasks that started before capture may have only their later inbox
 delivery recorded. Token totals with incomplete usage are lower bounds.
 
-**Keep both files private.** They can contain prompts, reasoning, command
+**Keep both files and any sibling `blobs/` directory private.** They can contain prompts, reasoning, command
 arguments, media and tool output. The recorder excludes internal replay
 channels and masks selected credential keys, but it does not sanitize
 arbitrary text. The persisted export command's `--privacy-filter` does not

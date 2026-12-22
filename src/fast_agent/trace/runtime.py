@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from fast_agent.history.compaction import CompactionPlan
     from fast_agent.llm.usage_tracking import InferenceTiming, TurnUsage
     from fast_agent.trace.mapping import RejectionReason
+    from fast_agent.trace.staging import StagedMedia
     from fast_agent.trace.writer import Journal
     from fast_agent.types import PromptMessageExtended
 
@@ -104,6 +105,43 @@ def enabled() -> bool:
     return _active() is not None
 
 
+def exclude_tool_errors() -> bool:
+    scope = _active()
+    return bool(scope and scope.run.exclude_tool_errors)
+
+
+def copy_for_inference(message: PromptMessageExtended) -> PromptMessageExtended:
+    """Copy model history without embedding trace identifiers in provider inputs."""
+    copied = message.model_copy(deep=True)
+    if scope := _active():
+        # Copying template or restored history must not open a trajectory.
+        with scope.run.lock:
+            try:
+                scope.run.media.copied(message, copied)
+            except Exception as exc:
+                scope.run.error = scope.run.error or exc
+    return copied
+
+
+def media_occurrence(block: object) -> str | None:
+    """Resolve only a known block identity, never look up an image by digest."""
+    if not (scope := _active()):
+        return None
+    return scope.run.media.occurrence(block)
+
+
+def current_action_id() -> str | None:
+    """Scoped ATIF dispatch ID, including nested programmatic calls."""
+    scope = _active()
+    return scope.action_id if scope else None
+
+
+def current_staging() -> StagedMedia | None:
+    """Private, capture-local attachment bookkeeping; never part of a prompt."""
+    scope = _active()
+    return scope.run.media.staging if scope else None
+
+
 class Capture:
     """A single file owner shared by a tree of context-local producers."""
 
@@ -116,7 +154,9 @@ class Capture:
         parent: TraceContext | None = None,
     ) -> None:
         from fast_agent.session.trace_export_common import resolve_package_version
+        from fast_agent.trace.occurrences import MediaBindings
 
+        self.media = MediaBindings()
         self.agent_version = resolve_package_version()
         self.journal = journal
         self.exclude_tool_errors = exclude_tool_errors
@@ -131,6 +171,7 @@ class Capture:
         self._capture_start = time.perf_counter()
         self._session_extension: dict[str, object] = {
             "version": 1,
+            "media_version": 1,
             "run_id": self.context.run_id,
             "root_run_id": self.context.root_run_id,
         }
@@ -193,6 +234,12 @@ class Capture:
             "session_id": self.session_id,
             "trajectory_id": scope.trajectory.uid,
         }
+        if kind == "model.input_transform" and data.get("stage") == "provider":
+            from fast_agent.llm.usage_tracking import current_inference
+            from fast_agent.trace.occurrences import link_preparation
+
+            if request := current_inference():
+                link_preparation(request, fields)
         if scope.action_id:
             key = "parent_action_id" if kind == "action.rejected" else "action_id"
             fields[key] = scope.action_id
@@ -444,16 +491,30 @@ def input_message(message: PromptMessageExtended | str) -> None:
         if is_hc_message(message if isinstance(message, str) else message.first_text() or ""):
             scope.run.extension(scope, "hc.message", {})
             return
-        scope.run.event(scope.trajectory, step=user_step(message))
+        step = user_step(message, media=scope.run.media)
+        scope.run.event(scope.trajectory, step=step)
         scope.trajectory.input_event_id = scope.run.last_event_id
 
 
-def model_request(*, system_instructions: str | None, **data: object) -> None:
+def model_request(
+    *,
+    system_instructions: str | None,
+    history: Sequence[PromptMessageExtended] = (),
+    **data: object,
+) -> None:
     """Snapshot initial instructions once, even when a route spans many turns."""
     scope = _active()
     if scope is None:
         return
     with _record(scope):
+        from fast_agent.llm.usage_tracking import current_inference
+
+        if request := current_inference():
+            request.withhold_media = scope.run.exclude_tool_errors and any(
+                result.is_error for msg in history for result in (msg.tool_results or {}).values()
+            )
+            if not request.withhold_media:
+                request.image_links = scope.run.media.inputs(history)
         trajectory = scope.trajectory
         if not trajectory.seen_model_request:
             trajectory.seen_model_request = True
@@ -535,6 +596,7 @@ def model_returned(
             message,
             declarations,
             model,
+            media=scope.run.media,
             live=response_id is not None,
             attempt_timing=attempt_timing,
             request_duration_ms=request_duration_ms,
@@ -605,14 +667,18 @@ def observation_snapshot(message: PromptMessageExtended) -> dict[str, object] | 
     if scope is None:
         return
     with _record(scope):
-        from fast_agent.trace.mapping import action_result, content_parts, is_error_response
+        from fast_agent.trace.mapping import (
+            is_error_response,
+            observation_action_result,
+            observation_content_parts,
+        )
 
         data: dict[str, object] = {}
         if not is_error_response(message):
-            data["content"] = content_parts(message.content)
+            data["content"] = observation_content_parts(message.content)
         if message.tool_results:
             data["results"] = {
-                k: action_result(v, exclude_tool_errors=scope.run.exclude_tool_errors)
+                k: observation_action_result(v, exclude_tool_errors=scope.run.exclude_tool_errors)
                 for k, v in message.tool_results.items()
             }
         return data
@@ -684,7 +750,11 @@ def reject_action(
 
             data["action_id"] = native
             fields = action_rejection(
-                call_id, reason, result, exclude_tool_errors=run.exclude_tool_errors
+                call_id,
+                reason,
+                result,
+                exclude_tool_errors=run.exclude_tool_errors,
+                media=run.media,
             )
             run.event(scope.trajectory, action={"action_id": native, **fields})
         run.extension(scope, "action.rejected", data)
@@ -739,11 +809,16 @@ def action(
             from fast_agent.trace.mapping import action_result
 
             received = True
-            fields = action_result(result, exclude_tool_errors=run.exclude_tool_errors)
+            fields = action_result(
+                result,
+                exclude_tool_errors=run.exclude_tool_errors,
+                origin="local_tool" if local else "mcp",
+                media=run.media,
+            )
             if native:
                 run.event(trajectory, action={"action_id": uid, "end_time": _now(), **fields})
             else:
-                run.extension(scope, "action.received", fields)
+                run.extension(scope, "action.received", {"media_version": 1, **fields})
 
     with _bind(scope):
         try:

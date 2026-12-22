@@ -38,6 +38,7 @@ from fast_agent.llm.provider.error_utils import (
     empty_completion_diagnostics,
     is_empty_completion,
 )
+from fast_agent.llm.provider.image_observations import observe_unchanged_images
 from fast_agent.llm.provider.openai._stream_capture import (
     save_stream_chunk as _save_stream_chunk,
 )
@@ -1620,6 +1621,9 @@ class OpenAILLM(
             request.auto_image_model = model
         if policy.limit is not None:
             self._fit_chat_image_count(request, policy.limit, trigger="budget")
+        elif policy.adaptive and trace.enabled():
+            report = observe_unchanged_images(request.messages, "chat_completions")
+            self._record_image_fit(report, wire_format="chat_completions", trigger="provider")
 
     def _fit_chat_image_count(
         self, request: _OpenAICompletionRequest, limit: int, *, trigger: str
@@ -1834,13 +1838,29 @@ class OpenAILLM(
                 # arguments change; the original request still owns history.
                 normalized_request.messages = arguments["messages"]
                 self._prepare_chat_image_limit(normalized_request)
+            usage = self.usage_accumulator.current_request()
+            if (
+                trace.enabled()
+                and usage
+                and usage.converter_image_losses
+                and usage.image_fit is None
+            ):
+                extra = arguments.get("extra_body")
+                actual = arguments.get("messages")
+                if isinstance(extra, dict):
+                    actual = extra.get("messages", actual)
+                report = (
+                    observe_unchanged_images(actual, "chat_completions")
+                    if isinstance(actual, list)
+                    else None
+                )
+                self._record_image_fit(report, wire_format="chat_completions", trigger="provider")
             self.logger.debug(f"OpenAI completion requested for: {normalized_request.arguments}")
             self._log_chat_progress(self.chat_turn(), model=request.model_name)
             capture_filename = _stream_capture_filename(self.chat_turn())
             _save_stream_request(capture_filename, normalized_request.arguments)
             # Stay inside the existing shared transport budget. Reuse the fitted
             # snapshot and client, not the tool runner or the user's full turn.
-            usage = self.usage_accumulator.current_request()
             guard = usage.guard if usage else None
             while True:
                 wire_request = normalized_request

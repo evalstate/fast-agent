@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 
     from fast_agent.llm.provider.request_images import ImageFitReport
     from fast_agent.llm.repetition import RepetitionGuard
+    from fast_agent.trace.staging import Link
 
 
 TokenCount = Annotated[int, Field(ge=0)]
@@ -752,6 +753,9 @@ class RequestUsage:
     partial: bool = False
 
     input_images: dict[str, int] | None = None
+    withhold_media: bool = False
+    converter_image_losses: int = 0
+    image_links: tuple[Link | None, ...] = ()
     image_fit: "ImageFitReport | None" = None
     guard: "RepetitionGuard | None" = None
 
@@ -759,6 +763,10 @@ class RequestUsage:
         """One identity across all snapshots and the terminal ATIF step."""
         self.attempt += 1
         self.input_images = None
+        # In-place resend attempts reuse the converted payload. Only an
+        # outer transport retry runs the converter again.
+        if cause == "transport_retry":
+            self.converter_image_losses = 0
         self.image_fit = None
         self.response_id = f"{self.request_id}:{self.attempt}"
         self.failure = None
@@ -824,6 +832,11 @@ class RequestUsage:
 
 
 _request_usage: ContextVar[RequestUsage | None] = ContextVar("request_usage", default=None)
+
+
+def current_inference() -> RequestUsage | None:
+    """Context-local request for converters without an accumulator instance."""
+    return _request_usage.get()
 
 
 def create_character_usage(

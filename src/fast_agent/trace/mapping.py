@@ -11,7 +11,9 @@ import base64
 import hashlib
 import math
 import re
+from email.message import Message
 from typing import TYPE_CHECKING, Any, Literal
+from uuid import uuid4
 
 from mcp_types import (
     AudioContent,
@@ -46,6 +48,7 @@ if TYPE_CHECKING:
     from mcp_types import CallToolResult
 
     from fast_agent.llm.usage_tracking import InferenceTiming, TurnUsage
+    from fast_agent.trace.occurrences import MediaBindings
     from fast_agent.types import PromptMessageExtended
 
 
@@ -75,34 +78,44 @@ _MIME_TYPE = re.compile(
 
 def media_observation(block: object) -> dict[str, object] | None:
     """Describe a media occurrence without serializing its URI, name, or contents."""
+    source = None
     if isinstance(block, ResourceLink):
         fields: dict[str, object] = {"source_kind": "url"}
-        mime = block.mime_type
+        media_type = normalize_media_type(block.mime_type) if block.mime_type else None
         if block.size is not None and block.size >= 0:
             fields["size_bytes"] = block.size
     else:
         fields = {"source_kind": "inline"}
-        try:
-            if isinstance(block, (ImageContent, AudioContent)):
-                mime = block.mime_type
-                raw = base64.b64decode(block.data, validate=True)
-            elif isinstance(block, EmbeddedResource):
-                resource = block.resource
-                if isinstance(resource, TextResourceContents):
-                    mime = resource.mime_type or "text/plain"
-                    raw = resource.text.encode()
-                else:
-                    mime = resource.mime_type or "application/octet-stream"
-                    raw = base64.b64decode(resource.blob, validate=True)
+        if isinstance(block, (ImageContent, AudioContent)):
+            media_type = normalize_media_type(block.mime_type)
+            source = _binary_source(media_type, block.data, expected_family=block.type)
+        elif isinstance(block, EmbeddedResource):
+            resource = block.resource
+            if isinstance(resource, TextResourceContents):
+                media_type = normalize_media_type(resource.mime_type or "text/plain")
+                if media_type is not None:
+                    try:
+                        source = _media_source(media_type, resource.text.encode())
+                    except UnicodeEncodeError:
+                        pass
             else:
-                return None
-        except ValueError:
-            # Malformed media is still an occurrence, but has no decoded digest or size.
-            pass
+                mime = resource.mime_type
+                media_type = normalize_media_type(
+                    mime if mime is not None else "application/octet-stream"
+                )
+                source = _binary_source(media_type, resource.blob)
         else:
-            fields.update(sha256=hashlib.sha256(raw).hexdigest(), size_bytes=len(raw))
-    if mime and _MIME_TYPE.fullmatch(mime):
-        fields["mime_type"] = mime
+            return None
+
+    if media_type is not None:
+        fields["mime_type"] = media_type
+    if source is not None:
+        fields.update(
+            source=source,
+            retention="digest_only",
+            sha256=source["digest"].removeprefix("urn:sha256:"),
+            size_bytes=source["size_bytes"],
+        )
     return fields
 
 
@@ -125,72 +138,228 @@ def tool_json(value: object) -> object:
     return None
 
 
-def content_parts(blocks: Iterable[object]) -> list[dict[str, Any]]:
-    """Preserve MCP block order without forwarding metadata or resource URLs."""
-    return _project_content(blocks)[0]
+type _ActionMediaOrigin = Literal["mcp", "local_tool"]
+type _MediaOrigin = Literal["user", "model"] | _ActionMediaOrigin
 
 
-def _project_content(blocks: Iterable[object]) -> tuple[list[dict[str, Any]], int]:
-    parts: list[dict[str, Any]] = []
-    omitted = 0
-    for block in blocks:
+def normalize_media_type(mime: str) -> str | None:
+    """Validate the base media type; do not expose arbitrary MIME parameters."""
+    if re.search(r"[\x00-\x08\x0a-\x1f\x7f]", mime):
+        return None
+    base = mime.partition(";")[0].strip(" \t")
+    return base.lower() if _MIME_TYPE.fullmatch(base) else None
+
+
+def describe_media_bytes(mime: str, raw: bytes) -> dict[str, Any] | None:
+    """Build a source descriptor over the exact supplied bytes, with no URI."""
+    if (normalized := normalize_media_type(mime)) is None:
+        return None
+    return _media_source(normalized, raw)
+
+
+def _media_source(media_type: str, raw: bytes) -> dict[str, Any]:
+    return {
+        "media_type": media_type,
+        "digest": f"urn:sha256:{hashlib.sha256(raw).hexdigest()}",
+        "size_bytes": len(raw),
+    }
+
+
+def _audio_parameters(mime: str) -> dict[str, int]:
+    header = Message()
+    header["content-type"] = mime
+    try:
+        fields = header.get_params(failobj=[])
+    except (TypeError, ValueError):
+        # Broken RFC 2231 continuations do not make the bytes unavailable.
+        return {}
+    parameters: dict[str, int] = {}
+    for key, value in fields:
+        name = key.lower()
+        if (
+            name in {"rate", "channels"}
+            and isinstance(value, str)
+            and re.fullmatch(r"[0-9]{1,6}", value)
+            and (number := int(value))
+        ):
+            parameters.setdefault(name, number)
+    return parameters
+
+
+def _binary_source(
+    media_type: str | None, encoded: str, *, expected_family: str | None = None
+) -> dict[str, Any] | None:
+    if media_type is None or (
+        expected_family is not None and not media_type.startswith(f"{expected_family}/")
+    ):
+        return None
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        return None
+    # b64decode's strict mode can still accept redundant padding and nonzero
+    # pad bits on supported Python versions. Only the final quantum needs
+    # re-encoding to check canonical padding.
+    tail = len(raw) % 3
+    if len(encoded) != ((len(raw) + 2) // 3) * 4 or (
+        tail and not encoded.endswith(base64.b64encode(raw[-tail:]).decode("ascii"))
+    ):
+        return None
+
+    return _media_source(media_type, raw)
+
+
+def _binary_part(
+    mime: str,
+    encoded: str,
+    *,
+    origin: _MediaOrigin | None,
+    expected_family: str | None = None,
+) -> dict[str, Any] | None:
+    source = _binary_source(normalize_media_type(mime), encoded, expected_family=expected_family)
+    if source is None:
+        return None
+    media_type = source["media_type"]
+    family = media_type.partition("/")[0]
+    audio_parameters = _audio_parameters(mime) if family == "audio" and ";" in mime else None
+    if origin is not None:
+        source["uri"] = base64_data_url(media_type, encoded)
+    return {
+        "type": family if family in {"image", "audio", "video"} else "document",
+        "source": source,
+        "extensions": _extensions(
+            media_version=1,
+            occurrence_id=uuid4().hex if origin is not None else None,
+            origin=origin,
+            retention="inline" if origin is not None else "digest_only",
+            audio_parameters=audio_parameters or None,
+        ),
+    }
+
+
+def observation_content_parts(blocks: Iterable[object]) -> list[dict[str, Any]]:
+    """Snapshot visible content without retaining binary bytes, URLs, or occurrence IDs."""
+    return _project_content(blocks, origin=None)[0]
+
+
+type _Fields = dict[str, Any]
+
+
+def _project_content(
+    blocks: Iterable[object], *, origin: _MediaOrigin | None
+) -> tuple[list[_Fields], list[_Fields], list[tuple[int, _Fields]]]:
+    parts: list[_Fields] = []
+    indexed_media: list[tuple[int, _Fields]] = []
+    withheld = malformed = 0
+    for index, block in enumerate(blocks):
         if isinstance(block, TextContent):
             parts.append({"type": "text", "text": block.text})
-        elif isinstance(block, (ImageContent, AudioContent)):
-            mime = block.mime_type
-            if mime.lower().startswith(f"{block.type}/"):
-                parts.append(
-                    {
-                        "type": block.type,
-                        "source": {"media_type": mime, "uri": base64_data_url(mime, block.data)},
-                    }
-                )
-            else:
-                omitted += 1
+            continue
+
+        if isinstance(block, (ImageContent, AudioContent)):
+            part = _binary_part(
+                block.mime_type, block.data, origin=origin, expected_family=block.type
+            )
         elif isinstance(block, EmbeddedResource):
             resource = block.resource
             if isinstance(resource, TextResourceContents):
                 parts.append({"type": "text", "text": resource.text})
-            else:
-                mime = resource.mime_type or "application/octet-stream"
-                parts.append(
-                    {
-                        "type": "document",
-                        "source": {"media_type": mime, "uri": base64_data_url(mime, resource.blob)},
-                    }
-                )
+                continue
+            mime = (
+                resource.mime_type if resource.mime_type is not None else "application/octet-stream"
+            )
+            part = _binary_part(mime, resource.blob, origin=origin)
         elif isinstance(block, ResourceLink):
-            omitted += 1
-    return parts, omitted
+            withheld += 1
+            continue
+        else:
+            continue
+
+        if part is None:
+            malformed += 1
+        else:
+            parts.append(part)
+            indexed_media.append((index, part))
+
+    redactions = []
+    if withheld:
+        redactions.append(_policy_omission(withheld))
+    if malformed:
+        redactions.append(
+            {
+                "strategy": "omitted",
+                "reason": "other",
+                "code": "malformed_media",
+                "count": malformed,
+            }
+        )
+    return parts, redactions, indexed_media
 
 
-def _omissions(key: str, count: int | None = None) -> dict[str, Any]:
-    redaction = compact_dict({"strategy": "omitted", "reason": "policy", "count": count})
-    return {key: {"redactions": [redaction]}}
+def _owner_content(
+    owner: CallToolResult | PromptMessageExtended,
+    origin: _MediaOrigin | None,
+    media: MediaBindings | None,
+) -> tuple[list[_Fields], list[_Fields]]:
+    parts, redactions, indexed_media = _project_content(owner.content, origin=origin)
+    if media is not None:
+        media.bind(owner, indexed_media)
+    return parts, redactions
 
 
-def user_step(message: PromptMessageExtended | str) -> dict[str, Any]:
+def _policy_omission(count: int | None = None) -> dict[str, Any]:
+    return compact_dict({"strategy": "omitted", "reason": "policy", "count": count})
+
+
+def user_step(
+    message: PromptMessageExtended | str, *, media: MediaBindings | None = None
+) -> dict[str, Any]:
     """A newly delivered user input, never history, tool results or channels."""
     if isinstance(message, str):
         return {"source": "user", "content": [{"type": "text", "text": message}]}
-    parts, omitted = _project_content(message.content)
+    parts, redactions = _owner_content(message, "user", media)
     step: dict[str, Any] = {"source": "user", "content": parts}
-    if omitted:
-        step["modified_fields"] = _omissions("content", omitted)
+    if redactions:
+        step["modified_fields"] = {"content": {"redactions": redactions}}
     return step
 
 
-def action_result(result: CallToolResult, *, exclude_tool_errors: bool = False) -> dict[str, Any]:
+def action_result(
+    result: CallToolResult,
+    *,
+    exclude_tool_errors: bool = False,
+    origin: _ActionMediaOrigin = "mcp",
+    media: MediaBindings | None = None,
+) -> dict[str, Any]:
     """Map returned tool content, never a caught exception or the result envelope."""
+    return _project_action_result(
+        result, exclude_tool_errors=exclude_tool_errors, origin=origin, media=media
+    )
+
+
+def observation_action_result(
+    result: CallToolResult, *, exclude_tool_errors: bool = False
+) -> dict[str, Any]:
+    """Describe a tool result snapshot without archiving media or reintroducing occurrences."""
+    return _project_action_result(result, exclude_tool_errors=exclude_tool_errors, origin=None)
+
+
+def _project_action_result(
+    result: CallToolResult,
+    *,
+    exclude_tool_errors: bool,
+    origin: _ActionMediaOrigin | None,
+    media: MediaBindings | None = None,
+) -> dict[str, Any]:
     patch: dict[str, Any] = {"errored": bool(result.is_error)}
     if result.is_error:
         patch["error"] = {"code": "tool_error"}
         if exclude_tool_errors:
             if result.content or result.structured_content is not None:
-                patch["modified_fields"] = _omissions("output")
+                patch["modified_fields"] = {"output": {"redactions": [_policy_omission()]}}
             return patch
 
-    output, omitted = _project_content(result.content)
+    output, redactions = _owner_content(result, origin, media)
     if result.structured_content is not None:
         data = tool_json(result.structured_content)
         if data is not None:
@@ -198,8 +367,8 @@ def action_result(result: CallToolResult, *, exclude_tool_errors: bool = False) 
                 {"type": "data", "data": data if isinstance(data, dict) else {"value": data}}
             )
     patch["output"] = output
-    if omitted:
-        patch["modified_fields"] = _omissions("output", omitted)
+    if redactions:
+        patch["modified_fields"] = {"output": {"redactions": redactions}}
     return patch
 
 
@@ -212,9 +381,10 @@ def action_rejection(
     result: CallToolResult,
     *,
     exclude_tool_errors: bool,
+    media: MediaBindings | None = None,
 ) -> dict[str, Any]:
     """Project the model-facing rejection without rewriting the requested name or arguments."""
-    patch = action_result(result, exclude_tool_errors=exclude_tool_errors)
+    patch = action_result(result, exclude_tool_errors=exclude_tool_errors, media=media)
     patch["error"] = {
         "code": "tool_unavailable" if reason == "unavailable" else "tool_review_denied"
     }
@@ -337,6 +507,7 @@ def agent_step(
     action_ids: dict[str, str],
     model: str | None,
     *,
+    media: MediaBindings | None = None,
     live: bool = False,
     attempt_timing: InferenceTiming | None = None,
     request_duration_ms: float | None = None,
@@ -397,8 +568,15 @@ def agent_step(
         )
         omitted += sum(bool(text) for text in thoughts) + len(message.tool_calls or {})
         thoughts, parts = [], []
+        redactions = (
+            [_policy_omission()]
+            if isinstance(failure, RepetitionDetected)
+            else [_policy_omission(omitted)]
+            if omitted
+            else []
+        )
     else:
-        parts, omitted = _project_content(message.content)
+        parts, redactions = _owner_content(message, "model", media)
     content: list[dict[str, Any]] = []
     for text in thoughts:
         reasoning: dict[str, Any] = {"text": text}
@@ -433,13 +611,7 @@ def agent_step(
             "source": "agent",
             "model": model_info or None,
             "content": content,
-            "modified_fields": (
-                _omissions("content")
-                if isinstance(failure, RepetitionDetected)
-                else _omissions("content", omitted)
-                if omitted
-                else None
-            ),
+            "modified_fields": ({"content": {"redactions": redactions}} if redactions else None),
             "actions": actions or None,
             "metrics": metrics or None,
             "stop_reason": stop,
