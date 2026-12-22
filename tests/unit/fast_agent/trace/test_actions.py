@@ -417,8 +417,12 @@ async def test_ptc_failure_reconciles_with_v1_without_replaying_the_tool(
     assert request.tool_calls
     request.tool_calls["outer"].params.arguments = {"code": "await lookup(dataset='old')"}
     try:
-        policy = {"exclude_tool_errors": True} if exclude_errors else {}
-        async with trace.capture_run(output, session_id="test", **policy):
+        capture = (
+            trace.capture_run(output, session_id="test", exclude_tool_errors=True)
+            if exclude_errors
+            else trace.capture_run(output, session_id="test")
+        )
+        async with capture:
             trace.model_returned(request)
             result = await agent.run_tools(request)
     finally:
