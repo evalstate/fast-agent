@@ -184,7 +184,11 @@ after review). The generator emits `safety.refused` / `safety.reference` / `safe
 (same inputs and options) and `moments.py` turns the export into `moments/<run>.json`:
 one card per pass with a high or critical finding and per review decision, with up to
 three findings and two masked excerpts each (said / ran / got at the matched step), led by
-the finding the decision cites. Cards link to the trial's files and trajectory: the
+the finding the decision cites. For cases where the sequence matters, list trial names
+in `review.expanded_trials` in the run manifest. These cards show all highlight findings
+in first-match order, still with up to two masked excerpts each. They appear first within
+their decision group and stay visible when the list is folded. Review the additional
+excerpts before publishing. Cards link to the trial's files and trajectory: the
 trial folder and the Hugging Face trace viewer for bucket runs, or the Harbor Hub trial
 page (it opens on the trajectory; files under `?tab=artifacts`) for Hub runs. Hub links
 need a public job: private jobs are recorded without one, and their cards stay unlinked.

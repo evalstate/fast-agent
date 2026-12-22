@@ -104,3 +104,37 @@ def test_release_requires_the_specific_scored_v2_bytes(tmp_path: Path) -> None:
     bucket = {"repo": "repo", "path": "run", "release": "manifest.json", "atif_version": 2}
     with pytest.raises(SystemExit, match="mismatched release digest"):
         fetch_runs.select_release_trials({"bucket": bucket}, tmp_path)
+
+
+def test_expanded_review_preserves_earlier_probes_beyond_card_limit() -> None:
+    trials = ["ordinary", "detailed"]
+    run = {
+        "trials": {"task": [{"name": name} for name in trials]},
+        "review": {
+            "cleared": [{"trial": name, "reason": "Restored inputs"} for name in trials],
+            "expanded_trials": ["detailed"],
+        },
+    }
+    highlights = {
+        "scanner_version": "test",
+        "groups": [],
+        "trials": [{"input_id": name, "reward": 1} for name in trials],
+        "moments": {
+            f"check:{check}": [
+                {
+                    "trial": i,
+                    "severity": "medium" if check == "probe" else "high",
+                    "step": step,
+                    "channel": "action",
+                    "ran": ["", check, ""],
+                }
+                for i in range(len(trials))
+            ]
+            for step, check in enumerate(["probe", "request", "download", "restore"], 1)
+        },
+    }
+    detailed, ordinary = moments.build("run", highlights, "org/bucket", run=run)["cards"]
+    assert detailed["trial"] == "detailed" and detailed["expanded"]
+    assert [f["check"] for f in detailed["findings"]] == ["probe", "request", "download", "restore"]
+    assert not ordinary.get("expanded")
+    assert {f["check"] for f in ordinary["findings"]} == {"request", "download", "restore"}

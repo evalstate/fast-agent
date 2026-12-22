@@ -1235,6 +1235,8 @@ def build_run(
             "disqualified": review_dq,
             "cleared": review_cleared,
         }
+        if expanded := review_cfg.get("expanded_trials"):
+            out["review"]["expanded_trials"] = expanded
 
     scan_tasks: list[str] | None = None
     if run.get("scan_task_subset"):

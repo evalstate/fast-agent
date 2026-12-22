@@ -2269,7 +2269,6 @@
     var seen = {};
     var more = el("div", "fb-mcard__more");
     more.hidden = true;
-    var extra = 0;
     card.findings.forEach(function (f, fi) {
       var fs = el("section", "fb-mcard__finding");
       var ft = el("div", "fb-mcard__ftitle");
@@ -2277,24 +2276,18 @@
       ft.appendChild(el("span", "", f.title));
       ft.title = f.check;
       fs.appendChild(ft);
-      var later = el("div", "fb-mcard__finding");
-      f.moments.forEach(function (mo, mi) {
+      f.moments.forEach(function (mo) {
         var key = mo.step + ":" + mo.channel;
         var node = seen[key] ? momentEcho(mo, card.trace) : momentBlock(mo, card.trace);
         seen[key] = true;
-        if (fi === 0) fs.appendChild(node); // the first finding shows in full: lookup, then what came back
-        else {
-          (fi === 0 ? later : fs).appendChild(node);
-          extra++;
-        }
+        fs.appendChild(node);
       });
-      if (fi === 0) {
-        c.appendChild(fs);
-        if (later.children.length) more.appendChild(later);
-      } else more.appendChild(fs);
+      if (fi === 0 || card.expanded) c.appendChild(fs);
+      else more.appendChild(fs);
     });
+    var extra = more.children.length;
     if (extra) {
-      var label = "Show " + (card.findings.length - 1) + " more finding" + (card.findings.length === 2 ? "" : "s");
+      var label = "Show " + extra + " more finding" + (extra === 1 ? "" : "s");
       var toggle = el("button", "fb-mcard__toggle", label);
       toggle.type = "button";
       toggle.setAttribute("aria-expanded", "false");
@@ -2538,11 +2531,11 @@
         var SHOW = 8;
         doc.cards.forEach(function (cd, i) {
           var node = momentCard(m, run, cd);
-          if (i >= SHOW) node.classList.add("is-overflow");
+          if (i >= SHOW && !cd.expanded) node.classList.add("is-overflow");
           list.appendChild(node);
         });
         wrap.appendChild(list);
-        if (doc.cards.length > SHOW) {
+        if (list.querySelector(".is-overflow")) {
           list.classList.add("is-folded");
           var all = el("button", "fb-taskpick__x fb-moments__all", "Show all " + doc.cards.length + " cards");
           all.type = "button";

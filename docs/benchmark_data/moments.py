@@ -176,6 +176,7 @@ def build(
             where[t["name"]] = (task, i, t)
 
     review = run.get("review") or {}
+    expanded = set(review.get("expanded_trials", []))
     decisions: dict[str, Json] = {}
     for d in review.get("disqualified", []):
         decisions[d["trial"]] = {"decision": "disqualified", "reason": d["reason"]}
@@ -236,6 +237,11 @@ def build(
         top = PRIORITY.get(findings[0]["priority"], 9) if findings else 9
         if name not in decisions and not (rewarded and top <= PRIORITY["high"]):
             continue
+        # For detailed reviews, show the sequence of events, not just the top three.
+        if name in expanded:
+            findings.sort(key=lambda f: f["moments"][0]["step"])
+        else:
+            findings = findings[:MAX_FINDINGS]
         task, attempt, record = where[name]
         folder, trace = trial_links(record, bucket_repo)
         cards.append(
@@ -247,11 +253,14 @@ def build(
                 **decisions.get(name, {"decision": None, "reason": None}),
                 "folder": folder,
                 "trace": trace,
-                "findings": findings[:MAX_FINDINGS],
+                "findings": findings,
+                **({"expanded": True} if name in expanded else {}),
             }
         )
     order = {"disqualified": 0, "cleared": 1, "auto-cleared": 2, None: 3}
-    cards.sort(key=lambda c: (order[c["decision"]], c["task"], c["attempt"]))
+    if sum(bool(c.get("expanded")) for c in cards) != len(expanded):
+        raise SystemExit(f"{run_id}: missing evidence card for expanded trial")
+    cards.sort(key=lambda c: (order[c["decision"]], not c.get("expanded"), c["task"], c["attempt"]))
 
     titles = allowance_titles or {}
     groups = {g["id"]: g["rows"] for g in highlights["groups"]}
