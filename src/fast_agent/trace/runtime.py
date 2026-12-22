@@ -172,6 +172,12 @@ class Capture:
         self._session_extension: dict[str, object] = {
             "version": 1,
             "media_version": 1,
+            "producer": {
+                "name": "fast-agent",
+                "version": self.agent_version,
+                "capture_mode": "direct",
+                "event_producer": True,
+            },
             "run_id": self.context.run_id,
             "root_run_id": self.context.root_run_id,
         }

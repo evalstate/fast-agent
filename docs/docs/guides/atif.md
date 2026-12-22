@@ -79,10 +79,16 @@ sharing either file.
 
 ## Example recordings
 
-The [ATIF examples bucket](https://huggingface.co/buckets/evalstate/atif-v2-demo) contains unmodified fast-agent output
-from offline tests. The inputs and provider responses are synthetic.
-The bucket README links each example to its files and includes the
-commands to inspect and reproduce them.
+The [ATIF examples bucket](https://huggingface.co/buckets/evalstate/atif-v2-demo) is a historical snapshot
+of unmodified **fast-agent 0.11.0** output from offline tests. The inputs and
+provider responses are synthetic. The bucket README has the commands for
+that snapshot.
+
+To generate the newer examples from a **0.11.3 development checkout**, see
+the [local demo guide](https://github.com/evalstate/fast-agent/tree/dev/0.11.3/docs/atif-v2-demo).
+It adds direct-capture provenance, resolved instructions, failure-policy
+comparisons and externalized media. Those recordings are generated locally,
+not hosted in the historical bucket.
 
 | Example | Compare |
 | --- | --- |
@@ -352,8 +358,9 @@ The standalone `action.rejected` record describes the same rejection. Its
 trajectory and `action_id` when present, not on `call_id` alone. Older
 recordings may only have the standalone record.
 
-By default, both files include rejection messages and returned error output
-for native and nested calls. This can include credentials, paths and
+By default in 0.11.3, both files include rejection messages and returned
+error output for native and nested calls. Returned errors have been included
+by default since 0.11.2. This can include credentials, paths and
 tracebacks. To omit this output while retaining the error status, code and
 a `modified_fields.output` omission marker:
 
@@ -438,6 +445,32 @@ Set `exclude_tool_errors=True` on `capture_run` to omit returned tool
 error output. The same file naming and privacy rules apply as for
 [`fast-agent go --atif2`](../ref/go_command.md#native-atif-v2-capture).
 
+## Identify a direct recording
+
+In fast-agent 0.11.3, the live recorder writes this declaration at
+`event.session.extensions["ai.fast-agent"].producer` in the journal and
+`session.extensions["ai.fast-agent"].producer` in the consolidated file:
+
+```json
+{"name":"fast-agent","version":"0.11.3","capture_mode":"direct","event_producer":true}
+```
+
+`producer.version` is the installed `fast-agent-mcp` distribution version
+(`"unknown"` if no distribution metadata is available). The surrounding
+namespace's `version: 1` is the extension schema version, not the
+producer version. Session patches for timing or incomplete usage keep the
+producer declaration, lineage and media version.
+
+`direct` means fast-agent emitted the events as the run happened.
+Consolidating that event journal does not change its origin. An adaptation
+from `native_logs` builds an ATIF representation from a runner's own logs;
+a major-version conversion translates an existing ATIF document, for example
+v1.8 → v2. Neither creates evidence of direct capture. Importers and converters
+should not add this declaration or use a copied declaration to label their
+derived output direct. If it is absent, the origin is not stated here (older
+fast-agent recordings can still be direct). This is a fast-agent extension,
+not a standard ATIF field or cryptographic proof of origin.
+
 ## fast-agent extensions in ATIF v2
 
 fast-agent uses one namespace, `ai.fast-agent`, with `version: 1` inside it.
@@ -447,7 +480,7 @@ describe, under `extensions["ai.fast-agent"]`:
 
 | Object | Additional fields |
 | --- | --- |
-| Session | `run_id`, `root_run_id`, `parent_run_id`, `capture_duration_ms` |
+| Session | [`producer`](#identify-a-direct-recording), `media_version`, `run_id`, `root_run_id`, `parent_run_id`, `capture_duration_ms` |
 | Session and trajectory | `provider_usage_complete`, `token_totals` for incomplete accounting |
 | Agent step | `usage_status`, `input_images`, `in_progress`, `receipt` (stream snapshot), `stop_reason`, `phase`, `empty_response`, `error_content_omitted`, `order_inferred`, `stream_events_received`, `timeout_seconds`, `request_duration_ms` |
 | Step metrics | `timing_scope`, `time_to_response_ms` (first non-reasoning activity), `usage_schema`, `upstream_provider`, `requested_service_tier`, `service_tier`, `tool_use_prompt_tokens`, `observed_cost_usd_lower_bound`, `excluded_subsets` (inconsistent cache or reasoning counts) |

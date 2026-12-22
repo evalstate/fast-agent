@@ -267,6 +267,9 @@ class _Budget:
             self._sizes[digest] = size
             self._total += size
 
+    def blob_uris(self) -> tuple[str, ...]:
+        return tuple(_uri(digest) for digest in self._sizes)
+
 
 class MediaStore:
     """Store media relative to a trace's parent; never follow arbitrary URIs.
@@ -289,6 +292,10 @@ class MediaStore:
     def verify(self, record: _Object) -> None:
         """Verify one raw record, with separate accounting from capture."""
         _walk(record, self._verify_part, writing=False)
+
+    def verified_blob_uris(self) -> tuple[str, ...]:
+        """Relative URIs of blob dependencies seen by successful verification."""
+        return self._verified.blob_uris()
 
     def _externalize_part(self, part: _Object) -> _Object:
         return self._part(part, writing=True)

@@ -24,6 +24,7 @@ from fast_agent.context import Context
 from fast_agent.mcp.helpers.content_helpers import get_text
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.ptc import PTC_TOOL_NAME
+from fast_agent.session.trace_export_atif import write_atif_trajectory
 from fast_agent.trace.writer import journal_path
 from fast_agent.types import PromptMessageExtended
 from tests.unit.fast_agent.history.test_atif_reconstruction import _trajectory
@@ -400,8 +401,14 @@ async def test_ptc_search_and_local_call_are_nested_not_extra_agent_steps(tmp_pa
     assert sum(r["type"] == "step" for r in steps) == 1
 
 
-async def test_ptc_failure_reconciles_with_v1_without_replaying_the_tool(tmp_path: Path) -> None:
+@pytest.mark.parametrize("exclude_errors", [False, True], ids=["default", "excluded"])
+async def test_ptc_failure_reconciles_with_v1_without_replaying_the_tool(
+    tmp_path: Path, exclude_errors: bool
+) -> None:
+    calls = []
+
     def lookup(dataset: str) -> str:
+        calls.append(dataset)
         raise ValueError(f"{dataset} moved; use new-name")
 
     agent = _agent(McpAgent, lookup, ptc=True)
@@ -410,27 +417,41 @@ async def test_ptc_failure_reconciles_with_v1_without_replaying_the_tool(tmp_pat
     assert request.tool_calls
     request.tool_calls["outer"].params.arguments = {"code": "await lookup(dataset='old')"}
     try:
-        async with trace.capture_run(output, session_id="test"):
+        policy = {"exclude_tool_errors": True} if exclude_errors else {}
+        async with trace.capture_run(output, session_id="test", **policy):
             trace.model_returned(request)
             result = await agent.run_tools(request)
     finally:
         await agent.shutdown()
 
-    v1 = _trajectory([request, result], tmp_path).to_json_dict()
+    legacy_path = tmp_path / "trajectory.json"
+    write_atif_trajectory(_trajectory([request, result], tmp_path), legacy_path)
+    assert calls == ["old"]
+    v1 = json.loads(legacy_path.read_bytes())
     [legacy] = v1["steps"][0]["observation"]["results"]
     [child] = legacy["extra"]["ptc_calls"]
     records = [json.loads(line) for line in output.read_bytes().splitlines()]
     [native] = [row["step"]["actions"][0] for row in records if row["type"] == "step"]
     assert native["extensions"]["ai.fast-agent"]["provider_call_id"] == legacy["source_call_id"]
     assert native["errored"] is legacy["extra"]["is_error"] is True
-    assert native["output"][0]["text"] == legacy["content"]
+    assert "old moved; use new-name" in legacy["content"]
     start, end = [row["extension"]["data"] for row in records if row["type"] == "extension"]
     assert start["provider_call_id"] == child["id"]
     assert start["arguments"] == child["arguments"] == {"dataset": "old"}
     assert start["parent_action_id"] == native["action_id"]
     assert start["action_id"] == end["action_id"]
     assert end["errored"] is child["is_error"] is True
-    assert "old moved; use new-name" in end["output"][0]["text"]
+    if exclude_errors:
+        for receipt in (native, end):
+            assert not receipt.get("output")
+            assert receipt["modified_fields"]["output"]["redactions"] == [
+                {"strategy": "omitted", "reason": "policy"}
+            ]
+    else:
+        assert native["output"][0]["text"] == legacy["content"]
+        assert "old moved; use new-name" in end["output"][0]["text"]
+    for path in (output, journal_path(output)):
+        assert ("old moved; use new-name" in path.read_text()) is not exclude_errors
 
 
 async def test_local_error_result_includes_returned_diagnostic_by_default(tmp_path: Path) -> None:

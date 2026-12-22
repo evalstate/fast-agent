@@ -52,19 +52,19 @@ def lookup() -> str:
 
 async def test_initial_resolved_instructions_are_recorded_once(tmp_path: Path) -> None:
     agent = LlmAgent(AgentConfig("worker", instruction="Workspace: {{workspaceRoot}}"))
-    agent.set_instruction_context({"workspaceRoot": "/first"})
+    agent.set_instruction_context({"workspaceRoot": "demo-fixture"})
     await agent.attach_llm(_offline)
     output = tmp_path / "instructions.atif.jsonl"
     async with capture_run(output):
         await agent.send("go")
-        assert "Workspace: /first" in journal_path(output).read_text()
+        assert "Workspace: demo-fixture" in journal_path(output).read_text()
         agent.set_instruction("Replacement instructions")
         await agent.send("continue")
 
     (trajectory,) = _records(output, "trajectory")
     assert trajectory["agent"]["name"] == "worker"
-    assert trajectory["agent"]["system_instructions"] == "Workspace: /first"
-    assert journal_path(output).read_text().count("Workspace: /first") == 1
+    assert trajectory["agent"]["system_instructions"] == "Workspace: demo-fixture"
+    assert journal_path(output).read_text().count("Workspace: demo-fixture") == 1
     assert [s["source"] for s in _records(output, "step")] == ["user", "agent"] * 2
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import datetime
+from importlib.metadata import version
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -28,6 +29,7 @@ from fast_agent.llm.usage_tracking import (
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.session.trace_export_common import message_usage_report
 from fast_agent.trace import capture_run
+from fast_agent.trace.propagation import new_context
 from fast_agent.trace.writer import journal_path
 from fast_agent.types import LlmStopReason, PromptMessageExtended, RequestParams
 
@@ -156,8 +158,31 @@ async def test_transport_failure_is_an_attempt_even_without_a_receipt(
     llm = Flaky()
     llm.retry_count = 1
     llm.retry_backoff_seconds = 0
-    async with capture_run(output):
+    parent = new_context(tmp_path / "parent.atif.jsonl", None)
+    producer = {
+        "name": "fast-agent",
+        "version": version("fast-agent-mcp"),
+        "capture_mode": "direct",
+        "event_producer": True,
+    }
+    async with capture_run(output, parent=parent):
         await llm.generate([Prompt.user("hello")])
+        patches = [
+            event["session"]["extensions"]["ai.fast-agent"]
+            for event in _rows(journal_path(output), "event")
+            if "session" in event
+        ]
+        assert "provider_usage_complete" not in patches[0]
+        assert patches[-1].get("provider_usage_complete") is (None if charged else False)
+    (session,) = _rows(output, "session")
+    ns = session["extensions"]["ai.fast-agent"]
+    for patch in [*patches, ns]:
+        assert patch["producer"] == producer
+        assert patch["version"] == patch["media_version"] == 1
+        assert patch["parent_run_id"] == parent.run_id
+        assert patch["root_run_id"] == parent.root_run_id
+        assert patch["run_id"] == ns["run_id"] != parent.run_id
+    assert ns["capture_duration_ms"] >= 0
     failed, succeeded = _rows(output, "step")
     assert failed["error"]["code"] == "provider_error"
     assert failed.get("metrics", {}).get("input_tokens") == (7 if charged else None)
@@ -171,8 +196,8 @@ async def test_transport_failure_is_an_attempt_even_without_a_receipt(
     else:
         assert "total_cost_usd" not in totals
         assert trajectory["extensions"]["ai.fast-agent"]["provider_usage_complete"] is False
-        (session,) = _rows(output, "session")
-        assert session["extensions"]["ai.fast-agent"]["token_totals"] == "observed_lower_bounds"
+        assert ns["provider_usage_complete"] is False
+        assert ns["token_totals"] == "observed_lower_bounds"
     assert "private diagnostic" not in journal_path(output).read_text()
 
 

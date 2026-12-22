@@ -64,7 +64,7 @@ Structured output still writes only JSON to stdout. See
 - `--trajectory-output <path>`: Write a self-contained ATIF v1.8 JSON trajectory for a one-shot run
 - `--trajectory-format atif`: Select the direct trajectory format (currently ATIF)
 - `--atif2-output`, `--atif2 <path.atif.jsonl>`: Capture a native ATIF v2 event journal and consolidated trajectory. Both paths must be new. Retained media uses a [sibling `blobs/` directory](../guides/atif.md#record-a-new-run).
-- `--atif2-exclude-tool-errors`: With `--atif2`, omit pre-dispatch rejection messages and failed tools' returned output from both files, keeping the error status and code. By default, both files include [returned error output](../guides/atif.md#diagnose-a-failed-tool), which can contain sensitive diagnostics.
+- `--atif2-exclude-tool-errors`: With `--atif2`, omit pre-dispatch rejection messages and returned error output, including nested calls, from the journal and consolidated file. Error status and code remain. By default both files include [these diagnostics](../guides/atif.md#diagnose-a-failed-tool), which can contain sensitive data. This does not change what the model receives or redact a separate v1.8 export.
 
 For Harbor-style one-shot execution, keep the Fast-Agent result artifact and
 the interoperability trajectory separate:
@@ -225,6 +225,9 @@ fast-agent go --message "$INSTRUCTION" --shell \
 - `trajectory.atif.jsonl` is published after validation and consolidation on
   exit, including handled cancellation. Use a local filesystem supporting hard
   links. A recording error fails the requested export, not the tool call.
+- Both v2 files include a [direct-capture producer declaration](../guides/atif.md#identify-a-direct-recording).
+  Review first-request system instructions, error diagnostics and any
+  sibling media blobs before sharing either file.
 
 See [Agent Traces](../guides/agent-traces.md) for format selection and
 [ATIF v2](../guides/atif.md) for inspection, recovery and Python capture.
