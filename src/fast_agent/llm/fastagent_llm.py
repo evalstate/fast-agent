@@ -23,7 +23,6 @@ from typing import (
 )
 
 from mcp_types import GetPromptResult, Tool
-from pydantic_core import from_json
 from rich.text import Text
 
 import fast_agent.trace as trace
@@ -1844,7 +1843,9 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             text = get_text(message.content[-1]) if message.content else ""
             text = text or ""
             text = self._prepare_structured_text(text)
-            json_data = from_json(text, allow_partial=True)
+            # Parse the first complete JSON value. Text after it is ignored, but a value
+            # cut off mid-way (e.g. at max_tokens) is an error, not a shorter result.
+            json_data, _ = json.JSONDecoder().raw_decode(text.strip())
             validated_model = model.model_validate(json_data)
             return validated_model, message
         except ValueError as e:

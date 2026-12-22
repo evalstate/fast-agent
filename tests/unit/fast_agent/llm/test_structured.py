@@ -30,6 +30,10 @@ class StructuredValue(BaseModel):
     value: str
 
 
+class StructuredTags(BaseModel):
+    tags: list[str]
+
+
 class _CompatibleStructuredHarness(OpenAICompatibleLLM):
     def __init__(self, model: str = "qwen/qwen3-32b") -> None:
         super().__init__(model=model, context=Context(config=Settings()))
@@ -172,6 +176,27 @@ async def test_structured_with_bad_json():
     result, _ = await llm.structured([Prompt.user(json_str)], model=StructuredResponse)
 
     assert None is result
+
+
+@pytest.mark.asyncio
+async def test_structured_rejects_truncated_json():
+    # A response cut off at max_tokens must not validate as a shorter list.
+    json_str = '{"tags": ["red", "green", "blu'
+
+    llm = PassthroughLLM(name="structured")
+    result, _ = await llm.structured([Prompt.user(json_str)], model=StructuredTags)
+
+    assert result is None
+
+
+@pytest.mark.asyncio
+async def test_structured_ignores_text_after_complete_json():
+    json_str = '{"value": "ok"}\n\nLet me know if you need anything else.'
+
+    llm = PassthroughLLM(name="structured")
+    result, _ = await llm.structured([Prompt.user(json_str)], model=StructuredValue)
+
+    assert result == StructuredValue(value="ok")
 
 
 @pytest.mark.asyncio
