@@ -4799,6 +4799,7 @@ class LiveComposer(Widget):
         self._history_index: int | None = None
         self._draft_before_history: str = ""
         self._current_candidates: list[CompletionCandidate] = []
+        self._completion_snapshot: tuple[str, int] | None = None
         self._menu_idx: int | None = None
         self._menu_dismissed_buf: str | None = None
         self._force_open: bool = False
@@ -5027,6 +5028,7 @@ class LiveComposer(Widget):
         if self._async_comp_task is not None and not self._async_comp_task.done():
             self._async_comp_task.cancel()
         self._current_candidates = []
+        self._completion_snapshot = None
         self._menu_idx = None
         self._force_open = False
         self._menu_dismissed_buf = None
@@ -5267,6 +5269,7 @@ class LiveComposer(Widget):
         if self._completion_adapter.context_gen != self._last_context_gen:
             self._last_context_gen = self._completion_adapter.context_gen
             self._current_candidates = []
+            self._completion_snapshot = None
             self._menu_idx = None
         cands = self._current_candidates
         if not cands:
@@ -5402,6 +5405,7 @@ class LiveComposer(Widget):
         ):
             cands = []
         self._current_candidates = cands
+        self._completion_snapshot = (text, len(before)) if cands else None
         if cands:
             if cands[0].is_reference and self._menu_idx is None:
                 self._menu_idx = 0
@@ -5473,6 +5477,7 @@ class LiveComposer(Widget):
         self._last_context_gen = self._completion_adapter.context_gen
         if not text and not self._force_open:
             self._current_candidates = []
+            self._completion_snapshot = None
             self._render_completion_box([], None, text)
             return
         cands, ghost = self._completion_adapter.query(
@@ -5556,6 +5561,13 @@ class LiveComposer(Widget):
     def request_completion(self) -> None:
         # Run inline in the key handler so follow-up keys in the same burst see the completion.
         ta = self.query_one("#composer-input", _ComposerTextArea)
+        # Inline Tab can overtake TextArea.Changed. Candidate replacement spans
+        # and the selected row are only valid for the draft and caret that produced them.
+        if self._completion_snapshot is not None and self._completion_snapshot != (
+            ta.text,
+            self._cursor_offset(ta),
+        ):
+            self.invalidate_completions()
         # 1. Completion menu open -> accept selected item.
         if self.has_open_completion_menu():
             self.accept_completion()

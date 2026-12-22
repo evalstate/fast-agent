@@ -247,3 +247,51 @@ async def test_history_recall_burst_edits_recalled_entry_and_preserves_draft() -
         _post_burst(app, ("down", None))
         await pilot.pause()
         assert ta.text == "abc"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("initial", "cursor", "burst", "expected"),
+    [
+        pytest.param("/h", None, ("el", ("tab", "\t")), "/help ", id="type_then_tab"),
+        pytest.param(
+            "/he",
+            None,
+            (("backspace", "\x7f"), ("tab", "\t")),
+            "/history ",
+            id="backspace_then_tab",
+        ),
+        pytest.param("/hel", 2, (("end", None), ("tab", "\t")), "/help ", id="move_then_tab"),
+        pytest.param(
+            "/h", None, (("down", None), ("down", None), ("tab", "\t")), "/help ", id="selected_row"
+        ),
+        pytest.param("/hel", None, (("tab", "\t"), "me"), "/help me", id="tab_then_type"),
+    ],
+)
+async def test_tab_burst_uses_current_draft_and_selection(
+    initial: str, cursor: int | None, burst: tuple[BurstItem, ...], expected: str
+) -> None:
+    app = WorkbenchApp()
+    async with app.run_test(size=(100, 30)) as pilot:
+        composer = app.query_one(LiveComposer)
+        composer.focus_input()
+        composer.apply_external_edit(initial, cursor)
+        await pilot.pause()
+        assert composer.has_open_completion_menu()
+
+        _post_burst(app, *burst)
+        await pilot.pause()
+        assert app.get_buffer() == expected
+
+
+@pytest.mark.asyncio
+async def test_tab_then_enter_submits_completed_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = WorkbenchApp()
+    submitted: list[str] = []
+    monkeypatch.setattr(app, "_submit_text_direct", submitted.append)
+    async with app.run_test(size=(100, 30)) as pilot:
+        app.set_buffer("/m")
+        await pilot.pause()
+        _post_burst(app, "od", ("tab", "\t"), ("enter", "\r"))
+        await pilot.pause()
+        assert submitted == ["/model"]
