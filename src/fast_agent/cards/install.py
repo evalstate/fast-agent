@@ -39,6 +39,7 @@ from fast_agent.cards.provenance import (
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.home import CONFIG_FILENAMES, PREFERRED_CONFIG_FILENAME, find_config_in_directory
 from fast_agent.marketplace import git_sources as marketplace_git_sources
+from fast_agent.marketplace import provenance_io as marketplace_provenance_io
 from fast_agent.marketplace import source_models as marketplace_source_models
 from fast_agent.paths import HomePaths  # noqa: TC001 - runtime type hints on public exports
 from fast_agent.utils.async_utils import run_in_thread
@@ -154,7 +155,10 @@ def install_marketplace_card_pack_sync(
     home_paths.agent_cards.mkdir(parents=True, exist_ok=True)
     home_paths.tool_cards.mkdir(parents=True, exist_ok=True)
 
-    install_root = destination_root / pack.name
+    install_root = marketplace_provenance_io.resolve_managed_install_dir(
+        destination_root,
+        pack.name,
+    )
     if install_root.exists() and not replace_existing:
         raise FileExistsError(f"Card pack already exists: {pack.name}")
 
@@ -169,10 +173,10 @@ def install_marketplace_card_pack_sync(
 
     with tempfile.TemporaryDirectory(
         dir=destination_root,
-        prefix=f".{pack.name}.staging-",
+        prefix=f".{install_root.name}.staging-",
     ) as temp_dir_str:
         temp_dir = Path(temp_dir_str)
-        staged_pack_dir = temp_dir / pack.name
+        staged_pack_dir = temp_dir / install_root.name
         copied_source = _copy_pack_from_marketplace_source(
             pack,
             destination_dir=staged_pack_dir,
@@ -665,7 +669,17 @@ def _revoke_overwritten_ownership(
 
     destination_root = home_paths.card_packs.resolve()
     for owner, overwritten in overwritten_by_owner.items():
-        owner_dir = destination_root / owner
+        try:
+            owner_dir = marketplace_provenance_io.resolve_managed_install_dir(
+                destination_root,
+                owner,
+            )
+        except ValueError as exc:
+            logger.warning(
+                "Skipping overwritten card pack sidecar outside managed directory",
+                data={"owner": owner, "error": str(exc)},
+            )
+            continue
         source, error = read_installed_card_pack_source(owner_dir)
         if source is None:
             if error:
