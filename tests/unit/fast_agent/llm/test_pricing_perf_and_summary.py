@@ -402,6 +402,22 @@ def test_deepseek_flash_1214_pricing_is_route_specific() -> None:
     assert price_turn_usage(unrouted, catalog=catalog).cost_usd is None
 
 
+def test_hf_default_pricing_distinguishes_fireworks_from_legacy_together() -> None:
+    catalog = pricing.load_catalog(pricing.BUNDLED_CATALOG_PATH)
+    attempt = _attempt(
+        "moonshotai/Kimi-K3.1-Pro",
+        provider=Provider.HUGGINGFACE,
+        upstream_provider="fireworks-ai",
+        cache_read=400_000,
+    )
+    # Fireworks: 600k uncached @ $1 + 400k cached @ $0.10 + 100k output @ $5.
+    assert price_turn_usage(attempt, catalog=catalog).cost_usd == pytest.approx(1.14)
+    legacy = attempt.model_copy(update={"upstream_provider": "together"})
+    assert price_turn_usage(legacy, catalog=catalog).cost_usd == pytest.approx(2.28)
+    unknown = attempt.model_copy(update={"upstream_provider": None})
+    assert price_turn_usage(unknown, catalog=catalog).cost_usd is None
+
+
 def test_bundled_catalog_prices_a_shipped_model(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
