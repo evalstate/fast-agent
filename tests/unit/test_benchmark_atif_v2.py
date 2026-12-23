@@ -249,7 +249,7 @@ def test_mixed_scan_does_not_allow_another_trial_to_fall_back() -> None:
         {"scan_key": "first", "atif_version": 1, "task_name": "t", "reward": 0},
         {"scan_key": "second", "atif_version": 2, "task_name": "t", "reward": 1},
     ]
-    items = [
+    items: list[fetch_runs.Json] = [
         {
             "input_id": t["scan_key"],
             "input_status": "available",
