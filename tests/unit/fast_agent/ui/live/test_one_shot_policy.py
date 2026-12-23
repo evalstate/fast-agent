@@ -65,6 +65,8 @@ async def test_one_shot_keeps_minimal_receipt_when_interactive_none_is_configure
     async with one_shot_scrollback(AgentApp({agent.name: agent}), agent, "Prompt"):
         pass
     assert received == ["minimal"]
+
+
 def _open_pty(stack: ExitStack) -> tuple[int, TextIO]:
     master, slave = os.openpty()
     stack.callback(os.close, master)

@@ -1880,7 +1880,9 @@ async def dispatch_live_slash_command(
         return LiveSlashOutcome(handled=True, toggle_inspector=True)
 
     if head_lower in ("/none", "/minimal", "/calm", "/detail"):
-        disclosure_mode = cast('Literal["none", "minimal", "calm", "detail"]', head_lower.lstrip("/"))
+        disclosure_mode = cast(
+            'Literal["none", "minimal", "calm", "detail"]', head_lower.lstrip("/")
+        )
         return LiveSlashOutcome(handled=True, disclosure=disclosure_mode)
 
     if head_lower == "/copy":

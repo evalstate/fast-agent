@@ -4101,7 +4101,8 @@ class TranscriptTurnContainer(Vertical):
         for index, item in enumerate(turn.items):
             item_disclosure = (
                 "minimal"
-                if self.disclosure == "none" and not isinstance(item, (TurnReceiptItem, PluginPostTurnItem))
+                if self.disclosure == "none"
+                and not isinstance(item, (TurnReceiptItem, PluginPostTurnItem))
                 else self.disclosure
             )
             existing = self._widgets_by_id.get(item.item_id)

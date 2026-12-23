@@ -103,7 +103,9 @@ def test_none_hides_supplemental_plugin_receipt_lines() -> None:
 
 def test_none_keeps_nonreceipt_renderer_at_minimal_semantics() -> None:
     prose = AssistantProseItem(item_id="a1", turn_id="t1", markdown_text="answer", finalized=True)
-    minimal = render_item_parts(prose, cols=80, detail="minimal", glyphs=ASCII_GLYPHS, no_color=True)
+    minimal = render_item_parts(
+        prose, cols=80, detail="minimal", glyphs=ASCII_GLYPHS, no_color=True
+    )
     none = render_item_parts(prose, cols=80, detail="none", glyphs=ASCII_GLYPHS, no_color=True)
     assert [part.text.plain for part in none] == [part.text.plain for part in minimal]
 
@@ -494,7 +496,12 @@ def _prose(item_id: str, text: str) -> AssistantProseItem:
 
 def test_scrollback_nonreceipt_output_is_same_for_none_and_minimal() -> None:
     store = SessionActivityStore()
-    _turn(store, 1, UserPromptItem(item_id="u1", turn_id="t1", text="Question"), _prose("a1", "Answer."))
+    _turn(
+        store,
+        1,
+        UserPromptItem(item_id="u1", turn_id="t1", text="Question"),
+        _prose("a1", "Answer."),
+    )
 
     assert _committed(store, disclosure="none") == _committed(store, disclosure="minimal")
 
