@@ -347,6 +347,16 @@
     "muse-glimmer-15-30b-high-ptc-6h": {
       "family": "muse",
       "status": "PTC"
+    },
+    "tb41-muse-glimmer-15-30b-high-ptc": {
+      "benchmark": "terminal-bench-4.1-subset",
+      "family": "muse",
+      "status": "PTC"
+    },
+    "tb41-muse-glimmer-15-30b-xhigh-ptc": {
+      "benchmark": "terminal-bench-4.1-subset",
+      "family": "muse",
+      "status": "PTC"
     }
   },
   "claims": [

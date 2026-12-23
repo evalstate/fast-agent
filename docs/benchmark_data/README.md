@@ -116,8 +116,16 @@ The builder checks the scored result and consolidated trajectory digests against
 release manifest. It uses `agent/trajectory.atif.jsonl` for session usage (including
 compaction children), model/version, scan and evidence links. Verifier rewards,
 replacement lineage and usage completeness still come from Harbor/bench-run. A
-missing scored v2 file, invalid scan or disagreement with Harbor stops generation;
-neither `trajectory.json` nor the private event journal is a fallback.
+missing scored v2 file, invalid scan or disagreement with Harbor stops generation.
+The private event journal is never an alternative.
+
+The two native Glimmer TB4.1 releases have an explicit exception for one trial each.
+Both the site `bucket` and the public release cohort must list the same reported trial
+folders in `atif_v1_only_trials`. Only those folders use their digest-checked original
+`agent/trajectory.json` and Harbor usage. A v2 file in an exception folder or any
+private journal in the mixed mirror stops generation. Use the public mirror with
+atif-scan's default v2-first selection, not a glob that omits the v1-only attempts.
+The builder checks the actual format, task, reward and token totals for every slot.
 
 For the integrity cross-check, scan the same job directories separately with
 `--pattern trajectory.json` and `--pattern trajectory.atif.jsonl`, the same

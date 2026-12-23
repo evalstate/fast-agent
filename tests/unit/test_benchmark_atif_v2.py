@@ -187,3 +187,86 @@ def test_withhold_repeated_disclosure_and_show_failed_attempt() -> None:
     assert doc["awareness"][0]["examples"][0]["moment"]["step"] == 3
     assert "sensitive example" not in json.dumps(doc)
     assert "ordinary example" in json.dumps(doc)
+
+
+def test_v1_exception_requires_matching_manifests_and_original_digest(tmp_path: Path) -> None:
+    base = tmp_path / "repo" / "run"
+    folder = base / "jobs/job/task__1"
+    agent = folder / "agent"
+    agent.mkdir(parents=True)
+    result = folder / "result.json"
+    result.write_text(
+        json.dumps(
+            {
+                "id": "original",
+                "task_name": "task",
+                "verifier_result": {"rewards": {"reward": 1}},
+                "agent_result": {"n_input_tokens": 17},
+            }
+        )
+    )
+    trace = agent / "trajectory.json"
+    trace.write_text(json.dumps({"agent": {"model_name": "model", "version": "original"}}))
+    trial = {
+        "id": "original",
+        "job": "job",
+        "trial": "task__1",
+        "files": [
+            {"path": str(p.relative_to(folder)), "sha256": fetch_runs.file_sha256(p)}
+            for p in (result, trace)
+        ],
+    }
+    cohort = {
+        "cohort": "test",
+        "trials": [trial],
+        "lineage": [],
+        "atif_v1_only_trials": ["task__1"],
+    }
+    (base / "manifest.json").write_text(
+        json.dumps({"schema": "bench-run.release/v1", "cohorts": [cohort]})
+    )
+    bucket = {"repo": "repo", "path": "run", "release": "manifest.json", "atif_version": 2}
+    run = {"id": "run", "bucket": bucket}
+    with pytest.raises(SystemExit, match="mismatched ATIF"):
+        fetch_runs.select_release_trials(run, tmp_path)
+    bucket["atif_v1_only_trials"] = ["task__1"]
+    selected, excluded, _, _ = fetch_runs.select_release_trials(run, tmp_path)
+    assert not excluded
+    assert selected[0]["reward"] == 1 and selected[0]["input_tokens"] == 17
+    assert selected[0]["agent_version"] == "original"
+    journal = agent / "trajectory.atif-e.jsonl"
+    journal.write_text("private")
+    with pytest.raises(SystemExit, match="private journals"):
+        fetch_runs.select_release_trials(run, tmp_path)
+    journal.unlink()
+    trace.write_text("{}")
+    with pytest.raises(SystemExit, match="mismatched release digest"):
+        fetch_runs.select_release_trials(run, tmp_path)
+
+
+def test_mixed_scan_does_not_allow_another_trial_to_fall_back() -> None:
+    trials = [
+        {"scan_key": "first", "atif_version": 1, "task_name": "t", "reward": 0},
+        {"scan_key": "second", "atif_version": 2, "task_name": "t", "reward": 1},
+    ]
+    items = [
+        {
+            "input_id": t["scan_key"],
+            "input_status": "available",
+            "task": "t",
+            "reward": t["reward"],
+            "input_tokens": 1,
+            "cache_tokens": 0,
+            "output_tokens": 2,
+        }
+        for t in trials
+    ]
+    for trial in trials:
+        trial.update(input_tokens=1, cache_tokens=0, output_tokens=2)
+    with pytest.raises(ValueError, match="second"):
+        fetch_runs._check_v2_scan({"inputs": items}, trials)
+    items[1]["atif_v2"] = {"document_type": "trajectories"}
+    fetch_runs._check_v2_scan({"inputs": items}, trials)
+    items[0]["atif_v2"] = {"document_type": "events"}
+    with pytest.raises(ValueError, match="first"):
+        fetch_runs._check_v2_scan({"inputs": items}, trials)

@@ -19,6 +19,15 @@ on the recorded outputs of the published agent attempts. We did **not** rerun th
 agents, change their outputs, or choose a different set of attempts. The original
 trace bundles, model costs, replacement lineage and 4.0 scores remain available.
 
+## Glimmer 1.5 recording coverage
+
+Each native Muse Glimmer 1.5 30B run has 95 original ATIF v1 recordings and 94
+consolidated ATIF v2 recordings. We used v2 where available and the original v1 for
+one trial per run: `photonic-waveguide-routing__SAiPZiR` (High, reward 0) and
+`vllm-deepseek-streaming__AeQTrcA` (XHigh, reward 1). Neither trial was rerun or
+reconstructed. Both release manifests identify the exception. The run pages report
+the remaining evidence gaps separately from the verifier results.
+
 ## What changed for rescored runs
 
 The task instructions and expected artifact lists did not change for the subset.
