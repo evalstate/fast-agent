@@ -10,7 +10,7 @@ For startup flags, see [fast-agent go](go_command.md#terminal-display).
 
 ## Working in Live
 
-Press **?** at an empty prompt for shortcuts. **F3** or **Ctrl+X 3** cycles
+Press **?** at an empty prompt for shortcuts. **F3** or **Ctrl+x 3** cycles
 the View Mode forward. **Shift+F3** cycles backwards.
 
 | View Mode | What you see | Command |

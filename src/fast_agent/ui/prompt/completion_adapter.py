@@ -258,7 +258,7 @@ def completion_frame(
         hint_items = [
             action_hint("tab", "insert", priority=PRIO_ANCHOR),
             move_hint("choose"),
-            action_hint("^X i", "browse"),
+            action_hint("^x i", "browse"),
             esc_hint("close"),
         ]
     elif is_file_ctx:
@@ -637,13 +637,13 @@ class CompletionAdapter:
         if index.needs_refresh():
             return [], "Checking model credentials…"
         if not index.rows:
-            return [], index.error or "No ready models · ^X m to configure a provider"
+            return [], index.error or "No ready models · ^x m to configure a provider"
 
         from fast_agent.ui.model_mentions import search_model_mentions
 
         matches = search_model_mentions(index.rows, ref.query)
         if not matches:
-            return [], "No matching ready models · ^X i to browse"
+            return [], "No matching ready models · ^x i to browse"
         return [
             CompletionCandidate(
                 text=ref.replacement(row.spec),
