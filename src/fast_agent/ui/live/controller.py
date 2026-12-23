@@ -898,7 +898,7 @@ class LiveSessionController:
                 view.set_buffer(append_attachment_tokens(view.get_buffer(), [prefill]))
             else:
                 view.set_buffer(prefill)
-        if outcome.disclosure in ("minimal", "calm", "detail") and view is not None:
+        if outcome.disclosure in ("none", "minimal", "calm", "detail") and view is not None:
             view.set_disclosure(outcome.disclosure)
         if outcome.copy_latest and view is not None:
             view.copy_latest_artifact()

@@ -114,7 +114,7 @@ class ToolDisplaySettings(BaseModel):
 
 
 type LiveUIMode = Literal["fullscreen", "scrollback"]
-type LiveDetailLevel = Literal["minimal", "calm", "detail"]
+type LiveDetailLevel = Literal["none", "minimal", "calm", "detail"]
 type LiveReasoningDisplay = Literal["collapse", "show", "hide"]
 type LiveToolsExpandPolicy = Literal["failures", "never", "always"]
 type LiveGlyphMode = Literal["auto", "unicode", "ascii"]
@@ -151,7 +151,7 @@ class TUISettings(BaseModel):
 
     detail: LiveDetailLevel = Field(
         default="minimal",
-        description="Default progressive disclosure level in live mode ('minimal', 'calm', or 'detail').",
+        description="Default progressive disclosure level in live mode ('none', 'minimal', 'calm', or 'detail').",
     )
     reasoning: LiveReasoningDisplay = Field(
         default="collapse",

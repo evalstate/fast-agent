@@ -10,6 +10,7 @@ SlashMidTurnAction = Literal["IMMEDIATE", "DEFER"]
 _ALWAYS_IMMEDIATE_HEADS: frozenset[str] = frozenset(
     {
         "/stop",
+        "/none",
         "/minimal",
         "/calm",
         "/detail",

@@ -277,6 +277,9 @@ async def test_completion_adapter_muscle_memory_subcommands_ghost_hints_and_past
 
     adapter = CompletionAdapter(agents=["alpha", "beta"], live_extra_commands=LIVE_EXTRA_COMMANDS)
 
+    disclosure_cands, _ = adapter.query(CompletionQuery(text_before_cursor="/no", requested=True))
+    assert any(candidate.text == "/none " for candidate in disclosure_cands)
+
     # 1. /co<Tab> completes "/copy " ahead of "/connect" & "/compact"; /con<Tab> completes "/connect "
     cands_co, _ = adapter.query(CompletionQuery(text_before_cursor="/co", requested=True))
     assert cands_co[0].text == "/copy "

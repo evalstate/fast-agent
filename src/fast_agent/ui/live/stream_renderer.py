@@ -493,21 +493,22 @@ class PrimaryStreamRenderer:
         return out
 
     def _is_closed_step_item(self, item: TranscriptItem) -> bool:
+        detail = "minimal" if self._disclosure == "none" else self._disclosure
         if isinstance(item, ReasoningItem):
-            return not item.expanded and self._disclosure != "detail"
+            return not item.expanded and detail != "detail"
         if isinstance(item, ToolRowItem):
             has_diff = item.file_edit is not None and bool(item.file_edit.diff_lines)
             is_open = (
                 item.expanded
-                or self._disclosure == "detail"
-                or (self._disclosure == "calm" and (item.state == "failed" or has_diff))
+                or detail == "detail"
+                or (detail == "calm" and (item.state == "failed" or has_diff))
             )
             return not is_open
         if isinstance(item, SandboxCellItem):
             user_exp = item.expanded and item.auto_expanded_reason == "user"
-            return self._disclosure == "minimal" and not user_exp
+            return detail == "minimal" and not user_exp
         if isinstance(item, SubagentGroupItem):
-            return self._disclosure == "minimal" and not item.expanded
+            return detail == "minimal" and not item.expanded
         return False
 
     @staticmethod
@@ -811,7 +812,7 @@ class PrimaryStreamRenderer:
         # Group contiguous minimal-mode machinery items within the same turn so consecutive
         # thought/read/compute hops coalesce into one live rollup before committing.
         grouped_entries: list[TranscriptItem | list[TranscriptItem]] = []
-        if self._disclosure == "minimal":
+        if self._disclosure in ("none", "minimal"):
             idx_u = 0
             while idx_u < len(uncommitted):
                 cur = uncommitted[idx_u]

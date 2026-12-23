@@ -6,6 +6,8 @@ import io
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
+import pytest
+
 from fast_agent.ui.live.display_adapter import LiveDisplay
 from fast_agent.ui.live.model import (
     AssistantProseItem,
@@ -87,6 +89,53 @@ def test_headline_reads_in_r2_word_order() -> None:
     ]
     assert _lines(_receipt(tool_calls=1, wall_time_s=0.0))[0].startswith(" ─ 1 tool · 133.9k in")
     assert "Last" not in _lines(_receipt())[0]
+
+
+def test_none_disclosure_hides_receipt_entirely() -> None:
+    assert _lines(_receipt(), disclosure="none") == []
+
+
+def test_none_hides_supplemental_plugin_receipt_lines() -> None:
+    plugin = PluginPostTurnItem(item_id="p1", turn_id="t1", text="plugin summary")
+    assert _lines(plugin, disclosure="none") == []
+    assert _lines(plugin, disclosure="minimal") == ["   plugin summary"]
+
+
+def test_none_keeps_nonreceipt_renderer_at_minimal_semantics() -> None:
+    prose = AssistantProseItem(item_id="a1", turn_id="t1", markdown_text="answer", finalized=True)
+    minimal = render_item_parts(
+        prose, cols=80, detail="minimal", glyphs=ASCII_GLYPHS, no_color=True
+    )
+    none = render_item_parts(prose, cols=80, detail="none", glyphs=ASCII_GLYPHS, no_color=True)
+    assert [part.text.plain for part in none] == [part.text.plain for part in minimal]
+
+
+@pytest.mark.asyncio
+async def test_workbench_none_keeps_sandbox_widget_at_minimal_disclosure() -> None:
+    from fast_agent.ui.live.reducer import ActivityReducer
+    from fast_agent.ui.live.widgets import (
+        MinimalRollupWidget,
+        SandboxCellWidget,
+    )
+    from fast_agent.ui.live.workbench_app import WorkbenchApp
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    reducer.begin_turn("inspect", agent_name="agent")
+    reducer.append_reasoning("thinking", agent_name="agent")
+    reducer.seal_reasoning()
+    reducer.start_sandbox_cell("sbx-1", code="print('ok')", agent_name="agent")
+    reducer.finish_sandbox_cell("sbx-1", result_text="ok", is_error=False)
+    reducer.end_turn(exit_code=0)
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="agent")
+
+    async with app.run_test(size=(80, 24)):
+        app.set_disclosure("none")
+        rollup = app.query_one(MinimalRollupWidget)
+        cell = app.query_one(SandboxCellWidget)
+        assert rollup.display is True
+        assert cell.display is False
+        assert cell.disclosure == "minimal"
 
 
 def test_ascii_glyphs_replace_rule_separator_and_money_markers() -> None:
@@ -445,6 +494,18 @@ def _prose(item_id: str, text: str) -> AssistantProseItem:
     )
 
 
+def test_scrollback_nonreceipt_output_is_same_for_none_and_minimal() -> None:
+    store = SessionActivityStore()
+    _turn(
+        store,
+        1,
+        UserPromptItem(item_id="u1", turn_id="t1", text="Question"),
+        _prose("a1", "Answer."),
+    )
+
+    assert _committed(store, disclosure="none") == _committed(store, disclosure="minimal")
+
+
 def _multi_line_receipt() -> TurnReceiptItem:
     return _receipt(
         cache_write_tokens=500,
@@ -528,6 +589,18 @@ def test_plugin_post_turn_item_mounts_as_chrome_widget() -> None:
 
     assert isinstance(widget, TurnReceiptWidget)
     assert widget._render_for_width(80).plain == "   one\n   two"
+
+
+def test_plugin_post_turn_widget_obeys_none_disclosure() -> None:
+    item = PluginPostTurnItem(item_id="p1", turn_id="t1", text="plugin summary")
+
+    minimal = build_item_widget(item, disclosure="minimal")
+    hidden = build_item_widget(item, disclosure="none")
+
+    assert isinstance(minimal, TurnReceiptWidget)
+    assert minimal._render_for_width(80).plain == "   plugin summary"
+    assert isinstance(hidden, TurnReceiptWidget)
+    assert hidden._render_for_width(80).plain == ""
 
 
 class _RecordingReducer:
