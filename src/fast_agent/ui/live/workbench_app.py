@@ -720,6 +720,8 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._last_sync_first_visible_turn_id: str | None = None
         self._dom_window_turns: int = self.DEFAULT_DOM_WINDOW_TURNS
         self._dom_window_nodes: int = self.DEFAULT_DOM_WINDOW_NODES
+        self._expanded_during_turn: str | None = None
+        self._sealed_dom_budgets: dict[str, tuple[tuple[int, ...], int]] = {}
         self._earlier_banner: EarlierTurnsBanner | None = None
         self._startup_screen: ChromeStatic | None = None
         self._startup_screen_key: tuple[object, ...] | None = None
@@ -1579,6 +1581,12 @@ class WorkbenchApp(FullscreenApp[str | None]):
         visible_turns: list[TurnRecord],
     ) -> tuple[list[TurnRecord], int]:
         """Select newest-first turns within the DOM turn/node budgets."""
+        # Keep only this window and its first excluded turn. A large fenced
+        # reply just outside the window is considered on every streaming tick.
+        previous_budgets = self._sealed_dom_budgets
+        self._sealed_dom_budgets = {}
+        if not visible_turns or visible_turns[-1].turn_id != self._expanded_during_turn:
+            self._expanded_during_turn = None
         if not visible_turns:
             return [], 0
         active_turn_id = (
@@ -1589,9 +1597,25 @@ class WorkbenchApp(FullscreenApp[str | None]):
         selected_rev: list[TurnRecord] = []
         node_budget_used = 0
         for turn in reversed(visible_turns):
-            turn_nodes = turn_dom_node_budget(turn)
+            if turn.ended_at is None:
+                turn_nodes = turn_dom_node_budget(turn)
+            else:
+                # Sealed payloads are stable; late items or replacements
+                # invalidate the same identity check used by receipt sync.
+                identity = tuple(map(id, turn.items))
+                cached = previous_budgets.get(turn.turn_id)
+                if cached is not None and cached[0] == identity:
+                    turn_nodes = cached[1]
+                else:
+                    turn_nodes = turn_dom_node_budget(turn)
+                self._sealed_dom_budgets[turn.turn_id] = (identity, turn_nodes)
             is_active = active_turn_id is not None and turn.turn_id == active_turn_id
-            must_include = (not selected_rev) or is_active
+            # Keep explicitly revealed history through growth and sealing of
+            # the current turn. Resume normal eviction on the next turn.
+            revealed = (
+                self._expanded_during_turn is not None and turn.turn_id in self._turn_containers
+            )
+            must_include = (not selected_rev) or is_active or revealed
             if not must_include:
                 if len(selected_rev) >= max_turns:
                     break
@@ -1623,6 +1647,8 @@ class WorkbenchApp(FullscreenApp[str | None]):
         # A single large turn can exceed a whole page. One activation must
         # still reveal at least the next older turn, without splitting it.
         if self._earlier_banner is not None:
+            if active := self.store.active_turn:
+                self._expanded_during_turn = active.turn_id
             required = 0
             for turn in reversed(self.store.turns):
                 if turn.turn_id in self._cleared_turn_ids:
@@ -2883,7 +2909,11 @@ class WorkbenchApp(FullscreenApp[str | None]):
             composer = self.query_one("#live-composer", LiveComposer)
             inp = composer.query_one("#composer-input", TextArea)
             focused = self.focused
-            is_expandable_focus = isinstance(focused, _EXPANDABLE_WIDGET_TYPES)
+            # Responses consume copy and movement in their own key handler.
+            # Unhandled printable keys (including card shortcuts) are typing.
+            is_expandable_focus = isinstance(focused, _EXPANDABLE_WIDGET_TYPES) and not isinstance(
+                focused, AssistantProseWidget
+            )
             is_expandable_hotkey = is_expandable_focus and event.key in (
                 "enter",
                 "space",

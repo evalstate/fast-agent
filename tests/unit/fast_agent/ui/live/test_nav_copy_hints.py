@@ -236,3 +236,17 @@ async def test_response_copy_tracks_streaming_text(monkeypatch: pytest.MonkeyPat
         await pilot.press("c")
         await pilot.pause()
         assert copied == ["First", "First and second"]
+
+
+@pytest.mark.asyncio
+async def test_typing_from_reply_keeps_first_character_even_for_card_shortcuts() -> None:
+    app = _app(AssistantProseItem("reply", "t", markdown_text="Done", finalized=True))
+    async with app.run_test() as pilot:
+        composer = app.query_one("#composer-input")
+        for key in ("h", "l", "s", "o", "r", "space"):
+            app.set_buffer_with_caret("", 0)
+            await pilot.press("shift+up")
+            assert isinstance(app.focused, AssistantProseWidget)
+            await pilot.press(key, "i")
+            assert app.focused is composer
+            assert app.get_buffer() == (" " if key == "space" else key) + "i"

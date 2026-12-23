@@ -1,8 +1,11 @@
 """Fullscreen history budgeting contracts against Textual's mounted tree."""
 
+from unittest.mock import patch
+
 import pytest
 
 from fast_agent.ui.live.model import (
+    AssistantProseItem,
     PeerReportItem,
     PluginPostTurnItem,
     ReasoningItem,
@@ -99,3 +102,39 @@ async def test_window_boundary_is_stable_and_oversized_turns_can_be_revealed(
         assert restored.turn is store.turns[0]
         assert latest is active
         assert not app.query(EarlierTurnsBanner)
+
+        reducer.start_sandbox_cell("extra", code="print(2)")
+        app.sync_from_store()
+        await pilot.pause()
+        assert list(app.query(TranscriptTurnContainer)) == [restored, active]
+        reducer.end_turn()
+        app.sync_from_store()
+        await pilot.pause()
+        assert list(app.query(TranscriptTurnContainer)) == [restored, active]
+        reducer.begin_turn("Next")
+        app.sync_from_store()
+        await pilot.pause()
+        assert restored not in app.query(TranscriptTurnContainer)
+
+
+def test_sealed_fences_are_not_reparsed_on_stream_updates() -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    sealed = reducer.begin_turn("Code")
+    reducer.append_prose("```python\nprint(1)\n```")
+    reducer.end_turn()
+    reducer.begin_turn("Next")
+    app = WorkbenchApp(store=store, reducer=reducer)
+    app._dom_window_nodes = sum(turn_dom_node_budget(turn) for turn in store.turns)
+    assert app._select_windowed_turns(store.turns)[1] == 0
+    with patch("fast_agent.ui.live.widgets.split_markdown_fences", side_effect=AssertionError):
+        reducer.append_prose("Streaming")
+        assert app._select_windowed_turns(store.turns)[1] == 1
+        reducer.append_prose(" more")
+        assert app._select_windowed_turns(store.turns)[1] == 1
+
+    # A same-length replacement must invalidate the excluded turn's cost.
+    index = next(i for i, item in enumerate(sealed.items) if isinstance(item, AssistantProseItem))
+    sealed.items[index] = AssistantProseItem("new", sealed.turn_id, markdown_text="Short")
+    app._dom_window_nodes = sum(turn_dom_node_budget(turn) for turn in store.turns)
+    assert app._select_windowed_turns(store.turns)[1] == 0
