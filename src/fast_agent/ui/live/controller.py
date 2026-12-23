@@ -189,8 +189,8 @@ async def resolve_live_turn_input(
     Returns ``(send_payload, display_text, attachment_labels, warnings)``.
     """
     from pathlib import Path
-    from urllib.parse import urlparse
 
+    from fast_agent.mcp.helpers.content_helpers import _extract_name_from_url
     from fast_agent.ptc.mentions import TOOL_MENTION_SERVER
     from fast_agent.ui.prompt.attachment_tokens import FILE_MENTION_SERVER, URL_MENTION_SERVER
     from fast_agent.ui.prompt.resource_mentions import (
@@ -237,8 +237,7 @@ async def resolve_live_turn_input(
             )
             labels.append(label)
         elif mention.server_name == URL_MENTION_SERVER:
-            fname = Path(urlparse(mention.resource_uri).path).name
-            labels.append(fname or mention.resource_uri[:40])
+            labels.append(_extract_name_from_url(mention.resource_uri))
         else:
             labels.append(f"{mention.server_name}:{mention.resource_uri}")
 
