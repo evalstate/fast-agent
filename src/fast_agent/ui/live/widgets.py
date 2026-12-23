@@ -1267,7 +1267,7 @@ class SandboxCellWidget(ExpandableCard):
         )
         calls_widget.set_class(self._calls_preview, "-preview")
         calls = item.calls[:_AUTO_CALL_ROWS] if self._calls_preview else item.calls
-        inspect_calls = expanded and any(call.result_artifact for call in calls)
+        inspect_calls = expanded and any(call.has_result for call in calls)
         self._sync_child_rows(
             calls if inspect_calls else [],
             before=calls_widget,
@@ -3520,6 +3520,61 @@ class SubagentGroupWidget(ExpandableCard):
                     )
                 )
             event.stop()
+
+
+def _prose_dom_nodes(item: AssistantProseItem) -> int:
+    if item.source_count:
+        return 3  # Sources card, header and body
+    # Prose widget, segment group and at least one segment. Reserve the footer
+    # even if Clean hides hosted tools or the last streaming chunk is pending.
+    count = 3 + bool(item.footer_chips)
+    raw = item.markdown_text
+    if item.rich_text is None and ("```" in raw or "~~~" in raw):
+        segments = split_markdown_fences(raw, streaming=item.streaming and not item.finalized)
+        count += max(0, len(segments) - 1)
+        count += sum(bool(seg.language or seg.title) for seg in segments)
+    return count
+
+
+def turn_dom_node_budget(turn: TurnRecord) -> int:
+    """Reserve widgets before mounting, independent of the current View Mode.
+
+    Count hidden children too. Clean/Compact add rollups; Detailed instead
+    mounts inspectable call rows. Reserve the larger automatic footprint so
+    cycling modes doesn't evict history. Explicitly opened payloads are extra.
+    """
+    target, _, _ = TranscriptTurnContainer._compute_answer_target(turn)
+    nodes = 1 + (target is not None)  # turn container and optional answer header
+    rollups = child_rows = 0
+    in_group = False
+    for item in turn.items:
+        machinery = isinstance(item, (ReasoningItem, SandboxCellItem, ToolRowItem))
+        if machinery and not in_group:
+            rollups += 1
+        in_group = machinery
+
+        if isinstance(item, SandboxCellItem):
+            # Cell + header, three code parts, calls, stdout (three nodes),
+            # result and error pairs, and seal.
+            nodes += 14
+            calls = item.calls[:_AUTO_CALL_ROWS]
+            if any(call.has_result for call in calls):
+                child_rows += len(calls)
+        elif isinstance(item, AssistantProseItem):
+            nodes += _prose_dom_nodes(item)
+        elif isinstance(item, UserPromptItem):
+            nodes += 2 + is_hc_message(item.text)
+        elif isinstance(item, PeerReportItem):
+            nodes += 4  # card, header, body and elision
+        elif isinstance(item, SubagentGroupItem):
+            nodes += 2  # group and body
+        elif isinstance(item, (TurnReceiptItem, PluginPostTurnItem)):
+            nodes += 1
+        else:
+            # Tool, reasoning and lifecycle cards have a header and body.
+            # Reserve both the caption and optional image for image blocks.
+            nodes += 3
+    return nodes + 2 * max(rollups, child_rows)  # each row has one child
 
 
 def build_item_widget(

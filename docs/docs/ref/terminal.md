@@ -23,6 +23,11 @@ the View Mode forward. **Shift+F3** cycles backwards.
 Changes apply to this session only. Set [`tui.detail`](config_file.md#terminal-display-settings)
 to choose the starting mode. `/compact` still compacts conversation history.
 
+In long fullscreen sessions, Live initially shows the newest turns. Turns with
+many sandbox calls take more space, even in Clean. Click **Show earlier** at
+the top of the transcript or focus it and press **Enter** to load older turns.
+This only changes what Live displays, not the conversation sent to the model.
+
 **F4** opens the inspector.
 **F5** or **Ctrl+G** switches agents. Where supported, use **F6** for
 reasoning effort, **F7** for verbosity, **F8** for web search and **F9** for web fetch.

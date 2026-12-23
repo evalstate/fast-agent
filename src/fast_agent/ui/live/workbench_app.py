@@ -80,7 +80,6 @@ from fast_agent.ui.live.model import (
     ElicitationResponsePayload,
     ElicitationSheetRequest,
     QueuedInputMessage,
-    SandboxCellItem,
     SessionActivityStore,
     TurnRecord,
 )
@@ -135,6 +134,7 @@ from fast_agent.ui.live.widgets import (
     ToolRowWidget,
     TranscriptTurnContainer,
     _ComposerTextArea,
+    turn_dom_node_budget,
 )
 from fast_agent.ui.prompt.editor import (
     EditorOutcome,
@@ -157,11 +157,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
-
-
-def _estimate_turn_dom_nodes(turn: TurnRecord) -> int:
-    """Lightweight upper-bound estimate of DOM widgets a turn mounts."""
-    return 4 + sum(5 if isinstance(it, SandboxCellItem) else 3 for it in turn.items)
 
 
 class EarlierTurnsBanner(Static):
@@ -1589,7 +1584,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         selected_rev: list[TurnRecord] = []
         node_budget_used = 0
         for turn in reversed(visible_turns):
-            turn_nodes = _estimate_turn_dom_nodes(turn)
+            turn_nodes = turn_dom_node_budget(turn)
             is_active = active_turn_id is not None and turn.turn_id == active_turn_id
             must_include = (not selected_rev) or is_active
             if not must_include:
@@ -1620,6 +1615,17 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._release_sticky_bottom()
         self._dom_window_turns += self.DEFAULT_DOM_WINDOW_TURNS
         self._dom_window_nodes += self.DEFAULT_DOM_WINDOW_NODES
+        # A single large turn can exceed a whole page. One activation must
+        # still reveal at least the next older turn, without splitting it.
+        if self._earlier_banner is not None:
+            required = 0
+            for turn in reversed(self.store.turns):
+                if turn.turn_id in self._cleared_turn_ids:
+                    continue
+                required += turn_dom_node_budget(turn)
+                if turn.turn_id not in self._turn_containers:
+                    break
+            self._dom_window_nodes = max(self._dom_window_nodes, required)
         self.sync_from_store()
 
         def _restore_scroll_anchor() -> None:

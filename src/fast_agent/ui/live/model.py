@@ -119,8 +119,16 @@ class SandboxChildCall:
     cell_item_id: str = ""
 
     @property
+    def has_result(self) -> bool:
+        return (
+            self.state not in ("queued", "running")
+            and bool(self.full_result)
+            and not self.full_result.isspace()
+        )
+
+    @property
     def result_artifact(self) -> CopyArtifact | None:
-        if self.state in ("queued", "running") or not self.full_result.strip():
+        if not self.has_result:
             return None
         name = f"{self.server_name}.{self.tool_name}" if self.server_name else self.tool_name
         return CopyArtifact(

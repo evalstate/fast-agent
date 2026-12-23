@@ -1,0 +1,101 @@
+"""Fullscreen history budgeting contracts against Textual's mounted tree."""
+
+import pytest
+
+from fast_agent.ui.live.model import (
+    PeerReportItem,
+    PluginPostTurnItem,
+    ReasoningItem,
+    SandboxChildCall,
+    SessionActivityStore,
+    SubagentGroupItem,
+)
+from fast_agent.ui.live.reducer import ActivityReducer
+from fast_agent.ui.live.widgets import TranscriptTurnContainer, turn_dom_node_budget
+from fast_agent.ui.live.workbench_app import EarlierTurnsBanner, WorkbenchApp
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "results",
+    [[], [" ", ""], ["", "value", ""], ["result"] * 55],
+    ids=["no-calls", "no-artifacts", "mixed", "preview-limit"],
+)
+async def test_budget_matches_peak_mounted_turn_across_modes(results: list[str]) -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    turn = reducer.begin_turn("Inspect files")
+    tid = turn.turn_id
+    turn.items.append(ReasoningItem("reason", tid, text="Plan", streaming=False))
+    cell = reducer.start_sandbox_cell("s", code="print('ok')")
+    reducer.finish_sandbox_cell("s", result_text="ok")
+    cell.calls = [
+        SandboxChildCall(str(i), "read", state="completed", full_result=result)
+        for i, result in enumerate(results)
+    ]
+    turn.items.append(PeerReportItem("report", tid, sender="peer", body="Done"))
+    turn.items.append(SubagentGroupItem("group", tid))
+    reducer.start_tool_call("read", tool_use_id="tool")
+    reducer.finish_tool_call("tool", result_text="ok")
+    reducer.append_prose("Answer\n\n```python\nprint(1)\n```\n\nMore\n\n~~~\noutput\n~~~")
+    reducer.end_turn()
+    turn.items.append(PluginPostTurnItem("plugin", tid, text="Extra"))
+
+    reserved = turn_dom_node_budget(turn)
+    app = WorkbenchApp(store=store, reducer=reducer)
+    async with app.run_test() as pilot:
+        counts = []
+        for _ in range(4):
+            await pilot.pause()
+            container = app.query_one(TranscriptTurnContainer)
+            counts.append(1 + len(container.walk_children()))
+            await pilot.press("f3")
+        assert reserved == max(counts)
+
+
+@pytest.mark.asyncio
+async def test_window_boundary_is_stable_and_oversized_turns_can_be_revealed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    for i in range(2):
+        reducer.begin_turn(f"Prompt {i}")
+        reducer.start_sandbox_cell(str(i), code="print(1)")
+        reducer.finish_sandbox_cell(str(i), result_text="ok")
+        reducer.append_prose("Done")
+        if i == 0:
+            reducer.end_turn()
+
+    app = WorkbenchApp(store=store, reducer=reducer)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        older, active = app.query(TranscriptTurnContainer)
+        peak = sum(1 + len(c.walk_children()) for c in (older, active))
+        app._dom_window_nodes = peak
+        app.sync_from_store()
+        await pilot.pause()
+        assert list(app.query(TranscriptTurnContainer)) == [older, active]
+
+        app._dom_window_nodes -= 1
+        app.sync_from_store()
+        await pilot.pause()
+        for _ in range(4):
+            await pilot.press("f3")
+            await pilot.pause()
+            assert list(app.query(TranscriptTurnContainer)) == [active]
+            assert app.query_one(EarlierTurnsBanner).hidden_count == 1
+
+        # Even if the active turn alone exceeds a page, one activation must
+        # make progress and keep the active widget intact.
+        monkeypatch.setattr(WorkbenchApp, "DEFAULT_DOM_WINDOW_NODES", 1)
+        app._dom_window_nodes = 1
+        app.sync_from_store()
+        await pilot.pause()
+        assert list(app.query(TranscriptTurnContainer)) == [active]
+        await pilot.click("#earlier-turns-banner")
+        await pilot.pause()
+        restored, latest = app.query(TranscriptTurnContainer)
+        assert restored.turn is store.turns[0]
+        assert latest is active
+        assert not app.query(EarlierTurnsBanner)
