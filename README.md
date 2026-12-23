@@ -95,9 +95,9 @@ Explore interactive leaderboards, model comparisons, and raw trial traces at **[
 
 ## Built for Real Terminals
 
-`fast-agent go` opens **Live fullscreen** on supported terminals. Press **?** at an empty prompt for shortcuts, or type `/` to browse commands. **F3** cycles through **Minimal → Calm → Detail**. **F4** opens the inspector for timing, token usage, costs and MCP activity.
+`fast-agent go` opens **Live fullscreen** on supported terminals. Press **?** at an empty prompt for shortcuts, or type `/` to browse commands. **F3** cycles the View Mode through **Clean → Compact → Standard → Detailed** (default: **Clean**). **Shift+F3** cycles backwards. **F4** opens the inspector for timing, token usage, costs and MCP activity.
 
-You can inspect a single call without leaving **Minimal**. Press **Shift+↑** to focus the latest tool group, then **Enter** to open it. Use the arrow keys and **Enter** to expand a step. Press **Esc** to return to the prompt.
+You can inspect a single call without leaving **Clean**. Press **Shift+↑** to focus the latest tool group, then **Enter** to open it. Use the arrow keys and **Enter** to expand a step. Press **Esc** to return to the prompt.
 
 <p align="center">
   <picture>

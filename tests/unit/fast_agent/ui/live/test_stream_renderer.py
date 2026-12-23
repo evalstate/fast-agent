@@ -605,6 +605,43 @@ async def test_pty_exception_restores_termios_and_emits_cleanup() -> None:
 
 
 @pytest.mark.asyncio
+async def test_view_commands_are_local_even_when_invalid_or_mid_turn() -> None:
+    from unittest.mock import AsyncMock
+
+    from fast_agent.ui.live.command_io import LiveCommandIO
+    from fast_agent.ui.live.controller import LiveSessionController
+    from fast_agent.ui.live.reducer import ActivityReducer
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    session = StreamSession(store, reducer=reducer, output_stream=io.StringIO())
+    command_io = LiveCommandIO(store=store, reducer=reducer)
+    send = AsyncMock()
+    controller = LiveSessionController(store=store, reducer=reducer, send_func=send)
+    controller.attach_view(session)
+
+    async def run(command: str) -> None:
+        await controller.execute_turn(command, mode="scrollback", command_io=command_io)
+
+    await run("/view standard")
+    assert session.renderer.disclosure == "calm"
+    assert session._active_toast() == "View Mode: Standard"
+    for command in ("/view", "/view unknown", "/view\tinvalid", "/view compact extra"):
+        await run(command)
+        assert session.renderer.disclosure == "calm"
+        assert session._active_toast() == "Usage: /view clean|compact|standard|detailed"
+
+    reducer.begin_turn("busy", agent_name="agent")
+    await controller.dispatch_mid_turn_slash(
+        "/view clean", mode="scrollback", command_io=command_io
+    )
+    assert session._active_toast() == "View Mode: Clean"
+    assert not store.queued_inputs
+    assert not command_io.emitted_messages
+    send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_keybindings_and_workbench_handoff() -> None:
     stream = RecordingStream()
     store = SessionActivityStore()
@@ -662,7 +699,10 @@ async def test_keybindings_and_workbench_handoff() -> None:
     await asyncio.sleep(0.03)
     assert copied == ["Latest answer body"]
 
-    # F3 cycles minimal -> calm -> detail -> minimal; Ctrl+L forces redraw without changing disclosure
+    # F3 goes forward; Ctrl+L forces redraw without changing disclosure.
+    assert session.renderer.disclosure == "none"
+    await input_q.put(b"\x1bOR")
+    await asyncio.sleep(0.03)
     assert session.renderer.disclosure == "minimal"
     await input_q.put(b"\x1bOR")
     await asyncio.sleep(0.03)
@@ -670,6 +710,14 @@ async def test_keybindings_and_workbench_handoff() -> None:
     await input_q.put(b"\x0c")
     await asyncio.sleep(0.03)
     assert session.renderer.disclosure == "calm"
+
+    # Both xterm and Kitty Shift+F3 sequences step backward, including wraparound.
+    await input_q.put(b"\x1b[1;2R")
+    await asyncio.sleep(0.03)
+    assert session.renderer.disclosure == "minimal"
+    await input_q.put(b"\x1b[13;2~\x1b[1;2R")
+    await asyncio.sleep(0.03)
+    assert session.renderer.disclosure == "detail"
 
     # F4 opens Inspector in the mutable tail (never committed to scrollback); Esc closes it
     await input_q.put(b"\x1bOS")

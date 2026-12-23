@@ -28,6 +28,7 @@ from fast_agent.command_actions.models import TerminalInteractionUnavailable
 from fast_agent.config import get_settings
 from fast_agent.integrations.hc_children import is_hc_message
 from fast_agent.integrations.herdr_lifecycle import report_prompt_mark
+from fast_agent.types.view_mode import DEFAULT_VIEW_MODE
 from fast_agent.ui.live.animation import TV_FRAME_SECONDS, TV_SWITCH_OFF_TICKS
 from fast_agent.ui.live.clipboard import copy_text_pure, strip_copy_chrome
 from fast_agent.ui.live.command_io import (
@@ -112,7 +113,7 @@ from fast_agent.ui.live.sheet_host import (
 )
 from fast_agent.ui.live.sheets import WorkbenchSheetWidget
 from fast_agent.ui.live.status_bar import render_startup_status_bar
-from fast_agent.ui.live.styles import resolve_style
+from fast_agent.ui.live.styles import cycle_disclosure_level, resolve_style, view_mode_toast
 from fast_agent.ui.live.terminal_interaction import terminal_app_session
 from fast_agent.ui.live.turn_supervisor import TurnOwner
 from fast_agent.ui.live.widgets import (
@@ -694,7 +695,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._switching_mode: bool = False
         self.handoff_turn_task: asyncio.Task[Any] | None = None
 
-        self.disclosure: DisclosureLevel = "minimal"
+        self.disclosure: DisclosureLevel = DEFAULT_VIEW_MODE
         self._ui_mounted: bool = False
         self._turn_owner = TurnOwner(
             reducer=self.reducer,
@@ -717,7 +718,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._cleared_turn_ids: set[str] = set()
         self._last_sync_turn_ids: tuple[str, ...] = ()
         self._last_sync_first_visible_turn_id: str | None = None
-        self._last_sync_disclosure: DisclosureLevel | None = None
         self._dom_window_turns: int = self.DEFAULT_DOM_WINDOW_TURNS
         self._dom_window_nodes: int = self.DEFAULT_DOM_WINDOW_NODES
         self._earlier_banner: EarlierTurnsBanner | None = None
@@ -1669,7 +1669,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         turn_by_id = {t.turn_id: t for t in windowed_turns}
         retained_prev = tuple(tid for tid in self._last_sync_turn_ids if tid in turn_by_id)
         retained_curr = tuple(tid for tid in current_turn_ids if tid in self._turn_containers)
-        if retained_prev != retained_curr or self._last_sync_disclosure != self.disclosure:
+        if retained_prev != retained_curr:
             self._sealed_synced_turn_ids.clear()
         elif (
             first_visible_turn_id != self._last_sync_first_visible_turn_id
@@ -1678,7 +1678,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
             self._sealed_synced_turn_ids.discard(first_visible_turn_id)
         self._last_sync_turn_ids = current_turn_ids
         self._last_sync_first_visible_turn_id = first_visible_turn_id
-        self._last_sync_disclosure = self.disclosure
 
         live_notice_ids = {n.item_id for n in visible_notices}
         for nid in list(self._notice_widgets):
@@ -1736,8 +1735,12 @@ class WorkbenchApp(FullscreenApp[str | None]):
             container = self._turn_containers.get(turn.turn_id)
             if container is not None:
                 seen_existing = True
-                if turn.turn_id not in self._sealed_synced_turn_ids:
-                    to_sync.append((turn, container, model_lbl))
+                if turn.ended_at is not None and turn.turn_id in self._sealed_synced_turn_ids:
+                    if container.disclosure == self.disclosure or container.try_sync_receipts(
+                        self.disclosure, model_lbl
+                    ):
+                        continue
+                to_sync.append((turn, container, model_lbl))
                 continue
             container = TranscriptTurnContainer(
                 turn,
@@ -1761,6 +1764,8 @@ class WorkbenchApp(FullscreenApp[str | None]):
             container.sync_turn(turn, disclosure=self.disclosure, model_label=model_lbl)
             if turn.ended_at is not None:
                 self._sealed_synced_turn_ids.add(turn.turn_id)
+            else:
+                self._sealed_synced_turn_ids.discard(turn.turn_id)
 
         if self._sticky_bottom:
             scroll.anchor()
@@ -2269,7 +2274,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
             self._run_in_app_context(self.set_disclosure, disclosure)
             return
         self.disclosure = disclosure
-        self.set_toast(f"view: {self.disclosure}")
+        self.set_toast(view_mode_toast(disclosure))
         self.sync_from_store()
 
     def copy_latest_artifact(self) -> None:
@@ -3285,12 +3290,8 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self.sync_from_store()
         self.refresh(layout=True)
 
-    def action_toggle_disclosure(self) -> None:
-        from fast_agent.ui.live.styles import cycle_disclosure_level
-
-        self.disclosure = cycle_disclosure_level(self.disclosure)
-        self.set_toast(f"view: {self.disclosure}")
-        self.sync_from_store()
+    def action_toggle_disclosure(self, reverse: bool = False) -> None:
+        self.set_disclosure(cycle_disclosure_level(self.disclosure, reverse=reverse))
 
     def _list_expandable_widgets(self) -> list[Widget]:
         from fast_agent.ui.live import widgets as _w
@@ -3733,6 +3734,13 @@ class WorkbenchApp(FullscreenApp[str | None]):
         return False
 
     async def on_event(self, event: events.Event) -> None:
+        # xterm Shift+F3 (CSI 1;2R) looks like a cursor report. Fullscreen never queries it.
+        if (
+            isinstance(event, events.CursorPosition)
+            and (event.x, event.y) == (1, 0)
+            and not self.is_inline
+        ):
+            event = events.Key("shift+f3", None)
         if (
             isinstance(event, events.Paste)
             and not event.is_forwarded

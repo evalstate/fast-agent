@@ -25,6 +25,7 @@ from fast_agent.commands.shared_command_intents import (
 from fast_agent.llm.model_selection import ModelSelectionCatalog
 from fast_agent.mcp.common import SEP as MCP_TOOL_SEP
 from fast_agent.mcp.connect_targets import mcp_connect_flag_descriptions
+from fast_agent.types.view_mode import VIEW_MODES
 from fast_agent.ui.prompt.command_help import HELP_TOPIC_DESCRIPTIONS
 from fast_agent.utils.commandline import join_commandline, split_commandline
 from fast_agent.utils.text import starts_with_casefold, strip_casefold
@@ -1662,6 +1663,9 @@ def command_completions(
     text_lower: str,
 ) -> list[Completion] | None:
     """Return command-specific completions or ``None`` when unhandled."""
+    if text_lower.startswith("/view ") and completer.live_mode:
+        return _value_completions(text[len("/view ") :], VIEW_MODES, display_meta="View Mode")
+
     providers: tuple[
         "Callable[[AgentCompleter, str, str], list[Completion] | None]",
         ...,

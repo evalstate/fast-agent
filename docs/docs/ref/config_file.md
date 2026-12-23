@@ -1011,17 +1011,18 @@ does not apply to those spans. Leave `otel.enabled` off if you cannot export tha
 ```yaml
 tui:
   live_mode: fullscreen  # Or scrollback for native terminal history
-  detail: minimal       # Or none, calm, or detail
+  detail: clean          # Or compact, standard, or detailed
 ```
 
-These settings select the starting view and detail level for interactive Live
-sessions. `TUI__LIVE_MODE` and `TUI__DETAIL` supply values for settings not
-explicitly set in the loaded YAML. In interactive Live, `detail: none` hides
-completed-turn receipts only; one-shot prompts keep their separate display
-rules. F3 changes are session-only and do not update this setting. The CLI `--live-mode` option overrides the
-configured view. One-shot prompts use
-the [one-shot display rules](go_command.md#terminal-display), not the interactive
-view setting.
+`live_mode` selects fullscreen or scrollback. `detail` sets the starting
+[View Mode](terminal.md#working-in-live) for interactive Live sessions.
+`TUI__LIVE_MODE` and `TUI__DETAIL` supply values for settings not explicitly
+set in the loaded YAML. For example, `TUI__DETAIL=compact` shows completed-turn
+receipts alongside the default summaries. Changes made with **F3**, **Shift+F3** or `/view` last for
+the current session only.
+
+The CLI `--live-mode` option overrides `live_mode`. One-shot prompts use
+the [one-shot display rules](go_command.md#terminal-display).
 
 The existing `tui.live: false` opt-out still works for interactive runs in 0.11.x.
 Remove it before 0.12.0, when the classic interactive interface is retired. See

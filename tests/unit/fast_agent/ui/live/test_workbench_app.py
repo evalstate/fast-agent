@@ -156,7 +156,10 @@ async def test_dispatch_live_slash_commands_builtins() -> None:
     )
     assert res_help.handled is True
     assert res_help.should_exit is False
-    assert any("Live stream commands" in m.plain_text() for m in io.emitted_messages)
+    help_text = "\n".join(m.plain_text() for m in io.emitted_messages)
+    assert "Live stream commands" in help_text
+    assert "/view clean|compact|standard|detailed" in help_text
+    assert "/minimal" not in help_text
 
     res_none = await dispatch_live_slash_command(
         "/none",
@@ -683,10 +686,28 @@ async def test_hc_paste_trailing_enter_preserves_draft_and_does_not_submit_elici
 
 
 @pytest.mark.asyncio
+async def test_shift_f3_terminal_sequences_in_fullscreen() -> None:
+    from textual._xterm_parser import XTermParser
+
+    app = WorkbenchApp()
+    parser = XTermParser(False)
+    async with app.run_test() as pilot:
+        for sequence, expected in (
+            ("\x1b[2;2R", "none"),
+            ("\x1b[1;2R", "detail"),
+            ("\x1b[13;2~", "calm"),
+        ):
+            for event in parser.feed(sequence):
+                app.post_message(event)
+            await pilot.pause()
+            assert app.disclosure == expected
+
+
+@pytest.mark.asyncio
 async def test_keybindings_f3_f4_esc_cancel_and_sandbox_c_o_copy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """F3 toggles calm/detail, F4 toggles inspector, Esc cancels running turn, c/o copy pure script/stdout."""
+    """F3 and Shift+F3 cycle views, F4 toggles inspector, Esc cancels running turn, c/o copy pure script/stdout."""
     copied: list[str] = []
 
     def fake_copy(text: str, **_kw: Any) -> bool:
@@ -721,7 +742,9 @@ async def test_keybindings_f3_f4_esc_cancel_and_sandbox_c_o_copy(
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause()
 
-        # F3 cycles minimal -> calm -> detail -> none; Ctrl+L redraws without changing disclosure
+        # Start in Clean; Ctrl+L redraws without changing the mode.
+        assert app.disclosure == "none"
+        await pilot.press("f3")
         assert app.disclosure == "minimal"
         await pilot.press("f3")
         await pilot.pause()
@@ -741,6 +764,10 @@ async def test_keybindings_f3_f4_esc_cancel_and_sandbox_c_o_copy(
         await pilot.press("f3")
         await pilot.pause()
         assert app.disclosure == "calm"
+
+        for expected in ("minimal", "none", "detail", "calm"):
+            await pilot.press("shift+f3")
+            assert app.disclosure == expected
 
         # F4 toggles inspector
         inspector = app.query_one("#inspector-panel", InspectorPanel)
@@ -1607,7 +1634,7 @@ async def test_minimal_disclosure_mode_collapses_sandbox_code_in_workbench_and_s
     assert "ran uv run pytest -q · 4.2s" in rendered_stream
     assert "All set." in rendered_stream
 
-    # 2. WorkbenchApp: F3 switches to minimal rollup; clicking rollup expands underlying cells; `!` turns prompt red
+    # 2. WorkbenchApp: Clean groups steps; clicking rollup expands underlying cells; `!` turns prompt red
     app = WorkbenchApp(store=store, reducer=reducer, default_agent="agent")
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause()
@@ -1628,11 +1655,11 @@ async def test_minimal_disclosure_mode_collapses_sandbox_code_in_workbench_and_s
         comp_w.clear_text()
         await pilot.pause()
 
-        # WorkbenchApp opens in minimal by default; default mode stays quiet on the status bar
-        assert app.disclosure == "minimal"
+        # Clean uses the same rollups as Compact and stays quiet on the status bar.
+        assert app.disclosure == "none"
         app.set_toast("")
         app._refresh_header_and_phase()
-        assert "· minimal" not in str(app.query_one("#keybar", ChromeStatic).render())
+        assert "· Clean" not in str(app.query_one("#keybar", ChromeStatic).render())
 
         # Individual cells + thoughts are hidden behind 1 MinimalRollupWidget
         rollup_w = app.query_one(MinimalRollupWidget)
@@ -1687,7 +1714,9 @@ async def test_single_bar_startup_dim_shortcuts_mcp_alerts_and_live_keymap_card(
         store.world, cols=110, show_startup_hints=True, view_mode="scrollback", no_color=False
     )
     assert "gemini-3-flash⠰⠶" in startup_t.plain
-    assert "? shortcuts · / commands · F3 view · F4 stats · ctrl+o fullscreen" in startup_t.plain
+    assert (
+        "? shortcuts · / commands · F3 view mode · F4 stats · ctrl+o fullscreen" in startup_t.plain
+    )
     assert "TVD" not in startup_t.plain
     assert "NRM" not in startup_t.plain
     assert "0.5.0" not in startup_t.plain
@@ -1747,6 +1776,7 @@ async def test_single_bar_startup_dim_shortcuts_mcp_alerts_and_live_keymap_card(
         assert ss._help_open is True
         s_card = "\n".join(strip_ansi(ln) for ln, _ in ss._build_status_and_menu_lines())
         assert "shortcuts & status" in s_card
+        assert "view mode: Clean" in s_card
         assert "mcp: 1 healthy" in s_card
         assert "fast-agent 0.5.0" in s_card
 
@@ -2261,6 +2291,7 @@ async def test_minimal_rollup_inline_chevron_expand_and_collapse_handles() -> No
     reducer.end_turn(exit_code=0)
 
     app = WorkbenchApp(store=store, reducer=reducer, default_agent="dev")
+    app.disclosure = "minimal"
     async with app.run_test(size=(100, 32)) as pilot:
         await pilot.pause()
         assert app.disclosure == "minimal"
@@ -2546,6 +2577,7 @@ async def test_peer_card_minimal_mode_chevron_expand_collapse_and_f3_cycle() -> 
     reducer.end_turn(exit_code=0)
 
     app = WorkbenchApp(store=store, reducer=reducer, default_agent="dev")
+    app.disclosure = "minimal"
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause()
         assert app.disclosure == "minimal"

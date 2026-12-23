@@ -2,9 +2,15 @@
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_serializer, field_validator
 
 from fast_agent.types.streaming import StreamingMode
+from fast_agent.types.view_mode import (
+    DEFAULT_VIEW_MODE,
+    VIEW_MODE_NAMES,
+    VIEW_MODES,
+    LiveDetailLevel,
+)
 from fast_agent.utils.numeric import int_or_none
 
 from ._validation import (
@@ -114,7 +120,6 @@ class ToolDisplaySettings(BaseModel):
 
 
 type LiveUIMode = Literal["fullscreen", "scrollback"]
-type LiveDetailLevel = Literal["none", "minimal", "calm", "detail"]
 type LiveReasoningDisplay = Literal["collapse", "show", "hide"]
 type LiveToolsExpandPolicy = Literal["failures", "never", "always"]
 type LiveGlyphMode = Literal["auto", "unicode", "ascii"]
@@ -150,9 +155,29 @@ class TUISettings(BaseModel):
         return value
 
     detail: LiveDetailLevel = Field(
-        default="minimal",
-        description="Default progressive disclosure level in live mode ('none', 'minimal', 'calm', or 'detail').",
+        default=DEFAULT_VIEW_MODE,
+        json_schema_extra={
+            "enum": list(VIEW_MODES),
+            "default": VIEW_MODE_NAMES[DEFAULT_VIEW_MODE].lower(),
+        },
+        description=f"Default Live View Mode: {', '.join(VIEW_MODES)}.",
     )
+
+    @field_validator("detail", mode="before", json_schema_input_type=str)
+    @classmethod
+    def _normalize_detail(cls, value: Any) -> LiveDetailLevel:
+        if isinstance(value, str):
+            token = value.strip().casefold()
+            if token in VIEW_MODES:
+                return VIEW_MODES[token]
+            if token in VIEW_MODE_NAMES:
+                return token
+        raise ValueError(f"View Mode must be one of: {', '.join(VIEW_MODES)}")
+
+    @field_serializer("detail", when_used="json")
+    def _serialize_detail(self, value: LiveDetailLevel) -> str:
+        return VIEW_MODE_NAMES[value].lower()
+
     reasoning: LiveReasoningDisplay = Field(
         default="collapse",
         description="Reasoning block presentation in live mode ('collapse', 'show', or 'hide').",

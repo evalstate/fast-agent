@@ -23,8 +23,8 @@ fast-agent go [OPTIONS]
 
 ### Terminal display
 
-On a capable interactive terminal, Live fullscreen is the default with minimal
-detail. Use `--live-mode scrollback` to start in native terminal history, or
+On a capable interactive terminal, Live starts in fullscreen with the **Clean**
+View Mode by default. Use `--live-mode scrollback` to start in native terminal history, or
 press **Ctrl+O** during a Live session to switch views. `--tui` selects the
 classic interactive interface in 0.11.x; it will be removed in 0.12.0. Quiet
 or non-TTY interactive sessions keep their compatibility fallback.

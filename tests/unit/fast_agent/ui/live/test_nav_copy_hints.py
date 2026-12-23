@@ -95,13 +95,15 @@ async def test_stdout_label_and_child_hints(monkeypatch: pytest.MonkeyPatch) -> 
         )
     )
     async with app.run_test(size=(80, 64)) as pilot:
+        # Let the transcript settle before focusing the card releases its bottom anchor.
+        await pilot.pause()
         cell = app.query_one(SandboxCellWidget)
         cell.focus()
         await pilot.pause()
         bar = _bar(app)
         assert "enter fold" in bar and "s expand" in bar and "o stdout" in bar
         assert "c code" not in bar and "r result" not in bar
-        await pilot.click("#sbx-stdout-lbl")
+        assert await pilot.click("#sbx-stdout-lbl")
         assert isinstance(app.focused, SandboxStdoutWidget)
         assert "enter fold" in _bar(app) and "c stdout" in _bar(app)
 

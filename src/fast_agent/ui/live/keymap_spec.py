@@ -6,6 +6,8 @@ import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from fast_agent.types.view_mode import DEFAULT_VIEW_MODE, VIEW_MODE_NAMES, LiveDetailLevel
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
@@ -167,8 +169,13 @@ WORKBENCH_KEY_SPECS: tuple[KeySpec, ...] = (
         action="toggle_disclosure",
         description="View mode",
         card_row="view",
-        card_label="view",
+        card_label="view mode",
         mac_hint="F3 (^X 3)",
+    ),
+    KeySpec(
+        keys=("shift+f3",),
+        action="toggle_disclosure(True)",
+        description="Previous view mode",
     ),
     KeySpec(
         keys=("f4",),
@@ -581,7 +588,7 @@ def format_ctrl_x_strip(
 
 def build_shortcuts_card_rows(
     *,
-    disclosure: str = "calm",
+    disclosure: LiveDetailLevel = DEFAULT_VIEW_MODE,
     multiline: bool = False,
     view_mode: Literal["scrollback", "fullscreen"] = "fullscreen",
     tier_val: str | None = None,
@@ -673,7 +680,8 @@ def build_shortcuts_card_rows(
         (
             "view",
             [
-                (_fk("F3", "3"), "view", disclosure),
+                (_fk("F3", "3"), "view mode", VIEW_MODE_NAMES[disclosure]),
+                ("shift+F3", "previous mode", None),
                 (_fk("F4", "4"), "stats & mcp", None),
                 ("ctrl+o", ctrl_o_desc, None),
                 ("ctrl+l", "redraw", None),

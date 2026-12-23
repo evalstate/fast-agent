@@ -72,6 +72,10 @@ When upgrading any dependency listed below:
     uses the same cell-coordinate taps and PTY size as the session it launches.
     Recheck with an attached mobile viewer and stale desktop `$COLUMNS`/`$LINES`;
     Textual headless tests bypass this driver.
+  - `WorkbenchApp.on_event` maps Textual's internal `CursorPosition(x=1, y=0)`
+    back to Shift+F3 in fullscreen. The xterm sequence `CSI 1;2R` is identical
+    to a cursor report, which fullscreen does not request. Recheck on upgrade
+    if Textual changes key parsing or starts querying the fullscreen cursor.
   - `_HangupSafeLinuxDriver` subclasses `textual.drivers.linux_driver.LinuxDriver`
     (using `XTermParser`, `ParseError`, `parser._timeout_time`, `self.fileno`,
     `self.exit_event`, `self._writer_thread`, and `self._app._post_message`) so:

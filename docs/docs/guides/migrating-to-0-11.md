@@ -6,14 +6,14 @@ description: Choose a terminal view and migrate from the classic interactive int
 # Migrating to 0.11
 
 [Live](tui.md#choose-a-terminal-view) is now the default terminal interface. Interactive sessions on capable
-terminals start in **fullscreen** with **minimal** detail. Fullscreen uses the
+terminals start in **fullscreen** with **Clean** View Mode. Fullscreen uses the
 alternate screen, so the transcript does not go into native terminal history.
 Press **Ctrl+O** to switch views, or start in scrollback to keep output in your
 terminal history from the first turn.
 
 | Run | What you get |
 | --- | --- |
-| `fast-agent go` on a capable interactive terminal | Live fullscreen, respecting your configured view and detail level. |
+| `fast-agent go` on a capable interactive terminal | Live fullscreen, respecting your configured display and View Mode. |
 | `fast-agent go --live-mode scrollback` | Live in the primary terminal buffer with native scrollback and selection. |
 | `fast-agent go --tui` | Classic interactive interface. Available in 0.11.x; removed in 0.12.0. |
 | `fast-agent go -m "…"` or `fast-agent go -p prompt.md` | Output-only Live scrollback on a non-dumb stdout TTY, even when stdin is redirected. No interactive composer. |

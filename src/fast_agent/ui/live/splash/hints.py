@@ -48,7 +48,7 @@ _FULL_GROUPS: tuple[tuple[str, tuple[tuple[str, str, str], ...]], ...] = (
         (
             ("model", "agent", "switch agent"),
             ("model", "effort", "reasoning effort"),
-            ("view", "view", "view mode"),
+            ("view", "view mode", "view mode"),
             ("view", "stats & mcp", "stats & MCP"),
         ),
     ),

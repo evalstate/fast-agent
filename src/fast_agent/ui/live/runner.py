@@ -23,6 +23,7 @@ from fast_agent.llm.response_telemetry import observe_requests
 from fast_agent.mcp.oauth_prompt import use_live_oauth_callback_prompt
 from fast_agent.mcp.tasks_context import use_interactive_task_detach
 from fast_agent.types.llm_stop_reason import LlmStopReason
+from fast_agent.types.view_mode import DEFAULT_VIEW_MODE
 from fast_agent.ui.console import capture_console_for_live, ensure_blocking_console
 from fast_agent.ui.display_suppression import display_chat_enabled
 from fast_agent.ui.live.command_io import (
@@ -456,7 +457,7 @@ class HostHandoff:
     history: list[str] = field(default_factory=list)
     agent: str = ""
     available_agents: list[str] = field(default_factory=list)
-    detail: DisclosureLevel = "minimal"
+    detail: DisclosureLevel = DEFAULT_VIEW_MODE
     handoff_turn_task: asyncio.Task[Any] | None = None
 
 
