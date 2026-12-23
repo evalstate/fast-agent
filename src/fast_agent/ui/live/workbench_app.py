@@ -1602,12 +1602,13 @@ class WorkbenchApp(FullscreenApp[str | None]):
             else:
                 # Sealed payloads are stable; late items or replacements
                 # invalidate the same identity check used by receipt sync.
-                identity = tuple(map(id, turn.items))
+                identity = turn.sealed_item_identity()
                 cached = previous_budgets.get(turn.turn_id)
                 if cached is not None and cached[0] == identity:
                     turn_nodes = cached[1]
                 else:
                     turn_nodes = turn_dom_node_budget(turn)
+                    self._sealed_synced_turn_ids.discard(turn.turn_id)
                 self._sealed_dom_budgets[turn.turn_id] = (identity, turn_nodes)
             is_active = active_turn_id is not None and turn.turn_id == active_turn_id
             # Keep explicitly revealed history through growth and sealing of

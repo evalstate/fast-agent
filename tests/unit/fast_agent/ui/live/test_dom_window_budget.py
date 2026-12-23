@@ -138,3 +138,123 @@ def test_sealed_fences_are_not_reparsed_on_stream_updates() -> None:
     sealed.items[index] = AssistantProseItem("new", sealed.turn_id, markdown_text="Short")
     app._dom_window_nodes = sum(turn_dom_node_budget(turn) for turn in store.turns)
     assert app._select_windowed_turns(store.turns)[1] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("separator", ["failure", "reasoning"])
+async def test_automatic_expansion_splits_rollups_at_window_boundary(separator: str) -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store, reasoning_mode="show")
+    reducer.begin_turn("Earlier")
+    reducer.append_prose("First answer")
+    reducer.end_turn()
+    latest = reducer.begin_turn("Inspect")
+    reducer.start_tool_call("read", tool_use_id="a")
+    reducer.finish_tool_call("a", result_text="ok")
+    if separator == "failure":
+        reducer.start_tool_call("write", tool_use_id="b")
+        reducer.finish_tool_call("b", result_text="denied", is_error=True)
+    else:
+        reducer.append_reasoning("Try again")
+        reducer.seal_reasoning()
+    reducer.start_tool_call("list", tool_use_id="c")
+    reducer.finish_tool_call("c", result_text="ok")
+    reducer.end_turn()
+
+    app = WorkbenchApp(store=store, reducer=reducer)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        older, newer = app.query(TranscriptTurnContainer)
+        peak = sum(1 + len(c.walk_children()) for c in (older, newer))
+        app._dom_window_nodes = peak - 1
+        app.sync_from_store()
+        await pilot.pause()
+        for _ in range(4):
+            assert list(app.query(TranscriptTurnContainer)) == [newer]
+            assert newer.turn is latest
+            await pilot.press("f3")
+
+
+@pytest.mark.asyncio
+async def test_rollback_does_not_leave_an_unbudgeted_header() -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    turn = reducer.begin_turn("Retry")
+    app = WorkbenchApp(store=store, reducer=reducer)
+    async with app.run_test() as pilot:
+        prose = reducer.append_prose("An interrupted answer")
+        assert prose is not None
+        await pilot.pause()
+        container = app.query_one(TranscriptTurnContainer)
+        assert container.query(".assistant-turn-header")
+        reducer.rollback_stream_attempt({prose.item_id})
+        await pilot.pause()
+        assert 1 + len(container.walk_children()) == turn_dom_node_budget(turn)
+        retry = reducer.append_prose("Another attempt")
+        assert retry is not None
+        await pilot.pause()
+        # A second retry can arrive while Textual is still pruning the old header.
+        reducer.rollback_stream_attempt({retry.item_id})
+        app.sync_from_store()
+        reducer.append_prose("Retry succeeded")
+        reducer.end_turn()
+        app.sync_from_store()
+        await pilot.pause()
+        assert len(container.query(".assistant-turn-header")) == 1
+        assert 1 + len(container.walk_children()) == turn_dom_node_budget(turn)
+
+
+@pytest.mark.asyncio
+async def test_late_footer_rebudgets_and_renders_in_clean() -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    for i in range(2):
+        reducer.begin_turn(f"Prompt {i}")
+        reducer.append_prose("Done")
+        reducer.end_turn()
+
+    app = WorkbenchApp(store=store, reducer=reducer)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        older, latest = app.query(TranscriptTurnContainer)
+        app._dom_window_nodes = sum(1 + len(c.walk_children()) for c in (older, latest))
+        previous = len(latest.walk_children())
+        assert reducer.attach_assistant_footer_chips(["search ×2"])
+        await pilot.pause()
+        assert list(app.query(TranscriptTurnContainer)) == [latest]
+        assert len(latest.walk_children()) == previous + 1
+
+
+@pytest.mark.asyncio
+async def test_late_failure_is_not_hidden_by_receipt_only_sync() -> None:
+    from fast_agent.ui.live.widgets import ToolRowWidget
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    reducer.begin_turn("Read")
+    reducer.start_tool_call("read", tool_use_id="late")
+    reducer.end_turn(cancelled=True)
+    app = WorkbenchApp(store=store, reducer=reducer)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert not app.query_one(ToolRowWidget).display
+        reducer.finish_tool_call("late", result_text="denied", is_error=True)
+        await pilot.pause()
+        await pilot.press("f3")
+        assert app.query_one(ToolRowWidget).display
+
+
+@pytest.mark.asyncio
+async def test_repeated_compaction_in_sealed_command_updates_on_compact() -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    reducer.begin_turn("Read")
+    reducer.end_turn()
+    reducer.add_notice("compaction", "Compacted")
+    app = WorkbenchApp(store=store, reducer=reducer)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        reducer.add_notice("compaction", "Compacted")
+        await pilot.press("f3")
+        header = str(app.query_one("#whisper-header").render())
+        assert "×2" in header or "x2" in header
