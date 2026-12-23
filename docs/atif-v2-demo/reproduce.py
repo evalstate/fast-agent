@@ -57,6 +57,9 @@ CASES = {
     "12-attachments/excluded": f"{UNIT}/test_media_attachment.py::test_nested_attachments_reference_nested_action_receipts[True]",
     "12-attachments/unchanged": f"{UNIT}/test_provider_image_fit.py::test_attachment_blob_precedes_request_fitting[unchanged]",
     "12-attachments/resized": f"{UNIT}/test_provider_image_fit.py::test_attachment_blob_precedes_request_fitting[resized]",
+    "13-repetition-guard/stream": f"{UNIT}/test_chat_repetition.py::test_recovery_after_three_rejections[GenericLLM]",
+    "13-repetition-guard/long-cycle": f"{UNIT}/test_chat_repetition.py::test_nonstream_replacement_retains_final_receipt_and_stays_nonstream",
+    "13-repetition-guard/exhausted": f"{UNIT}/test_chat_repetition.py::test_unmetered_exhaustion_is_terminal[3]",
 }
 
 

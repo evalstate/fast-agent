@@ -154,7 +154,7 @@ def _attempts(run: TrajectoryWithSteps, *, rejected: int) -> list[Step]:
             assert step.error and step.error.code == "repetition"
             assert not step.content and not step.actions
             assert step.modified_fields
-            assert (guard["period"], guard["offset"]) == (8, 4096)
+            assert (guard["period"], guard["offset"], guard["window"]) == (8, 4096, 4096)
     assert len(ids) == len(attempts)
     assert run.trajectory.extensions
     assert run.trajectory.extensions["ai.fast-agent"]["provider_usage_complete"] is False
@@ -397,7 +397,9 @@ async def test_nonstream_replacement_retains_final_receipt_and_stays_nonstream(
                 )
             message = {"role": "assistant", "content": "accepted"}
             if len(self.bodies) == 2:
-                message.update(reasoning_content=_CYCLE * 512, content="discarded-prose")
+                message.update(
+                    reasoning_content=(_CYCLE * 31 + "!" * 8) * 128, content="discarded-prose"
+                )
             return httpx2.Response(
                 200,
                 json={
@@ -422,7 +424,9 @@ async def test_nonstream_replacement_retains_final_receipt_and_stays_nonstream(
     empty, rejected, accepted = [s for s in run.steps if s.source == "agent"]
     assert empty.error and rejected.error and rejected.error.code == "repetition"
     assert rejected.extensions
-    assert rejected.extensions["ai.fast-agent"]["repetition_guard"]["output_complete"]
+    guard = rejected.extensions["ai.fast-agent"]["repetition_guard"]
+    assert guard["output_complete"]
+    assert (guard["period"], guard["offset"], guard["window"]) == (256, 32768, 32768)
     _assert_usage(rejected, "reported", 7)
     _assert_usage(accepted, "reported", 7)
     assert [turn.discarded for turn in llm.usage_accumulator.turns] == [True, False]

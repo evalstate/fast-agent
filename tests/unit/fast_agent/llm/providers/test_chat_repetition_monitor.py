@@ -35,6 +35,18 @@ def test_sdk_delta_aliases_are_one_verbatim_append_even_for_structured_requests(
     assert (hit.choice, hit.period, hit.offset, hit.received) == (0, 2, 4096, 4096)
 
 
+def test_long_cycles_only_apply_to_contiguous_reasoning() -> None:
+    monitor = ChatRepetitionMonitor(structured=False)
+    half = ("!" + "a" * 255) * 64
+    monitor.observe(_delta(reasoning=half))
+    monitor.observe(_delta(content=half * 2))
+    monitor.observe(_delta(reasoning=half))
+    assert monitor.visible_match is None
+    with pytest.raises(RepetitionDetected) as caught:
+        monitor.observe(_delta(reasoning_content=half))
+    assert (caught.value.period, caught.value.offset) == (256, 32768)
+
+
 def test_repeated_single_character_deltas_are_not_snapshots() -> None:
     monitor = ChatRepetitionMonitor(structured=False)
     chunk = _delta(reasoning="\n")
