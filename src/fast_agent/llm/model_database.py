@@ -1824,8 +1824,8 @@ class ModelDatabase:
         default_provider=Provider.ZAI,
         process_poll_default_wait_seconds=240,
     )
-    # On these HF routes combined schema+tools requests answered without calling the tool
-    # (2026-11-15 sweep), so structured output defers: tools first, then a schema-only turn.
+    # These HF routes can skip the tool or reject combined schema+tools requests.
+    # Defer structured output: tools first, then a schema-only turn.
     # Native Z.ai and other routes sharing these constants keep their policy.
     for _model in (
         "zai-org/glm-5",
@@ -1834,6 +1834,8 @@ class ModelDatabase:
         "moonshotai/kimi-k2.5",
         "moonshotai/kimi-k2.6",
         "minimaxai/minimax-m2.5",
+        "meta-models/muse-glimmer-30b",
+        "tencent/hy4",
     ):
         _PROVIDER_MODEL_OVERRIDES[(Provider.HUGGINGFACE, _model)] = MODELS[_model].model_copy(
             update={"structured_tool_policy": "defer"}

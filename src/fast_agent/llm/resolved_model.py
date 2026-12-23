@@ -395,7 +395,17 @@ def resolve_base_model_params(
 ) -> ModelParameters | None:
     """Resolve base model metadata without preferring overlay runtime mutations."""
     if provider == Provider.HUGGINGFACE and ":" in model_name:
-        model_name = model_name.rsplit(":", 1)[0]
+        # A pinned backend is already known to the picker, before LLM creation.
+        from fast_agent.llm.provider.openai.huggingface_router_profiles import (
+            HUGGINGFACE_ROUTE_PROFILES,
+        )
+        from fast_agent.llm.router_profiles import RouterRoute
+
+        model_name, backend = model_name.rsplit(":", 1)
+        params = ModelDatabase.get_model_params(model_name, provider=provider)
+        route = RouterRoute(model=ModelDatabase.normalize_model_name(model_name), backend=backend)
+        profile = HUGGINGFACE_ROUTE_PROFILES.resolve(route)
+        return profile.limit_model_params(params) if profile and params else params
     params = ModelDatabase.get_model_params(model_name, provider=provider)
     if (
         params is None

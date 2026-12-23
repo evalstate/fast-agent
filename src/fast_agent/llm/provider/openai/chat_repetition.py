@@ -1,6 +1,6 @@
 """Observe raw OpenAI-compatible Chat text, independent of display and history."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from fast_agent.llm.repetition import RepetitionDetected
@@ -38,7 +38,7 @@ def _reasoning(payload: Any) -> str | None:
 @dataclass(slots=True)
 class _Run:
     reasoning: bool
-    detector: RepetitionDetector = field(default_factory=RepetitionDetector)
+    detector: RepetitionDetector
     received: int = 0
 
 
@@ -114,7 +114,7 @@ class ChatRepetitionMonitor:
         if not reasoning and (self._structured or self.visible_match is not None):
             return
         if run is None:
-            run = self._runs[index] = _Run(reasoning)
+            run = self._runs[index] = _Run(reasoning, RepetitionDetector(long_cycles=reasoning))
         run.received += len(text)
         if match := run.detector.feed(text):
             self._record(index, run, match)

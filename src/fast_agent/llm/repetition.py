@@ -86,7 +86,7 @@ class RepetitionGuard:
         failure: BaseException | None = None,
         opening: bool = False,
     ) -> dict[str, object]:
-        from fast_agent.llm.repetition_detector import STRIDE, WINDOW
+        from fast_agent.llm.repetition_detector import STRIDE, window_for_period
 
         result: dict[str, object] = {
             "version": 1,
@@ -113,7 +113,7 @@ class RepetitionGuard:
                 offset=failure.offset,
                 received=failure.received,
                 period=failure.period,
-                window=WINDOW,
+                window=window_for_period(failure.period),
                 stride=STRIDE,
                 output_complete=failure.output_complete,
             )

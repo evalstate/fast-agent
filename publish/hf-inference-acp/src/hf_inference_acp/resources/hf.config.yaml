@@ -3,9 +3,9 @@
 # Default model for HuggingFace inference
 # Format: hf.<org>/<model>:<provider>
 # Examples:
-#   - hf.moonshotai/Kimi-K2-Instruct-0905
-#   - hf.moonshotai/Kimi-K2-Instruct-0905:groq
-#   - hf.MiniMaxAI/MiniMax-M2
+#   - hf.moonshotai/Kimi-K3.1-Pro
+#   - hf.moonshotai/Kimi-K3.1-Pro:fireworks-ai
+#   - hf.zai-org/GLM-5.3:deepinfra
 #   - qwen35
 #   - qwen35instruct
 #   - kimi25
@@ -27,4 +27,4 @@ skills:
 
 hf:
 #  api_key: hf_xxxxxx - you can set your API key here (takes priority)
-#  default_provider: [together|cerberas|groq|etc.]
+#  default_provider: [deepinfra|cerebras|groq|etc.]

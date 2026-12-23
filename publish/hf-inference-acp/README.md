@@ -49,11 +49,12 @@ ACP sessions are always connection-scoped.
 - `qwen35` (thinking profile)
 - `qwen35instruct` (instruct profile)
 
-Kimi 2.5 aliases resolve to `hf.moonshotai/Kimi-K2.5:novita` with curated defaults:
+Kimi 2.5 aliases resolve to `hf.moonshotai/Kimi-K2.5` with curated defaults:
 
-- `kimi25`: `temperature=1.0, top_p=0.95`
+- `kimi25`: `temperature=1.0, top_p=0.95, reasoning=on`
+- `kimi25instant`: `temperature=0.6, top_p=0.95, reasoning=off`
 
-Qwen 3.5 aliases resolve to `hf.Qwen/Qwen3.5-397B-A17B:novita` with curated sampling defaults:
+Qwen 3.5 aliases resolve to `hf.Qwen/Qwen3.5-397B-A17B:deepinfra` with curated sampling defaults:
 
 - `qwen35`: `temperature=0.6, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0, repetition_penalty=1.0`
 - `qwen35instruct`: `temperature=0.7, top_p=0.8, top_k=20, min_p=0.0, presence_penalty=1.5, repetition_penalty=1.0`
@@ -63,7 +64,7 @@ Qwen 3.5 aliases resolve to `hf.Qwen/Qwen3.5-397B-A17B:novita` with curated samp
 Configuration is stored at `~/.config/hf-inference/hf.config.yaml`:
 
 ```yaml
-default_model: hf.moonshotai/Kimi-K2-Instruct-0905
+default_model: kimi
 
 mcp:
   servers:

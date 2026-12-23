@@ -1256,11 +1256,14 @@ repetition_guard:
   max_replacements: 3
 ```
 
-A match requires 4,096 consecutive Unicode characters repeating an exact
-pattern of 1–64 characters. The guard checks every 128 characters and at the
-end of a continuous run. It doesn't catch paraphrases or long cycles. Visible
-prose matches are recorded as observations only, not interrupted. Structured
-answers, prompts, tool arguments and tool results aren't scanned.
+The guard checks for exact repetition every 128 Unicode characters and at
+the end of a continuous run. In reasoning, it detects patterns of 1–64
+characters repeated across 4,096 characters. Patterns of 65–8,192
+characters must repeat for **at least 32,768 characters and 24 full
+cycles**. For example, a 2,000-character pattern must repeat across
+48,000 characters. The guard doesn't catch paraphrases.
+Visible prose is checked only for short patterns and never interrupted.
+Structured answers, prompts, tool arguments and tool results aren't scanned.
 
 On a reasoning match, fast-agent discards the uncommitted response. It first
 retries unchanged, then adds a temporary user-role recovery note, then replaces

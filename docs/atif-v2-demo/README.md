@@ -1,12 +1,20 @@
 # fast-agent ATIF trace examples
 
 [Recording reference](https://fast-agent.ai/guides/atif/) ·
+[Reasoning guard examples](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/dev-0.11.4) ·
 [Attachment examples](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/dev-0.11.3) ·
 [Historical 0.11.0 collection](https://huggingface.co/buckets/evalstate/atif-v2-demo)
 
-This guide describes **fast-agent 0.11.3 development source**, not a
-release. Generate the full collection locally, or download just
-[group 12](#12-retained-attachments) with its own checksums:
+This guide describes **fast-agent 0.11.4 development source**, not a
+release. Generate the full collection locally, or download individual
+groups with their own checksums. For the [reasoning guard](#13-repetition-guard):
+
+```bash
+hf buckets sync hf://buckets/evalstate/atif-v2-demo/dev-0.11.4 ./atif-guard
+(cd atif-guard && sha256sum -c SHA256SUMS)
+```
+
+For the earlier [attachment examples](#12-retained-attachments):
 
 ```bash
 hf buckets sync hf://buckets/evalstate/atif-v2-demo/dev-0.11.3 ./atif-attachments
@@ -39,10 +47,11 @@ only with that snapshot. The paths below refer to the development examples.
 | [10-capture-metadata](#10-direct-capture-and-first-request-instructions) | Producer declaration and resolved system instructions |
 | [11-tool-failures](#11-rejected-calls-returned-errors-and-exceptions) | Rejection, returned errors, executor exceptions and output policy |
 | [12-attachments](#12-retained-attachments) | Recoverable PNG and PDF attachments, request fitting, shared blobs and exclusion |
+| [13-repetition-guard](#13-repetition-guard) | Streaming recovery, a long cycle after fallback and exhausted replacements |
 
 ## Generate and inspect locally
 
-From the root of the 0.11.3 development checkout, use Linux with `uv`, a PTY
+From the root of the 0.11.4 development checkout, use Linux with `uv`, a PTY
 and loopback networking. No provider credentials or hosted inference are
 needed. `uv` may need to install dependencies unless the environment is
 already prepared.
@@ -67,8 +76,8 @@ The generator runs the listed fixtures with an empty home and an allowlisted
 environment, copies the trace bytes as written, and includes only blobs
 referenced in those files. It validates their relative paths, byte lengths
 and SHA-256 digests. `SHA256SUMS` covers the traces, blobs and seven
-byte-for-byte copies in `previews/`. The current fixtures yield 41
-journals, 40 consolidated files, five v1.8 exports and 15 blobs. Check behavior rather than expecting byte-identical reruns:
+byte-for-byte copies in `previews/`. The current fixtures yield 44
+journals, 43 consolidated files, five v1.8 exports and 15 blobs. Check behavior rather than expecting byte-identical reruns:
 IDs, timestamps and measured durations can change.
 
 The comparisons describe fast-agent's exporter. Other v1.8 writers can
@@ -765,3 +774,29 @@ A digest without a URI, as in the older staging example, cannot be used
 to reconstruct missing bytes.
 Excluding an error does not redact unrelated messages: the script itself
 and later model text may still describe the failure.
+
+## 13. Repetition guard
+
+The mock Chat provider produces exact reasoning loops. Compare the
+`repetition_guard` object on each agent step with the separate
+`repetition.dispatch`, `repetition.cleanup` and `repetition.terminated`
+records. The latter are diagnostics, not extra calls.
+
+```bash
+jq -r 'select(.type == "step" and .step.source == "agent") | .step |
+  .extensions["ai.fast-agent"] as $ext | $ext.repetition_guard as $g |
+  [$g.attempt, $g.generation, $g.cause, $g.hint_index, $g.discarded,
+   $g.period, $g.window, $g.offset, $ext.usage_status] | @tsv' \
+  13-repetition-guard/long-cycle/fallback.atif.jsonl
+```
+
+| Recording under `13-repetition-guard/` | What to look for |
+| --- | --- |
+| `long-cycle/fallback.atif.jsonl` | An empty stream leads to a non-streaming fallback. Attempt 2 is still generation 1. The guard rejects a 256-character cycle across 32,768 characters. `output_complete: true` means the full response was received, not accepted. Attempt 3 succeeds. |
+| `stream/recovered.atif.jsonl` | Three interrupted streams repeat an eight-character pattern across 4,096 characters. Usage is partial, unknown, unknown, then reported on success. The first replacement is unchanged; the next two use different hints. |
+| `exhausted/exhausted.atif.jsonl` | Four discarded generations, no accepted answer. The `repetition.terminated` record reports `repetition_exhausted`. |
+
+Each recording has a matching `*.atif-e.jsonl` journal. A discarded step
+has `error.code: repetition` and `discarded: true`, but no discarded text
+or actions. The replacement links back to the rejected `metrics.response_id`
+through `last_rejected_id`. Counts are in Unicode code points, not tokens.

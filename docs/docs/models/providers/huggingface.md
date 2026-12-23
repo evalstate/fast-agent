@@ -17,25 +17,24 @@ hf:
   # default_provider: groq # optional: groq, fireworks-ai, cerebras, etc.
 ```
 
-Use `hf.<model_name>[:provider]` to specify models. If no provider suffix is supplied, Hugging Face auto-routes the request.
+Use `hf.<model_name>[:provider]` to specify models. Without a suffix, fast-agent uses `hf.default_provider` or `HF_DEFAULT_PROVIDER` if set, otherwise Hugging Face auto-routes the request.
 
 ```bash
 fast-agent --model kimi
 fast-agent --model kimi26instant
 fast-agent --model hf.openai/gpt-oss-120b
-fast-agent --model hf.moonshotai/kimi-k2-instruct-0905:groq
-fast-agent --model "hf.moonshotai/Kimi-K2.6:novita?reasoning=on"
+fast-agent --model hf.moonshotai/Kimi-K3:fireworks-ai
+fast-agent --model "hf.moonshotai/Kimi-K2.6:deepinfra?reasoning=on"
 ```
 
-Kimi K3.1 Pro is available via Together using
-`hf.moonshotai/Kimi-K3.1-Pro:together` (`HF_TOKEN` required). The suffix is
-`together`, not `togetherai`. This route supports images and top-level
+Kimi K3.1 Pro is available via Fireworks using
+`hf.moonshotai/Kimi-K3.1-Pro:fireworks-ai` (`HF_TOKEN` required).
+This route supports images and top-level
 `reasoning_effort` (`low`, `high`, `max`; default `max`), with preserved reasoning
 history. It is also the default HF model and the target of `kimi`/`kimithink`.
 See the [generated PTC model defaults](../../ref/config_file.md#ptc-model-defaults);
 `--no-ptc` or `?ptc=off` disables PTC.
-Its structured-output requests use Together's legacy schema-bearing envelope
-to work around HF router translation; output is validated locally.
+Structured-output requests use standard `json_schema` with local validation.
 See [Moonshot](moonshot.md) for the native route and model details.
 
 Curated aliases such as `kimi`, `deepseek-hf`, `glm`, and `qwen35` include provider choices and request defaults. Capabilities and supported parameters vary by backing provider; see the route-specific notes below.
@@ -47,43 +46,44 @@ with the inference usage. The session summary and ATIF export include a total
 only when every recorded inference has a known cost. The `usage-tracker` plugin
 prefers reported costs and can estimate missing costs using its pricing catalog.
 
-## Hugging Face routing update — 15 November 2026
+## Inference Provider changes — 23 December 2026
 
-Most catalog routes now pass through OpenRouter, even with an explicit backend
-suffix. Backend-specific `thinking`, chat-template reasoning controls and
-`disable_reasoning` are silently ignored there; fast-agent uses top-level
-`reasoning_effort` instead. Kimi K2.5/K2.6, GLM 5, GLM 5.2 on Z.ai and
-Qwen 3.6 can again disable reasoning with `?reasoning=off` or `?reasoning=none`,
-both sent as `reasoning_effort: "none"`.
-Qwen 3.5 provisionally uses the same control as Qwen 3.6: upstream rate limits
-prevented the initial
-investigation, but a post-change smoke check confirmed off returns zero
-reasoning tokens and text. Kimi K2.6 off returns no reasoning text, but still
-reported one reasoning token in both post-change checks.
+The [HF router catalog](https://router.huggingface.co/v1/models) no longer lists
+the previous Together, Novita and Z.ai pins for these presets. **When upgrading
+to 0.11.4**, replace retired picker names in saved configurations. For example,
+change `Kimi K3.1 Pro (together)` to `kimi` or `GLM 5.3 (novita)` to `glm53`.
+The error for a retired name suggests a replacement. Explicit provider suffixes
+are not silently redirected.
 
-Inkling 2 Small requires reasoning on both routes: its ladder now starts at
-`minimal` (default `high`), and `none` is rejected upstream. DeepSeek V4.1 Flash
-10 September (`deepseek41-hf`) exposes only `low`, `high`, `max`; these are
-accepted but showed no measurable effort difference. Its 1017 successor
-supports `none`/off. The unprobed 0731 checkpoint is
-unchanged. MiniMax M2.5 on Novita is still served directly and cannot disable
-reasoning; no toggle is offered.
+| Preset | Current backend |
+| --- | --- |
+| `kimi`, `kimithink`, `deepseek41-hf`, `deepseek-v41-hf` | Fireworks |
+| `glm`, `glm53`, `glm53flash`, `glm52`, `glimmer`, `hy4` | DeepInfra |
+| `beam` | Reflection |
+| `glm5` | Amazon Bedrock (JSON object mode with local validation) |
+| `minimax2.5` | DigitalOcean (65,536 context, 58,982 maximum output) |
+| `kimi25`, `kimi25instant`, `kimi-2.5` | Auto: Azure rejected images, while Bedrock did not reliably return schema JSON. Leave the default provider unset to allow both. |
 
-Kimi K2.5/K2.6, GLM 5 and MiniMax M2.5 structured output with tools uses the
-two-phase `defer` policy on HF; on Novita, GLM 5, MiniMax M2.5 and Kimi K2.6 use
-JSON object mode with schema instructions because `json_schema` is rejected or not enforced.
-On these three Novita routes the output is best-effort JSON validated client-side, not
-constrained decoding: the instructions describe field names and types but omit enum values
-and bounds, so responses can fail validation or contain wrong values.
+Model details show the context and output limits of a pinned backend. If you
+set a smaller `context_window`, compaction uses that window. For example,
+`minimax2.5?context_window=32k&compact_at=80%` triggers at 25,600 tokens.
 
-Muse Glimmer now sends top-level effort, retaining `low`, `medium`, `high`,
-`xhigh` and default `high`. GLM 5.3/Flash remain always-on (`low`, `high`, `max`);
-probes distinguished `max`, but not `low` from `high`. Kimi K3/K3.1 Pro and
-GLM 5.2 DeepInfra settings are unchanged. Reasoning streaming and replay remain
-unchanged. Together's GLM `clear_thinking` field is retained pending a multi-turn
-check of its effect. Z.ai's `thinking` object, including `clear_thinking: false`,
-was dropped on single-turn evidence; a post-change tool loop confirmed replay
-still works, but did not establish the field's multi-turn effect.
+The older Kimi K3 picker entry and `inkling` retain their working Fireworks
+and DeepInfra routes respectively. `deepseek-hf` still selects the December
+checkpoint, not the original September version.
+
+All 22 built-in picker entries returned text in live fast-agent checks. We
+also tested the replacements with tool calls, structured output and, where
+supported, images. These were small requests, not full context-window tests.
+
+Hy4 uses a separate schema-only turn after tool execution. It returned a
+wrong number in valid JSON once, then passed six repeat checks. It recognized
+a 512×512 color swatch but was unreliable on a 64×64 swatch.
+
+Routed requests use top-level `reasoning_effort` rather than backend-specific
+thinking controls. Kimi K2.5/K2.6, GLM 5/5.2, Hy4 and Qwen 3.5/3.6 can disable
+reasoning with `?reasoning=off` or `?reasoning=none`. MiniMax M2.5 has no
+exposed reasoning control.
 
 For Hugging Face effort-based models that cannot disable reasoning, saved or typed
 `?reasoning=none` / `?reasoning=off` now maps to the lowest exposed effort,
@@ -92,12 +92,6 @@ adjustments have no separate console notification. `/model reasoning` reports
 the effective effort when changed interactively. Reasoning remains enabled.
 This fallback is Hugging Face-only; other providers keep their existing behavior.
 HF models with a disable control still disable for both `none` and `off`.
-
-The DeepSeek 10 September and MiniMax capability changes are model-wide,
-including unprobed backends and dedicated endpoints. Dedicated endpoint wire
-adapters are retained, but their exposed settings are not wholly unchanged.
-MiniMax has no exposed effort ladder or reasoning control; saved `reasoning=none`
-or `reasoning=off` has no effect (there is no lowest effort to select).
 
 ## Amazon Ergo
 
@@ -116,53 +110,36 @@ Structured output uses `json_schema`. When tools are available, fast-agent uses 
 
 ## GLM-5.3 and GLM-5.3-Flash
 
-`glm` and `glm53` select `hf.zai-org/GLM-5.3:zai-org`; `glm53flash` selects
-`hf.zai-org/GLM-5.3-Flash:zai-org`. The HF picker offers both models through
-Together, Novita, and Z.ai, replacing its GLM-5.2 entries:
-
-| Picker alias | Route |
-| --- | --- |
-| `GLM 5.3 (together)` | `hf.zai-org/GLM-5.3:together` |
-| `GLM 5.3 (novita)` | `hf.zai-org/GLM-5.3:novita` |
-| `GLM 5.3 (zai-org)` | `hf.zai-org/GLM-5.3:zai-org` |
-| `GLM 5.3 Flash (together)` | `hf.zai-org/GLM-5.3-Flash:together` |
-| `GLM 5.3 Flash (novita)` | `hf.zai-org/GLM-5.3-Flash:novita` |
-| `GLM 5.3 Flash (zai-org)` | `hf.zai-org/GLM-5.3-Flash:zai-org` |
-
-The explicit `glm52`, `GLM 5.2 (zai-org)`, and `GLM 5.2 (deepinfra)` aliases
-remain available. For the native provider, see
-[Z.ai](zai.md).
+`glm` and `glm53` select `hf.zai-org/GLM-5.3:deepinfra`; `glm53flash` selects
+`hf.zai-org/GLM-5.3-Flash:deepinfra`. `glm52` selects GLM-5.2 on DeepInfra.
+For the native provider, see [Z.ai](zai.md).
 
 ```bash
 fast-agent --model glm
 fast-agent --model "glm53flash?reasoning=low"
-fast-agent --model "hf.zai-org/GLM-5.3:together?reasoning=high"
-fast-agent --model "hf.zai-org/GLM-5.3-Flash:novita?reasoning=max"
+fast-agent --model "hf.zai-org/GLM-5.3:deepinfra?reasoning=high"
+fast-agent --model "hf.zai-org/GLM-5.3-Flash:deepinfra?reasoning=max"
 ```
 
 Reasoning is always on, with `low`, `high`, and `max` effort levels (default
 `max`). `minimal` maps to `low` and `medium` to `high`; requests to disable
 reasoning (`none`/off) map to `low` with a one-time logged warning. Each route
-sends top-level `reasoning_effort`, plus backend-specific preserved-thinking
-controls:
-
-| Backend | Additional request fields |
-| --- | --- |
-| Together | `chat_template_kwargs.clear_thinking: false` ([guide](https://docs.together.ai/docs/glm-5.3-quickstart)) |
-| Novita | None ([model page](https://novita.ai/models/model-detail/zai-org-glm-5.3)) |
-| Z.ai (`zai-org`) | None |
+sends top-level `reasoning_effort`.
 
 Streamed reasoning is preserved exactly and replayed as `reasoning_content` on
 later turns and tool-result continuations.
 
-Structured output uses JSON object mode with schema instructions and
-fast-agent validation, not strict `json_schema` mode.
+DeepInfra uses standard `json_schema` with local validation. Other backends
+use JSON object mode with schema instructions.
 With tools available, structured output uses the two-phase `defer` policy on all
 HF routes (tools first, then a schema-only final turn); native [Z.ai](zai.md) is unchanged.
 
 [GLM-5.3](https://huggingface.co/zai-org/GLM-5.3) is text-only.
 [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) accepts text and
 images through HF; native Z.ai PDF/MOV support is not available on HF routes.
+In live checks Flash sometimes lost the tool result when combining PTC and
+structured output. Use `glm53flash?ptc=off` for direct function calls in
+that workflow.
 
 ## DeepSeek V4.1 Flash
 
@@ -203,10 +180,9 @@ directly and after a tool call.
 
 ### October 17 checkpoint
 
-To keep using the previous Fireworks route, specify
+To select the October checkpoint explicitly, specify
 `hf.deepseek-ai/DeepSeek-V4.1-Flash-1017:fireworks-ai`.
-The November 15 checks below apply specifically to
-`hf.deepseek-ai/DeepSeek-V4.1-Flash-1017:novita`, not the December route.
+The November 15 checks below describe the former Novita route, not Fireworks.
 
 On Novita, fast-agent omits `max_tokens` by default. An explicit limit is
 honored up to 393,216 tokens. Combined schema and tool requests sometimes
@@ -232,12 +208,12 @@ by this fast-agent conformance result.
 
 ```bash
 fast-agent --model deepseek41-hf
-fast-agent --model "hf.deepseek-ai/DeepSeek-V4.1-Flash:novita?reasoning=low"
+fast-agent --model "deepseek41-hf?reasoning=low"
 fast-agent --model "hf.deepseek-ai/DeepSeek-V4.1-Flash:fireworks-ai"
 ```
 
-`deepseek41-hf`, `deepseek-v41-hf`, and `DeepSeek V4.1 Flash (novita)` select
-the original `deepseek-ai/DeepSeek-V4.1-Flash` checkpoint on Novita; they are
+`deepseek41-hf` and `deepseek-v41-hf` select
+the original `deepseek-ai/DeepSeek-V4.1-Flash` checkpoint on Fireworks; they are
 pinned there and do not follow `deepseek-hf`. Omitting the backend uses the
 configured HF default provider or HF auto-routing; other backends fall back to
 the same model-level request profile, not automatic retry/failover.
@@ -260,11 +236,6 @@ The 1017 checkpoint retains working `none`/off support.
 Earlier September harness checks passed a tool-call roundtrip and synthetic
 image recognition. Their off result predates the OpenRouter routing change
 and no longer describes the current route.
-
-For a credential-free, explicitly opt-in synthetic harness smoke script, run
-`uv run examples/huggingface-novita-smoke.py --live` from the repository with
-`HF_TOKEN` configured (or an HF cached login). It isolates workspace configuration
-and caps each request at 2,048 output tokens; it does not test the default output limit.
 
 ## Qwen3.8 27B
 
@@ -362,7 +333,7 @@ Mamba caching; omit the [removed `--mamba-cache-mode` flag](https://github.com/v
 
 Set `hf.base_url` to your endpoint's OpenAI-compatible `/v1` URL and use
 the full ID of the deployed checkpoint. The `glimmer` preset still selects
-the original 30B model on Together.
+the original 30B model on DeepInfra.
 
 ```bash
 fast-agent --model "hf.meta-models/Muse-Glimmer-1.5-30B?reasoning=high&ptc=on"
@@ -380,17 +351,17 @@ For a known limit, set `hf.max_prompt_images` alongside the matching
 `hf.base_url` (for example, `4` or `HF__MAX_PROMPT_IMAGES=4`). The default
 for dedicated endpoints is [adaptive image count fitting](additional.md#images-per-prompt).
 
-## Muse Glimmer via Together
+## Muse Glimmer via DeepInfra
 
 `glimmer` routes [Muse Glimmer 30B](https://huggingface.co/meta-models/Muse-Glimmer-30B)
-through the Hugging Face Inference Providers router using Together:
+through the Hugging Face Inference Providers router using DeepInfra:
 
 ```bash
 fast-agent --model glimmer
 fast-agent --model "glimmer?reasoning=xhigh"
 ```
 
-The preset resolves to `hf.meta-models/Muse-Glimmer-30B:together` and applies
+The preset resolves to `hf.meta-models/Muse-Glimmer-30B:deepinfra` and applies
 Meta's recommended sampling defaults: `temperature=1.0`, `top_p=0.95`, and
 `top_k=64`.
 
@@ -398,46 +369,34 @@ Muse Glimmer supports text and image input with text output and a 131,072-token
 context window. Fast-agent sends `low`, `medium`, `high`, and `xhigh` as
 top-level `reasoning_effort`; the default is `high`. The former chat-template
 `reasoning_strength` field has no effect through OpenRouter.
-The model advertises a 128,000-token output capability, but fast-agent omits
-`max_tokens` by default so the serving backend can account for the serialized
-input. Glimmer routes reserve 32,768 output tokens when that field is omitted,
-so fast-agent uses the resulting 98,304-token prompt window for context
-monitoring and automatic compaction. Use `glimmer?max_tokens=...` to send an
-explicit output cap; the monitored prompt window adjusts to that reservation.
+DeepInfra advertises a 16,384-token output limit. Fast-agent omits `max_tokens`
+by default and reserves that limit for context monitoring, leaving 114,688
+prompt tokens. A smaller explicit output cap increases the prompt budget.
 
-Meta's released chat template and [Together's model page](https://www.together.ai/models/muse-glimmer)
-describe tool calling, while Together's serverless model catalog currently marks
-function calling and structured outputs as unavailable for this endpoint. Live
-fast-agent testing confirms regular streamed tool calls and tool-result
-continuation work; the Hugging Face adapter uses manual stream accumulation for
-Together's null-valued tool-call continuation fragments.
-
-Fast-agent does not advertise structured JSON support for `glimmer`. Prompted
-JSON and tool-assisted JSON can succeed, but native Pydantic structured output
-was not reliable in live testing.
+Structured output uses JSON object mode with schema instructions and local
+validation because native schema requests sometimes returned `{}`. With tools,
+fast-agent defers the schema until after the tool call. If HF reports more
+reasoning tokens than completion tokens, fast-agent keeps the usage totals
+and cost but treats the reasoning breakdown as unknown.
 
 ## Reflection Beam 1.0
 
 `beam` routes [Reflection Beam 1.0](https://huggingface.co/reflection/Beam-1.0-501B-A23B)
 through the Hugging Face Inference Providers router, served through OpenRouter
-with Together as the upstream:
+with Reflection as the upstream:
 
 ```bash
 fast-agent --model beam
 fast-agent --model "beam?reasoning=minimal"
 ```
 
-The preset resolves to `hf.reflection/Beam-1.0-501B-A23B:together` and does
+The preset resolves to `hf.reflection/Beam-1.0-501B-A23B:reflection` and does
 not set sampling defaults; the provider's defaults apply. The HF picker lists
-it as `Beam 1.0 (together)`. Nebius no longer serves Beam through the router
-(November 16, 2026). Other upstreams the router lists for Beam have no
-fast-agent route profile and are untested; the backend suffix is a routing
-preference, not a guarantee, and upstreams can change.
+it as `Beam 1.0 (reflection)`.
 
 Beam supports text input and output only, with a 1,048,576-token context
 window and a 131,072-token output ceiling, including reasoning. Fast-agent
-omits `max_tokens` by default; Together enforces the ceiling even
-when a larger value is requested. Use `beam?max_tokens=...` for a smaller
+omits `max_tokens` by default and caps explicit requests at that ceiling. Use `beam?max_tokens=...` for a smaller
 explicit output cap. Image, PDF, audio and video attachments are not supported
 by fast-agent for this model; unsupported content is removed with a warning.
 
@@ -467,13 +426,9 @@ unchanged and retries an empty completion once, but the turn can still fail.
 Provider token usage is recorded; OpenRouter's reported cost is not currently
 exposed as fast-agent `cost_usd`, which remains unknown rather than zero.
 
-Live fast-agent onboarding on November 16, 2026 verified streaming, all six
-reasoning efforts, shell and function tool loops with parallel calls,
-multi-turn reasoning replay, unsupported-media removal, and schema output
-directly and after a tool call through both Together and the since-withdrawn
-Nebius upstream. The missing-reasoning error explanation was verified through
-Nebius. After the November 16 repoint, `beam` on Together was re-verified with
-a text turn, a shell tool turn and the onboarding conformance suite.
+Earlier [Beam integration checks](../integration/beam-1.md) describe
+other backends. The December Reflection checks covered all six effort settings,
+a tool loop and structured output with and without a tool.
 
 ## Inkling 2 Small
 
@@ -488,12 +443,7 @@ fast-agent --model "inkling?reasoning=max"
 
 The preset resolves to `hf.thinkingmachines/Inkling-2-Small:deepinfra` and does
 not set sampling defaults; the provider's defaults apply. The HF picker lists it
-as `Inkling 2 Small (deepinfra)`. DeepInfra is the maintainer-selected default;
-Together remains available (see [Together route](#together-route)). In two
-small, separate agentic benchmark probes (15 trials per mode on each backend,
-run with different fast-agent builds, scheduling and times of day), DeepInfra
-completed 30 of 30 trials and Together 28 of 30. These are observations from
-non-matched runs, not a reliability or speed comparison between the backends.
+as `Inkling 2 Small (deepinfra)`.
 
 Inkling 2 Small supports text and image input (JPEG, PNG and WebP) with text
 output and a 1,048,576-token context window. PDF, audio and video attachments
@@ -506,14 +456,11 @@ explicit output cap.
 DeepInfra ends every response at 65,536 output tokens, reasoning included,
 whatever `max_tokens` or `max_completion_tokens` requests (verified November
 14, 2026), and fast-agent clamps explicit values to that. A turn that spends
-the whole allowance on reasoning returns no answer. Together has not shown this
-cap: it returned an 82,475-token completion in a benchmark run, though its
-ceiling is not published or measured. Use `Inkling 2 Small (together)` for
-work that needs longer single responses.
+the whole allowance on reasoning returns no answer.
 
 Reasoning is controlled by the top-level `reasoning_effort` field. Fast-agent
 accepts `minimal`, `low`, `medium`, `high`, `xhigh` and `max`, sends the
-value unchanged, and defaults to `high`. Reasoning is mandatory on both routes:
+value unchanged, and defaults to `high`. Reasoning is mandatory:
 `none` now returns HTTP 400, rather than the pre-switch soft minimum. Neither
 `none` nor off is offered. Saved or typed `?reasoning=none` / `?reasoning=off`
 maps to `minimal`, not the default `high`, with a one-time logged warning.
@@ -544,43 +491,11 @@ loops with parallel calls, multi-turn reasoning replay, JPEG, PNG and WebP image
 results, and schema output (direct and after a tool call) through
 `hf.thinkingmachines/Inkling-2-Small:deepinfra`.
 
-### Together route
-
-Together also serves the model. Pin it with the `Inkling 2 Small (together)`
-preset or the full model string:
-
-```bash
-fast-agent --model "Inkling 2 Small (together)"
-fast-agent --model "hf.thinkingmachines/Inkling-2-Small:together?reasoning=low"
-```
-
-The context window, image input, reasoning efforts and default, omitted
-`max_tokens`, reasoning replay, programmatic tool calling default and the
-tool-phase-first handling of schema output are the same as on DeepInfra. What
-differs:
-
-- Together rejects the standard `json_schema` response format for this route,
-  so structured-output requests use the legacy `json_object` envelope with a
-  `schema` field.
-- Together rejects PDF input. (DeepInfra accepts it, but fast-agent does not
-  advertise PDF for this model, so PDF attachments are removed on both routes.)
-- Streams use the standard OpenAI SDK stream path rather than manual
-  accumulation.
-
-Live fast-agent onboarding on November 14, 2026 verified streaming, every
-reasoning effort (including the then-supported `off`), shell and function tool
-loops, multi-turn reasoning replay, JPEG, PNG and WebP image input, and schema output (direct and
-after a tool call) through `hf.thinkingmachines/Inkling-2-Small:together`.
-
 ### Un-pinned route
 
-`hf.thinkingmachines/Inkling-2-Small` without a backend lets the router choose
-(DeepInfra at the time of testing). fast-agent provisionally applies the
-DeepInfra settings to this un-pinned route, but the router may serve it from
-any backend: if it selects Together, structured (schema) output fails with an
-error. Pin a backend (`:deepinfra` or `:together`) for schema output and for
-predictable behaviour. Other explicitly selected backends and custom endpoints
-get no Inkling-specific settings and are untested.
+`hf.thinkingmachines/Inkling-2-Small` without a backend lets the router choose.
+Fast-agent provisionally applies the DeepInfra settings. Pin `:deepinfra` for
+predictable behavior.
 
 ## Kimi instant mode
 
@@ -601,6 +516,14 @@ fast-agent --model "hf.moonshotai/Kimi-K2.5?instant=off" # thinking enabled
 
 ## Model aliases
 
+The table includes raw model IDs with known fast-agent settings, not just
+serverless presets. As of 23 December 2026, HF lists no Inference Provider
+for Cascade 3 (`cascade3`), Kimi K2 / K2 Instruct 0905 / K2 Thinking,
+Muse Glimmer 1.5 NVFP4 or Qwen4 35B FP8. Use a dedicated endpoint for those
+exact weights. Hosted alternatives tested with short text requests include
+`qwen38-27b`, `kimi`, `hf.meta-models/Muse-Glimmer-1.5-30B` and
+`hf.Qwen/Qwen4-35B-A3B` respectively. These are different models or builds.
+
 --8<-- "_generated/model_aliases_hf.md"
 
 
@@ -616,19 +539,12 @@ history is replayed as `reasoning_content`, and structured output with tools
 uses the two-phase `defer` policy. Unlike V4.1, the 0731 checkpoint is text-only;
 image attachments are removed before the request is sent.
 
-Backend-specific limits still apply. Baseten caps output at 384,000 tokens;
-Scaleway caps output at 32,768 tokens. Fast-agent applies these route limits to
-defaults and clamps larger explicit `max_tokens` values before sending a request.
-Smaller explicit budgets are preserved.
+Baseten caps output at 384,000 tokens. DeepInfra defaults to 131,072 output
+tokens because omission still reserves 384,000 tokens on that backend.
+Explicit `max_tokens` overrides are preserved on DeepInfra.
 
-Scaleway exposes a 262,144-token context window; context display and automatic
-compaction use this route-specific window, not the model-wide 1M window.
-Together omits the default output limit. DeepInfra defaults to 131,072 output
-tokens because omission still reserves 384,000 tokens on that backend. Explicit
-`max_tokens` overrides are preserved on Together and DeepInfra.
-
-The V4.1 Flash Novita route also omits the default output limit while preserving
-explicit overrides. Other routes retain the model-wide output budget.
+The original V4.1 Flash Fireworks route omits the default output limit while
+preserving explicit overrides.
 
 These limits apply to raw model strings and routes selected with
 `hf.default_provider`; no `?max_tokens=...` workaround is needed for Baseten.

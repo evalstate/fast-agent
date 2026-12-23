@@ -59,7 +59,7 @@ to observe these facts. Fixes to actual provider behaviour are separate changes.
   | One 12,589,062-byte PNG | 16.0 MiB + 8 KiB | Event validation failed |
   | Two 6,294,550-byte PNGs in separate slices of one response | 8.0 MiB | Folded step validation failed |
 
-  This is an inline-content failure, not a claim that today's hash-only
+  This is an inline-content failure, not a claim that a historical hash-only
   `tool_media` record contains a 20 MiB attachment. A per-image limit alone
   cannot fix it.
 
@@ -180,10 +180,9 @@ do not change fitting policy to make a trace easier to produce.
 prepares both and receives HTTP 413. Attempt 2 omits `m17` for request size
 and resizes `m18` to digest B. The receipt, A and both introductions remain
 unchanged. The trace records two occurrences of A and one derivation of B,
-not three archived files. A later attempt may reuse A. With staged-only
-inputs the reviewer can match digests but cannot open either screenshot from
-this v2 trace alone. Unlike the native MCP example above, these observations
-have `retention: digest_only` and no `uri`.
+not three archived files. Both staged `attach_media` occurrences reference
+one blob for A. The provider-specific resize to B is a descriptor, not a
+second archived file. Historical digest-only inputs have no `uri`.
 
 **Recorder omission is different.** If the recorder strips a native media
 part, remove it and set `Step.modified_fields.content` or
@@ -206,17 +205,16 @@ a retained asset requires its blob. A text-only run creates no blob directory.
 | Fact | Proposed default | What a reviewer can do |
 | --- | --- | --- |
 | Native user/assistant media or media actually returned in an action | Store the exact part bytes once, including a preview if that was the actual result | Open it and verify it against `source.digest` |
-| Staged `attach_media` continuation, including PTC | Keep today's descriptor-only privacy boundary; identify each staged occurrence and producing action | Compare it with other occurrences. A hash is **not** a replayable attachment. |
+| Staged `attach_media` continuation, including PTC | Store the prepared binary once, after batch exclusions; identify each occurrence and producing action | Open the attachment from the v2 evidence without v1. Links remain descriptors. |
 | Pre-conversion originals, saved generation artifacts, display-only previews, provider-specific variants | Record permitted before/after descriptors, not extra payloads | Audit changes, not reconstruct bytes from a digest |
 | Excluded or unsafe content | No bytes, link or digest; mark removed native parts on the owner | See that evidence was withheld, not recover it |
 
 An observation matching a retained digest does not authorize another copy.
 Preserve the distinction between `retention: blob` and `retention: digest_only`
-on each reference, not as a user setting. If benchmark reviewers need to
-**open staged tool media** from v2 alone, that is a separate, explicit
-expansion of retention at the staging boundary. It uses the same blob layout
-and needs privacy review; do not enable it as a side effect of moving existing
-inline payloads to disk. A digest-only trace is not a substitute for redaction.
+on each reference, not as a user setting. Only registered prepared binary
+attachments can become staged blobs. Arbitrary pending blocks, links and
+transform descriptors do not own bytes. Review the prepared bytes even when
+a later provider request drops the attachment.
 
 Apply exclusions before hashing, offloading or writing either stream. A
 digest itself can identify sensitive material. Respect excluded error
@@ -260,7 +258,9 @@ dedicated directory: traces in the same directory share the store.
 `trace/writer.py:child_output` places siblings in `<stem>.children/`, so they
 share `<stem>.children/blobs/`, separate from their parent. Concurrent writers
 must safely converge on identical bytes; a losing writer verifies the winner.
-Never delete blobs based on just one trace's references. No `../`, absolute
+`source.filename` may preserve an input basename per occurrence. It is not a
+locator, deduplication key or format hint: fitting and conversion can change
+the format. Never delete blobs based on just one trace's references. No `../`, absolute
 paths, remote fetches or implicit dependency on a central service. An optional
 future `.atif.tar.zst` would put `atif.jsonl` first and the same tree at archive
 root; the pinned Python SDK does not read that archive directly.
@@ -274,10 +274,13 @@ Define one allowlist of binary media sources for the new writer and
 - `extension.data.output[].source` for `namespace: ai.fast-agent`,
   `data.kind: action.received`, `data.media_version: 1`. These nested tool
   receipts are **actual results**, not diagnostic snapshots. Apply precisely
-  the native output rules for exclusions, storage and verification.
+  the native output rules for exclusions, storage and verification;
+- `extension.data.media[].source` for `namespace: ai.fast-agent`,
+  `data.kind: tool_media`, `version: 1`, `media_version: 1` with
+  `origin: attach_media`, `source_kind: inline` and `retention: blob`.
 
 For journal verification include `event.step` equivalents and
-`event.action.output[].source` plus the same standalone receipts. Other
+`event.action.output[].source` plus the same standalone extensions. Other
 fast-agent media observations in this version are descriptor-only, never
 paths. Do not scrape arbitrary JSON or tool data for URIs. Require a supported
 media contract version for new releases; fail closed on unsupported media

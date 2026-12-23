@@ -1,6 +1,6 @@
 {
   "schema": "fast-agent.pricing/v1",
-  "catalog_version": "2026-12-21.2",
+  "catalog_version": "2026-12-23.1",
   "currency": "USD",
   "unit": "usd_per_million_tokens",
   "rules": [
@@ -3518,9 +3518,9 @@
         ]
       },
       "rates": {
-        "input": "0.75",
-        "cache_read": "0.14",
-        "output": "2.40"
+        "input": "0.5625",
+        "cache_read": "0.105",
+        "output": "1.80"
       }
     },
     {
@@ -3737,9 +3737,9 @@
         ]
       },
       "rates": {
-        "input": "0.285",
-        "cache_read": "0.028",
-        "output": "0.95"
+        "input": "0.30",
+        "cache_read": "0.03",
+        "output": "1.00"
       }
     },
     {
@@ -4440,14 +4440,13 @@
           "hf"
         ],
         "upstream_providers": [
-          "deepinfra",
-          "fireworks-ai"
+          "deepinfra"
         ]
       },
       "rates": {
         "input": "0.07",
         "output": "0.281",
-        "cache_read": "0.07"
+        "cache_read": "0.003"
       }
     },
     {
@@ -4535,7 +4534,7 @@
       "rates": {
         "input": "0.75",
         "output": "3.50",
-        "cache_read": "0.75"
+        "cache_read": "0.15"
       }
     },
     {
@@ -4557,7 +4556,7 @@
       "rates": {
         "input": "2.00",
         "output": "6.00",
-        "cache_read": "2.00"
+        "cache_read": "0.25"
       }
     },
     {
@@ -4579,7 +4578,7 @@
       "rates": {
         "input": "0.15",
         "output": "1.875",
-        "cache_read": "0.15"
+        "cache_read": "0.0375"
       }
     },
     {
@@ -4601,7 +4600,7 @@
       "rates": {
         "input": "0.45",
         "output": "3.00",
-        "cache_read": "0.45"
+        "cache_read": "0.22"
       }
     },
     {
@@ -4668,6 +4667,490 @@
         "input": "1.00",
         "cache_read": "0.03",
         "output": "3.00"
+      }
+    },
+    {
+      "id": "glm-5-hf-amazon-bedrock",
+      "match": {
+        "model": {
+          "values": [
+            "zai-org/glm-5"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "amazon-bedrock"
+        ]
+      },
+      "rates": {
+        "input": "1.00",
+        "cache_read": "1.00",
+        "output": "3.20"
+      }
+    },
+    {
+      "id": "glm-53-hf-deepinfra",
+      "match": {
+        "model": {
+          "values": [
+            "zai-org/glm-5.3"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "deepinfra"
+        ]
+      },
+      "rates": {
+        "input": "0.5625",
+        "cache_read": "0.125",
+        "output": "2.50"
+      }
+    },
+    {
+      "id": "glm-53-flash-hf-deepinfra",
+      "match": {
+        "model": {
+          "values": [
+            "zai-org/glm-5.3-flash"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "deepinfra"
+        ]
+      },
+      "rates": {
+        "input": "0.15",
+        "cache_read": "0.03",
+        "output": "0.50"
+      }
+    },
+    {
+      "id": "glm-53-flash-hf-fireworks-ai",
+      "match": {
+        "model": {
+          "values": [
+            "zai-org/glm-5.3-flash"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "fireworks-ai"
+        ]
+      },
+      "rates": {
+        "input": "0.075",
+        "cache_read": "0.015",
+        "output": "0.25"
+      }
+    },
+    {
+      "id": "kimi-k3.1-pro-hf-fireworks-ai",
+      "match": {
+        "model": {
+          "values": [
+            "moonshotai/kimi-k3.1-pro"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "fireworks-ai"
+        ]
+      },
+      "rates": {
+        "input": "1.00",
+        "cache_read": "0.10",
+        "output": "5.00"
+      }
+    },
+    {
+      "id": "kimi-k3-hf-fireworks-ai",
+      "match": {
+        "model": {
+          "values": [
+            "moonshotai/kimi-k3"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "fireworks-ai"
+        ]
+      },
+      "rates": {
+        "input": "1.50",
+        "cache_read": "0.15",
+        "output": "7.50"
+      }
+    },
+    {
+      "id": "kimi-k2.5-hf-azure",
+      "match": {
+        "model": {
+          "values": [
+            "moonshotai/kimi-k2.5"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "azure"
+        ]
+      },
+      "rates": {
+        "input": "0.60",
+        "cache_read": "0.10",
+        "output": "3.00"
+      }
+    },
+    {
+      "id": "kimi-k2.5-hf-amazon-bedrock",
+      "match": {
+        "model": {
+          "values": [
+            "moonshotai/kimi-k2.5"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "amazon-bedrock"
+        ]
+      },
+      "rates": {
+        "input": "0.60",
+        "cache_read": "0.60",
+        "output": "3.00"
+      }
+    },
+    {
+      "id": "muse-glimmer-hf-deepinfra",
+      "match": {
+        "model": {
+          "values": [
+            "meta-models/muse-glimmer-30b"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "deepinfra"
+        ]
+      },
+      "rates": {
+        "input": "0.30",
+        "cache_read": "0.04",
+        "output": "1.20"
+      }
+    },
+    {
+      "id": "beam-1.0-hf-reflection",
+      "match": {
+        "model": {
+          "values": [
+            "reflection/beam-1.0-501b-a23b"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "reflection"
+        ]
+      },
+      "rates": {
+        "input": "0.125",
+        "cache_read": "0.015",
+        "output": "0.40"
+      }
+    },
+    {
+      "id": "deepseek-v4.1-flash-hf-fireworks-ai",
+      "match": {
+        "model": {
+          "values": [
+            "deepseek-ai/deepseek-v4.1-flash"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "fireworks-ai"
+        ]
+      },
+      "rates": {
+        "input": "0.15",
+        "cache_read": "0.003",
+        "output": "0.60"
+      }
+    },
+    {
+      "id": "deepseek-v4-flash-0731-hf-baseten",
+      "match": {
+        "model": {
+          "values": [
+            "deepseek-ai/deepseek-v4-flash-0731"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "baseten"
+        ]
+      },
+      "rates": {
+        "input": "0.13",
+        "cache_read": "0.028",
+        "output": "0.26"
+      }
+    },
+    {
+      "id": "deepseek-v4-flash-0731-hf-deepinfra",
+      "match": {
+        "model": {
+          "values": [
+            "deepseek-ai/deepseek-v4-flash-0731"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "deepinfra"
+        ]
+      },
+      "rates": {
+        "input": "0.06",
+        "cache_read": "0.015",
+        "output": "0.18"
+      }
+    },
+    {
+      "id": "minimax-m2.5-hf-digitalocean",
+      "match": {
+        "model": {
+          "values": [
+            "minimaxai/minimax-m2.5"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "digitalocean"
+        ]
+      },
+      "rates": {
+        "input": "0.30",
+        "cache_read": "0.06",
+        "output": "1.20"
+      }
+    },
+    {
+      "id": "tencent-hy4-hf-deepinfra",
+      "match": {
+        "model": {
+          "values": [
+            "tencent/hy4"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "deepinfra"
+        ]
+      },
+      "rates": {
+        "input": "0.834",
+        "cache_read": "0.042",
+        "output": "2.501"
+      }
+    },
+    {
+      "id": "tencent-hy4-flash-hf-fireworks-ai",
+      "match": {
+        "model": {
+          "values": [
+            "tencent/hy4-flash"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "fireworks-ai"
+        ]
+      },
+      "rates": {
+        "input": "0.035",
+        "cache_read": "0.0015",
+        "output": "0.1405"
+      }
+    },
+    {
+      "id": "gpt-oss-20b-hf-amazon-bedrock",
+      "match": {
+        "model": {
+          "values": [
+            "openai/gpt-oss-20b"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "amazon-bedrock"
+        ]
+      },
+      "rates": {
+        "input": "0.07",
+        "cache_read": "0.07",
+        "output": "0.30"
+      }
+    },
+    {
+      "id": "gpt-oss-20b-hf-coreweave",
+      "match": {
+        "model": {
+          "values": [
+            "openai/gpt-oss-20b"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "coreweave"
+        ]
+      },
+      "rates": {
+        "input": "0.03",
+        "cache_read": "0.03",
+        "output": "0.13"
+      }
+    },
+    {
+      "id": "gpt-oss-20b-hf-deepinfra",
+      "match": {
+        "model": {
+          "values": [
+            "openai/gpt-oss-20b"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "deepinfra"
+        ]
+      },
+      "rates": {
+        "input": "0.03",
+        "cache_read": "0.015",
+        "output": "0.14"
+      }
+    },
+    {
+      "id": "gpt-oss-20b-hf-groq",
+      "match": {
+        "model": {
+          "values": [
+            "openai/gpt-oss-20b"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "groq"
+        ]
+      },
+      "rates": {
+        "input": "0.17",
+        "cache_read": "0.09",
+        "output": "0.36"
+      }
+    },
+    {
+      "id": "gpt-oss-20b-hf-parasail",
+      "match": {
+        "model": {
+          "values": [
+            "openai/gpt-oss-20b"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "parasail"
+        ]
+      },
+      "rates": {
+        "input": "0.03",
+        "cache_read": "0.02",
+        "output": "0.15"
+      }
+    },
+    {
+      "id": "gpt-oss-20b-hf-primeintellect",
+      "match": {
+        "model": {
+          "values": [
+            "openai/gpt-oss-20b"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "primeintellect"
+        ]
+      },
+      "rates": {
+        "input": "0.20",
+        "cache_read": "0.18",
+        "output": "0.30"
       }
     }
   ]

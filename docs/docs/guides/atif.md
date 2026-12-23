@@ -97,10 +97,11 @@ as PNGs and a PDF without renaming any blobs.
 
 To generate the full development collection, including direct-capture
 provenance, resolved instructions and failure-policy comparisons, see the
-[demo guide](https://github.com/evalstate/fast-agent/tree/dev/0.11.3/docs/atif-v2-demo).
+[demo guide](https://github.com/evalstate/fast-agent/tree/dev/0.11.4/docs/atif-v2-demo).
 
 | Example | Compare |
 | --- | --- |
+| [Reasoning guard](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/dev-0.11.4/13-repetition-guard) | A discarded long cycle, streaming recovery and an exhausted replacement budget. |
 | [Retained attachments](https://huggingface.co/buckets/evalstate/atif-v2-demo/resolve/dev-0.11.3/README.md) | An unchanged PNG, a resized request, format conversion, a PDF, duplicate and nested calls and an excluded error. |
 | [File paging](https://huggingface.co/buckets/evalstate/atif-v2-demo#1-tool-output-limits-and-file-paging) | The original tool result in v2 and the page saved in v1.8 from the same run. |
 | [Image fitting](https://huggingface.co/buckets/evalstate/atif-v2-demo#2-images-in-a-provider-request) | Staged attachments, capability filtering and the images prepared for each request. |
@@ -113,6 +114,7 @@ provenance, resolved instructions and failure-policy comparisons, see the
 ```bash
 hf buckets sync hf://buckets/evalstate/atif-v2-demo ./atif-v2-demo
 (cd atif-v2-demo/dev-0.11.3 && sha256sum -c SHA256SUMS)
+(cd atif-v2-demo/dev-0.11.4 && sha256sum -c SHA256SUMS)
 ```
 
 ## Inspect a trajectory
@@ -334,6 +336,35 @@ journals the same way. A missing cost does not mean the request was free.
 SDK or gateway retries may not be visible to fast-agent. Use provider
 billing records to reconcile incomplete usage.
 
+### Identify a reasoning loop
+
+The [repetition guard](../ref/config_file.md#runaway-reasoning) records
+`step.extensions["ai.fast-agent"].repetition_guard` on guarded attempts.
+Its presence alone **doesn't mean a loop was detected**. Look for
+`discarded: true` and `step.error.code: repetition`. The discarded text
+and tool calls are omitted. A `visible_observation` is diagnostic only.
+
+```bash
+jq 'select(.type == "step") | .step |
+  .extensions["ai.fast-agent"].repetition_guard as $g |
+  select($g.discarded) |
+  {response_id: .metrics.response_id, usage: .extensions["ai.fast-agent"].usage_status,
+   match: $g}' run.atif.jsonl
+```
+
+- `period` is the length of the repeating pattern, `window` the minimum
+  exact span required for that period and `stride` the spacing between
+  checks. `offset` is the exclusive end of the match within one continuous
+  reasoning run for `choice`.
+  `received` includes the rest of the triggering frame. All lengths are
+  Unicode code points, not tokens.
+- `output_complete: true` means the full response was received before it
+  was discarded. Check `usage_status` separately for accounting.
+- Group attempts by `request_id`. A replacement has `cause: repetition`, a
+  higher `generation` and a `last_rejected_id` linking to the discarded
+  `metrics.response_id`. A provider fallback can increase `attempt` without
+  increasing `generation`. `hint_index: 0` means no recovery note.
+
 ## Context compaction
 
 A summary inference has its own child trajectory (`parent_reason: compaction`).
@@ -508,7 +539,7 @@ describe, under `extensions["ai.fast-agent"]`:
 | --- | --- |
 | Session | [`producer`](#identify-a-direct-recording), `media_version`, `run_id`, `root_run_id`, `parent_run_id`, `capture_duration_ms` |
 | Session and trajectory | `provider_usage_complete`, `token_totals` for incomplete accounting |
-| Agent step | `usage_status`, `input_images`, `in_progress`, `receipt` (stream snapshot), `stop_reason`, `phase`, `empty_response`, `error_content_omitted`, `order_inferred`, `stream_events_received`, `timeout_seconds`, `request_duration_ms` |
+| Agent step | [`repetition_guard`](#identify-a-reasoning-loop), `usage_status`, `input_images`, `in_progress`, `receipt` (stream snapshot), `stop_reason`, `phase`, `empty_response`, `error_content_omitted`, `order_inferred`, `stream_events_received`, `timeout_seconds`, `request_duration_ms` |
 | Step metrics | `timing_scope`, `time_to_response_ms` (first non-reasoning activity), `usage_schema`, `upstream_provider`, `requested_service_tier`, `service_tier`, `tool_use_prompt_tokens`, `observed_cost_usd_lower_bound`, `excluded_subsets` (inconsistent cache or reasoning counts) |
 | Action | `provider_call_id` links the native, unique action ID to the original call; `dispatch_status` and `reason` identify pre-dispatch rejections |
 | Step compaction | `strategy`, `template_messages`, `compacted_messages`, `retained_prompt_index`, `retained_prompt_messages`, `tail_messages`, `tokens_after_estimate` |
@@ -522,6 +553,7 @@ ATIF totals.
 | Source | Built-in kinds |
 | --- | --- |
 | Request, replay or resumed turn | `model.request`, `model.input_transform`, `model.replay`, `turn.resumed` |
+| Reasoning guard | `repetition.dispatch`, `repetition.cleanup`, `repetition.terminated` |
 | Rejection, interruption, nested or undeclared execution | `action.rejected`, `action.interrupted`, `action.dispatched`, `action.received`, `action.child` |
 | Tool loop, transformed observations and generated final messages | `interrupted_tool_repair`, `tool_loop_error`, `tool_observation`, `tool_media`, `media.generated`, `structured_finalization`, `synthetic_final` |
 | Herdr workers | `hc.launch`, `hc.worker`, `hc.message` |

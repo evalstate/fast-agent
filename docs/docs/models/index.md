@@ -355,7 +355,7 @@ Use the [Hugging Face provider](providers/huggingface/) for Hugging Face Inferen
 ```bash
 fast-agent --model kimi
 fast-agent --model kimi26instant
-fast-agent --model "hf.moonshotai/Kimi-K2.6:novita?reasoning=on"
+fast-agent --model "hf.moonshotai/Kimi-K2.6:deepinfra?reasoning=on"
 ```
 
 ### Additional providers
@@ -429,7 +429,7 @@ Examples:
 - `deepseek?reasoning=high`
 - `xai.grok-4.3?x_search=on`
 - `kimi26instant`
-- `hf.moonshotai/Kimi-K2.6:novita?reasoning=on`
+- `hf.moonshotai/Kimi-K2.6:deepinfra?reasoning=on`
 - `azure.my-deployment`
 - `generic.llama3.2:latest`
 - `openrouter.google/gemini-2.5-pro-exp-03-25:free`
@@ -639,7 +639,7 @@ You can set sampling temperature directly in the model string query:
 
 - `responses.gpt-5.5?temperature=0.2`
 - `openai.gpt-4.1?temp=0.7`
-- `hf.moonshotai/Kimi-K2.6:novita?temperature=1.0&top_p=0.95`
+- `hf.moonshotai/Kimi-K2.6:deepinfra?temperature=1.0&top_p=0.95`
 
 If temperature is omitted, fast-agent does not send a temperature parameter.
 Only explicit values (for example via `?temperature=` / `?temp=` or request
