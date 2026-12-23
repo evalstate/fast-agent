@@ -23,16 +23,21 @@ fast-agent go [OPTIONS]
 
 ### Terminal display
 
-On a capable interactive terminal, Live fullscreen is the default with minimal
-detail. Use `--live-mode scrollback` to start in native terminal history, or
+On a capable interactive terminal, Live starts in fullscreen with the **Clean**
+View Mode by default. Use `--live-mode scrollback` to start in native terminal history, or
 press **Ctrl+O** during a Live session to switch views. `--tui` selects the
 classic interactive interface in 0.11.x; it will be removed in 0.12.0. Quiet
 or non-TTY interactive sessions keep their compatibility fallback.
 
 With `--message` or `--prompt-file`, a capable stdout TTY gets output-only Live
-scrollback, even if stdin is redirected. If stdout is redirected, `TERM=dumb`,
-or `--quiet` is set, the final text is printed once without the Live display.
-Structured output still writes only JSON to stdout. See
+scrollback, even if stdin is redirected. One-shot Live output uses **Compact**
+when [`tui.detail`](config_file.md#terminal-display-settings) is **Clean** (the
+default), so it still shows the completed-turn receipt. Other View Modes are
+used as configured.
+
+If stdout is redirected, `TERM=dumb`, or `--quiet` is set, the final text is
+printed once without the Live display or receipt. Structured output still
+writes only JSON to stdout. See
 [Migrating to 0.11](../guides/migrating-to-0-11.md) for the mode matrix.
 
 ### Options

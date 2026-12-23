@@ -120,6 +120,7 @@ from fast_agent.ui.live.styles import (
     resolve_glyph_set,
     resolve_style,
     truncate_text_cells,
+    view_mode_toast,
 )
 from fast_agent.ui.live.terminal_interaction import terminal_app_session
 from fast_agent.ui.live.turn_supervisor import TurnOwner
@@ -408,6 +409,8 @@ _CSI_MAP: dict[str, str] = {
     "\x1b[116;3u": "alt_t",
     "\x1b[27;3;116~": "alt_t",
     "\x1b[13~": "f3",
+    "\x1b[13;2~": "shift_f3",
+    "\x1b[1;2R": "shift_f3",
     "\x1b[14~": "f4",
     "\x1b[15~": "f5",
     "\x1b[17~": "f6",
@@ -879,7 +882,7 @@ class StreamSession:
 
     def set_disclosure(self, disclosure: DisclosureLevel) -> None:
         self.renderer.disclosure = disclosure
-        self._redraw()
+        self.set_toast(view_mode_toast(disclosure))
 
     def set_toast(self, message: str) -> None:
         self._flash_toast(message)
@@ -3187,10 +3190,9 @@ class StreamSession:
             self._redraw()
             return True
 
-        if name == "f3":
-            level = self.renderer.toggle_disclosure()
-            self._flash_toast(f"view: {level}")
-            self._redraw()
+        if name in ("f3", "shift_f3"):
+            level = self.renderer.toggle_disclosure(reverse=name == "shift_f3")
+            self.set_toast(view_mode_toast(level))
             return True
 
         if name == "ctrl_l":
@@ -3407,8 +3409,7 @@ class StreamSession:
             self._redraw()
         elif action_name == "toggle_disclosure":
             level = self.renderer.toggle_disclosure()
-            self._flash_toast(f"view: {level}")
-            self._redraw()
+            self.set_toast(view_mode_toast(level))
         elif action_name == "toggle_inspector":
             self._handle_toggle_inspector()
         elif action_name == "cycle_agent":

@@ -4,16 +4,18 @@ from __future__ import annotations
 
 from typing import Literal
 
+from fast_agent.types.view_mode import VIEW_MODE_NAMES
+
 SlashMidTurnAction = Literal["IMMEDIATE", "DEFER"]
+
+LEGACY_VIEW_COMMANDS = {f"/{level}": level for level in VIEW_MODE_NAMES}
 
 # Pure UI/view commands that never print into the transcript mid-turn.
 _ALWAYS_IMMEDIATE_HEADS: frozenset[str] = frozenset(
     {
         "/stop",
-        "/none",
-        "/minimal",
-        "/calm",
-        "/detail",
+        "/view",
+        *LEGACY_VIEW_COMMANDS,
         "/inspector",
         "/copy",
         "/queue",

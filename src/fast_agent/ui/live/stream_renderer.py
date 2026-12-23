@@ -17,6 +17,7 @@ from rich.cells import cell_len
 from rich.console import Console
 from rich.text import Text
 
+from fast_agent.types.view_mode import DEFAULT_VIEW_MODE
 from fast_agent.ui.live.inspector_view import inspector_key_hint
 from fast_agent.ui.live.markdown import (
     _FENCE_OPEN_RE,
@@ -200,7 +201,7 @@ class PrimaryStreamRenderer:
         rows: int | None = None,
         glyph_mode: GlyphMode = "auto",
         no_color: bool | None = None,
-        disclosure: DisclosureLevel = "minimal",
+        disclosure: DisclosureLevel = DEFAULT_VIEW_MODE,
         interactive: bool = True,
     ) -> None:
         # Rich's stdout proxy treats ANSI frame bytes as printable console output.
@@ -276,8 +277,8 @@ class PrimaryStreamRenderer:
     def disclosure(self, value: DisclosureLevel) -> None:
         self._disclosure = value
 
-    def toggle_disclosure(self) -> DisclosureLevel:
-        self._disclosure = cycle_disclosure_level(self._disclosure)
+    def toggle_disclosure(self, *, reverse: bool = False) -> DisclosureLevel:
+        self._disclosure = cycle_disclosure_level(self._disclosure, reverse=reverse)
         return self._disclosure
 
     def set_status_toast(self, message: str | None) -> None:

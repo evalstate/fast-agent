@@ -11,9 +11,11 @@ social:
 
 ## Choose a terminal view
 
-`fast-agent go` starts in **Live fullscreen** with **Minimal** detail on supported
-terminals. Press **F3** to cycle **Minimal → Calm → Detail**. You can also
-[expand a single tool call](#inspect-an-mcp-call) without leaving Minimal.
+`fast-agent go` starts in **Live fullscreen** with **Clean** View Mode on
+supported terminals. Press **F3** to cycle **Clean → Compact → Standard →
+Detailed**, or **Shift+F3** to cycle backwards. Use `/view standard` to select
+a mode directly. You can also [expand a single tool call](#inspect-an-mcp-call)
+without leaving Clean.
 
 - **Scrollback** keeps output in your terminal history. Switch with **Ctrl+O**
   or start with `fast-agent go --live-mode scrollback`.
@@ -26,7 +28,7 @@ your first message to the model.
 
 Press **?** at an empty prompt for shortcut hints. Press **Esc** to return.
 
-![Live shortcuts showing Minimal detail, the current send key and navigation keys](../assets/tui/composer-shortcuts.png)
+![Live shortcuts showing the View Mode, the current send key and navigation keys](../assets/tui/composer-shortcuts.png)
 
 **Enter** sends a message and **Ctrl+J** adds a line. Press **Ctrl+T** to
 toggle multiline mode, where **Enter** adds a line and **Ctrl+J** sends.
@@ -114,8 +116,9 @@ and sign in to Hugging Face if asked:
 /mcp connect https://huggingface.co/mcp?bouquet=ptc --name hf
 ```
 
-Ask **Who am I on Hugging Face?** Watch the [Minimal view](../assets/tui/whoami-minimal.png)
-expand to show the Python behind `search_tools()` and `hf__hf_whoami()`.
+Ask **Who am I on Hugging Face?** The recording shows how to inspect the Python
+behind `search_tools()` and `hf__hf_whoami()` in Clean. For the same summary
+with a turn receipt, switch to [Compact](../assets/tui/whoami-minimal.png).
 
 <div
   id="inspect-sandbox-calls-in-fullscreen"
@@ -146,7 +149,8 @@ Cast asset:
 - Replay locally: asciinema play docs/docs/assets/tui/tui-transcript.cast
 -->
 
-1. Press **Shift+↑** to focus the latest tool group, then **Enter** to open it.
+1. Press **Shift+↑** to highlight the reply. Press **c** to copy it as Markdown,
+   or **↑** to focus the preceding tool group and **Enter** to open it.
 2. Use **↓** to select the search step and **Enter** to see the code.
    Continue down to `hf.hf_whoami` and press **Enter** again.
 3. Press **Esc** to return to the prompt with [both steps open](../assets/tui/whoami-expanded.png).

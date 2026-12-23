@@ -20,7 +20,7 @@ from fast_agent.cli.constants import (
 )
 from fast_agent.cli.runtime.program_resume import build_cli_resume_command, capture_cli_invocation
 from fast_agent.cli.runtime.request_builders import build_command_run_request
-from fast_agent.config import Settings
+from fast_agent.config import Settings, TUISettings
 from fast_agent.human_input.elicitation_handler import (
     elicitation_input_callback,
     use_live_elicitation_prompt,
@@ -152,7 +152,7 @@ def test_tui_settings_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) ->
     settings = Settings()
     assert settings.tui.live is True
     assert settings.tui.live_mode == "fullscreen"
-    assert settings.tui.detail == "minimal"
+    assert settings.tui.detail == "none"
     assert settings.tui.reasoning == "collapse"
     assert settings.tui.tools_expand == "failures"
     assert settings.tui.glyphs == "auto"
@@ -172,6 +172,30 @@ def test_tui_settings_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) ->
 
     fullscreen = Settings(tui={"live": True, "live_mode": "fullscreen"})
     assert fullscreen.tui.live_mode == "fullscreen"
+
+
+@pytest.mark.parametrize(
+    ("name", "legacy"),
+    [("clean", "none"), ("compact", "minimal"), ("standard", "calm"), ("detailed", "detail")],
+)
+def test_view_mode_config_and_environment(
+    monkeypatch: pytest.MonkeyPatch, name: str, legacy: str
+) -> None:
+    for value in (name, legacy):
+        tui = Settings(tui={"detail": value}).tui
+        assert tui.detail == legacy
+        assert tui.model_dump(mode="json")["detail"] == name
+        monkeypatch.setenv("TUI__DETAIL", value)
+        assert Settings().tui.detail == legacy
+
+
+def test_view_mode_schema_and_validation() -> None:
+    schema = TUISettings.model_json_schema()["properties"]["detail"]
+    assert "$ref" not in schema
+    assert schema["default"] == "clean"
+    assert schema["enum"] == ["clean", "compact", "standard", "detailed"]
+    with pytest.raises(ValueError, match="View Mode"):
+        Settings(tui={"detail": "unknown"})
 
 
 @pytest.mark.parametrize("command", ["go", "local"])

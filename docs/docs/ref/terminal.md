@@ -10,11 +10,25 @@ For startup flags, see [fast-agent go](go_command.md#terminal-display).
 
 ## Working in Live
 
-Press **?** at an empty prompt for shortcuts. **F3** cycles through
-**None**, **Minimal**, **Calm** and **Detail** (default: **Minimal**). None
-hides completed-turn receipts only; prompt, progress and other Live UI remain
-visible. Use `/none`, `/minimal`, `/calm` or `/detail` for the same session-only
-setting. **F4** opens the inspector.
+Press **?** at an empty prompt for shortcuts. **F3** or **Ctrl+X 3** cycles
+the View Mode forward. **Shift+F3** cycles backwards.
+
+| View Mode | What you see | Command |
+| --- | --- | --- |
+| **Clean** (default) | Related steps grouped into summaries, without completed-turn receipts. | `/view clean` |
+| **Compact** | The same summaries, with a receipt after each turn. | `/view compact` |
+| **Standard** | Individual steps and sandbox code, with long scripts shortened. | `/view standard` |
+| **Detailed** | Expanded steps, including reasoning and previews of tool results. | `/view detailed` |
+
+Changes apply to this session only. Set [`tui.detail`](config_file.md#terminal-display-settings)
+to choose the starting mode. `/compact` still compacts conversation history.
+
+In long fullscreen sessions, Live initially shows the newest turns. Turns with
+many sandbox calls take more space, even in Clean. Click **Show earlier** at
+the top of the transcript or focus it and press **Enter** to load older turns.
+This only changes what Live displays, not the conversation sent to the model.
+
+**F4** opens the inspector.
 **F5** or **Ctrl+G** switches agents. Where supported, use **F6** for
 reasoning effort, **F7** for verbosity, **F8** for web search and **F9** for web fetch.
 
@@ -142,13 +156,18 @@ shortcuts again.
 
 ### Inspect sandbox calls in fullscreen
 
-Press **Shift+↑** to focus the latest tool group and **Enter** to open it.
+Press **Shift+↑** to focus the latest visible response or tool block.
+On an assistant response, press **c** to copy the whole message as Markdown,
+including fenced code. Use **↑** or **Tab** to move to older blocks, **↓** or
+**Shift+Tab** for newer ones, and **Esc** to return to your draft.
+
+To inspect a tool group, move to it with **↑** and press **Enter** to open it.
 Select a sandbox step with the arrow keys, then press **Enter** to expand it. Each tool call has a
 number in the order it started. Use **↓** to focus a call with a result, then
 **Enter** to open it. You can open several results at once in the same
 list. **←** folds the current result; press it again to return to the sandbox.
 
-For large batches, **Detail** initially shows the first 40 calls. Press
+For large batches, **Detailed** initially shows the first 40 calls. Press
 **Enter** on the sandbox or click **more calls** to show the rest. The
 **/copy** picker includes all retained results even before you expand the list.
 
@@ -176,7 +195,7 @@ are separate from model messages and are omitted from ordinary conversation
 and trace exports. Text explicitly printed or returned remains part of the
 conversation.
 
-In **Detail**, long results start with a preview. Press **Enter** or **→** to
+In **Detailed**, long results start with a preview. Press **Enter** or **→** to
 expand a clipped result, or click the sandbox result label or standalone tool
 header. **←** folds the step directly. For printed output, use **s** or click
 the `stdout` label to expand a preview or toggle the output independently.
@@ -191,17 +210,17 @@ response. `Already shown` counts definitions seen earlier in that same script.
 
 ### Read sandbox calls in live scrollback
 
-In **Minimal**, related steps share a summary. In **Calm** and **Detail**,
+In **Clean** and **Compact**, related steps share a summary. In **Standard** and **Detailed**,
 each sandbox call gets a number in start order, even when calls finish out of
 order. A tool search lists the sources it found. A call’s short response
 appears on its row. **stdout** is what the script printed; **result** is what
 it returned. Both appear if the script did both.
 
-**Detail** shows formatted JSON and previews up to 40 lines or 2,400
+**Detailed** shows formatted JSON and previews up to 40 lines or 2,400
 characters of printed output, return values and successful standalone tool
 results. Use **`/copy`** to choose the original retained text, including
 individual numbered responses. Use **Ctrl+O** for fullscreen navigation.
-Changing disclosure with **F3** doesn’t rewrite lines already in scrollback.
+Changing View Mode with **F3** doesn’t rewrite lines already in scrollback.
 
 ### Compact tool activity
 
@@ -869,7 +888,7 @@ Save a modified copy and point `logger.theme_file` at it to override these style
 
 Use `fast-agent config` to configure your preferences:
 
-- `fast-agent config display` edits `logger` settings for console display, Markdown rendering, streaming, and prompt marks. Set the Live view and detail level under `tui` in `fast-agent.yaml`.
+- `fast-agent config display` edits `logger` settings for console display, Markdown rendering, streaming, and prompt marks. Set the Live display and View Mode under `tui` in `fast-agent.yaml`.
 - `fast-agent config shell` edits shell execution and file preview settings.
 
 !!! tip "Environment variables"

@@ -1092,6 +1092,8 @@ def generate_tui_runtime_reference() -> str:
         default = field.default
         if default is PydanticUndefined:
             default = field.default_factory() if field.default_factory is not None else ""
+        if isinstance(field.json_schema_extra, dict):
+            default = field.json_schema_extra.get("default", default)
         description = descriptions.get(setting_path) or field.description or ""
         lines.append(
             f"| `{setting_path}` | `{_env_name(setting_path)}` | "

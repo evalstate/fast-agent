@@ -23,6 +23,12 @@ from fast_agent.command_actions.models import TerminalInteractionUnavailable
 from fast_agent.commands.context import AgentProvider, CommandContext, StaticAgentProvider
 from fast_agent.commands.results import CommandMessage, CommandOutcome
 from fast_agent.config import get_settings
+from fast_agent.types.view_mode import (
+    DEFAULT_VIEW_MODE,
+    VIEW_MODE_NAMES,
+    VIEW_MODES,
+    LiveDetailLevel,
+)
 from fast_agent.ui.command_payloads import (
     A2ACommand,
     AttachCommand,
@@ -968,15 +974,14 @@ def _resolve_no_home(prompt_provider: Any) -> bool:
     )
 
 
+_VIEW_USAGE = f"/view {'|'.join(VIEW_MODES)}"
+
 LIVE_EXTRA_COMMANDS: dict[str, str] = {
     "image-gen": "Configure built-in image generation (/image-gen [auto|off|status|<model>])",
     "copy": "Copy latest code or response block (picker when multiple; Alt+Y)",
     "clear": "Clear conversation history and transcript",
     "inspector": "Toggle live inspector drawer (F4)",
-    "none": "Hide completed-turn receipts (F3)",
-    "minimal": "Switch to minimal disclosure mode, collapsing sandbox code (F3)",
-    "calm": "Switch to calm disclosure mode (F3)",
-    "detail": "Switch to detail disclosure mode (F3)",
+    "view": f"Set View Mode: {', '.join(VIEW_MODES)} (F3)",
     "queue": "Inspect, reorder, edit, or drop queued mid-turn inputs (Alt+Q)",
     "status": "Show live session status summary",
     "exit": "Exit fast-agent",
@@ -1036,7 +1041,8 @@ def _live_help_markdown(
 ) -> str:
     common_cmds = (
         "- Input (`Ctrl+T` toggles multiline): in normal mode, `Enter` sends and `Ctrl+J` inserts a newline; in multiline mode, `Enter` inserts a newline and `Ctrl+J` sends.\n"
-        "- `/clear` clear transcript · `/inspector` or `F4` toggle inspector · `/none` / `/minimal` / `/calm` / `/detail` or `F3` disclosure · `/copy` or `Ctrl+Y` copy latest · `/queue` or `Alt+Q` mid-turn queue · `/exit` quit\n"
+        "- `/clear` clear transcript · `/inspector` or `F4` toggle inspector · `/copy` or `Ctrl+Y` copy latest · `/queue` or `Alt+Q` mid-turn queue · `/exit` quit\n"
+        f"- View Mode: `{_VIEW_USAGE}` (default: {VIEW_MODE_NAMES[DEFAULT_VIEW_MODE]}) · `F3` or `Ctrl+X 3` cycles forward · `Shift+F3` cycles backwards\n"
         "- Model references: `^m:` / `^model:` or `Ctrl+Space` after “model ” · `^delegate:` Herdr snippet · `Ctrl+X i` insert a model · `Ctrl+X m` switch chat model\n"
         "- Herdr terminals: `^h:` / `^herdr:` · `Tab` insert address · `Ctrl+P` peek · `Ctrl+G` go to\n"
         "- Composer & search: `Alt+T` stage `^tool:` functions · `Ctrl+P` find file · `Ctrl+R` history search · `Ctrl+E` external editor · `Tab` / `Ctrl+Space` complete · `Ctrl+A` attach file as `^file:` · `Ctrl+W` pop path segment · `F10` clear attachments\n"
@@ -1061,7 +1067,7 @@ def _live_help_markdown(
     return (
         "Live transcript / workbench commands & keys:\n"
         + common_cmds
-        + "- Keys: `Ctrl+O` stream view · `Shift+Up` focus transcript · `F3` view mode · `F4` inspector · `Ctrl+Y` copy latest · `Alt+Y` copy picker · `Ctrl+L` clear screen · `Ctrl+G`/`F5` cycle agent · `Esc` stop/close"
+        + "- Keys: `Ctrl+O` stream view · `Shift+Up` focus transcript · `F4` inspector · `Ctrl+Y` copy latest · `Alt+Y` copy picker · `Ctrl+L` clear screen · `Ctrl+G`/`F5` cycle agent · `Esc` stop/close"
         + plugin_line
     )
 
@@ -1079,7 +1085,8 @@ class LiveSlashOutcome:
     append_prefill: bool = False
     tool_staging: ToolStagingResult | None = None
     stop_turn: bool = False
-    disclosure: Literal["none", "minimal", "calm", "detail"] | None = None
+    disclosure: LiveDetailLevel | None = None
+    toast: str | None = None
     copy_latest: bool = False
     toggle_inspector: bool = False
     shell_exit_code: int = 0
@@ -1799,6 +1806,7 @@ async def dispatch_live_slash_command(
 ) -> LiveSlashOutcome:
     """Dispatch built-in live commands and standard fast-agent slash commands."""
     from fast_agent.ui.live.slash_policy import (
+        LEGACY_VIEW_COMMANDS,
         classify_live_slash_input,
         normalize_live_command_input,
     )
@@ -1826,7 +1834,8 @@ async def dispatch_live_slash_command(
         return LiveSlashOutcome(handled=False)
 
     lower = stripped.lower()
-    head, _, rest = stripped.partition(" ")
+    head, *args = stripped.split(maxsplit=1)
+    rest = args[0] if args else ""
     head_lower = head.lower()
 
     if head_lower in ("/exit", "/quit"):
@@ -1879,11 +1888,14 @@ async def dispatch_live_slash_command(
             store.notify()
         return LiveSlashOutcome(handled=True, toggle_inspector=True)
 
-    if head_lower in ("/none", "/minimal", "/calm", "/detail"):
-        disclosure_mode = cast(
-            'Literal["none", "minimal", "calm", "detail"]', head_lower.lstrip("/")
-        )
-        return LiveSlashOutcome(handled=True, disclosure=disclosure_mode)
+    if head_lower == "/view":
+        level = VIEW_MODES.get(rest.strip().casefold())
+        if level is None:
+            return LiveSlashOutcome(handled=True, toast=f"Usage: {_VIEW_USAGE}")
+        return LiveSlashOutcome(handled=True, disclosure=level)
+
+    if head_lower in LEGACY_VIEW_COMMANDS:
+        return LiveSlashOutcome(handled=True, disclosure=LEGACY_VIEW_COMMANDS[head_lower])
 
     if head_lower == "/copy":
         return LiveSlashOutcome(handled=True, copy_latest=True)

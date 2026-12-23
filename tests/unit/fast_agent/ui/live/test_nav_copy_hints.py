@@ -3,6 +3,7 @@
 import pytest
 
 from fast_agent.ui.live.model import (
+    AssistantProseItem,
     FileEditPreview,
     SandboxCellItem,
     SandboxChildCall,
@@ -11,8 +12,10 @@ from fast_agent.ui.live.model import (
     TurnRecord,
 )
 from fast_agent.ui.live.widgets import (
+    AssistantProseWidget,
     ChromeStatic,
     MinimalRollupWidget,
+    PayloadStatic,
     SandboxCellWidget,
     SandboxChildWidget,
     SandboxStdoutWidget,
@@ -21,7 +24,7 @@ from fast_agent.ui.live.widgets import (
 from fast_agent.ui.live.workbench_app import WorkbenchApp
 
 
-def _app(*items: SandboxCellItem | ToolRowItem) -> WorkbenchApp:
+def _app(*items: SandboxCellItem | ToolRowItem | AssistantProseItem) -> WorkbenchApp:
     store = SessionActivityStore()
     store.turns = [TurnRecord(turn_id="t", turn_number=1, items=list(items))]
     app = WorkbenchApp(store=store)
@@ -95,13 +98,15 @@ async def test_stdout_label_and_child_hints(monkeypatch: pytest.MonkeyPatch) -> 
         )
     )
     async with app.run_test(size=(80, 64)) as pilot:
+        # Let the transcript settle before focusing the card releases its bottom anchor.
+        await pilot.pause()
         cell = app.query_one(SandboxCellWidget)
         cell.focus()
         await pilot.pause()
         bar = _bar(app)
         assert "enter fold" in bar and "s expand" in bar and "o stdout" in bar
         assert "c code" not in bar and "r result" not in bar
-        await pilot.click("#sbx-stdout-lbl")
+        assert await pilot.click("#sbx-stdout-lbl")
         assert isinstance(app.focused, SandboxStdoutWidget)
         assert "enter fold" in _bar(app) and "c stdout" in _bar(app)
 
@@ -170,3 +175,78 @@ async def test_rollup_offers_no_copy_and_short_result_folds(
         bar = _bar(app)
         assert "enter fold" in bar and "r result" in bar
         assert "stdout" not in bar and "s toggle" not in bar and "c code" not in bar
+
+
+@pytest.mark.asyncio
+async def test_response_copy_preserves_markdown_focus_and_draft(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    copied: list[str] = []
+    monkeypatch.setattr(
+        "fast_agent.ui.live.workbench_app.copy_text_pure", lambda s: copied.append(s) or True
+    )
+    markdown = "A **reply** with code:\n\n```python\nif True:\n    print(1)\n```\n\nDone."
+    app = _app(
+        AssistantProseItem("first", "t", markdown_text="Earlier reply", finalized=True),
+        AssistantProseItem("last", "t", markdown_text=markdown, finalized=True),
+        AssistantProseItem("empty", "t", markdown_text="  "),
+        AssistantProseItem("notice", "t", markdown_text="Not copyable", copyable=False),
+    )
+    async with app.run_test(size=(90, 32)) as pilot:
+        await pilot.pause()
+        composer = app.query_one("#composer-input")
+        first, last, *_ = app.query(AssistantProseWidget)
+        assert await pilot.click(last.query(PayloadStatic).first())
+        assert app.focused is composer
+        app.set_buffer_with_caret("keep this draft", 4)
+        await pilot.press("shift+up")
+        await pilot.pause()
+        assert app.focused is last
+        assert first.has_class("nav-dimmed") and not last.has_class("nav-dimmed")
+        bar = _bar(app)
+        assert "NAV 2/2" in bar and "c response" in bar
+        assert "enter" not in bar and "⏎" not in bar
+        await pilot.press("c")
+        await pilot.pause()
+        assert copied == [markdown]
+        assert app.focused is last
+        await pilot.press("up", "c")
+        assert app.focused is first
+        assert copied == [markdown, "Earlier reply"]
+        await pilot.press("down", "escape")
+        assert app.focused is composer
+        assert app.get_buffer() == "keep this draft" and app.get_caret() == 4
+
+
+@pytest.mark.asyncio
+async def test_response_copy_tracks_streaming_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    copied: list[str] = []
+    monkeypatch.setattr(
+        "fast_agent.ui.live.workbench_app.copy_text_pure", lambda s: copied.append(s) or True
+    )
+    item = AssistantProseItem("reply", "t", markdown_text="First")
+    app = _app(item)
+    async with app.run_test(size=(44, 18)) as pilot:
+        await pilot.press("shift+up")
+        await pilot.pause()
+        assert "c response" in _bar(app)
+        await pilot.press("c")
+        item.markdown_text += " and second"
+        app.sync_from_store()
+        await pilot.press("c")
+        await pilot.pause()
+        assert copied == ["First", "First and second"]
+
+
+@pytest.mark.asyncio
+async def test_typing_from_reply_keeps_first_character_even_for_card_shortcuts() -> None:
+    app = _app(AssistantProseItem("reply", "t", markdown_text="Done", finalized=True))
+    async with app.run_test() as pilot:
+        composer = app.query_one("#composer-input")
+        for key in ("h", "l", "s", "o", "r", "space"):
+            app.set_buffer_with_caret("", 0)
+            await pilot.press("shift+up")
+            assert isinstance(app.focused, AssistantProseWidget)
+            await pilot.press(key, "i")
+            assert app.focused is composer
+            assert app.get_buffer() == (" " if key == "space" else key) + "i"
