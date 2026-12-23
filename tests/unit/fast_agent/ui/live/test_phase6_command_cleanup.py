@@ -160,6 +160,8 @@ def test_live_completion_hides_mcp_status_list_and_events_select() -> None:
     assert "/mcp list" not in help_md
     assert "/mcp status" not in help_md
     assert "/mcp cache" in help_md
+    assert "Newline shortcuts: `Shift+Enter` and `Alt+Enter`" in help_md
+    assert "Legacy terminal input often merges `Ctrl+M` with `Enter`" in help_md
 
     # Non-live completer retains legacy subcommands
     from prompt_toolkit.completion import CompleteEvent
