@@ -1,10 +1,18 @@
 from __future__ import annotations
 
+import base64
 import json
+from io import BytesIO
 from typing import TYPE_CHECKING
 
 import pytest
-from mcp_types import BlobResourceContents, ReadResourceResult, TextResourceContents
+from mcp_types import (
+    BlobResourceContents,
+    EmbeddedResource,
+    ReadResourceResult,
+    TextResourceContents,
+)
+from PIL import Image
 
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.mcp_agent import McpAgent
@@ -19,6 +27,11 @@ from fast_agent.core.harness_tools import (
     harness_tools_enabled,
     set_harness_tools,
 )
+from fast_agent.llm.provider.anthropic.llm_anthropic import AnthropicLLM
+from fast_agent.llm.provider.anthropic.multipart_converter_anthropic import AnthropicConverter
+from fast_agent.llm.provider.google.llm_google_native import GoogleNativeLLM
+from fast_agent.llm.provider.openai.llm_huggingface import HuggingFaceLLM
+from fast_agent.llm.provider.openai.responses import ResponsesLLM
 from fast_agent.mcp.aggregator_status import ServerStatus
 from fast_agent.mcp.helpers.content_helpers import get_text
 from fast_agent.mcp.mcp_aggregator import MCPAttachResult, MCPDetachResult
@@ -27,9 +40,11 @@ from fast_agent.skills.mcp_registry import McpRegistrySkill, McpSkillRegistry
 from fast_agent.tools.function_tool_loader import build_default_function_tool
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from fast_agent.config import MCPServerSettings
+    from fast_agent.llm.fastagent_llm import FastAgentLLM
     from fast_agent.mcp.mcp_aggregator import MCPAttachOptions
 
 
@@ -545,6 +560,12 @@ async def test_isolated_clone_does_not_inherit_harness_tools() -> None:
         await clone.shutdown()
 
 
+def _png_base64() -> str:
+    output = BytesIO()
+    Image.new("RGB", (2, 2)).save(output, format="PNG")
+    return base64.b64encode(output.getvalue()).decode("ascii")
+
+
 class _ImageResourceAgent(McpAgent):
     async def get_resource(
         self, resource_uri: str, namespace: str | None = None, server_name: str | None = None
@@ -553,7 +574,7 @@ class _ImageResourceAgent(McpAgent):
         return ReadResourceResult(
             contents=[
                 TextResourceContents(uri=resource_uri, mime_type="text/plain", text="caption"),
-                BlobResourceContents(uri=resource_uri, mime_type="image/png", blob="iVBORw0K"),
+                BlobResourceContents(uri=resource_uri, mime_type="image/png", blob=_png_base64()),
             ]
         )
 
@@ -574,4 +595,186 @@ async def test_get_resource_returns_images_as_media_and_slash_command_stays_dire
     assert "caption" in (get_text(result.content[0]) or "")
     assert [tool.name for tool in tools] == [PTC_TOOL_NAME, SLASH_COMMAND_TOOL_NAME]
     assert "async def get_resource(" in (tools[0].description or "")
+    await agent.shutdown()
+
+
+class _BlobResourceAgent(McpAgent):
+    def __init__(self, data: bytes, mime_type: str | None) -> None:
+        super().__init__(
+            config=AgentConfig("dev", harness_tools=True),
+            context=Context(config=Settings(ptc=ProgrammaticToolCallingSettings(enabled=True))),
+        )
+        self._blob = base64.b64encode(data).decode("ascii")
+        self._mime_type = mime_type
+
+    async def get_resource(
+        self, resource_uri: str, namespace: str | None = None, server_name: str | None = None
+    ) -> ReadResourceResult:
+        del namespace, server_name
+        return ReadResourceResult(
+            contents=[
+                BlobResourceContents(uri=resource_uri, mime_type=self._mime_type, blob=self._blob)
+            ]
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("uri", "mime_type"),
+    [
+        ("res://report", "application/pdf"),
+        ("res://call", "audio/mpeg"),
+        ("res://clip", "video/mp4"),
+        ("res://docs/report.pdf", None),
+    ],
+)
+async def test_get_resource_returns_media_the_model_accepts(
+    uri: str, mime_type: str | None
+) -> None:
+    data = b"\x00\xffmedia"
+    agent = _BlobResourceAgent(data, mime_type)
+    agent._llm = GoogleNativeLLM(model="gemini-3.8-flash")
+    set_harness_tools(agent, True)
+
+    result = await agent.call_tool(GET_RESOURCE_TOOL_NAME, {"uri": uri})
+
+    label, block = result.content
+    assert uri in (get_text(label) or "")
+    assert isinstance(block, EmbeddedResource)
+    assert isinstance(block.resource, BlobResourceContents)
+    assert block.resource.mime_type == (mime_type or "application/pdf")
+    assert base64.b64decode(block.resource.blob) == data
+    await agent.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mime_type", ["application/pdf", "audio/mpeg", "video/mp4"])
+async def test_get_resource_media_reaches_the_model_from_code(mime_type: str) -> None:
+    pytest.importorskip("pydantic_monty")
+    data = b"\x00\xffmedia"
+    agent = _BlobResourceAgent(data, mime_type)
+    agent._llm = GoogleNativeLLM(model="gemini-3.8-flash")
+    set_harness_tools(agent, True)
+
+    await agent.list_tools()  # Publishes the sandbox functions, as a turn does.
+    # Code sees a handle; returning it attaches the media to the sandbox result.
+    code = "label, handle = await get_resource(uri='res://file')\nhandle"
+    result = await agent.call_tool(PTC_TOOL_NAME, {"code": code})
+
+    assert not result.is_error, get_text(result.content[0])
+    text, block = result.content
+    assert "media_id" in (get_text(text) or "")
+    assert isinstance(block, EmbeddedResource)
+    assert isinstance(block.resource, BlobResourceContents)
+    assert block.resource.mime_type == mime_type
+    assert base64.b64decode(block.resource.blob) == data
+    await agent.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mime_type", ["image/png", "audio/mpeg", "application/zip"])
+async def test_get_resource_names_media_the_model_cannot_take(mime_type: str) -> None:
+    agent = _BlobResourceAgent(base64.b64decode(_png_base64()), mime_type)
+    agent._llm = HuggingFaceLLM(model="zai-org/GLM-5.2")
+    set_harness_tools(agent, True)
+
+    result = await agent.call_tool(GET_RESOURCE_TOOL_NAME, {"uri": "res://file"})
+
+    assert [block.type for block in result.content] == ["text"]
+    text = get_text(result.content[0]) or ""
+    assert "not shown: current model does not support" in text
+    assert mime_type in text
+    assert "IHDR" not in text
+    await agent.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mime_type", ["application/json", "image/svg+xml", "application/sql", None]
+)
+async def test_get_resource_reads_text_sent_as_a_blob(mime_type: str | None) -> None:
+    body = "x" * 1000 + " end"
+    agent = _BlobResourceAgent(body.encode(), mime_type)
+    set_harness_tools(agent, True)
+
+    result = await agent.call_tool(GET_RESOURCE_TOOL_NAME, {"uri": "res://notes"})
+
+    assert [block.type for block in result.content] == ["text"]
+    assert body in (get_text(result.content[0]) or "")
+    await agent.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("uri", ["https://private.example.com/report.pdf", "/srv/report"])
+async def test_get_resource_sends_bytes_and_not_the_server_uri(uri: str) -> None:
+    data = b"%PDF-1.4 \x00\xff"
+    agent = _BlobResourceAgent(data, "application/pdf")
+    agent._llm = AnthropicLLM(model="claude-haiku-5-5")
+    set_harness_tools(agent, True)
+
+    result = await agent.call_tool(GET_RESOURCE_TOOL_NAME, {"uri": uri})
+    message = AnthropicConverter.create_tool_results_message([("call", result)])
+
+    block = result.content[1]
+    assert isinstance(block, EmbeddedResource)
+    assert str(block.resource.uri) == "resource:///report.pdf"
+    payload = json.dumps(message)
+    assert base64.b64encode(data).decode("ascii") in payload
+    assert '"type": "url"' not in payload
+    await agent.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("uri", ["https://example.com/etc%2Fhostname", "/etc/hostname"])
+async def test_get_resource_does_not_read_a_local_file_for_an_empty_blob(uri: str) -> None:
+    agent = _BlobResourceAgent(b"", "application/pdf")
+    agent._llm = ResponsesLLM(model="gpt-6.3-astra")
+    set_harness_tools(agent, True)
+
+    result = await agent.call_tool(GET_RESOURCE_TOOL_NAME, {"uri": uri})
+
+    assert [block.type for block in result.content] == ["text"]
+    assert "the resource is empty" in (get_text(result.content[0]) or "")
+    await agent.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("llm", "mime_type"),
+    [
+        (lambda: ResponsesLLM(model="gpt-6.3-astra"), "audio/mpeg"),
+        (lambda: AnthropicLLM(model="claude-haiku-5-5"), "application/msword"),
+    ],
+)
+async def test_get_resource_names_media_the_tool_result_cannot_carry(
+    llm: Callable[[], FastAgentLLM], mime_type: str
+) -> None:
+    agent = _BlobResourceAgent(b"\x00\xff", mime_type)
+    agent._llm = llm()
+    set_harness_tools(agent, True)
+
+    result = await agent.call_tool(GET_RESOURCE_TOOL_NAME, {"uri": "res://docs/file"})
+
+    assert [block.type for block in result.content] == ["text"]
+    assert "in tool results" in (get_text(result.content[0]) or "")
+    await agent.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_get_resource_keeps_text_and_notes_when_a_blob_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 1)
+    agent = _ImageResourceAgent(
+        config=AgentConfig("dev", harness_tools=True), context=Context(config=Settings())
+    )
+    set_harness_tools(agent, True)
+
+    result = await agent.call_tool(GET_RESOURCE_TOOL_NAME, {"uri": "res://shot"})
+
+    text, note = (get_text(block) or "" for block in result.content)
+    assert not result.is_error
+    assert "caption" in text
+    assert "image/png" in note
+    assert "not shown" in note
     await agent.shutdown()
