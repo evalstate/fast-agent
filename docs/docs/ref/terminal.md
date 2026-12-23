@@ -156,7 +156,12 @@ shortcuts again.
 
 ### Inspect sandbox calls in fullscreen
 
-Press **Shift+↑** to focus the latest tool group and **Enter** to open it.
+Press **Shift+↑** to focus the latest visible response or tool block.
+On an assistant response, press **c** to copy the whole message as Markdown,
+including fenced code. Use **↑** or **Tab** to move to older blocks, **↓** or
+**Shift+Tab** for newer ones, and **Esc** to return to your draft.
+
+To inspect a tool group, move to it with **↑** and press **Enter** to open it.
 Select a sandbox step with the arrow keys, then press **Enter** to expand it. Each tool call has a
 number in the order it started. Use **↓** to focus a call with a result, then
 **Enter** to open it. You can open several results at once in the same

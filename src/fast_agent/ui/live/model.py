@@ -372,6 +372,22 @@ class AssistantProseItem:
     def plain_text(self) -> str:
         return self.markdown_text
 
+    @property
+    def has_response(self) -> bool:
+        return self.copyable and bool(self.markdown_text) and not self.markdown_text.isspace()
+
+    @property
+    def response_artifact(self) -> CopyArtifact | None:
+        if not self.has_response:
+            return None
+        return CopyArtifact(
+            item_id=self.item_id,
+            kind="prose",
+            label="assistant response",
+            content=self.markdown_text,
+            language="markdown",
+        )
+
 
 @dataclass(slots=True)
 class UserPromptItem:
@@ -935,16 +951,8 @@ class SessionActivityStore:
                             language=fence.language or None,
                         )
                     )
-                if item.markdown_text.strip():
-                    artifacts.append(
-                        CopyArtifact(
-                            item_id=item.item_id,
-                            kind="prose",
-                            label="assistant response",
-                            content=item.markdown_text,
-                            language="markdown",
-                        )
-                    )
+                if response := item.response_artifact:
+                    artifacts.append(response)
             elif isinstance(item, ToolRowItem):
                 if item.file_edit is not None and (
                     item.file_edit.full_patch or item.file_edit.diff_lines

@@ -148,7 +148,8 @@ Cast asset:
 - Replay locally: asciinema play docs/docs/assets/tui/tui-transcript.cast
 -->
 
-1. Press **Shift+↑** to focus the latest tool group, then **Enter** to open it.
+1. Press **Shift+↑** to highlight the reply. Press **c** to copy it as Markdown,
+   or **↑** to focus the preceding tool group and **Enter** to open it.
 2. Use **↓** to select the search step and **Enter** to see the code.
    Continue down to `hf.hf_whoami` and press **Enter** again.
 3. Press **Esc** to return to the prompt with [both steps open](../assets/tui/whoami-expanded.png).

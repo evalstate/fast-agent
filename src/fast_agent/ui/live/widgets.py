@@ -314,6 +314,10 @@ def _handle_expandable_card_key(
         event.prevent_default()
         event.stop()
         return True
+    return _handle_transcript_movement(widget, event)
+
+
+def _handle_transcript_movement(widget: Widget, event: events.Key) -> bool:
     if event.key in ("up", "k", "tab"):
         stepper = getattr(widget.app, "action_step_expandable", None)
         if callable(stepper):
@@ -2119,6 +2123,9 @@ class ReasoningWidget(ExpandableCard):
 class AssistantProseWidget(Widget):
     """Assistant prose & fenced code blocks with zero-chrome selection on every block."""
 
+    can_focus = True
+    FOCUS_ON_CLICK = False  # Mouse selection must not enter keyboard navigation.
+
     DEFAULT_CSS = """
     AssistantProseWidget {
         width: 100%;
@@ -2149,6 +2156,20 @@ class AssistantProseWidget(Widget):
         self._segment_keys: list[tuple[Any, ...]] = []
         self._segment_widgets: list[Static] = []
         self._segment_render_cache: dict[tuple[Any, ...], Text] = {}
+
+    def allow_focus(self) -> bool:
+        return self.item.has_response and not (
+            isinstance(self.parent, TranscriptTurnContainer) and self.parent.turn.is_command_turn
+        )
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key == "c":
+            if response := self.item.response_artifact:
+                self.post_message(CopyArtifactRequested(response))
+            event.prevent_default()
+            event.stop()
+            return
+        _handle_transcript_movement(self, event)
 
     def set_prose_context(self, subdued: bool, hosted_steps: set[str]) -> None:
         if self._subdued != subdued or self._hosted_steps != hosted_steps:
@@ -5073,17 +5094,14 @@ class LiveComposer(Widget):
     def _render_placeholder(self) -> str:
         if self._navigating_transcript:
             is_ascii = resolve_glyph_set().prompt == ">"
-            if self._busy:
-                return (
-                    "up/dn/Tab step . Enter toggle . Esc to queue"
-                    if is_ascii
-                    else "↑↓/Tab step · Enter toggle · Esc to queue"
-                )
-            return (
-                "up/dn/Tab step . Enter toggle . Esc prompt"
-                if is_ascii
-                else "↑↓/Tab step · Enter toggle · Esc back to prompt"
+            action = (
+                "c copy" if isinstance(self.app.focused, AssistantProseWidget) else "Enter toggle"
             )
+            if is_ascii:
+                back = "Esc to queue" if self._busy else "Esc prompt"
+                return f"up/dn/Tab step . {action} . {back}"
+            back = "Esc to queue" if self._busy else "Esc back to prompt"
+            return f"↑↓/Tab step · {action} · {back}"
         return "type to queue…" if self._busy else ""
 
     @property
@@ -5112,7 +5130,8 @@ class LiveComposer(Widget):
 
     def set_transcript_navigation_active(self, active: bool) -> None:
         active = bool(active)
-        if self._navigating_transcript == active and self.is_mounted:
+        # Moving between a response and a card changes the action hint.
+        if not active and not self._navigating_transcript and self.is_mounted:
             return
         self._navigating_transcript = active
         if self.is_mounted:

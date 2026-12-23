@@ -116,6 +116,7 @@ from fast_agent.ui.live.styles import cycle_disclosure_level, resolve_style, vie
 from fast_agent.ui.live.terminal_interaction import terminal_app_session
 from fast_agent.ui.live.turn_supervisor import TurnOwner
 from fast_agent.ui.live.widgets import (
+    AssistantProseWidget,
     ChromeStatic,
     CopyArtifactRequested,
     ExpandableCard,
@@ -266,6 +267,7 @@ class _LiveBadge(ChromeStatic):
 _SANDBOX_BRANCH_TYPES = (SandboxChildWidget, SandboxStdoutWidget)
 _EXPANDABLE_WIDGET_TYPES = (
     EarlierTurnsBanner,
+    AssistantProseWidget,
     MinimalRollupWidget,
     SandboxCellWidget,
     *_SANDBOX_BRANCH_TYPES,
@@ -280,6 +282,8 @@ _EXPANDABLE_WIDGET_TYPES = (
 
 def _nav_actions(focused: Widget) -> tuple[str, str, list[str]]:
     """Enter action, optional stdout toggle, and copy targets for the focused card."""
+    if isinstance(focused, AssistantProseWidget):
+        return "", "", ["c response"]
     if not isinstance(focused, ExpandableCard):
         return "load earlier", "", []
     if focused.has_result_preview():
@@ -440,6 +444,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         border-left: wide ansi_cyan;
     }
     #transcript-scroll ExpandableCard:focus, #transcript-scroll ExpandableCard:focus Static,
+    #transcript-scroll AssistantProseWidget:focus, #transcript-scroll AssistantProseWidget:focus Static,
     #transcript-scroll EarlierTurnsBanner:focus {
         background: ansi_black;
         color: ansi_white;
@@ -1959,8 +1964,10 @@ class WorkbenchApp(FullscreenApp[str | None]):
         enter = "enter" if ascii_mode else "⏎"
         position = f"NAV {idx}/{total}"
         action, stdout, copies = _nav_actions(focused)
-        toggle = f"{enter} {action}"
-        hints = [position, toggle]
+        toggle = f"{enter} {action}" if action else ""
+        hints = [position]
+        if toggle:
+            hints.append(toggle)
         if stdout:
             hints.append(f"{stdout} stdout")
         if copies:
@@ -3314,6 +3321,8 @@ class WorkbenchApp(FullscreenApp[str | None]):
             if not widget.display:
                 continue
             if isinstance(widget, expandable_types):
+                if isinstance(widget, AssistantProseWidget) and not widget.allow_focus():
+                    continue
                 if isinstance(widget, _SANDBOX_BRANCH_TYPES) and not all(
                     ancestor.display for ancestor in widget.ancestors
                 ):
@@ -3408,8 +3417,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
             target = expandables[-1]
             scroll = self.query_one("#transcript-scroll", VerticalScroll)
             if scroll.scroll_y < scroll.max_scroll_y:
-                # Walk back from the bottom edge. In a screenful of prose, this
-                # finds the preceding card rather than jumping to the live end.
+                # Prefer the last visible block without jumping back to the live end.
                 bottom = scroll.scrollable_content_region.bottom
                 target = expandables[0]
                 for card in reversed(expandables):

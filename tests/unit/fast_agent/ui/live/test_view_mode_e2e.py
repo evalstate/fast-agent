@@ -172,7 +172,7 @@ async def test_sealed_manual_expansion_between_compact_and_clean() -> None:
     app = WorkbenchApp(store=store, reducer=reducer)
 
     async with app.run_test(size=(100, 26)) as pilot:
-        await _keys(pilot, "f3", "shift+up")
+        await _keys(pilot, "f3", "shift+up", "up")
         assert isinstance(app.focused, MinimalRollupWidget)
         await _keys(pilot, "enter", "down", "right")
         card = app.query_one(ToolRowWidget)
@@ -201,7 +201,7 @@ async def test_explicit_fold_survives_resize_and_repeated_view_keys() -> None:
     app = WorkbenchApp(store=store, reducer=reducer)
 
     async with app.run_test(size=(100, 26)) as pilot:
-        await _keys(pilot, "f3", "f3", "shift+up", "right")
+        await _keys(pilot, "f3", "f3", "shift+up", "up", "right")
         card = app.query_one(ToolRowWidget)
         assert app.focused is card and "Payload folded" in _screen(app)
         await _keys(pilot, "f3")
@@ -224,7 +224,7 @@ async def test_explicit_fold_survives_resize_and_repeated_view_keys() -> None:
 
         # A manual fold overrides the automatic Detailed preview but isn't permanent.
         if app.focused is not card:
-            await _keys(pilot, "shift+up")
+            await _keys(pilot, "shift+up", "up")
         assert app.focused is card
         await _keys(pilot, "right")
         assert "Payload folded" in _screen(app)

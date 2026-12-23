@@ -48,7 +48,8 @@ Find three trending papers on Hugging Face. Return only their titles and links.
 
 The model can use `search_tools()` to find the relevant Python function
 and then call it to get the papers. In Live fullscreen, press **Shift+↑**
-and **Enter** to open the latest tool group. Expand a step to see the Python
+to enter the transcript, **↑** to move from the reply to its tool group,
+and **Enter** to open it. Expand a step to see the Python
 and its result. [Watch a tool search and call](tui.md#inspect-an-mcp-call).
 
 ## What does the model know about a tool?
