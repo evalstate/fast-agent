@@ -1899,7 +1899,13 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             text = get_text(message.content[-1]) if message.content else ""
             text = text or ""
             text = self._prepare_structured_text(text)
-            json_data = from_json(text, allow_partial=True)
+            if message.stop_reason == LlmStopReason.MAX_TOKENS:
+                # The reply was cut off: a partial parse would quietly return a
+                # shorter object (e.g. a list missing its last items), so require
+                # complete JSON.
+                json_data = json.loads(text)
+            else:
+                json_data = from_json(text, allow_partial=True)
             validated_model = model.model_validate(json_data)
             return validated_model, message
         except ValueError as e:
