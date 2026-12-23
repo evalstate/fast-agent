@@ -4599,12 +4599,12 @@ class _ComposerTextArea(TextArea):
             if event.key == "ctrl+e" and at_eol:
                 notify_mig = getattr(self.app, "notify_migration_toast", None)
                 if callable(notify_mig):
-                    notify_mig("ctrl+e", "editor is now ^X e")
+                    notify_mig("ctrl+e", "editor is now ^x e")
         if event.key == "ctrl+y":
             if not getattr(self.history, "redo_stack", None):
                 notify_mig = getattr(self.app, "notify_migration_toast", None)
                 if callable(notify_mig):
-                    notify_mig("ctrl+y", "copy latest is now ^X y")
+                    notify_mig("ctrl+y", "copy latest is now ^x y")
         if event.key in ("alt+v", "ctrl+alt+v"):
             event.prevent_default()
             event.stop()
@@ -5058,7 +5058,7 @@ class LiveComposer(Widget):
         g = resolve_glyph_set()
         prompt_glyph = g.prompt_multiline if self._multiline else g.prompt
         if self._ctrl_x_pending:
-            return Text("^X", style=resolve_style("structure"))
+            return Text("^x", style=resolve_style("structure"))
         if self._navigating_transcript:
             return Text(f"{prompt_glyph}", style=resolve_style("structure"))
         if input_text is None:

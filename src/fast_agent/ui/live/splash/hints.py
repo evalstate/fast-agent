@@ -87,7 +87,7 @@ def pick_pairs(
 ) -> list[tuple[str, str]]:
     """Resolve ``(card row, card label, wording)`` picks to ``(key, wording)`` via the registry.
 
-    ``("help", "", wording)`` yields the shortcuts key; ``^X`` row keys get their chord prefix.
+    ``("help", "", wording)`` yields the shortcuts key; ``^x`` row keys get their chord prefix.
     Picks whose binding is not on the shortcuts card are dropped rather than invented.
     """
     table = _registry(multiline=multiline)
@@ -98,7 +98,7 @@ def pick_pairs(
             continue
         key = _key_for(table, row, label)
         if key:
-            out.append((f"^X {key}" if row == "^X" else key, wording))
+            out.append((f"^x {key}" if row == "^x" else key, wording))
     return out
 
 

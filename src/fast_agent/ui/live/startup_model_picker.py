@@ -286,7 +286,7 @@ class _StartupSheet:
 
 
 class StartupModelPickerApp(FullscreenApp[StartupChoice]):
-    """Display the same picker as Ctrl+X m, without the workbench or composer."""
+    """Display the same picker as Ctrl+x m, without the workbench or composer."""
 
     # Don't spend a full 100 ms input-thread poll joining after Enter.
     input_poll_interval = 0.02
@@ -383,7 +383,7 @@ class StartupModelPickerApp(FullscreenApp[StartupChoice]):
         elif self.size.width >= 54 and self.size.height >= 16:
             header.append("\n  Choose a model to start. ", style=resolve_style("text"))
             header.append("Switch later with ", style=resolve_style("muted"))
-            header.append("Ctrl+X m", style="bold")
+            header.append("Ctrl+x m", style="bold")
         self.startup.update(header)
         self.picker.refresh_sheet()
 

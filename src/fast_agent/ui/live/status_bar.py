@@ -1414,7 +1414,7 @@ def render_shortcuts_card(
             grid_w = needed
             break
 
-    # Size the box snugly to the grid while leaving comfortable width for ^X and env lines.
+    # Size the box snugly to the grid while leaving comfortable width for ^x and env lines.
     target_inner = max(grid_w, min(max_inner, 72))
     inner_w = min(max_inner, target_inner)
     box_w = inner_w + 2 + (pad_x * 2)
@@ -1485,8 +1485,8 @@ def render_shortcuts_card(
                 row.append(" " * (col_widths[c_idx] - cell_len(cell.plain) + actual_gap))
         body_lines.append(_frame_line(row))
 
-    # ^X chords wrapped cleanly.
-    ctrl_x_items = sections.get("^X", [])
+    # ^x chords wrapped cleanly.
+    ctrl_x_items = sections.get("^x", [])
     ctrl_x_pieces: list[Text] = []
     for k_txt, desc_txt, _ in ctrl_x_items:
         piece = Text()
@@ -1497,7 +1497,7 @@ def render_shortcuts_card(
         ctrl_x_pieces.append(piece)
     if ctrl_x_pieces:
         body_lines.append(_divider())
-        body_lines.extend(_wrap_prefixed("^X", ctrl_x_pieces))
+        body_lines.extend(_wrap_prefixed("^x", ctrl_x_pieces))
 
     # Ambient environment footer wrapped cleanly.
     env_pieces: list[Text] = []

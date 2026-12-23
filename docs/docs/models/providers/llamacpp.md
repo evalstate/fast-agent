@@ -60,7 +60,7 @@ in a separate terminal, replacing `./model.gguf` with the path to your model.
 
 ## Choose a model or enter a URL
 
-To switch models without leaving the chat, press **Ctrl+X** then **M**.
+To switch models without leaving the chat, press **Ctrl+x** then **m**.
 To start directly in the [model picker](../index.md#connect-to-llamacpp-or-vllm), run:
 
 ```bash

@@ -59,7 +59,7 @@ _DISCOVER = (
     ("find", "commands", "commands"),
     ("find", "agents", "agents"),
     ("find", "files", "files"),
-    ("^X", "model", "model"),
+    ("^x", "model", "model"),
     ("help", "", "all shortcuts"),
 )
 _ESSENTIAL = (

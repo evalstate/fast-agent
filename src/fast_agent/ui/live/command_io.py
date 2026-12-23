@@ -1042,8 +1042,8 @@ def _live_help_markdown(
     common_cmds = (
         "- Input (`Ctrl+T` toggles multiline): in normal mode, `Enter` sends and `Ctrl+J` inserts a newline; in multiline mode, `Enter` inserts a newline and `Ctrl+J` sends.\n"
         "- `/clear` clear transcript · `/inspector` or `F4` toggle inspector · `/copy` or `Ctrl+Y` copy latest · `/queue` or `Alt+Q` mid-turn queue · `/exit` quit\n"
-        f"- View Mode: `{_VIEW_USAGE}` (default: {VIEW_MODE_NAMES[DEFAULT_VIEW_MODE]}) · `F3` or `Ctrl+X 3` cycles forward · `Shift+F3` cycles backwards\n"
-        "- Model references: `^m:` / `^model:` or `Ctrl+Space` after “model ” · `^delegate:` Herdr snippet · `Ctrl+X i` insert a model · `Ctrl+X m` switch chat model\n"
+        f"- View Mode: `{_VIEW_USAGE}` (default: {VIEW_MODE_NAMES[DEFAULT_VIEW_MODE]}) · `F3` or `Ctrl+x 3` cycles forward · `Shift+F3` cycles backwards\n"
+        "- Model references: `^m:` / `^model:` or `Ctrl+Space` after “model ” · `^delegate:` Herdr snippet · `Ctrl+x i` insert a model · `Ctrl+x m` switch chat model\n"
         "- Herdr terminals: `^h:` / `^herdr:` · `Tab` insert address · `Ctrl+P` peek · `Ctrl+G` go to\n"
         "- Composer & search: `Alt+T` stage `^tool:` functions · `Ctrl+P` find file · `Ctrl+R` history search · `Ctrl+E` external editor · `Tab` / `Ctrl+Space` complete · `Ctrl+A` attach file as `^file:` · `Ctrl+W` pop path segment · `F10` clear attachments\n"
         "- MCP: `/mcp` servers · `/mcp cache` tool catalog cache · `/mcp connect <target> [--name <n>]` (alias `/connect`) · `/mcp attach|disconnect|reconnect <server>` · `/a2a` remote agents\n"

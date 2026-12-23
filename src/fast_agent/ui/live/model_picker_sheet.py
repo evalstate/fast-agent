@@ -1300,7 +1300,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             name = event.name
             if name == "ctrl_x":
                 self._chord = True
-                self._status = "^X 2 details · 3 configure · 6 reasoning"
+                self._status = "^x 2 details · 3 configure · 6 reasoning"
                 self._status_kind = "info"
                 return SheetStep()
             if name == "ctrl_g" or (

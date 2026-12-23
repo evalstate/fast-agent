@@ -3758,7 +3758,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
                     self.run_worker(self._dispatch_plugin_shortcut(plugin_binding), exclusive=False)
                     return True
             disp = second or event.key
-            self.set_toast(f"^X {disp} undefined", duration_s=1.2)
+            self.set_toast(f"^x {disp} undefined", duration_s=1.2)
             return True
 
         if event.key == "ctrl+x":
