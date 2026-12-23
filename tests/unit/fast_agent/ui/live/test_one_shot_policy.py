@@ -44,7 +44,7 @@ def _agent(*, show_tools: bool = True) -> AgentProtocol:
 async def test_one_shot_keeps_minimal_receipt_when_interactive_none_is_configured(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from fast_agent.ui.live.stream_renderer import PrimaryStreamRenderer
+    from fast_agent.ui.live.stream_renderer import DisclosureLevel, GlyphMode, PrimaryStreamRenderer
 
     agent = cast(
         "AgentProtocol",
@@ -57,9 +57,28 @@ async def test_one_shot_keeps_minimal_receipt_when_interactive_none_is_configure
     received: list[str] = []
     original_init = PrimaryStreamRenderer.__init__
 
-    def capture_init(self: PrimaryStreamRenderer, *args: object, **kwargs: object) -> None:
-        received.append(str(kwargs["disclosure"]))
-        original_init(self, *args, **kwargs)  # type: ignore[arg-type]
+    def capture_init(
+        self: PrimaryStreamRenderer,
+        stream: TextIO,
+        *,
+        cols: int | None = None,
+        rows: int | None = None,
+        glyph_mode: GlyphMode = "auto",
+        no_color: bool | None = None,
+        disclosure: DisclosureLevel = "minimal",
+        interactive: bool = True,
+    ) -> None:
+        received.append(disclosure)
+        original_init(
+            self,
+            stream,
+            cols=cols,
+            rows=rows,
+            glyph_mode=glyph_mode,
+            no_color=no_color,
+            disclosure=disclosure,
+            interactive=interactive,
+        )
 
     monkeypatch.setattr(PrimaryStreamRenderer, "__init__", capture_init)
     async with one_shot_scrollback(AgentApp({agent.name: agent}), agent, "Prompt"):
