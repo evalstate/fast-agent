@@ -976,12 +976,14 @@ otel:
 ```yaml
 tui:
   live_mode: fullscreen  # Or scrollback for native terminal history
-  detail: minimal       # Or calm or detail
+  detail: minimal       # Or none, calm, or detail
 ```
 
 These settings select the starting view and detail level for interactive Live
 sessions. `TUI__LIVE_MODE` and `TUI__DETAIL` supply values for settings not
-explicitly set in the loaded YAML. The CLI `--live-mode` option overrides the
+explicitly set in the loaded YAML. In interactive Live, `detail: none` hides
+completed-turn receipts only; one-shot prompts keep their separate display
+rules. F3 changes are session-only and do not update this setting. The CLI `--live-mode` option overrides the
 configured view. One-shot prompts use
 the [one-shot display rules](go_command.md#terminal-display), not the interactive
 view setting.

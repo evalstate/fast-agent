@@ -29,16 +29,18 @@ if TYPE_CHECKING:
 
 type WidthTier = Literal["xs", "s", "m", "l"]
 type GlyphMode = Literal["auto", "unicode", "ascii"]
-type DisclosureLevel = Literal["minimal", "calm", "detail"]
+type DisclosureLevel = Literal["none", "minimal", "calm", "detail"]
 
 
 def cycle_disclosure_level(current: DisclosureLevel) -> DisclosureLevel:
-    """Cycle progressive disclosure: ``minimal`` -> ``calm`` -> ``detail`` -> ``minimal``."""
+    """Cycle receipt disclosure: none -> minimal -> calm -> detail -> none."""
+    if current == "none":
+        return "minimal"
     if current == "minimal":
         return "calm"
     if current == "calm":
         return "detail"
-    return "minimal"
+    return "none"
 
 
 # Semantic ANSI-16 + SGR style table (zero 24-bit RGB, zero background fills except focus/needs_you).

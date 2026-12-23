@@ -162,6 +162,11 @@ def test_tui_settings_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) ->
     assert custom.tui.live_mode == "scrollback"
     assert custom.tui.detail == "detail"
 
+    none = Settings(tui={"detail": "none"})
+    assert none.tui.detail == "none"
+    monkeypatch.setenv("TUI__DETAIL", "none")
+    assert Settings().tui.detail == "none"
+
     scrollback = Settings(tui={"live": True, "live_mode": "scrollback"})
     assert scrollback.tui.live_mode == "scrollback"
 

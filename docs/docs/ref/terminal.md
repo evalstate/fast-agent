@@ -11,7 +11,10 @@ For startup flags, see [fast-agent go](go_command.md#terminal-display).
 ## Working in Live
 
 Press **?** at an empty prompt for shortcuts. **F3** cycles through
-**Minimal**, **Calm** and **Detail**. **F4** opens the inspector.
+**None**, **Minimal**, **Calm** and **Detail** (default: **Minimal**). None
+hides completed-turn receipts only; prompt, progress and other Live UI remain
+visible. Use `/none`, `/minimal`, `/calm` or `/detail` for the same session-only
+setting. **F4** opens the inspector.
 **F5** or **Ctrl+G** switches agents. Where supported, use **F6** for
 reasoning effort, **F7** for verbosity, **F8** for web search and **F9** for web fetch.
 

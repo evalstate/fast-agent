@@ -158,6 +158,17 @@ async def test_dispatch_live_slash_commands_builtins() -> None:
     assert res_help.should_exit is False
     assert any("Live stream commands" in m.plain_text() for m in io.emitted_messages)
 
+    res_none = await dispatch_live_slash_command(
+        "/none",
+        prompt_provider=None,
+        current_agent="dev",
+        available_agents=["dev"],
+        io=io,
+        store=store,
+    )
+    assert res_none.handled is True
+    assert res_none.disclosure == "none"
+
     res_switch = await dispatch_live_slash_command(
         "@reviewer",
         prompt_provider=None,
@@ -710,7 +721,7 @@ async def test_keybindings_f3_f4_esc_cancel_and_sandbox_c_o_copy(
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause()
 
-        # F3 cycles minimal -> calm -> detail -> minimal; Ctrl+L redraws without changing disclosure
+        # F3 cycles minimal -> calm -> detail -> none; Ctrl+L redraws without changing disclosure
         assert app.disclosure == "minimal"
         await pilot.press("f3")
         await pilot.pause()
@@ -721,6 +732,9 @@ async def test_keybindings_f3_f4_esc_cancel_and_sandbox_c_o_copy(
         await pilot.press("f3")
         await pilot.pause()
         assert app.disclosure == "detail"
+        await pilot.press("f3")
+        await pilot.pause()
+        assert app.disclosure == "none"
         await pilot.press("f3")
         await pilot.pause()
         assert app.disclosure == "minimal"

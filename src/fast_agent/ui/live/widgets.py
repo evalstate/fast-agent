@@ -3530,6 +3530,8 @@ def build_item_widget(
     disclosure: DisclosureLevel = "calm",
 ) -> Widget:
     """Create the appropriate Textual widget for a ``TranscriptItem``."""
+    if disclosure == "none" and not isinstance(item, (TurnReceiptItem, PluginPostTurnItem)):
+        disclosure = "minimal"
     if isinstance(item, UserPromptItem):
         return UserPromptWidget(item)
     if isinstance(item, SandboxCellItem):
@@ -3730,6 +3732,10 @@ class TranscriptTurnContainer(Vertical):
         self._header_target_item_id: str | None = None
         self._last_answer_hdr_key: tuple[str, str, tuple[tuple[int, int, str], ...]] | None = None
 
+    @property
+    def _nonreceipt_disclosure(self) -> DisclosureLevel:
+        return "minimal" if self.disclosure == "none" else self.disclosure
+
     @staticmethod
     def _compute_answer_target(turn: TurnRecord) -> tuple[str | None, bool, set[str]]:
         """Return (final_answer_item_id, after_machinery, intermediate_prose_ids).
@@ -3784,7 +3790,7 @@ class TranscriptTurnContainer(Vertical):
         )
 
     def _minimal_hosted_steps(self) -> set[str]:
-        if self.disclosure != "minimal":
+        if self._nonreceipt_disclosure != "minimal":
             return set()
         return {
             item.tool_name
@@ -3807,7 +3813,12 @@ class TranscriptTurnContainer(Vertical):
                 self._header_target_item_id = target_id
                 self._last_answer_hdr_key = _text_cache_key(hdr_t)
                 yield hdr_w
-            widget = build_item_widget(item, disclosure=self.disclosure)
+            item_disclosure = (
+                self._nonreceipt_disclosure
+                if not isinstance(item, (TurnReceiptItem, PluginPostTurnItem))
+                else self.disclosure
+            )
+            widget = build_item_widget(item, disclosure=item_disclosure)
             if isinstance(widget, AssistantProseWidget):
                 widget.set_prose_context(item.item_id in intermediate_ids, hosted_steps)
                 if item.item_id == target_id and bool(
@@ -3893,16 +3904,16 @@ class TranscriptTurnContainer(Vertical):
                         w._folded_by_user = False
                         w._stdout_expanded = False
                         w._stdout_folded_by_user = False
-                        w.refresh_from_item(it, disclosure=self.disclosure, force=True)
+                        w.refresh_from_item(it, disclosure=self._nonreceipt_disclosure, force=True)
                 elif isinstance(it, ToolRowItem):
                     it.expanded = False
                     if isinstance(w, ToolRowWidget):
                         w._fold_override = None
-                        w.refresh_from_item(it, disclosure=self.disclosure, force=True)
+                        w.refresh_from_item(it, disclosure=self._nonreceipt_disclosure, force=True)
                 elif isinstance(it, ReasoningItem):
                     it.expanded = False
                     if isinstance(w, ReasoningWidget):
-                        w.refresh_from_item(it, disclosure=self.disclosure, force=True)
+                        w.refresh_from_item(it, disclosure=self._nonreceipt_disclosure, force=True)
         self._expanded_minimal_groups.discard(group_key)
         self._sync_minimal_rollups()
         rw = self._rollup_widgets.get(group_key)
@@ -3911,7 +3922,8 @@ class TranscriptTurnContainer(Vertical):
             rw.scroll_visible(animate=False)
 
     def collapse_minimal_group_for_item(self, item_id: str) -> bool:
-        if self.disclosure != "minimal":
+        detail = self._nonreceipt_disclosure
+        if detail != "minimal":
             return False
         for group_key, rw in self._rollup_widgets.items():
             if group_key in self._expanded_minimal_groups and any(
@@ -3949,7 +3961,8 @@ class TranscriptTurnContainer(Vertical):
     def _sync_minimal_rollups(self) -> None:
         if not self.is_mounted:
             return
-        if self.disclosure != "minimal":
+        detail = self._nonreceipt_disclosure
+        if self._nonreceipt_disclosure != "minimal":
             self._expanded_minimal_groups.clear()
             for rw in list(self._rollup_widgets.values()):
                 rw.remove()
@@ -3958,7 +3971,7 @@ class TranscriptTurnContainer(Vertical):
                 w = self._widgets_by_id.get(item.item_id)
                 if w is None:
                     continue
-                self._set_step_nested(w, item, nested=False, disclosure=self.disclosure)
+                self._set_step_nested(w, item, nested=False, disclosure=detail)
                 if isinstance(w, LifecycleWhisperWidget):
                     w.set_class(False, "-after-block")
                 if isinstance(w, (SandboxCellWidget, ToolRowWidget)):
@@ -4046,7 +4059,7 @@ class TranscriptTurnContainer(Vertical):
                 w,
                 item,
                 nested=item.item_id in nested_item_ids,
-                disclosure=self.disclosure,
+                disclosure=detail,
             )
             if isinstance(w, LifecycleWhisperWidget):
                 after_block = item_idx > 0 and isinstance(
@@ -4063,7 +4076,7 @@ class TranscriptTurnContainer(Vertical):
 
     def on_resize(self, _event: events.Resize) -> None:
         self._sync_answer_header_and_prose_roles()
-        if self.disclosure == "minimal":
+        if self._nonreceipt_disclosure == "minimal":
             self._sync_minimal_rollups()
 
     def sync_turn(
@@ -4086,6 +4099,11 @@ class TranscriptTurnContainer(Vertical):
             stale_w.remove()
         target_id, after_mach, _ = self._compute_answer_target(turn)
         for index, item in enumerate(turn.items):
+            item_disclosure = (
+                "minimal"
+                if self.disclosure == "none" and not isinstance(item, (TurnReceiptItem, PluginPostTurnItem))
+                else self.disclosure
+            )
             existing = self._widgets_by_id.get(item.item_id)
             if existing is None:
                 if item.item_id == target_id and not self.query(f"#asst-hdr-{self.turn.turn_id}"):
@@ -4099,7 +4117,7 @@ class TranscriptTurnContainer(Vertical):
                     self._header_target_item_id = target_id
                     self._last_answer_hdr_key = _text_cache_key(hdr_t)
                     self.mount(hdr_w)
-                widget = build_item_widget(item, disclosure=self.disclosure)
+                widget = build_item_widget(item, disclosure=item_disclosure)
                 self._widgets_by_id[item.item_id] = widget
                 # Calls reported only at completion can precede an already mounted answer.
                 before = None
@@ -4122,7 +4140,7 @@ class TranscriptTurnContainer(Vertical):
                     TurnReceiptWidget,
                 ),
             ):
-                cast("Any", existing).refresh_from_item(item, disclosure=self.disclosure)
+                cast("Any", existing).refresh_from_item(item, disclosure=item_disclosure)
         self._sync_minimal_rollups()
         self._sync_answer_header_and_prose_roles()
 

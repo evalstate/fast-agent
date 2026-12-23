@@ -299,6 +299,7 @@ async def test_workbench_sheet_first_key_routing_delivers_priority_keys_to_sheet
 @pytest.mark.parametrize(
     ("raw_text", "expected"),
     [
+        ("/none", "IMMEDIATE"),
         ("/minimal", "IMMEDIATE"),
         ("/calm", "IMMEDIATE"),
         ("/detail", "IMMEDIATE"),
@@ -341,6 +342,7 @@ def test_classify_live_slash_input_contract(raw_text: str, expected: str) -> Non
 @pytest.mark.parametrize(
     ("command_text", "expect_immediate"),
     [
+        ("/none", True),
         ("/minimal", True),
         ("/calm", True),
         ("/detail", True),
