@@ -118,6 +118,7 @@ async def test_search_chrome_follows_cell_disclosure_but_payload_opens_independe
         assert header.size.height == 2 and not header.ALLOW_SELECT
         assert not first.query(PayloadStatic) and not first.expanded
         await pilot.click(header, offset=(6, 1))
+        await pilot.pause()
         assert app.focused is first and first.expanded and not second.expanded
         body = first.query_one(PayloadStatic)
         assert body.display and str(body.render()) == _RAW
