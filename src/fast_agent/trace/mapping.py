@@ -31,6 +31,7 @@ from fast_agent.constants import (
     REASONING,
 )
 from fast_agent.llm.provider.streaming_timeouts import StreamIdleTimeoutError
+from fast_agent.llm.provider.tls_errors import PROVIDER_TLS_REMEDIATION, ProviderTLSError
 from fast_agent.llm.repetition import RepetitionDetected
 from fast_agent.llm.usage_tracking import UsageSchema
 from fast_agent.session.trace_export_common import (
@@ -570,8 +571,21 @@ def agent_step(
     reason = message.stop_reason
     failed = failure is not None or is_error_response(message)
     error_code = "model_error"
+    if isinstance(failure, ProviderTLSError):
+        tls_category = failure.category
+    elif failed and failure is None:
+        provider_error = last_json_channel_object(message, FAST_AGENT_PROVIDER_ERROR)
+        tls_category = provider_error.get("category") if provider_error else None
+    else:
+        tls_category = None
+    remediation = (
+        PROVIDER_TLS_REMEDIATION.get(tls_category) if isinstance(tls_category, str) else None
+    )
     idle = isinstance(failure, StreamIdleTimeoutError)
-    if isinstance(failure, TimeoutError):
+    if isinstance(tls_category, str) and remediation is not None:
+        reason = LlmStopReason.ERROR
+        error_code = tls_category
+    elif isinstance(failure, TimeoutError):
         reason = LlmStopReason.TIMEOUT
         error_code = "stream_idle" if idle else "timeout"
     elif isinstance(failure, asyncio.CancelledError):
@@ -653,6 +667,7 @@ def agent_step(
                 usage_status=usage_status(turn, partial=partial),
                 empty_response=True if not content and not failed else None,
                 error_content_omitted=True if failed else None,
+                remediation=remediation,
                 # The normalized message separates these channels; it cannot
                 # establish their original interleaving.
                 order_inferred=True if order_inferred else None,

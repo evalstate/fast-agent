@@ -203,6 +203,21 @@ When upgrading any dependency listed below:
 
 ---
 
+## `httpx2` / `httpcore2` (OpenAI-compatible Chat)
+
+- **Linux system trust selection (`src/fast_agent/llm/provider/tls_trust.py`)**
+  - Mirrors HTTPCore2 2.18.0's compiled OpenSSL paths, distro bundle order and
+    verification flags. A lazy directory and an absent store both report zero
+    eager roots; only the latter permits fast-agent's `auto` certifi fallback.
+    Uses public SSL and client APIs, not private SDK imports or patches.
+  - On upgrade, compare upstream path selection and test lazy directories,
+    environment overrides, HTTPS proxies and certificate rejection on both
+    transports. Remove the mirror if the public API can distinguish missing
+    defaults from lazy, restricted or broken stores without a handshake.
+  - Tests: `test_tls_trust.py`, `test_chat_tls.py`.
+
+---
+
 ## `openai`
 
 - **Private strict-schema helper (`src/fast_agent/llm/provider/openai/schema_sanitizer.py`)**

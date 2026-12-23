@@ -5,7 +5,7 @@ import json
 import os
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
-from functools import partial
+from functools import cached_property, partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast, runtime_checkable
 
@@ -58,6 +58,7 @@ from fast_agent.llm.provider.openai.provider_profiles import (
 )
 from fast_agent.llm.provider.openai.responses_files import ResponsesFileMixin
 from fast_agent.llm.provider.openai.runtime_context_window import (
+    RuntimeProbeCache,
     clamp_outbound_max_tokens,
     discover_runtime_context_window,
     has_definitive_runtime_context_window,
@@ -80,6 +81,10 @@ from fast_agent.llm.provider.streaming_timeouts import (
     await_stream_start,
     resolve_extended_stream_start_timeout,
     with_stream_idle_timeout,
+)
+from fast_agent.llm.provider.tls_errors import (
+    ProviderTLSError,
+    is_tls_verification_error,
 )
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import format_reasoning_setting, parse_reasoning_setting
@@ -107,6 +112,7 @@ from fast_agent.utils.text import strip_casefold, strip_to_none
 if TYPE_CHECKING:
     from collections.abc import AsyncIterable, AsyncIterator, Callable
     from pathlib import Path
+    from ssl import SSLContext
 
     from mcp import Tool
     from openai import AsyncOpenAI
@@ -630,6 +636,34 @@ class OpenAILLM(
         provider_config = self._get_provider_config()
         return getattr(provider_config, "default_headers", None) if provider_config else None
 
+    @property
+    def _classify_provider_tls_errors(self) -> bool:
+        # These subclasses supply their own SDK client and trust policy.
+        return self.provider not in (Provider.AZURE, Provider.COPILOT)
+
+    @cached_property
+    def _chat_ssl_context(self) -> SSLContext | None:
+        """One trust decision per provider, shared by discovery and fresh SDK clients."""
+        from fast_agent.llm.provider.tls_trust import resolve_provider_tls
+
+        base_url = self._effective_openai_base_url()
+        if base_url and base_url.lower().startswith("http://"):
+            return None
+        config = self.context.config
+        trust = resolve_provider_tls(config.provider_tls_trust if config else "auto")
+        if trust.fallback:
+            self.logger.warning(
+                "No Linux system CA store found; using certifi for verified provider HTTPS.",
+                data={"source": trust.source},
+            )
+        return trust.context
+
+    @cached_property
+    def _runtime_probe_cache(self) -> RuntimeProbeCache | None:
+        # Do not share authenticated discovery results or failures across trust contexts.
+        context = self._chat_ssl_context
+        return RuntimeProbeCache(context) if context is not None else None
+
     def _openai_client(self) -> AsyncOpenAI:
         """
         Create an OpenAI client instance.
@@ -640,7 +674,15 @@ class OpenAILLM(
         """
         from openai import DefaultAioHttpClient
 
-        return _build_provider_client(self, DefaultAioHttpClient)
+        context = self._chat_ssl_context
+        # Keep local HTTP usable without a CA store. Do not let a redirect
+        # start HTTPS with implicit roots instead of the configured trust policy.
+        make_client = (
+            partial(DefaultAioHttpClient, verify=context)
+            if context is not None
+            else partial(DefaultAioHttpClient, follow_redirects=False)
+        )
+        return _build_provider_client(self, make_client)
 
     def _emit_tool_notification_fallback(
         self,
@@ -1855,7 +1897,6 @@ class OpenAILLM(
                     else None
                 )
                 self._record_image_fit(report, wire_format="chat_completions", trigger="provider")
-            self.logger.debug(f"OpenAI completion requested for: {normalized_request.arguments}")
             self._log_chat_progress(self.chat_turn(), model=request.model_name)
             capture_filename = _stream_capture_filename(self.chat_turn())
             _save_stream_request(capture_filename, normalized_request.arguments)
@@ -2240,8 +2281,11 @@ class OpenAILLM(
             wire_model_name=model_name,
             api_key=api_key,
             default_headers=self._default_headers(),
+            cache=self._runtime_probe_cache,
         )
-        if has_definitive_runtime_context_window(base_url, model_name):
+        if has_definitive_runtime_context_window(
+            base_url, model_name, cache=self._runtime_probe_cache
+        ):
             self._runtime_context_window_probed = True
         if runtime_window is None:
             return
@@ -2289,7 +2333,8 @@ class OpenAILLM(
                 stop_reason=LlmStopReason.CANCELLED,
             )
         except APIError as error:
-            self.logger.error("APIError during OpenAI completion", exc_info=error)
+            if not (self._classify_provider_tls_errors and is_tls_verification_error(error)):
+                self.logger.error("APIError during OpenAI completion", exc_info=error)
             raise
         return await self._finalize_openai_completion(request, completion)
 
@@ -2297,7 +2342,7 @@ class OpenAILLM(
         """Persist exhausted provider failures without hiding programming/config errors."""
         from openai import APIError
 
-        if isinstance(error, (APIError, TimeoutError, EmptyStreamError)):
+        if isinstance(error, (APIError, TimeoutError, EmptyStreamError, ProviderTLSError)):
             model_name = self.default_request_params.model or DEFAULT_OPENAI_MODEL
             return build_stream_failure_response(self.provider, error, model_name)
         return None

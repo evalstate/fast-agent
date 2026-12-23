@@ -61,6 +61,11 @@ from fast_agent.llm.provider.streaming_timeouts import (
     StreamTiming,
     stream_timing_payload,
 )
+from fast_agent.llm.provider.tls_errors import (
+    PROVIDER_TLS_REMEDIATION,
+    ProviderTLSError,
+    normalize_provider_tls_error,
+)
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import (
     ReasoningEffortSetting,
@@ -786,6 +791,11 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             resolved_model_spec=self._resolved_model_spec,
         )
 
+    @property
+    def _classify_provider_tls_errors(self) -> bool:
+        """Whether this transport uses the provider TLS error policy."""
+        return False
+
     async def _execute_with_retry(
         self,
         func: Callable[..., Awaitable[Any]],
@@ -796,6 +806,8 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         """
         Executes a function with robust retry logic for transient API errors.
         """
+        # A caller may start a request while handling an unrelated TLS error.
+        outer_context = sys.exception()
         retries = max(0, int(self.retry_count))
         last_error = None
         retry_records: list[ProviderRetry] = []
@@ -813,6 +825,11 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                 # The provider already rolled back and sealed the interrupted attempt.
                 raise
             except Exception as e:
+                if self._classify_provider_tls_errors and (
+                    tls_error := normalize_provider_tls_error(e, outer_context=outer_context)
+                ):
+                    last_error = tls_error
+                    break  # Certificate rejection and trust setup failures are not transient.
                 # A policy refusal is a terminal response, including when the SDK
                 # represents it as a generic fatal BadRequestError.
                 if provider_policy_code(e):
@@ -897,23 +914,32 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         """
         established = timing is not None
         timing = timing or StreamTiming(0, None, None, 0, None)
-        timed_out = isinstance(error, StreamIdleTimeoutError if established else TimeoutError)
+        tls_error = (
+            normalize_provider_tls_error(error)
+            if error is not None and self._classify_provider_tls_errors
+            else None
+        )
+        timed_out = tls_error is None and isinstance(
+            error, StreamIdleTimeoutError if established else TimeoutError
+        )
         payload = stream_timing_payload(timing, timed_out=timed_out)
         call, attempt, max_attempts = self._stream_attempt or (0, 1, 1)
-        data = {
-            "model": model,
+        outcome = {
             "phase": "stream" if established else "start",
             "timeout_seconds": timeout_seconds,
             "call": call,
             "attempt": attempt,
             "max_attempts": max_attempts,
             "stream_timing": payload,
-            **data,
         }
+        data = {"model": model, **outcome, **data} if tls_error is None else outcome
         if error is not None:
             if established:
                 self._record_stream_failure(timing)
-            data["error_type"] = type(error).__name__
+            data["error_type"] = type(tls_error or error).__name__
+            if tls_error is not None:
+                data["category"] = tls_error.category
+                data["remediation"] = PROVIDER_TLS_REMEDIATION[tls_error.category]
             self.logger.error("Provider stream attempt failed", data=data)
             return
         self._last_stream_timing = payload
@@ -1331,6 +1357,8 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                 self._record_inference(request, response, request_duration_ms=elapsed)
                 if response.stop_reason == LlmStopReason.CANCELLED:
                     trace.outcome("cancelled")
+                elif isinstance(request.failure, ProviderTLSError):
+                    trace.outcome("error", error_code=request.failure.category)
                 elif request.failure is not None or response.stop_reason in (
                     LlmStopReason.TIMEOUT,
                     LlmStopReason.ERROR,

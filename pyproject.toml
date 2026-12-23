@@ -29,6 +29,8 @@ dependencies = [
     "openai[aiohttp,realtime]==3.67.0",
     "prompt-toolkit==3.0.53",
     "aiohttp==3.14.5",
+    "httpx2==2.18.0",
+    "certifi>=2026.11.20",
     "opentelemetry-exporter-otlp-proto-http==1.46.0",
     "opentelemetry-instrumentation-openai==0.63.1; python_version >= '3.10' and python_version < '4.0'",
     "opentelemetry-instrumentation-google-genai==1.3b0",
@@ -149,6 +151,7 @@ testpaths = ["tests"]
 [dependency-groups]
 dev = [
     "boto3>=1.44.4",
+    "cryptography>=45",
     "pre-commit>=4.0.1",
     "pydantic>=2.10.4",
     "ruamel.yaml>=0.18.0",
