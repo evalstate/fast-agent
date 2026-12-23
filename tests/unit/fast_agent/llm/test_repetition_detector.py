@@ -62,7 +62,7 @@ def test_chunking_matches_reference(sizes: tuple[int, ...]) -> None:
             assert _stream(text, sizes) == _reference(text)
 
 
-@pytest.mark.parametrize("period", [65, 82, 256, 270, 2170, 4096])
+@pytest.mark.parametrize("period", [65, 82, 256, 270, 1365])
 @pytest.mark.parametrize("sizes", [(1,), (79, 0, 257), (100_000,)])
 def test_long_cycle_checkpoints(period: int, sizes: tuple[int, ...]) -> None:
     pattern = "🐾" + "a" * (period - 1)
@@ -73,10 +73,34 @@ def test_long_cycle_checkpoints(period: int, sizes: tuple[int, ...]) -> None:
     assert _stream("!" + loop + "!", sizes) == RepetitionMatch(period, 32896)
 
 
+def _pattern(length: int) -> str:
+    # A unique marker and no short-period stretch inside a long cycle.
+    return "🐾" + "".join(f"{i:04}" for i in range(length // 4 + 1))[: length - 1]
+
+
+@pytest.mark.parametrize("period", [1366, 2170, 4096, 4713, 8192])
+@pytest.mark.parametrize("sizes", [(79, 0, 257), (300_000,)])
+def test_long_patterns_need_24_full_cycles(period: int, sizes: tuple[int, ...]) -> None:
+    pattern = _pattern(period)
+    text = "!" + pattern * 24
+    assert _stream(text[:-1], sizes) is None
+    assert _stream(text, sizes) == RepetitionMatch(period, len(text))
+    checkpoint = ((len(text) + 127) // 128) * 128
+    assert _stream(text + pattern, sizes) == RepetitionMatch(period, checkpoint)
+
+
+def test_long_cycle_evidence_resets_after_an_edit() -> None:
+    pattern = _pattern(4096)
+    broken = pattern * 20 + "!" + pattern * 23
+    detector = RepetitionDetector()
+    assert detector.feed(broken) is None
+    assert detector.feed(pattern) is None
+    assert detector.finish() == RepetitionMatch(4096, len(broken) + len(pattern))
+    assert len(detector._window) <= LONG_WINDOW
+
+
 def test_long_cycle_requires_exact_repeat_within_period_limit() -> None:
-    pattern = "".join(f"{i:04}" for i in range(1024))
-    assert _stream(pattern * 7 + pattern[:-1] + "!", (79,)) is None
-    assert _stream((pattern + "!") * 9, (79,)) is None
+    assert _stream(_pattern(8193) * 25, (79,)) is None
 
 
 def test_off_stride_tail_requires_normal_end() -> None:

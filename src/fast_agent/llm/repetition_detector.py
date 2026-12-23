@@ -6,7 +6,8 @@ WINDOW = 4096
 LONG_WINDOW = 32_768
 STRIDE = 128
 _SHORT_MAX_PERIOD = 64
-_LONG_MAX_PERIOD = 4096
+_LONG_MAX_PERIOD = 8192
+_MIN_REPEATS = 24
 
 
 @dataclass(frozen=True, slots=True)
@@ -18,7 +19,10 @@ class RepetitionMatch:
 
 
 def window_for_period(period: int) -> int:
-    return WINDOW if period <= _SHORT_MAX_PERIOD else LONG_WINDOW
+    """Minimum exact span required, independent of the rolling buffer size."""
+    if period <= _SHORT_MAX_PERIOD:
+        return WINDOW
+    return max(LONG_WINDOW, _MIN_REPEATS * period)
 
 
 def _period(window: str, max_period: int) -> int | None:
@@ -38,6 +42,8 @@ class RepetitionDetector:
         self._capacity = LONG_WINDOW if long_cycles else WINDOW
         self._window = ""
         self._pending = ""
+        self._long_period: int | None = None
+        self._verified = 0
         self._offset = 0
         self._done = False
 
@@ -67,13 +73,33 @@ class RepetitionDetector:
         return self._check() if self._pending else None
 
     def _check(self) -> RepetitionMatch | None:
-        self._offset += len(self._pending)
-        self._window = (self._window + self._pending)[-self._capacity :]
+        added = len(self._pending)
+        self._offset += added
+        buffer = self._window + self._pending
+        self._window = buffer[-self._capacity :]
         self._pending = ""
         if len(self._window) < WINDOW:
             return None
         if period := _period(self._window[-WINDOW:], _SHORT_MAX_PERIOD):
             return RepetitionMatch(period, self._offset)
-        if len(self._window) == LONG_WINDOW and (period := _period(self._window, _LONG_MAX_PERIOD)):
+        if len(self._window) < LONG_WINDOW:
+            return None
+
+        period = _period(self._window, _LONG_MAX_PERIOD)
+        if period is None:
+            self._long_period = None
+            return None
+        if period == self._long_period:
+            # Consecutive windows overlap by more than a full cycle, so
+            # the same period proves continuity without retaining the run.
+            self._verified += added
+        else:
+            # Recover the exact onset within the stride about to be dropped.
+            start = len(buffer) - LONG_WINDOW
+            while start and buffer[start - 1] == buffer[start - 1 + period]:
+                start -= 1
+            self._verified = len(buffer) - start
+            self._long_period = period
+        if self._verified >= window_for_period(period):
             return RepetitionMatch(period, self._offset)
         return None

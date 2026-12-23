@@ -352,9 +352,10 @@ jq 'select(.type == "step") | .step |
    match: $g}' run.atif.jsonl
 ```
 
-- `period` is the length of the repeating pattern, `window` the length
-  checked and `stride` the spacing between checks. `offset` is the exclusive
-  end of the match within one continuous reasoning run for `choice`.
+- `period` is the length of the repeating pattern, `window` the minimum
+  exact span required for that period and `stride` the spacing between
+  checks. `offset` is the exclusive end of the match within one continuous
+  reasoning run for `choice`.
   `received` includes the rest of the triggering frame. All lengths are
   Unicode code points, not tokens.
 - `output_complete: true` means the full response was received before it

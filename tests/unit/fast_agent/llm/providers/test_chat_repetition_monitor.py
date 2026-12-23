@@ -6,7 +6,7 @@ import pytest
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 
 from fast_agent.llm.provider.openai.chat_repetition import ChatRepetitionMonitor
-from fast_agent.llm.repetition import RepetitionDetected
+from fast_agent.llm.repetition import RepetitionDetected, RepetitionGuard
 
 
 def _delta(**payload: Any) -> dict[str, Any]:
@@ -45,6 +45,22 @@ def test_long_cycles_only_apply_to_contiguous_reasoning() -> None:
     with pytest.raises(RepetitionDetected) as caught:
         monitor.observe(_delta(reasoning_content=half))
     assert (caught.value.period, caught.value.offset) == (256, 32768)
+
+
+def test_long_cycle_metadata_reports_required_span_not_buffer_capacity() -> None:
+    monitor = ChatRepetitionMonitor(structured=False)
+    pattern = "!" + "a" * 2047
+    monitor.observe(_delta(reasoning=pattern * 23))
+    with pytest.raises(RepetitionDetected) as caught:
+        monitor.observe(_delta(reasoning=pattern + "tail"))
+    guard = RepetitionGuard(max_replacements=3, structured=False)
+    meta = guard.metadata("request", 1, failure=caught.value)
+    assert (meta["period"], meta["window"], meta["offset"], meta["received"]) == (
+        2048,
+        49152,
+        49152,
+        49156,
+    )
 
 
 def test_repeated_single_character_deltas_are_not_snapshots() -> None:
