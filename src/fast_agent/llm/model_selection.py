@@ -393,6 +393,7 @@ class ModelSelectionCatalog:
         Provider.FAST_AGENT: (
             _builtin_entry("passthrough"),
             _builtin_entry("playback"),
+            _builtin_entry("playback-strict"),
         ),
     }
 
