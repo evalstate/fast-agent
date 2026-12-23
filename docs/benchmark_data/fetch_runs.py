@@ -190,14 +190,16 @@ def decide_flags(run: Json, out: Json, full: Json, selected: list[Json], review_
     ``review.clear_when_only`` maps publish-side rule ids to a reason: a flagged pass
     whose only unexcused high/critical findings are among them is cleared with that
     reason (``auto``). Any other flagged pass must be listed in ``disqualified`` or
-    ``cleared``; a missing decision stops the build.
+    ``cleared``, or explicitly held in ``pending``; a missing decision stops the build.
     """
     auto = review_cfg.get("clear_when_only") or {}
     review = out.get("review")
     decided = set()
     if review:
-        decided = {d["trial"] for d in review["disqualified"]} | {
-            c["trial"] for c in review["cleared"]
+        decided = {
+            item["trial"]
+            for group in ("disqualified", "cleared", "pending")
+            for item in review.get(group, [])
         }
     by_key = {t.get("scan_key", t["id"]): t for t in selected}
     undecided = []
@@ -1038,22 +1040,20 @@ def build_run(
         review_dq.append(
             {"trial": dq["trial"], "task": task, "reason": dq["reason"], "cell_index": idx}
         )
-    # Flagged passes the review kept: recorded with a reason, so every flag has a decision.
-    review_cleared: list[Json] = []
-    for item in review_cfg.get("cleared", []):
-        hits = [
-            t
-            for trials in ordered.values()
-            for t in trials
-            if item["trial"] in (t["id"], t.get("trial_name"))
-        ]
-        if len(hits) != 1 or not rewarded(hits[0]):
-            raise SystemExit(f"{run['id']}: cleared trial {item['trial']} is not one reported pass")
-        if item["trial"] in {d["trial"] for d in review_dq}:
-            raise SystemExit(f"{run['id']}: {item['trial']} is both disqualified and cleared")
-        review_cleared.append(
-            {"trial": item["trial"], "task": task_of(hits[0]), "reason": item["reason"]}
-        )
+    # A hold preserves the reported result but does not count as clearance.
+    review_kept: dict[str, list[Json]] = {"cleared": [], "pending": []}
+    decided = {d["trial"] for d in review_dq}
+    for kind, entries in review_kept.items():
+        for item in review_cfg.get(kind, []):
+            name = item["trial"]
+            hits = [t for t in selected if name in (t["id"], t.get("trial_name"))]
+            if len(hits) != 1 or not rewarded(hits[0]):
+                raise SystemExit(f"{run['id']}: {kind} trial {name} is not one reported pass")
+            trial = hits[0]
+            if {trial["id"], trial.get("trial_name")} & decided:
+                raise SystemExit(f"{run['id']}: duplicate review decision for {name}")
+            decided.add(trial["id"])
+            entries.append({"trial": name, "task": task_of(trial), "reason": item["reason"]})
 
     passes = sum(c.count("1") for c in cells.values())
     slots = len(tasks) * per_task
@@ -1233,8 +1233,10 @@ def build_run(
             "recorded_passes": recorded_passes,
             "recorded_score": round(100 * recorded_passes / slots, 2),
             "disqualified": review_dq,
-            "cleared": review_cleared,
+            "cleared": review_kept["cleared"],
         }
+        if review_kept["pending"]:
+            out["review"]["pending"] = review_kept["pending"]
         if expanded := review_cfg.get("expanded_trials"):
             out["review"]["expanded_trials"] = expanded
 
@@ -1496,7 +1498,7 @@ def main() -> None:
     parser.add_argument(
         "--moments",
         action="store_true",
-        help="with --scan, also write moments/<run>.json: masked excerpts behind flagged passes "
+        help="with --scan, also write moments/<run>.json: masked excerpts behind flagged attempts "
         "and review decisions (atif-scan --highlights, then moments.py)",
     )
     args = parser.parse_args()

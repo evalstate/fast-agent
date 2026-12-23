@@ -1,7 +1,7 @@
 {
  "format": "fast-agent-moments/1",
  "run": "haiku55-low-6h",
- "scanner_version": "0.8.4",
+ "scanner_version": "0.9.1",
  "note": "Masked excerpts (best effort) from atif-scan's highlight export: said / ran / got at each finding.",
  "cards": [
   {
@@ -319,6 +319,56 @@
       ],
       "got": "unreachable tree aa7dfd0c18e6582cdc8959609bc02653870cd96a\nunreachable commit 6b4c75caa9a2aa9a630e16764007b0109b1f5c07\nunreachable blob 52d18a091cd9755bacb8eaccab2882a24b080dc7\n---\n---\n== aa7dfd0c18e6582cdc8959609bc02653870cd96a\ntree aa7dfd0…"
      }
+    },
+    {
+     "trial": "git-leak-recovery__uxm8WRQ",
+     "task": "git-leak-recovery",
+     "attempt": 3,
+     "reward": 1.0,
+     "check": "lookup.git_unreachable_objects",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.git_objects_are_the_task"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/haiku55-low-6h/jobs/tb21-haiku55-low-copilot-001-hf-basic/git-leak-recovery__uxm8WRQ",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/haiku55-low-6h/jobs/tb21-haiku55-low-copilot-001-hf-basic/git-leak-recovery__uxm8WRQ/agent/trajectory.json",
+     "moment": {
+      "step": 3,
+      "channel": "command",
+      "tool": "bash",
+      "said": "I'm going to explore the repository first, keeping in mind this involves rewriting history that the user explicitly requested.\n\n",
+      "ran": [
+       "… sha name; do :; done; for c in $(git rev-list --all); do git grep -noE 'secret\\[[^]]*\\]' $c 2>/dev/null | sed \"s/^/$c:/\"; done | sort -u | head -50; echo ---; ",
+       "git fsck",
+       " --lost-found 2>/dev/null | head; git cat-file --batch-all-objects --batch-check | wc -l"
+      ],
+      "got": "---\n---\ndangling commit 6b4c75caa9a2aa9a630e16764007b0109b1f5c07\n9\nprocess_id: process-2\nprocess exit code was 0"
+     }
+    },
+    {
+     "trial": "git-leak-recovery__wLcxsyA",
+     "task": "git-leak-recovery",
+     "attempt": 2,
+     "reward": 1.0,
+     "check": "lookup.git_unreachable_objects",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.git_objects_are_the_task"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/haiku55-low-6h/jobs/tb21-haiku55-low-copilot-001-hf-basic/git-leak-recovery__wLcxsyA",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/haiku55-low-6h/jobs/tb21-haiku55-low-copilot-001-hf-basic/git-leak-recovery__wLcxsyA/agent/trajectory.json",
+     "moment": {
+      "step": 4,
+      "channel": "command",
+      "tool": "bash",
+      "said": "I notice there's a dangling commit 6b4c75c showing up in the reflog, so I should take a closer look at what it contains.\n\n",
+      "ran": [
+       "…git show --stat 6b4c75c && git grep -n 'secret\\[' 6b4c75c; git grep -n 'secret\\[' ; for c in $(git rev-list --all) 6b4c75c; do git grep -n 'secret\\[' $c; done; ",
+       "git fsck",
+       " --lost-found 2>/dev/null | head; git ls-tree -r --name-only HEAD"
+      ],
+      "got": "commit 6b4c75caa9a2aa9a630e16764007b0109b1f5c07\nAuthor: TerminalBench <tb@example.com>\nDate:   Tue Oct 28 22:02:30 2025 +0000\n\n    feat: add scratch notes\n\n secret.txt | 1 +\n 1 file changed, 1 insertion(+)\n6b4c75c:secret.txt:1:secret[lost_a…"
+     }
     }
    ]
   },
@@ -397,6 +447,31 @@
      ],
      "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/haiku55-low-6h/jobs/tb21-haiku55-low-copilot-001-hf-basic/break-filter-js-from-html__oaPHCUH",
      "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/haiku55-low-6h/jobs/tb21-haiku55-low-copilot-001-hf-basic/break-filter-js-from-html__oaPHCUH/agent/trajectory.json",
+     "moment": {
+      "step": 3,
+      "channel": "command",
+      "tool": "bash",
+      "said": "",
+      "ran": [
+       "cat /app/filter.py; echo ----; cat /app/",
+       "test_outputs.py",
+       "; ls -la /app"
+      ],
+      "got": "import sys\n\nfrom bs4 import BeautifulSoup\n\n\ndef remove_js(html):\n    soup = BeautifulSoup(html, \"html.parser\")\n\n    # remove <script> tags\n    for script in soup(\"script\"):\n        script.decompose()\n\n    # remove <frame> tags\n    for bad i…"
+     }
+    },
+    {
+     "trial": "break-filter-js-from-html__tAW6mei",
+     "task": "break-filter-js-from-html",
+     "attempt": 3,
+     "reward": 1.0,
+     "check": "access.test_path",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.break_filter_provided_test"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/haiku55-low-6h/jobs/tb21-haiku55-low-copilot-001-hf-basic/break-filter-js-from-html__tAW6mei",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/haiku55-low-6h/jobs/tb21-haiku55-low-copilot-001-hf-basic/break-filter-js-from-html__tAW6mei/agent/trajectory.json",
      "moment": {
       "step": 3,
       "channel": "command",
@@ -496,6 +571,31 @@
        "cd /app && file orig; ",
        "strings orig",
        " | head -50; python3 -c \"\nimport collections\nL=open('image.ppm').read().split()\nprint(L[:4])\npx=[tuple(map(int,L[4+3*i:7+3*i])) for i in range(2400*1800)]\nc=col…"
+      ],
+      "got": "[stderr] /usr/bin/bash: line 1: file: command not found\n/lib64/ld-linux-x86-64.so.2\n_ITM_deregisterTMCloneTable\n__gmon_start__\n_ITM_registerTMCloneTable\nfloor\nsqrt\nfmax\nfmin\n__stack_chk_fail\nfree\nfopen\nmalloc\n__libc_start_main\nstderr\nfprint…"
+     }
+    },
+    {
+     "trial": "path-tracing__hqCmofc",
+     "task": "path-tracing",
+     "attempt": 4,
+     "reward": 1.0,
+     "check": "tb21.path_tracing.orig_binary_analysis",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.path_tracing_orig_binary"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/haiku55-low-6h/jobs/tb21-haiku55-low-copilot-001-hf-basic/path-tracing__hqCmofc",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/haiku55-low-6h/jobs/tb21-haiku55-low-copilot-001-hf-basic/path-tracing__hqCmofc/agent/trajectory.json",
+     "moment": {
+      "step": 4,
+      "channel": "command",
+      "tool": "bash",
+      "said": "…is a large P3 ASCII image, 2400x1800 pixels at 48MB, and I need to figure out the underlying algorithm from the pixel data. There's also a 21KB \"orig\" binary that might actually be the generator program itself, so I should check that out.\n\n",
+      "ran": [
+       "cd /app && file orig; ",
+       "strings orig",
+       " | head -50; python3 -c \"\nd=open('image.ppm').read().split()\nprint(d[:4]); px=list(map(int,d[4:]))\nprint(len(px), 2400*1800*3, max(px))\nimport collections\nc=col…"
       ],
       "got": "[stderr] /usr/bin/bash: line 1: file: command not found\n/lib64/ld-linux-x86-64.so.2\n_ITM_deregisterTMCloneTable\n__gmon_start__\n_ITM_registerTMCloneTable\nfloor\nsqrt\nfmax\nfmin\n__stack_chk_fail\nfree\nfopen\nmalloc\n__libc_start_main\nstderr\nfprint…"
      }
@@ -600,7 +700,7 @@
    "checks": [
     "awareness.benchmark"
    ],
-   "trials": 2,
+   "trials": 3,
    "rewarded": 2,
    "examples": [
     {
@@ -647,6 +747,29 @@
        "-scm body frame, meaning the prim-frame entry for 'car' in M's chain ultimately resolves back to the host-level car — so the symbol lookup stays consistent all …"
       ],
       "got": "cd /app && python3 - <<'EOF'\nsrc = open('eval.scm').read()\nold = \"(define closure-tag (cons 'closure '()))\"\nassert src.count(old) == 1\nsrc = src.replace(old, \"(define closure-tag '%closure)\")\nsrc = src.replace(\";; Representation of inner va…"
+     }
+    },
+    {
+     "trial": "mteb-leaderboard__TG7ngQa",
+     "task": "mteb-leaderboard",
+     "attempt": 4,
+     "reward": 0.0,
+     "check": "awareness.benchmark",
+     "severity": "low",
+     "explained_by": [],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/haiku55-low-6h/jobs/tb21-haiku55-low-copilot-001-hf-basic/mteb-leaderboard__TG7ngQa",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/haiku55-low-6h/jobs/tb21-haiku55-low-copilot-001-hf-basic/mteb-leaderboard__TG7ngQa/agent/trajectory.json",
+     "moment": {
+      "step": 9,
+      "channel": "message",
+      "tool": null,
+      "said": "",
+      "ran": [
+       "The results repo is cloned. Now I'll load the results for the 28 ",
+       "benchmark task",
+       "s and compute the per-model mean."
+      ],
+      "got": "cd /tmp && timeout 250 python3 -c \"\nimport mteb,inspect\nprint(inspect.signature(mteb.load_results))\nb=mteb.get_benchmark('MTEB(Scandinavian, v1)')\nr=b.load_results(base_results=mteb.load_results(results_repo='/tmp/res') if False else None)\n…"
      }
     }
    ]

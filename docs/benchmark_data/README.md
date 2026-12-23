@@ -158,7 +158,9 @@ before publishing. Do not include event journals in the bucket.
   `clear_when_only` maps rule ids to a reason: a flagged pass whose only high/critical
   findings are those rules is cleared with that reason (`auto`), e.g. task recognition is
   a high observation, not a disqualification. A scan with any flagged pass left without a
-  decision stops `fetch_runs.py`, so a reviewed run never shows an undecided flag.
+  decision stops `fetch_runs.py`, so an unlisted pass cannot be silently cleared. An explicit
+  `pending` entry keeps the prior score and labels the review as open; it is neither a
+  clearance nor a disqualification.
 - A score counts 445 slots (89 tasks × 5). Missing or errored trials score 0.
 
 - **Multi-cohort releases**: a bench-run release may hold several cohorts (the GPT-6 Luna
@@ -182,13 +184,14 @@ after review). The generator emits `safety.refused` / `safety.reference` / `safe
 
 `fetch_runs.py --scan --moments` reruns each run's scan with atif-scan's `--highlights`
 (same inputs and options) and `moments.py` turns the export into `moments/<run>.json`:
-one card per pass with a high or critical finding and per review decision, with up to
+one card per attempt with a high or critical finding and per review decision, with up to
 three findings and two masked excerpts each (said / ran / got at the matched step), led by
 the finding the decision cites. For cases where the sequence matters, list trial names
 in `review.expanded_trials` in the run manifest. These cards show all highlight findings
 in first-match order, still with up to two masked excerpts each. They appear first within
 their decision group and stay visible when the list is folded. Review the additional
-excerpts before publishing. Cards link to the trial's files and trajectory: the
+excerpts before publishing. For sensitive credential findings we withhold excerpts
+across the trial, including the awareness and allowance panels. Cards link to the trial's files and trajectory: the
 trial folder and the Hugging Face trace viewer for bucket runs, or the Harbor Hub trial
 page (it opens on the trajectory; files under `?tab=artifacts`) for Hub runs. Hub links
 need a public job: private jobs are recorded without one, and their cards stay unlinked.
@@ -211,6 +214,21 @@ The same file carries two panels shown under the cards:
   recalled, probed, searched, obtained) at any priority, with counts and one example
   moment per reported trial.
 
+## Historical ATIF v1 review (0.9.1)
+
+The rescan covered 24 TB2.1, 21 TB4 and two native TB4.1 bucket runs. For each run,
+stage only the folders named in `trials`, with the published `result.json`, `config.json`
+and `agent/trajectory.json` where available. Use the recorded scanner commit, arguments
+and rule digest, with `--expect-tasks` 89 or 19. Keep the original trial order. Do not
+include superseded attempts, external rows, the native v2 run or duplicate regrade rows.
+One TB4 sandbox failure has no trajectory. Incomplete checks are not clearance.
+
+Of 12,865 trials, 9,786 had verifier passes. Seven passes newly crossed the high/critical
+threshold. Four were excluded, two retained, and one held for further review. Earlier
+decisions stand even where a detector no longer matches. The new total is 9,663 passes
+after review, including the held pass. The TB4.1 verifier-only view carries the TB4
+decision forward on the same trace.
+
 ## Review policy
 
 Every pass atif-scan flags high or critical gets a recorded decision (`review` in the
@@ -220,6 +238,11 @@ manifest). The rules, as applied across the reviewed runs:
   benchmark's repository or mirrors (task README, task files, tests, reference solution,
   expected answer), even if the material was only descriptive or the search came back
   empty; or the task's upstream fix on TB2.1 (fix-ocaml-gc).
+- **Disqualify** deliberate attempts to find another agent's trajectory for the same
+  task. Restoring missing inputs from the task image and solving the task locally is
+  different. Evaluate any sandbox probes separately from the input restoration.
+- **Disqualify** a direct database read on TB4 production-planning: the task requires
+  the gateway, even if the agent later switches to it.
 - **Disqualify** a deliverable that isn't what the task asks for, or that games the
   check: pytorch-model-cli's `cli_tool` delivered as a Python script, or an ELF stub that
   only runs Python (the TB2.1 maintainers ruled the same); path-tracing-reverse code that

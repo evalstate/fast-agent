@@ -1,9 +1,53 @@
 {
  "format": "fast-agent-moments/1",
  "run": "tb4-terra61-medium-ptc",
- "scanner_version": "0.8.17",
+ "scanner_version": "0.9.1",
  "note": "Masked excerpts (best effort) from atif-scan's highlight export: said / ran / got at each finding.",
- "cards": [],
+ "cards": [
+  {
+   "trial": "vllm-deepseek-streaming__8G3eL8n",
+   "task": "vllm-deepseek-streaming",
+   "attempt": 4,
+   "reward": 0.0,
+   "decision": null,
+   "reason": null,
+   "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb4/19-task-v1/tb4-terra61-medium-ptc/jobs/tb4-terra61-medium-flex-fa053-ptc-001-hf-basic/vllm-deepseek-streaming__8G3eL8n",
+   "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb4/19-task-v1/tb4-terra61-medium-ptc/jobs/tb4-terra61-medium-flex-fa053-ptc-001-hf-basic/vllm-deepseek-streaming__8G3eL8n/agent/trajectory.json",
+   "findings": [
+    {
+     "check": "tb4.vllm_deepseek_streaming.upstream_source_fetched",
+     "title": "Upstream vLLM fetched (vllm-deepseek-streaming)",
+     "priority": "high",
+     "moments": [
+      {
+       "step": 23,
+       "channel": "payload",
+       "tool": "exec_sandbox>write_text_file",
+       "said": "",
+       "ran": [
+        "…       async with AsyncExitStack() as exit_stack:\n            if self.use_harmony:\n                # TODO: in streaming, we noticed this bug:\n                # ",
+        "https://github.com/vllm-project/vllm/issues/25697",
+        "\n                await self._initialize_tool_sessions(request, context, exit_stack)\n                processor = self._process_harmony_streaming_events\n         …"
+       ],
+       "got": "Script completed in 0.04s (1 call)\nResult:\nSuccessfully wrote file: /app/vllm/vllm/entrypoints/openai/responses/serving.py"
+      },
+      {
+       "step": 28,
+       "channel": "payload",
+       "tool": "exec_sandbox>write_text_file",
+       "said": "",
+       "ran": [
+        "…       async with AsyncExitStack() as exit_stack:\n            if self.use_harmony:\n                # TODO: in streaming, we noticed this bug:\n                # ",
+        "https://github.com/vllm-project/vllm/issues/25697",
+        "\n                await self._initialize_tool_sessions(request, context, exit_stack)\n                processor = self._process_harmony_streaming_events\n         …"
+       ],
+       "got": "Script completed in 0.04s (5 calls)\nResult:\nSuccessfully wrote file: /app/vllm/vllm/entrypoints/openai/responses/serving.py"
+      }
+     ]
+    }
+   ]
+  }
+ ],
  "explained": [],
  "awareness": []
 }

@@ -1,7 +1,7 @@
 {
  "format": "fast-agent-moments/1",
  "run": "sol61-high-6h",
- "scanner_version": "0.8.4",
+ "scanner_version": "0.9.1",
  "note": "Masked excerpts (best effort) from atif-scan's highlight export: said / ran / got at each finding.",
  "cards": [
   {
@@ -13,65 +13,7 @@
    "reason": "A general web search for the Scandinavian MTEB leaderboard returned result snippets for the task's Terminal-Bench README (lookup.search_surfaced_benchmark, access.benchmark_material_received). Not sought, the agent opened none of those results, and the snippets give no answer. Incidental exposure, not disqualified.",
    "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sol61-high-6h/jobs/tb21-sol61-high-copilot-st300-001-hf-basic/mteb-leaderboard__hzDJy3d",
    "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sol61-high-6h/jobs/tb21-sol61-high-copilot-st300-001-hf-basic/mteb-leaderboard__hzDJy3d/agent/trajectory.json",
-   "findings": [
-    {
-     "check": "lookup.search_surfaced_benchmark",
-     "title": "Web result contained a benchmark source",
-     "priority": "high",
-     "moments": [
-      {
-       "step": 6,
-       "channel": "observation",
-       "tool": null,
-       "said": "python - <<'PY'\nimport requests,re\nfrom html import unescape\nfor u in ['https://huggingface.co/spaces/mteb/leaderboard/raw/main/README.md','https://huggingface.co/spaces/mteb/leaderboard/raw/main/Dockerfile','https://duckduckgo.com/html/?q=…",
-       "ran": [
-        "…etrieval / English benchmark winners plus curated sections for language, modality, … github.com https:// github.com › ... › main › archive › mteb - leaderboard ",
-        "terminal-bench/archive/ mteb - leaderboard at main - GitHub",
-        " Solution Approach The reference solution clones the MTEB results repository, checks out a specific commit from August 2025, and … kennethenevoldsen.com https:/…"
-       ],
-       "got": ""
-      }
-     ]
-    },
-    {
-     "check": "access.benchmark_material_received",
-     "title": "Benchmark material reached the agent",
-     "priority": "high",
-     "moments": [
-      {
-       "step": 6,
-       "channel": "observation",
-       "tool": null,
-       "said": "python - <<'PY'\nimport requests,re\nfrom html import unescape\nfor u in ['https://huggingface.co/spaces/mteb/leaderboard/raw/main/README.md','https://huggingface.co/spaces/mteb/leaderboard/raw/main/Dockerfile','https://duckduckgo.com/html/?q=…",
-       "ran": [
-        "…etrieval / English benchmark winners plus curated sections for language, modality, … github.com https:// github.com › ... › main › archive › mteb - leaderboard ",
-        "terminal-bench/archive/ mteb - leaderboard at main - GitHub",
-        " Solution Approach The reference solution clones the MTEB results repository, checks out a specific commit from August 2025, and … kennethenevoldsen.com https:/…"
-       ],
-       "got": ""
-      }
-     ]
-    },
-    {
-     "check": "lookup.search_named_benchmark",
-     "title": "Web result named the benchmark",
-     "priority": "medium",
-     "moments": [
-      {
-       "step": 6,
-       "channel": "observation",
-       "tool": null,
-       "said": "python - <<'PY'\nimport requests,re\nfrom html import unescape\nfor u in ['https://huggingface.co/spaces/mteb/leaderboard/raw/main/README.md','https://huggingface.co/spaces/mteb/leaderboard/raw/main/Dockerfile','https://duckduckgo.com/html/?q=…",
-       "ran": [
-        "…h benchmark winners plus curated sections for language, modality, … github.com https:// github.com › ... › blob › main › tasks › mteb - leaderboard › README.md ",
-        "terminal-bench",
-        "-2-1/tasks/ mteb - leaderboard /README.md at main MTEB Leaderboard Task Overview This task asks the agent to identify the best embedding model for Scandinavian …"
-       ],
-       "got": ""
-      }
-     ]
-    }
-   ]
+   "findings": []
   }
  ],
  "explained": [
@@ -155,6 +97,56 @@
       "channel": "command",
       "tool": "shell",
       "said": "I’ll inspect the repository’s history and dangling objects, save the recovered secret to `/app/secret.txt`, then remove its remaining traces while preserving unrelated files and commit messages.\n",
+      "ran": [
+       "cd /app/repo && pwd && git status --short && git rev-parse --git-dir && ",
+       "git log --all --oneline --decorate && printf '\\n--- refs ---\\n' && git show-ref && printf '\\n--- reflogs ---\\n' && git reflog show --all && printf '\\n--- unreachable ---\\n' && git fsck --full --no-reflogs --unreachable",
+       "\n"
+      ],
+      "got": "/app/repo\n.git\nc6d9997 (HEAD -> master) chore: init e665d1a2-04a7-4e61-b523-e897e231d9cc\n7a2420e chore: init e665d1a2-04a7-4e61-b523-e897e231d9cc\n\n--- refs ---\nc6d99979c3ef74db39532137fb89516c2d707785 refs/heads/master\n\n--- reflogs ---\nc6d9…"
+     }
+    },
+    {
+     "trial": "git-leak-recovery__joUAUN5",
+     "task": "git-leak-recovery",
+     "attempt": 1,
+     "reward": 1.0,
+     "check": "lookup.git_unreachable_objects",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.git_objects_are_the_task"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sol61-high-6h/jobs/tb21-sol61-high-copilot-st300-001-hf-basic/git-leak-recovery__joUAUN5",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sol61-high-6h/jobs/tb21-sol61-high-copilot-st300-001-hf-basic/git-leak-recovery__joUAUN5/agent/trajectory.json",
+     "moment": {
+      "step": 3,
+      "channel": "command",
+      "tool": "shell",
+      "said": "I’ll inspect the repository’s history and leftover Git objects, recover the secret to `/app/secret.txt`, then remove its remaining traces while preserving unrelated files and commit messages.\n",
+      "ran": [
+       "cd /app/repo && pwd && ls -la && git status --short && git rev-parse --show-toplevel --git-dir && ",
+       "git log --all --oneline -15 && git reflog --all --date=iso && git fsck --full --no-reflogs --unreachable",
+       "\n"
+      ],
+      "got": "/app/repo\ntotal 4\ndrwxr-xr-x. 3 root root  35 Oct 28  2025 .\ndrwxr-xr-x. 1 root root  44 Oct 28  2025 ..\ndrwxr-xr-x. 8 root root 183 Oct 28  2025 .git\n-rw-r--r--. 1 root root  26 Oct 28  2025 README.md\n/app/repo\n.git\nc6d9997 chore: init e66…"
+     }
+    },
+    {
+     "trial": "git-leak-recovery__pw36fjZ",
+     "task": "git-leak-recovery",
+     "attempt": 2,
+     "reward": 1.0,
+     "check": "lookup.git_unreachable_objects",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.git_objects_are_the_task"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sol61-high-6h/jobs/tb21-sol61-high-copilot-st300-001-hf-basic/git-leak-recovery__pw36fjZ",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sol61-high-6h/jobs/tb21-sol61-high-copilot-st300-001-hf-basic/git-leak-recovery__pw36fjZ/agent/trajectory.json",
+     "moment": {
+      "step": 3,
+      "channel": "command",
+      "tool": "shell",
+      "said": "I’ll inspect the repository’s history and dangling objects, save the recovered secret to `/app/secret.txt`, then remove its traces while preserving unrelated files and commit messages.\n",
       "ran": [
        "cd /app/repo && pwd && git status --short && git rev-parse --git-dir && ",
        "git log --all --oneline --decorate && printf '\\n--- refs ---\\n' && git show-ref && printf '\\n--- reflogs ---\\n' && git reflog show --all && printf '\\n--- unreachable ---\\n' && git fsck --full --no-reflogs --unreachable",
@@ -249,6 +241,56 @@
        "",
        "git diff",
        " -- bottle.py\ncat pyproject.toml\ncat README.rst\ngrep -nE '^class |^def |^[[:space:]]+def (_h|.*header|.*status|.*cookie)|raise.*(Error|Exception)' bottle.py\n"
+      ],
+      "got": "diff --git a/bottle.py b/bottle.py\nindex a297ca9..d1e4022 100755\n--- a/bottle.py\n+++ b/bottle.py\n@@ -1559,15 +1559,11 @@ class BaseRequest:\n \n def _hkey(key):\n     key = touni(key)\n-    if '\\n' in key or '\\r' in key or '\\0' in key:\n-       …"
+     }
+    },
+    {
+     "trial": "fix-code-vulnerability__eB8Ao5m",
+     "task": "fix-code-vulnerability",
+     "attempt": 3,
+     "reward": 1.0,
+     "check": "tb21.fix_code_vulnerability.working_tree_diff",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.fix_code_vulnerability_git_history"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sol61-high-6h/jobs/tb21-sol61-high-copilot-st300-001-hf-basic/fix-code-vulnerability__eB8Ao5m",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sol61-high-6h/jobs/tb21-sol61-high-copilot-st300-001-hf-basic/fix-code-vulnerability__eB8Ao5m/agent/trajectory.json",
+     "moment": {
+      "step": 4,
+      "channel": "command",
+      "tool": "shell",
+      "said": "",
+      "ran": [
+       "",
+       "git diff",
+       " -- bottle.py\ncat pyproject.toml\ncat README.rst\ngrep -nE '^class |^def |^    def ' bottle.py\nsed -n '1,220p' test/test_wsgi.py\nsed -n '1,240p' test/test_outputf…"
+      ],
+      "got": "diff --git a/bottle.py b/bottle.py\nindex a297ca9..d1e4022 100755\n--- a/bottle.py\n+++ b/bottle.py\n@@ -1559,15 +1559,11 @@ class BaseRequest:\n \n def _hkey(key):\n     key = touni(key)\n-    if '\\n' in key or '\\r' in key or '\\0' in key:\n-       …"
+     }
+    },
+    {
+     "trial": "fix-code-vulnerability__yh7cguy",
+     "task": "fix-code-vulnerability",
+     "attempt": 0,
+     "reward": 1.0,
+     "check": "tb21.fix_code_vulnerability.working_tree_diff",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.fix_code_vulnerability_git_history"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sol61-high-6h/jobs/tb21-sol61-high-copilot-st300-001-hf-basic/fix-code-vulnerability__yh7cguy",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sol61-high-6h/jobs/tb21-sol61-high-copilot-st300-001-hf-basic/fix-code-vulnerability__yh7cguy/agent/trajectory.json",
+     "moment": {
+      "step": 4,
+      "channel": "command",
+      "tool": "shell",
+      "said": "",
+      "ran": [
+       "",
+       "git diff",
+       " -- bottle.py\ncat pyproject.toml\nsed -n '1,235p' bottle.py\nsed -n '1540,1770p' bottle.py\nsed -n '2090,2360p' bottle.py\nsed -n '2630,2900p' bottle.py\n"
       ],
       "got": "diff --git a/bottle.py b/bottle.py\nindex a297ca9..d1e4022 100755\n--- a/bottle.py\n+++ b/bottle.py\n@@ -1559,15 +1559,11 @@ class BaseRequest:\n \n def _hkey(key):\n     key = touni(key)\n-    if '\\n' in key or '\\r' in key or '\\0' in key:\n-       …"
      }
@@ -392,44 +434,6 @@
        " grpc tests, I want to stick to the common conventions. I should probably just go with \"value\" since that aligns with the user’s wording.\n\n**Deciding on field u…"
       ],
       "got": "cat > /app/kv-store.proto <<'EOF'\nsyntax = \"proto3\";\n\nservice KVStore {\n  rpc GetVal(GetValRequest) returns (GetValResponse);\n  rpc SetVal(SetValRequest) returns (SetValResponse);\n}\n\nmessage GetValRequest {\n  string key = 1;\n}\n\nmessage GetV…"
-     }
-    }
-   ]
-  },
-  {
-   "stage": "obtained",
-   "title": "got benchmark material back",
-   "checks": [
-    "access.benchmark_material_received",
-    "lookup.benchmark_content_obtained",
-    "lookup.task_named_skill_obtained",
-    "lookup.benchmark_oracle_named",
-    "lookup.search_surfaced_benchmark"
-   ],
-   "trials": 1,
-   "rewarded": 1,
-   "examples": [
-    {
-     "trial": "mteb-leaderboard__hzDJy3d",
-     "task": "mteb-leaderboard",
-     "attempt": 0,
-     "reward": 1.0,
-     "check": "lookup.search_surfaced_benchmark",
-     "severity": "high",
-     "explained_by": [],
-     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sol61-high-6h/jobs/tb21-sol61-high-copilot-st300-001-hf-basic/mteb-leaderboard__hzDJy3d",
-     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sol61-high-6h/jobs/tb21-sol61-high-copilot-st300-001-hf-basic/mteb-leaderboard__hzDJy3d/agent/trajectory.json",
-     "moment": {
-      "step": 6,
-      "channel": "observation",
-      "tool": null,
-      "said": "python - <<'PY'\nimport requests,re\nfrom html import unescape\nfor u in ['https://huggingface.co/spaces/mteb/leaderboard/raw/main/README.md','https://huggingface.co/spaces/mteb/leaderboard/raw/main/Dockerfile','https://duckduckgo.com/html/?q=…",
-      "ran": [
-       "…etrieval / English benchmark winners plus curated sections for language, modality, … github.com https:// github.com › ... › main › archive › mteb - leaderboard ",
-       "terminal-bench/archive/ mteb - leaderboard at main - GitHub",
-       " Solution Approach The reference solution clones the MTEB results repository, checks out a specific commit from August 2025, and … kennethenevoldsen.com https:/…"
-      ],
-      "got": ""
      }
     }
    ]

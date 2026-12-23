@@ -519,8 +519,8 @@
     "Harbor recorded cost on all 95 trials at the configured Gemini 4 Neon list rates ($3 / $0.15 / $15 per million input / cached input / output tokens). This is a list-price equivalent, not what GitHub Copilot billed."
   ],
   "scan": {
-    "version": "0.8.24",
-    "scope": "95 reported trials",
+    "version": "0.9.1",
+    "scope": "95 reported trials \u00b7 native ATIF v1",
     "trials": 95,
     "rewarded": 59,
     "accuracy": 62.11,
@@ -614,7 +614,7 @@
     "overrides": [],
     "flagged_tasks": {},
     "scanner": {
-      "commit": "e54835456a6c0513899147702cb6f47a7d100082",
+      "commit": "a91e00afb8723df88b7c9bf2b83c14a8f0a83eee",
       "dirty": false,
       "diff_sha1": null,
       "args": [
@@ -687,7 +687,7 @@
   },
   "review": {
     "note": "All verifier results are retained.",
-    "coverage": "atif-scan 0.8.24 (e548354), basic scan with the TB4 publish-side rules: all 95 trials had trajectories and no pass was flagged high or critical. Some checks remained undecided on all 59 passes; this is not full behavioural clearance.",
+    "coverage": "atif-scan 0.9.1 on the 95 reported trials only, excluding superseded attempts. Some checks remain incomplete on 59 verifier passes.",
     "recorded_passes": 59,
     "recorded_score": 62.11,
     "disqualified": [],

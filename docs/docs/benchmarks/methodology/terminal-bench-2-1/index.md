@@ -72,3 +72,19 @@ To inspect your own runs, see [ATIF v2](../../../guides/atif.md#inspect-a-trajec
   example a server-side fallback).
 - Findings are review priorities, not verdicts. Each run page shows the score if every
   flagged pass were counted as a failure.
+
+### Historical review with atif-scan 0.9.1
+
+We rescanned the 445 scored attempts in each of 24 ATIF v1 runs. We did not rerun
+agents or change verifier results. We excluded two Grok 4.7 medium passes for seeking
+other trajectories for the same task and one GPT-6.1 Terra medium pass for deliberately
+searching for benchmark material. A deliberate lookup need not succeed to count.
+
+We retained the WAL recovery by Qwen4-35B-A3B high without PTC: the agent restored
+inputs and repaired the log itself. The corresponding PTC attempt is **pending review**
+for separate activity before the repair. It still counts but has not been cleared.
+Kimi K3.1 Pro's GPT-2 request failed before returning an answer. Its local C
+implementation passed.
+
+The run pages distinguish requests from successful access. They also show flagged
+failures, which do not change the score. Some excerpts are withheld for disclosure review.

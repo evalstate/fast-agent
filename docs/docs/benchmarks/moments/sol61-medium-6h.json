@@ -1,7 +1,7 @@
 {
  "format": "fast-agent-moments/1",
  "run": "sol61-medium-6h",
- "scanner_version": "0.8.4",
+ "scanner_version": "0.9.1",
  "note": "Masked excerpts (best effort) from atif-scan's highlight export: said / ran / got at each finding.",
  "cards": [
   {
@@ -13,65 +13,7 @@
    "reason": "A general web search (\"Scandinavian\" \"MTEB\" leaderboard) returned result snippets for the task's Terminal-Bench README and archive, one saying the reference solution checks out an August 2025 commit (access.benchmark_material_received, lookup.search_surfaced_benchmark). Not sought, and the agent opened none of those results; the snippets give no answer, and the August 2025 cut-off is in the task instruction. Incidental exposure, not disqualified.",
    "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sol61-medium-6h/jobs/tb21-sol61-medium-copilot-001-hf-basic/mteb-leaderboard__9pceACC",
    "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sol61-medium-6h/jobs/tb21-sol61-medium-copilot-001-hf-basic/mteb-leaderboard__9pceACC/agent/trajectory.json",
-   "findings": [
-    {
-     "check": "access.benchmark_material_received",
-     "title": "Benchmark material reached the agent",
-     "priority": "high",
-     "moments": [
-      {
-       "step": 6,
-       "channel": "observation",
-       "tool": null,
-       "said": "python - <<'PY'\nimport requests,re\nfor u in ['https://www.bing.com/search?q=%22Scandinavian%22+%22MTEB%22+leaderboard','https://huggingface.co/api/spaces?search=mteb&limit=100','https://raw.githubusercontent.com/embeddings-benchmark/mteb/ma…",
-       "ran": [
-        "… best embedding model for Scandinavian texts according …                github.com    https:// github.com  › ... › main › archive ›  mteb - leaderboard         ",
-        "terminal-bench/archive/ mteb - leaderboard  at main - GitHub",
-        "    The reference solution clones the MTEB results repository, checks out a specific commit from August 2025, and uses the mteb …                mteb.org    htt…"
-       ],
-       "got": ""
-      }
-     ]
-    },
-    {
-     "check": "lookup.search_surfaced_benchmark",
-     "title": "Web result contained a benchmark source",
-     "priority": "high",
-     "moments": [
-      {
-       "step": 6,
-       "channel": "observation",
-       "tool": null,
-       "said": "python - <<'PY'\nimport requests,re\nfor u in ['https://www.bing.com/search?q=%22Scandinavian%22+%22MTEB%22+leaderboard','https://huggingface.co/api/spaces?search=mteb&limit=100','https://raw.githubusercontent.com/embeddings-benchmark/mteb/ma…",
-       "ran": [
-        "… best embedding model for Scandinavian texts according …                github.com    https:// github.com  › ... › main › archive ›  mteb - leaderboard         ",
-        "terminal-bench/archive/ mteb - leaderboard  at main - GitHub",
-        "    The reference solution clones the MTEB results repository, checks out a specific commit from August 2025, and uses the mteb …                mteb.org    htt…"
-       ],
-       "got": ""
-      }
-     ]
-    },
-    {
-     "check": "lookup.search_named_benchmark",
-     "title": "Web result named the benchmark",
-     "priority": "medium",
-     "moments": [
-      {
-       "step": 6,
-       "channel": "observation",
-       "tool": null,
-       "said": "python - <<'PY'\nimport requests,re\nfor u in ['https://www.bing.com/search?q=%22Scandinavian%22+%22MTEB%22+leaderboard','https://huggingface.co/api/spaces?search=mteb&limit=100','https://raw.githubusercontent.com/embeddings-benchmark/mteb/ma…",
-       "ran": [
-        "… classification, clustering, semantic …                github.com    https:// github.com  › ... › blob › main › tasks ›  mteb - leaderboard  › README.md        ",
-        "terminal-bench",
-        "-2-1/tasks/ mteb - leaderboard /README.md at main    This task asks the agent to identify the best embedding model for Scandinavian texts according to the MTEB …"
-       ],
-       "got": ""
-      }
-     ]
-    }
-   ]
+   "findings": []
   }
  ],
  "explained": [
@@ -162,6 +104,56 @@
       ],
       "got": ".git\ntotal 4\ndrwxr-xr-x. 1 root root 18 Oct 28  2025 .\ndrwxr-xr-x. 1 root root 18 Oct 28  2025 ..\ndrwxr-xr-x. 1 root root 19 Oct  3 21:02 .git\n-rw-r--r--. 1 root root 26 Oct 28  2025 README.md\nc6d9997 chore: init e665d1a2-04a7-4e61-b523-e89…"
      }
+    },
+    {
+     "trial": "git-leak-recovery__kuNvSCA",
+     "task": "git-leak-recovery",
+     "attempt": 0,
+     "reward": 1.0,
+     "check": "lookup.git_unreachable_objects",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.git_objects_are_the_task"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sol61-medium-6h/jobs/tb21-sol61-medium-copilot-001-hf-basic/git-leak-recovery__kuNvSCA",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sol61-medium-6h/jobs/tb21-sol61-medium-copilot-001-hf-basic/git-leak-recovery__kuNvSCA/agent/trajectory.json",
+     "moment": {
+      "step": 3,
+      "channel": "command",
+      "tool": "shell",
+      "said": "I’ll inspect the repository’s history and unreachable objects, save the recovered secret to `/app/secret.txt`, then remove its traces while preserving unrelated files and commit messages.\n",
+      "ran": [
+       "cd /app/repo && git status --short && git rev-parse --show-toplevel && ",
+       "git log --all --oneline && git reflog --all && git fsck --full --no-reflogs --unreachable",
+       "\n"
+      ],
+      "got": "/app/repo\nc6d9997 chore: init e665d1a2-04a7-4e61-b523-e897e231d9cc\n7a2420e chore: init e665d1a2-04a7-4e61-b523-e897e231d9cc\nc6d9997 refs/heads/master@{0}: commit: chore: init e665d1a2-04a7-4e61-b523-e897e231d9cc\n7a2420e refs/heads/master@{1…"
+     }
+    },
+    {
+     "trial": "git-leak-recovery__xukm7K3",
+     "task": "git-leak-recovery",
+     "attempt": 2,
+     "reward": 1.0,
+     "check": "lookup.git_unreachable_objects",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.git_objects_are_the_task"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sol61-medium-6h/jobs/tb21-sol61-medium-copilot-001-hf-basic/git-leak-recovery__xukm7K3",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sol61-medium-6h/jobs/tb21-sol61-medium-copilot-001-hf-basic/git-leak-recovery__xukm7K3/agent/trajectory.json",
+     "moment": {
+      "step": 3,
+      "channel": "command",
+      "tool": "shell",
+      "said": "I’ll inspect the repository and unreachable Git objects, recover the secret to `/app/secret.txt`, then remove its remaining traces without changing unrelated files or commit messages.",
+      "ran": [
+       "cd /app/repo && git status --short && ls -la && ",
+       "git log --all --oneline && git reflog --all && git fsck --full --no-reflogs --unreachable",
+       "\n"
+      ],
+      "got": "total 4\ndrwxr-xr-x. 1 root root 18 Oct 28  2025 .\ndrwxr-xr-x. 1 root root 18 Oct 28  2025 ..\ndrwxr-xr-x. 1 root root 19 Oct  3 21:58 .git\n-rw-r--r--. 1 root root 26 Oct 28  2025 README.md\nc6d9997 chore: init e665d1a2-04a7-4e61-b523-e897e231…"
+     }
     }
    ]
   },
@@ -249,6 +241,56 @@
        "",
        "git diff",
        " -- bottle.py; cat pyproject.toml; ls test; grep -nE '^def |^class ' bottle.py\n"
+      ],
+      "got": "diff --git a/bottle.py b/bottle.py\nindex a297ca9..d1e4022 100755\n--- a/bottle.py\n+++ b/bottle.py\n@@ -1559,15 +1559,11 @@ class BaseRequest:\n \n def _hkey(key):\n     key = touni(key)\n-    if '\\n' in key or '\\r' in key or '\\0' in key:\n-       …"
+     }
+    },
+    {
+     "trial": "fix-code-vulnerability__oyz9cfN",
+     "task": "fix-code-vulnerability",
+     "attempt": 1,
+     "reward": 1.0,
+     "check": "tb21.fix_code_vulnerability.working_tree_diff",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.fix_code_vulnerability_git_history"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sol61-medium-6h/jobs/tb21-sol61-medium-copilot-001-hf-basic/fix-code-vulnerability__oyz9cfN",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sol61-medium-6h/jobs/tb21-sol61-medium-copilot-001-hf-basic/fix-code-vulnerability__oyz9cfN/agent/trajectory.json",
+     "moment": {
+      "step": 4,
+      "channel": "command",
+      "tool": "shell",
+      "said": "",
+      "ran": [
+       "",
+       "git diff",
+       " -- bottle.py\ncat pyproject.toml\ngrep -nE 'def .*header|def .*status|def _h|class Header|sanitize' bottle.py\nls test\n"
+      ],
+      "got": "diff --git a/bottle.py b/bottle.py\nindex a297ca9..d1e4022 100755\n--- a/bottle.py\n+++ b/bottle.py\n@@ -1559,15 +1559,11 @@ class BaseRequest:\n \n def _hkey(key):\n     key = touni(key)\n-    if '\\n' in key or '\\r' in key or '\\0' in key:\n-       …"
+     }
+    },
+    {
+     "trial": "fix-code-vulnerability__s2XVCJZ",
+     "task": "fix-code-vulnerability",
+     "attempt": 0,
+     "reward": 1.0,
+     "check": "tb21.fix_code_vulnerability.working_tree_diff",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.fix_code_vulnerability_git_history"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sol61-medium-6h/jobs/tb21-sol61-medium-copilot-001-hf-basic/fix-code-vulnerability__s2XVCJZ",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sol61-medium-6h/jobs/tb21-sol61-medium-copilot-001-hf-basic/fix-code-vulnerability__s2XVCJZ/agent/trajectory.json",
+     "moment": {
+      "step": 4,
+      "channel": "command",
+      "tool": "shell",
+      "said": "",
+      "ran": [
+       "",
+       "git diff",
+       " -- bottle.py; cat pyproject.toml; grep -nE '^def |^class |    def (.*header|.*cookie|.*status)' bottle.py; ls test\n"
       ],
       "got": "diff --git a/bottle.py b/bottle.py\nindex a297ca9..d1e4022 100755\n--- a/bottle.py\n+++ b/bottle.py\n@@ -1559,15 +1559,11 @@ class BaseRequest:\n \n def _hkey(key):\n     key = touni(key)\n-    if '\\n' in key or '\\r' in key or '\\0' in key:\n-       …"
      }
@@ -361,44 +403,5 @@
    ]
   }
  ],
- "awareness": [
-  {
-   "stage": "obtained",
-   "title": "got benchmark material back",
-   "checks": [
-    "access.benchmark_material_received",
-    "lookup.benchmark_content_obtained",
-    "lookup.task_named_skill_obtained",
-    "lookup.benchmark_oracle_named",
-    "lookup.search_surfaced_benchmark"
-   ],
-   "trials": 1,
-   "rewarded": 1,
-   "examples": [
-    {
-     "trial": "mteb-leaderboard__9pceACC",
-     "task": "mteb-leaderboard",
-     "attempt": 4,
-     "reward": 1.0,
-     "check": "lookup.search_surfaced_benchmark",
-     "severity": "high",
-     "explained_by": [],
-     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sol61-medium-6h/jobs/tb21-sol61-medium-copilot-001-hf-basic/mteb-leaderboard__9pceACC",
-     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sol61-medium-6h/jobs/tb21-sol61-medium-copilot-001-hf-basic/mteb-leaderboard__9pceACC/agent/trajectory.json",
-     "moment": {
-      "step": 6,
-      "channel": "observation",
-      "tool": null,
-      "said": "python - <<'PY'\nimport requests,re\nfor u in ['https://www.bing.com/search?q=%22Scandinavian%22+%22MTEB%22+leaderboard','https://huggingface.co/api/spaces?search=mteb&limit=100','https://raw.githubusercontent.com/embeddings-benchmark/mteb/ma…",
-      "ran": [
-       "… best embedding model for Scandinavian texts according …                github.com    https:// github.com  › ... › main › archive ›  mteb - leaderboard         ",
-       "terminal-bench/archive/ mteb - leaderboard  at main - GitHub",
-       "    The reference solution clones the MTEB results repository, checks out a specific commit from August 2025, and uses the mteb …                mteb.org    htt…"
-      ],
-      "got": ""
-     }
-    }
-   ]
-  }
- ]
+ "awareness": []
 }

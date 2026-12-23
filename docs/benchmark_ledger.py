@@ -386,8 +386,9 @@ def row(b: Bench, entry: Entry, dom: CostDomain, root: str, scanned: bool) -> st
     meta += f'<span class="fb-harness">{escape(harness_line(entry))}</span>{status_badge(entry)}'
     if level := (entry.get("scan") or {}).get("level"):
         meta += f'<span class="fb-scanlevel fb-scanlevel--{level["name"]}">atif-scan {escape(level["label"])}</span>'
-    if entry.get("review"):
-        meta += '<span class="fb-scanlevel fb-scanlevel--reviewed">reviewed</span>'
+    if review := entry.get("review"):
+        status = "review pending" if review.get("pending") else "reviewed"
+        meta += f'<span class="fb-scanlevel fb-scanlevel--reviewed">{status}</span>'
     if scanned and tier != "claim" and not entry.get("sample") and not entry.get("scan"):
         meta += '<span class="fb-noscan">not scanned</span>'
     strip = claim_strip(b, entry) if tier == "claim" else task_strip(b, entry)

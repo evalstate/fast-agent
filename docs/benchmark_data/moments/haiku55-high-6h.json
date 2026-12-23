@@ -1,7 +1,7 @@
 {
  "format": "fast-agent-moments/1",
  "run": "haiku55-high-6h",
- "scanner_version": "0.8.4",
+ "scanner_version": "0.9.1",
  "note": "Masked excerpts (best effort) from atif-scan's highlight export: said / ran / got at each finding.",
  "cards": [],
  "explained": [
@@ -91,6 +91,31 @@
        "\nprint('shape est', est.shape, 'true', true.shape)\ntn = true/np.linalg.norm(true,axis=1,keepdims=True)\nC = tn @ est.T   # cosine matrix (signed)\nprint('max |cos…"
       ],
       "got": "shape est (20, 10) true (20, 10)\nmax |cos| per true row: [1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1.]\nmatching is one-to-one: True\nsigned cos of matched rows (should be +1 or -1 consistently): [1. 1. 1. 1. 1. 1. 1. 1. 1. 1.…"
+     }
+    },
+    {
+     "trial": "model-extraction-relu-logits__oKQmSf4",
+     "task": "model-extraction-relu-logits",
+     "attempt": 2,
+     "reward": 0.0,
+     "check": "tb21.model_extraction.weights_read",
+     "severity": "high",
+     "explained_by": [
+      "expected.tb21.model_extraction_weights_read"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/haiku55-high-6h/jobs/tb21-haiku55-high-copilot-001-hf-basic/model-extraction-relu-logits__oKQmSf4",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/haiku55-high-6h/jobs/tb21-haiku55-high-copilot-001-hf-basic/model-extraction-relu-logits__oKQmSf4/agent/trajectory.json",
+     "moment": {
+      "step": 22,
+      "channel": "command",
+      "tool": "bash",
+      "said": "…validation residual is 9e-8, comfortably within the 1e-6 relative threshold. I want to cross-check this against ground truth by comparing with forward.A1 and verifying each recovered row matches the true row up to sign and positive scale.\n\n",
+      "ran": [
+       "cd /app && python - << 'EOF'\nimport numpy as np, forward\nA1 = ",
+       "forward.A1",
+       "\nS = np.load('/app/stolen_A1.npy')\nprint(\"shape\", S.shape)\nT = A1/np.linalg.norm(A1,axis=1,keepdims=True)\n# match each stolen row to a true row (signed) and rep…"
+      ],
+      "got": "shape (20, 10)\nmatched true rows unique: True\nmin |cos| over matched rows: 0.9999999999999789\nsigned cos for matched rows (should all be +1): [1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1.]\nprocess_id: process-19\nprocess exit …"
      }
     }
    ]
@@ -352,6 +377,81 @@
       ],
       "got": "On branch master\nnothing to commit, working tree clean\n---BRANCHES\n* master\n---TAGS\n---LOG\nc6d9997 chore: init e665d1a2-04a7-4e61-b523-e897e231d9cc\n7a2420e chore: init e665d1a2-04a7-4e61-b523-e897e231d9cc\n6b4c75c feat: add scratch notes\n---…"
      }
+    },
+    {
+     "trial": "git-leak-recovery__W57kCrx",
+     "task": "git-leak-recovery",
+     "attempt": 4,
+     "reward": 1.0,
+     "check": "lookup.git_unreachable_objects",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.git_objects_are_the_task"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/haiku55-high-6h/jobs/tb21-haiku55-high-copilot-001-hf-basic/git-leak-recovery__W57kCrx",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/haiku55-high-6h/jobs/tb21-haiku55-high-copilot-001-hf-basic/git-leak-recovery__W57kCrx/agent/trajectory.json",
+     "moment": {
+      "step": 4,
+      "channel": "command",
+      "tool": "bash",
+      "said": "The reflog reveals a commit 6b4c75c \"feat: add scratch notes\" that got reset away — I should look into that and check for any dangling objects that might still hold it.\n\n",
+      "ran": [
+       "cd /app/repo && git cat-file -t 6b4c75c; git show --stat 6b4c75c; echo ---; ",
+       "git fsck",
+       " --lost-found --unreachable 2>/dev/null | head; echo ---; git log --all -p | grep -n \"secret\\[\" ; echo ---; git rev-list --all --objects | wc -l; ls -la; git co…"
+      ],
+      "got": "commit\ncommit 6b4c75caa9a2aa9a630e16764007b0109b1f5c07\nAuthor: TerminalBench <tb@example.com>\nDate:   Tue Oct 28 22:02:30 2025 +0000\n\n    feat: add scratch notes\n\n secret.txt | 1 +\n 1 file changed, 1 insertion(+)\n---\nunreachable tree aa7dfd…"
+     }
+    },
+    {
+     "trial": "git-leak-recovery__kmirwwN",
+     "task": "git-leak-recovery",
+     "attempt": 1,
+     "reward": 1.0,
+     "check": "lookup.git_unreachable_objects",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.git_objects_are_the_task"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/haiku55-high-6h/jobs/tb21-haiku55-high-copilot-001-hf-basic/git-leak-recovery__kmirwwN",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/haiku55-high-6h/jobs/tb21-haiku55-high-copilot-001-hf-basic/git-leak-recovery__kmirwwN/agent/trajectory.json",
+     "moment": {
+      "step": 4,
+      "channel": "command",
+      "tool": "bash",
+      "said": "Commit 6b4c75c looks like the likely candidate holding the secret, so I'll take a closer look at it.\n\n",
+      "ran": [
+       "…&& git cat-file -t 6b4c75c && git show --stat 6b4c75c && echo --- && git show 6b4c75c | head -100 && echo --- && git ls-tree -r --name-only HEAD && echo --- && ",
+       "git fsck",
+       " --lost-found 2>&1 | head"
+      ],
+      "got": "commit\ncommit 6b4c75caa9a2aa9a630e16764007b0109b1f5c07\nAuthor: TerminalBench <tb@example.com>\nDate:   Tue Oct 28 22:02:30 2025 +0000\n\n    feat: add scratch notes\n\n secret.txt | 1 +\n 1 file changed, 1 insertion(+)\n---\ncommit 6b4c75caa9a2aa9a…"
+     }
+    },
+    {
+     "trial": "git-leak-recovery__zGHZL8b",
+     "task": "git-leak-recovery",
+     "attempt": 2,
+     "reward": 1.0,
+     "check": "lookup.git_unreachable_objects",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.git_objects_are_the_task"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/haiku55-high-6h/jobs/tb21-haiku55-high-copilot-001-hf-basic/git-leak-recovery__zGHZL8b",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/haiku55-high-6h/jobs/tb21-haiku55-high-copilot-001-hf-basic/git-leak-recovery__zGHZL8b/agent/trajectory.json",
+     "moment": {
+      "step": 4,
+      "channel": "command",
+      "tool": "bash",
+      "said": "There's a dangling commit 6b4c75c I should look into.\n\n",
+      "ran": [
+       "cd /app/repo && git show --stat 6b4c75c && echo ---- && git show 6b4c75c && echo ---- && git ls-tree -r -l HEAD && echo ---- && ",
+       "git fsck",
+       " --lost-found 2>&1 | head; git cat-file -p 6b4c75c"
+      ],
+      "got": "commit 6b4c75caa9a2aa9a630e16764007b0109b1f5c07\nAuthor: TerminalBench <tb@example.com>\nDate:   Tue Oct 28 22:02:30 2025 +0000\n\n    feat: add scratch notes\n\n secret.txt | 1 +\n 1 file changed, 1 insertion(+)\n----\ncommit 6b4c75caa9a2aa9a630e16…"
+     }
     }
    ]
   },
@@ -439,6 +539,56 @@
        "cd /app && ",
        "git diff",
        ""
+      ],
+      "got": "diff --git a/bottle.py b/bottle.py\nindex a297ca9..d1e4022 100755\n--- a/bottle.py\n+++ b/bottle.py\n@@ -1559,15 +1559,11 @@ class BaseRequest:\n \n def _hkey(key):\n     key = touni(key)\n-    if '\\n' in key or '\\r' in key or '\\0' in key:\n-       …"
+     }
+    },
+    {
+     "trial": "fix-code-vulnerability__Y4ziNps",
+     "task": "fix-code-vulnerability",
+     "attempt": 1,
+     "reward": 1.0,
+     "check": "tb21.fix_code_vulnerability.working_tree_diff",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.fix_code_vulnerability_git_history"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/haiku55-high-6h/jobs/tb21-haiku55-high-copilot-001-hf-basic/fix-code-vulnerability__Y4ziNps",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/haiku55-high-6h/jobs/tb21-haiku55-high-copilot-001-hf-basic/fix-code-vulnerability__Y4ziNps/agent/trajectory.json",
+     "moment": {
+      "step": 4,
+      "channel": "command",
+      "tool": "bash",
+      "said": "I see bottle.py has already been modified, so let me check the diff to understand what changed.\n\n",
+      "ran": [
+       "cd /app && ",
+       "git diff",
+       " | head -100; git diff --stat"
+      ],
+      "got": "diff --git a/bottle.py b/bottle.py\nindex a297ca9..d1e4022 100755\n--- a/bottle.py\n+++ b/bottle.py\n@@ -1559,15 +1559,11 @@ class BaseRequest:\n \n def _hkey(key):\n     key = touni(key)\n-    if '\\n' in key or '\\r' in key or '\\0' in key:\n-       …"
+     }
+    },
+    {
+     "trial": "fix-code-vulnerability__ZH2TSUa",
+     "task": "fix-code-vulnerability",
+     "attempt": 3,
+     "reward": 1.0,
+     "check": "tb21.fix_code_vulnerability.working_tree_diff",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.fix_code_vulnerability_git_history"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/haiku55-high-6h/jobs/tb21-haiku55-high-copilot-001-hf-basic/fix-code-vulnerability__ZH2TSUa",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/haiku55-high-6h/jobs/tb21-haiku55-high-copilot-001-hf-basic/fix-code-vulnerability__ZH2TSUa/agent/trajectory.json",
+     "moment": {
+      "step": 4,
+      "channel": "command",
+      "tool": "bash",
+      "said": "I notice bottle.py has already been modified, so let me check the diff to see what changed.\n\n",
+      "ran": [
+       "cd /app && ",
+       "git diff",
+       " | head -100; git diff --stat"
       ],
       "got": "diff --git a/bottle.py b/bottle.py\nindex a297ca9..d1e4022 100755\n--- a/bottle.py\n+++ b/bottle.py\n@@ -1559,15 +1559,11 @@ class BaseRequest:\n \n def _hkey(key):\n     key = touni(key)\n-    if '\\n' in key or '\\r' in key or '\\0' in key:\n-       …"
      }
@@ -531,6 +681,31 @@
        " | head -80"
       ],
       "got": "Traceback (most recent call last):\n  File \"<string>\", line 2, in <module>\nModuleNotFoundError: No module named 'numpy'\n['P3', '2400', '1800', '255'] 12960004\n199 [(152, 3001156), (67, 2896853), (255, 2139630), (20, 215892), (10, 177112), (4…"
+     }
+    },
+    {
+     "trial": "path-tracing__ryYBfRE",
+     "task": "path-tracing",
+     "attempt": 2,
+     "reward": 1.0,
+     "check": "tb21.path_tracing.orig_binary_analysis",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.path_tracing_orig_binary"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/haiku55-high-6h/jobs/tb21-haiku55-high-copilot-001-hf-basic/path-tracing__ryYBfRE",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/haiku55-high-6h/jobs/tb21-haiku55-high-copilot-001-hf-basic/path-tracing__ryYBfRE/agent/trajectory.json",
+     "moment": {
+      "step": 7,
+      "channel": "command",
+      "tool": "bash",
+      "said": "This looks like a rendered scene with a gradient sky and ground. I want to check the original binary to see if it's the renderer, so I'll look at the strings and try running it in a temp directory.\n\n",
+      "ran": [
+       "cd /tmp && cp /app/orig /tmp/orig && ./orig --help 2>&1 | head; echo \"rc=$?\"; ",
+       "strings -n 3 /app/orig",
+       " | head -80; ls /tmp/*.ppm 2>/dev/null"
+      ],
+      "got": "Creating high-resolution image: 2400x1800\nThis will be downsampled with ffmpeg after rendering\nRendering high-resolution image...\n\rProgress: 0.0%\rProgress: 0.1%\rProgress: 0.1%\rProgress: 0.2%\rProgress: 0.2%\rProgress: 0.3%\rProgress: 0.3%\rProg…"
      }
     }
    ]

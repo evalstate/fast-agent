@@ -138,3 +138,52 @@ def test_expanded_review_preserves_earlier_probes_beyond_card_limit() -> None:
     assert [f["check"] for f in detailed["findings"]] == ["probe", "request", "download", "restore"]
     assert not ordinary.get("expanded")
     assert {f["check"] for f in ordinary["findings"]} == {"request", "download", "restore"}
+
+
+def test_review_hold_is_not_clearance_or_a_blanket_waiver() -> None:
+    trial = {"id": "held", "reward": 1}
+    review = {"pending": [{"trial": "held", "reason": "Checking evidence"}], "cleared": []}
+    finding = {"id": "probe", "status": "match", "severity": "high"}
+    scan = {"inputs": [{"input_id": "held", "assessments": [finding]}]}
+    run = {"id": "run"}
+    fetch_runs.decide_flags(run, {"review": review}, scan, [trial], {})
+    assert not review["cleared"]
+    scan["inputs"].append({"input_id": "other", "assessments": [finding]})
+    with pytest.raises(SystemExit, match="without a review decision: other"):
+        fetch_runs.decide_flags(run, {"review": review}, scan, [trial, dict(trial, id="other")], {})
+
+
+def test_withhold_repeated_disclosure_and_show_failed_attempt() -> None:
+    run = {
+        "trials": {"task": [{"name": "held"}, {"name": "failed"}]},
+        "review": {"pending": [{"trial": "held", "reason": "Checking evidence"}]},
+    }
+    event = {
+        "trial": 0,
+        "severity": "high",
+        "step": 2,
+        "channel": "action",
+        "ran": ["", "sensitive example", ""],
+    }
+    highlights = {
+        "scanner_version": "test",
+        "groups": [
+            {
+                "id": "awareness",
+                "rows": [{"key": "noticed", "stage": "noticed", "trials": 1, "rewarded": 1}],
+            }
+        ],
+        "trials": [{"input_id": "held", "reward": 1}, {"input_id": "failed", "reward": 0}],
+        "moments": {
+            "check:side_channel.harness_secret_obtained": [event],
+            "noticed": [dict(event, step=3)],
+            "check:lookup": [dict(event, trial=1, ran=["", "ordinary example", ""])],
+        },
+    }
+    doc = moments.build("run", highlights, "org/bucket", run=run)
+    held, failed = doc["cards"]
+    assert held["decision"] == "pending" and held["reward"] == 1
+    assert failed["decision"] is None and failed["reward"] == 0
+    assert doc["awareness"][0]["examples"][0]["moment"]["step"] == 3
+    assert "sensitive example" not in json.dumps(doc)
+    assert "ordinary example" in json.dumps(doc)

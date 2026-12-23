@@ -196,6 +196,7 @@ def _review(raw: dict[str, Any]) -> dict[str, Any] | None:
         "reasons": tally(review["disqualified"]),
         "cleared": len(review.get("cleared", [])),
         "clearedReasons": tally(review.get("cleared", [])),
+        **({"pending": len(review["pending"])} if review.get("pending") else {}),
     }
 
 
@@ -451,7 +452,7 @@ def _rescore_run(
     old_review = raw.get("review") or {}
     decisions = {
         item["trial"]: (kind, item)
-        for kind in ("cleared", "disqualified")
+        for kind in ("cleared", "disqualified", "pending")
         for item in old_review.get(kind, [])
     }
     for item in index.get("decisions", []):
@@ -462,7 +463,7 @@ def _rescore_run(
         raise ValueError(f"{original}: rescore trial set does not match the source run")
     flagged = (base.get("scan") or {}).get("cells", "-" * len(ordered))
     old_safety = set((base.get("safety") or {}).get("refused", []))
-    kept: dict[str, list[dict[str, Any]]] = {"cleared": [], "disqualified": []}
+    kept: dict[str, list[dict[str, Any]]] = {"cleared": [], "disqualified": [], "pending": []}
     cells: list[str] = []
     safety = []
     for i, name in enumerate(ordered):

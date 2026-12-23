@@ -560,8 +560,8 @@
       out.push(b);
     }
     if (entry.review) {
-      var r = el("span", "fb-scanlevel fb-scanlevel--reviewed", "reviewed");
-      r.title = "Every flagged pass has a recorded decision: " + entry.review.disqualified + " disqualified" + (entry.review.cleared ? ", " + entry.review.cleared + " cleared" : "");
+      var r = el("span", "fb-scanlevel fb-scanlevel--reviewed", entry.review.pending ? "review pending" : "reviewed");
+      r.title = "Review: " + entry.review.disqualified + " disqualified" + (entry.review.cleared ? ", " + entry.review.cleared + " cleared" : "") + (entry.review.pending ? ", " + entry.review.pending + " pending" : "");
       out.push(r);
     }
     return out;
@@ -2011,7 +2011,7 @@
     review.appendChild(el("p", "", "rewarded trials with a high or critical finding"));
     if (run.review) {
       review.appendChild(
-        el("p", "fb-scan__decision", "Our review: " + run.review.disqualified + " disqualified" + (run.review.cleared ? ", " + run.review.cleared + " cleared" : "") + ".")
+        el("p", "fb-scan__decision", "Our review: " + run.review.disqualified + " disqualified" + (run.review.cleared ? ", " + run.review.cleared + " cleared" : "") + (run.review.pending ? ", " + run.review.pending + " pending" : "") + ".")
       );
     }
     if (s.review.scoreIfFlaggedFailed !== null) {
@@ -2170,7 +2170,7 @@
   function rate(v) {
     return "$" + (v >= 0.01 ? v.toFixed(2) : String(v));
   }
-  /* ── Moments: the evidence behind flagged passes and review decisions ───
+  /* ── Moments: the evidence behind flagged attempts and review decisions ───
      Loaded on demand from benchmarks/moments/<run>.json (docs/benchmark_data/moments.py,
      from atif-scan's masked highlight excerpts). Each card is one trial: our decision, then
      each finding as the moment it matched, with what came just before and after. */
@@ -2183,6 +2183,7 @@
     return CHANNEL[ch] || { main: "ran", before: "why", after: "result" };
   }
   var DECISION = {
+    pending: ["Review pending", "fb-dec--none"],
     disqualified: ["Disqualified", "fb-dec--dq"],
     cleared: ["Cleared on review", "fb-dec--ok"],
     "auto-cleared": ["Cleared by policy", "fb-dec--auto"],
@@ -2260,7 +2261,7 @@
     name.appendChild(el("strong", "", card.task));
     name.appendChild(el("span", "fb-mcard__sub", "attempt " + (card.attempt + 1) + " of " + m.attempts + " · " + ((card.reward || 0) > 0 ? "passed" : "failed") + " · " + card.trial));
     head.appendChild(name);
-    var dec = DECISION[card.decision] || ["Flagged, not reviewed", "fb-dec--none"];
+    var dec = DECISION[card.decision] || [card.reward ? "Flagged, not reviewed" : "Failed attempt", "fb-dec--none"];
     head.appendChild(el("span", "fb-dec " + dec[1], dec[0]));
     c.appendChild(head);
     // Policy clearances share one reason, given once above the cards; keep it on hover.
@@ -2494,14 +2495,14 @@
           sectionHead(
             "",
             "Review Details",
-            "Flagged passes and review decisions, shown at the step where atif-scan matched. Highlighted text is the match. Excerpts are shortened and masked for secrets; open the trajectory for the full step."
+            "Flagged attempts and review decisions. Failed attempts do not change the score. Highlighted text is the match. Excerpts are shortened and masked for secrets; open the trajectory for the full step."
           )
         );
         var counts = { all: doc.cards.length };
         doc.cards.forEach(function (cd) { var k = cd.decision || "flagged"; counts[k] = (counts[k] || 0) + 1; });
         var filt = el("div", "fb-seg fb-moments__filter");
         var list = el("div", "fb-moments__list");
-        [["all", "All"], ["disqualified", "Disqualified"], ["cleared", "Cleared"], ["auto-cleared", "Cleared by policy"], ["flagged", "Not reviewed"]].forEach(function (o, i) {
+        [["all", "All"], ["pending", "Pending"], ["disqualified", "Disqualified"], ["cleared", "Cleared"], ["auto-cleared", "Cleared by policy"], ["flagged", "Flagged only"]].forEach(function (o, i) {
           if (!counts[o[0]]) return;
           var b = el("button", "", o[1] + " · " + counts[o[0]]);
           b.type = "button";

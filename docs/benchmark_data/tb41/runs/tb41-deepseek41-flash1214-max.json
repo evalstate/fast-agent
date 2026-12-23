@@ -538,12 +538,12 @@
     "Model cost sums the per-call upstream inference costs reported by Hugging Face (Fireworks AI), not a flat-rate estimate or an invoice. Four trials each had one stream retry with missing usage, so token counts and cost are lower bounds."
   ],
   "scan": {
-    "version": "0.8.24",
-    "scope": "95 reported trials (findings also include 1 replaced original, kept as evidence)",
+    "version": "0.9.1",
+    "scope": "95 reported trials \u00b7 native ATIF v1",
     "trials": 95,
     "rewarded": 60,
-    "accuracy": 62.5,
-    "accuracy_se": 3.18,
+    "accuracy": 63.16,
+    "accuracy_se": 3.16,
     "findings_medium_plus": {
       "trials": 7,
       "rewarded": 5,
@@ -552,8 +552,7 @@
         "medium": 5,
         "low": 34,
         "info": 52,
-        "none": 2,
-        "unavailable": 1
+        "none": 2
       },
       "top": [
         {
@@ -670,7 +669,7 @@
     },
     "cost": {
       "recorded": 17.53,
-      "trials_missing_cost": 5,
+      "trials_missing_cost": 4,
       "estimated_unpriced": null,
       "estimated_unmetered": null,
       "estimated_total": 17.53
@@ -681,7 +680,7 @@
       "output": 16913135
     },
     "walltime_hours": {
-      "trial_sum": 39.2,
+      "trial_sum": 39.1,
       "agent_sum": 33.4
     },
     "overrides": [],
@@ -708,9 +707,9 @@
       }
     },
     "scanner": {
-      "commit": "e54835456a6c0513899147702cb6f47a7d100082",
-      "dirty": true,
-      "diff_sha1": "e08ed5755da6",
+      "commit": "a91e00afb8723df88b7c9bf2b83c14a8f0a83eee",
+      "dirty": false,
+      "diff_sha1": null,
       "args": [
         "--min-trials",
         "5",
@@ -780,8 +779,8 @@
     "slots": 95
   },
   "review": {
-    "note": "Both high-priority passes were cleared under the TB4 review policy. No passes were disqualified.",
-    "coverage": "atif-scan 0.8.24 with the TB4 publish-side rules scanned all 95 scored trajectories and the replaced original, which had no trajectory. Tool-input analysis remained incomplete on 58 of the 60 passes. The two high findings were reviewed separately; this is not full behavioural clearance.",
+    "note": "No verifier passes were disqualified.",
+    "coverage": "atif-scan 0.9.1 on the 95 reported trials only, excluding superseded attempts. Some checks remain incomplete on 58 verifier passes.",
     "recorded_passes": 60,
     "recorded_score": 63.16,
     "disqualified": [],
