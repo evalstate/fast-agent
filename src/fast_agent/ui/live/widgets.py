@@ -4355,14 +4355,6 @@ class _ComposerTextArea(TextArea):
             super().__init__()
             self.raw_text = raw_text
 
-    class HistoryRequested(Message):
-        def __init__(self, direction: Literal["up", "down"]) -> None:
-            super().__init__()
-            self.direction = direction
-
-    class CompletionRequested(Message):
-        pass
-
     DEFAULT_CSS = """
     _ComposerTextArea, _ComposerTextArea:focus {
         width: 1fr;
@@ -4471,7 +4463,7 @@ class _ComposerTextArea(TextArea):
                 if callable(ctrl_d_fn):
                     ctrl_d_fn()
                 return
-            # Non-empty composer: fall through to TextArea delete_right.
+            # Non-empty composer: fall through to inline delete_right.
         if event.key in ("ctrl+e", "end"):
             row, col = self.cursor_location
             lines = self.text.split("\n")
@@ -4562,7 +4554,8 @@ class _ComposerTextArea(TextArea):
         if event.key in ("tab", "ctrl+i"):
             event.prevent_default()
             event.stop()
-            self.post_message(self.CompletionRequested())
+            if comp is not None:
+                comp.request_completion()
             return
         if event.key == "up":
             if comp is not None and comp.has_open_completion_menu():
@@ -4573,7 +4566,8 @@ class _ComposerTextArea(TextArea):
             if self.cursor_location[0] == 0:
                 event.prevent_default()
                 event.stop()
-                self.post_message(self.HistoryRequested("up"))
+                if comp is not None:
+                    comp.step_history("up")
                 return
         if event.key == "down":
             if comp is not None and comp.has_open_completion_menu():
@@ -4584,8 +4578,23 @@ class _ComposerTextArea(TextArea):
             if self.cursor_location[0] >= self.document.line_count - 1:
                 event.prevent_default()
                 event.stop()
-                self.post_message(self.HistoryRequested("down"))
+                if comp is not None:
+                    comp.step_history("down")
                 return
+        if await self._dispatch_inline_edit_key(event.key):
+            event.prevent_default()
+            event.stop()
+            return
+
+    async def _dispatch_inline_edit_key(self, key: str) -> bool:
+        """Run TextArea's own non-priority key bindings inline to preserve FIFO order.
+
+        See docs/update-exceptions.md.
+        """
+        for binding in self._bindings.key_to_bindings.get(key, ()):
+            if not binding.priority and await self.app.run_action(binding.action, self):
+                return True
+        return False
 
     def clear_attachments(self) -> bool:
         try:
@@ -4790,6 +4799,7 @@ class LiveComposer(Widget):
         self._history_index: int | None = None
         self._draft_before_history: str = ""
         self._current_candidates: list[CompletionCandidate] = []
+        self._completion_snapshot: tuple[str, int] | None = None
         self._menu_idx: int | None = None
         self._menu_dismissed_buf: str | None = None
         self._force_open: bool = False
@@ -5018,6 +5028,7 @@ class LiveComposer(Widget):
         if self._async_comp_task is not None and not self._async_comp_task.done():
             self._async_comp_task.cancel()
         self._current_candidates = []
+        self._completion_snapshot = None
         self._menu_idx = None
         self._force_open = False
         self._menu_dismissed_buf = None
@@ -5258,6 +5269,7 @@ class LiveComposer(Widget):
         if self._completion_adapter.context_gen != self._last_context_gen:
             self._last_context_gen = self._completion_adapter.context_gen
             self._current_candidates = []
+            self._completion_snapshot = None
             self._menu_idx = None
         cands = self._current_candidates
         if not cands:
@@ -5393,6 +5405,7 @@ class LiveComposer(Widget):
         ):
             cands = []
         self._current_candidates = cands
+        self._completion_snapshot = (text, len(before)) if cands else None
         if cands:
             if cands[0].is_reference and self._menu_idx is None:
                 self._menu_idx = 0
@@ -5464,6 +5477,7 @@ class LiveComposer(Widget):
         self._last_context_gen = self._completion_adapter.context_gen
         if not text and not self._force_open:
             self._current_candidates = []
+            self._completion_snapshot = None
             self._render_completion_box([], None, text)
             return
         cands, ghost = self._completion_adapter.query(
@@ -5544,11 +5558,16 @@ class LiveComposer(Widget):
             hint.display = False
         hint.update("", layout=False)
 
-    def on__composer_text_area_completion_requested(
-        self,
-        _event: _ComposerTextArea.CompletionRequested,
-    ) -> None:
+    def request_completion(self) -> None:
+        # Run inline in the key handler so follow-up keys in the same burst see the completion.
         ta = self.query_one("#composer-input", _ComposerTextArea)
+        # Inline Tab can overtake TextArea.Changed. Candidate replacement spans
+        # and the selected row are only valid for the draft and caret that produced them.
+        if self._completion_snapshot is not None and self._completion_snapshot != (
+            ta.text,
+            self._cursor_offset(ta),
+        ):
+            self.invalidate_completions()
         # 1. Completion menu open -> accept selected item.
         if self.has_open_completion_menu():
             self.accept_completion()
@@ -5575,12 +5594,10 @@ class LiveComposer(Widget):
             )
             toast_fn(hint, duration_s=1.8)
 
-    def on__composer_text_area_history_requested(
-        self,
-        event: _ComposerTextArea.HistoryRequested,
-    ) -> None:
+    def step_history(self, direction: Literal["up", "down"]) -> None:
+        # Run inline in the key handler so edits right after Up/Down apply to the recalled entry.
         ta = self.query_one("#composer-input", _ComposerTextArea)
-        if event.direction == "up" and not ta.text and self.is_attached:
+        if direction == "up" and not ta.text and self.is_attached:
             pop_fn = getattr(self.app, "pop_last_user_queued_input", None)
             if callable(pop_fn):
                 popped = pop_fn()
@@ -5589,7 +5606,7 @@ class LiveComposer(Widget):
                     return
         if not self._history:
             return
-        if event.direction == "up":
+        if direction == "up":
             if self._history_index is None:
                 self._draft_before_history = ta.text
                 self._history_index = len(self._history) - 1
