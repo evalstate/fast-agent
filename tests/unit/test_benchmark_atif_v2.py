@@ -270,3 +270,23 @@ def test_mixed_scan_does_not_allow_another_trial_to_fall_back() -> None:
     items[0]["atif_v2"] = {"document_type": "events"}
     with pytest.raises(ValueError, match="first"):
         fetch_runs._check_v2_scan({"inputs": items}, trials)
+
+
+def test_model_parameters_do_not_mark_native_steps_as_fallback() -> None:
+    configured = "hf.org/model-1.5?reasoning=high&ptc=on"
+    inputs = [
+        {
+            "input_id": name,
+            "input_status": "available",
+            "severity": "medium",
+            "step_models": models,
+        }
+        for name, models in (
+            ("native", {"org/model-1.5": 12}),
+            ("recovered", {configured: 7}),
+            ("switched", {"org/model-1.5": 8, "org/other": 1}),
+        )
+    ]
+    ordered = {"task": [{"id": item["input_id"]} for item in inputs]}
+    for reference in (configured, "org/model-1.5"):
+        assert fetch_runs.scan_cells({"inputs": inputs}, ordered, reference) == {"task": "mmM"}

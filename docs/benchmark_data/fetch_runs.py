@@ -683,8 +683,8 @@ def pct(values: list[float], q: float) -> float:
 
 
 def _bare_model(name: str) -> str:
-    """Compare model names without provider prefix or case (as atif-scan does)."""
-    return name.split("/")[-1].lower()
+    """A recovered trace may report the configured model with its request parameters."""
+    return name.partition("?")[0].rsplit("/", 1)[-1].lower()
 
 
 def scan_cells(full: Json, ordered: dict[str, list[Json]], run_model: str) -> dict[str, str]:
@@ -988,7 +988,7 @@ def build_run(
         submission = fetcher.submission(manifest["leaderboard_repo"], path)
 
     models = sorted({t["model_name"] for t in selected if t["model_name"]})
-    if len(models) != 1:
+    if len({_bare_model(name) for name in models}) > 1:
         notes.append(f"Selected trials report several models: {models}.")
     if "bucket" in run:
         shows = {j["id"]: {"name": j["name"]} for j in bucket_jobs}
