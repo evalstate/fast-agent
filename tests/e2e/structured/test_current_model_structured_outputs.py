@@ -21,7 +21,10 @@ class ArithmeticResult(BaseModel):
     "model_name",
     [
         "inkling",
-        "Inkling 2 Small (together)",
+        "glm",
+        "glm53flash",
+        "hy4",
+        "glimmer",
         "responses.gpt-6.3-astra",
         "responses.gpt-6.1-sol",
         "responses.gpt-6-sol",

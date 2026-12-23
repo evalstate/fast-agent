@@ -370,6 +370,14 @@ def usage_from_openai_chat(
         raw_reasoning_tokens = usage.model_extra.get("reasoning_tokens")
         if isinstance(raw_reasoning_tokens, int) and not isinstance(raw_reasoning_tokens, bool):
             reasoning = raw_reasoning_tokens
+    # HF can report more reasoning tokens than completion tokens (Glimmer on
+    # DeepInfra). Keep the validated totals, cost and raw usage, not a made-up split.
+    if (
+        provider is Provider.HUGGINGFACE
+        and reasoning is not None
+        and reasoning > usage.completion_tokens
+    ):
+        reasoning = None
     return TurnUsage(
         provider=provider,
         upstream_provider=upstream_provider,

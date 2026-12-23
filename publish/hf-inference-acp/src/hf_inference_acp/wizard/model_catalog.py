@@ -26,7 +26,7 @@ CURATED_MODELS: list[CuratedModel] = [
     CuratedModel(
         id="kimi",
         display_name="Kimi K3.1 Pro",
-        description="Kimi K3.1 Pro via Together, with image input and reasoning. (default)",
+        description="Kimi K3.1 Pro via Fireworks, with image input and reasoning. (default)",
     ),
     CuratedModel(
         id="glm",

@@ -23,7 +23,7 @@ from fast_agent.llm.provider_types import Provider
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 
 _MODELS = ("GLM-5.3", "GLM-5.3-Flash")
-_BACKENDS = ("together", "novita", "zai-org")
+_BACKENDS = ("deepinfra", "together", "novita", "zai-org")
 
 
 def _llm(model: str, *, configured_backend: str | None = None) -> HuggingFaceLLM:

@@ -78,10 +78,10 @@ zaiglm53       -> zai.glm-5.3
 zaiglm53flash  -> zai.glm-5.3-flash
 zaiglm         -> zai.glm-5.3
 zaiglm52       -> zai.glm-5.2
-glm            -> hf.zai-org/GLM-5.3:zai-org
-glm53          -> hf.zai-org/GLM-5.3:zai-org
-glm53flash     -> hf.zai-org/GLM-5.3-Flash:zai-org
-glm52          -> hf.zai-org/GLM-5.2:zai-org
+glm            -> hf.zai-org/GLM-5.3:deepinfra
+glm53          -> hf.zai-org/GLM-5.3:deepinfra
+glm53flash     -> hf.zai-org/GLM-5.3-Flash:deepinfra
+glm52          -> hf.zai-org/GLM-5.2:deepinfra
 ```
 
 ## GLM-5.3

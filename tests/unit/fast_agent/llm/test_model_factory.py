@@ -382,8 +382,8 @@ def test_parse_model_spec_to_model_config_matches_parse_model_string() -> None:
     [
         ("qwen35:nebius", "Qwen/Qwen3.5-397B-A17B:nebius", 0.6, 0.95, True),
         ("qwen36instruct", "Qwen/Qwen3.6-35B-A3B:deepinfra", 0.7, 0.8, False),
-        ("kimi25", "moonshotai/Kimi-K2.5:novita", 1.0, 0.95, True),
-        ("kimi25instant", "moonshotai/Kimi-K2.5:novita", 0.6, 0.95, False),
+        ("kimi25", "moonshotai/Kimi-K2.5", 1.0, 0.95, True),
+        ("kimi25instant", "moonshotai/Kimi-K2.5", 0.6, 0.95, False),
         ("kimi26", "moonshotai/Kimi-K2.6:deepinfra", 1.0, 0.95, True),
         ("kimi26instant", "moonshotai/Kimi-K2.6:deepinfra", 0.6, 0.95, False),
     ],
@@ -415,7 +415,7 @@ def test_qwen36_alias_sets_deepinfra_sampling_defaults() -> None:
 
 def test_kimi_alias_matches_current_promoted_kimi_defaults() -> None:
     assert ModelFactory.parse_model_string("kimi") == ModelFactory.parse_model_string(
-        "hf.moonshotai/Kimi-K3.1-Pro:together"
+        "hf.moonshotai/Kimi-K3.1-Pro:fireworks-ai"
     )
 
 
@@ -1043,35 +1043,28 @@ def test_huggingface_alias_without_provider():
     assert config.model_name == "moonshotai/Kimi-K2-Instruct-0905"
 
 
-def test_glimmer_alias_uses_together_with_recommended_sampling() -> None:
+def test_glimmer_alias_uses_deepinfra_with_recommended_sampling() -> None:
     config = ModelFactory.parse_model_string("glimmer")
 
     assert config.provider == Provider.HUGGINGFACE
-    assert config.model_name == "meta-models/Muse-Glimmer-30B:together"
+    assert config.model_name == "meta-models/Muse-Glimmer-30B:deepinfra"
     assert config.temperature == 1.0
     assert config.top_p == 0.95
     assert config.top_k == 64
 
 
-@pytest.mark.parametrize(
-    ("alias", "model_name"),
-    (
-        ("inkling", "thinkingmachines/Inkling-2-Small:deepinfra"),
-        ("Inkling 2 Small (together)", "thinkingmachines/Inkling-2-Small:together"),
-    ),
-)
-def test_inkling_aliases_pin_backend_without_sampling_defaults(alias: str, model_name: str) -> None:
-    config = ModelFactory.parse_model_string(alias)
+def test_inkling_alias_pins_backend_without_sampling_defaults() -> None:
+    config = ModelFactory.parse_model_string("inkling")
 
     assert config.provider == Provider.HUGGINGFACE
-    assert config.model_name == model_name
+    assert config.model_name == "thinkingmachines/Inkling-2-Small:deepinfra"
     assert config.temperature is None
 
 
 def test_builtin_glm_alias_uses_glm_53_default() -> None:
     config = ModelFactory.parse_model_string("glm")
     assert config.provider == Provider.HUGGINGFACE
-    assert config.model_name == "zai-org/GLM-5.3:together"
+    assert config.model_name == "zai-org/GLM-5.3:deepinfra"
 
 
 def test_zaiglm_alias_uses_native_zai_provider() -> None:
@@ -2067,11 +2060,11 @@ def test_compact_at_query_reaches_the_llm() -> None:
     assert llm.compact_at_override == CompactAt(tokens=150_000)
 
 
-def test_beam_alias_pins_together_without_sampling_defaults() -> None:
+def test_beam_alias_pins_reflection_without_sampling_defaults() -> None:
     config = ModelFactory.parse_model_string("beam")
 
     assert config.provider == Provider.HUGGINGFACE
-    assert config.model_name == "reflection/Beam-1.0-501B-A23B:together"
+    assert config.model_name == "reflection/Beam-1.0-501B-A23B:reflection"
     assert config.temperature is None
     assert config.reasoning_effort is None
 

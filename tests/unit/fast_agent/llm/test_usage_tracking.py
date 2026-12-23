@@ -169,6 +169,28 @@ def test_openai_chat_cache_and_reasoning_are_subsets() -> None:
     assert turn.total == 3_300
 
 
+def test_hf_invalid_reasoning_subset_keeps_totals_cost_and_raw_usage() -> None:
+    usage = CompletionUsage.model_validate(
+        {
+            "prompt_tokens": 100,
+            "completion_tokens": 426,
+            "total_tokens": 526,
+            "completion_tokens_details": {"reasoning_tokens": 449},
+        }
+    )
+    turn = usage_from_openai_chat(
+        usage,
+        provider=Provider.HUGGINGFACE,
+        upstream_provider="deepinfra",
+        model="meta-models/Muse-Glimmer-30B",
+        cost_usd=0.001,
+    )
+    assert turn.total == 526
+    assert turn.completion == CompletionTokenUsage(total=426, reasoning=None)
+    assert turn.cost_usd == 0.001
+    assert turn.raw_usage == usage.model_dump(mode="json")
+
+
 def test_openai_chat_preserves_absent_details_and_explicit_zero() -> None:
     absent = usage_from_openai_chat(
         CompletionUsage.model_validate(

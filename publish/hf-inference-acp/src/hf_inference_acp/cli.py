@@ -457,7 +457,7 @@ def run_acp(
         None,
         "--model",
         "--models",
-        help="Override the default model (e.g., hf.moonshotai/Kimi-K2-Instruct-0905)",
+        help="Override the default model (e.g., hf.moonshotai/Kimi-K3.1-Pro:fireworks-ai)",
     ),
     skills_dir: Path | None = typer.Option(
         None,

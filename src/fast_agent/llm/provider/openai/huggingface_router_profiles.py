@@ -285,7 +285,7 @@ _DEEPSEEK_V41_REASONING = TopLevelReasoningEffort(
     toggle_disable=False,
 )
 _DEEPSEEK_REASONING = TopLevelReasoningEffort(default_effort="max")
-# Let the backend choose the output limit on 1214 and the older Novita routes.
+# Let the backend choose the output limit on 1214 and the pinned older Flash routes.
 _DEEPSEEK_PROVIDER_LIMIT_PROFILE = HuggingFaceRouteProfile(
     reasoning=_DEEPSEEK_REASONING,
     omit_default_max_tokens=True,
@@ -307,8 +307,8 @@ _GLM_53_TOGETHER_REASONING = TopLevelReasoningEffort(
     chat_template_kwargs={"clear_thinking": False},
     cleanup_extra_body=frozenset({"thinking"}),
 )
-# Novita accepts top-level effort; do not assume Z.ai-specific thinking controls.
-_GLM_53_NOVITA_REASONING = TopLevelReasoningEffort(
+# Routed requests accept top-level effort without Z.ai-specific thinking controls.
+_GLM_53_ROUTED_REASONING = TopLevelReasoningEffort(
     default_effort="max",
     allowed_efforts=frozenset({"low", "high", "max"}),
     toggle_disable=False,
@@ -379,10 +379,9 @@ _HY4_REASONING = TopLevelReasoningEffort(
 
 HUGGINGFACE_ROUTE_PROFILES = RouterProfileRegistry(
     (
-        # HF stopped serving Beam via Nebius (2026-11-16); Together is the evidenced upstream.
         RouterProfileRule(
             model=_BEAM_1,
-            backends=frozenset({"together"}),
+            backends=frozenset({"reflection", "together"}),
             profile=HuggingFaceRouteProfile(
                 reasoning=_BEAM_1_REASONING,
                 structured_json_mode="schema",
@@ -477,7 +476,7 @@ HUGGINGFACE_ROUTE_PROFILES = RouterProfileRegistry(
         ),
         RouterProfileRule(
             model=_DEEPSEEK_V41_FLASH,
-            backends=frozenset({"novita"}),
+            backends=frozenset({"novita", "fireworks-ai"}),
             profile=replace(_DEEPSEEK_PROVIDER_LIMIT_PROFILE, reasoning=_DEEPSEEK_V41_REASONING),
         ),
         RouterProfileRule(
@@ -506,20 +505,24 @@ HUGGINGFACE_ROUTE_PROFILES = RouterProfileRegistry(
             RouterProfileRule(
                 model=model,
                 backends=frozenset({backend}),
-                profile=HuggingFaceRouteProfile(reasoning=reasoning, preserve_raw_reasoning=True),
+                profile=HuggingFaceRouteProfile(
+                    reasoning=reasoning,
+                    preserve_raw_reasoning=True,
+                    structured_json_mode="schema" if backend == "deepinfra" else None,
+                ),
             )
             for model in ("zai-org/glm-5.3", "zai-org/glm-5.3-flash")
             for backend, reasoning in (
                 ("together", _GLM_53_TOGETHER_REASONING),
-                ("novita", _GLM_53_NOVITA_REASONING),
+                ("deepinfra", _GLM_53_ROUTED_REASONING),
             )
         ),
-        # Z.ai and auto routes use the same effort contract as Novita.
+        # Other routed backends use the model-wide JSON object mode.
         *(
             RouterProfileRule(
                 model=model,
                 profile=HuggingFaceRouteProfile(
-                    reasoning=_GLM_53_NOVITA_REASONING, preserve_raw_reasoning=True
+                    reasoning=_GLM_53_ROUTED_REASONING, preserve_raw_reasoning=True
                 ),
             )
             for model in ("zai-org/glm-5.3", "zai-org/glm-5.3-flash")
@@ -563,6 +566,18 @@ HUGGINGFACE_ROUTE_PROFILES = RouterProfileRegistry(
         ),
         RouterProfileRule(
             model=_MUSE_GLIMMER,
+            backends=frozenset({"deepinfra"}),
+            profile=HuggingFaceRouteProfile(
+                reasoning=_MUSE_GLIMMER_REASONING,
+                omit_default_max_tokens=True,
+                max_output_tokens=16_384,
+                prompt_context_window=131_072 - 16_384,
+                # Native schema requests can return {}. Include the field instructions.
+                structured_json_mode="object",
+            ),
+        ),
+        RouterProfileRule(
+            model=_MUSE_GLIMMER,
             backends=frozenset({"together"}),
             profile=HuggingFaceRouteProfile(
                 reasoning=_MUSE_GLIMMER_REASONING,
@@ -596,6 +611,25 @@ HUGGINGFACE_ROUTE_PROFILES = RouterProfileRegistry(
             model=_INKLING_2_SMALL,
             backends=frozenset({None}),
             profile=_INKLING_2_DEEPINFRA_PROFILE,
+        ),
+        RouterProfileRule(
+            model="minimaxai/minimax-m2.5",
+            backends=frozenset({"digitalocean"}),
+            profile=HuggingFaceRouteProfile(
+                context_window=65_536,
+                max_output_tokens=58_982,
+                omit_default_max_tokens=True,
+                structured_json_mode="schema",
+            ),
+        ),
+        RouterProfileRule(
+            model="zai-org/glm-5",
+            backends=frozenset({"amazon-bedrock"}),
+            profile=HuggingFaceRouteProfile(
+                reasoning=_ROUTED_TOGGLE,
+                context_window=202_752,
+                structured_json_mode="object",
+            ),
         ),
         # Novita rejects json_schema for GLM 5 and MiniMax M2.5 (HTTP 400, json_object
         # only) and accepts but does not enforce it for Kimi K2.6 (fenced JSON, invented
@@ -673,7 +707,7 @@ HUGGINGFACE_ROUTE_PROFILES = RouterProfileRegistry(
                 ),
             )
             for model, backends in (
-                ("tencent/hy4", frozenset({"tencent", "together", None})),
+                ("tencent/hy4", frozenset({"tencent", "together", "deepinfra", None})),
                 ("tencent/hy4-flash", frozenset({"tencent", "deepinfra", "fireworks-ai", None})),
             )
         ),

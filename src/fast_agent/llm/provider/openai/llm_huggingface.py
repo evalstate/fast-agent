@@ -141,6 +141,8 @@ class HuggingFaceLLM(OpenAICompatibleLLM):
         max_tokens = self.default_request_params.max_tokens
         model_context_window = profile.context_window or self._resolved_model_spec.context_window
         if max_tokens is not None and model_context_window is not None:
+            if profile.max_output_tokens is not None:
+                max_tokens = min(max_tokens, profile.max_output_tokens)
             prompt_context_window = max(model_context_window - max_tokens, 1)
         self._usage_accumulator.set_context_window_size(prompt_context_window)
 

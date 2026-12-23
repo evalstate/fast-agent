@@ -26,7 +26,7 @@ from ._validation import _reject_bool_integer_field
 
 MOONSHOT_DEFAULT_MODEL = "kimi-k3.1-pro"
 TENCENT_EVAL_DEFAULT_MODEL = "hy4-flash-dev"
-HUGGINGFACE_DEFAULT_MODEL = "moonshotai/Kimi-K3.1-Pro:together"
+HUGGINGFACE_DEFAULT_MODEL = "moonshotai/Kimi-K3.1-Pro:fireworks-ai"
 DEFAULT_HUGGINGFACE_MAX_REQUEST_BYTES: Final = 10_485_760
 PROMPT_IMAGE_LIMIT_PROVIDERS: Final = frozenset(
     {Provider.HUGGINGFACE, Provider.GENERIC, Provider.OPENRESPONSES}
