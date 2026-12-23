@@ -2852,32 +2852,17 @@ class StreamSession:
         return True
 
     def _handle_composer_key(self, name: str) -> bool:
-        if name == "enter":
-            if self._multiline_mode:
-                self._record_undo()
-                self._buffer = self._buffer[: self._cursor] + "\n" + self._buffer[self._cursor :]
-                self._cursor += 1
-                self._redraw()
-                return True
+        submit_key = "ctrl_j" if self._multiline_mode else "enter"
+        if name == submit_key:
             self._submit_current_buffer()
             return True
 
-        if name in ("shift_enter", "alt_enter", "ctrl_m"):
+        if name in ("enter", "ctrl_j", "shift_enter", "alt_enter", "ctrl_m"):
             self._record_undo()
             self._buffer = self._buffer[: self._cursor] + "\n" + self._buffer[self._cursor :]
             self._cursor += 1
-            self._force_path_menu = False
-            self._redraw()
-            return True
-
-        if name == "ctrl_j":
-            if self._multiline_mode:
-                self._submit_current_buffer()
-                return True
-            self._record_undo()
-            self._buffer = self._buffer[: self._cursor] + "\n" + self._buffer[self._cursor :]
-            self._cursor += 1
-            self._force_path_menu = False
+            if name != "enter":
+                self._force_path_menu = False
             self._redraw()
             return True
 

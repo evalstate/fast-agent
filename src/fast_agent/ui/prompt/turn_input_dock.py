@@ -176,12 +176,6 @@ def _prompt_prefixes(prompt_prefix: str) -> tuple[str, str]:
     return first, continuation
 
 
-def _placeholder_text(multiline: bool) -> str:
-    if multiline:
-        return "Type to queue… (Esc interrupt, Alt+⏎ newline, Ctrl+T multiline)"
-    return "Type to queue… (Esc interrupt, Alt+⏎ newline, Ctrl+T multiline)"
-
-
 def _build_queued_rows(
     snapshot: TurnInputSnapshot,
     *,
@@ -340,7 +334,7 @@ def _build_draft_physical_rows(
         input_line = Text(no_wrap=True, overflow="crop")
         input_line.append(first_prefix, style="bold cyan")
         input_line.append(_EOL_CURSOR_GLYPH, style="reverse")
-        placeholder = _placeholder_text(snapshot.multiline)
+        placeholder = "Type to queue… (Esc interrupt, Alt+⏎ newline, Ctrl+T multiline)"
         max_placeholder = max(0, width - cell_len(first_prefix) - 2)
         if max_placeholder > 0:
             input_line.append(" ", style="default")
