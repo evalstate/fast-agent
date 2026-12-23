@@ -82,7 +82,7 @@ SIGNATURES = {
     "edit_file": "edit_file(*, path: str, new_string: str, old_string: str = ..., replace_all: bool = ...) -> str | Any",
     "attach_media": "attach_media(*, source: str, mime_type: str = ..., name: str = ..., description: str = ...) -> str | Any",
     "subagent": "subagent(*, message: str, model: str | None = ..., label: str | None = ..., include_user_message: bool = ...) -> dict[str, Any]",
-    "get_resource": "get_resource(*, uri: str, server_name: str | None = ...) -> str | Any",
+    "get_resource": "get_resource(*, uri: str, server_name: str | None = ..., line: int | None = ..., limit: int | None = ...) -> str | Any",
 }
 
 
