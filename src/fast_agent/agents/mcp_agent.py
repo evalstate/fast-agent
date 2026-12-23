@@ -65,6 +65,7 @@ from fast_agent.agents.mcp_tool_presentation import (
 from fast_agent.agents.subagent_directive import resolve_subagent_directive
 from fast_agent.agents.tool_agent import ToolAgent
 from fast_agent.agents.tool_call_planning import PlannedToolCall, plan_tool_calls
+from fast_agent.agents.tool_runner import active_tool_runner
 from fast_agent.command_actions.runtime import PluginRuntime, PluginRuntimeFacade
 from fast_agent.constants import (
     HUMAN_INPUT_TOOL_NAME,
@@ -1140,16 +1141,14 @@ class McpAgent(ABC, ToolAgent):
         ptc_runtime = self._ptc.runtime()
         if ptc_runtime is not None and name == ptc_runtime.tool_name:
             invocation_start = self._planned_tool_start.get()
+            planned = invocation_start is not None and invocation_start[0] == tool_use_id
             return await self._ptc.call_tool(
                 ptc_runtime,
                 arguments or {},
                 tool_use_id,
                 request_params=request_params,
-                parent_call_started_at=(
-                    invocation_start[1]
-                    if invocation_start is not None and invocation_start[0] == tool_use_id
-                    else None
-                ),
+                parent_call_started_at=invocation_start[1] if planned else None,
+                runner=active_tool_runner(self) if planned else None,
             )
         return await self._dispatch_tool_call(
             name, arguments, tool_use_id, request_params=request_params

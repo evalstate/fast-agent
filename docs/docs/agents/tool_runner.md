@@ -32,6 +32,28 @@ intermediate responses that request tools. `before_tool_call` and
 at the end of the whole user turn, after any model/tool/model loop has finished,
 and receives the final message for that turn.
 
+### Nested tool hooks
+
+With programmatic tool calling (`--ptc`), the tool hooks see the model's
+`exec_sandbox` call and each tool dispatched from its code. Each nested hook
+receives a single-call or single-result message outside conversation history.
+In both phases, `ctx.is_nested_tool_call` is `True` and `ctx.parent_tool_call_id`
+identifies the sandbox call. To keep a hook limited to model-issued calls,
+return early when `ctx.is_nested_tool_call` is true.
+
+- **Before:** edit the arguments, raise an exception or remove the call from
+  `ctx.message.tool_calls` to block it. Renaming a call is rejected because
+  the sandbox has already bound the tool's route and return type.
+- **After:** replace the entry in `ctx.message.tool_results` to change what
+  the sandbox receives. Editing text alone does not override structured or
+  typed values. Removing the entry returns an error to the sandbox.
+
+Hooks run one at a time per runner, but tools can still run concurrently.
+Match requests and results by call ID, not order. Hooks do not wrap ordinary
+Python operations, sandbox helpers like `store`, or direct `agent.call_tool()`
+calls outside the tool loop. After hooks run after display and tracing, so
+they are not a way to redact logs.
+
 ### Built-in hooks
 
 fast-agent ships several `after_turn_complete` hooks built on this mechanism,
