@@ -182,6 +182,8 @@ def test_shortcuts_card_grouped_by_intent_and_macos_hints() -> None:
     normal_card = " ".join(plain.split())
     assert "enter send" in normal_card
     assert "ctrl+j newline" in normal_card
+    assert "shift/alt+enter newline" in normal_card
+    assert "ctrl+m newline if distinct" in normal_card
 
     multiline_card = " ".join(
         " ".join(row.plain.split())
@@ -189,6 +191,8 @@ def test_shortcuts_card_grouped_by_intent_and_macos_hints() -> None:
     )
     assert "ctrl+j send" in multiline_card
     assert "enter newline" in multiline_card
+    assert "shift/alt+enter newline" in multiline_card
+    assert "ctrl+m newline if distinct" in multiline_card
 
     # Tight vertical budget still preserves the frame and stays within max_rows.
     capped = render_shortcuts_card(store.world, cols=80, view_mode="scrollback", max_rows=12)

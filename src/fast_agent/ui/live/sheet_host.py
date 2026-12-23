@@ -2766,7 +2766,7 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
             if k == "ctrl_e":
                 return self._open_external_editor(fld)
 
-            if k in ("alt_enter", "ctrl_j", "shift_enter"):
+            if k in ("alt_enter", "ctrl_j", "shift_enter", "ctrl_m"):
                 if fld.kind == "string" and fld.multiline:
                     return self._insert_field_text(fld, "\n")
                 if k in ("alt_enter", "ctrl_j"):

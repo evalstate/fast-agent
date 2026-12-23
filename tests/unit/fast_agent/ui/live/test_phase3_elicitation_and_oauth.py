@@ -395,6 +395,15 @@ def test_elicitation_sheet_multiline_editing_and_navigation() -> None:
     sheet.handle(TextEvent("L7"))
     assert sheet._values["steps"].endswith("\nL7")
 
+    for alias in ("shift_enter", "ctrl_m"):
+        sheet._values["steps"] = "draft"
+        sheet._carets["steps"] = len("draft")
+        sheet.handle(KeyEvent(alias))
+        assert sheet._values["steps"] == "draft\n"
+
+    sheet._values["steps"] = "L1\nL2\nL3\nL4\nL5\nL6\nL7"
+    sheet._carets["steps"] = len(sheet._values["steps"])
+
     # Up moves line-by-line inside multiline field without leaving field
     for _ in range(6):
         sheet.handle(KeyEvent("up"))

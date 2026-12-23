@@ -1,9 +1,11 @@
-from typing import TYPE_CHECKING
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.data_structures import Size
 from prompt_toolkit.document import Document
+from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import ScrollablePane
 from prompt_toolkit.validation import ValidationError
 from prompt_toolkit.widgets import Checkbox, RadioList
@@ -111,6 +113,8 @@ def test_elicitation_form_navigation_mode_is_instance_scoped() -> None:
     assert second._field_navigation_mode() is True
     assert "TEXT MODE" in str(first._toolbar_text())
     assert "FIELD MODE" in str(second._toolbar_text())
+    assert "Enter/Alt+Enter newline" in str(first._toolbar_text())
+    assert "^J/Alt+Enter newline" in str(second._toolbar_text())
 
 
 def test_elicitation_form_toolbar_hidden_is_instance_state() -> None:
@@ -122,8 +126,36 @@ def test_elicitation_form_toolbar_hidden_is_instance_state() -> None:
 
     assert form._toolbar_hidden is False
     form._toolbar_hidden = True
-
     assert str(form._toolbar_text()) == "FormattedText([])"
+
+
+@pytest.mark.asyncio
+async def test_alt_enter_inserts_newline_only_in_focused_multiline_form_fields() -> None:
+    schema: "ElicitRequestedSchema" = {
+        "type": "object",
+        "properties": {
+            "notes": {"type": "string", "maxLength": 200},
+            "name": {"type": "string"},
+        },
+    }
+    form = ElicitationForm(schema, "Need details", "planner", "server-a")
+    kb = form._build_key_bindings()
+    binding = next(
+        binding for binding in kb.bindings if binding.keys == (Keys.Escape, Keys.ControlM)
+    )
+    notes = form.field_widgets["notes"]
+    name = form.field_widgets["name"]
+    assert isinstance(notes, Buffer)
+    assert isinstance(name, Buffer)
+    notes.text = "first\nsecond"
+    notes.cursor_position = len(notes.text)
+    name.text = "plain"
+
+    binding.handler(cast("Any", SimpleNamespace(current_buffer=notes)))
+    binding.handler(cast("Any", SimpleNamespace(current_buffer=name)))
+
+    assert notes.text == "first\nsecond\n"
+    assert name.text == "plain"
 
 
 @pytest.mark.parametrize(

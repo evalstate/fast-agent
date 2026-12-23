@@ -393,6 +393,8 @@ _CSI_MAP: dict[str, str] = {
     "\x1b[127;3u": "alt_backspace",
     "\x1b[13;2u": "shift_enter",
     "\x1b[27;2;13~": "shift_enter",
+    "\x1b[109;5u": "ctrl_m",
+    "\x1b[27;5;109~": "ctrl_m",
     "\x1b[Z": "shift_tab",
     "\x1b[1;2Z": "shift_tab",
     "\x1b[H": "home",
@@ -2860,7 +2862,7 @@ class StreamSession:
             self._submit_current_buffer()
             return True
 
-        if name == "shift_enter":
+        if name in ("shift_enter", "alt_enter", "ctrl_m"):
             self._record_undo()
             self._buffer = self._buffer[: self._cursor] + "\n" + self._buffer[self._cursor :]
             self._cursor += 1
@@ -2868,7 +2870,7 @@ class StreamSession:
             self._redraw()
             return True
 
-        if name in ("ctrl_j", "alt_enter"):
+        if name == "ctrl_j":
             if self._multiline_mode:
                 self._submit_current_buffer()
                 return True

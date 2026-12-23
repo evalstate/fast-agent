@@ -520,6 +520,10 @@ async def test_composer_multiline_stays_enabled_between_turns() -> None:
         assert "Ctrl+J submits" in str(app.query_one("#keybar", ChromeStatic).render())
         await pilot.press("a", "enter", "b", "alt+enter")
         await pilot.pause()
+        assert received == []
+        assert editor.text == "a\nb\n"
+        await pilot.press("ctrl+j")
+        await pilot.pause()
         assert received == ["a\nb"]
         assert not app.is_turn_active
         assert editor.text == ""
@@ -539,6 +543,8 @@ async def test_composer_multiline_stays_enabled_between_turns() -> None:
         await pilot.press("ctrl+t", "e", "ctrl+j", "f")
         assert editor.text == "e\nf"
         assert received == ["a\nb", "c\nd"]
+        await pilot.press("ctrl+m")
+        assert editor.text == "e\nf\n"
         await pilot.press("enter")
         await pilot.pause()
         assert received == ["a\nb", "c\nd", "e\nf"]

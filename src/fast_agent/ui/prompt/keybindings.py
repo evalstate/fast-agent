@@ -551,6 +551,12 @@ def _add_multiline_keybindings(
     app: Any | None,
     on_toggle_multiline: Callable[[bool], None] | None,
 ) -> None:
+    # These modified-key sequences are distinct where the terminal reports them.
+    # Plain CR remains Ctrl+M/Enter and keeps its mode-dependent behavior below.
+    @kb.add("escape", "enter")
+    def _(event) -> None:
+        event.current_buffer.insert_text("\n")
+
     @kb.add("c-m", filter=Condition(lambda: not _session_state_module().in_multiline_mode))
     def _(event) -> None:
         """Enter: accept input when not in multiline mode."""

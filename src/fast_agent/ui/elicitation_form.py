@@ -348,9 +348,9 @@ class ElicitationForm:
         mode_label = "TEXT MODE" if self._text_navigation_mode else "FIELD MODE"
         mode_color = "ansired" if self._text_navigation_mode else "ansigreen"
         actions_line = (
-            " Esc cancel • Tab move • Enter newline • ^T fields"
+            " Esc cancel • Tab move • Enter/Alt+Enter newline • ^T fields"
             if self._text_navigation_mode
-            else " Enter submit • Esc cancel • Tab move • ^J newline • ^T text"
+            else " Enter submit • Esc cancel • Tab move • ^J/Alt+Enter newline • ^T text"
         )
         return FormattedText(
             [
@@ -402,6 +402,21 @@ class ElicitationForm:
             focus_previous(event)
 
     def _add_submission_key_bindings(self, kb: KeyBindings) -> None:
+        def insert_newline_alias(event) -> None:
+            if not any(
+                isinstance(widget, Buffer)
+                and widget == event.current_buffer
+                and field_name in self.multiline_fields
+                for field_name, widget in self.field_widgets.items()
+            ):
+                return
+            event.current_buffer.insert_text("\n")
+            self._track_multiline_buffer(event.current_buffer)
+
+        @kb.add("escape", "enter")
+        def _(event):
+            insert_newline_alias(event)
+
         @kb.add("c-m", filter=Condition(self._field_navigation_mode))
         def submit_enter(_event):
             self._accept()

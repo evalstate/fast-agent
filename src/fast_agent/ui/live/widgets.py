@@ -4538,7 +4538,12 @@ class _ComposerTextArea(TextArea):
             if comp is not None:
                 comp.submit()
             return
-        if event.key in ("shift+enter", "ctrl+j", "alt+enter"):
+        if event.key in ("shift+enter", "alt+enter"):
+            event.prevent_default()
+            event.stop()
+            self.insert("\n")
+            return
+        if event.key == "ctrl+j":
             event.prevent_default()
             event.stop()
             if multiline:
@@ -4546,6 +4551,11 @@ class _ComposerTextArea(TextArea):
                     comp.submit()
             else:
                 self.insert("\n")
+            return
+        if event.key == "ctrl+m":
+            event.prevent_default()
+            event.stop()
+            self.insert("\n")
             return
         if (event.character == "?" or event.key == "question_mark") and not self.text:
             toggle_help = getattr(self.app, "action_toggle_shortcuts", None)
