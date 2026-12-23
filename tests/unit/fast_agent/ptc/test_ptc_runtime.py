@@ -2196,6 +2196,18 @@ async def test_nested_ptc_calls_record_start_offset_and_timing_ms(runtime) -> No
 
 
 @pytest.mark.asyncio
+async def test_exclusive_creation_hint_requires_builtin_editor(runtime) -> None:
+    user_tool = Tool(name="edit_file", input_schema={"type": "object"})
+    for tools in ([], [user_tool]):
+        runtime.model_tools(tools, file_write=True)
+        result = await runtime.execute({"code": "open('file.txt', 'x')"}, RecordingDispatcher())
+        assert result.is_error
+        assert "exclusive creation mode is not supported" in _text(result)
+        assert "edit_file" not in _text(result)
+        assert "os.path.exists" not in _text(result)
+
+
+@pytest.mark.asyncio
 async def test_error_hints_do_not_invent_a_shell(runtime) -> None:
     runtime.model_tools([])
     for code in ("import subprocess", "def f():\n    yield 1"):

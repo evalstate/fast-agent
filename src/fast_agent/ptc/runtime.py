@@ -90,6 +90,7 @@ from fast_agent.tools.apply_patch_tool import (
     APPLY_PATCH_INPUT_FIELD as FREEFORM_TOOL_INPUT_FIELD,
 )
 from fast_agent.tools.apply_patch_tool import OPENAI_RESPONSES_CUSTOM_TOOL_META_KEY
+from fast_agent.tools.edit_file_tool import EDIT_FILE_TOOL_NAME
 from fast_agent.tools.invocation_context import NESTED_PTC_CALL_SEPARATOR, programmatic_tool_call
 from fast_agent.tools.tool_surface import (
     ProgrammaticSurface,
@@ -1252,10 +1253,13 @@ def _sandbox_gap_hint(detail: str, catalog: PtcCatalog) -> str:
             '`pathlib.Path(os.path.expanduser("~"))` instead.'
         )
     if "exclusive creation mode is not supported" in detail:
-        return (
-            '\nHint: `open(..., "x")` is not supported in the sandbox; check '
-            '`not os.path.exists(path)` and open with `"w"` instead.'
-        )
+        hint = '\nHint: `open(..., "x")` is not supported in the sandbox.'
+        if editor := catalog.builtin_function_name(EDIT_FILE_TOOL_NAME):
+            hint += (
+                " To create a text file without overwriting an existing file, use "
+                f"`await {editor}(path=path, new_string=content)`."
+            )
+        return hint
     shell = catalog.shell_function
     fallback = f" or run a script via `{python_example(catalog)}`" if shell is not None else ""
     if "TypeError: first argument must be string or compiled pattern" in detail:

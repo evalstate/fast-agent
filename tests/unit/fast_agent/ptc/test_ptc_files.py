@@ -867,7 +867,8 @@ async def test_targeted_monty_gap_hints(tmp_path: Path) -> None:
 
         excl_err = await _run(agent, "open('exclusive.txt', 'x')")
         assert excl_err.is_error
-        assert "not os.path.exists" in _text(excl_err)
+        assert "await edit_file(path=path, new_string=content)" in _text(excl_err)
+        assert "os.path.exists" not in _text(excl_err)
 
 
 @pytest.mark.asyncio

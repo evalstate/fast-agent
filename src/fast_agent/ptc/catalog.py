@@ -283,15 +283,18 @@ class PtcCatalog:
     )
     """``search_tools`` documents by Python name, built on this catalogue's first search."""
 
-    @cached_property
-    def attach_media_function(self) -> str | None:
-        """Sandbox name of the built-in staging function, not a same-named user tool."""
-        tool = self.tools.get(ATTACH_MEDIA_TOOL_NAME)
+    def builtin_function_name(self, tool_name: str) -> str | None:
+        """Sandbox name of a built-in, not a same-named user tool."""
+        tool = self.tools.get(tool_name)
         if tool is not None and is_builtin_tool(tool):
             for name, function in self.functions.items():
                 if function.tool_name == tool.name:
                     return name
         return None
+
+    @cached_property
+    def attach_media_function(self) -> str | None:
+        return self.builtin_function_name(ATTACH_MEDIA_TOOL_NAME)
 
     @cached_property
     def mention_names(self) -> frozenset[str]:

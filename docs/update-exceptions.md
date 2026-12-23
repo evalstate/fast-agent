@@ -468,7 +468,8 @@ the remaining differences in behavior and the import measurements.
     - `TypeError: Monty does not support subclassing ...`.
   - Check on upgrade: re-run the real-Monty hint tests and remove or narrow
     individual matchers as upstream Monty adds support for those constructs or
-    changes its error wording.
+    changes its error wording. If exclusive creation becomes available, also
+    remove the `open(path, "x")` caveat from `edit_file` in `ptc/builtin_docs.py`.
   - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`,
     `tests/unit/fast_agent/ptc/test_ptc_runtime.py`.
 

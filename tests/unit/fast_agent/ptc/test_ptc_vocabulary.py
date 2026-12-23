@@ -187,6 +187,7 @@ async def test_compact_help_retains_argument_semantics_and_single_staging_rule()
                 assert f"        {arg}: " in entry.stub
         description = (await agent.list_tools()).tools[0].description or ""
         assert "overwrite" in description and "fails if the file exists" in description
+        assert 'unsupported `open(path, "x")`' in description
         assert "non-overlapping matches" in description
         assert "Assign the final call's result to a variable to suppress its output." in description
         assert "Suppresses normal auto-yield" in description
