@@ -116,8 +116,9 @@ and sign in to Hugging Face if asked:
 /mcp connect https://huggingface.co/mcp?bouquet=ptc --name hf
 ```
 
-Ask **Who am I on Hugging Face?** Watch the [Compact view](../assets/tui/whoami-minimal.png)
-expand to show the Python behind `search_tools()` and `hf__hf_whoami()`.
+Ask **Who am I on Hugging Face?** The recording shows how to inspect the Python
+behind `search_tools()` and `hf__hf_whoami()` in Clean. For the same summary
+with a turn receipt, switch to [Compact](../assets/tui/whoami-minimal.png).
 
 <div
   id="inspect-sandbox-calls-in-fullscreen"
