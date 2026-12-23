@@ -11,7 +11,7 @@ social:
 
 `fast-agent go` opens the picker if you haven't set a model. To choose a
 different one, run `fast-agent go --model`. Already in a chat? Press
-**Ctrl+X** then **M** to switch, or **Ctrl+X** then **I** to insert a name
+**Ctrl+x** then **m** to switch, or **Ctrl+x** then **i** to insert a name
 without switching.
 
 Type `sol` to filter, use **↑** and **↓** to highlight a model and **Enter**

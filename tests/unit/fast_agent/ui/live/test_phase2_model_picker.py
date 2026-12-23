@@ -1102,7 +1102,7 @@ async def test_startup_picker_stays_at_bottom_on_resize() -> None:
         assert app.picker.region.bottom == 48
         assert app.picker.region.width == 160
         startup = app.query_one("#startup-screen")
-        assert "Ctrl+X m" in str(startup.render())
+        assert "Ctrl+x m" in str(startup.render())
         assert startup.region.bottom <= app.picker.region.y
 
         # A height-only resize need not resize the sheet widget itself.
@@ -1110,14 +1110,14 @@ async def test_startup_picker_stays_at_bottom_on_resize() -> None:
         await pilot.pause()
         assert app.picker.region.bottom == 12
         assert "fast-agent" in str(startup.render())
-        assert "Ctrl+X m" not in str(startup.render())
+        assert "Ctrl+x m" not in str(startup.render())
         assert startup.region.bottom <= app.picker.region.y
 
         await pilot.resize_terminal(80, 24)
         await pilot.pause()
         assert app.picker.region.bottom == 24
         assert app.picker.region.width == 80
-        assert "Ctrl+X m" in str(startup.render())
+        assert "Ctrl+x m" in str(startup.render())
 
 
 @pytest.mark.asyncio

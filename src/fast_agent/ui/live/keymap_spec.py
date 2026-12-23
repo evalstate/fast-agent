@@ -154,7 +154,7 @@ INSPECTOR_SCROLL_KEYS = frozenset({"up", "down", "pageup", "pagedown", "home", "
 # - ctrl+e, ctrl+y, ctrl+d are intentionally NOT in WorkbenchApp.BINDINGS so
 #   TextArea / readline editing (EOL, redo, delete-right) works natively.
 # - ctrl+q is explicitly unbound from App.BINDINGS so it never silently kills the app.
-# - Every alt+* alias here has a non-Alt primary (either direct or ^X chord).
+# - Every alt+* alias here has a non-Alt primary (either direct or ^x chord).
 WORKBENCH_KEY_SPECS: tuple[KeySpec, ...] = (
     KeySpec(
         keys=("f1",),
@@ -162,7 +162,7 @@ WORKBENCH_KEY_SPECS: tuple[KeySpec, ...] = (
         description="Shortcuts",
         card_row="find",
         card_label="shortcuts",
-        mac_hint="F1 (^X 1)",
+        mac_hint="F1 (^x 1)",
     ),
     KeySpec(
         keys=("f3",),
@@ -170,7 +170,7 @@ WORKBENCH_KEY_SPECS: tuple[KeySpec, ...] = (
         description="View mode",
         card_row="view",
         card_label="view mode",
-        mac_hint="F3 (^X 3)",
+        mac_hint="F3 (^x 3)",
     ),
     KeySpec(
         keys=("shift+f3",),
@@ -183,7 +183,7 @@ WORKBENCH_KEY_SPECS: tuple[KeySpec, ...] = (
         description="Inspector",
         card_row="view",
         card_label="inspector",
-        mac_hint="F4 (^X 4)",
+        mac_hint="F4 (^x 4)",
     ),
     KeySpec(
         keys=("f5",),
@@ -192,7 +192,7 @@ WORKBENCH_KEY_SPECS: tuple[KeySpec, ...] = (
         card_row="model",
         card_label="agent",
         aliases=("ctrl+g",),
-        mac_hint="F5 (^X 5)",
+        mac_hint="F5 (^x 5)",
     ),
     KeySpec(
         keys=("f6",),
@@ -200,7 +200,7 @@ WORKBENCH_KEY_SPECS: tuple[KeySpec, ...] = (
         description="Reasoning",
         card_row="model",
         card_label="effort",
-        mac_hint="F6 (^X 6)",
+        mac_hint="F6 (^x 6)",
     ),
     KeySpec(
         keys=("f7",),
@@ -208,7 +208,7 @@ WORKBENCH_KEY_SPECS: tuple[KeySpec, ...] = (
         description="Verbosity",
         card_row="model",
         card_label="verbosity",
-        mac_hint="F7 (^X 7)",
+        mac_hint="F7 (^x 7)",
     ),
     KeySpec(
         keys=("f8",),
@@ -216,7 +216,7 @@ WORKBENCH_KEY_SPECS: tuple[KeySpec, ...] = (
         description="Web search",
         card_row="model",
         card_label="web",
-        mac_hint="F8 (^X 8)",
+        mac_hint="F8 (^x 8)",
     ),
     KeySpec(
         keys=("f9",),
@@ -224,7 +224,7 @@ WORKBENCH_KEY_SPECS: tuple[KeySpec, ...] = (
         description="Web fetch",
         card_row="model",
         card_label="web",
-        mac_hint="F9 (^X 9)",
+        mac_hint="F9 (^x 9)",
     ),
     KeySpec(
         keys=("ctrl+t",),
@@ -262,7 +262,7 @@ WORKBENCH_KEY_SPECS: tuple[KeySpec, ...] = (
         card_row="view",
         card_label="scrollback",
     ),
-    # Silent Alt aliases for ^X actions (non-Alt primary lives in CTRL_X_SPECS)
+    # Silent Alt aliases for ^x actions (non-Alt primary lives in CTRL_X_SPECS)
     KeySpec(
         keys=(),
         action="open_copy_picker",
@@ -347,7 +347,7 @@ WORKBENCH_KEY_SPECS: tuple[KeySpec, ...] = (
 
 
 # Built-in Ctrl+X chord table.
-# Second key is accepted with or without Ctrl held (^X e == ^X ^E).
+# Second key is accepted with or without Ctrl held (Ctrl+x e == Ctrl+x Ctrl+e).
 CTRL_X_SPECS: tuple[CtrlXSpec, ...] = (
     CtrlXSpec("e", "open_external_editor", "editor", "Open $EDITOR"),
     CtrlXSpec("f", "find_file", "files", "Find file"),
@@ -504,7 +504,7 @@ _PUNCT_KEY_NAMES: dict[str, str] = {
 def normalize_ctrl_x_second_key(key: str, character: str | None = None) -> str | None:
     """Normalize the second key of a ``Ctrl+X`` chord.
 
-    Accepts bare keys and ``Ctrl``-held keys identically (``^X e`` == ``^X ^E``).
+    Accepts bare keys and ``Ctrl``-held keys identically (``Ctrl+x e`` == ``Ctrl+x Ctrl+e``).
     Returns ``None`` if the key cannot be represented as a single chord token.
     """
     low = key.strip().lower()
@@ -540,10 +540,10 @@ def format_ctrl_x_strip(
     plugin_items: Sequence[tuple[str, str]] = (),
     ascii_mode: bool = False,
 ) -> str:
-    """Render the live ``^X`` which-key strip for ``#keybar`` within ``max_cols``."""
+    """Render the live ``^x`` which-key strip for ``#keybar`` within ``max_cols``."""
     arrow = ">" if ascii_mode else "›"
     sep = " . " if ascii_mode else " · "
-    head = f"^X {arrow} "
+    head = f"^x {arrow} "
     tail = f"? all{sep}esc"
     cap = max(16, max_cols)
 
@@ -601,7 +601,7 @@ def build_shortcuts_card_rows(
     mac = (sys.platform == "darwin") if is_macos is None else is_macos
 
     def _fk(name: str, digit: str) -> str:
-        return f"{name} (^X {digit})" if mac else name
+        return f"{name} (^x {digit})" if mac else name
 
     ctrl_o_desc = "scrollback" if view_mode == "fullscreen" else "fullscreen"
     ellipsis = "..." if ascii_mode else "…"
@@ -623,7 +623,7 @@ def build_shortcuts_card_rows(
                 ("ctrl+j" if multiline else "enter", "send", None),
                 ("enter" if multiline else "ctrl+j", "newline", None),
                 ("ctrl+t", "multiline", "on" if multiline else "off"),
-                ("^X e", "editor", None),
+                ("^x e", "editor", None),
             ],
         ),
         (
@@ -661,8 +661,8 @@ def build_shortcuts_card_rows(
         (
             "copy",
             [
-                ("^X y", "latest", None),
-                ("^X c", f"pick{ellipsis}", None),
+                ("^x y", "latest", None),
+                ("^x c", f"pick{ellipsis}", None),
                 ("(nav) c", "card", None),
                 ("", "mouse-select copies", None),
             ],
@@ -687,7 +687,7 @@ def build_shortcuts_card_rows(
                 ("ctrl+l", "redraw", None),
             ],
         ),
-        ("^X", ctrl_x_items),
+        ("^x", ctrl_x_items),
         (
             "exit",
             [

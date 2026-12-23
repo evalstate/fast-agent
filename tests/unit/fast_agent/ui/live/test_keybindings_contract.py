@@ -128,7 +128,7 @@ def test_every_alt_or_ctrl_arrow_action_has_non_alt_primary() -> None:
 
 
 def test_plugin_keymap_reserves_builtin_ctrl_x_second_keys() -> None:
-    """Plugin bindings on built-in ^X second keys are rejected with a conflict notice; others work."""
+    """Plugin bindings on built-in ^x second keys are rejected with a conflict notice; others work."""
     assert "ctrl_x" not in RESERVED_LIVE_KEYS
     assert "e" in RESERVED_CTRL_X_SECOND_KEYS
     assert "y" in RESERVED_CTRL_X_SECOND_KEYS
@@ -151,7 +151,7 @@ def test_plugin_keymap_reserves_builtin_ctrl_x_second_keys() -> None:
     assert "/bad_editor" not in bound_cmds
     assert "/bad_ctrl_editor" not in bound_cmds
     assert len(km.conflicts) == 2
-    assert all("^X e" in c for c in km.conflicts)
+    assert all("^x e" in c for c in km.conflicts)
 
 
 def test_shortcuts_card_shows_herdr_address_only_when_present() -> None:
@@ -173,9 +173,9 @@ def test_shortcuts_card_grouped_by_intent_and_macos_hints() -> None:
     plain = "\n".join(ln.plain for ln in lines)
     assert lines[0].plain.startswith("╭") and lines[0].plain.endswith("╮")
     assert lines[-1].plain.startswith("╰") and lines[-1].plain.endswith("╯")
-    for section in ("send", "edit", "find", "move", "copy", "model", "view", "^X", "exit"):
+    for section in ("send", "edit", "find", "move", "copy", "model", "view", "^x", "exit"):
         assert section in plain
-    # ^X chords and version wrap instead of being clipped with ellipsis.
+    # ^x chords and version wrap instead of being clipped with ellipsis.
     assert "0-9 = F-keys" in plain
     assert "fast-agent 0.10.82" in plain
 
@@ -198,8 +198,8 @@ def test_shortcuts_card_grouped_by_intent_and_macos_hints() -> None:
 
     mac_rows = build_shortcuts_card_rows(is_macos=True)
     mac_text = " ".join(k for _, items in mac_rows for k, _, _ in items)
-    assert "F6 (^X 6)" in mac_text
-    assert "F3 (^X 3)" in mac_text
+    assert "F6 (^x 6)" in mac_text
+    assert "F3 (^x 3)" in mac_text
 
 
 @pytest.mark.asyncio
@@ -299,7 +299,7 @@ async def test_composer_readline_keys_and_herdr_word_jump() -> None:
         # Ctrl+E again at EOL while at live bottom -> migration toast once
         await pilot.press("ctrl+e")
         await pilot.pause()
-        assert "editor is now ^X e" in app._toast_text
+        assert "editor is now ^x e" in app._toast_text
 
         # Ctrl+Z undo + Ctrl+Y redo
         ta.history.checkpoint()
@@ -315,7 +315,7 @@ async def test_composer_readline_keys_and_herdr_word_jump() -> None:
         # Ctrl+Y with empty redo stack -> migration toast once
         await pilot.press("ctrl+y")
         await pilot.pause()
-        assert "copy latest is now ^X y" in app._toast_text
+        assert "copy latest is now ^x y" in app._toast_text
 
 
 # ---------------------------------------------------------------------------
@@ -435,7 +435,7 @@ async def test_earlier_turns_banner_tab_direction_matches_cards() -> None:
 
 @pytest.mark.asyncio
 async def test_ctrl_x_prefix_strip_actions_selection_cut_and_unknown_swallow() -> None:
-    """Ctrl+X shows strip, dispatches ^X e / ^X ^E / ^X y, cuts on selection, swallows unknown."""
+    """Ctrl+X shows strip, dispatches ^x e / ^x ^E / ^x y, cuts on selection, swallows unknown."""
     editor_calls: list[str] = []
 
     def fake_editor(text: str, cursor: int) -> EditorOutcome:
@@ -473,7 +473,7 @@ async def test_ctrl_x_prefix_strip_actions_selection_cut_and_unknown_swallow() -
         await pilot.pause()
         assert app._ctrl_x_pending is True
         keybar_txt = str(app.query_one("#keybar", ChromeStatic).render())
-        assert "^X" in keybar_txt
+        assert "^x" in keybar_txt
         assert "e editor" in keybar_txt
 
         # Cancel with Esc
@@ -481,27 +481,27 @@ async def test_ctrl_x_prefix_strip_actions_selection_cut_and_unknown_swallow() -
         await pilot.pause()
         assert app._ctrl_x_pending is False
 
-        # 2. ^X e triggers editor
+        # 2. ^x e triggers editor
         await pilot.press("ctrl+x", "e")
         await pilot.pause()
         assert len(editor_calls) == 1
 
-        # 3. ^X ^E (Ctrl held) also triggers editor
+        # 3. ^x ^E (Ctrl held) also triggers editor
         await pilot.press("ctrl+x", "ctrl+e")
         await pilot.pause()
         assert len(editor_calls) == 2
 
-        # 4. ^X y triggers copy latest
+        # 4. ^x y triggers copy latest
         await pilot.press("ctrl+x", "y")
         await pilot.pause()
         assert app.last_copied_text is not None
 
-        # 5. Unknown ^X z is swallowed without inserting 'z' into composer
+        # 5. Unknown ^x z is swallowed without inserting 'z' into composer
         before_text = ta.text
         await pilot.press("ctrl+x", "z")
         await pilot.pause()
         assert ta.text == before_text
-        assert "^X z undefined" in app._toast_text
+        assert "^x z undefined" in app._toast_text
 
         # 6. Plugin c-x p dispatches plugin command
         await pilot.press("ctrl+x", "p")
@@ -671,14 +671,14 @@ async def test_stream_session_ctrl_x_and_sheet_cancel_fallback() -> None:
         store=store, renderer=renderer, copy_fn=lambda s: copied.append(s) or True
     )
 
-    # ^X opens pending state; unknown ^X z is swallowed without inserting 'z'
+    # ^x opens pending state; unknown ^x z is swallowed without inserting 'z'
     await session.handle_event(KeyEvent("ctrl_x"))
     assert session._ctrl_x_pending is True
     await session.handle_event(TextEvent("z"))
     assert session._ctrl_x_pending is False
     assert session._buffer == ""
 
-    # ^X y copies latest
+    # ^x y copies latest
     await session.handle_event(KeyEvent("ctrl_x"))
     await session.handle_event(TextEvent("y"))
     assert len(copied) == 1

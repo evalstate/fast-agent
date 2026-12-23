@@ -10,7 +10,7 @@ For startup flags, see [fast-agent go](go_command.md#terminal-display).
 
 ## Working in Live
 
-Press **?** at an empty prompt for shortcuts. **F3** or **Ctrl+X 3** cycles
+Press **?** at an empty prompt for shortcuts. **F3** or **Ctrl+x 3** cycles
 the View Mode forward. **Shift+F3** cycles backwards.
 
 | View Mode | What you see | Command |
@@ -37,11 +37,11 @@ reasoning effort, **F7** for verbosity, **F8** for web search and **F9** for web
 In the live composer, type `^m:sol` or `^model:sol` and choose a provider with
 the arrow keys. **Tab** inserts the full model specification as editable text.
 You can also type `use model sol` and press **Ctrl+Space** to complete `sol`,
-or use **Ctrl+X** then **I** to open the [model picker](../models/index.md#model-picker-and-defaults)
+or use **Ctrl+x** then **i** to open the [model picker](../models/index.md#model-picker-and-defaults)
 with your filter intact. **F2** shows details, **F3** tunes the model and **F6**
 cycles effort. Press **Enter** in the list to insert the previewed text. **Esc**
 backs out of a form, clears the filter or closes the picker.
-**Ctrl+X** then **M** opens the same picker to switch the current chat instead.
+**Ctrl+x** then **m** opens the same picker to switch the current chat instead.
 
 For a Herdr task, try `^delegate:sol` and press **Tab**. The result might be:
 

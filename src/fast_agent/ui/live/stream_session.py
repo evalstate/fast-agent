@@ -3453,7 +3453,7 @@ class StreamSession:
                 if plugin_binding is not None:
                     await self._dispatch_plugin_shortcut(plugin_binding)
                     return True
-            self._flash_toast(f"^X {second or raw_disp} undefined", duration=1.2)
+            self._flash_toast(f"^x {second or raw_disp} undefined", duration=1.2)
             self._redraw()
             return True
 

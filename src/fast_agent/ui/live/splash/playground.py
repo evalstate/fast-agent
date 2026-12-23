@@ -267,7 +267,7 @@ class SplashPlayground(FullscreenApp[None]):
         else:
             prompt.append("Ask anything…", style="dim")
         keybar = Text(" dev · sonnet", style="dim")
-        keybar.append("   F1 shortcuts  ^X …", style="dim")
+        keybar.append("   F1 shortcuts  ^x …", style="dim")
         return [rule, prompt, rule, keybar]
 
     def _control_strip(self, cols: int, phase: str, tier: str, viewport: str) -> list[Text]:
