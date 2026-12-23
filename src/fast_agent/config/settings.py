@@ -391,6 +391,9 @@ class Settings(BaseSettings):
 
     repetition_guard: RepetitionGuardSettings = Field(default_factory=RepetitionGuardSettings)
 
+    provider_tls_trust: Literal["auto", "system", "certifi"] = "auto"
+    """Default CA trust for OpenAI-compatible Chat when no explicit CA is set."""
+
     llm_retries: int = 2
     """
     Number of times to retry transient LLM API errors.
