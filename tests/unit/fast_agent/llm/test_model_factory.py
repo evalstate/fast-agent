@@ -413,6 +413,17 @@ def test_qwen36_alias_sets_deepinfra_sampling_defaults() -> None:
     assert config.reasoning_effort == ReasoningEffortSetting(kind="toggle", value=True)
 
 
+def test_retired_hf_picker_name_suggests_migration_without_redirecting() -> None:
+    retired = "Kimi K3.1 Pro (together)"
+    with pytest.raises(ModelConfigError, match="Use 'kimi'"):
+        ModelFactory.parse_model_string(f"{retired}?reasoning=high")
+
+    explicit = "hf.moonshotai/Kimi-K3.1-Pro:together"
+    pinned = ModelFactory.parse_model_string(explicit)
+    assert pinned.model_name == "moonshotai/Kimi-K3.1-Pro:together"
+    assert ModelFactory.parse_model_string(retired, presets={retired: explicit}) == pinned
+
+
 def test_kimi_alias_matches_current_promoted_kimi_defaults() -> None:
     assert ModelFactory.parse_model_string("kimi") == ModelFactory.parse_model_string(
         "hf.moonshotai/Kimi-K3.1-Pro:fireworks-ai"

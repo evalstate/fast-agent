@@ -11,9 +11,10 @@ from openai.types.chat import ChatCompletionChunk
 
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.llm_agent import LlmAgent
-from fast_agent.config import HuggingFaceSettings, Settings
+from fast_agent.config import CompactionSettings, HuggingFaceSettings, Settings
 from fast_agent.constants import REASONING
 from fast_agent.context import Context
+from fast_agent.llm.compaction_support import compaction_trigger_tokens
 from fast_agent.llm.model_factory import ModelFactory
 from fast_agent.llm.provider.openai.huggingface_router_profiles import (
     HUGGINGFACE_CUSTOM_ENDPOINT_BACKEND,
@@ -198,6 +199,44 @@ def test_hf_backend_caps_explicit_output_without_forcing_default(model: str, lim
     assert "max_tokens" not in _factory_request(model)
     assert _factory_request(f"{model}?max_tokens=100000")["max_tokens"] == limit
     assert _factory_request(f"{model}?max_tokens=4096")["max_tokens"] == 4096
+
+
+@pytest.mark.parametrize("alias", ["minimax2.5", "glm5", "glimmer"])
+def test_hf_explicit_window_drives_usage_and_compaction(alias: str) -> None:
+    model = f"{alias}?context_window=32k&compaction=client&compact_at=80%"
+    llm = ModelFactory.create_factory(model)(agent=LlmAgent(AgentConfig(name="window")))
+    assert isinstance(llm, HuggingFaceLLM)
+    window = llm.usage_accumulator.context_window_size
+    assert window == llm.resolved_model.context_window == 32_000
+    assert compaction_trigger_tokens(llm, CompactionSettings(), window) == 25_600
+
+
+def test_hf_backend_limits_reach_picker_and_active_model_without_changing_other_routes() -> None:
+    resolved = ModelFactory.resolve_model_spec("minimax2.5")
+    assert resolved.context_window == 65_536
+    assert resolved.max_output_tokens == 58_982
+    assert ModelFactory.resolve_model_spec("glimmer").max_output_tokens == 16_384
+    assert ModelFactory.resolve_model_spec("minimax2.5:novita").context_window == 202_752
+
+    # A configuration default is only known when binding the LLM.
+    llm = HuggingFaceLLM(
+        context=Context(config=Settings(hf=HuggingFaceSettings(default_provider="digitalocean"))),
+        model="MiniMaxAI/MiniMax-M2.5",
+    )
+    assert llm.model_info.context_window == llm.usage_accumulator.context_window_size == 65_536
+    assert llm.resolved_model.max_output_tokens == 58_982
+
+
+def test_glimmer_outbound_clamp_does_not_reserve_output_twice() -> None:
+    llm = ModelFactory.create_factory("glimmer?max_tokens=16384")(
+        agent=LlmAgent(AgentConfig(name="glimmer"))
+    )
+    assert isinstance(llm, HuggingFaceLLM)
+    # Estimated ~106k prompt + safety margin + 16k output fits the full 131k window.
+    request = llm._prepare_api_request(
+        [{"role": "user", "content": " hello" * 62_000}], None, llm.default_request_params
+    )
+    assert request["max_tokens"] == 16_384
 
 
 def test_muse_glimmer_other_backend_omits_default_max_tokens() -> None:

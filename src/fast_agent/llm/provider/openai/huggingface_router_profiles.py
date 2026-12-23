@@ -8,6 +8,7 @@ from fast_agent.llm.router_profiles import RouterProfileRegistry, RouterProfileR
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from fast_agent.llm.model_database import ModelParameters
     from fast_agent.llm.reasoning_effort import ReasoningEffortSetting, ReasoningEffortSpec
 
 
@@ -254,6 +255,15 @@ class HuggingFaceRouteProfile:
     default_max_tokens: int | None = None
     context_window: int | None = None
     prompt_context_window: int | None = None
+
+    def limit_model_params(self, params: ModelParameters) -> ModelParameters:
+        """Apply route ceilings without changing the shared model catalog."""
+        limits = {}
+        if self.context_window is not None and self.context_window < params.context_window:
+            limits["context_window"] = self.context_window
+        if self.max_output_tokens is not None and self.max_output_tokens < params.max_output_tokens:
+            limits["max_output_tokens"] = self.max_output_tokens
+        return params.model_copy(update=limits) if limits else params
 
 
 HUGGINGFACE_CUSTOM_ENDPOINT_BACKEND = "custom-endpoint"

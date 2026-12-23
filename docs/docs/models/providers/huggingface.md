@@ -49,9 +49,11 @@ prefers reported costs and can estimate missing costs using its pricing catalog.
 ## Inference Provider changes — 23 December 2026
 
 The [HF router catalog](https://router.huggingface.co/v1/models) no longer lists
-the previous Together, Novita and Z.ai pins for these presets. If you saved
-a provider-specific picker name or raw route, switch to the short alias.
-Explicit provider suffixes are not silently redirected.
+the previous Together, Novita and Z.ai pins for these presets. **When upgrading
+to 0.11.4**, replace retired picker names in saved configurations. For example,
+change `Kimi K3.1 Pro (together)` to `kimi` or `GLM 5.3 (novita)` to `glm53`.
+The error for a retired name suggests a replacement. Explicit provider suffixes
+are not silently redirected.
 
 | Preset | Current backend |
 | --- | --- |
@@ -61,6 +63,10 @@ Explicit provider suffixes are not silently redirected.
 | `glm5` | Amazon Bedrock (JSON object mode with local validation) |
 | `minimax2.5` | DigitalOcean (65,536 context, 58,982 maximum output) |
 | `kimi25`, `kimi25instant`, `kimi-2.5` | Auto: Azure rejected images, while Bedrock did not reliably return schema JSON. Leave the default provider unset to allow both. |
+
+Model details show the context and output limits of a pinned backend. If you
+set a smaller `context_window`, compaction uses that window. For example,
+`minimax2.5?context_window=32k&compact_at=80%` triggers at 25,600 tokens.
 
 The older Kimi K3 picker entry and `inkling` retain their working Fireworks
 and DeepInfra routes respectively. `deepseek-hf` still selects the December

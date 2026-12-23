@@ -2,6 +2,21 @@
 
 from typing import Final
 
+# Migration hints only: never silently route a saved backend choice elsewhere.
+RETIRED_HF_PICKER_NAMES: Final[dict[str, str]] = {
+    "DeepSeek V4.1 Flash (novita)": "deepseek41-hf",
+    "Kimi K3 (together)": "Kimi K3 (fireworks-ai)",
+    "Kimi K3.1 Pro (together)": "kimi",
+    "GLM 5.3 (together)": "glm53",
+    "GLM 5.3 (novita)": "glm53",
+    "GLM 5.3 (zai-org)": "glm53",
+    "GLM 5.3 Flash (together)": "glm53flash",
+    "GLM 5.3 Flash (novita)": "glm53flash",
+    "GLM 5.3 Flash (zai-org)": "glm53flash",
+    "GLM 5.2 (zai-org)": "glm52",
+    "Inkling 2 Small (together)": "inkling",
+}
+
 BUILTIN_MODEL_ALIASES: Final[dict[str, str]] = {
     "gpt51": "responses.gpt-5.1",
     "gpt52": "responses.gpt-5.2",
