@@ -809,6 +809,9 @@ async def test_binary_chunked_write_past_read_limit_and_positional_overwrite(tmp
 
 @pytest.mark.asyncio
 async def test_sorted_pathlib_paths_matches_cpython_ordering(tmp_path: Path) -> None:
+    from pathlib import PurePosixPath
+
+    paths = ["a/b", "/a", "a", "a-b", ".", "/", "a.txt", "../b"]
     (tmp_path / "b.txt").write_text("b", encoding="utf-8")
     (tmp_path / "a.txt").write_text("a", encoding="utf-8")
     (tmp_path / "a-b").mkdir()
@@ -820,6 +823,7 @@ async def test_sorted_pathlib_paths_matches_cpython_ordering(tmp_path: Path) -> 
             agent,
             "import json\n"
             "root = pathlib.Path('.')\n"
+            f"paths = [pathlib.Path(s) for s in {paths!r}]\n"
             "iterdir_names = [p.name for p in sorted(root.iterdir())]\n"
             "glob_names = [p.name for p in sorted(root.glob('*.txt'))]\n"
             "set_names = [p.name for p in sorted(set(root.glob('*.txt')), reverse=True)]\n"
@@ -829,6 +833,7 @@ async def test_sorted_pathlib_paths_matches_cpython_ordering(tmp_path: Path) -> 
             "    'iterdir': iterdir_names,\n"
             "    'glob': glob_names,\n"
             "    'set_rev': set_names,\n"
+            "    'paths': [str(p) for p in sorted(paths)],\n"
             "    'parts': part_order,\n"
             "    'str': key_order,\n"
             "}))\n",
@@ -838,6 +843,7 @@ async def test_sorted_pathlib_paths_matches_cpython_ordering(tmp_path: Path) -> 
         assert payload["iterdir"] == ["a", "a-b", "a.txt", "b.txt"]
         assert payload["glob"] == ["a.txt", "b.txt"]
         assert payload["set_rev"] == ["b.txt", "a.txt"]
+        assert payload["paths"] == [str(p) for p in sorted(map(PurePosixPath, paths))]
         assert payload["parts"] == ["a/b", "a-b"]
         assert payload["str"] == ["a-b", "a/b"]
 

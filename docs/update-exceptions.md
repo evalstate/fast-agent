@@ -407,18 +407,6 @@ the remaining differences in behavior and the import measurements.
 
 ## `pydantic-monty`
 
-- **`sorted()` shim for `pathlib.Path` ordering (`src/fast_agent/ptc/prompt.py`)**
-  - `BASE_PRELUDE` wraps builtin `sorted()` so `sorted(paths)` (e.g.
-    `sorted(p.iterdir())`, `sorted(p.glob(...))`, `sorted(p.rglob(...))`) falls
-    back to `key=lambda p: p.parts` when `key is None` and all elements are
-    `pathlib.Path` instances.
-  - Why: `pydantic-monty 1.7.0` does not implement rich ordering comparisons
-    (`<`, `<=`, `>`, `>=`) on `PosixPath` (upstream PRs `#1471`, `#1543`).
-  - Check on upgrade: test `pathlib.Path("a") < pathlib.Path("b")` inside Monty;
-    remove the `BASE_PRELUDE` `sorted` wrapper once upstream supports `PosixPath`
-    ordering.
-  - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`.
-
 - **`next()` shim for eager generator expressions (`src/fast_agent/ptc/prompt.py`)**
   - `BASE_PRELUDE` wraps builtin `next()` so `next(iterator, *default)` wraps a
     `list` in `iter(...)` before calling `_builtin_next`.
