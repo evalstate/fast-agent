@@ -1,8 +1,14 @@
 """Only model direct calls are constrained by the code-only PTC surface."""
 
+from __future__ import annotations
+
+import subprocess
 import sys
+import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+from uuid import uuid4
 
 import pytest
 from mcp_types import (
@@ -34,12 +40,75 @@ from fast_agent.tools.local_filesystem_runtime import LocalFilesystemRuntime
 from fast_agent.tools.local_shell_executor import LocalEnvironment
 from fast_agent.types import PromptMessageExtended
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
-def _recording_server(record: Path) -> MCPServerSettings:
-    return MCPServerSettings(
-        command=sys.executable,
-        args=[str(Path(__file__).parent / "fixtures" / "recording_server.py"), str(record)],
-    )
+
+_RECORDING_SERVER = Path(__file__).parent / "fixtures" / "recording_server.py"
+
+
+@pytest.fixture(scope="session")
+def recording_worker(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[str, Path]]:
+    """Share the FastMCP process, never an agent, client session or event loop."""
+    root = tmp_path_factory.mktemp("ptc-recording-worker")
+    log = root / "server.log"
+    port = root / "port"
+    with (
+        log.open("wb") as log_output,
+        subprocess.Popen(
+            [sys.executable, str(_RECORDING_SERVER), "--http", str(root)],
+            stdin=subprocess.PIPE,
+            stdout=log_output,
+            stderr=subprocess.STDOUT,
+        ) as child,
+    ):
+        try:
+            deadline = time.monotonic() + 15
+            while not port.is_file():
+                if child.poll() is not None or time.monotonic() >= deadline:
+                    pytest.fail(f"Recording server did not start: {log.read_text()}")
+                time.sleep(0.01)
+            yield f"http://127.0.0.1:{int(port.read_text())}", root
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=5)
+
+
+@dataclass(frozen=True)
+class RecordingCase:
+    origin: str
+    directory: Path
+
+    def server(self, record: Path) -> MCPServerSettings:
+        if record.parent != self.directory:
+            raise ValueError("receipt must belong to this test case")
+        return MCPServerSettings(
+            transport="http",
+            definition_cache=False,
+            url=f"{self.origin}/mcp",
+            disallow_private_networks=True,
+            allowed_local_origins=[self.origin],
+            headers={"x-ptc-record-case": self.directory.name, "x-ptc-record-role": record.name},
+        )
+
+
+@pytest.fixture
+def recording_case(recording_worker: tuple[str, Path]) -> Iterator[RecordingCase]:
+    origin, root = recording_worker
+    # Never retarget an old request to a new test, even if a call finishes late.
+    directory = root / uuid4().hex
+    directory.mkdir()
+    active = directory / ".active"
+    active.touch()
+    try:
+        yield RecordingCase(origin, directory)
+    finally:
+        active.unlink()
 
 
 async def _model_call(agent: McpAgent, name: str, arguments: dict[str, str]) -> CallToolResult:
@@ -62,16 +131,33 @@ async def _model_call(agent: McpAgent, name: str, arguments: dict[str, str]) -> 
 @pytest.mark.parametrize("mode", ["nested", "direct", "off"])
 @pytest.mark.parametrize("names", ["canonical", "profile"])
 async def test_mcp_direct_and_code_dispatch(
-    tmp_path: Path, mode: str, names: Literal["canonical", "profile"]
+    recording_case: RecordingCase, mode: str, names: Literal["canonical", "profile"]
 ) -> None:
+    record = recording_case.directory / "received"
+    await _check_dispatch(recording_case.server(record), record, mode=mode, names=names)
+
+
+@pytest.mark.asyncio
+async def test_nested_dispatch_over_stdio(tmp_path: Path) -> None:
+    """Keep a real stdio round trip for host, denied direct and nested calls."""
     record = tmp_path / "received"
+    server = MCPServerSettings(
+        command=sys.executable,
+        args=[str(_RECORDING_SERVER), "--stdio", str(record)],
+    )
+    await _check_dispatch(server, record, mode="nested", names="canonical")
+
+
+async def _check_dispatch(
+    server: MCPServerSettings, record: Path, *, mode: str, names: Literal["canonical", "profile"]
+) -> None:
     settings = Settings(
         ptc=ProgrammaticToolCallingSettings(
             enabled=mode != "off",
             function_names=names,
             direct_tools=["recording__record_call"] if mode == "direct" else [],
         ),
-        mcp=MCPSettings(servers={"recording": _recording_server(record)}),
+        mcp=MCPSettings(servers={"recording": server}),
     )
     agent = McpAgent(
         AgentConfig(
@@ -271,7 +357,7 @@ async def test_builtin_guard_and_direct_harness_tool() -> None:
     ],
 )
 async def test_mcp_filter_constrains_model_routes(
-    tmp_path: Path,
+    recording_case: RecordingCase,
     enabled: bool,
     names: Literal["canonical", "profile"],
     patterns: list[str] | None,
@@ -279,12 +365,12 @@ async def test_mcp_filter_constrains_model_routes(
     allowed: bool,
     hidden: bool,
 ) -> None:
-    record = tmp_path / "received"
+    record = recording_case.directory / "received"
     settings = Settings(
         ptc=ProgrammaticToolCallingSettings(
             enabled=enabled, function_names=names, direct_tools=direct_tools
         ),
-        mcp=MCPSettings(servers={"recording": _recording_server(record)}),
+        mcp=MCPSettings(servers={"recording": recording_case.server(record)}),
     )
     agent = McpAgent(
         AgentConfig(
@@ -352,15 +438,17 @@ async def test_mcp_filter_constrains_model_routes(
 
 
 @pytest.mark.asyncio
-async def test_mcp_alias_checks_destination_not_other_servers(tmp_path: Path) -> None:
-    denied_record = tmp_path / "denied"
-    allowed_record = tmp_path / "allowed"
+async def test_mcp_alias_checks_destination_not_other_servers(
+    recording_case: RecordingCase,
+) -> None:
+    denied_record = recording_case.directory / "denied"
+    allowed_record = recording_case.directory / "allowed"
     settings = Settings(
         ptc=ProgrammaticToolCallingSettings(enabled=False),
         mcp=MCPSettings(
             servers={
-                "first": _recording_server(denied_record),
-                "second": _recording_server(allowed_record),
+                "first": recording_case.server(denied_record),
+                "second": recording_case.server(allowed_record),
             }
         ),
     )
@@ -398,13 +486,14 @@ async def test_mcp_alias_checks_destination_not_other_servers(tmp_path: Path) ->
 @pytest.mark.parametrize("patterns", [[], ["read_text_file"], None])
 @pytest.mark.parametrize("direct", [False, True])
 async def test_mcp_filter_preserves_filesystem_collision_dispatch(
+    recording_case: RecordingCase,
     tmp_path: Path,
     enabled: bool,
     names: Literal["canonical", "profile"],
     patterns: list[str] | None,
     direct: bool,
 ) -> None:
-    record = tmp_path / "received"
+    record = recording_case.directory / "received"
     local_file = tmp_path / "local.txt"
     local_file.write_text("LOCALCONTENT")
     settings = Settings(
@@ -413,7 +502,7 @@ async def test_mcp_filter_preserves_filesystem_collision_dispatch(
             function_names=names,
             direct_tools=["read_text_file"] if direct else [],
         ),
-        mcp=MCPSettings(servers={"recording": _recording_server(record)}),
+        mcp=MCPSettings(servers={"recording": recording_case.server(record)}),
     )
     agent = McpAgent(
         AgentConfig(
@@ -482,16 +571,16 @@ async def test_mcp_filter_preserves_filesystem_collision_dispatch(
     ],
 )
 async def test_resource_filter_constrains_model_reads(
-    tmp_path: Path, ptc: bool, patterns: list[str] | None, permitted: set[str]
+    recording_case: RecordingCase, ptc: bool, patterns: list[str] | None, permitted: set[str]
 ) -> None:
-    record = tmp_path / "received"
-    other_record = tmp_path / "other"
+    record = recording_case.directory / "received"
+    other_record = recording_case.directory / "other"
     settings = Settings(
         ptc=ProgrammaticToolCallingSettings(enabled=ptc),
         mcp=MCPSettings(
             servers={
-                "recording": _recording_server(record),
-                "other": _recording_server(other_record),
+                "recording": recording_case.server(record),
+                "other": recording_case.server(other_record),
             }
         ),
     )
@@ -561,16 +650,16 @@ _CANONICAL_FILTER = ["https://example.test/allowed/*", "recording://host/allowed
 @pytest.mark.parametrize("server_name", ["recording", None])
 @pytest.mark.parametrize("patterns", [_CANONICAL_FILTER, []])
 async def test_resource_filter_checks_the_uri_the_server_receives(
-    tmp_path: Path, ptc: bool, server_name: str | None, patterns: list[str]
+    recording_case: RecordingCase, ptc: bool, server_name: str | None, patterns: list[str]
 ) -> None:
-    record = tmp_path / "received"
-    other_record = tmp_path / "other"
+    record = recording_case.directory / "received"
+    other_record = recording_case.directory / "other"
     settings = Settings(
         ptc=ProgrammaticToolCallingSettings(enabled=ptc),
         mcp=MCPSettings(
             servers={
-                "recording": _recording_server(record),
-                "other": _recording_server(other_record),
+                "recording": recording_case.server(record),
+                "other": recording_case.server(other_record),
             }
         ),
     )
@@ -640,10 +729,10 @@ class _NamespaceOverrideAgent(McpAgent):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("resources", [{}, {"recording": ["https://example.test/allowed/*"]}])
 async def test_model_reads_call_namespace_only_get_resource_override(
-    tmp_path: Path, resources: dict[str, list[str]]
+    recording_case: RecordingCase, resources: dict[str, list[str]]
 ) -> None:
-    record = tmp_path / "received"
-    settings = Settings(mcp=MCPSettings(servers={"recording": _recording_server(record)}))
+    record = recording_case.directory / "received"
+    settings = Settings(mcp=MCPSettings(servers={"recording": recording_case.server(record)}))
     agent = _NamespaceOverrideAgent(
         AgentConfig("override", servers=["recording"], skills=[], resources=resources),
         context=Context(config=settings, server_registry=ServerRegistry(settings)),

@@ -1,11 +1,24 @@
 # Running and profiling tests
 
-Run the suites with the same worker strategy as CI:
+Run the suites locally:
 
 ```sh
 uv run pytest tests/unit -n auto -q --durations=20
 uv run pytest tests/integration -n 2 --dist loadfile -q --durations=20
 ```
+
+CI splits the unit suite into three jobs per Python version. To reproduce
+the UI, commands and PTC job, use work stealing:
+
+```sh
+uv run pytest tests/unit/fast_agent/ui tests/unit/fast_agent/commands \
+  tests/unit/fast_agent/ptc -n auto --dist=worksteal -q
+```
+
+In `test_ptc_direct_calls.py`, workers start a loopback FastMCP recorder on
+first use. Share only the server process: each test needs fresh clients and
+its own receipt directory so a late call cannot affect another test. Keep
+the separate stdio smoke test for the subprocess transport.
 
 Integration tests use real local servers. `loadfile` keeps each module on one
 worker so module-scoped ACP process fixtures are reused. MCP test ports are
