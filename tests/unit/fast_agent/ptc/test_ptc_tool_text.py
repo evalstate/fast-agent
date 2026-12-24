@@ -63,17 +63,19 @@ _SHELL = Tool(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("type_check", [True, False])
 @pytest.mark.parametrize(
     ("code", "hinted"),
     [
-        ("print(str.maketrans('ab', 'ba'))", True),
-        ("print((5).to_bytes(2, 'big'))", True),
-        ("import difflib", True),
+        ("import struct", True),
+        ("(1).upper()", False),
         ("x = {'a': 1}\nprint(x['b'])", False),
     ],
 )
-async def test_sandbox_gaps_point_at_the_system_python(code: str, hinted: bool) -> None:
-    runtime = ProgrammaticToolRuntime(ProgrammaticToolCallingSettings())
+async def test_sandbox_gaps_point_at_the_system_python(
+    code: str, hinted: bool, type_check: bool
+) -> None:
+    runtime = ProgrammaticToolRuntime(ProgrammaticToolCallingSettings(type_check=type_check))
     runtime.model_tools([programmatic_shell_tool(_SHELL)])
     try:
         result = await runtime.execute({"code": code}, _no_tools)

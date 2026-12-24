@@ -20,7 +20,7 @@ dependencies = [
     "pydantic-settings==2.16.4",
     "pydantic==2.14.4",
     "atif[pydantic]==2.0.0",
-    "pydantic-monty==1.7.0",
+    "pydantic-monty==1.8.0b4",
     "pyyaml==6.0.4",
     "rich==15.0.0",
     "typer==0.29.3",

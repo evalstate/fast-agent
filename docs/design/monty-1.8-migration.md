@@ -4,7 +4,7 @@
 
 **Starting point:** fast-agent `0.11.5` at `d0c012cfb` (the later shell-test-only commit does not change PTC). Local trial outputs are in `.artifacts/monty-1.8.0b4/` and `.artifacts/ptc-file-panel-{01,02}/`, not required to build or test the project. Archive the inputs, aggregate results and review findings separately; never check in histories or provider credentials.
 
-**Progress:** M1 baseline reviewed. M2a reviewed and accepted on both pins. M2b has experimental evidence, not a production implementation. The pin is unchanged. Next: M2b + M3 together → M4a/b/c → M6. M5 is optional.
+**Progress:** M1–M3 reviewed on the integration branch. Next: M4a/b/c → M6. M5 is optional. The beta is not approved for release.
 
 ## Decision: preserve short scripts by handling diagnostics correctly
 
@@ -162,3 +162,10 @@ Astra and Claude Code both identified short scripts that a three-shape allowlist
 The revised classifier retains valid named mappings, merges and comprehensions. For an `invalid-argument-type` diagnostic on a `**` argument it uses host AST positions to distinguish explicit keys, including multiline and parenthesized dictionaries. It never evaluates sandbox expressions. An ambiguous named mapping can still pass an incorrect value. No changes to the tool boundary or pin.
 
 Astra and Claude Code reviewed the diff. The 29 focused tests passed on both pins, including the nullable and omitted-parameter controls, plus separate probes for Unicode columns and computed mappings. M2a PTC + contract panel: 1,863 passed on 1.7; 1,850 passed / exactly the same 13 known failures on beta (before the M2b test file). No new inference. Rollback point: `d7fd6038f`.
+
+### M2b + M3 acceptance record
+
+- The checked classifier recognizes `missing-union-attribute`, not `missing-attribute`, and rejects incomplete or mixed blocking reports. All seven lost first proposals recovered with their exact results and dispatches. All 30 proposals and 18 missing-data variants matched 1.7 behavior (28/30 ran, 23/30 met the strict output and call rubric). No new generations. In 140 controls there were no new dispatches or retry anomalies. 28 runtime failures were stopped before execution, and a bound `dict.get` case now works. Four superficially successful cases now block: three sent wrong literals to a nonvalidating fake integer tool; one had an impossible `dict.bogus()` in a branch not taken for that sample. Both reviewers accepted these differences.
+- 1,918 PTC + contract-panel tests passed with the locked beta on 3.15.1. Only the Monty umbrella, client and runtime changed version in the lock. Clean pip (3.12), uv (3.15), `uv tool install` and a separate consuming project (3.14) ran the installed wheel smoke with no prerelease override. Only 1.7.0 was stable at the index check.
+- Both checker modes imported 47 names, including `os.path`. New canonical bindings reserve all 46 top-level names. Four real synthetic upgrade/rollback chains preserved old names and data. Astra found a separate profile-only collision: `io_tool()` reached `io` because that arm lacks a ledger. Preserving the old reservations for profile allocation only fixed the reproduced misroute. Claude Code prompted a public built-in method probe: the old blanket hint no longer had a demonstrated positive and misdirected typos, so it was removed.
+- Reviewed full surface records before replacing digests: zero of 60 direct rows changed. Only Python version and module/syntax lines changed in the 60 profile rows; no signature, routing metadata or file guidance drift. Historical panel snapshots remain frozen. Measured minimal/Bash/PowerShell descriptions: 717/2,370/2,376 `o200k_base` tokens (−16 each; −15 each `cl100k_base`). No extra guard instructions. Roll back M2b and M3 together to `7dbb500ff`.

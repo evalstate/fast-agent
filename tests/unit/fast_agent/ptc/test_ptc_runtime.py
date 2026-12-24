@@ -2010,35 +2010,31 @@ async def test_syntax_errors_explain_backtick_string_delimiters() -> None:
     assert "backticks" in text
 
 
-def _listed_modules(instructions: str, start: str, end: str) -> list[str]:
-    text = " ".join(instructions.split())
-    listed = text.split(start, 1)[1].split(end, 1)[0]
-    return [name.strip() for name in listed.replace(" and ", ", ").split(",") if name.strip()]
-
-
 @pytest.mark.asyncio
-async def test_documented_sandbox_modules_match_the_installed_monty() -> None:
-    """Catch drift between the code tool description and the pinned pydantic-monty."""
-    from pydantic_monty import AsyncMonty
+@pytest.mark.parametrize("type_check", [True, False])
+async def test_documented_sandbox_modules_match_the_installed_monty(type_check: bool) -> None:
+    """Run every advertised import and check the stated Python version."""
+    from pydantic_monty import AsyncMonty, MontyRuntimeError, MontyTypingError
 
     from fast_agent.ptc.stubs import SANDBOX_MODULES
 
     runtime = ProgrammaticToolRuntime(ProgrammaticToolCallingSettings(enabled=True))
     instructions = runtime.model_tools([])[0].description or ""
-    available = _listed_modules(instructions, "the only importable modules are ", ". No other")
-    unavailable = _listed_modules(instructions, "No other standard library (", ", ...)")
-
-    async def imports(pool: AsyncMonty, module: str) -> bool:
-        async with pool.checkout(script_name="probe.py") as session:
-            try:
-                await session.feed_run(f"import {module}")
-            except Exception:
-                return False
-            return True
+    listed = instructions.split("- Sandbox imports: ", 1)[1].split(". Partial APIs", 1)[0]
+    available = listed.split(", ")
+    assert {"os.path", "io", "difflib", "string", "shlex"} <= set(available)
+    assert {name.split(".")[0] for name in available} == SANDBOX_MODULES
 
     async with AsyncMonty(min_processes=1, max_processes=1) as pool:
-        missing = [name for name in available if not await imports(pool, name)]
-        present = [name for name in unavailable if await imports(pool, name)]
+        async with pool.checkout(type_check=type_check) as session:
+            version = await session.feed_run(
+                "import " + ", ".join(available) + "\nsys.version.split('.')[0:2]"
+            )
+            assert f"Python {'.'.join(version)} interpreter" in instructions
+        for module in ("struct", "glob", "subprocess"):
+            async with pool.checkout(type_check=type_check) as session:
+                with pytest.raises((MontyTypingError, MontyRuntimeError), match=module):
+                    await session.feed_run(f"import {module}")
         async with pool.checkout(script_name="fnmatch_probe.py") as session:
             matches = await session.feed_run(
                 "import fnmatch\n"
@@ -2048,8 +2044,6 @@ async def test_documented_sandbox_modules_match_the_installed_monty() -> None:
             )
 
     assert matches == (["agent.py"], False, True)
-    assert missing == [] and present == []
-    assert {name.split(".")[0] for name in available} <= SANDBOX_MODULES
 
 
 @pytest.mark.asyncio
@@ -2313,30 +2307,56 @@ def test_only_false_positives_allows_inferred_union_and_operator_diagnostics() -
     )
 
 
-@pytest.mark.asyncio
-async def test_gather_return_exceptions_and_semaphore_give_targeted_hints() -> None:
-    async def noop(name: str, args: dict[str, Any], call_id: str) -> CallToolResult:
-        return CallToolResult(content=[])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "ptc.py:2:1: error[unknown] error[not-iterable]",
+        "ptc.py:2:1: error[missing-union-attribute] Attribute `upper` is not defined",
+        "... more diagnostics omitted",
+    ],
+)
+def test_unknown_or_incomplete_diagnostic_prevents_retry(extra: str) -> None:
+    from fast_agent.ptc.runtime import _only_false_positives
 
-    runtime = ProgrammaticToolRuntime(ProgrammaticToolCallingSettings())
-    runtime.model_tools([Tool(name="ping", description="Ping.", input_schema={"type": "object"})])
+    eligible = (
+        "ptc.py:1:1: error[missing-union-attribute] Attribute `upper` is not defined "
+        "on `None` in union `str | None`"
+    )
+    assert _only_false_positives(eligible, "x.upper()")
+    assert not _only_false_positives(f"{eligible}\n{extra}", "x.upper()\ny.upper()")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("type_check", [True, False])
+async def test_gather_return_exceptions_and_semaphore_give_targeted_hints(type_check) -> None:
+    runtime = ProgrammaticToolRuntime(ProgrammaticToolCallingSettings(type_check=type_check))
+    runtime.model_tools([Tool(name="ping", input_schema={"type": "object"})])
+    dispatch = RecordingDispatcher()
     try:
-        r_gather = await runtime.execute(
+        gather = await runtime.execute(
             {"code": "await asyncio.gather(ping(), return_exceptions=True)"},
-            noop,
+            dispatch,
         )
-        r_sem = await runtime.execute(
-            {"code": "sem = asyncio.Semaphore(5)"},
-            noop,
-        )
+        sem = await runtime.execute({"code": "asyncio.Semaphore(5)"}, dispatch)
     finally:
         await runtime.close()
-    assert r_gather.is_error
-    gather_text = "\n".join(b.text for b in r_gather.content if isinstance(b, TextContent))
-    assert "settle(...)" in gather_text
-    assert r_sem.is_error
-    sem_text = "\n".join(b.text for b in r_sem.content if isinstance(b, TextContent))
-    assert "batching calls into chunks" in sem_text
+
+    assert gather.is_error and "settle(...)" in _text(gather)
+    assert sem.is_error and "batching calls into chunks" in _text(sem)
+    if type_check:
+        assert "NOT executed" in _text(gather)
+        assert dispatch.calls == []
+    else:
+        assert dispatch.calls == [("ping", {})]
+
+
+@pytest.mark.asyncio
+async def test_return_exceptions_on_an_unrelated_function_does_not_suggest_settle(runtime) -> None:
+    dispatch = RecordingDispatcher()
+    result = await runtime.execute({"code": "await list_tool(return_exceptions=True)"}, dispatch)
+    assert result.is_error and "NOT executed" in _text(result)
+    assert "settle" not in _text(result)
+    assert dispatch.calls == []
 
 
 @pytest.mark.asyncio
@@ -2392,117 +2412,133 @@ async def test_exclusive_creation_hint_requires_builtin_editor(runtime) -> None:
 
 
 @pytest.mark.asyncio
-async def test_error_hints_do_not_invent_a_shell(runtime) -> None:
-    runtime.model_tools([])
-    for code in ("import subprocess", "def f():\n    yield 1"):
-        result = await runtime.execute({"code": code}, RecordingDispatcher())
-        assert result.is_error
-        assert "Hint:" in _text(result)
-        assert "shell(" not in _text(result)
-
-
-@pytest.mark.asyncio
+@pytest.mark.parametrize("type_check", [True, False])
 @pytest.mark.parametrize(
-    ("code", "hint"),
+    ("code", "expected"),
     [
-        ("import re\nre.search(b'a', b'abc')", "bytes pattern"),
-        ("b'abc'.decode('latin1')", "Latin-1"),
+        (
+            """def nums():
+    yield 1
+    yield from [2, 3]
+
+xs = list(nums())
+del xs[1]
+print(xs)""",
+            "[1, 3]",
+        ),
+        (
+            """class Base:
+    def value(self):
+        return 10
+
+class Child(Base):
+    @classmethod
+    def create(cls):
+        return cls()
+
+    @staticmethod
+    def double(x):
+        return x * 2
+
+    @property
+    def result(self):
+        return self.double(super().value())
+
+print(Child.create().result)""",
+            "20",
+        ),
+        ("print(re.sub(b'a+', b'X', b'a baaa').decode())", "X bX"),
+        (r"print(b'caf\xe9'.decode('latin1'))", "café"),
+        ("import io\nprint(io.StringIO('abc').read(2), io.BytesIO(b'123').read(2))", "ab b'12'"),
+        ("import heapq, string\nprint(heapq.nlargest(2, string.ascii_lowercase))", "['z', 'y']"),
+        ("import difflib\nprint(difflib.SequenceMatcher(None, 'abcd', 'abxy').ratio())", "0.5"),
+        ("print('abc'.translate(str.maketrans('ab', 'ba')))", "bac"),
+        ("print((258).to_bytes(2, 'big').hex())", "0102"),
     ],
 )
-async def test_binary_data_errors_suggest_system_python_only_with_shell(
-    code: str, hint: str
-) -> None:
-    from fast_agent.tools.shell_tool_definitions import build_ptc_shell_tool
-
-    shell = programmatic_shell_tool(build_ptc_shell_tool(shell_name="bash"))
-    rt = ProgrammaticToolRuntime(ProgrammaticToolCallingSettings(enabled=True))
+async def test_sandbox_python_features(type_check: bool, code: str, expected: str) -> None:
+    rt = ProgrammaticToolRuntime(ProgrammaticToolCallingSettings(type_check=type_check))
+    rt.model_tools([])
     try:
-        for tools in ([], [shell]):
-            rt.model_tools(tools)
-            result = await rt.execute({"code": code}, RecordingDispatcher())
-            assert result.is_error
-            _, marker, guidance = _text(result).partition("Hint:")
-            assert marker and hint in guidance
-            assert ('await shell(command="python3 script.py")' in guidance) == bool(tools)
+        result = await rt.execute({"code": code}, RecordingDispatcher())
+        assert not result.is_error, _text(result)
+        assert _text(result).endswith(f"Output:\n{expected}")
     finally:
         await rt.close()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("type_check", [True, False])
-async def test_monty_1_7_error_hints_for_unsupported_imports_and_syntax(
-    type_check: bool,
+@pytest.mark.parametrize("with_shell", [True, False])
+async def test_sandbox_error_hints_match_available_tools(
+    type_check: bool, with_shell: bool
 ) -> None:
     from fast_agent.tools.shell_tool_definitions import build_ptc_shell_tool
 
-    shell_tool = programmatic_shell_tool(build_ptc_shell_tool(shell_name="bash"))
-    rt = ProgrammaticToolRuntime(
-        ProgrammaticToolCallingSettings(enabled=True, type_check=type_check)
-    )
-    rt.model_tools([shell_tool], file_read=True)
+    shell = programmatic_shell_tool(build_ptc_shell_tool(shell_name="bash"))
+    rt = ProgrammaticToolRuntime(ProgrammaticToolCallingSettings(type_check=type_check))
+    rt.model_tools([shell] if with_shell else [], file_read=True)
     dispatcher = RecordingDispatcher()
+
+    async def hint_for(code: str) -> str:
+        result = await rt.execute({"code": code}, dispatcher)
+        assert result.is_error, code
+        _, marker, guidance = _text(result).partition("Hint:")
+        assert marker, _text(result)
+        if not with_shell:
+            assert "shell(" not in guidance
+        return guidance
+
     try:
         # A pre-bound shell needs no subprocess import, even with file access enabled.
-        sub_res = await rt.execute(
-            {"code": 'import subprocess, textwrap\nawait shell(command="true")'}, dispatcher
-        )
-        assert sub_res.is_error and not dispatcher.calls
-        sub_text = _text(sub_res)
-        assert "Remove the `subprocess` import" in sub_text
-        assert "await shell(command=...)" in sub_text
-        assert "open()" not in sub_text
+        code = "import subprocess, textwrap"
+        if with_shell:
+            code += '\nawait shell(command="true")'
+        guidance = await hint_for(code)
+        assert "Remove the `subprocess` import" in guidance
+        assert ("await shell(command=...)" in guidance) == with_shell
+        assert "open()" not in guidance
+        assert not dispatcher.calls
 
-        # Unsupported stdlib modules
-        for mod in ("io", "string", "difflib", "heapq", "struct"):
-            mod_res = await rt.execute({"code": f"import {mod}"}, dispatcher)
-            assert mod_res.is_error, mod
-            mod_text = _text(mod_res)
-            assert "Hint:" in mod_text, mod
-            assert 'await shell(command="python3 script.py")' in mod_text, mod
-
-        # Unsupported syntax parser constructs
-        syntax_cases = [
-            ("x = [1, 2]\ndel x[0]", "'del' statement"),
-            ("def f():\n    yield 1", "yield expressions"),
-            ("class A:\n    @property\n    def x(self):\n        return 1", "method decorators"),
+        for code, hint in [
+            ("import struct", "the sandbox's Python lacks this"),
+            ("b'abc'.decode('missing-codec')", "Check the encoding name"),
             ("async def f(xs):\n    async for x in xs:\n        pass", "async for loops"),
             ("try:\n    pass\nexcept* ValueError:\n    pass", "exception groups"),
-        ]
-        for code, expected_fragment in syntax_cases:
-            res = await rt.execute({"code": code}, dispatcher)
-            assert res.is_error, code
-            txt = _text(res)
-            assert "Hint: Monty does not support" in txt, (code, txt)
-            assert expected_fragment in txt, (code, txt)
-            assert 'await shell(command="python3 script.py")' in txt, (code, txt)
+            ("class Sub(list):\n    pass", "inheriting from user-defined classes"),
+            ("class Sub(Exception):\n    pass", "inheriting from user-defined classes"),
+        ]:
+            guidance = await hint_for(code)
+            assert hint in guidance, (code, guidance)
+            if with_shell:
+                assert 'await shell(command="python3 script.py")' in guidance
 
-        # @staticmethod / @classmethod (type_check=True: unresolved-reference; False: parser error)
-        for dec in ("staticmethod", "classmethod"):
-            code = f"class A:\n    @{dec}\n    def f():\n        return 1"
-            res = await rt.execute({"code": code}, dispatcher)
-            assert res.is_error, dec
-            txt = _text(res)
-            assert "Hint: Monty does not support" in txt, (dec, txt)
+        # These limits have sandbox-specific guidance, not a system Python fallback.
+        for code, hint in [
+            ("async def f(xs):\n    async with xs:\n        pass", "batching calls"),
+            ("pathlib.Path.home()", 'os.path.expanduser("~")'),
+            ("open('file.txt', 'x')", '`open(..., "x")` is not supported'),
+        ]:
+            guidance = await hint_for(code)
+            assert hint in guidance, (code, guidance)
+            assert "shell(" not in guidance
+    finally:
+        await rt.close()
 
-        # super()
-        super_code = (
-            "class A:\n    pass\nclass B(A):\n    def f(self):\n        return super()\nB().f()"
-        )
-        super_res = await rt.execute({"code": super_code}, dispatcher)
-        assert super_res.is_error
-        super_text = _text(super_res)
-        assert "Hint: Monty does not support `super()`" in super_text
 
-        # Subclassing builtins / Exception
-        for base in ("list", "Exception"):
-            sub_cls_res = await rt.execute({"code": f"class Sub({base}):\n    pass"}, dispatcher)
-            assert sub_cls_res.is_error, base
-            sub_cls_text = _text(sub_cls_res)
-            assert (
-                "Hint: Monty only supports inheriting from user-defined classes or `object`"
-                in sub_cls_text
-            )
-            assert 'await shell(command="python3 script.py")' in sub_cls_text
+@pytest.mark.asyncio
+@pytest.mark.parametrize("type_check", [True, False])
+async def test_sandbox_rejects_unsupported_file_options(type_check: bool) -> None:
+    rt = ProgrammaticToolRuntime(ProgrammaticToolCallingSettings(type_check=type_check))
+    rt.model_tools([], file_read=True)
+    try:
+        for code, error in [
+            ("open('f', 'r+')", "update modes"),
+            ("pathlib.Path('f').read_text(encoding='utf-8')", "takes no keyword arguments"),
+            ("pathlib.Path('f').write_text('x', encoding='utf-8')", "takes no keyword arguments"),
+        ]:
+            result = await rt.execute({"code": code}, RecordingDispatcher())
+            assert result.is_error and error in _text(result), (code, _text(result))
     finally:
         await rt.close()
 

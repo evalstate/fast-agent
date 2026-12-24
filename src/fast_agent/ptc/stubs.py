@@ -31,8 +31,9 @@ if TYPE_CHECKING:
 
     from fast_agent.ptc.catalog import PtcNameLedger
 
-# Modules importable inside Monty; a tool must not shadow them.
-SANDBOX_MODULES = frozenset(
+# ptc-vocab-v0: the comparison arm has no name ledger. Keep its original
+# reservations so e.g. io_tool cannot silently start dispatching to io.
+_PROFILE_MODULES = frozenset(
     {
         "annotationlib",
         "asyncio",
@@ -67,9 +68,28 @@ SANDBOX_MODULES = frozenset(
         "unicodedata",
     }
 )
+# All top-level modules advertised by the sandbox. Reserve the additional
+# names for new canonical bindings only; persisted assignments take priority.
+SANDBOX_MODULES = _PROFILE_MODULES | {
+    "ast",
+    "builtins",
+    "difflib",
+    "errno",
+    "heapq",
+    "html",
+    "io",
+    "operator",
+    "pydantic",
+    "quopri",
+    "shlex",
+    "string",
+    "textwrap",
+    "token",
+    "types",
+}
 # Helpers defined by the runtime (the prelude's settle, the store functions) must remain
 # callable alongside tool functions.
-_RESERVED_GLOBALS = frozenset(dir(builtins)) | SANDBOX_MODULES | {"settle"} | STORE_FUNCTION_NAMES
+_RESERVED_GLOBALS = frozenset(dir(builtins)) | {"settle"} | STORE_FUNCTION_NAMES
 _JSON_SCALAR_TYPES = {
     "string": "str",
     "integer": "int",
@@ -247,8 +267,10 @@ def build_functions(
     typed_dict_names: set[str] = set()
     # ptc-vocab-v0: preserve the parent rendering exactly in the comparison arm.
     ordered = tools if profile_names else sorted(tools, key=function_order)
+    modules = _PROFILE_MODULES if profile_names else SANDBOX_MODULES
+    globals_in_use = _RESERVED_GLOBALS | modules | reserved_names
     for tool in ordered:
-        candidate = _global_identifier(tool.name, reserved_names)
+        candidate = _global_identifier(tool.name, globals_in_use)
         if ledger is None:
             python_name = _unique(candidate, functions)
         else:
@@ -670,14 +692,13 @@ def _parameter_identifier(name: str) -> str:
     return f"{identifier}_" if keyword.iskeyword(identifier) else identifier
 
 
-def _global_identifier(name: str, reserved_names: frozenset[str] = frozenset()) -> str:
+def _global_identifier(name: str, reserved_names: frozenset[str]) -> str:
     identifier = _parameter_identifier(name)
     # Monty star-imports the type-check stubs, which skips private (``_``-prefixed) names,
     # so a tool function must have a public name to resolve during type checking.
     if identifier.startswith("_"):
         identifier = f"tool{identifier}"
-    reserved = identifier in _RESERVED_GLOBALS or identifier in reserved_names
-    return f"{identifier}_tool" if reserved else identifier
+    return f"{identifier}_tool" if identifier in reserved_names else identifier
 
 
 def _unique(name: str, existing: Mapping[str, object]) -> str:

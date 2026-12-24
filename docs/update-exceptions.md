@@ -434,7 +434,7 @@ the remaining differences in behavior and the import measurements.
   - `SandboxFilesystem.path_resolve()` and `path_absolute()` return
     `PurePosixPath` (typed `-> Any` over `AbstractOS`'s `-> str` annotation)
     rather than `str`.
-  - Why: in `pydantic-monty 1.7.0`, returning `str` from `path_resolve` /
+  - Why: in `pydantic-monty 1.8.0b4`, returning `str` from `path_resolve` /
     `path_absolute` hands a Python `str` back to sandbox code instead of a
     `PosixPath`, breaking `Path(...).resolve().exists()`.
   - Check on upgrade: check whether Monty wraps `str` returns from
@@ -444,14 +444,24 @@ the remaining differences in behavior and the import measurements.
 
 - **Read-only `HOME` passthrough for `os.path.expanduser("~")` (`src/fast_agent/ptc/files.py`)**
   - `SandboxFilesystem.__call__` allows `os.getenv("HOME")` (only `"HOME"`,
-    returning `Path.home().as_posix()` when `read=True`) while keeping all other
-    `os.getenv` / `os.environ` access blocked (`NOT_HANDLED`).
-  - Why: `pydantic-monty 1.7.0` implements `os.path.expanduser("~")` via
+    returning `Path.home().as_posix()` when `read=True`). Other environment
+    access remains subject to the configured allowlist.
+  - Why: `pydantic-monty 1.8.0b4` implements `os.path.expanduser("~")` via
     `os.getenv("HOME")` and lacks `Path.home()`.
   - Check on upgrade: if Monty adds a dedicated home-dir OS callback or
     `Path.home()` support, switch to that and remove the `os.getenv("HOME")`
     special case.
   - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`.
+
+- **Partial union attributes (`src/fast_agent/ptc/runtime.py`)**
+  - Monty 1.8.0b4 splits `unresolved-attribute` into `missing-attribute`
+    and `missing-union-attribute`. Only the latter can qualify for the
+    existing pre-execution retry. For example, `re.search(...).group(1)`
+    can work even though a regex match is optional. A real miss can fail
+    after a tool has run. Never replay a runtime error.
+  - Check on upgrade: verify concise diagnostic headers, both sides of
+    wrapped results, mixed errors, and exact dispatch counts on hits and
+    misses in `tests/unit/fast_agent/ptc/test_ptc_diagnostics.py`.
 
 - **Argument checking before dispatch (`src/fast_agent/ptc/runtime.py`)**
   - Monty can report an unpacked value against an omitted parameter or widen
@@ -467,18 +477,15 @@ the remaining differences in behavior and the import measurements.
   - Tests: `tests/unit/fast_agent/ptc/test_ptc_runtime.py`.
 
 - **Targeted Monty gap hints (`src/fast_agent/ptc/runtime.py`)**
-  - `_sandbox_gap_hint()` and `_syntax_error_result()` match `pydantic-monty 1.7.0`
-    error strings and emit concise 1-line hints for:
-    - `Path.home()`, `open(..., "x")` exclusive creation mode, and
-      `Source is too deeply nested`;
-    - `ModuleNotFoundError: No module named 'subprocess'` (`type_check=False`) and
-      unavailable stdlib imports (`io`, `string`, `difflib`, `heapq`, `struct`);
-    - `NotImplementedError: The monty syntax parser does not yet support ...`
-      (`del`, `yield`, method decorators `classmethod`/`staticmethod`/`property`,
-      `async for`, `try*/except*`);
-    - `Name \`super\`/\`staticmethod\`/\`classmethod\` used when not defined` and
-      `NameError: name 'super'/'staticmethod'/'classmethod' is not defined`;
-    - `TypeError: Monty does not support subclassing ...`.
+  - `_sandbox_gap_hint()` and `_syntax_error_result()` match `pydantic-monty 1.8.0b4`
+    diagnostics for:
+    - `Path.home()`, `open(..., "x")` exclusive creation mode, unknown
+      encodings and `Source is too deeply nested`;
+    - `subprocess` and unavailable stdlib modules such as `struct`;
+    - `async with`, `async for`, `except*`, `asyncio.Semaphore`,
+      unsupported subclassing and `gather(..., return_exceptions=True)`.
+      The latter is now an `unknown-argument` error before execution in
+      checked mode, but a runtime error with checking off.
   - Check on upgrade: re-run the real-Monty hint tests and remove or narrow
     individual matchers as upstream Monty adds support for those constructs or
     changes its error wording. If exclusive creation becomes available, also

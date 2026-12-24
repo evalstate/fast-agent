@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from fast_agent.ptc.builtin_docs import MEDIA_FORMATS_META, SHELL_NAME_META, shell_dialect
 from fast_agent.ptc.output import SLICE_FILE_NOTE, PtcOutputGuidance, shell_output_note
+from fast_agent.ptc.stubs import SANDBOX_MODULES
 from fast_agent.tools.edit_file_tool import EDIT_FILE_TOOL_NAME
 from fast_agent.utils.tool_names import POLL_PROCESS_TOOL_NAME, PROCESS_TOOL_NAME
 
@@ -71,19 +72,14 @@ async def settle(awaitable):
 # says what the sandbox is, how to call functions and what comes back. Keep every claim here
 # checked against Monty: models act on it literally.
 _INSTRUCTIONS = """\
-Run a Python script in a sandbox: a restricted Python 3.14 interpreter (Monty), separate from \
+Run a Python script in a sandbox: a restricted Python 3.15 interpreter (Monty), separate from \
 the machine's Python. Use `print()` or the final expression for text output \
 (capped at about {output_limit}; longer output loses its middle): compute counts, sorts, \
 filters, and compact per-item summaries in code rather than printing raw dumps.{final_call_note}
 {input_note}\
-- Sandbox Python: the only importable modules are annotationlib, asyncio, base64, binascii, bisect, \
-collections, colorsys, copy, csv, dataclasses, datetime, decimal, fnmatch, functools, hashlib, \
-itertools, json, keyword, math, os, os.path, pathlib, posixpath, random, re, stat, statistics, sys, time, \
-tomllib, typing and unicodedata. No other standard library (difflib, heapq, io, string, struct, \
-subprocess, ...), no packages. Module APIs are partial. `os.environ` and `os.getenv()` see only allowlisted variables. \
-Unsupported syntax: `super()`, \
-subclassing built-ins (except `object`), `@staticmethod`/`@classmethod`/`@property`, `yield`, \
-`del`, `async with`/`async for`, `except*`.
+- Sandbox imports: {modules}. Partial APIs; no external packages. \
+`os.environ` and `os.getenv()` see only allowlisted variables. Unsupported: \
+subclassing built-ins (except `object`), `async with`, `async for`, `except*`.
 - Python string syntax only: use `'...'`, `"..."`, or `'''...'''`/`\"\"\"...\"\"\"`, never \
 backticks (`` `...` ``); avoid nesting the same triple-quote delimiter inside a string \
 (write multi-line scripts to a file instead of embedding heredocs).
@@ -316,6 +312,7 @@ def render_instructions(
     attach = catalog.attach_media_function
     editor = catalog.builtin_function_name(EDIT_FILE_TOOL_NAME) if canonical else None
     return _INSTRUCTIONS.format(
+        modules=", ".join(sorted(SANDBOX_MODULES | {"os.path"})),
         final_call_note=(
             " Assign the final call's result to a variable to suppress its output."
             if canonical

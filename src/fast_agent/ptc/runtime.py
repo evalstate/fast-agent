@@ -146,29 +146,16 @@ SearchObserver = Callable[[str, dict[str, Any], ToolSearchResult], None]
 # Sandbox errors from trying to do I/O directly instead of through tool functions.
 _DIRECT_IO_ERROR = re.compile(
     r"PermissionError|Module `os` has no member"
-    r"|Cannot resolve imported module `(?:shutil|glob|io|socket|urllib|http|requests)"
+    r"|Cannot resolve imported module `(?:shutil|glob|socket|urllib|http|requests)"
 )
 # The same, when file operations are served by tools: only processes and other I/O are missing.
 _UNSUPPORTED_IO_ERROR = re.compile(
     r"Module `os` has no member"
-    r"|Cannot resolve imported module `(?:shutil|glob|io|socket|urllib|http|requests)"
-)
-# Built-in methods and standard-library modules the sandbox lacks. Models otherwise work around
-# them in sandbox code (e.g. a hand-rolled str.maketrans) instead of using the system Python.
-_BUILTIN_TYPES = (
-    r"(?:str|bytes|bytearray|int|float|complex|list|dict|set|frozenset|tuple|bool|range)"
-)
-_MISSING_BUILTIN = re.compile(
-    rf"AttributeError: (?:type object '{_BUILTIN_TYPES}'|'{_BUILTIN_TYPES}' object) "
-    r"has no attribute"
+    r"|Cannot resolve imported module `(?:shutil|glob|socket|urllib|http|requests)"
 )
 _MISSING_MODULE = re.compile(r"(?:Cannot resolve imported module `|No module named ')([^'`\n]+)")
 _MONTY_UNSUPPORTED_SYNTAX = re.compile(
     r"NotImplementedError: The monty syntax parser does not yet support ([^\n]+)"
-)
-_MONTY_UNSUPPORTED_BUILTIN = re.compile(
-    r"(?:Name `(super|staticmethod|classmethod)` used when not defined"
-    r"|NameError: name '(super|staticmethod|classmethod)' is not defined)"
 )
 _MONTY_UNSUPPORTED_SUBCLASS = re.compile(r"TypeError: Monty does not support subclassing\b")
 # A literal list inside `gather(*[... for x in [...]])` whose comprehension `]` was dropped.
@@ -1232,8 +1219,13 @@ def _argument_type_hints(detail: str, catalog: PtcCatalog) -> str:
 
 
 def _sandbox_gap_hint(detail: str, catalog: PtcCatalog) -> str:
-    """Point code that hit a missing built-in method or module at the system Python."""
-    if "gather() does not yet support keyword arguments" in detail:
+    """Explain unsupported sandbox operations without inventing tools."""
+    if (
+        "gather() does not yet support keyword arguments" in detail
+        or "error[unknown-argument] Argument `return_exceptions` does not match any known "
+        "parameter of function `gather`"
+        in detail
+    ):
         return (
             "\nHint: `asyncio.gather()` does not accept `return_exceptions=`; wrap each "
             "awaitable with `settle(...)` instead: "
@@ -1263,59 +1255,35 @@ def _sandbox_gap_hint(detail: str, catalog: PtcCatalog) -> str:
         return hint
     shell = catalog.shell_function
     fallback = f" or run a script via `{python_example(catalog)}`" if shell is not None else ""
-    if "TypeError: first argument must be string or compiled pattern" in detail:
-        return (
-            "\nHint: Monty's `re` expects text. If using a bytes pattern, "
-            f"use `data.find(b'...')` for literal matches{fallback}."
-        )
     if "LookupError: unknown encoding:" in detail:
-        return (
-            "\nHint: Monty's codec support is limited (no Latin-1). "
-            f"Check the encoding name{fallback}."
-        )
+        return f"\nHint: Check the encoding name{fallback}."
     syntax_match = _MONTY_UNSUPPORTED_SYNTAX.search(detail)
     if syntax_match is not None:
         construct = syntax_match.group(1).strip().rstrip(".")
         return f"\nHint: Monty does not support {construct}; rewrite without it{fallback}."
-    builtin_match = _MONTY_UNSUPPORTED_BUILTIN.search(detail)
-    if builtin_match is not None:
-        name = builtin_match.group(1) or builtin_match.group(2)
-        if name == "super":
-            return (
-                "\nHint: Monty does not support `super()`; call the base class method "
-                f"directly{fallback}."
-            )
-        return (
-            f"\nHint: Monty does not support `@{name}`; use a plain method or module-level "
-            "function instead."
-        )
     if _MONTY_UNSUPPORTED_SUBCLASS.search(detail) is not None:
         return (
             "\nHint: Monty only supports inheriting from user-defined classes or `object`; "
             f"use composition{fallback}."
         )
     mod_match = _MISSING_MODULE.search(detail)
-    if mod_match is not None:
-        mod_name = mod_match.group(1).split(".")[0]
-        sources = {s.casefold(): s for s in catalog.sources.values()}
-        if mod_name.casefold() in sources:
-            src = sources[mod_name.casefold()]
-            if catalog.search_active:
-                return (
-                    f"\nHint: `{mod_name}` is a tool source, not an importable module. "
-                    f'Discover its functions with `await search_tools(server="{src}")` '
-                    "and call them directly with `await`."
-                )
+    if mod_match is None:
+        return ""
+    mod_name = mod_match.group(1).split(".")[0]
+    sources = {s.casefold(): s for s in catalog.sources.values()}
+    if mod_name.casefold() in sources:
+        src = sources[mod_name.casefold()]
+        if catalog.search_active:
             return (
                 f"\nHint: `{mod_name}` is a tool source, not an importable module. "
-                "Call its pre-bound functions directly with `await`."
+                f'Discover its functions with `await search_tools(server="{src}")` '
+                "and call them directly with `await`."
             )
-    if not (_MISSING_BUILTIN.search(detail) or mod_match is not None):
-        return ""
-    hint = (
-        "\nHint: the sandbox's Python lacks this; it has a reduced standard library and "
-        "built-in methods, and no packages."
-    )
+        return (
+            f"\nHint: `{mod_name}` is a tool source, not an importable module. "
+            "Call its pre-bound functions directly with `await`."
+        )
+    hint = "\nHint: the sandbox's Python lacks this module; only the listed imports are available."
     if catalog.shell_function is not None:
         hint += (
             " Run code that needs it with the system Python: write it to a file and run "
@@ -1364,13 +1332,9 @@ def _returns_shell_output(tool: Tool) -> bool:
     return isinstance(properties, Mapping) and {"stdout", "stderr"} <= properties.keys()
 
 
-_ARGUMENT_TYPE_ERROR = re.compile(
-    r"^ptc\.py:(\d+):(\d+): error\[invalid-argument-type\].*Expected `(.+?)`, found `(.+?)`$"
-)
-_INFERRED_SHAPE_ERROR = re.compile(
-    r"error\[(?:unresolved-attribute|not-subscriptable|not-iterable|unsupported-operator)\]"
-    r"|error\[invalid-argument-type\] Method `__getitem__`"
-)
+_CHECKER_ERROR = re.compile(r"ptc\.py:([1-9]\d*):([1-9]\d*): error\[([\w-]+)\] (.+)")
+_UNION_ATTRIBUTE = re.compile(r"Attribute `[^`]+` is not defined on `.+` in union `.+`")
+_INFERRED_SHAPE_ERRORS = {"not-subscriptable", "not-iterable", "unsupported-operator"}
 _STRING_LITERALS = ('Literal["', 'list[Literal["')
 _WIDENED_STRINGS = frozenset({"str", "list[str]", "Unknown", "Any"})
 _INFERRED_DYNAMIC_TYPE = re.compile(r"\b(?:Unknown|Any)\b| \| ")
@@ -1390,14 +1354,11 @@ def _inline_mappings(code: str) -> set[tuple[int, int]]:
 
 
 def _only_false_positives(diagnostics: str, code: str) -> bool:
-    """Whether every diagnostic qualifies for a compatibility retry.
+    """Allow one unchecked run only if every pre-execution diagnostic qualifies.
 
-    Monty runs some functions its stubs omit. The checker also rejects argument values it
-    cannot type precisely (``**dict`` unpacking, widened ``str`` vs ``Literal``, inferred
-    unions or ``Unknown``/``Any`` from dynamic dict/list payloads) and dynamic dict/list
-    shapes (``unresolved-attribute``, ``not-subscriptable``, ``not-iterable``,
-    ``unsupported-operator``). High-precision checks (undefined names, bad imports, concrete
-    direct argument mismatches, invalid await) still fail fast before execution.
+    A missing attribute on one alternative (e.g. Match | None) can work at
+    runtime. An attribute absent from the entire type must still block the run.
+    Parse complete concise diagnostics, not error codes embedded in a literal.
     """
     lines = code.split("\n")
     try:
@@ -1408,32 +1369,41 @@ def _only_false_positives(diagnostics: str, code: str) -> bool:
         )
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return False
-    # A quoted literal can itself contain "Any", a union separator, or even an error code.
-    # Ignore its contents for retry decisions only; report the original diagnostics verbatim.
-    errors = [
-        _QUOTED_STRING.sub(r"\1\1", line) for line in diagnostics.splitlines() if "error[" in line
-    ]
-    return bool(errors) and all(
-        _STUB_GAP.search(error)
-        or _INFERRED_SHAPE_ERROR.search(error)
-        or _unknowable_argument(error, lines, inline)
-        for error in errors
-    )
+    errors = diagnostics.splitlines()
+    for error in errors:
+        match = _CHECKER_ERROR.fullmatch(error)
+        if not match:
+            return False
+        line, column, kind, detail = match.groups()
+        if kind == "missing-union-attribute" and _UNION_ATTRIBUTE.fullmatch(detail):
+            continue
+        if kind in _INFERRED_SHAPE_ERRORS or _STUB_GAP.fullmatch(detail):
+            continue
+        if kind != "invalid-argument-type":
+            return False
+        if detail.startswith("Method `__getitem__`"):
+            continue
+        if not _unknowable_argument(detail, lines, int(line), int(column), inline):
+            return False
+    return bool(errors)
 
 
-def _unknowable_argument(error: str, lines: list[str], inline: set[tuple[int, int]]) -> bool:
-    match = _ARGUMENT_TYPE_ERROR.match(error)
+def _unknowable_argument(
+    detail: str, lines: list[str], line: int, column: int, inline: set[tuple[int, int]]
+) -> bool:
+    # Ignore quoted contents such as "Any" and "a | b" only for retry decisions.
+    match = _EXPECTED_FOUND.search(_QUOTED_STRING.sub(r"\1\1", detail))
     if match is None:
         return False
-    line, column, expected, found = match.groups()
+    expected, found = match.groups()
     if _INFERRED_DYNAMIC_TYPE.search(found):
         return True
     # A named mapping's value can be compared with an omitted parameter.
     # Trust literal mismatches only if the unpack supplies explicit keys.
-    index, offset = int(line) - 1, int(column) - 1
+    index, offset = line - 1, column - 1
     if index < len(lines) and lines[index].startswith("**", offset):
         # Monty counts characters; the Python AST counts UTF-8 bytes.
-        position = (int(line), len(lines[index][:offset].encode()))
+        position = (line, len(lines[index][:offset].encode()))
         return position not in inline or (found != "None" and "Literal[" not in found)
     return expected.startswith(_STRING_LITERALS) and found in _WIDENED_STRINGS
 
