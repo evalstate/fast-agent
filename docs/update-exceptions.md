@@ -418,34 +418,29 @@ the remaining differences in behavior and the import measurements.
 
 ## `pydantic-monty`
 
-- **`sorted()` shim for `pathlib.Path` ordering (`src/fast_agent/ptc/prompt.py`)**
-  - `BASE_PRELUDE` wraps builtin `sorted()` so `sorted(paths)` (e.g.
-    `sorted(p.iterdir())`, `sorted(p.glob(...))`, `sorted(p.rglob(...))`) falls
-    back to `key=lambda p: p.parts` when `key is None` and all elements are
-    `pathlib.Path` instances.
-  - Why: `pydantic-monty 1.7.0` does not implement rich ordering comparisons
-    (`<`, `<=`, `>`, `>=`) on `PosixPath` (upstream PRs `#1471`, `#1543`).
-  - Check on upgrade: test `pathlib.Path("a") < pathlib.Path("b")` inside Monty;
-    remove the `BASE_PRELUDE` `sorted` wrapper once upstream supports `PosixPath`
-    ordering.
-  - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`.
+Monty 1.8.0b4 includes checker stubs for `map`, `os.walk` and `os.scandir`.
+These no longer need a retry or a hint exception. On upgrades, verify `map`
+in `test_ptc_runtime.py` and directory iteration with checking on and off
+across file-access modes in `test_ptc_files.py`.
 
-- **`next()` shim for eager generator expressions (`src/fast_agent/ptc/prompt.py`)**
-  - `BASE_PRELUDE` wraps builtin `next()` so `next(iterator, *default)` wraps a
-    `list` in `iter(...)` before calling `_builtin_next`.
-  - Why: `pydantic-monty 1.7.0` evaluates generator expressions eagerly as `list`,
-    causing `next(x for x in ... if ...)` to fail with
-    `TypeError: 'list' object is not an iterator`.
-  - Check on upgrade: test `next(x for x in [1, 2] if x > 1)` inside Monty
-    without the `BASE_PRELUDE` wrapper; remove the `next` shim once generator
-    expressions evaluate to lazy iterators.
-  - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`.
+- **Generator suspension (`src/fast_agent/ptc/runtime.py`)**
+  - Monty 1.8.0b4 supports lazy generators and native `next()`, but
+    [starred unpacking cannot suspend for host calls](https://github.com/pydantic/monty/blob/87776badcbdee75d8c053d4f51461750a510a8c2/docs/limitations/generators.md#L17-L25).
+    Both generator expressions and `yield` functions can hit this error. Suggest
+    `gather(*[...])` or `gather(*list(gen()))` for independent calls and a loop
+    for OS operations in synchronous consumers like `any`. Never replay: earlier
+    calls may have completed. `next(list)` is intentionally rejected as in CPython.
+  - Check on upgrade: when upstream's `test_llm_gather_fan_out` passes,
+    retire the tool hint and require successful dispatch in both checker modes
+    in `test_ptc_runtime.py::test_gather_generator_hint_preserves_prior_calls`.
+    Check `any` and `join` over `Path` reads independently before removing
+    the OS hint (see `test_ptc_files.py::test_generator_file_access_suggests_a_loop`).
 
 - **`PurePosixPath` return from `path_resolve()` / `path_absolute()` (`src/fast_agent/ptc/files.py`)**
   - `SandboxFilesystem.path_resolve()` and `path_absolute()` return
     `PurePosixPath` (typed `-> Any` over `AbstractOS`'s `-> str` annotation)
     rather than `str`.
-  - Why: in `pydantic-monty 1.7.0`, returning `str` from `path_resolve` /
+  - Why: in `pydantic-monty 1.8.0b4`, returning `str` from `path_resolve` /
     `path_absolute` hands a Python `str` back to sandbox code instead of a
     `PosixPath`, breaking `Path(...).resolve().exists()`.
   - Check on upgrade: check whether Monty wraps `str` returns from
@@ -454,29 +449,56 @@ the remaining differences in behavior and the import measurements.
   - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`.
 
 - **Read-only `HOME` passthrough for `os.path.expanduser("~")` (`src/fast_agent/ptc/files.py`)**
-  - `SandboxFilesystem.__call__` allows `os.getenv("HOME")` (only `"HOME"`,
-    returning `Path.home().as_posix()` when `read=True`) while keeping all other
-    `os.getenv` / `os.environ` access blocked (`NOT_HANDLED`).
-  - Why: `pydantic-monty 1.7.0` implements `os.path.expanduser("~")` via
+  - With `read=True`, `SandboxFilesystem` sets `HOME` to `Path.home().as_posix()`
+    for both `os.getenv()` and `os.environ`, overriding any supplied value.
+    Other environment access remains subject to the configured allowlist.
+  - Why: `pydantic-monty 1.8.0b4` implements `os.path.expanduser("~")` via
     `os.getenv("HOME")` and lacks `Path.home()`.
   - Check on upgrade: if Monty adds a dedicated home-dir OS callback or
     `Path.home()` support, switch to that and remove the `os.getenv("HOME")`
     special case.
   - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`.
 
+- **Partial union attributes (`src/fast_agent/ptc/runtime.py`)**
+  - Monty 1.8.0b4 splits `unresolved-attribute` into `missing-attribute`
+    and `missing-union-attribute`. Only the latter can qualify for the
+    existing pre-execution retry. For example, `re.search(...).group(1)`
+    can work even though a regex match is optional. A real miss can fail
+    after a tool has run. Never replay a runtime error.
+  - Check on upgrade: verify concise diagnostic headers, both sides of
+    wrapped results, mixed errors, and exact dispatch counts on hits and
+    misses in `tests/unit/fast_agent/ptc/test_ptc_diagnostics.py`.
+
+- **Argument checking before dispatch (`src/fast_agent/ptc/runtime.py`)**
+  - Monty can report an unpacked value against an omitted parameter or widen
+    a valid enum to `str`. `_only_false_positives()` permits a retry for
+    ambiguous named mappings, but rejects concrete `None` and literal
+    mismatches in inline `**{...}` calls. The host AST identifies explicit
+    keys only; it never evaluates values. Ignore quoted contents such as
+    `"Any"` when deciding whether to retry, not when reporting errors.
+  - Check on upgrade: compare valid `**kwargs` with omitted parameters and
+    nested objects against invalid literal arguments. Remove the unpacking
+    exception when upstream reliably distinguishes them. The checker is
+    not a substitute for validating inputs at the tool boundary.
+  - For explicitly typed `additionalProperties`, the canonical checker stub
+    narrows `**kwargs` only for scalar types without aliases or patterns.
+    Monty treats raw aliases as extras and can reject valid computed records
+    or `list[int]` values for `list[float]`. The model can still see the shape.
+    Recheck these examples before narrowing more types.
+  - Tests: `tests/unit/fast_agent/ptc/test_ptc_runtime.py`,
+    `tests/unit/fast_agent/ptc/test_ptc_argument_contract.py`.
+
 - **Targeted Monty gap hints (`src/fast_agent/ptc/runtime.py`)**
-  - `_sandbox_gap_hint()` and `_syntax_error_result()` match `pydantic-monty 1.7.0`
-    error strings and emit concise 1-line hints for:
-    - `Path.home()`, `open(..., "x")` exclusive creation mode, and
-      `Source is too deeply nested`;
-    - `ModuleNotFoundError: No module named 'subprocess'` (`type_check=False`) and
-      unavailable stdlib imports (`io`, `string`, `difflib`, `heapq`, `struct`);
-    - `NotImplementedError: The monty syntax parser does not yet support ...`
-      (`del`, `yield`, method decorators `classmethod`/`staticmethod`/`property`,
-      `async for`, `try*/except*`);
-    - `Name \`super\`/\`staticmethod\`/\`classmethod\` used when not defined` and
-      `NameError: name 'super'/'staticmethod'/'classmethod' is not defined`;
-    - `TypeError: Monty does not support subclassing ...`.
+  - `_direct_io_hint()`, `_sandbox_gap_hint()` and `_syntax_error_result()`
+    match `pydantic-monty 1.8.0b4` diagnostics for:
+    - `Path.home()`, `Path.expanduser()`, `open(..., "x")` exclusive creation, unknown
+      encodings and `Source is too deeply nested`;
+    - `subprocess`, `os.system()` and unavailable modules such as `shutil` and `struct`;
+    - `async with`, `async for`, `except*`, `asyncio.Semaphore`,
+      subclassing built-ins other than `object` and `type`, and
+      `gather(..., return_exceptions=True)`.
+      The latter is now an `unknown-argument` error before execution in
+      checked mode, but a runtime error with checking off.
   - Check on upgrade: re-run the real-Monty hint tests and remove or narrow
     individual matchers as upstream Monty adds support for those constructs or
     changes its error wording. If exclusive creation becomes available, also

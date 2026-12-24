@@ -73,6 +73,24 @@ definition (`●`). Only the second (`○`) adds tokens. Press **Ctrl+F** to
 filter by visibility or see which tools actually ran. The same filter works
 in the [Tools tab for one MCP server](../mcp/client-servers.md#inspect-tools-by-server).
 
+## What a batch looks like
+
+For example, if a server provides `get_orders(customer_id=...)` returning
+a list, the model can count orders for two customers without printing the
+orders themselves:
+
+```python
+ids = ["alice", "bob"]
+orders = await asyncio.gather(*[get_orders(customer_id=i) for i in ids])
+print({i: len(rows) for i, rows in zip(ids, orders)})
+```
+
+`asyncio` is already imported. The square brackets matter: Monty can run
+ordinary Python generators, but unpacking a generator of tool calls into
+`gather` can fail. To keep results even when one call fails, wrap each call
+in `settle(...)` and check for exceptions before using the results.
+A failed script does not undo calls that already ran.
+
 ## When to use Code Mode
 
 Try `--ptc` for batches of lookups or large results you can filter in code.

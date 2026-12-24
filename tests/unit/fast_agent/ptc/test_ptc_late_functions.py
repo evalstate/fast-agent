@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 
 import pytest
 from mcp_types import CallToolResult, TextContent, Tool
@@ -37,9 +39,11 @@ from fast_agent.ptc.mentions import (
     TOOL_DEFINITIONS_TAG,
     expand_tool_mentions,
 )
+from fast_agent.ptc.runtime import ProgrammaticToolRuntime
 from fast_agent.session import SessionHydrator
 from fast_agent.session.session_manager import SessionManager
 from fast_agent.tools.function_tool_loader import build_default_function_tool
+from fast_agent.tools.shell_runtime import ShellRuntime
 from fast_agent.tools.tool_surface import ToolExposure
 from fast_agent.types import RequestParams
 from fast_agent.ui.message_display_helpers import extract_user_attachments
@@ -161,6 +165,71 @@ async def _running(
         yield agent
     finally:
         await agent.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("options", "marker"),
+    [
+        ({"file_read": True}, "slice_file"),
+        ({"file_write": True}, "writing only"),
+        ({"tool_format": "freeform"}, "FREEFORM"),
+        ({"result_byte_limit": 33_000}, "about 33 KB"),
+    ],
+)
+def test_sent_description_tracks_capabilities(options: dict[str, Any], marker: str) -> None:
+    runtime = ProgrammaticToolRuntime(ProgrammaticToolCallingSettings())
+    original = runtime.model_tools([], **options)[0].description or ""
+    assert marker in original
+    runtime.mark_description_sent()
+
+    changed = runtime.model_tools([])[0].description or ""
+    assert marker not in changed
+    runtime.mark_description_sent()
+    # Ordinary late additions still leave the new prefix byte-identical.
+    assert runtime.model_tools(_mcp_tools("github", 1))[0].description == changed
+    assert runtime.model_tools([], **options)[0].description == original
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_sent_description_tracks_shell(tmp_path: Path, direct: bool) -> None:
+    tools = ShellRuntime(
+        activation_reason="test",
+        logger=logging.getLogger(__name__),
+        model_shell_tool_name="shell",
+        config=Settings(shell_execution=ShellSettings(tool_profile="luna_exec", show_bash=False)),
+        working_directory=tmp_path,
+    ).tools
+    runtime = ProgrammaticToolRuntime(
+        ProgrammaticToolCallingSettings(direct_tools=["shell"] if direct else [])
+    )
+    without_shell = runtime.model_tools([])[0].description
+    runtime.mark_description_sent()
+
+    with_shell = runtime.model_tools(tools)[0].description or ""
+    assert ("using the `shell` tool" if direct else "await shell(") in with_shell
+    runtime.mark_description_sent()
+    assert runtime.model_tools([*tools, *_mcp_tools("github", 1)])[0].description == with_shell
+    if not direct:
+        guided = runtime.model_tools(tools, output_guidance="helpers")[0].description or ""
+        assert "show(r)" in guided
+        runtime.mark_description_sent()
+        assert runtime.model_tools(tools)[0].description == with_shell
+        runtime.mark_description_sent()
+    assert runtime.model_tools([])[0].description == without_shell
+    if not direct:
+        # Only continuing history saw the old shell definitions.
+        assert runtime.description_versions()
+        assert not runtime.description_versions(use_history=False)
+
+
+@pytest.mark.asyncio
+async def test_empty_source_error_names_the_input_field() -> None:
+    runtime = ProgrammaticToolRuntime(ProgrammaticToolCallingSettings())
+    runtime.model_tools([], tool_format="freeform")
+    for arguments, field in [({}, "input"), ({"input": " "}, "input"), ({"code": ""}, "code")]:
+        result = await runtime.execute(arguments, AsyncMock())
+        assert result.is_error
+        assert f"`{field}` must be a non-empty string" in (get_text(result.content[0]) or "")
 
 
 @pytest.mark.asyncio

@@ -29,7 +29,9 @@ pytest.importorskip("pydantic_monty")
 
 
 @asynccontextmanager
-async def _agent(tmp_path: Path) -> AsyncGenerator[tuple[McpAgent, str]]:
+async def _agent(
+    tmp_path: Path, *, type_check: bool = True
+) -> AsyncGenerator[tuple[McpAgent, str]]:
     """Yield a code-only PTC agent working in ``tmp_path`` and its sandbox shell function."""
     environment = LocalEnvironment(logger=get_logger(__name__), working_directory=tmp_path)
     agent = McpAgent(
@@ -37,7 +39,7 @@ async def _agent(tmp_path: Path) -> AsyncGenerator[tuple[McpAgent, str]]:
         shell_environment=environment,
         context=Context(
             config=Settings(
-                ptc=ProgrammaticToolCallingSettings(enabled=True),
+                ptc=ProgrammaticToolCallingSettings(enabled=True, type_check=type_check),
                 shell_execution=ShellSettings(show_bash=False),
             )
         ),
@@ -482,6 +484,10 @@ async def test_acp_terminal_requires_an_adapter(context_only: bool) -> None:
         await agent.shutdown()
 
 
+async def _no_dispatch(_name, _arguments, _call_id) -> CallToolResult:
+    pytest.fail("Native file access must not dispatch MCP tools")
+
+
 @pytest.mark.asyncio
 async def test_named_mcp_tools_do_not_grant_host_filesystem_access(tmp_path) -> None:
     from fast_agent.ptc.runtime import ProgrammaticToolRuntime
@@ -495,17 +501,97 @@ async def test_named_mcp_tools_do_not_grant_host_filesystem_access(tmp_path) -> 
     )
     (tmp_path / "secret").write_text("not available")
 
-    async def call(_name, _arguments, _call_id) -> CallToolResult:
-        pytest.fail("Native file access must not dispatch MCP tools")
-
     try:
         result = await runtime.execute(
-            {"code": "open('secret').read()"}, call, cwd=tmp_path.as_posix()
+            {"code": "open('secret').read()"}, _no_dispatch, cwd=tmp_path.as_posix()
         )
     finally:
         await runtime.close()
     assert result.is_error and "PermissionError" in _text(result)
     assert "not available" not in _text(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("type_check", [True, False])
+@pytest.mark.parametrize("read", [True, False])
+@pytest.mark.parametrize("write", [True, False])
+@pytest.mark.parametrize("path", ["../shared", "link"])
+async def test_native_file_permissions_across_parent_and_symlink_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    type_check: bool,
+    read: bool,
+    write: bool,
+    path: str,
+) -> None:
+    from fast_agent.ptc.runtime import ProgrammaticToolRuntime
+
+    # The working directory resolves relative names; it is not a filesystem jail.
+    host = tmp_path / "host"
+    host.mkdir()
+    monkeypatch.chdir(host)
+    monkeypatch.setenv("HOME", host.as_posix())
+    work = tmp_path / "work"
+    work.mkdir()
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    if path == "link":
+        (work / "link").symlink_to(shared, target_is_directory=True)
+    source = shared / "input"
+    source.write_text("original")
+    code = f"""
+base = {path!r}
+def attempt(action):
+    try:
+        return action()
+    except PermissionError:
+        return "denied"
+
+reads = [
+    attempt(lambda: pathlib.Path(base, "input").read_text()),
+    attempt(lambda: open(base + "/input").read()),
+    [name for _, _, files in os.walk(base) for name in files],
+    attempt(lambda: [entry.name for entry in os.scandir(base)]),
+]
+writes = [
+    attempt(lambda: open(base + "/input", "w").write("new")),
+    attempt(lambda: pathlib.Path(base, "output").write_text("copy")),
+]
+[os.getenv("HOME"), reads, writes]
+"""
+    runtime = ProgrammaticToolRuntime(
+        ProgrammaticToolCallingSettings(enabled=True, type_check=type_check)
+    )
+    runtime.model_tools([], file_read=read, file_write=write)
+
+    try:
+        result = await runtime.execute({"code": code}, _no_dispatch, cwd=work.as_posix())
+    finally:
+        await runtime.close()
+
+    home, reads, writes = _value(result)
+    assert home == (Path.home().as_posix() if read else None)
+    if read:
+        assert reads == ["original", "original", ["input"], ["input"]]
+    else:
+        # os.walk ignores directory access errors by default.
+        assert reads == ["denied", "denied", [], "denied"]
+    assert writes == ([3, 4] if write else ["denied", "denied"])
+    assert source.read_text() == ("new" if write else "original")
+    output = shared / "output"
+    if write:
+        assert output.read_text() == "copy"
+    else:
+        assert not output.exists()
+
+
+def test_filesystem_leaves_unrelated_os_callbacks_to_monty() -> None:
+    from pydantic_monty import NOT_HANDLED
+
+    from fast_agent.ptc.files import SandboxFilesystem
+
+    files = SandboxFilesystem(read=True, write=True)
+    assert files(name="os.urandom", args=(1,), kwargs={}, is_async=True) is NOT_HANDLED
 
 
 @pytest.mark.asyncio
@@ -723,6 +809,9 @@ async def test_binary_chunked_write_past_read_limit_and_positional_overwrite(tmp
 
 @pytest.mark.asyncio
 async def test_sorted_pathlib_paths_matches_cpython_ordering(tmp_path: Path) -> None:
+    from pathlib import PurePosixPath
+
+    paths = ["a/b", "/a", "a", "a-b", ".", "/", "a.txt", "../b"]
     (tmp_path / "b.txt").write_text("b", encoding="utf-8")
     (tmp_path / "a.txt").write_text("a", encoding="utf-8")
     (tmp_path / "a-b").mkdir()
@@ -734,6 +823,7 @@ async def test_sorted_pathlib_paths_matches_cpython_ordering(tmp_path: Path) -> 
             agent,
             "import json\n"
             "root = pathlib.Path('.')\n"
+            f"paths = [pathlib.Path(s) for s in {paths!r}]\n"
             "iterdir_names = [p.name for p in sorted(root.iterdir())]\n"
             "glob_names = [p.name for p in sorted(root.glob('*.txt'))]\n"
             "set_names = [p.name for p in sorted(set(root.glob('*.txt')), reverse=True)]\n"
@@ -743,6 +833,7 @@ async def test_sorted_pathlib_paths_matches_cpython_ordering(tmp_path: Path) -> 
             "    'iterdir': iterdir_names,\n"
             "    'glob': glob_names,\n"
             "    'set_rev': set_names,\n"
+            "    'paths': [str(p) for p in sorted(paths)],\n"
             "    'parts': part_order,\n"
             "    'str': key_order,\n"
             "}))\n",
@@ -752,6 +843,7 @@ async def test_sorted_pathlib_paths_matches_cpython_ordering(tmp_path: Path) -> 
         assert payload["iterdir"] == ["a", "a-b", "a.txt", "b.txt"]
         assert payload["glob"] == ["a.txt", "b.txt"]
         assert payload["set_rev"] == ["b.txt", "a.txt"]
+        assert payload["paths"] == [str(p) for p in sorted(map(PurePosixPath, paths))]
         assert payload["parts"] == ["a/b", "a-b"]
         assert payload["str"] == ["a-b", "a/b"]
 
@@ -791,7 +883,10 @@ async def test_expanduser_works_without_exposing_other_env_vars(tmp_path: Path) 
     expected_home = Path.home().as_posix()
 
     async with _agent(tmp_path) as (agent, _):
-        expanded = await _run(agent, "os.path.expanduser('~/.fast-agent')")
+        path = "path = pathlib.Path('~/.fast-agent')\n"
+        failed = await _run(agent, path + "path.expanduser()")
+        assert failed.is_error and "os.path.expanduser(str(path))" in _text(failed)
+        expanded = await _run(agent, path + "str(pathlib.Path(os.path.expanduser(str(path))))")
         assert not expanded.is_error, _text(expanded)
         assert _value_text(expanded) == f"{expected_home}/.fast-agent"
 
@@ -799,15 +894,16 @@ async def test_expanduser_works_without_exposing_other_env_vars(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("type_check", [True, False])
 async def test_shell_environment_is_allowlisted_and_refreshed_per_run(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, type_check: bool
 ) -> None:
     monkeypatch.setenv("HC_TERMINAL_ID", "t25k")
     monkeypatch.setenv("HC_TERMINAL_SOCKET", "/run/example.sock")
     monkeypatch.setenv("EXAMPLE_API_KEY", "secret")
     monkeypatch.setenv("BUILD_ID", "first")
     monkeypatch.setenv("USER", "demo")
-    async with _agent(tmp_path) as (agent, _):
+    async with _agent(tmp_path, type_check=type_check) as (agent, _):
         assert agent.context is not None
         settings = agent.context.config
         assert settings is not None
@@ -836,22 +932,57 @@ async def test_shell_environment_is_allowlisted_and_refreshed_per_run(
 
 
 @pytest.mark.asyncio
-async def test_next_accepts_eager_generator_expressions(tmp_path: Path) -> None:
-    async with _agent(tmp_path) as (agent, _):
+@pytest.mark.parametrize("type_check", [True, False])
+async def test_next_consumes_generators_lazily(tmp_path: Path, type_check: bool) -> None:
+    async with _agent(tmp_path, type_check=type_check) as (agent, _):
         result = await _run(
             agent,
-            "first = next(x for x in [1, 2, 3] if x > 1)\n"
-            "fallback = next((x for x in [1, 2, 3] if x > 9), 'none')\n"
-            "from_iter = next(iter(['a', 'b']))\n"
-            "print(json.dumps([first, fallback, from_iter]))\n",
+            """
+seen = []
+def visit(x):
+    seen.append(x)
+    return x
+
+items = (visit(x) for x in [1, 2, 3] if x > 1)
+before = len(seen)
+first = next(items)
+after = len(seen)
+second = next(items, "none")
+fallback = next(items, "none")
+print(json.dumps([before, first, after, second, fallback, seen, next(iter(["a", "b"]))]))
+""",
         )
         assert not result.is_error, _text(result)
         payload = json.loads(_text(result).split("Output:\n", 1)[1])
-        assert payload == [2, "none", "a"]
+        assert payload == [0, 2, 1, 3, "none", [2, 3], "a"]
 
         empty = await _run(agent, "next(x for x in [] if x)")
         assert empty.is_error
         assert "StopIteration" in _text(empty)
+
+        not_iterator = await _run(agent, "next([1, 2])")
+        assert not_iterator.is_error
+        expected = "invalid-argument-type" if type_check else "TypeError"
+        assert expected in _text(not_iterator)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("type_check", [True, False])
+async def test_generator_file_access_suggests_a_loop(tmp_path: Path, type_check: bool) -> None:
+    (tmp_path / "a").write_text("yes")
+    async with _agent(tmp_path, type_check=type_check) as (agent, _):
+        paths = "paths = [pathlib.Path('a'), pathlib.Path('missing')]\n"
+        failed = await _run(agent, paths + "any(p.read_text() for p in paths)")
+        assert failed.is_error
+        assert "`for` loop" in _text(failed)
+        assert "gather" not in _text(failed)
+
+        gen = "def gen():\n    for p in paths:\n        yield p.read_text()\n"
+        failed = await _run(agent, paths + gen + "any(gen())")
+        assert failed.is_error and "`for` loop" in _text(failed)
+
+        fixed = await _run(agent, paths + "for p in paths:\n    if p.read_text():\n        break")
+        assert not fixed.is_error, _text(fixed)
 
 
 @pytest.mark.asyncio
