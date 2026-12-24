@@ -9,6 +9,7 @@ output and the final expression value are returned to the model.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import fnmatch
 import json
@@ -1373,38 +1374,67 @@ _INFERRED_SHAPE_ERROR = re.compile(
 _STRING_LITERALS = ('Literal["', 'list[Literal["')
 _WIDENED_STRINGS = frozenset({"str", "list[str]", "Unknown", "Any"})
 _INFERRED_DYNAMIC_TYPE = re.compile(r"\b(?:Unknown|Any)\b| \| ")
+_QUOTED_STRING = re.compile(r"""(["'])(?:\\.|(?!\1)[^\\])*\1""")
+
+
+def _inline_mappings(code: str) -> set[tuple[int, int]]:
+    """Locate ** arguments with explicit keys, not **kwargs, merges or comprehensions."""
+    return {
+        (node.lineno, node.col_offset)
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.keyword)
+        and node.arg is None
+        and isinstance(node.value, ast.Dict)
+        and all(isinstance(key, ast.Constant) for key in node.value.keys)
+    }
 
 
 def _only_false_positives(diagnostics: str, code: str) -> bool:
-    """Whether type checking failed only on code that runs as written.
+    """Whether every diagnostic qualifies for a compatibility retry.
 
     Monty runs some functions its stubs omit. The checker also rejects argument values it
     cannot type precisely (``**dict`` unpacking, widened ``str`` vs ``Literal``, inferred
     unions or ``Unknown``/``Any`` from dynamic dict/list payloads) and dynamic dict/list
     shapes (``unresolved-attribute``, ``not-subscriptable``, ``not-iterable``,
     ``unsupported-operator``). High-precision checks (undefined names, bad imports, concrete
-    wrong tool arguments, invalid await) still fail fast before execution.
+    direct argument mismatches, invalid await) still fail fast before execution.
     """
-    lines = code.splitlines()
-    errors = [line for line in diagnostics.splitlines() if "error[" in line]
+    lines = code.split("\n")
+    try:
+        inline = (
+            _inline_mappings(code)
+            if "**" in code and "invalid-argument-type" in diagnostics
+            else set()
+        )
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    # A quoted literal can itself contain "Any", a union separator, or even an error code.
+    # Ignore its contents for retry decisions only; report the original diagnostics verbatim.
+    errors = [
+        _QUOTED_STRING.sub(r"\1\1", line) for line in diagnostics.splitlines() if "error[" in line
+    ]
     return bool(errors) and all(
         _STUB_GAP.search(error)
         or _INFERRED_SHAPE_ERROR.search(error)
-        or _unknowable_argument(error, lines)
+        or _unknowable_argument(error, lines, inline)
         for error in errors
     )
 
 
-def _unknowable_argument(error: str, lines: list[str]) -> bool:
+def _unknowable_argument(error: str, lines: list[str], inline: set[tuple[int, int]]) -> bool:
     match = _ARGUMENT_TYPE_ERROR.match(error)
     if match is None:
         return False
     line, column, expected, found = match.groups()
-    index = int(line) - 1
-    if index < len(lines) and lines[index][int(column) - 1 :].startswith("**"):
-        return True
     if _INFERRED_DYNAMIC_TYPE.search(found):
         return True
+    # A named mapping's value can be compared with an omitted parameter.
+    # Trust literal mismatches only if the unpack supplies explicit keys.
+    index, offset = int(line) - 1, int(column) - 1
+    if index < len(lines) and lines[index].startswith("**", offset):
+        # Monty counts characters; the Python AST counts UTF-8 bytes.
+        position = (int(line), len(lines[index][:offset].encode()))
+        return position not in inline or (found != "None" and "Literal[" not in found)
     return expected.startswith(_STRING_LITERALS) and found in _WIDENED_STRINGS
 
 

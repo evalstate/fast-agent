@@ -4,7 +4,7 @@
 
 **Starting point:** fast-agent `0.11.5` at `d0c012cfb` (the later shell-test-only commit does not change PTC). Local trial outputs are in `.artifacts/monty-1.8.0b4/` and `.artifacts/ptc-file-panel-{01,02}/`, not required to build or test the project. Archive the inputs, aggregate results and review findings separately; never check in histories or provider credentials.
 
-**Progress:** M1 baseline reviewed. M2a is an uncommitted candidate; revise it before accepting it. M2b has experimental evidence, not a production implementation. The pin is unchanged. Next: M2a → M2b + M3 together → M4a/b/c → M6. M5 is optional.
+**Progress:** M1 baseline reviewed. M2a reviewed and accepted on both pins. M2b has experimental evidence, not a production implementation. The pin is unchanged. Next: M2b + M3 together → M4a/b/c → M6. M5 is optional.
 
 ## Decision: preserve short scripts by handling diagnostics correctly
 
@@ -156,3 +156,9 @@ Access checks include actual file contents and non-creation. Existing limit, can
 ### Revised plan review
 
 Astra and Claude Code both identified short scripts that a three-shape allowlist would reject. On the two pins, the same unguarded envelope `.get()`, typed dictionary lookup and regex `.groups()`, `.start()` and `.span()` ran on 1.7 and were blocked on stock beta. In a separate mixed control both versions reported the final invalid argument after 60 attribute diagnostics and dispatched nothing. These observations motivate the category-based M2b tests above. The 28/30 experimental result used narrower matching; the revised classifier still needs implementation and full comparison.
+
+### M2a acceptance record
+
+The revised classifier retains valid named mappings, merges and comprehensions. For an `invalid-argument-type` diagnostic on a `**` argument it uses host AST positions to distinguish explicit keys, including multiline and parenthesized dictionaries. It never evaluates sandbox expressions. An ambiguous named mapping can still pass an incorrect value. No changes to the tool boundary or pin.
+
+Astra and Claude Code reviewed the diff. The 29 focused tests passed on both pins, including the nullable and omitted-parameter controls, plus separate probes for Unicode columns and computed mappings. M2a PTC + contract panel: 1,863 passed on 1.7; 1,850 passed / exactly the same 13 known failures on beta (before the M2b test file). No new inference. Rollback point: `d7fd6038f`.

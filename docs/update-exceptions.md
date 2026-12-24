@@ -453,6 +453,19 @@ the remaining differences in behavior and the import measurements.
     special case.
   - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`.
 
+- **Argument checking before dispatch (`src/fast_agent/ptc/runtime.py`)**
+  - Monty can report an unpacked value against an omitted parameter or widen
+    a valid enum to `str`. `_only_false_positives()` permits a retry for
+    ambiguous named mappings, but rejects concrete `None` and literal
+    mismatches in inline `**{...}` calls. The host AST identifies explicit
+    keys only; it never evaluates values. Ignore quoted contents such as
+    `"Any"` when deciding whether to retry, not when reporting errors.
+  - Check on upgrade: compare valid `**kwargs` with omitted parameters and
+    nested objects against invalid literal arguments. Remove the unpacking
+    exception when upstream reliably distinguishes them. The checker is
+    not a substitute for validating inputs at the tool boundary.
+  - Tests: `tests/unit/fast_agent/ptc/test_ptc_runtime.py`.
+
 - **Targeted Monty gap hints (`src/fast_agent/ptc/runtime.py`)**
   - `_sandbox_gap_hint()` and `_syntax_error_result()` match `pydantic-monty 1.7.0`
     error strings and emit concise 1-line hints for:

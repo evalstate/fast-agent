@@ -91,6 +91,17 @@ TOOLS = [
     Tool(name="execute", description="Shell", input_schema={"type": "object"}),
 ]
 _RECORD = Tool(name="record", input_schema={"type": "object"}, output_schema={"type": "object"})
+_TAKE = Tool(
+    name="take",
+    input_schema={
+        "type": "object",
+        "properties": {
+            "n": {"type": "integer"},
+            "mode": {"type": "string", "enum": ["small", "large"]},
+        },
+        "required": ["n"],
+    },
+)
 
 
 class RecordingDispatcher:
@@ -1208,8 +1219,75 @@ async def test_typed_arguments_built_outside_the_call_get_a_hint(runtime) -> Non
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "code",
+    [
+        "await take(n='Any')",
+        "await take(n='a | b')",
+        """await take(n='"Unknown"')""",
+        "await take(n=('Any',))",
+        "await take(n='error[not-iterable]')",
+        "await take(**{'n': 'bad'})",
+        "await take(**({'n': None}))",
+        "x = '☃'; await take(**\n    {'n': 'bad'})",
+        "await take(** {'n': 1, 'mode': 'unlisted'})",
+        "await take(n=r.get('n'))\nawait take(n='Any')",
+    ],
+)
+async def test_bad_literal_arguments_prevent_all_dispatch(runtime, code) -> None:
+    runtime.model_tools([_RECORD, _TAKE])
+    dispatch = RecordingDispatcher()
+
+    result = await runtime.execute({"code": "r = await record()\n" + code}, dispatch)
+
+    assert result.is_error and "NOT executed" in _text(result)
+    assert "error[invalid-argument-type]" in _text(result)
+    assert dispatch.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("argument", ["kwargs", "{'n': None}"])
+async def test_nullable_unpacked_argument_with_omitted_enum(runtime, argument) -> None:
+    nullable = Tool(
+        name="nullable",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "n": {"type": ["integer", "null"]},
+                "mode": {"type": "string", "enum": ["small", "large"]},
+            },
+            "required": ["n"],
+        },
+    )
+    runtime.model_tools([nullable])
+    dispatch = RecordingDispatcher()
+    result = await runtime.execute(
+        {"code": "kwargs = {'n': None}\n" + f"await nullable(**{argument})"}, dispatch
+    )
+
+    assert not result.is_error, _text(result)
+    assert dispatch.calls == [("nullable", {"n": None})]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "code, expected_call",
     [
+        ("kwargs = {'n': 1}\nawait take(**kwargs)", ("take", {"n": 1})),
+        (
+            # Monty checks the customer ID against the omitted status parameter too.
+            (
+                "from typing import Literal\nv: Literal['c'] = 'c'\n"
+                "kwargs = {'customer_id': v}\nawait orders__get_orders(**kwargs)"
+            ),
+            ("orders__get_orders", {"customer_id": "c"}),
+        ),
+        (
+            (
+                "from typing import Literal\nv: Literal['c'] = 'c'\n"
+                "kwargs = {'customer_id': v}\nawait orders__get_orders(**{**kwargs})"
+            ),
+            ("orders__get_orders", {"customer_id": "c"}),
+        ),
         (
             "statuses = ['open']\nfor status in statuses:\n    await orders__get_orders(customer_id='c', status=status)",
             ("orders__get_orders", {"customer_id": "c", "status": "open"}),
@@ -1225,8 +1303,8 @@ async def test_typed_arguments_built_outside_the_call_get_a_hint(runtime) -> Non
     ],
 )
 async def test_arguments_the_checker_cannot_type_still_run(runtime, code, expected_call) -> None:
-    """Widened Literal strings and ``**dict`` values are left to the tool to validate."""
-    runtime.model_tools([*TOOLS, Tool(name="find", input_schema=_OBJECT_ARGUMENTS)])
+    """Widened Literal strings and inferred ``**dict`` shapes can still be valid."""
+    runtime.model_tools([*TOOLS, _TAKE, Tool(name="find", input_schema=_OBJECT_ARGUMENTS)])
     dispatch = RecordingDispatcher()
 
     result = await runtime.execute({"code": code}, dispatch)
@@ -2110,6 +2188,16 @@ async def test_guarded_regex_after_tool_call(runtime, guard, expected) -> None:
             "done",
             [("record", {}), ("orders__get_orders", {"customer_id": "abc"})],
         ),
+        (
+            "x = await record()\nawait orders__get_orders(**{'customer_id': x.get('s')})",
+            "done",
+            [("record", {}), ("orders__get_orders", {"customer_id": "abc"})],
+        ),
+        (
+            "x = await record()\nawait orders__get_orders(customer_id='c' if x else None)",
+            "done",
+            [("record", {}), ("orders__get_orders", {"customer_id": "c"})],
+        ),
         ("(await label()).upper()", "ABC", [("label", {})]),
         ("(await label())[0]", "a", [("label", {})]),
     ],
@@ -2119,6 +2207,8 @@ async def test_guarded_regex_after_tool_call(runtime, guard, expected) -> None:
         "optional_iter",
         "optional_op",
         "optional_arg",
+        "optional_unpack",
+        "optional_literal",
         "wrapped_attr",
         "wrapped_sub",
     ],
