@@ -4,7 +4,7 @@
 
 **Starting point:** fast-agent `0.11.5` at `d0c012cfb` (the later shell-test-only commit does not change PTC). Local trial outputs are in `.artifacts/monty-1.8.0b4/` and `.artifacts/ptc-file-panel-{01,02}/`, not required to build or test the project. Archive the inputs, aggregate results and review findings separately; never check in histories or provider credentials.
 
-**Progress:** M4c resumed with explicit acceptance of Monty's [starred generator limitation](#m4c-decision). Synchronous consumers of OS calls have the same limitation. Retain the compact inventory (skip optional M5); proceed to M6. No release approval implied.
+**Progress:** M1–M4 complete on the integration branch. M5 skipped: the inventory stays. See the [generator trade-off](#m4c-decision) and [validation record](#m6-validation-record) before deciding on a prerelease. No release approval implied.
 
 ## Decision: preserve short scripts by handling diagnostics correctly
 
@@ -184,6 +184,7 @@ The initial M4c attempt was reverted to isolate a regression that persists even 
 import asyncio
 from pydantic_monty import AsyncMonty
 
+
 async def main():
     calls = []
 
@@ -199,6 +200,7 @@ async def main():
             finally:
                 print("calls:", calls)
 
+
 asyncio.run(main())
 ```
 
@@ -206,11 +208,20 @@ asyncio.run(main())
 
 With fast-agent, both checker modes, with and without the `next` wrapper, showed the same beta failure. A generator of three `settle(...)` calls also went from three dispatches to zero. Native `next` on pure generators passed lazy consumption, default and exhaustion checks; `next(list)` correctly fails without the shim.
 
-Both reviewers initially recommended waiting. Upstream [explicitly marked the same example as an expected failure](https://github.com/pydantic/monty/commit/92b3277b5755f9643e0212f6b988978b1657ab32). The user accepted this limitation. Remove the `next` wrapper, do not rewrite scripts or replay failures, and suggest a list comprehension on the generator suspension error. Test completed-call reporting and a separate corrected submission with both checker modes. Revisit when upstream's `test_llm_gather_fan_out` passes.
+Both reviewers initially recommended waiting. Upstream [explicitly marked the same example as an expected failure](https://github.com/pydantic/monty/commit/92b3277b5755f9643e0212f6b988978b1657ab32). The user accepted this limitation. We removed the `next` wrapper and added a list-comprehension hint on the generator suspension error. No rewriting or replay. Both checker modes have tests for completed-call reporting and a separate corrected submission. Revisit when upstream's `test_llm_gather_fan_out` passes.
 
 #### Static gather backtest
 
-Two independent local AST scans used the M0 indexes. The unit is a parsed outer script containing a direct `asyncio.gather` call with the indicated starred argument, counted once per shape. List literals are separate from list comprehensions. Earlier scripts are not replayed.
+Two independent local AST scans used the M0 indexes. To compare `gather(*(` with `gather(*[`, count actual `asyncio.gather` call sites by their first argument, not textual matches. The AST ignores whitespace, strings and comments. `*[` includes list comprehensions and explicit list literals. No archived script was executed.
+
+| Cohort | `*(… for …)` | `*[…]` | Of which list comprehensions | Generator share of these forms |
+|---|---:|---:|---:|---:|
+| Work | 55 | 11,780 | 11,780 | 0.46% |
+| Benchmark | 1 | 1,792 | 1,750 | 0.056% |
+
+Restricting to a function name in the element, filter or explicit list matching a recorded dispatch in the same script, the corresponding counts are 55 vs 11,679 in work and 0 vs 1,690 in benchmarks (including 41 explicit lists).
+
+For comparison, the following counts **scripts**, once per shape, allowing a starred argument in any position:
 
 | Cohort | Matched / parsed | `*(… for …)` | `*[… for …]` | Literal `*[…]` |
 |---|---:|---:|---:|---:|
@@ -221,4 +232,14 @@ All 55 work cases had no recorded outer error, spanned four session directories,
 
 A separate file-operation name screen found 33 work scripts and six benchmark scripts with potential OS calls inside generators. This includes consumers that may work and name collisions; these are not counted as failures. Real `join` / `any` probes with `Path.read_text` / `Path.exists` worked on 1.7 but hit the same suspension limit on the beta. Recommend a loop on that specific OS error, preserving early exit rather than encouraging eager reads.
 
-M4c passed 1,923 PTC and contract-panel tests after both reviews. The list example already appears in the instructions. No new prompt guidance or inference run: the M3 and M4 minimal, Bash and PowerShell descriptions were byte-identical. The 1.7 integration rollback point is `7dbb500ff`.
+M4c passed both reviews and 1,923 PTC and contract-panel tests. The list example already appears in the instructions. No new prompt guidance or inference run: the M3 and M4 minimal, Bash and PowerShell descriptions were byte-identical. The 1.7 integration rollback point is `7dbb500ff`.
+
+### M6 validation record
+
+- The integration branch at `e889ad52c` removes both prelude wrappers and `_STUB_GAP` including its hint exception. The one pre-execution checker fallback remains; no runtime retries. Compared with `7dbb500ff`, the three PTC production files are 26 lines shorter in total.
+- Matched outcomes, dispatches and retry counts on the 140 controls, 30 first proposals and 18 missing-data cases were identical to M3. All four synthetic session chains (upfront/deferred × checked/unchecked) passed the 1.7 → beta → 1.7 round trip. Both checker modes enforced the 200 ms and 32 MiB test limits and ran a fresh script afterwards.
+- On Linux x86-64 the installed fast-agent wheel passed clean pip and uv installs, dependency checks and execution smokes on 3.12–3.15. A separate project and `uv tool` install passed on 3.14, as did the plugin CLI and package install tests. All 85 locked Monty wheel hashes matched non-yanked PyPI entries with no platform tags lost from 1.7. Retained six local wheels (umbrella, runtime and four clients). Other platforms were not executed.
+- Ruff format, lint, ty, dead code, CPD and internal resource checks passed. The only formatting fix was two blank lines in the Markdown reproducer.
+- Full locked unit suites, Linux: 18,458 passed / 14 skipped on 3.14.9 and 18,457 passed / 15 skipped on 3.15.1 **including focused reruns**. Both initial runs failed a GitHub README fetch (no network) and a read-only rename test (user namespace retained capabilities). Both complete test files passed in the same environments with normal permissions/network (67 each). The rename test also passed offline after dropping capabilities.
+- Python 3.12.15 integration: 623 passed, 21 skipped including reruns. The offline run had 612 passes and eight patch CLI stderr failures because the runner exported `UV_NO_SYNC=1` to nested commands outside a project. All 16 patch CLI tests passed unchanged without that variable. The three separately run URL/config checks also passed.
+- Astra and Claude Code found no migration-specific blocker, conditional on explaining the CI failures above. Hold the release for explicit beta sign-off, including the OS-generator trade-off. Document both generator limitations and the intentional `next(list)` change in release notes. The latest stable at validation was 1.7.0; rerun these gates on a newer release before changing the pin.
