@@ -88,9 +88,10 @@
 | `ergo` | `hf` | Text | `json` (schema) | — | — | — |
 | `glimmer` | `hf` | Text, Vision | — | effort: `low`, `medium`, `high`, `xhigh`<br>Example: `glimmer?reasoning=high` | — | — |
 | `glm52` | `hf` | Text | `json` (object) | effort: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `off`<br>Example: `glm52?reasoning=max` | — | — |
+| `glm53` | `hf` | Text | `json` (object) | effort: `low`, `high`, `max`<br>Example: `glm53?reasoning=max` | — | — |
 | `glm53flash` | `hf` | Text, Vision | `json` (object) | effort: `low`, `high`, `max`<br>Example: `glm53flash?reasoning=max` | — | — |
 | `glm5` | `hf` | Text | `json` (schema) | toggle: `on`, `off`<br>Example: `glm5?reasoning=off` | — | — |
-| `glm` | `hf` | Text | `json` (object) | effort: `low`, `high`, `max`<br>Example: `glm?reasoning=max` | — | — |
+| `glm` | `hf` | Text | `json` (schema) | effort: `low`, `high`, `max`<br>Example: `glm?reasoning=max` | — | — |
 | `google/gemma-4-26b-a4b-it` | `hf` | Text, Vision | `json` (schema) | toggle: `on`, `off`<br>Example: `google/gemma-4-26b-a4b-it?reasoning=off` | — | — |
 | `google/gemma-4-31b-it` | `hf` | Text, Vision | `json` (schema) | toggle: `on`, `off`<br>Example: `google/gemma-4-31b-it?reasoning=off` | — | — |
 | `gpt-oss-20b` | `hf` | Text | `json` (schema) | — | — | — |

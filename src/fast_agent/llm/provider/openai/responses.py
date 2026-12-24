@@ -122,6 +122,7 @@ from fast_agent.llm.provider.streaming_timeouts import (
     resolve_extended_stream_start_timeout,
     with_stream_idle_timeout,
 )
+from fast_agent.llm.provider.tls_errors import ProviderTLSError, is_tls_verification_error
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import format_reasoning_setting, parse_reasoning_setting
 from fast_agent.llm.request_params import RequestParams
@@ -782,6 +783,7 @@ class ResponsesLLM(
             headers=headers,
             timeout_seconds=timeout_seconds,
             keepalive_options=self._websocket_keepalive_options(),
+            ssl_context=self._provider_ssl_context if url.lower().startswith("wss://") else None,
         )
 
     def _new_ws_request_planner(self) -> ResponsesWsRequestPlanner:
@@ -1003,10 +1005,18 @@ class ResponsesLLM(
     ) -> None:
         """Resolve request-scoped provider routing before constructing a client."""
 
+    @property
+    def _classify_provider_tls_errors(self) -> bool:
+        return True
+
+    def _responses_http_client(self, **kwargs: Any) -> DefaultAioHttpClient:
+        base_url = self._base_url() or os.getenv("OPENAI_BASE_URL")
+        return DefaultAioHttpClient(**self._provider_http_options(base_url), **kwargs)
+
     def _responses_client(self) -> AsyncOpenAI:
         from fast_agent.llm.provider.openai.llm_openai import _build_provider_client
 
-        return _build_provider_client(self, DefaultAioHttpClient, AsyncOpenAI)
+        return _build_provider_client(self, self._responses_http_client, AsyncOpenAI)
 
     def _adjust_schema(self, input_schema: dict[str, Any], model_name: str) -> dict[str, Any]:
         result = (
@@ -1920,7 +1930,8 @@ class ResponsesLLM(
                 "Please check that your API key is valid and not expired.",
             ) from e
         except APIError as error:
-            self.logger.error("Streaming APIError during Responses completion", exc_info=error)
+            if not is_tls_verification_error(error):
+                self.logger.error("Streaming APIError during Responses completion", exc_info=error)
             raise
 
     @asynccontextmanager
@@ -2373,7 +2384,7 @@ class ResponsesLLM(
 
     def _handle_retry_failure(self, error: Exception) -> PromptMessageExtended | None:
         """Persist exhausted provider failures, without hiding programming/config errors."""
-        if isinstance(error, (APIError, ResponsesWebSocketError, TimeoutError)):
+        if isinstance(error, (APIError, ResponsesWebSocketError, TimeoutError, ProviderTLSError)):
             model_name = self.default_request_params.model or DEFAULT_RESPONSES_MODEL
             return build_stream_failure_response(self.provider, error, model_name)
         return None

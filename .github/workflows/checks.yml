@@ -3,6 +3,10 @@ name: tests
 on:
   workflow_call:
 
+# Pin uv as well as setup-python: the checkout contains a .python-version.
+env:
+  UV_PYTHON: "3.15"
+
 jobs:
   format:
     runs-on: ubuntu-latest
@@ -17,7 +21,7 @@ jobs:
       - name: "Set up Python"
         uses: actions/setup-python@v7
         with:
-          python-version: "3.14"
+          python-version: ${{ env.UV_PYTHON }}
 
       - name: Install the project
         run: |
@@ -39,7 +43,7 @@ jobs:
       - name: "Set up Python"
         uses: actions/setup-python@v7
         with:
-          python-version: "3.14"
+          python-version: ${{ env.UV_PYTHON }}
 
       - name: Set up Java
         uses: actions/setup-java@v6
@@ -67,19 +71,18 @@ jobs:
         run: uv run scripts/check_internal_resources.py
 
   unit-test:
-    name: Unit (Python ${{ matrix.python-version }}, ${{ matrix.shard.name }})
+    name: Unit (${{ matrix.shard.name }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.14", "3.15"]
         shard:
           - name: llm
             paths: tests/unit/fast_agent/llm tests/unit/llm
             args: ""
           - name: ui-commands-ptc
             paths: tests/unit/fast_agent/ui tests/unit/fast_agent/commands tests/unit/fast_agent/ptc
-            args: ""
+            args: --dist=worksteal
           - name: other
             paths: tests/unit
             args: >-
@@ -99,14 +102,16 @@ jobs:
       - name: "Set up Python"
         uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: ${{ env.UV_PYTHON }}
 
       - name: Install the project
         run: |
-          uv sync --locked --group dev --python ${{ matrix.python-version }}
+          uv sync --locked --group dev
 
       - name: Run unit tests
-        run: uv run pytest ${{ matrix.shard.paths }} ${{ matrix.shard.args }} -n auto -q -ra --durations=20
+        run: |
+          uv run python --version
+          uv run pytest ${{ matrix.shard.paths }} ${{ matrix.shard.args }} -n auto -q -ra --durations=20
 
   integration-test:
     name: Integration (${{ matrix.name }})
@@ -137,7 +142,7 @@ jobs:
       - name: "Set up Python"
         uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: ${{ env.UV_PYTHON }}
 
       - name: Install the project
         run: |
@@ -145,19 +150,47 @@ jobs:
 
       - name: Run integration tests
         # Keep each file together so module-scoped ACP processes are reused.
-        run: uv run pytest -n 2 --dist loadfile -v --durations=20 ${{ matrix.path }} ${{ matrix.args }}
+        run: |
+          uv run python --version
+          uv run pytest -n 2 --dist loadfile -v -ra --durations=20 ${{ matrix.path }} ${{ matrix.args }}
 
-  test:
-    name: test
+  optional-tests:
+    name: Optional dependency contracts
     runs-on: ubuntu-latest
-    needs:
-      - unit-test
-      - integration-test
+    env:
+      # onnxruntime 1.32 has no CPython 3.15 wheel.
+      UV_PYTHON: "3.14"
+      # Exercise the DuckDB CLI's encoding handling, not Python's UTF-8 mode.
+      PYTHONUTF8: "0"
     steps:
-      - name: Report combined status
-        run: echo "unit-test and integration-test completed"
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          enable-cache: true
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.UV_PYTHON }}
+
+      - name: Test privacy, Parquet, DuckDB CLI and Trackio without skips
+        run: |
+          uv run --locked --group optional-tests --extra privacy --extra batch-parquet --extra trackio \
+            pytest -v -ra --junitxml="$RUNNER_TEMP/optional.xml" \
+            tests/unit/fast_agent/privacy/test_viterbi.py \
+            tests/unit/fast_agent/batch/test_input.py::test_parquet_rows_and_count_with_duckdb_engine \
+            tests/unit/fast_agent/batch/test_duckdb_cli_encoding.py \
+            tests/unit/fast_agent/batch/test_trackio_install.py
+          python - "$RUNNER_TEMP/optional.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          if ET.parse(sys.argv[1]).find(".//skipped") is not None:
+              sys.exit("Optional dependency tests must run without skips")
+          PY
 
   package-test:
+    name: Minimum Python (3.12, wheel and runtime)
+    env:
+      UV_PYTHON: "3.12"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -170,14 +203,28 @@ jobs:
       - name: "Set up Python"
         uses: actions/setup-python@v7
         with:
-          python-version: "3.14"
-
-      - name: Install the project
-        run: |
-          uv sync --locked --group dev
-
-      - name: Run plugin CLI env smoke test
-        run: FAST_AGENT_BIN="$PWD/.venv/bin/fast-agent" bash scripts/test_plugins_cli_env.sh
+          python-version: ${{ env.UV_PYTHON }}
 
       - name: Run package install test
         run: bash scripts/test_package_install.sh
+
+      - name: Exercise async execution, startup imports, terminal handoff and stdio MCP
+        run: |
+          uv run --locked pytest -q -ra \
+            tests/unit/fast_agent/core/test_asyncio_executor.py \
+            tests/unit/fast_agent/ui/live/test_live_startup_imports.py \
+            tests/unit/fast_agent/ui/live/test_startup_workbench_pty.py::test_first_prompt_reports_idle_only_after_startup \
+            tests/integration/api/test_cli_and_mcp_server.py::test_agent_server_stdio_roundtrips_and_lists_prompts
+
+  # Branch protection requires "checks / test". Don't let a failed dependency
+  # turn this into a skipped (and therefore passing) check.
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [unit-test, integration-test, optional-tests, package-test]
+    steps:
+      - name: Require every test job to pass
+        env:
+          JOBS: ${{ toJSON(needs) }}
+        run: jq -e 'all(.[]; .result == "success")' <<< "$JOBS"

@@ -537,6 +537,30 @@ HUGGINGFACE_ROUTE_PROFILES = RouterProfileRegistry(
             )
             for model in ("zai-org/glm-5.3", "zai-org/glm-5.3-flash")
         ),
+        # GLM-5.4: let the route choose a completion budget rather than reserving
+        # nearly the whole context. Baseten does not advertise structured output.
+        *(
+            RouterProfileRule(
+                model="zai-org/glm-5.4",
+                backends=backends,
+                profile=HuggingFaceRouteProfile(
+                    reasoning=_GLM_53_ROUTED_REASONING,
+                    preserve_raw_reasoning=True,
+                    omit_default_max_tokens=True,
+                    max_output_tokens=limit,
+                    structured_json_mode=mode,
+                ),
+            )
+            for backends, limit, mode in (
+                (frozenset({"baseten"}), 262_144, "object"),
+                (
+                    frozenset({"amazon-bedrock", "inworld", "mistral", "parasail"}),
+                    131_072,
+                    "schema",
+                ),
+                (None, 943_718, "schema"),
+            )
+        ),
         RouterProfileRule(
             model="moonshotai/kimi-k3.1-pro",
             backends=frozenset({"together"}),

@@ -24,14 +24,14 @@ def _get_model_string(alias: str) -> str:
 # Curated list of recommended models for HuggingFace inference
 CURATED_MODELS: list[CuratedModel] = [
     CuratedModel(
+        id="glm",
+        display_name="ZAI GLM 5.4",
+        description="Text-only via Prime Intellect, with a 1M context and PTC enabled.",
+    ),
+    CuratedModel(
         id="kimi",
         display_name="Kimi K3.1 Pro",
         description="Kimi K3.1 Pro via Fireworks, with image input and reasoning. (default)",
-    ),
-    CuratedModel(
-        id="glm",
-        display_name="ZAI GLM 5.3",
-        description="ZAI GLM-5.3: Superior Agentic, Reasoning and Coding Capabilities",
     ),
     CuratedModel(
         id="deepseek-hf",
@@ -139,7 +139,7 @@ def format_model_list_help() -> str:
             "",
             "**Examples:**",
             "- `/set-model kimi` - Use Kimi K3.1 Pro",
-            "- `/set-model glm` - Use GLM 5.3",
+            "- `/set-model glm` - Use GLM 5.4 via Prime Intellect",
             "- `/set-model kimi25instant` - Use Kimi 2.5 instant profile",
             "- `/set-model qwen35instruct` - Use Qwen 3.5 with instruct sampling profile",
             "- `/set-model deepseek-hf` - Use DeepSeek V4.1 Flash",

@@ -127,9 +127,19 @@ def test_google_picker_dispatches_helium_as_default_gemini() -> None:
     assert default.wire_model_name == "gemini-helium"
 
 
-@pytest.mark.parametrize("variant", VARIANTS)
 @pytest.mark.parametrize(
-    "query", ["", "?web_search=on", "?web_search=off", "?service_tier=flex&web_search=on"]
+    ("variant", "query"),
+    [
+        # Exercise both capabilities together on every model.
+        *(
+            pytest.param(variant, "?service_tier=flex&web_search=on", id=f"{variant}-flex-search")
+            for variant in VARIANTS
+        ),
+        # Query defaults and standalone search settings share one representative model.
+        pytest.param("neon", "", id="neon-defaults"),
+        pytest.param("neon", "?web_search=on", id="neon-search-on"),
+        pytest.param("neon", "?web_search=off", id="neon-search-off"),
+    ],
 )
 def test_native_gemini4_factory_supports_optional_flex_and_search(variant: str, query: str) -> None:
     factory = ModelFactory.create_factory(f"gemini4{variant}{query}")

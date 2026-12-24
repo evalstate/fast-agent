@@ -47,8 +47,8 @@ if TYPE_CHECKING:
 
 pytest.importorskip("pydantic_monty")
 
-PRINT_MARKER = "Print only what you need, not `r`"
-HELPERS_MARKER = "Print `show(r)`, not `r`"
+PRINT_MARKER = "print(r['stderr'][-3000:], r['stdout'][-3000:])"
+HELPERS_MARKER = "`print(show(r))` previews"
 
 
 def _text(result: CallToolResult) -> str:
@@ -143,23 +143,29 @@ def test_guidance_only_adds_its_note(
         runtime, tools, tool_format=tool_format, output_guidance=guidance, result_byte_limit=33_000
     )
     shell = _shell_function(runtime)
-    note = next(line for line in on.splitlines() if line.startswith("- Shell:"))
+    note = on[on.index("- Shell:") :].partition("\n- ")[0]
     # Turning guidance off removes only its note.
     assert on.replace(note + "\n", "", 1) == off
     assert "- Shell:" not in off
     assert (PRINT_MARKER in note) is (guidance == "print")
     assert (HELPERS_MARKER in note) is (guidance == "helpers")
     assert f"`r = {shell.example_call()}`" in note
-    assert "about 33 KB" in note
-    assert "returns a dict of stdout, stderr, exit_code" in note
+    assert on.count("about 33 KB") == 1
+    assert "print(show(r))" in note
+    assert "r['truncated']" in note and "1M" in note
+    assert "pattern='error|fail'" in note and "{label: r}" in note
+    assert "recheck status" in note and "'running'" in note
+    assert "stdout" in note and "stderr" in note
     assert 'await store("r", r)' in note
     if profile == "native":
-        assert "poll_process(process_id=r['process_id'])" in note
+        assert "r = await poll_process(process_id=r['process_id']); print(show(r))" in note
         assert "read_output" not in note
     else:
-        assert "process(action='wait', process_id=r['process_id'])" in note
+        assert (
+            "r = await process(action='wait', process_id=r['process_id']); print(show(r))" in note
+        )
         assert "process(action='read_output', process_id=..., query='error')" in note
-        assert "searches kept output, if any." in note
+        assert "retained output" in note
 
 
 def test_guidance_needs_a_local_shell_in_code(tmp_path: Path) -> None:
@@ -472,6 +478,23 @@ async def test_show_preserves_capture_loss_and_searches_both_streams(
         assert "--- stderr\n1: Traceback stderr detail" in rendered
         assert "--- stdout\n1: ERROR stdout detail" in rendered
         assert "noise" not in rendered
+
+
+@pytest.mark.asyncio
+async def test_show_limits_numbered_matches_per_stream(helpers: ProgrammaticToolRuntime) -> None:
+    result = await helpers.execute(
+        {
+            "code": (
+                "r = {'stdout': 'skip\\n' + 'ERROR\\n' * 52, 'stderr': 'fail\\n' * 50}\n"
+                "print(show(r, pattern='error|fail'))"
+            )
+        },
+        _no_tools,
+    )
+    rendered = _text(result)
+    assert not result.is_error, rendered
+    assert "50: fail\n--- stdout\n2: ERROR" in rendered
+    assert rendered.endswith("51: ERROR\n[2 more matches]")
 
 
 @pytest.mark.asyncio

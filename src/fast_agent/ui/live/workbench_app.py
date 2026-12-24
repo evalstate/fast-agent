@@ -1602,12 +1602,13 @@ class WorkbenchApp(FullscreenApp[str | None]):
             else:
                 # Sealed payloads are stable; late items or replacements
                 # invalidate the same identity check used by receipt sync.
-                identity = tuple(map(id, turn.items))
+                identity = turn.sealed_item_identity()
                 cached = previous_budgets.get(turn.turn_id)
                 if cached is not None and cached[0] == identity:
                     turn_nodes = cached[1]
                 else:
                     turn_nodes = turn_dom_node_budget(turn)
+                    self._sealed_synced_turn_ids.discard(turn.turn_id)
                 self._sealed_dom_budgets[turn.turn_id] = (identity, turn_nodes)
             is_active = active_turn_id is not None and turn.turn_id == active_turn_id
             # Keep explicitly revealed history through growth and sealing of
@@ -1620,6 +1621,18 @@ class WorkbenchApp(FullscreenApp[str | None]):
                 if len(selected_rev) >= max_turns:
                     break
                 if node_budget_used + turn_nodes > max_nodes:
+                    # A tool-heavy turn can fill a page by itself. Don't tear
+                    # down its visible answer for a short follow-up: allow up
+                    # to a quarter page of newer turns beside one existing tree.
+                    # Never mount extra history or depend on the current F3 mode.
+                    grace_nodes = min(max_nodes, self.DEFAULT_DOM_WINDOW_NODES) // 4
+                    container = self._turn_containers.get(turn.turn_id)
+                    if (
+                        node_budget_used <= grace_nodes
+                        and container is not None
+                        and container.turn is turn
+                    ):
+                        selected_rev.append(turn)
                     break
             selected_rev.append(turn)
             node_budget_used += turn_nodes

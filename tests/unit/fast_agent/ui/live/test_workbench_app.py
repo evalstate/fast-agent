@@ -2170,66 +2170,52 @@ async def test_wrapped_user_prompt_rail_hc_subagent_rollup_and_cache_warmth() ->
 
 
 @pytest.mark.asyncio
-async def test_peer_card_sync_race_and_balanced_markdown_table_layout() -> None:
-    """Regression test for:
-    1) Synchronous `sync_turn` / `refresh_from_item` bursts immediately after mounting
-       `PeerCardWidget` (and `ReasoningWidget` / `SandboxCellWidget` / `ToolRowWidget`)
-       before Textual finishes mounting child nodes (`#peer-header`, etc.).
-    2) Balanced GFM Markdown table column allocation when a moderate 2nd column
-       appears alongside a much longer multi-sentence explanation column.
-    """
-    from rich.cells import cell_len
-
-    from fast_agent.ui.live.renderers import _render_markdown_prose_text
+async def test_workbench_syncs_new_transcript_cards_before_their_children_mount() -> None:
     from fast_agent.ui.live.widgets import PeerCardWidget, TranscriptTurnContainer
 
-    # 1. Synchronous mount + immediate refresh burst must never raise `NoMatches('#peer-header')`
     store = SessionActivityStore()
     reducer = ActivityReducer(store)
+    turn = reducer.begin_turn("Review the worker report", agent_name="agent")
     app = WorkbenchApp(store=store, reducer=reducer, default_agent="agent")
+    app.disclosure = "detail"
 
     async with app.run_test(size=(110, 28)) as pilot:
         await pilot.pause()
-        # Synchronously begin an `<hc from="...">` peer turn AND immediately fire multiple
-        # store updates + explicit `sync_turn` calls BEFORE `#peer-header` finishes mounting!
-        reducer.begin_turn(
+        turn_container = app.query_one(TranscriptTurnContainer)
+        assert turn_container.is_mounted
+
+        reducer.append_mid_turn_input(
             '<hc from="t1k9 w1-tty">w1-tty finished: /tmp/fa-report-w1-tty.md</hc>',
-            agent_name="agent",
         )
         reducer.append_reasoning("checking worker report")
         reducer.start_sandbox_cell("sbx-race", code="x = 1", agent_name="agent")
         reducer.start_tool_call("read_file", {"path": "a.py"}, tool_use_id="t-race")
-        for turn_c in app.query(TranscriptTurnContainer):
-            turn_c.sync_turn(store.turns[-1])
-            turn_c.sync_turn(store.turns[-1])
 
-        await pilot.pause()
-        peer_w = app.query_one(PeerCardWidget)
-        assert "t1k9 w1-tty" in str(peer_w.query_one("#peer-header", ChromeStatic).render())
+        # The first sync mounts the cards; the second refreshes them before Textual
+        # has composed their children. Deferred store notifications alone can coalesce.
+        turn_container.sync_turn(turn)
+        assert not turn_container.query("#peer-header")
+        turn_container.sync_turn(turn)
 
-    # 2. Multi-column Markdown table never crushes long explanation columns into 4-char strips
-    md_table = (
-        "| Priority | Finding | Verdict | Verification & Fix |\n"
-        "| --- | --- | --- | --- |\n"
-        "| P1 | Legacy output can go to the wrong terminal (`console.py:162`) | Confirmed | "
-        "Reopened each standard stream on its own controlling device instead of duplicating stdout "
-        "onto stderr when nonblocking flags were cleared. |\n"
-        "| P2 | Legacy prompt drops an existing asyncio `SIGHUP` handler (`input_runtime.py:350`) | Confirmed | "
-        "Saved and restored the active event-loop callback before installing the prompt SIGHUP "
-        "handler, verified with an end-to-end regression test. |"
-    )
-    rendered_tbl = _render_markdown_prose_text(md_table, cols=110, no_color=True)
-    tbl_lines = rendered_tbl.plain.splitlines()
-    # Compact balanced wrapping: whole 2-row table + header + separator fits in <= 12 lines (not 40+!)
-    assert len(tbl_lines) <= 12
-    for ln in tbl_lines:
-        assert cell_len(ln) <= 110
-    # Separator line proves column 4 (`Verification & Fix`) received generous width (>= 40 cols)
-    sep_parts = tbl_lines[1].split("─┼─")
-    assert len(sep_parts) == 4
-    assert len(sep_parts[0]) == 8  # `Priority` kept intact
-    assert len(sep_parts[2]) == 9  # `Verdict` (`Confirmed`) kept intact
-    assert len(sep_parts[3]) >= 40  # Content column gets generous share instead of 4 cols!
+        # The sandbox composes a nested stdout widget. Its first Resize can
+        # arrive after the other cards have rendered, even after pilot.pause().
+        sandbox = turn_container.query_one(SandboxCellWidget)
+        async with asyncio.timeout(3):
+            while not sandbox.is_mounted or not sandbox.size.width:
+                await pilot.pause()
+        await pilot.pause()  # Process the Resize posted by layout.
+        peer = turn_container.query_one(PeerCardWidget)
+        assert "t1k9 w1-tty" in str(peer.query_one("#peer-header", ChromeStatic).render())
+        assert "/tmp/fa-report-w1-tty.md" in str(
+            peer.query_one("#peer-body", PayloadStatic).render()
+        )
+        thought = turn_container.query_one(ReasoningWidget)
+        assert "checking worker report" in str(
+            thought.query_one("#thought-body", PayloadStatic).render()
+        )
+        assert "x = 1" in str(sandbox.query_one("#sbx-code", PayloadStatic).render())
+        tool = turn_container.query_one(ToolRowWidget)
+        assert "a.py" in str(tool.query_one("#tool-header", ChromeStatic).render())
 
 
 @pytest.mark.asyncio

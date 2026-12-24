@@ -112,7 +112,6 @@ from fast_agent.utils.text import strip_casefold, strip_to_none
 if TYPE_CHECKING:
     from collections.abc import AsyncIterable, AsyncIterator, Callable
     from pathlib import Path
-    from ssl import SSLContext
 
     from mcp import Tool
     from openai import AsyncOpenAI
@@ -638,31 +637,15 @@ class OpenAILLM(
 
     @property
     def _classify_provider_tls_errors(self) -> bool:
-        # These subclasses supply their own SDK client and trust policy.
-        return self.provider not in (Provider.AZURE, Provider.COPILOT)
-
-    @cached_property
-    def _chat_ssl_context(self) -> SSLContext | None:
-        """One trust decision per provider, shared by discovery and fresh SDK clients."""
-        from fast_agent.llm.provider.tls_trust import resolve_provider_tls
-
-        base_url = self._effective_openai_base_url()
-        if base_url and base_url.lower().startswith("http://"):
-            return None
-        config = self.context.config
-        trust = resolve_provider_tls(config.provider_tls_trust if config else "auto")
-        if trust.fallback:
-            self.logger.warning(
-                "No Linux system CA store found; using certifi for verified provider HTTPS.",
-                data={"source": trust.source},
-            )
-        return trust.context
+        return True
 
     @cached_property
     def _runtime_probe_cache(self) -> RuntimeProbeCache | None:
         # Do not share authenticated discovery results or failures across trust contexts.
-        context = self._chat_ssl_context
-        return RuntimeProbeCache(context) if context is not None else None
+        base_url = self._effective_openai_base_url()
+        if base_url and base_url.lower().startswith("http://"):
+            return None
+        return RuntimeProbeCache(self._provider_ssl_context)
 
     def _openai_client(self) -> AsyncOpenAI:
         """
@@ -674,14 +657,8 @@ class OpenAILLM(
         """
         from openai import DefaultAioHttpClient
 
-        context = self._chat_ssl_context
-        # Keep local HTTP usable without a CA store. Do not let a redirect
-        # start HTTPS with implicit roots instead of the configured trust policy.
-        make_client = (
-            partial(DefaultAioHttpClient, verify=context)
-            if context is not None
-            else partial(DefaultAioHttpClient, follow_redirects=False)
-        )
+        options = self._provider_http_options(self._effective_openai_base_url())
+        make_client = partial(DefaultAioHttpClient, **options)
         return _build_provider_client(self, make_client)
 
     def _emit_tool_notification_fallback(

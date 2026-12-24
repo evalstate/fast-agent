@@ -9,6 +9,7 @@ output and the final expression value are returned to the model.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import fnmatch
 import json
@@ -90,6 +91,7 @@ from fast_agent.tools.apply_patch_tool import (
     APPLY_PATCH_INPUT_FIELD as FREEFORM_TOOL_INPUT_FIELD,
 )
 from fast_agent.tools.apply_patch_tool import OPENAI_RESPONSES_CUSTOM_TOOL_META_KEY
+from fast_agent.tools.edit_file_tool import EDIT_FILE_TOOL_NAME
 from fast_agent.tools.invocation_context import NESTED_PTC_CALL_SEPARATOR, programmatic_tool_call
 from fast_agent.tools.tool_surface import (
     ProgrammaticSurface,
@@ -141,32 +143,14 @@ ToolDispatcher = Callable[[str, dict[str, Any], str], Awaitable[CallToolResult]]
 SearchObserver = Callable[[str, dict[str, Any], ToolSearchResult], None]
 """Observe a ``search_tools`` call: (call id, arguments, result)."""
 
-# Sandbox errors from trying to do I/O directly instead of through tool functions.
-_DIRECT_IO_ERROR = re.compile(
-    r"PermissionError|Module `os` has no member"
-    r"|Cannot resolve imported module `(?:shutil|glob|io|socket|urllib|http|requests)"
-)
-# The same, when file operations are served by tools: only processes and other I/O are missing.
-_UNSUPPORTED_IO_ERROR = re.compile(
-    r"Module `os` has no member"
-    r"|Cannot resolve imported module `(?:shutil|glob|io|socket|urllib|http|requests)"
-)
-# Built-in methods and standard-library modules the sandbox lacks. Models otherwise work around
-# them in sandbox code (e.g. a hand-rolled str.maketrans) instead of using the system Python.
-_BUILTIN_TYPES = (
-    r"(?:str|bytes|bytearray|int|float|complex|list|dict|set|frozenset|tuple|bool|range)"
-)
-_MISSING_BUILTIN = re.compile(
-    rf"AttributeError: (?:type object '{_BUILTIN_TYPES}'|'{_BUILTIN_TYPES}' object) "
-    r"has no attribute"
+_IO_MODULES = {"shutil", "glob", "socket", "urllib", "http", "requests"}
+_OS_SYSTEM_ERROR = re.compile(
+    r"Module `os` has no member `system`|module 'os' has no attribute 'system'"
+    r"|cannot import name 'system' from 'os'"
 )
 _MISSING_MODULE = re.compile(r"(?:Cannot resolve imported module `|No module named ')([^'`\n]+)")
 _MONTY_UNSUPPORTED_SYNTAX = re.compile(
     r"NotImplementedError: The monty syntax parser does not yet support ([^\n]+)"
-)
-_MONTY_UNSUPPORTED_BUILTIN = re.compile(
-    r"(?:Name `(super|staticmethod|classmethod)` used when not defined"
-    r"|NameError: name '(super|staticmethod|classmethod)' is not defined)"
 )
 _MONTY_UNSUPPORTED_SUBCLASS = re.compile(r"TypeError: Monty does not support subclassing\b")
 # A literal list inside `gather(*[... for x in [...]])` whose comprehension `]` was dropped.
@@ -174,10 +158,6 @@ _GATHER_BRACKETS = re.compile(r"closing parenthesis '\)' does not match opening 
 _GATHER_HINT = (
     "\nHint: in `asyncio.gather(*[f(x) for x in [...]])` the comprehension needs its own `]` "
     "before `)`. Binding the list first (`items = [...]`) avoids this."
-)
-# pydantic-monty (through 1.7) runs os.walk, os.scandir and map, but its type-checker stubs omit them.
-_STUB_GAP = re.compile(
-    r"Module `os` has no member `(?:walk|scandir)`|Name `map` used when not defined"
 )
 # How Monty renders a coroutine from a function call that was never awaited.
 _UNAWAITED_CALL = re.compile(r"<coroutine external_future\(\d+\)>")
@@ -315,7 +295,7 @@ class _DescriptionBaseline:
 
     description: str
     versions: Mapping[str, str]
-    search_active: bool
+    capabilities: tuple[object, ...]
 
 
 class ProgrammaticToolRuntime:
@@ -400,7 +380,7 @@ class ProgrammaticToolRuntime:
         """Replace the agent's tools with the code tool, keeping configured direct tools.
 
         ``result_byte_limit`` is how much of a code tool result the model sees, for the
-        shell output guidance and search results. ``sources`` overrides the source group of
+        output guidance and search results. ``sources`` overrides the source group of
         tools by listed name; ``unavailable_sources`` notes configured sources without
         loaded functions; ``routes`` (the tools' origins by listed name) is kept with the
         catalogue for dispatching its runs' calls.
@@ -489,30 +469,14 @@ class ProgrammaticToolRuntime:
             and (self.search_forced or extra_stub_bytes > PTC_SEARCH_EXTRA_BYTE_THRESHOLD)
         )
         deferred = frozenset(extras) if search_active else frozenset()
-        baseline = (
-            self._sent_baseline
-            if canonical
-            and self._sent_baseline is not None
-            and self._sent_baseline.search_active == search_active
-            else None
-        )
-        late = (
-            frozenset(
-                name for name in functions if name not in deferred and name not in baseline.versions
-            )
-            if baseline is not None
-            else frozenset()
-        )
-        excluded = deferred | late
         stubs = render_stubs(functions) + "".join(helper.stubs for helper in active_helpers)
         if search_active:
             stubs += SEARCH_STUBS
-        return PtcCatalog(
+        catalog = PtcCatalog(
             functions=functions,
             tools=tools,
             sources=function_sources,
             deferred=deferred,
-            late=late,
             search_active=search_active,
             roster=(
                 build_roster(
@@ -534,7 +498,7 @@ class ProgrammaticToolRuntime:
                 (
                     function
                     for name, function in functions.items()
-                    if name not in excluded and _returns_shell_output(tools[function.tool_name])
+                    if name not in deferred and _returns_shell_output(tools[function.tool_name])
                 ),
                 None,
             ),
@@ -542,6 +506,36 @@ class ProgrammaticToolRuntime:
             retired=self._ledger.retired(functions) if canonical else frozenset(),
             routes=routes,
         )
+        # A newly available shell changes the instructions, so select it before deciding
+        # which functions are late additions to a still-valid description.
+        if baseline := self._matching_baseline(catalog):
+            late = frozenset(
+                name for name in functions if name not in deferred and name not in baseline.versions
+            )
+            if late:
+                return replace(catalog, late=late)
+        return catalog
+
+    def _description_capabilities(self, catalog: PtcCatalog) -> tuple[object, ...]:
+        """Freeze ordinary function changes, not the sandbox's operating instructions."""
+        return (
+            self.vocabulary,
+            catalog.search_active,
+            self._file_read,
+            self._file_write,
+            self._tool_format,
+            self._output_guidance,
+            self._result_byte_limit,
+            self._settings.type_check,
+            self._direct_shell_tool,
+            catalog.shell_function,
+        )
+
+    def _matching_baseline(self, catalog: PtcCatalog) -> _DescriptionBaseline | None:
+        baseline = self._sent_baseline
+        if baseline and baseline.capabilities == self._description_capabilities(catalog):
+            return baseline
+        return None
 
     def _active_helpers(self) -> tuple[SandboxHelper, ...]:
         helpers: list[SandboxHelper] = []
@@ -566,13 +560,10 @@ class ProgrammaticToolRuntime:
     def description_versions(self, *, use_history: bool = True) -> Mapping[str, str]:
         """Initial definitions, superseded by retained messages.
 
-        Even a stateless request gets the frozen description, except when a search-mode
-        switch rebuilds it. In that case only a continuing conversation saw the old one.
+        When capabilities change, only a continuing conversation saw the old description.
         """
-        baseline = self._sent_baseline
-        if baseline and (use_history or baseline.search_active == self._catalog.search_active):
-            return baseline.versions
-        return {}
+        baseline = self._sent_baseline if use_history else self._matching_baseline(self._catalog)
+        return baseline.versions if baseline else {}
 
     def surface(
         self, model_tools: Sequence[Tool], *, changes: DefinitionChanges | None = None
@@ -646,7 +637,8 @@ class ProgrammaticToolRuntime:
 
     def _io_guidance(self, catalog: PtcCatalog) -> str:
         """Tell sandbox code that cannot do some I/O itself which functions can."""
-        calls = [function.example_call() for function in catalog.upfront[:_MAX_HINT_EXAMPLES]]
+        available = catalog.upfront + catalog.late_functions
+        calls = [function.example_call() for function in available[:_MAX_HINT_EXAMPLES]]
         if catalog.search_active:
             calls.append(SEARCH_EXAMPLE_CALL)
         if not calls:
@@ -656,21 +648,30 @@ class ProgrammaticToolRuntime:
 
     def _direct_io_hint(self, detail: str, catalog: PtcCatalog) -> str:
         """Point code that tried to do I/O itself at the tool functions that can."""
-        if not catalog.functions:
-            return ""
+        missing = {m[1].split(".")[0] for m in _MISSING_MODULE.finditer(detail)}
+        if "subprocess" in missing or _OS_SYSTEM_ERROR.search(detail):
+            hint = (
+                "\nHint: Remove the `subprocess` import and any other unused imports. "
+                if "subprocess" in missing
+                else "\nHint: `os.system()` is not available in the sandbox. "
+            )
+            if shell := catalog.shell_function:
+                return hint + f"Call `{shell.example_call()}` directly to run commands."
+            if self._direct_shell_tool:
+                return hint + f"Use the `{self._direct_shell_tool}` tool outside the sandbox."
+            return hint + "Monty cannot launch processes itself. " + self._io_guidance(catalog)
+        unsupported = bool(missing & _IO_MODULES) or "Module `os` has no member" in detail
         if self._file_read or self._file_write:
-            unsupported = (
-                line
-                for line in detail.splitlines()
-                if _UNSUPPORTED_IO_ERROR.search(line) and not _STUB_GAP.search(line)
-            )
-            if next(unsupported, None) is None:
+            if not unsupported:
                 return ""
-            return (
+            hint = (
                 "\nHint: that is not available in the sandbox. Use `open()`, `pathlib.Path` "
-                "(including `Path.glob`) or `os` for files. " + self._io_guidance(catalog)
+                "(including `Path.glob`) or `os` for files."
+                if self._file_read
+                else "\nHint: sandbox file access is write-only."
             )
-        if _DIRECT_IO_ERROR.search(detail) is None:
+            return hint + " " + self._io_guidance(catalog) if catalog.functions else hint
+        if not catalog.functions or not (unsupported or "PermissionError" in detail):
             return ""
         return "\nHint: sandbox code cannot touch files or processes itself. " + self._io_guidance(
             catalog
@@ -711,8 +712,7 @@ class ProgrammaticToolRuntime:
         # A delta is appended to the conversation instead of rewriting the prompt prefix.
         # Execution, search and type checking always use the live catalog.
         catalog = self._catalog
-        baseline = self._sent_baseline
-        if baseline is not None and baseline.search_active == catalog.search_active:
+        if baseline := self._matching_baseline(catalog):
             return baseline.description
         stubs = "\n\n".join(
             [
@@ -809,9 +809,13 @@ class ProgrammaticToolRuntime:
     ) -> CallToolResult:
         """Execute validated code and collect nested calls."""
         # Accept both input formats: history can contain calls made before a model switch.
-        code = arguments.get("code", arguments.get(_FREEFORM_CODE_ARG))
+        freeform = "code" not in arguments and (
+            _FREEFORM_CODE_ARG in arguments or self._tool_format == "freeform"
+        )
+        code_arg = _FREEFORM_CODE_ARG if freeform else "code"
+        code = arguments.get(code_arg)
         if not isinstance(code, str) or not code.strip():
-            return _error_result("`code` must be a non-empty string of Python source.")
+            return _error_result(f"`{code_arg}` must be a non-empty string of Python source.")
 
         from pydantic_monty import (
             MontyCrashedError,
@@ -920,11 +924,6 @@ class ProgrammaticToolRuntime:
         return report
 
     def _error_hints(self, detail: str, catalog: PtcCatalog) -> str:
-        if any(m[1].split(".")[0] == "subprocess" for m in _MISSING_MODULE.finditer(detail)):
-            hint = "\nHint: Remove the `subprocess` import and any other unused imports. "
-            if shell := catalog.shell_function:
-                return hint + f"Call `{shell.example_call()}` directly to run commands."
-            return hint + "Monty cannot launch processes itself. " + self._io_guidance(catalog)
         return self._direct_io_hint(detail, catalog) or _sandbox_gap_hint(detail, catalog)
 
     def _name_hints(self, undefined: set[str], catalog: PtcCatalog) -> str:
@@ -948,15 +947,12 @@ class ProgrammaticToolRuntime:
 
         Functions added later in the conversation stay out of the description (preserving the
         prompt prefix cache) and are announced via ``<fastagent:tool-definitions>`` instead.
-        A search-mode flip already rebuilds the description, so it captures a new baseline.
+        A capability change (including search mode) captures a new baseline.
         """
         if self.vocabulary != 1 or not self._catalog_built:
             return
         catalog = self._catalog
-        if (
-            self._sent_baseline is not None
-            and self._sent_baseline.search_active == catalog.search_active
-        ):
+        if self._matching_baseline(catalog) is not None:
             return
         self._sent_baseline = _DescriptionBaseline(
             description=self._description(),
@@ -964,24 +960,14 @@ class ProgrammaticToolRuntime:
                 function.python_name: definition_version(catalog.tools[function.tool_name])
                 for function in catalog.upfront
             },
-            search_active=catalog.search_active,
+            capabilities=self._description_capabilities(catalog),
         )
 
     def reset_description_baseline(self) -> None:
         """Allow the next request to capture a fresh ``exec_sandbox`` description baseline."""
         self._sent_baseline = None
         if self._catalog.late:
-            catalog = self._catalog
-            shell_function = catalog.shell_function or next(
-                (
-                    function
-                    for name, function in catalog.functions.items()
-                    if name not in catalog.deferred
-                    and _returns_shell_output(catalog.tools[function.tool_name])
-                ),
-                None,
-            )
-            self._catalog = replace(catalog, late=frozenset(), shell_function=shell_function)
+            self._catalog = replace(self._catalog, late=frozenset())
 
     def reset_conversation(self) -> None:
         """Forget what earlier runs of this conversation kept: stored values, media and names."""
@@ -1186,11 +1172,12 @@ def _process_wait_call(process_id: str, catalog: PtcCatalog) -> str | None:
 
 
 _EXPECTED_FOUND = re.compile(r"Expected `(.+?)`, found `(.+?)`$", re.MULTILINE)
-_TYPED_DICT_KEY_ERROR = re.compile(r"\[(?:invalid-key|missing-typed-dict-key)\]|on TypedDict `")
+_TYPED_DICT_KEY_ERROR = re.compile(
+    r"\[(?:invalid-key|missing-typed-dict-key|unknown-typed-dict-constructor-key)\]|on TypedDict `"
+)
 _INLINE_ARGUMENTS_HINT = (
-    "\nHint: write Literal and dict arguments inline in the call; variables and `**kwargs` dicts "
-    "infer plain `str`, `list` or `dict` types. To build one separately, annotate it `Any` "
-    "(`from typing import Any`)."
+    "\nHint: write Literal and dict arguments inline in the call. "
+    "Use explicit dict keys; values can be variables of the expected type."
 )
 
 
@@ -1221,7 +1208,7 @@ def _argument_type_hints(detail: str, catalog: PtcCatalog) -> str:
     names = [
         typed.name for function in catalog.functions.values() for typed in function.typed_dicts
     ]
-    # A literal written inline infers Literal or TypedDict members; a variable infers neither.
+    # A variable may have lost the Literal or TypedDict information needed by the checker.
     widened = not _TYPED_DICT_KEY_ERROR.search(detail) and any(
         any(marker in expected and marker not in found for marker in ("Literal[", *names))
         for expected, found in mismatches
@@ -1230,8 +1217,28 @@ def _argument_type_hints(detail: str, catalog: PtcCatalog) -> str:
 
 
 def _sandbox_gap_hint(detail: str, catalog: PtcCatalog) -> str:
-    """Point code that hit a missing built-in method or module at the system Python."""
-    if "gather() does not yet support keyword arguments" in detail:
+    """Explain unsupported sandbox operations without inventing tools."""
+    if detail.rstrip().endswith("cannot suspend in this synchronous context"):
+        if "NotImplementedError: OS function " in detail:
+            return (
+                "\nHint: Move the OS operation into a `for` loop outside generators "
+                "or callbacks. For line counts use `len(f.readlines())`; "
+                "break early for `any` or `all`. "
+                "Check for earlier side effects before continuing."
+            )
+        if "NotImplementedError: external function " in detail:
+            return (
+                "\nHint: For independent calls, build a list before unpacking: "
+                "`await asyncio.gather(*list(gen()))` or "
+                "`await asyncio.gather(*[f(x) for x in items])`. "
+                "Check which calls completed; do not repeat them."
+            )
+    if (
+        "gather() does not yet support keyword arguments" in detail
+        or "error[unknown-argument] Argument `return_exceptions` does not match any known "
+        "parameter of function `gather`"
+        in detail
+    ):
         return (
             "\nHint: `asyncio.gather()` does not accept `return_exceptions=`; wrap each "
             "awaitable with `settle(...)` instead: "
@@ -1251,66 +1258,50 @@ def _sandbox_gap_hint(detail: str, catalog: PtcCatalog) -> str:
             "\nHint: `Path.home()` is not supported in the sandbox; use "
             '`pathlib.Path(os.path.expanduser("~"))` instead.'
         )
-    if "exclusive creation mode is not supported" in detail:
+    if "'PosixPath' object has no attribute 'expanduser'" in detail:
         return (
-            '\nHint: `open(..., "x")` is not supported in the sandbox; check '
-            '`not os.path.exists(path)` and open with `"w"` instead.'
+            "\nHint: When HOME is available, replace `path.expanduser()` with "
+            "`pathlib.Path(os.path.expanduser(str(path)))`."
         )
+    if "exclusive creation mode is not supported" in detail:
+        hint = '\nHint: `open(..., "x")` is not supported in the sandbox.'
+        if editor := catalog.builtin_function_name(EDIT_FILE_TOOL_NAME):
+            hint += (
+                " To create a text file without overwriting an existing file, use "
+                f"`await {editor}(path=path, new_string=content)`."
+            )
+        return hint
     shell = catalog.shell_function
     fallback = f" or run a script via `{python_example(catalog)}`" if shell is not None else ""
-    if "TypeError: first argument must be string or compiled pattern" in detail:
-        return (
-            "\nHint: Monty's `re` expects text. If using a bytes pattern, "
-            f"use `data.find(b'...')` for literal matches{fallback}."
-        )
     if "LookupError: unknown encoding:" in detail:
-        return (
-            "\nHint: Monty's codec support is limited (no Latin-1). "
-            f"Check the encoding name{fallback}."
-        )
+        return f"\nHint: Check the encoding name{fallback}."
     syntax_match = _MONTY_UNSUPPORTED_SYNTAX.search(detail)
     if syntax_match is not None:
         construct = syntax_match.group(1).strip().rstrip(".")
         return f"\nHint: Monty does not support {construct}; rewrite without it{fallback}."
-    builtin_match = _MONTY_UNSUPPORTED_BUILTIN.search(detail)
-    if builtin_match is not None:
-        name = builtin_match.group(1) or builtin_match.group(2)
-        if name == "super":
-            return (
-                "\nHint: Monty does not support `super()`; call the base class method "
-                f"directly{fallback}."
-            )
-        return (
-            f"\nHint: Monty does not support `@{name}`; use a plain method or module-level "
-            "function instead."
-        )
     if _MONTY_UNSUPPORTED_SUBCLASS.search(detail) is not None:
         return (
-            "\nHint: Monty only supports inheriting from user-defined classes or `object`; "
+            "\nHint: Monty only supports inheriting from user-defined classes, `object` or `type`; "
             f"use composition{fallback}."
         )
     mod_match = _MISSING_MODULE.search(detail)
-    if mod_match is not None:
-        mod_name = mod_match.group(1).split(".")[0]
-        sources = {s.casefold(): s for s in catalog.sources.values()}
-        if mod_name.casefold() in sources:
-            src = sources[mod_name.casefold()]
-            if catalog.search_active:
-                return (
-                    f"\nHint: `{mod_name}` is a tool source, not an importable module. "
-                    f'Discover its functions with `await search_tools(server="{src}")` '
-                    "and call them directly with `await`."
-                )
+    if mod_match is None:
+        return ""
+    mod_name = mod_match.group(1).split(".")[0]
+    sources = {s.casefold(): s for s in catalog.sources.values()}
+    if mod_name.casefold() in sources:
+        src = sources[mod_name.casefold()]
+        if catalog.search_active:
             return (
                 f"\nHint: `{mod_name}` is a tool source, not an importable module. "
-                "Call its pre-bound functions directly with `await`."
+                f'Discover its functions with `await search_tools(server="{src}")` '
+                "and call them directly with `await`."
             )
-    if not (_MISSING_BUILTIN.search(detail) or mod_match is not None):
-        return ""
-    hint = (
-        "\nHint: the sandbox's Python lacks this; it has a reduced standard library and "
-        "built-in methods, and no packages."
-    )
+        return (
+            f"\nHint: `{mod_name}` is a tool source, not an importable module. "
+            "Call its pre-bound functions directly with `await`."
+        )
+    hint = "\nHint: the sandbox's Python lacks this module; only the listed imports are available."
     if catalog.shell_function is not None:
         hint += (
             " Run code that needs it with the system Python: write it to a file and run "
@@ -1359,48 +1350,79 @@ def _returns_shell_output(tool: Tool) -> bool:
     return isinstance(properties, Mapping) and {"stdout", "stderr"} <= properties.keys()
 
 
-_ARGUMENT_TYPE_ERROR = re.compile(
-    r"^ptc\.py:(\d+):(\d+): error\[invalid-argument-type\].*Expected `(.+?)`, found `(.+?)`$"
-)
-_INFERRED_SHAPE_ERROR = re.compile(
-    r"error\[(?:unresolved-attribute|not-subscriptable|not-iterable|unsupported-operator)\]"
-    r"|error\[invalid-argument-type\] Method `__getitem__`"
-)
+_CHECKER_ERROR = re.compile(r"ptc\.py:([1-9]\d*):([1-9]\d*): error\[([\w-]+)\] (.+)")
+_UNION_ATTRIBUTE = re.compile(r"Attribute `[^`]+` is not defined on `.+` in union `.+`")
+_INFERRED_SHAPE_ERRORS = {"not-subscriptable", "not-iterable", "unsupported-operator"}
 _STRING_LITERALS = ('Literal["', 'list[Literal["')
 _WIDENED_STRINGS = frozenset({"str", "list[str]", "Unknown", "Any"})
 _INFERRED_DYNAMIC_TYPE = re.compile(r"\b(?:Unknown|Any)\b| \| ")
+_QUOTED_STRING = re.compile(r"""(["'])(?:\\.|(?!\1)[^\\])*\1""")
+
+
+def _inline_mappings(code: str) -> set[tuple[int, int]]:
+    """Locate ** arguments with explicit keys, not **kwargs, merges or comprehensions."""
+    return {
+        (node.lineno, node.col_offset)
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.keyword)
+        and node.arg is None
+        and isinstance(node.value, ast.Dict)
+        and all(isinstance(key, ast.Constant) for key in node.value.keys)
+    }
 
 
 def _only_false_positives(diagnostics: str, code: str) -> bool:
-    """Whether type checking failed only on code that runs as written.
+    """Allow one unchecked run only if every pre-execution diagnostic qualifies.
 
-    Monty runs some functions its stubs omit. The checker also rejects argument values it
-    cannot type precisely (``**dict`` unpacking, widened ``str`` vs ``Literal``, inferred
-    unions or ``Unknown``/``Any`` from dynamic dict/list payloads) and dynamic dict/list
-    shapes (``unresolved-attribute``, ``not-subscriptable``, ``not-iterable``,
-    ``unsupported-operator``). High-precision checks (undefined names, bad imports, concrete
-    wrong tool arguments, invalid await) still fail fast before execution.
+    A missing attribute on one alternative (e.g. Match | None) can work at
+    runtime. An attribute absent from the entire type must still block the run.
+    Parse complete concise diagnostics, not error codes embedded in a literal.
     """
-    lines = code.splitlines()
-    errors = [line for line in diagnostics.splitlines() if "error[" in line]
-    return bool(errors) and all(
-        _STUB_GAP.search(error)
-        or _INFERRED_SHAPE_ERROR.search(error)
-        or _unknowable_argument(error, lines)
-        for error in errors
-    )
+    lines = code.split("\n")
+    try:
+        inline = (
+            _inline_mappings(code)
+            if "**" in code and "invalid-argument-type" in diagnostics
+            else set()
+        )
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    errors = diagnostics.splitlines()
+    for error in errors:
+        match = _CHECKER_ERROR.fullmatch(error)
+        if not match:
+            return False
+        line, column, kind, detail = match.groups()
+        if kind == "missing-union-attribute" and _UNION_ATTRIBUTE.fullmatch(detail):
+            continue
+        if kind in _INFERRED_SHAPE_ERRORS:
+            continue
+        if kind != "invalid-argument-type":
+            return False
+        if detail.startswith("Method `__getitem__`"):
+            continue
+        if not _unknowable_argument(detail, lines, int(line), int(column), inline):
+            return False
+    return bool(errors)
 
 
-def _unknowable_argument(error: str, lines: list[str]) -> bool:
-    match = _ARGUMENT_TYPE_ERROR.match(error)
+def _unknowable_argument(
+    detail: str, lines: list[str], line: int, column: int, inline: set[tuple[int, int]]
+) -> bool:
+    # Ignore quoted contents such as "Any" and "a | b" only for retry decisions.
+    match = _EXPECTED_FOUND.search(_QUOTED_STRING.sub(r"\1\1", detail))
     if match is None:
         return False
-    line, column, expected, found = match.groups()
-    index = int(line) - 1
-    if index < len(lines) and lines[index][int(column) - 1 :].startswith("**"):
-        return True
+    expected, found = match.groups()
     if _INFERRED_DYNAMIC_TYPE.search(found):
         return True
+    # A named mapping's value can be compared with an omitted parameter.
+    # Trust literal mismatches only if the unpack supplies explicit keys.
+    index, offset = line - 1, column - 1
+    if index < len(lines) and lines[index].startswith("**", offset):
+        # Monty counts characters; the Python AST counts UTF-8 bytes.
+        position = (line, len(lines[index][:offset].encode()))
+        return position not in inline or (found != "None" and "Literal[" not in found)
     return expected.startswith(_STRING_LITERALS) and found in _WIDENED_STRINGS
 
 
@@ -1454,10 +1476,7 @@ def _header(status: str, stats: _ExecutionStats, started: float) -> str:
 
 def _syntax_error_result(report: str) -> CallToolResult:
     if "Source is too deeply nested" in report:
-        report += (
-            "\nHint: Monty's parser rejects very large or deeply nested literals; "
-            "split the content or write it via `write_text_file`."
-        )
+        report += "\nHint: Split deeply nested expressions into smaller steps."
     return _error_result("Syntax error; the code was NOT executed.\n" + report)
 
 

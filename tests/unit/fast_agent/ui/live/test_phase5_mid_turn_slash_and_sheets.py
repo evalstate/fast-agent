@@ -150,21 +150,37 @@ class _FakeProvider:
         "/history show",
         "/history overview",
         "/history detail",
+        "/compact",
+        "/clear",
+        "/session new",
         "/session here sqlite",
         "/session",
         "/session list",
         "/model",
         "/model status",
         "/model switch gpt-5",
+        "/model reasoning high",
+        "/model verbosity low",
+        "/model fast on",
         "/models doctor",
         "/events list",
         "/events status",
+        "/events unsubscribe all",
+        "/events subscribe foo",
+        "/events clear",
+        "/tools\nlist",
         "/tools list",
         "/tools view foo",
         "/tools ptc",
         "/tools cache",
         "/tools cache status",
+        "/tools cache refresh",
+        "/mcp connect srv",
         "/mcp cache refresh",
+        "/skills registry hf",
+        "/skills add foo",
+        "/skills remove foo",
+        "/skills update",
         "/skills help",
         "/skills --help",
         "/skills -h",
@@ -174,12 +190,29 @@ class _FakeProvider:
         "/a2a help",
         "/process",
         "/process list",
+        "/process status",
+        "/process terminate 1",
+        "/process stop 1",
         "/processes",
+        "/processes list",
+        "/processes terminate 1",
         "/tasks",
+        "/tasks list",
+        "/tasks status",
+        "/tasks clear",
+        "/tasks cancel 1",
         "/subagents",
+        "/subagents list",
+        "/subagents status",
+        "/subagents off",
+        "/subagents on",
+        "!ls",
+        "@other hi",
+        "#other hi",
+        "/custom_plugin_cmd",
     ],
 )
-def test_text_printing_commands_are_deferred_mid_turn(cmd: str) -> None:
+def test_text_and_mutating_commands_are_deferred_mid_turn(cmd: str) -> None:
     assert classify_live_slash_input(cmd, is_turn_active=True) == "DEFER"
     assert classify_live_slash_input(cmd, is_turn_active=False) == "IMMEDIATE"
 
@@ -188,6 +221,7 @@ def test_text_printing_commands_are_deferred_mid_turn(cmd: str) -> None:
     "cmd",
     [
         "/stop",
+        "/none",
         "/minimal",
         "/calm",
         "/detail",
@@ -202,6 +236,7 @@ def test_text_printing_commands_are_deferred_mid_turn(cmd: str) -> None:
         "/events select",
         "/tools",
         "/tools select",
+        "/tools\nselect",
         "/tools browse",
         "/tools explore",
         "/skills",
@@ -230,6 +265,7 @@ def test_text_printing_commands_are_deferred_mid_turn(cmd: str) -> None:
 )
 def test_ui_and_sheet_commands_remain_immediate_mid_turn(cmd: str) -> None:
     assert classify_live_slash_input(cmd, is_turn_active=True) == "IMMEDIATE"
+    assert classify_live_slash_input(cmd, is_turn_active=False) == "IMMEDIATE"
 
 
 @pytest.mark.asyncio

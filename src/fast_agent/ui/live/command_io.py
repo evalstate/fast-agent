@@ -12,7 +12,7 @@ import shutil
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import redirect_stderr, suppress
+from contextlib import AsyncExitStack, redirect_stderr, suppress
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -142,6 +142,7 @@ if TYPE_CHECKING:
     from fast_agent.skills.mcp_runtime import McpSkillListSkillsResult, McpSkillRuntimeManager
     from fast_agent.skills.models import SkillUpdateInfo
     from fast_agent.types import PromptMessageExtended
+    from fast_agent.ui.events_picker import EventsPickerController
     from fast_agent.ui.live.composer_sheets import QueueSheet
     from fast_agent.ui.live.picker_sheets import ToolCapabilitySheet
     from fast_agent.ui.live.skill_sheet import SkillCapabilitySheet
@@ -1290,6 +1291,30 @@ async def _handle_live_mcp_status(
                     if agg is None or srv not in agg.server_names:
                         raise RuntimeError(f"MCP server '{srv}' is not attached.")
 
+                # The events property creates a manager. Defer that and the session
+                # checkpoint until a server's Events tab is actually opened.
+                has_events = inspect.getattr_static(agg, "events", None) is not None
+                event_manager = None
+
+                async def _load_events(srv: str) -> EventsPickerController:
+                    from fast_agent.commands.handlers.events import persist_event_changes
+                    from fast_agent.ui.events_picker import EventsPickerController
+
+                    nonlocal event_manager
+                    _require_attached(srv)
+                    if event_manager is None:
+                        assert agg is not None
+                        event_manager = agg.events
+                        await sheet_scope.enter_async_context(
+                            persist_event_changes(context, agent_obj, event_manager)
+                        )
+                    descriptors = await event_manager.list_descriptors(srv, refresh=True)
+                    return EventsPickerController(
+                        manager=event_manager,
+                        descriptors_by_server={srv: descriptors},
+                        server_key=srv,
+                    )
+
                 async def _list_skills(srv: str, refresh: bool) -> McpSkillListSkillsResult:
                     assert skill_runtime is not None
                     _require_attached(srv)
@@ -1311,6 +1336,8 @@ async def _handle_live_mcp_status(
                     read_tools=_read_tools if has_surfaces else None,
                     list_prompts=list_prompts_fn,
                     list_resources=list_resources_fn,
+                    load_events=_load_events if has_events else None,
+                    event_snapshot=getattr(agg, "event_server_snapshot", None),
                     list_skills=_list_skills if skill_runtime else None,
                     preview_skill=_preview_skill if skill_runtime else None,
                     is_skill_active=skill_runtime.is_skill_active if skill_runtime else None,
@@ -1319,7 +1346,8 @@ async def _handle_live_mcp_status(
                 )
                 if open_cache:
                     await sheet.open_cache()
-                followup = await context.io.run_sheet(sheet)
+                async with AsyncExitStack() as sheet_scope:
+                    followup = await context.io.run_sheet(sheet)
                 if (
                     followup == "/tools"
                     and extra_meta is not None

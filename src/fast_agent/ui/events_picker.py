@@ -167,11 +167,21 @@ class EventsPickerItem:
             f"{shlex.quote(self.name)} {arg_placeholders}"
         )
 
+    @property
+    def row_key(self) -> str:
+        if self.subscription is not None:
+            return f"sub:{self.subscription.key}"
+        return f"avail:{self.server_name}:{self.name}"
+
+    @property
+    def arguments_text(self) -> str:
+        return _format_arguments_inline(self.subscription.arguments) if self.subscription else ""
+
     def format_row(self, *, subscribed: bool = False) -> str:
         """Render the single-line list row label."""
         if self.kind == "subscribed" and self.subscription is not None:
             sub = self.subscription
-            args_text = _format_arguments_inline(sub.arguments)
+            args_text = self.arguments_text
             head = f"● {self.server_name} {self.name}"
             if args_text:
                 head = f"{head} {args_text}"
@@ -222,6 +232,9 @@ def format_event_detail_fragments(item: EventsPickerItem | None) -> StyleAndText
         if sub.min_poll_ms is not None:
             meta_parts.append(f"every {format_poll_interval(sub.min_poll_ms)}")
         fragments.append(("class:muted", " · ".join(meta_parts) + "\n"))
+        if sub.last_received_at is not None:
+            received = sub.last_received_at.isoformat(timespec="seconds")
+            fragments.append(("class:muted", f"Last received: {received}\n"))
         if sub.arguments:
             fragments.append(("", f"Args: {_format_arguments_inline(sub.arguments)}\n"))
 
@@ -466,20 +479,53 @@ class EventsPickerController:
         *,
         manager: EventsPickerManager,
         descriptors_by_server: Mapping[str, Sequence[EventDescriptor]],
+        server_key: str | None = None,
     ) -> None:
         self.manager = manager
+        self.server_key = server_key
+        # A server inspector targets the exact registry key, even when two
+        # attached servers share a display name.
         display_fn = (
             manager.display_server_name
-            if isinstance(manager, _DisplayServerNameManager)
+            if server_key is None and isinstance(manager, _DisplayServerNameManager)
             else _identity_server_name
         )
         self.state = EventsPickerState.from_data(
-            subscriptions=manager.subscriptions(),
+            subscriptions=self._subscriptions(),
             descriptors_by_server=descriptors_by_server,
             display_server_name=display_fn,
             can_push=manager.can_push,
         )
         self._mutation_in_flight = False
+
+    def _subscriptions(self) -> list[EventSubscription]:
+        subs = self.manager.subscriptions()
+        if self.server_key is None:
+            return subs
+        return [sub for sub in subs if sub.server_name == self.server_key]
+
+    def server_items(self) -> tuple[EventsPickerItem, ...]:
+        """Keep each type in catalogue order alongside its individual subscriptions."""
+        assert self.server_key is not None
+        # Discovery is cached, but the model and background deliveries can
+        # change the manager's subscriptions while the sheet is open.
+        self.state.refresh_subscriptions(self._subscriptions())
+        by_name: dict[str, list[EventsPickerItem]] = {}
+        for sub in self.state.subscriptions:
+            by_name.setdefault(sub.name, []).append(sub)
+        rows: list[EventsPickerItem] = []
+        for item in self.state.available_by_server[self.server_key]:
+            matches = by_name.pop(item.name, [])
+            # Keep a way to add another argument set, but don't duplicate
+            # the default subscription as a second, apparently inactive row.
+            if not any(
+                s.is_active and s.subscription and not s.subscription.arguments for s in matches
+            ):
+                rows.append(item)
+            rows.extend(matches)
+        for remaining in by_name.values():
+            rows.extend(remaining)
+        return tuple(rows)
 
     @property
     def mutation_in_flight(self) -> bool:
@@ -502,7 +548,7 @@ class EventsPickerController:
         except Exception as exc:
             self.state.status_message = f"Subscribe failed: {exc}"
             return None
-        self.state.refresh_subscriptions(self.manager.subscriptions())
+        self.state.refresh_subscriptions(self._subscriptions())
         display_server = self.state.display_server_name(sub.server_name)
         message = f"Subscribed to `{sub.name}` on `{display_server}` as `{sub.key}`."
         self.state.status_message = f"Subscribed to {display_server}/{sub.name}"
@@ -531,7 +577,7 @@ class EventsPickerController:
         except Exception as exc:
             self.state.status_message = f"Wake toggle failed: {exc}"
             return
-        self.state.refresh_subscriptions(self.manager.subscriptions())
+        self.state.refresh_subscriptions(self._subscriptions())
         mode = "wake" if updated.wake else "passive"
         self.state.status_message = f"{updated.key}: {mode}"
 
@@ -550,7 +596,7 @@ class EventsPickerController:
         except Exception as exc:
             self.state.status_message = f"Unsubscribe failed: {exc}"
             return
-        self.state.refresh_subscriptions(self.manager.subscriptions())
+        self.state.refresh_subscriptions(self._subscriptions())
         self.state.status_message = (
             f"Removed subscription {key}" if removed else f"Subscription {key} not found"
         )

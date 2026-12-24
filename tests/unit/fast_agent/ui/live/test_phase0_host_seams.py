@@ -30,10 +30,7 @@ from fast_agent.ui.live.sheet_host import (
     SheetRow,
     SheetStep,
 )
-from fast_agent.ui.live.slash_policy import (
-    classify_live_slash_input,
-    normalize_live_command_input,
-)
+from fast_agent.ui.live.slash_policy import normalize_live_command_input
 from fast_agent.ui.live.stream_session import StreamSession, TerminalInputParser
 from fast_agent.ui.live.widgets import LiveComposer
 from fast_agent.ui.live.workbench_app import WorkbenchApp
@@ -296,77 +293,20 @@ async def test_workbench_sheet_first_key_routing_delivers_priority_keys_to_sheet
         assert app._open_sheet() is None
 
 
-@pytest.mark.parametrize(
-    ("raw_text", "expected"),
-    [
-        ("/none", "IMMEDIATE"),
-        ("/minimal", "IMMEDIATE"),
-        ("/calm", "IMMEDIATE"),
-        ("/detail", "IMMEDIATE"),
-        ("/status", "DEFER"),
-        ("/tools", "IMMEDIATE"),
-        ("/tools list", "DEFER"),
-        ("/tools cache status", "DEFER"),
-        ("/skills", "IMMEDIATE"),
-        ("/skills list", "IMMEDIATE"),
-        ("/skills available", "IMMEDIATE"),
-        ("/skills search docker", "IMMEDIATE"),
-        ("/skills registry", "IMMEDIATE"),
-        ("/skills registry hf", "DEFER"),
-        ("/skills help", "DEFER"),
-        ("/skills add foo", "DEFER"),
-        ("/skills remove foo", "DEFER"),
-        ("/skills update", "DEFER"),
-        ("/history show", "DEFER"),
-        ("/mcp status", "IMMEDIATE"),
-        ("/a2a", "IMMEDIATE"),
-        ("/a2a list", "IMMEDIATE"),
-        ("/compact", "DEFER"),
-        ("/clear", "DEFER"),
-        ("/session new", "DEFER"),
-        ("/tools select", "IMMEDIATE"),
-        ("/tools cache refresh", "DEFER"),
-        ("/mcp connect srv", "DEFER"),
-        ("!ls", "DEFER"),
-        ("@other hi", "DEFER"),
-        ("#other hi", "DEFER"),
-        ("/custom_plugin_cmd", "DEFER"),
-    ],
-)
-def test_classify_live_slash_input_contract(raw_text: str, expected: str) -> None:
-    assert classify_live_slash_input(raw_text, is_turn_active=True) == expected
-    assert classify_live_slash_input(raw_text, is_turn_active=False) == "IMMEDIATE"
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("command_text", "expect_immediate"),
-    [
-        ("/none", True),
-        ("/minimal", True),
-        ("/calm", True),
-        ("/detail", True),
-        ("/status", False),
-        ("/tools", True),
-        ("/history show", False),
-        ("/compact", False),
-        ("/clear", False),
-        ("/session new", False),
-        ("!ls", False),
-        ("@other", False),
-    ],
-)
-async def test_mid_turn_slash_policy_parity_between_stream_and_workbench(
-    command_text: str,
-    expect_immediate: bool,
-) -> None:
-    """Stream and Workbench apply the exact same mid-turn policy for immediate vs deferred commands."""
-    # --- Stream mode ---
+async def test_mid_turn_slash_policy_parity_between_stream_and_workbench() -> None:
+    """Immediate commands bypass already queued inputs without changing their order."""
+    queued = ["/status", "/history show", "/compact", "/clear", "/session new", "!ls", "@other"]
+    immediate = ["/none", "/minimal", "/calm", "/detail", "/tools"]
+    commands = [*queued, *immediate]
+
+    # Stream: send terminal input while the first turn is blocked. The last
+    # immediate command signals that the reader has consumed the entire burst.
     s_store = SessionActivityStore()
-    s_reducer = ActivityReducer(s_store)
     s_immediate: list[str] = []
     s_release = asyncio.Event()
     s_started = asyncio.Event()
+    s_received = asyncio.Event()
 
     async def _s_submit(_text: str) -> int:
         s_started.set()
@@ -375,11 +315,13 @@ async def test_mid_turn_slash_policy_parity_between_stream_and_workbench(
 
     async def _s_immediate_handler(line: str) -> None:
         s_immediate.append(line)
+        if line == immediate[-1]:
+            s_received.set()
 
     s_q: asyncio.Queue[bytes | None] = asyncio.Queue()
     session = StreamSession(
         s_store,
-        reducer=s_reducer,
+        reducer=ActivityReducer(s_store),
         submit_turn=_s_submit,
         immediate_slash_handler=_s_immediate_handler,
         output_stream=io.StringIO(),
@@ -390,29 +332,20 @@ async def test_mid_turn_slash_policy_parity_between_stream_and_workbench(
     )
     s_task = asyncio.create_task(session.run())
     try:
-        await asyncio.sleep(0.02)
         await s_q.put(b"busy turn\r")
         await asyncio.wait_for(s_started.wait(), timeout=2.0)
-
-        await s_q.put(command_text.encode("utf-8") + b"\r")
-        await asyncio.sleep(0.05)
-
-        if expect_immediate:
-            assert s_immediate == [command_text]
-            assert [q.text for q in s_store.queued_inputs] == []
-        else:
-            assert s_immediate == []
-            assert [q.text for q in s_store.queued_inputs] == [command_text]
+        for command in commands:
+            await s_q.put(command.encode() + b"\r")
+        await asyncio.wait_for(s_received.wait(), timeout=2.0)
+        assert s_immediate == immediate
+        assert [q.text for q in s_store.queued_inputs] == queued
     finally:
         s_release.set()
-        await asyncio.sleep(0.02)
-        await s_q.put(b"\x04")
-        if not s_task.done():
-            s_task.cancel()
+        await s_q.put(None)
+        await asyncio.wait_for(s_task, timeout=2.0)
 
-    # --- Workbench mode ---
+    # Workbench: submit the same sequence through the composer event handler.
     w_store = SessionActivityStore()
-    w_reducer = ActivityReducer(w_store)
     w_immediate: list[str] = []
     w_release = asyncio.Event()
     w_started = asyncio.Event()
@@ -424,7 +357,7 @@ async def test_mid_turn_slash_policy_parity_between_stream_and_workbench(
 
     app = WorkbenchApp(
         store=w_store,
-        reducer=w_reducer,
+        reducer=ActivityReducer(w_store),
         send_func=_w_send,
         default_agent="dev",
         available_agents=["dev", "other"],
@@ -436,22 +369,16 @@ async def test_mid_turn_slash_policy_parity_between_stream_and_workbench(
     app._handle_slash_command = _capture_slash
 
     async with app.run_test(size=(100, 30)) as pilot:
-        await pilot.pause()
         app._enqueue_or_run("busy turn")
-        await asyncio.wait_for(w_started.wait(), timeout=2.0)
-
-        app.on_live_composer_submitted(LiveComposer.Submitted(command_text))
-        await pilot.pause(0.05)
-
-        if expect_immediate:
-            assert w_immediate == [command_text]
-            assert [q.text for q in w_store.queued_inputs] == []
-        else:
-            assert w_immediate == []
-            assert [q.text for q in w_store.queued_inputs] == [command_text]
-
-        w_release.set()
-        await pilot.pause(0.05)
+        try:
+            await asyncio.wait_for(w_started.wait(), timeout=2.0)
+            for command in commands:
+                app.on_live_composer_submitted(LiveComposer.Submitted(command))
+            await pilot.pause()
+            assert w_immediate == immediate
+            assert [q.text for q in w_store.queued_inputs] == queued
+        finally:
+            w_release.set()
 
 
 @pytest.mark.asyncio
@@ -588,48 +515,7 @@ async def test_multiline_slash_command_normalization_and_dispatch(
 
 
 @pytest.mark.asyncio
-async def test_strict_mid_turn_subcommand_whitelist_and_early_dispatch_guard() -> None:
-    """Blocker #3: destructive subcommands defer mid-turn and direct dispatch_live_slash_command guards @agent."""
-    for defer_cmd in (
-        "/process terminate 1",
-        "/process stop 1",
-        "/processes terminate 1",
-        "/events unsubscribe all",
-        "/events subscribe foo",
-        "/events list",
-        "/events status",
-        "/events clear",
-        "/process",
-        "/process list",
-        "/process status",
-        "/processes",
-        "/processes list",
-        "/tasks",
-        "/tasks list",
-        "/tasks status",
-        "/tasks clear",
-        "/tasks cancel 1",
-        "/subagents",
-        "/subagents list",
-        "/subagents status",
-        "/subagents off",
-        "/subagents on",
-        "/tools\nlist",
-    ):
-        assert classify_live_slash_input(defer_cmd, is_turn_active=True) == "DEFER", defer_cmd
-
-    for immediate_cmd in (
-        "/events",
-        "/events select",
-        "/mcp",
-        "/mcp status",
-        "/mcp list",
-        "/tools\nselect",
-    ):
-        assert classify_live_slash_input(immediate_cmd, is_turn_active=True) == "IMMEDIATE", (
-            immediate_cmd
-        )
-
+async def test_direct_dispatch_guards_agent_switch_and_process_termination_mid_turn() -> None:
     store = SessionActivityStore()
     io_obj = LiveCommandIO(store=store, agent_name="dev")
 

@@ -1072,10 +1072,11 @@ def test_inkling_alias_pins_backend_without_sampling_defaults() -> None:
     assert config.temperature is None
 
 
-def test_builtin_glm_alias_uses_glm_53_default() -> None:
-    config = ModelFactory.parse_model_string("glm")
+@pytest.mark.parametrize("alias", ("glm", "glm54"))
+def test_builtin_glm_alias_uses_glm_54_default(alias: str) -> None:
+    config = ModelFactory.parse_model_string(alias)
     assert config.provider == Provider.HUGGINGFACE
-    assert config.model_name == "zai-org/GLM-5.3:deepinfra"
+    assert config.model_name == "zai-org/GLM-5.4:primeintellect"
 
 
 def test_zaiglm_alias_uses_native_zai_provider() -> None:

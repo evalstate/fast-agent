@@ -33,6 +33,7 @@ PTC defaults to **on** for these catalog model IDs, including aliases that resol
 - `tencent/hy4`
 - `tencent/hy4-flash`
 - `zai-org/glm-5.3-flash`
+- `zai-org/glm-5.4`
 
 Provider-specific defaults override the list above:
 

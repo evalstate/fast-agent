@@ -72,13 +72,21 @@ jobs:
     if: needs.verify-checks.outputs.already_verified != 'true'
     uses: ./.github/workflows/checks.yml
 
+  # Main Checks (or the fallback above) cover the primary runtime and minimum wheel.
+  # A green main commit alone is not sufficient to publish.
+  compatibility:
+    uses: ./.github/workflows/compatibility.yml
+    with:
+      complement-main: true
+
   publish:
     name: Build and publish package to PyPI
     runs-on: ubuntu-latest
-    needs: [verify-checks, checks]
+    needs: [verify-checks, checks, compatibility]
     if: >-
       !cancelled() &&
       needs.verify-checks.result == 'success' &&
+      needs.compatibility.result == 'success' &&
       (
         (needs.verify-checks.outputs.already_verified == 'true' && needs.checks.result == 'skipped') ||
         needs.checks.result == 'success'

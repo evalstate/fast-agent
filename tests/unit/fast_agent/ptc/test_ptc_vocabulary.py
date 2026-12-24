@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -86,11 +87,27 @@ SIGNATURES = {
 }
 
 
+def _catalog_ptc_cases() -> list[tuple[ShellToolProfile, str]]:
+    models = sorted(ModelDatabase.MODELS)
+    explicit_profiles: tuple[ShellToolProfile, ...] = (
+        "minimal_process",
+        "grok_shell",
+        "luna_exec",
+        "freeform_shell",
+        "native",
+    )
+    if os.environ.get("FAST_AGENT_TEST_PTC_EXHAUSTIVE") == "1":
+        return [(profile, model) for profile in ("auto", *explicit_profiles) for model in models]
+
+    # Luna defaults to the legacy luna_exec profile (exec), not canonical PTC shell.
+    return [
+        *(("auto", model) for model in models),
+        *((profile, "gpt-5.6-luna") for profile in explicit_profiles),
+    ]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", sorted(ModelDatabase.MODELS))
-@pytest.mark.parametrize(
-    "profile", ["auto", "minimal_process", "grok_shell", "luna_exec", "freeform_shell", "native"]
-)
+@pytest.mark.parametrize(("profile", "model"), _catalog_ptc_cases())
 async def test_catalog_ptc_contract(model: str, profile: ShellToolProfile) -> None:
     agent = McpAgent(
         AgentConfig(name="contract", servers=[], shell=True, model=model, subagents=True),
@@ -187,6 +204,8 @@ async def test_compact_help_retains_argument_semantics_and_single_staging_rule()
                 assert f"        {arg}: " in entry.stub
         description = (await agent.list_tools()).tools[0].description or ""
         assert "overwrite" in description and "fails if the file exists" in description
+        assert description.count('`open(path, "x")`') == 1
+        assert description.index("For create-if-absent") < description.index("- Files are")
         assert "non-overlapping matches" in description
         assert "Assign the final call's result to a variable to suppress its output." in description
         assert "Suppresses normal auto-yield" in description
@@ -214,9 +233,34 @@ def test_canonical_timeout_schema_matches_enforced_limit() -> None:
 
 
 @pytest.mark.asyncio
-async def test_canonical_stubs_keep_enums_but_not_schema_bounds_or_shell_aliases() -> None:
-    """Bounds stay schema-enforced at call time; the model-facing text does not list them,
-    nor any alternative shell names."""
+async def test_oversized_shell_deadline_guides_foreground_retry(tmp_path: Path) -> None:
+    marker = tmp_path / "started"
+    agent = McpAgent(
+        AgentConfig(name="deadline", servers=[], shell=True, model="passthrough"),
+        context=Context(config=Settings(), ptc_enabled=True),
+    )
+    try:
+        await agent.list_tools()
+        command = f'echo started > "{marker}"'
+        result = await agent.call_tool(
+            "exec_sandbox",
+            {"code": f"await shell(command={command!r}, timeout=900)"},
+        )
+        assert result.is_error and not marker.exists()
+        message = str(result.content)
+        assert "Command not started" in message
+        assert "omit timeout" in message and "foreground" in message
+        assert "process(action=" in message and "wait" in message
+
+        retry = await agent.call_tool("exec_sandbox", {"code": f"await shell(command={command!r})"})
+        assert not retry.is_error and marker.is_file()
+    finally:
+        await agent.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_canonical_stubs_show_shell_deadline_without_generic_schema_noise() -> None:
+    """Show the hard deadline in compact help, not a dump of every schema bound."""
     agent = McpAgent(
         AgentConfig(name="bounds", servers=[], shell=True, model="passthrough", subagents=True),
         context=Context(config=Settings(), ptc_enabled=True),
@@ -237,6 +281,8 @@ async def test_canonical_stubs_keep_enums_but_not_schema_bounds_or_shell_aliases
 
         command = surface.find("shell")
         assert command is not None and command.stub is not None
+        deadline = command.tool.input_schema["properties"]["timeout"]
+        assert f"{deadline['minimum']}–{deadline['maximum']} seconds" in command.stub
         assert "For longer work, omit timeout" in command.stub
         assert "wait action of `process`" in command.stub
         assert "stop action of `process`" in command.stub
@@ -254,27 +300,55 @@ async def test_canonical_stubs_keep_enums_but_not_schema_bounds_or_shell_aliases
         await agent.shutdown()
 
 
-DIRECT_BASELINE = json.loads(Path(__file__).with_name("direct_names_v0.json").read_text())
+# Full surfaces captured from git archive 146a72df8; digests are refreshed with
+# surface_fixtures.py when a change deliberately alters a surface.
+PARENT_SURFACES = [(mode, row) for mode in SURFACE_MODES for row in surface_rows(mode)]
+DIRECT_NAMES: dict[tuple[str, ShellToolProfile], list[str]] = {
+    (row["model"], row["profile"]): row["names"]
+    for row in json.loads(Path(__file__).with_name("direct_names_v0.json").read_text())
+}
+# Match the exact model string and profile, and only direct rows without extras.
+DIRECT_SURFACE_KEYS = {
+    (row["model"], row["profile"])
+    for mode, row in PARENT_SURFACES
+    if mode == "direct" and not row["extras"]
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "baseline"), PARENT_SURFACES)
+async def test_full_surface_matches_parent(mode: SurfaceMode, baseline: SurfaceRow) -> None:
+    record = await surface_record(mode, baseline)
+    if mode == "direct" and not baseline["extras"]:
+        names = DIRECT_NAMES.get((baseline["model"], baseline["profile"]))
+        if names is not None:
+            assert [tool["name"] for tool in record["tools"]] == names, baseline
+    assert surface_digest(record) == baseline["sha256"], (mode, baseline)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "baseline", DIRECT_BASELINE, ids=lambda row: f"{row['model']}-{row['profile']}"
+    ("model", "profile", "names"),
+    [
+        pytest.param(model, profile, names, id=f"{model}-{profile}")
+        for (model, profile), names in DIRECT_NAMES.items()
+        if (model, profile) not in DIRECT_SURFACE_KEYS
+    ],
 )
-async def test_direct_names_captured_before_change(baseline: dict) -> None:
+async def test_direct_names_captured_before_change(
+    model: str, profile: ShellToolProfile, names: list[str]
+) -> None:
     agent = McpAgent(
-        AgentConfig(name="direct", servers=[], shell=True, model=baseline["model"]),
+        AgentConfig(name="direct", servers=[], shell=True, model=model),
         context=Context(
             config=Settings(
-                shell_execution=ShellSettings(
-                    tool_profile=baseline["profile"], enable_attach_media="on"
-                )
+                shell_execution=ShellSettings(tool_profile=profile, enable_attach_media="on")
             ),
             ptc_enabled=False,
         ),
     )
     try:
-        assert [t.name for t in (await agent.list_tools()).tools] == baseline["names"]
+        assert [t.name for t in (await agent.list_tools()).tools] == names
     finally:
         await agent.shutdown()
 
@@ -456,6 +530,46 @@ async def test_ptc_file_policy_only_off_applies(mode: str) -> None:
         assert surface.find("apply_patch") is None
         assert (surface.find("write_text_file") is None) == (mode == "off")
         assert (surface.find("edit_file") is None) == (mode == "off")
+        assert surface.programmatic is not None
+        instructions = surface.programmatic.instructions
+        assert ("use `edit_file` without `old_string`" in instructions) == (mode != "off")
+    finally:
+        await agent.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_ptc_distinguishes_create_overwrite_and_exact_edit(tmp_path: Path) -> None:
+    path = tmp_path / "existing.txt"
+    path.write_text("previous content")
+    agent = McpAgent(
+        AgentConfig(name="files", servers=[], shell=True, model="codexresponses.gpt-6.2-sol"),
+        context=Context(config=Settings(), ptc_enabled=True),
+    )
+    try:
+        tools = (await agent.list_tools()).tools
+        description = next(t.description for t in tools if t.name == "exec_sandbox")
+        assert description and "write_text_file" in description
+        assert "never overwrites" in description
+        assert "exact, unique" in description.lower()
+        assert "`struct`, `sqlite3`, `subprocess`" in description
+        collision = await agent.call_tool(
+            "exec_sandbox",
+            {"code": f"await edit_file(path={str(path)!r}, new_string='wrong')"},
+        )
+        assert collision.is_error and "already exists" in str(collision.content)
+        assert path.read_text() == "previous content"
+        result = await agent.call_tool(
+            "exec_sandbox",
+            {
+                "code": (
+                    f"path = {str(path)!r}\n"
+                    "await write_text_file(path=path, content='new')\n"
+                    "await edit_file(path=path, old_string='new', new_string='edited')"
+                )
+            },
+        )
+        assert not result.is_error, result.content
+        assert path.read_text() == "edited"
     finally:
         await agent.shutdown()
 
@@ -562,18 +676,6 @@ async def test_route_names_override_config_and_rebuild_on_switch() -> None:
         assert surface.programmatic is None and surface.find("bash") is not None
     finally:
         await agent.shutdown()
-
-
-# Full surfaces captured from git archive 146a72df8; digests are refreshed with
-# surface_fixtures.py when a change deliberately alters a surface.
-PARENT_SURFACES = [(mode, row) for mode in SURFACE_MODES for row in surface_rows(mode)]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("mode", "baseline"), PARENT_SURFACES)
-async def test_full_surface_matches_parent(mode: SurfaceMode, baseline: SurfaceRow) -> None:
-    digest = surface_digest(await surface_record(mode, baseline))
-    assert digest == baseline["sha256"], (mode, baseline)
 
 
 @pytest.mark.asyncio

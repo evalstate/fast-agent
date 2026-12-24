@@ -1,28 +1,46 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Clean and recreate dist folder
-rm -rf dist
-mkdir -p dist
-# Build the package
-uv build
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "$WORK_DIR"' EXIT
 
-# Extract version from the built wheel
-VERSION=$(ls dist/fast_agent_mcp-*.whl | grep -o '[0-9]\+\.[0-9]\+\.[0-9]\+' | head -1)
+# Keep build outputs and the install outside the checkout.
+unset PYTHONHOME PYTHONPATH
+export PYTHONNOUSERSITE=1
 
-# Create test folder
-TEST_DIR="dist/test_install"
-rm -rf "$TEST_DIR"
+cd "$REPO_ROOT"
+uv build --out-dir "$WORK_DIR/dist"
+wheels=("$WORK_DIR"/dist/fast_agent_mcp-*.whl)
+if [[ ${#wheels[@]} -ne 1 || ! -f "${wheels[0]}" ]]; then
+    echo "Expected exactly one fast-agent-mcp wheel in $WORK_DIR/dist" >&2
+    exit 1
+fi
+
+TEST_DIR="$WORK_DIR/test_install"
 mkdir -p "$TEST_DIR"
+uv venv "$TEST_DIR/.venv"
+FAST_AGENT_BIN="$TEST_DIR/.venv/bin/fast-agent"
+FAST_AGENT_PYTHON="$TEST_DIR/.venv/bin/python"
+
 cd "$TEST_DIR"
+uv pip install --python "$FAST_AGENT_PYTHON" "${wheels[0]}"
 
-# Create virtual environment
-uv venv .venv
-source .venv/bin/activate
-FAST_AGENT_BIN="$PWD/.venv/bin/fast-agent"
+# Check both imports before exercising the installed console script and settings.
+"$FAST_AGENT_PYTHON" -I - <<'PY'
+import sys
+from importlib import import_module
+from pathlib import Path
+from sysconfig import get_path
 
-# Install the built package
-uv pip install ../../dist/fast_agent_mcp-$VERSION-py3-none-any.whl
+print(f"Wheel venv: Python {sys.version.split()[0]} ({sys.executable})")
+site_packages = Path(get_path("purelib")).resolve()
+for name in ("fast_agent.cli.__main__", "fast_agent.config"):
+    module_path = Path(import_module(name).__file__).resolve()
+    if not module_path.is_relative_to(site_packages):
+        raise SystemExit(f"Expected {name} in {site_packages}, found {module_path}")
+    print(f"✅ Installed wheel import: {module_path}")
+PY
 
 # Run the quickstart command
 "$FAST_AGENT_BIN" quickstart workflow
@@ -52,7 +70,7 @@ fi
 
 # Smoke test: import the generated agent module
 echo "Running smoke import test for generated agent.py..."
-python - <<'PY'
+"$FAST_AGENT_PYTHON" - <<'PY'
 try:
     import agent  # noqa: F401
     print("✅ Smoke import successful: agent module imports")
@@ -63,13 +81,11 @@ PY
 
 # Smoke test: cards CLI with home-scoped registry configuration and override
 echo "Running cards CLI home smoke test..."
-FAST_AGENT_BIN="$FAST_AGENT_BIN" bash ../../scripts/test_cards_cli_env.sh
+FAST_AGENT_BIN="$FAST_AGENT_BIN" bash "$REPO_ROOT/scripts/test_cards_cli_env.sh"
 
 # Smoke test: plugins CLI with env/global config merging and local marketplace
 echo "Running plugins CLI env smoke test..."
-FAST_AGENT_BIN="$FAST_AGENT_BIN" bash ../../scripts/test_plugins_cli_env.sh
-
-# Deactivate the virtual environment
-deactivate
+FAST_AGENT_BIN="$FAST_AGENT_BIN" FAST_AGENT_PYTHON="$FAST_AGENT_PYTHON" \
+    bash "$REPO_ROOT/scripts/test_plugins_cli_env.sh"
 
 echo "Test completed successfully!"

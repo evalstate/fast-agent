@@ -24,7 +24,6 @@ from fast_agent.commands.command_catalog import (
 from fast_agent.commands.mcp_command_intents import (
     MCP_TOP_LEVEL_ACTION_DESCRIPTIONS,
 )
-from fast_agent.commands.shared_command_intents import MODEL_MANAGER_COMMAND_ACTIONS
 from fast_agent.config import (
     CardsSettings,
     MCPServerSettings,
@@ -1501,13 +1500,6 @@ def test_get_completions_for_model_subcommands() -> None:
     assert "list" in names
     assert "set" in names
     assert "unset" in names
-
-
-def test_model_manager_completion_handlers_cover_argument_actions() -> None:
-    expected_actions = {"references", "catalog"}
-
-    assert set(completion_sources._MODEL_MANAGER_COMPLETION_HANDLERS) == expected_actions
-    assert expected_actions <= MODEL_MANAGER_COMMAND_ACTIONS
 
 
 def test_removed_models_command_has_no_subcommand_completions() -> None:

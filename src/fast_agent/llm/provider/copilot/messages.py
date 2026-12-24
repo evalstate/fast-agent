@@ -70,7 +70,9 @@ class CopilotMessagesLLM(broker.CopilotProviderMixin, AnthropicLLM):
         # header so it sends none; the omit sentinel also satisfies SDK auth
         # validation without borrowing environment credentials.
         headers: dict[str, Any] = {**endpoint.headers, "X-Api-Key": omit}
-        http_client = DefaultAsyncHttpxClient(trust_env=False, follow_redirects=False)
+        http_client = DefaultAsyncHttpxClient(
+            verify=self._provider_ssl_context, trust_env=False, follow_redirects=False
+        )
         # The pinned Anthropic SDK installs environment proxy mounts even when
         # trust_env=False. Keep its default transport/limits, but remove those routes.
         http_client._mounts.clear()

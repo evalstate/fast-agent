@@ -834,12 +834,20 @@ def _parse_aligned_shell_arguments(
     _reject_unknown_arguments(payload, allowed_arguments, tool_name=tool_name)
     background = _bool_arg(payload, "background")
     timeout = coerce_positive_int_argument(payload.get("timeout"), "timeout")
+    if background and timeout is not None:
+        raise ValueError(
+            "Error: Command not started. 'background=true' cannot be combined with 'timeout'. "
+            "For a persistent service, omit timeout. For a finite job, omit background "
+            f"and use timeout only for a hard deadline up to {MAX_ALIGNED_SHELL_TIMEOUT_SECONDS}s."
+        )
     if timeout is not None and timeout > MAX_ALIGNED_SHELL_TIMEOUT_SECONDS:
         raise ValueError(
-            f"Error: 'timeout' argument must be at most {MAX_ALIGNED_SHELL_TIMEOUT_SECONDS}"
+            f"Error: Command not started. 'timeout' must be at most "
+            f"{MAX_ALIGNED_SHELL_TIMEOUT_SECONDS} seconds. "
+            "For a long job without a hard deadline, omit timeout and keep it in the "
+            "foreground. If still running, use process(action='wait', process_id=...) "
+            "until done. Use background only for services that must survive session exit."
         )
-    if background and timeout is not None:
-        raise ValueError("Error: 'background=true' cannot be combined with 'timeout'")
     command = _string_arg(payload, "command")
     if classify_shell_detachment(command, run_in_background=background) != "none":
         raise ValueError(

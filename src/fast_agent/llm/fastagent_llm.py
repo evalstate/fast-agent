@@ -12,6 +12,8 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import replace
+from functools import cached_property
+from ssl import SSLContext
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -790,6 +792,30 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             kwargs=kwargs,
             resolved_model_spec=self._resolved_model_spec,
         )
+
+    _provider_tls_trust_env = True
+
+    @cached_property
+    def _provider_ssl_context(self) -> SSLContext:
+        """One verified trust decision per provider, shared by HTTPS and WSS."""
+        from fast_agent.llm.provider.tls_trust import resolve_provider_tls
+
+        config = self.context.config
+        trust = resolve_provider_tls(
+            config.provider_tls_trust if config else "auto", trust_env=self._provider_tls_trust_env
+        )
+        if trust.fallback:
+            self.logger.warning(
+                "No Linux system CA store found; using certifi for verified provider TLS.",
+                data={"source": trust.source},
+            )
+        return trust.context
+
+    def _provider_http_options(self, base_url: str | None) -> dict[str, Any]:
+        if base_url and base_url.lower().startswith("http://"):
+            # Local HTTP needs no roots. Don't redirect to HTTPS with implicit trust.
+            return {"follow_redirects": False}
+        return {"verify": self._provider_ssl_context}
 
     @property
     def _classify_provider_tls_errors(self) -> bool:

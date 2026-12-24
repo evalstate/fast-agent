@@ -29,10 +29,10 @@ from fast_agent.constants import FAST_AGENT_PROVIDER_ERROR, FAST_AGENT_RETRY
 from fast_agent.context import Context
 from fast_agent.core.logging.logger import Logger
 from fast_agent.llm.model_factory import ModelFactory
-from fast_agent.llm.provider import tls_trust
 from fast_agent.llm.provider.openai.llm_huggingface import HuggingFaceLLM
 from fast_agent.llm.request_params import RequestParams
 from fast_agent.mcp.prompt import Prompt
+from fast_agent.net import tls_trust
 from fast_agent.types.llm_stop_reason import LlmStopReason
 
 if TYPE_CHECKING:

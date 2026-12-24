@@ -247,6 +247,14 @@ class ModelSelectionCatalog:
         ),
         Provider.HUGGINGFACE: (
             _builtin_entry(
+                "GLM 5.4 (primeintellect)",
+                display_label="GLM 5.4 (primeintellect)",
+            ),
+            _builtin_entry(
+                "GLM 5.4 (modal)",
+                display_label="GLM 5.4 (modal)",
+            ),
+            _builtin_entry(
                 "deepseek-hf",
                 display_label="DeepSeek V4.1 Flash (fireworks-ai)",
                 description="1214 checkpoint",

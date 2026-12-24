@@ -171,9 +171,16 @@ def test_deepseek_catalog_exposes_native_responses_models() -> None:
     assert aliases == ["DeepSeek V4.1 Flash", "DeepSeek V4 Pro"]
 
 
-def test_deepseek_flash_routes_lead_hf_picker() -> None:
+def test_glm54_routes_lead_hf_picker() -> None:
     entries = ModelSelectionCatalog.list_current_entries(Provider.HUGGINGFACE)
-    default, alternative = entries[:2]
+    default, alternative = [entry for entry in entries if not entry.local][:2]
+    assert default.model == BUILTIN_MODEL_ALIASES["glm"]
+    assert alternative.model == "hf.zai-org/GLM-5.4:modal"
+
+
+def test_deepseek_flash_routes_are_distinct_in_hf_picker() -> None:
+    entries = ModelSelectionCatalog.list_current_entries(Provider.HUGGINGFACE)
+    default, alternative = [entry for entry in entries if entry.alias.startswith("deepseek-hf")]
     assert default.alias == "deepseek-hf"
     assert alternative.alias == "deepseek-hf-coreweave"
     assert default.display_label != alternative.display_label

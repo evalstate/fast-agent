@@ -5,7 +5,7 @@ import io
 from importlib.metadata import version
 from typing import TYPE_CHECKING, Any, Final
 
-from openai import AsyncOpenAI, AuthenticationError, DefaultAioHttpClient
+from openai import AsyncOpenAI, AuthenticationError
 from PIL import Image, UnidentifiedImageError
 
 from fast_agent.core.exceptions import ModelConfigError, ProviderKeyError
@@ -261,7 +261,8 @@ class CodexResponsesLLM(ResponsesLLM):
             return AsyncOpenAI(
                 api_key=token,
                 base_url=self._base_url(),
-                http_client=DefaultAioHttpClient(
+                max_retries=0,
+                http_client=self._responses_http_client(
                     event_hooks={"response": [self._observe_http_response]}
                 ),
                 default_headers=default_headers,

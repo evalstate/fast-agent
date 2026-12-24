@@ -157,7 +157,9 @@ class CopilotResponsesLLM(broker.CopilotProviderMixin, ResponsesLLM):
         return dict(self._copilot_endpoint.get().headers)
 
     def _responses_client(self) -> AsyncOpenAI:
-        return create_openai_client(self._copilot_endpoint.get())
+        return create_openai_client(
+            self._copilot_endpoint.get(), ssl_context=self._provider_ssl_context
+        )
 
     def _response_sse_stream(
         self,
@@ -189,6 +191,7 @@ class CopilotResponsesLLM(broker.CopilotProviderMixin, ResponsesLLM):
             headers=headers,
             timeout_seconds=timeout_seconds,
             client=self._responses_client(),
+            ssl_context=self._provider_ssl_context,
         )
 
     async def _acquire_responses_ws_attempt(

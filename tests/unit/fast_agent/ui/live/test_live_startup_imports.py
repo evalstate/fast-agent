@@ -11,6 +11,21 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+def test_poll_helpers_can_load_before_the_progress_display(tmp_path: Path) -> None:
+    # The picker warms the helpers on a worker while the main thread starts
+    # logging. Importing the display in the package initializer inverts their locks.
+    script = dedent("""\
+        import sys
+        import fast_agent.ui.progress.process_poll
+        assert "fast_agent.ui.progress.display" not in sys.modules
+
+        from fast_agent.ui.progress import RichProgressDisplay
+        from fast_agent.ui.progress import display
+        assert RichProgressDisplay is display.RichProgressDisplay
+        """)
+    subprocess.run([sys.executable, "-c", script], cwd=tmp_path, check=True, timeout=15)
+
+
 def test_idle_workbench_leaves_mcp_server_stack_unloaded(tmp_path: Path) -> None:
     script = dedent("""\
         import asyncio

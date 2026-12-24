@@ -392,7 +392,7 @@ class Settings(BaseSettings):
     repetition_guard: RepetitionGuardSettings = Field(default_factory=RepetitionGuardSettings)
 
     provider_tls_trust: Literal["auto", "system", "certifi"] = "auto"
-    """Default CA trust for OpenAI-compatible Chat when no explicit CA is set."""
+    """CA trust for OpenAI-compatible, Azure OpenAI, Anthropic, Vertex Claude and Copilot inference."""
 
     llm_retries: int = 2
     """

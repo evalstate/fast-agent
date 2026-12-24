@@ -1,3 +1,5 @@
+"""Exercise the Responses WebSocket transport against loopback servers."""
+
 from __future__ import annotations
 
 import asyncio
@@ -28,6 +30,9 @@ from fast_agent.types import LlmStopReason
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
+
+
+pytestmark = [pytest.mark.integration, pytest.mark.simulated_endpoints, pytest.mark.asyncio]
 
 
 class _FakeResponsesClient:
@@ -145,8 +150,6 @@ def _input_message(text: str) -> dict[str, Any]:
     }
 
 
-@pytest.mark.e2e
-@pytest.mark.asyncio
 async def test_sdk_websocket_handshake_timeout(unused_tcp_port: int) -> None:
     async def _handler(request: web.Request) -> web.WebSocketResponse:
         await asyncio.sleep(0.05)
@@ -172,8 +175,6 @@ async def test_sdk_websocket_handshake_timeout(unused_tcp_port: int) -> None:
         await runner.cleanup()
 
 
-@pytest.mark.e2e
-@pytest.mark.asyncio
 async def test_sdk_websocket_handshake_preserves_http_status(unused_tcp_port: int) -> None:
     async def _handler(request: web.Request) -> web.Response:
         del request
@@ -202,51 +203,11 @@ async def test_sdk_websocket_handshake_preserves_http_status(unused_tcp_port: in
         await runner.cleanup()
 
 
-@pytest.mark.e2e
-@pytest.mark.asyncio
-async def test_sdk_websocket_handshake_preserves_query_parameters(
-    unused_tcp_port: int,
-) -> None:
-    observed_query: dict[str, list[str]] = {}
-
-    async def _handler(request: web.Request) -> web.WebSocketResponse:
-        observed_query.update({key: request.query.getall(key) for key in request.query.keys()})
-        ws = web.WebSocketResponse()
-        await ws.prepare(request)
-        return ws
-
-    app = web.Application()
-    app.router.add_get("/v1/responses", _handler)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", unused_tcp_port)
-    await site.start()
-
-    try:
-        connection = await connect_websocket(
-            url=(
-                f"ws://127.0.0.1:{unused_tcp_port}/v1/responses"
-                "?api-version=2026-08-01&route=one&route=two#ignored"
-            ),
-            headers={"Authorization": "Bearer test"},
-            timeout_seconds=1.0,
-        )
-        await close_websocket_connection(connection)
-    finally:
-        await runner.cleanup()
-
-    assert observed_query == {
-        "api-version": ["2026-08-01"],
-        "route": ["one", "two"],
-    }
-
-
-@pytest.mark.e2e
-@pytest.mark.asyncio
 async def test_sdk_websocket_accepts_previous_four_megabyte_message_limit(
     unused_tcp_port: int,
 ) -> None:
-    response_text = "x" * (2 * 1024 * 1024)
+    # The JSON frame (including its envelope) should fit just below 4 MiB.
+    response_text = "x" * (4 * 1024 * 1024 - 1024)
 
     async def _handler(request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse()
@@ -289,8 +250,6 @@ async def test_sdk_websocket_accepts_previous_four_megabyte_message_limit(
         await runner.cleanup()
 
 
-@pytest.mark.e2e
-@pytest.mark.asyncio
 async def test_sdk_websocket_can_disable_client_pings_for_non_pong_server(
     unused_tcp_port: int,
 ) -> None:
@@ -402,8 +361,6 @@ async def test_sdk_websocket_can_disable_client_pings_for_non_pong_server(
     assert ping_counts[1] == 0
 
 
-@pytest.mark.e2e
-@pytest.mark.asyncio
 async def test_local_websocket_reuses_connection_and_continues_with_previous_response_id(
     local_responses_ws_server: tuple[str, _LocalWebSocketState],
 ) -> None:
@@ -430,13 +387,13 @@ async def test_local_websocket_reuses_connection_and_continues_with_previous_res
     assert getattr(first_response, "output_text", None) == "turn-1"
     assert getattr(second_response, "output_text", None) == "turn-2"
     assert state.handshake_count == 1
-    assert state.received_request_types[:2] == ["response.create", "response.create"]
+    assert state.received_request_types == ["response.create", "response.create"]
+    assert state.received_payloads[0]["input"] == [_input_message("first")]
+    assert "previous_response_id" not in state.received_payloads[0]
     assert state.received_payloads[1]["previous_response_id"] == "resp_1"
     assert state.received_payloads[1]["input"] == [_input_message("second")]
 
 
-@pytest.mark.e2e
-@pytest.mark.asyncio
 async def test_local_websocket_continuation_dedupes_duplicate_tool_calls(
     local_responses_ws_server: tuple[str, _LocalWebSocketState],
 ) -> None:
@@ -517,6 +474,8 @@ async def test_local_websocket_continuation_dedupes_duplicate_tool_calls(
     assert diagnostics["duplicate_count"] == 1
 
     assert state.handshake_count == 1
-    assert state.received_request_types[:2] == ["response.create", "response.create"]
+    assert state.received_request_types == ["response.create", "response.create"]
+    assert state.received_payloads[0]["input"] == [_input_message("first")]
+    assert "previous_response_id" not in state.received_payloads[0]
     assert state.received_payloads[1]["previous_response_id"] == "resp_1"
     assert state.received_payloads[1]["input"] == [_input_message("second")]

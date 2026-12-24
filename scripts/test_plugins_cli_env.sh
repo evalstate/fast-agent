@@ -11,15 +11,36 @@ PROJECT_ENV="$PROJECT_DIR/.fast-agent"
 USER_HOME="$WORK_DIR/user-home"
 GLOBAL_HOME="$WORK_DIR/global-home"
 
-run_fast_agent() {
-  (
-    if [ -n "${FAST_AGENT_BIN:-}" ]; then
-      "$FAST_AGENT_BIN" --no-update-check "$@"
-      return
-    fi
-    PYTHONPATH="$REPO_ROOT/src" "$REPO_ROOT/.venv/bin/python" -m fast_agent.cli.__main__ --no-update-check "$@"
-  )
-}
+# The test cases choose their own home; ignore overrides from the caller.
+unset FAST_AGENT_HOME FAST_AGENT_RUNTIME_HOME
+
+if [ -n "${FAST_AGENT_BIN:-}" ]; then
+  # Use the console script's interpreter unless explicitly overridden.
+  FAST_AGENT_BIN="$(command -v "$FAST_AGENT_BIN")"
+  FAST_AGENT_BIN="$(cd "$(dirname "$FAST_AGENT_BIN")" && pwd)/$(basename "$FAST_AGENT_BIN")"
+  FAST_AGENT_PYTHON="${FAST_AGENT_PYTHON:-$(dirname "$FAST_AGENT_BIN")/python}"
+  if [ ! -x "$FAST_AGENT_PYTHON" ]; then
+    echo "Set FAST_AGENT_PYTHON to the interpreter for $FAST_AGENT_BIN" >&2
+    exit 1
+  fi
+  FAST_AGENT_PYTHON="$(cd "$(dirname "$FAST_AGENT_PYTHON")" && pwd)/$(basename "$FAST_AGENT_PYTHON")"
+  unset PYTHONHOME PYTHONPATH
+  export PYTHONNOUSERSITE=1
+
+  run_fast_agent() {
+    "$FAST_AGENT_BIN" --no-update-check "$@"
+  }
+  run_python() {
+    "$FAST_AGENT_PYTHON" -I "$@"
+  }
+else
+  run_fast_agent() {
+    run_python -m fast_agent.cli.__main__ --no-update-check "$@"
+  }
+  run_python() {
+    PYTHONPATH="$REPO_ROOT/src" "$REPO_ROOT/.venv/bin/python" "$@"
+  }
+fi
 
 assert_file_exists() {
   local path="$1"
@@ -148,7 +169,6 @@ YAML
 (
   cd "$PROJECT_DIR"
 
-  unset FAST_AGENT_HOME
   HOME="$USER_HOME" run_fast_agent plugins --registry "$PACK_REPO/marketplace.json" add finder --global
   assert_file_exists "$USER_HOME/.fast-agent/plugins/finder/plugin.yaml"
   assert_contains "finder" "$USER_HOME/.fast-agent/fast-agent.yaml"
@@ -179,7 +199,7 @@ YAML
   assert_file_exists "$GLOBAL_HOME/plugins/finder/plugin.yaml"
   assert_contains "finder" "$GLOBAL_HOME/fast-agent.yaml"
 
-  PYTHONPATH="$REPO_ROOT/src" "$REPO_ROOT/.venv/bin/python" - <<'PY'
+  run_python - <<'PY'
 from fast_agent.config import get_settings
 settings = get_settings("fast-agent.yaml")
 assert "finder" in settings.plugins.enabled

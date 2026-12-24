@@ -29,6 +29,7 @@ from fast_agent.utils.numeric import int_or_none
 from fast_agent.utils.text import collapse_whitespace, strip_str_to_none
 
 if TYPE_CHECKING:
+    from ssl import SSLContext
     from types import TracebackType
 
     from openai.types.websocket_connection_options import WebSocketConnectionOptions
@@ -62,6 +63,7 @@ class _SdkWebSocketConnectionOptions(ResponsesWebSocketKeepaliveOptions, total=F
     close_timeout: float | None
     max_size: int | None
     open_timeout: float | None
+    ssl: SSLContext
 
 
 class ResponsesWebSocketError(RuntimeError):
@@ -557,6 +559,7 @@ async def connect_websocket(
     headers: Mapping[str, str],
     timeout_seconds: float | None = None,
     keepalive_options: ResponsesWebSocketKeepaliveOptions | None = None,
+    ssl_context: SSLContext | None = None,
     client: AsyncOpenAI | None = None,
 ) -> ManagedWebSocketConnection:
     """Dial with an optional dedicated client, transferring ownership to this helper.
@@ -582,6 +585,8 @@ async def connect_websocket(
         # two-second total shutdown budget.
         "close_timeout": RESPONSES_WEBSOCKET_CLOSE_TIMEOUT_SECONDS,
     }
+    if ssl_context is not None:
+        websocket_options["ssl"] = ssl_context
     if keepalive_options is not None:
         if "ping_interval" in keepalive_options:
             websocket_options["ping_interval"] = keepalive_options["ping_interval"]
@@ -590,7 +595,7 @@ async def connect_websocket(
     manager = client.responses.connect(
         extra_headers=dict(headers),
         # The SDK forwards these options to websockets.connect but its generated
-        # TypedDict doesn't yet include open_timeout or Ping keepalive options.
+        # TypedDict omits ssl, open_timeout and Ping keepalive options.
         websocket_connection_options=cast("WebSocketConnectionOptions", websocket_options),
         # Keep SDK reconnect disabled. Fast-agent owns response-aware replay and
         # resets connection-local continuation state before retrying.

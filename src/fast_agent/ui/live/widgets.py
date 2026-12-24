@@ -3569,7 +3569,8 @@ def turn_dom_node_budget(turn: TurnRecord) -> int:
     rollups = child_rows = 0
     in_group = False
     for item in turn.items:
-        machinery = isinstance(item, (ReasoningItem, SandboxCellItem, ToolRowItem))
+        # Failed tools and always-visible reasoning can split adjacent rollups.
+        machinery = is_minimal_machinery_item(item)
         if machinery and not in_group:
             rollups += 1
         in_group = machinery
@@ -3924,7 +3925,12 @@ class TranscriptTurnContainer(Vertical):
         if not target_id or target_id not in self._widgets_by_id:
             self._header_target_item_id = None
             if hdr_matches:
-                _set_display(hdr_matches.first(ChromeStatic), False)
+                # A streamed answer can become narration or be rolled back.
+                # A hidden header still consumes a node after the target is gone.
+                hdr_matches.first(ChromeStatic).remove()
+                # Textual prunes asynchronously. A replacement answer can arrive
+                # in the same frame and reuse the header pending removal.
+                self.call_after_refresh(self._sync_answer_header_and_prose_roles)
             return
 
         target_w = self._widgets_by_id[target_id]
@@ -4166,7 +4172,7 @@ class TranscriptTurnContainer(Vertical):
             {self.disclosure, disclosure} != {"minimal", "none"}
             or self.model_label != model_label
             or not self.is_mounted
-            or self._sealed_item_identity != tuple(map(id, self.turn.items))
+            or self._sealed_item_identity != self.turn.sealed_item_identity()
         ):
             return False
         self.disclosure = disclosure
@@ -4243,7 +4249,7 @@ class TranscriptTurnContainer(Vertical):
         # The receipt may precede an already mounted plugin, so widget insertion order
         # isn't a record of the sealed turn's item order.
         self._sealed_item_identity = (
-            tuple(map(id, turn.items)) if turn.ended_at is not None else None
+            turn.sealed_item_identity() if turn.ended_at is not None else None
         )
 
     def tick_active(self, tick: int) -> None:

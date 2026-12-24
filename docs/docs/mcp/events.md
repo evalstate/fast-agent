@@ -43,6 +43,14 @@ with no argument lists subscriptions with their status and the number of events
 delivered. The id shown there is derived from the server, event name and
 arguments, so subscribing twice to the same thing gives one subscription.
 
+In Live, open `/mcp`, select a server and press **Tab** to reach **Events**.
+The tab appears only when the server advertises the extension. It lists event
+types on first use; **Ctrl+R** refreshes the list. Press **?** for arguments,
+payload keys and subscription details, including the delivery count and last
+receipt time. **Space** subscribes or unsubscribes the selected row. For types
+with required arguments, **Enter** drafts an `/events subscribe` command for
+you to complete. Press **e** to open the cross-server picker.
+
 Inside herdr-core, `/events` also shows which children can resume the session
 when they report or exit, the elapsed wait from the toolbar, and any running
 services. This is a read-only status section, separate from MCP subscriptions.

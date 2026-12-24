@@ -150,14 +150,25 @@ With local shell access, every model gets the same keyword-only functions:
 - `shell(command=..., working_directory=..., background=..., timeout=..., check=...)`.
   Only `command` is required. `background=True` starts a service; `check=True` waits
   and raises on failure. Shell results retain `stdout`, `stderr`, `exit_code`, `status`,
-  `process_id`, and `truncated`.
+  `process_id`, and `truncated`. An explicit `timeout` is a **1–600 second hard
+  deadline**, not a wait interval. Out-of-range values are rejected before launch;
+  expiry kills the process group. For a slow build or test without a hard deadline,
+  omit both `timeout` and `background`. If it is still running, repeat
+  `process(action="wait", process_id=...)` until it finishes. Ending the session
+  terminates unfinished foreground jobs. Reserve `background=True` for services
+  that must survive session exit; it cannot be combined with `timeout`.
 - `process(process_id=..., action=..., wait_sec=..., offset=..., limit=..., query=...)`,
   with the existing `list`, `status`, `wait`, `stop`, and `read_output` actions.
-- `write_text_file` and `edit_file`. Model edit preferences and `apply_patch` are
-  direct-mode only. Config `write_text_file_mode: off` still disables writing/editing.
+- `write_text_file` and `edit_file`. Use `write_text_file` for intentional
+  whole-file writes. To create a file without overwriting, call `edit_file`
+  without `old_string`. To edit, supply a unique exact match or set
+  `replace_all=True` for all matches. Only `shell_execution.write_text_file_mode: off`
+  disables both tools in PTC. Model edit preferences and `apply_patch` are
+  direct-mode only.
 - No `read_text_file`: code reads files with `open()`/`pathlib`, and the skills prompt,
   `attach_media` and retained-output notices say so. Add `read_text_file` to
-  `ptc.direct_tools` to keep it as a direct tool.
+  `ptc.direct_tools` to keep it as a direct tool. In the sandbox, keep file I/O
+  out of generator expressions. Use `f.readlines()` before `enumerate` or `zip`.
 - `subagent`, `attach_media`, `get_resource`, `generate_image`, and `edit_image` keep their names when enabled.
   The code tool remains `exec_sandbox` (JSON `code` or freeform `input`).
 
@@ -252,14 +263,23 @@ resolved from the process current working directory.
 `llm_retries` defaults to `2` and is the preferred way to control retry attempts. If unset in
 config, the `FAST_AGENT_RETRIES` environment variable is used as a fallback.
 
-### Provider HTTPS trust
+### Provider TLS trust
 
-`provider_tls_trust` controls CA selection for OpenAI-compatible Chat Completions,
-including dedicated Hugging Face endpoints and their authenticated context-window
-discovery requests. It does not change Azure, Copilot, Responses, MCP, or the separate
-`--model-url` catalog lookup (which still uses HTTPX defaults). This policy applies to
-HTTPS endpoints, not to a proxy serving a plaintext HTTP origin. Plain HTTP chat
-endpoints do not follow redirects; configure the final HTTPS endpoint directly.
+`provider_tls_trust` controls CA selection for:
+
+- Responses providers (OpenAI, Codex, DeepSeek, Meta, xAI and OpenResponses),
+  including secure WebSockets where supported.
+- OpenAI-compatible Chat Completions, including Azure OpenAI and dedicated
+  Hugging Face endpoints and their authenticated context-window discovery.
+- Anthropic Messages, both direct and Claude on Vertex AI.
+- Copilot inference (Chat Completions, Messages and Responses, including secure
+  WebSockets).
+
+This setting covers model requests, not the Azure or Google credential libraries,
+native Google GenAI, Copilot login and image uploads, MCP, or `--model-url`
+catalog lookup. Plain HTTP endpoints do not follow redirects; configure the final
+HTTPS endpoint directly. The setting does not apply to a proxy serving a plaintext
+HTTP origin.
 
 ```yaml
 provider_tls_trust: auto  # auto (default), system, or certifi
@@ -272,16 +292,26 @@ provider_tls_trust: auto  # auto (default), system, or certifi
   intentionally remove public roots, since a removed store can look like a minimal image.
 - `certifi` explicitly uses the packaged public roots **instead of** system roots.
 
-An explicit `SSL_CERT_FILE` or `SSL_CERT_DIR` takes precedence over all three modes
-(file first). Use an OpenSSL-hashed directory for `SSL_CERT_DIR`. A blank or invalid
-override does not enable fallback. For a private CA or TLS-inspecting proxy, configure
-the required CA bundle rather than selecting public roots. Recreate the provider after
-changing trust settings.
+Copilot ignores ambient CA overrides to keep its broker credentials isolated.
+For other covered providers, `SSL_CERT_FILE` or `SSL_CERT_DIR` takes precedence
+over all three modes (file first). Use an OpenSSL-hashed directory for `SSL_CERT_DIR`.
+A blank or invalid override does not enable fallback. For a private CA or TLS-inspecting
+proxy, configure the required CA bundle rather than selecting public roots. Recreate
+the provider after changing trust settings.
 
 A certificate rejection ends the request without a retry or change of roots.
 For `tls_verification`, check the issuer, hostname, certificate dates and system clock.
 For `tls_configuration`, check that the selected CA file or directory is readable
 and contains the intended certificates.
+
+### MCP TLS trust
+
+Remote MCP clients (Streamable HTTP, SSE and OAuth) independently use automatic
+CA selection. On Linux they use `certifi` only when the system store is absent,
+never after a certificate rejection. Ordinary clients honor `SSL_CERT_FILE` and
+`SSL_CERT_DIR`. With `disallow_private_networks`, the DNS-pinned transport ignores
+environment proxies and CA overrides, including on redirects. This transport is
+also used for bounded document downloads. Stdio connections do not use TLS.
 
 ### Prompt-cache warming defaults
 
