@@ -12,8 +12,10 @@ if TYPE_CHECKING:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_get_agent_card_and_tools(fast_agent):
-    fast = fast_agent
+async def test_get_agent_card_and_tools(fast_agent_factory, monkeypatch, tmp_path):
+    # Only the configured server should contribute skills, not locally installed plugins.
+    monkeypatch.setenv("FAST_AGENT_HOME", str(tmp_path))
+    fast = fast_agent_factory("fastagent.config.yaml")
 
     @fast.agent(name="test", instruction="here are you instructions", servers=["card_test"])
     async def agent_function():
