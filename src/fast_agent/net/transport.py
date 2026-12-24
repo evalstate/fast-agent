@@ -15,6 +15,7 @@ from fast_agent.net.policy import (
     normalize_allowed_local_origins,
     normalize_private_https_origin,
 )
+from fast_agent.net.tls_trust import http_tls_context
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Generator, Iterable
@@ -122,7 +123,7 @@ class SafeAsyncHTTPTransport(httpx2.AsyncBaseTransport):
         pool_key = (url.scheme, policy)
         if pool_key not in self._pools:
             self._pools[pool_key] = httpcore2.AsyncConnectionPool(
-                ssl_context=httpx2.create_ssl_context(trust_env=False),
+                ssl_context=http_tls_context(trust_env=False) if url.scheme == "https" else None,
                 network_backend=PinnedAsyncNetworkBackend(policy, scheme=url.scheme),
             )
         assert isinstance(request.stream, httpx2.AsyncByteStream)

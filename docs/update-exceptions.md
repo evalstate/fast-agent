@@ -218,22 +218,37 @@ When upgrading any dependency listed below:
 
 ---
 
-## `httpx2` / `httpcore2` (OpenAI-compatible Chat)
+## `httpx2` / `httpcore2` (provider and MCP clients)
 
-- **Linux system trust selection (`src/fast_agent/llm/provider/tls_trust.py`)**
+- **Linux system trust selection (`src/fast_agent/net/tls_trust.py`)**
   - Mirrors HTTPCore2 2.18.0's compiled OpenSSL paths, distro bundle order and
     verification flags. A lazy directory and an absent store both report zero
     eager roots; only the latter permits fast-agent's `auto` certifi fallback.
-    Uses public SSL and client APIs, not private SDK imports or patches.
+    Used for OpenAI-compatible Chat (including Azure), all Responses adapters,
+    Anthropic (direct and Vertex), Copilot inference, remote MCP (including
+    OAuth) and the DNS-pinned transport. Copilot and pinned requests must not
+    inherit ambient CA overrides. Uses public SSL and client APIs, not private
+    SDK imports or patches.
+  - Azure and Anthropic clients use their SDK's `DefaultAsyncHttpxClient` with
+    explicit trust and disable SDK retries. Fast-agent owns transient retries;
+    certificate failures must not be retried by the SDK before classification.
+    Cloud credential acquisition and server-side Hugging Face token verification
+    remain separate from the model and MCP client transports.
   - On upgrade, compare upstream path selection and test lazy directories,
-    environment overrides, HTTPS proxies and certificate rejection on both
-    transports. Remove the mirror if the public API can distinguish missing
+    environment overrides, HTTPS proxies and certificate rejection on HTTPS
+    and WSS. Remove the mirror if the public API can distinguish missing
     defaults from lazy, restricted or broken stores without a handshake.
   - Tests: `test_tls_trust.py`, `test_chat_tls.py`.
 
 ---
 
 ## `openai`
+
+- **Responses WebSocket TLS (`src/fast_agent/llm/provider/openai/responses_websocket.py`)**
+  - The public `responses.connect(websocket_connection_options=...)` forwards
+    `ssl` to `websockets.connect` even though the SDK's TypedDict omits it.
+    On upgrade, verify that the provider SSL context still reaches the WSS dial
+    (`test_responses_https_and_wss_share_verified_fallback` in `test_tls_trust.py`).
 
 - **Private strict-schema helper (`src/fast_agent/llm/provider/openai/schema_sanitizer.py`)**
   - Imports `openai.lib._pydantic._ensure_strict_json_schema` (private, mutates

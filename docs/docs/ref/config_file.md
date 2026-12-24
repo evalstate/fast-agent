@@ -263,14 +263,23 @@ resolved from the process current working directory.
 `llm_retries` defaults to `2` and is the preferred way to control retry attempts. If unset in
 config, the `FAST_AGENT_RETRIES` environment variable is used as a fallback.
 
-### Provider HTTPS trust
+### Provider TLS trust
 
-`provider_tls_trust` controls CA selection for OpenAI-compatible Chat Completions,
-including dedicated Hugging Face endpoints and their authenticated context-window
-discovery requests. It does not change Azure, Copilot, Responses, MCP, or the separate
-`--model-url` catalog lookup (which still uses HTTPX defaults). This policy applies to
-HTTPS endpoints, not to a proxy serving a plaintext HTTP origin. Plain HTTP chat
-endpoints do not follow redirects; configure the final HTTPS endpoint directly.
+`provider_tls_trust` controls CA selection for:
+
+- Responses providers (OpenAI, Codex, DeepSeek, Meta, xAI and OpenResponses),
+  including secure WebSockets where supported.
+- OpenAI-compatible Chat Completions, including Azure OpenAI and dedicated
+  Hugging Face endpoints and their authenticated context-window discovery.
+- Anthropic Messages, both direct and Claude on Vertex AI.
+- Copilot inference (Chat Completions, Messages and Responses, including secure
+  WebSockets).
+
+This setting covers model requests, not the Azure or Google credential libraries,
+native Google GenAI, Copilot login and image uploads, MCP, or `--model-url`
+catalog lookup. Plain HTTP endpoints do not follow redirects; configure the final
+HTTPS endpoint directly. The setting does not apply to a proxy serving a plaintext
+HTTP origin.
 
 ```yaml
 provider_tls_trust: auto  # auto (default), system, or certifi
@@ -283,16 +292,26 @@ provider_tls_trust: auto  # auto (default), system, or certifi
   intentionally remove public roots, since a removed store can look like a minimal image.
 - `certifi` explicitly uses the packaged public roots **instead of** system roots.
 
-An explicit `SSL_CERT_FILE` or `SSL_CERT_DIR` takes precedence over all three modes
-(file first). Use an OpenSSL-hashed directory for `SSL_CERT_DIR`. A blank or invalid
-override does not enable fallback. For a private CA or TLS-inspecting proxy, configure
-the required CA bundle rather than selecting public roots. Recreate the provider after
-changing trust settings.
+Copilot ignores ambient CA overrides to keep its broker credentials isolated.
+For other covered providers, `SSL_CERT_FILE` or `SSL_CERT_DIR` takes precedence
+over all three modes (file first). Use an OpenSSL-hashed directory for `SSL_CERT_DIR`.
+A blank or invalid override does not enable fallback. For a private CA or TLS-inspecting
+proxy, configure the required CA bundle rather than selecting public roots. Recreate
+the provider after changing trust settings.
 
 A certificate rejection ends the request without a retry or change of roots.
 For `tls_verification`, check the issuer, hostname, certificate dates and system clock.
 For `tls_configuration`, check that the selected CA file or directory is readable
 and contains the intended certificates.
+
+### MCP TLS trust
+
+Remote MCP clients (Streamable HTTP, SSE and OAuth) independently use automatic
+CA selection. On Linux they use `certifi` only when the system store is absent,
+never after a certificate rejection. Ordinary clients honor `SSL_CERT_FILE` and
+`SSL_CERT_DIR`. With `disallow_private_networks`, the DNS-pinned transport ignores
+environment proxies and CA overrides, including on redirects. This transport is
+also used for bounded document downloads. Stdio connections do not use TLS.
 
 ### Prompt-cache warming defaults
 

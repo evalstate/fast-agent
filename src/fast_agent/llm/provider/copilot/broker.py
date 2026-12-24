@@ -117,6 +117,7 @@ def get_copilot_broker(context: Context) -> CopilotBroker:
 
 class CopilotProviderMixin:
     config_section = "copilot"
+    _provider_tls_trust_env = False
 
     def _init_copilot_endpoint(self, variable: str) -> None:
         self._copilot_owner_id = uuid4().hex

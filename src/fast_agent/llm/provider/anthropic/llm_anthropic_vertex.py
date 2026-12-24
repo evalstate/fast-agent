@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Any, cast
 
 from anthropic import APIStatusError, AsyncAnthropicVertex
@@ -61,11 +62,16 @@ class AnthropicVertexLLM(AnthropicLLM):
 
     def _initialize_anthropic_client(self) -> AsyncAnthropicVertex:
         project_id, credentials = self._vertex_auth()
+        base_url = self._base_url()
         return AsyncAnthropicVertex(
             project_id=project_id,
             region=resolve_anthropic_vertex_location(self._vertex_config_source()),
             credentials=cast("Any", credentials),
-            base_url=self._base_url(),
+            base_url=base_url,
+            http_client=self._anthropic_http_client(
+                base_url or os.getenv("ANTHROPIC_VERTEX_BASE_URL")
+            ),
+            max_retries=0,
             default_headers=self._default_headers(),
         )
 

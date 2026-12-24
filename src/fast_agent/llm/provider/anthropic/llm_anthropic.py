@@ -14,6 +14,7 @@ from anthropic import (
     APIError,
     AsyncAnthropic,
     AuthenticationError,
+    DefaultAsyncHttpxClient,
     RequestTooLargeError,
     Timeout,
     transform_schema,
@@ -111,6 +112,7 @@ from fast_agent.llm.provider.streaming_timeouts import (
     enter_stream_with_timeout,
     with_stream_idle_timeout,
 )
+from fast_agent.llm.provider.tls_errors import ProviderTLSError, is_tls_verification_error
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import (
     AUTO_REASONING,
@@ -747,6 +749,13 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         )
         return api_key if api_key else None
 
+    @property
+    def _classify_provider_tls_errors(self) -> bool:
+        return True
+
+    def _anthropic_http_client(self, base_url: str | None) -> DefaultAsyncHttpxClient:
+        return DefaultAsyncHttpxClient(**self._provider_http_options(base_url))
+
     def _initialize_anthropic_client(self) -> Any:
         base_url = self._base_url()
         default_headers = self._default_headers()
@@ -756,6 +765,9 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         client_args: dict[str, Any] = {
             "base_url": base_url,
             "default_headers": default_headers,
+            "http_client": self._anthropic_http_client(base_url or os.getenv("ANTHROPIC_BASE_URL")),
+            # Fast-agent owns retries, including terminal certificate failures.
+            "max_retries": 0,
         }
         api_key = self._configured_api_key()
         if api_key is not None:
@@ -1986,7 +1998,8 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
 
             return message, state.thinking_segments.parts(), state.streamed_text_segments
         except APIError as error:
-            logger.error("Streaming APIError during Anthropic completion", exc_info=error)
+            if not is_tls_verification_error(error):
+                logger.error("Streaming APIError during Anthropic completion", exc_info=error)
             raise
         except Exception as error:
             logger.error("Unexpected error during Anthropic stream processing", exc_info=error)
@@ -1994,7 +2007,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
 
     def _handle_retry_failure(self, error: Exception) -> PromptMessageExtended | None:
         """Return the legacy error-channel response when retries are exhausted."""
-        if isinstance(error, APIError):
+        if isinstance(error, (APIError, ProviderTLSError)):
             model_name = self.default_request_params.model or DEFAULT_ANTHROPIC_MODEL
             return build_stream_failure_response(self.provider, error, model_name)
         return None
@@ -2450,7 +2463,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                     streamed_text_segments,
                 ) = await self._process_stream(stream, model, capture_filename)
         except Exception as error:
-            if isinstance(error, APIError):
+            if isinstance(error, APIError) and not is_tls_verification_error(error):
                 logger.error("Streaming APIError during Anthropic completion", exc_info=error)
             self._record_stream_outcome(
                 timed_stream.timing if timed_stream is not None else None,
