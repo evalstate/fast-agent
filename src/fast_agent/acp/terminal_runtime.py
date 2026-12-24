@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -36,6 +35,8 @@ if TYPE_CHECKING:
     from fast_agent.mcp.tool_permission_handler import ToolPermissionHandler
 
 logger = get_logger(__name__)
+
+_CLEANUP_TIMEOUT_SECONDS = 1.0
 
 _SHELL_ONLY_CHARS = frozenset("|&;><()\n")
 _SHELL_EXPANSION_CHARS = frozenset("$`*?[]{}")
@@ -384,18 +385,15 @@ class ACPTerminalRuntime:
                 )
                 return _error_result(error)
 
-            try:
-                exit_code, signal = await self._wait_for_exit(terminal_id)
-            except asyncio.TimeoutError:
-                return await self._handle_timeout(
-                    terminal_id=terminal_id,
-                    tool_call_id=tool_call_id,
+            exit_status, terminal_output = await self._collect_terminal_output(terminal_id)
+            if exit_status is None:
+                error = f"Command timed out after {self.timeout_seconds}s"
+                await self._notify_tool_complete(
+                    tool_call_id, success=False, content=None, error=error
                 )
+                return _error_result(f"{error}\n\nOutput so far:\n{terminal_output.output}")
 
-            output_result = await self._terminal_output(terminal_id)
-            terminal_output = _coerce_terminal_output_result(output_result)
-
-            await self._release_terminal(terminal_id)
+            exit_code, signal = exit_status
             is_error = exit_code != 0
             result_text = self._format_result_text(
                 output_text=terminal_output.output,
@@ -426,23 +424,12 @@ class ACPTerminalRuntime:
             )
             return result
 
-        except asyncio.CancelledError:
-            if terminal_id:
-                # Shielded so the cleanup still reaches the client while this task is cancelled.
-                await asyncio.shield(self._kill_and_release_terminal(terminal_id))
-            raise
-
         except Exception as e:
             self.logger.error(
                 f"Error executing terminal command: {e}",
                 terminal_id=terminal_id,
                 exc_info=True,
             )
-            # Try to clean up if we have a terminal ID
-            if terminal_id:
-                with suppress(Exception):
-                    await self._release_terminal(terminal_id)
-
             await self._notify_tool_complete(
                 tool_call_id, success=False, content=None, error=str(e)
             )
@@ -585,26 +572,29 @@ class ACPTerminalRuntime:
         output_params = {"sessionId": self.session_id, "terminalId": terminal_id}
         return await self.connection._conn.send_request("terminal/output", output_params)
 
-    async def _handle_timeout(
-        self, *, terminal_id: str, tool_call_id: str | None
-    ) -> CallToolResult:
-        self.logger.warning(f"Terminal {terminal_id} timed out after {self.timeout_seconds}s")
-        await self._kill_terminal(terminal_id)
+    async def _collect_terminal_output(
+        self, terminal_id: str
+    ) -> tuple[tuple[int, Any] | None, _TerminalOutputResult]:
+        """Own the terminal until release, before any tool completion notification."""
+        kill_on_release = False
+        try:
+            try:
+                exit_status = await self._wait_for_exit(terminal_id)
+            except asyncio.CancelledError:
+                kill_on_release = True
+                raise
+            except TimeoutError:
+                self.logger.warning(
+                    f"Terminal {terminal_id} timed out after {self.timeout_seconds}s"
+                )
+                await self._cleanup_request("terminal/kill", terminal_id)
+                exit_status = None
 
-        output_result = await self._terminal_output(terminal_id)
-        terminal_output = _coerce_terminal_output_result(output_result)
-        await self._release_terminal(terminal_id)
-
-        await self._notify_tool_complete(
-            tool_call_id,
-            success=False,
-            content=None,
-            error=f"Command timed out after {self.timeout_seconds}s",
-        )
-        return _error_result(
-            f"Command timed out after {self.timeout_seconds}s\n\n"
-            f"Output so far:\n{terminal_output.output}"
-        )
+            output = await self._terminal_output(terminal_id)
+            return exit_status, _coerce_terminal_output_result(output)
+        finally:
+            # Keep kill and release together even if a second cancellation arrives.
+            await asyncio.shield(self._cleanup_terminal(terminal_id, kill=kill_on_release))
 
     @staticmethod
     def _format_result_text(
@@ -632,30 +622,21 @@ class ACPTerminalRuntime:
             result_text = f"{result_text}\n\n[Terminated by signal: {signal}]"
         return f"{result_text}\n\n[Exit code: {exit_code}]"
 
-    async def _kill_terminal(self, terminal_id: str) -> None:
+    async def _cleanup_terminal(self, terminal_id: str, *, kill: bool) -> None:
+        if kill:
+            await self._cleanup_request("terminal/kill", terminal_id)
+        await self._cleanup_request("terminal/release", terminal_id)
+
+    async def _cleanup_request(self, method: str, terminal_id: str) -> None:
+        # Give release its own budget even when the client never acknowledges kill.
+        params = {"sessionId": self.session_id, "terminalId": terminal_id}
         try:
-            kill_params = {"sessionId": self.session_id, "terminalId": terminal_id}
-            await self.connection._conn.send_request("terminal/kill", kill_params)
-        except Exception as kill_error:
-            self.logger.error(f"Error killing terminal: {kill_error}")
-
-    async def _kill_and_release_terminal(self, terminal_id: str) -> None:
-        await self._kill_terminal(terminal_id)
-        await self._release_terminal(terminal_id)
-
-    async def _release_terminal(self, terminal_id: str) -> None:
-        """
-        Release a terminal (cleanup).
-
-        Args:
-            terminal_id: The terminal ID to release
-        """
-        try:
-            self.logger.debug(f"Releasing terminal {terminal_id}")
-            release_params = {"sessionId": self.session_id, "terminalId": terminal_id}
-            await self.connection._conn.send_request("terminal/release", release_params)
-        except Exception as e:
-            self.logger.error(f"Error releasing terminal {terminal_id}: {e}")
+            async with asyncio.timeout(_CLEANUP_TIMEOUT_SECONDS):
+                await self.connection._conn.send_request(method, params)
+        except TimeoutError:
+            self.logger.warning(f"{method} timed out for terminal {terminal_id}")
+        except Exception as exc:
+            self.logger.error(f"{method} failed for terminal {terminal_id}: {exc}")
 
     def metadata(self) -> dict[str, Any]:
         """
