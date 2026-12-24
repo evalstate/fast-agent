@@ -79,7 +79,7 @@ jobs:
             args: ""
           - name: ui-commands-ptc
             paths: tests/unit/fast_agent/ui tests/unit/fast_agent/commands tests/unit/fast_agent/ptc
-            args: ""
+            args: --dist=worksteal
           - name: other
             paths: tests/unit
             args: >-
