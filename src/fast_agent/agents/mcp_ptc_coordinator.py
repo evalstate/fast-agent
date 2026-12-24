@@ -17,6 +17,7 @@ from fast_agent import trace
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.subagent_labels import requested_subagent_display_label
 from fast_agent.agents.tool_loop_progress import notify_tool_start
+from fast_agent.agents.tool_runner import ToolRunner
 from fast_agent.commands.model_capabilities import resolve_resolved_model
 from fast_agent.constants import (
     BUILTIN_SUBAGENT_TOOL_NAME,
@@ -857,6 +858,7 @@ class McpPtcCoordinator:
         *,
         request_params: RequestParams | None = None,
         parent_call_started_at: float | None = None,
+        runner: ToolRunner | None = None,
     ) -> CallToolResult:
         """Run the code tool, reporting it to ACP as the parent of its nested calls."""
         # Local import: the fast_agent.acp package is only needed on this path.
@@ -974,7 +976,9 @@ class McpPtcCoordinator:
         try:
             result = await runtime.execute(
                 arguments,
-                dispatch,
+                runner.wrap_nested_dispatch(dispatch, tool_use_id)
+                if runner is not None and tool_use_id is not None
+                else dispatch,
                 catalog=catalog,
                 parent_call_id=tool_use_id,
                 parent_call_started_at=parent_call_started_at,

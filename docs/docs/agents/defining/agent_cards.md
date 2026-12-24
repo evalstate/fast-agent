@@ -313,6 +313,9 @@ Supported `tool_hooks` phases:
 | `after_turn_complete` | after the agent turn completes |
 
 Hook functions must be async and accept a `HookContext`.
+Tool hooks also run for individual tools called from `exec_sandbox`. Use
+`ctx.is_nested_tool_call` and `ctx.parent_tool_call_id` to distinguish them from
+the outer call. See [nested tool hooks](../tool_runner.md#nested-tool-hooks).
 
 ### Lifecycle hooks
 
