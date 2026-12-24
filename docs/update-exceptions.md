@@ -427,7 +427,14 @@ the remaining differences in behavior and the import measurements.
 - **Removed private `ToolCallTracker._calls` access (`src/fast_agent/acp/tool_progress.py`)**
   - `cleanup_session_tools()` previously inspected `ToolCallTracker._calls`; it
     now forgets locally tracked external IDs via the public `tracker.forget()`
-    method, leaving `field_meta` as the only remaining ACP SDK dependency.
+    method.
+- **Terminal RPC cleanup (`src/fast_agent/acp/terminal_runtime.py`)**
+  - The terminal runtime uses `AgentSideConnection._conn.send_request()` for
+    raw terminal RPCs. Kill and release have independent deadlines. On upgrade,
+    verify a cancelled request does not prevent the next request on the same
+    connection, and recheck whether the public terminal methods can replace
+    raw requests while preserving response handling.
+  - Run `uv run pytest tests/unit/acp/test_terminal_runtime.py tests/integration/acp/test_acp_terminal.py`.
 
 ---
 

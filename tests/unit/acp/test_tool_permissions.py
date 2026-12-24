@@ -272,8 +272,8 @@ class TestPermissionStoreEdgeCases:
     @pytest.mark.asyncio
     async def test_handles_file_without_permissions(self, temp_dir: Path, content: str) -> None:
         """Unusable permission files load as empty without crashing."""
-        permissions_file = temp_dir / ".fast-agent" / "auths.md"
-        permissions_file.parent.mkdir(parents=True)
+        permissions_file = PermissionStore(cwd=temp_dir).file_path
+        permissions_file.parent.mkdir(parents=True, exist_ok=True)
         permissions_file.write_text(content)
 
         store = PermissionStore(cwd=temp_dir)
@@ -283,8 +283,8 @@ class TestPermissionStoreEdgeCases:
     @pytest.mark.asyncio
     async def test_handles_invalid_permission_values(self, temp_dir: Path) -> None:
         """Should skip invalid permission values in file."""
-        permissions_file = temp_dir / ".fast-agent" / "auths.md"
-        permissions_file.parent.mkdir(parents=True)
+        permissions_file = PermissionStore(cwd=temp_dir).file_path
+        permissions_file.parent.mkdir(parents=True, exist_ok=True)
         permissions_file.write_text(
             """# Permissions
 | Server | Tool | Permission |
@@ -318,8 +318,8 @@ class TestPermissionStoreEdgeCases:
     @pytest.mark.asyncio
     async def test_handles_mixed_valid_invalid_rows(self, temp_dir: Path) -> None:
         """Should handle files with mix of valid and malformed rows."""
-        permissions_file = temp_dir / ".fast-agent" / "auths.md"
-        permissions_file.parent.mkdir(parents=True)
+        permissions_file = PermissionStore(cwd=temp_dir).file_path
+        permissions_file.parent.mkdir(parents=True, exist_ok=True)
         permissions_file.write_text(
             """# Permissions
 | Server | Tool | Permission |
@@ -342,8 +342,8 @@ class TestPermissionStoreEdgeCases:
     @pytest.mark.asyncio
     async def test_skips_rows_with_blank_server_or_tool_names(self, temp_dir: Path) -> None:
         """Should ignore table rows that cannot identify a server/tool pair."""
-        permissions_file = temp_dir / ".fast-agent" / "auths.md"
-        permissions_file.parent.mkdir(parents=True)
+        permissions_file = PermissionStore(cwd=temp_dir).file_path
+        permissions_file.parent.mkdir(parents=True, exist_ok=True)
         permissions_file.write_text(
             """# Permissions
 | Server | Tool | Permission |
