@@ -2,68 +2,158 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+import asyncio
+from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from acp.schema import AllowedOutcome, RequestPermissionResponse
 
+from fast_agent.acp.acp_context import ACPContext
 from fast_agent.acp.permission_store import PermissionDecision, PermissionStore
-from fast_agent.acp.slash.handlers.status import handle_status_auth, handle_status_authreset
-from fast_agent.acp.tool_permissions import ACPToolPermissionManager
-from fast_agent.config import get_settings
+from fast_agent.acp.slash_commands import SlashCommandHandler
+from fast_agent.acp.tool_permission_adapter import ACPToolPermissionAdapter
+from fast_agent.config import get_settings, update_global_settings
+from fast_agent.core.fastagent import AgentInstance
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from fast_agent.acp.slash_commands import SlashCommandHandler
 
-
-def _handler(session_cwd: Path) -> SlashCommandHandler:
-    return cast(
-        "SlashCommandHandler",
-        SimpleNamespace(_acp_context=SimpleNamespace(session_cwd=str(session_cwd))),
-    )
+def _handler(
+    session_cwd: Path, adapter: ACPToolPermissionAdapter | None = None, *, no_home: bool = False
+) -> SlashCommandHandler:
+    instance = AgentInstance(app=Mock(), agents={})
+    handler = SlashCommandHandler("session", instance, "main", no_home=no_home)
+    context = ACPContext(Mock(), "session", session_cwd=str(session_cwd))
+    if adapter:
+        context.set_permission_handler(adapter)
+    handler.set_acp_context(context)
+    return handler
 
 
 @pytest.mark.asyncio
-async def test_store_and_status_use_configured_home(tmp_path: Path) -> None:
+@pytest.mark.parametrize("source", ["env", "cli", "config"])
+async def test_store_and_status_use_configured_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
     home = tmp_path / "home"
     workspace = tmp_path / "workspace"
-    get_settings().home = str(home)
+    monkeypatch.setenv("FAST_AGENT_HOME", str(home if source == "env" else tmp_path / "env"))
+    if source == "cli":
+        update_global_settings(get_settings(home=home))
+    elif source == "config":
+        get_settings().home = str(home)
 
     store = PermissionStore(cwd=workspace)
     await store.set("server", "tool", PermissionDecision.ALLOW_ALWAYS)
 
     assert store.file_path == home.resolve() / "auths.md"
     assert not (workspace / ".fast-agent").exists()
-    assert "allow_always" in handle_status_auth(_handler(workspace))
+    assert "allow_always" in await _handler(workspace).execute_command("status", "auth")
 
 
 @pytest.mark.asyncio
 async def test_default_home_follows_session_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # No home configured, and the server process runs outside the session workspace.
     monkeypatch.delenv("FAST_AGENT_HOME")
     monkeypatch.chdir(tmp_path)
     workspace = tmp_path / "workspace"
-
+    handler = _handler(workspace)
     store = PermissionStore(cwd=workspace)
     await store.set("server", "tool", PermissionDecision.ALLOW_ALWAYS)
 
     assert store.file_path == workspace.resolve() / ".fast-agent" / "auths.md"
-    assert "allow_always" in handle_status_auth(_handler(workspace))
+    assert "allow_always" in await handler.execute_command("status", "auth")
+
+    # A failed save leaves an in-memory decision in a different workspace.
+    other = PermissionStore(cwd=tmp_path)
+    other.file_path.parent.touch()
+    await other.set("server", "tool", PermissionDecision.REJECT_ALWAYS)
+    other.file_path.parent.unlink()
+    await handler.execute_command("status", "authreset")
+    assert not store.file_path.exists()
+    assert await other.get("server", "tool") == PermissionDecision.REJECT_ALWAYS
+
+    # Reset still revokes the decision even when there is no file to remove.
+    await _handler(tmp_path).execute_command("status", "authreset")
+    assert await other.get("server", "tool") is None
+
+
+@pytest.mark.asyncio
+async def test_shared_home_preserves_decisions_from_preloaded_stores(tmp_path: Path) -> None:
+    get_settings().home = str(tmp_path / "home")
+    first = PermissionStore(cwd=tmp_path / "a")
+    second = PermissionStore(cwd=tmp_path / "b")
+    assert await first.get("server", "one") is None
+    assert await second.get("server", "two") is None
+
+    await asyncio.gather(
+        first.set("server", "one", PermissionDecision.ALLOW_ALWAYS),
+        second.set("server", "two", PermissionDecision.REJECT_ALWAYS),
+    )
+
+    fresh = PermissionStore(cwd=tmp_path / "c")
+    assert await fresh.get("server", "one") == PermissionDecision.ALLOW_ALWAYS
+    assert await fresh.get("server", "two") == PermissionDecision.REJECT_ALWAYS
+    assert await first.get("server", "two") == PermissionDecision.REJECT_ALWAYS
+    assert await second.get("server", "one") == PermissionDecision.ALLOW_ALWAYS
+
+    await first.remove("server", "two")
+    assert await second.get("server", "two") is None
 
 
 @pytest.mark.asyncio
 async def test_authreset_revokes_decisions_cached_by_live_sessions(tmp_path: Path) -> None:
     store = PermissionStore(cwd=tmp_path)
     await store.set("server", "tool", PermissionDecision.ALLOW_ALWAYS)
-    # The client request after the reset fails, so only a stale cache could allow the tool.
-    manager = ACPToolPermissionManager(cast("Any", None), "session", store=store)
-    assert (await manager.check_permission("tool", "server")).allowed
+    client = Mock()
+    client.request_permission = AsyncMock(
+        return_value=RequestPermissionResponse(
+            outcome=AllowedOutcome(outcome="selected", option_id="reject_once")
+        )
+    )
+    adapter = ACPToolPermissionAdapter(client, "session", cwd=tmp_path)
+    handler = _handler(tmp_path, adapter)
+    assert (await adapter.manager.check_permission("tool", "server")).allowed
+    await store.set("server", "tool", PermissionDecision.REJECT_ALWAYS)
+    assert not (await adapter.manager.check_permission("tool", "server")).allowed
+    await store.set("server", "tool", PermissionDecision.ALLOW_ALWAYS)
+    assert (await adapter.manager.check_permission("tool", "server")).allowed
+    client.request_permission.assert_not_awaited()
 
-    handle_status_authreset(_handler(tmp_path))
+    # Slash commands must use the live store, even if global settings change.
+    get_settings().home = str(tmp_path / "other")
+    assert "allow_always" in await handler.execute_command("status", "auth")
+    await handler.execute_command("status", "authreset")
 
+    assert not store.file_path.exists()
     assert await store.get("server", "tool") is None
-    assert not (await manager.check_permission("tool", "server")).allowed
+    assert not (await adapter.manager.check_permission("tool", "server")).allowed
+    client.request_permission.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_reset_waits_for_an_in_flight_save(tmp_path: Path) -> None:
+    store = PermissionStore(cwd=tmp_path)
+    await store.set("server", "one", PermissionDecision.ALLOW_ALWAYS)
+    handler = _handler(tmp_path)
+    await asyncio.gather(
+        store.set("server", "two", PermissionDecision.REJECT_ALWAYS),
+        handler.execute_command("status", "authreset"),
+    )
+    assert not store.file_path.exists()
+    assert await store.get("server", "one") is None
+
+
+@pytest.mark.asyncio
+async def test_no_home_status_leaves_workspace_permissions_alone(tmp_path: Path) -> None:
+    update_global_settings(get_settings(no_home=True))
+    auths = tmp_path / ".fast-agent" / "auths.md"
+    auths.parent.mkdir()
+    auths.write_text("existing permissions")
+    handler = _handler(tmp_path, no_home=True)
+    assert "existing permissions" not in await handler.execute_command("status", "auth")
+    await handler.execute_command("status", "authreset")
+    assert auths.read_text() == "existing permissions"

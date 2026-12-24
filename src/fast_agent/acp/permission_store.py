@@ -6,9 +6,10 @@ Stores permissions in a human-readable markdown file within the fast-agent home.
 """
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 from fast_agent.config import get_settings
 from fast_agent.constants import DEFAULT_HOME_DIR
@@ -19,26 +20,40 @@ from fast_agent.utils.markdown import escape_markdown_table_cell
 
 logger = get_logger(__name__)
 
-# Bumped on reset; cached decisions from an older generation are discarded.
-_generation = 0
+
+@dataclass
+class _PermissionFileState:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    generation: int = 0
 
 
-def permission_generation() -> int:
-    return _generation
+# Coordinate live sessions using the same home, without retaining closed workspaces.
+_file_states: WeakValueDictionary[Path, _PermissionFileState] = WeakValueDictionary()
 
 
-def invalidate_permission_caches() -> None:
-    """Make stores and session caches forget cached decisions on their next check."""
-    global _generation
-    _generation += 1
+def _file_state(path: Path) -> _PermissionFileState:
+    return _file_states.setdefault(path.resolve(), _PermissionFileState())
+
+
+async def reset_permissions(path: Path) -> bool:
+    """Serialize reset with saves so a pending write cannot restore revoked entries."""
+    state = _file_state(path)
+    async with state.lock:
+        try:
+            await run_in_thread(path.unlink)
+        except FileNotFoundError:
+            # Even with no file, live caches may hold decisions (manual delete, failed save).
+            removed = False
+        else:
+            removed = True
+        state.generation += 1
+        return removed
 
 
 def resolve_permissions_path(cwd: str | Path | None = None) -> Path:
     """The auths.md shared by the store and /status. A default home follows the session cwd."""
     settings = get_settings()
-    project_local = settings._fast_agent_no_home or (
-        settings.home is None and settings._fast_agent_home_source == "default"
-    )
+    project_local = settings.home is None and settings._fast_agent_home_source == "default"
     return resolve_home_paths(
         settings,
         cwd=Path(cwd) if cwd else Path.cwd(),
@@ -161,7 +176,11 @@ class PermissionStore:
         self._file_path = resolve_permissions_path(cwd)
         self._cache: dict[PermissionEntry, PermissionDecision] = {}
         self._loaded_generation: int | None = None
-        self._lock = asyncio.Lock()
+        self._state = _file_state(self._file_path)
+
+    @property
+    def generation(self) -> int:
+        return self._state.generation
 
     @property
     def file_path(self) -> Path:
@@ -174,20 +193,20 @@ class PermissionStore:
 
     async def _ensure_loaded(self) -> None:
         """Ensure permissions are loaded from disk (lazy loading)."""
-        # Loop: a reset can land while the file is being read.
-        while self._loaded_generation != _generation:
-            generation = _generation
-            self._cache.clear()
-            if self._file_path.exists():
-                try:
-                    await self._load_from_file()
-                except Exception as e:
-                    logger.warning(
-                        f"Failed to load permissions file: {e}",
-                        name="permission_store_load_error",
-                    )
-                    # Continue without persisted permissions
-            self._loaded_generation = generation
+        if self._loaded_generation == self.generation:
+            return
+
+        self._cache.clear()
+        if self._file_path.exists():
+            try:
+                await self._load_from_file()
+            except Exception as e:
+                logger.warning(
+                    f"Failed to load permissions file: {e}",
+                    name="permission_store_load_error",
+                )
+                # Continue without persisted permissions
+        self._loaded_generation = self.generation
 
     async def _load_from_file(self) -> None:
         """Load permissions from the markdown file."""
@@ -233,9 +252,13 @@ class PermissionStore:
                             tool_name=tool_name,
                         )
 
+    def _mark_saved(self) -> None:
+        self._state.generation += 1
+        self._loaded_generation = self.generation
+
     async def _delete_file(self) -> None:
-        if self._file_path.exists():
-            await run_in_thread(self._file_path.unlink)
+        await run_in_thread(self._file_path.unlink, missing_ok=True)
+        self._mark_saved()
 
     async def _save_to_file(self) -> None:
         """Save permissions to the markdown file."""
@@ -266,6 +289,7 @@ class PermissionStore:
         content = "\n".join(lines)
 
         await run_in_thread(self._file_path.write_text, content, encoding="utf-8")
+        self._mark_saved()
 
         logger.debug(
             f"Saved {len(self._cache)} permissions to {self._file_path}",
@@ -283,7 +307,7 @@ class PermissionStore:
         Returns:
             PermissionDecision if stored, None if not found
         """
-        async with self._lock:
+        async with self._state.lock:
             await self._ensure_loaded()
             key = self._get_permission_key(server_name, tool_name)
             return self._cache.get(key)
@@ -297,7 +321,7 @@ class PermissionStore:
             tool_name: Name of the tool
             decision: The permission decision to store
         """
-        async with self._lock:
+        async with self._state.lock:
             await self._ensure_loaded()
             key = self._get_permission_key(server_name, tool_name)
             self._cache[key] = decision
@@ -321,7 +345,7 @@ class PermissionStore:
         Returns:
             True if permission was removed, False if not found
         """
-        async with self._lock:
+        async with self._state.lock:
             await self._ensure_loaded()
             key = self._get_permission_key(server_name, tool_name)
             if key in self._cache:
@@ -338,7 +362,7 @@ class PermissionStore:
 
     async def clear(self) -> None:
         """Clear all stored permissions."""
-        async with self._lock:
+        async with self._state.lock:
             self._cache.clear()
             try:
                 await self._delete_file()

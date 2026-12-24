@@ -31,7 +31,6 @@ from fast_agent.acp.permission_store import (
     PermissionEntry,
     PermissionResult,
     PermissionStore,
-    permission_generation,
 )
 from fast_agent.acp.tool_kind_inference import infer_tool_kind
 from fast_agent.acp.tool_titles import build_tool_title
@@ -111,8 +110,12 @@ class ACPToolPermissionManager:
         self._store = store or PermissionStore(cwd=cwd)
         # In-memory cache for session-level permissions (cleared on session end)
         self._session_cache: dict[PermissionEntry, bool] = {}
-        self._session_cache_generation = permission_generation()
+        self._session_cache_generation = self._store.generation
         self._lock = asyncio.Lock()
+
+    @property
+    def permissions_path(self) -> Path:
+        return self._store.file_path
 
     def _get_permission_key(self, tool_name: str, server_name: str) -> PermissionEntry:
         """Get a unique key for remembering permissions."""
@@ -147,9 +150,9 @@ class ACPToolPermissionManager:
         try:
             # 1. Check session-level cache
             async with self._lock:
-                if self._session_cache_generation != permission_generation():
+                if self._session_cache_generation != self._store.generation:
                     self._session_cache.clear()
-                    self._session_cache_generation = permission_generation()
+                    self._session_cache_generation = self._store.generation
                 if permission_key in self._session_cache:
                     allowed = self._session_cache[permission_key]
                     logger.debug(
