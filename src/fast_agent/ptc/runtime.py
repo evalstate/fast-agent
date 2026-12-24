@@ -1221,7 +1221,9 @@ def _sandbox_gap_hint(detail: str, catalog: PtcCatalog) -> str:
     if detail.rstrip().endswith("cannot suspend in this synchronous context"):
         if "NotImplementedError: OS function " in detail:
             return (
-                "\nHint: Move the OS operation into a `for` loop. Break early for `any` or `all`. "
+                "\nHint: Move the OS operation into a `for` loop outside generators "
+                "or callbacks. For line counts use `len(f.readlines())`; "
+                "break early for `any` or `all`. "
                 "Check for earlier side effects before continuing."
             )
         if "NotImplementedError: external function " in detail:

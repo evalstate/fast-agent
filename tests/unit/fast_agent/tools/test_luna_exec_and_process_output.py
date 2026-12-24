@@ -408,6 +408,8 @@ async def test_luna_exec_rejects_background_with_timeout() -> None:
 
     assert result.is_error is True
     assert "cannot be combined" in _text(result)
+    assert "omit timeout" in _text(result)
+    assert "omit background" in _text(result)
 
 
 @pytest.mark.asyncio

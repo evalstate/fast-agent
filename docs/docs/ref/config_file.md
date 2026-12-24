@@ -150,14 +150,25 @@ With local shell access, every model gets the same keyword-only functions:
 - `shell(command=..., working_directory=..., background=..., timeout=..., check=...)`.
   Only `command` is required. `background=True` starts a service; `check=True` waits
   and raises on failure. Shell results retain `stdout`, `stderr`, `exit_code`, `status`,
-  `process_id`, and `truncated`.
+  `process_id`, and `truncated`. An explicit `timeout` is a **1–600 second hard
+  deadline**, not a wait interval. Out-of-range values are rejected before launch;
+  expiry kills the process group. For a slow build or test without a hard deadline,
+  omit both `timeout` and `background`. If it is still running, repeat
+  `process(action="wait", process_id=...)` until it finishes. Ending the session
+  terminates unfinished foreground jobs. Reserve `background=True` for services
+  that must survive session exit; it cannot be combined with `timeout`.
 - `process(process_id=..., action=..., wait_sec=..., offset=..., limit=..., query=...)`,
   with the existing `list`, `status`, `wait`, `stop`, and `read_output` actions.
-- `write_text_file` and `edit_file`. Model edit preferences and `apply_patch` are
-  direct-mode only. Config `write_text_file_mode: off` still disables writing/editing.
+- `write_text_file` and `edit_file`. Use `write_text_file` for intentional
+  whole-file writes. To create a file without overwriting, call `edit_file`
+  without `old_string`. To edit, supply a unique exact match or set
+  `replace_all=True` for all matches. Only `shell_execution.write_text_file_mode: off`
+  disables both tools in PTC. Model edit preferences and `apply_patch` are
+  direct-mode only.
 - No `read_text_file`: code reads files with `open()`/`pathlib`, and the skills prompt,
   `attach_media` and retained-output notices say so. Add `read_text_file` to
-  `ptc.direct_tools` to keep it as a direct tool.
+  `ptc.direct_tools` to keep it as a direct tool. In the sandbox, keep file I/O
+  out of generator expressions. Use `f.readlines()` before `enumerate` or `zip`.
 - `subagent`, `attach_media`, `get_resource`, `generate_image`, and `edit_image` keep their names when enabled.
   The code tool remains `exec_sandbox` (JSON `code` or freeform `input`).
 

@@ -986,6 +986,32 @@ async def test_generator_file_access_suggests_a_loop(tmp_path: Path, type_check:
 
 
 @pytest.mark.asyncio
+async def test_file_iterator_recovery_without_replaying_effects(tmp_path: Path) -> None:
+    (tmp_path / "records").write_text("one\ntwo\n")
+    async with _agent(tmp_path) as (agent, _):
+        tools = (await agent.list_tools()).tools
+        sandbox = next(t for t in tools if t.name == PTC_TOOL_NAME)
+        assert "generator expressions" in (sandbox.description or "")
+        failed = await _run(
+            agent,
+            "open('log', 'a').write('started\\n')\nsum(1 for line in open('records'))",
+        )
+        assert failed.is_error
+        assert "`for` loop" in _text(failed)
+        assert "earlier side effects" in _text(failed)
+        assert "f.readlines()" in _text(failed)
+        fixed = await _run(agent, "with open('records') as f:\n    n = len(f.readlines())\nn")
+        assert _value(fixed) == 2
+        numbered = await _run(
+            agent,
+            "with open('records') as f:\n"
+            "    rows = [str(i) + row.strip() for i, row in enumerate(f.readlines())]\nrows",
+        )
+        assert _value(numbered) == ["0one", "1two"]
+        assert (tmp_path / "log").read_text() == "started\n"
+
+
+@pytest.mark.asyncio
 async def test_targeted_monty_gap_hints(tmp_path: Path) -> None:
     async with _agent(tmp_path) as (agent, _):
         home_err = await _run(agent, "pathlib.Path.home()")
@@ -1053,6 +1079,7 @@ async def test_slice_file_absent_without_file_read() -> None:
         code_tool = next(tool for tool in tools if tool.name == PTC_TOOL_NAME)
         assert code_tool.description is not None
         assert "slice_file" not in code_tool.description
+        assert "generator expressions" not in code_tool.description
 
         assert _value(await _run(agent, "dict(os.environ)")) == {}
         result = await _run(agent, "slice_file('sample.py')")

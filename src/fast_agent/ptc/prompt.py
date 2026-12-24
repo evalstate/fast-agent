@@ -69,6 +69,7 @@ subclassing built-ins (except `object` and `type`), `async with`, `async for`, `
 {shell_python_note}\
 {create_note}\
 {io_note}\
+{iteration_note}\
 {attach_media_note}\
 - Include `{{"media_id": ...}}` handles in the final expression to see media. \
 Printing handles does not attach them. Structured results with media look like \
@@ -104,11 +105,11 @@ _SHELL_BATCH_NOTE = (
 _SHELL_EXIT_NOTE = "; nonzero shell exits don't raise. Check `r['exit_code']` or pass `check=True`"
 # Running the machine's Python from a file avoids a heredoc inside a string inside a shell call.
 _SHELL_PYTHON_NOTE = (
-    "- For other modules or heavy computation, save a script and run it with `{call_python}` "
-    "or the project's Python command.\n"
+    "- For other modules{examples} or heavy computation, save a script and run it with "
+    "`{call_python}` or the project's Python command.\n"
 )
 _DIRECT_SHELL_PYTHON_NOTE = (
-    "- For other modules, packages or heavy computation, run a script with the machine's "
+    "- For other modules{examples}, packages or heavy computation, run a script with the machine's "
     "`python3` or the project's Python command using the `{tool}` tool.\n"
 )
 _SHARED_NOTE = (
@@ -118,8 +119,8 @@ _SHARED_NOTE = (
 )
 _IO_NOTE = "- Sandbox Python has no direct access to files, commands or the network.{how}\n"
 _CREATE_NOTE = (
-    "- For create-if-absent text files, use `{editor}` without `old_string`; "
-    'sandbox `open(path, "x")` is unsupported.\n'
+    "- For create-if-absent text files, use `{editor}` without `old_string` (never overwrites). "
+    'Use `open(path, "w")` only for intentional overwrites; `open(path, "x")` is unsupported.\n'
 )
 _FILES_NOTE = (
     "- Files are the machine's real files, relative to the working directory. "
@@ -200,11 +201,14 @@ def python_example(catalog: PtcCatalog) -> str:
     return f'await {shell.python_name}(command="{python} script.py")'
 
 
-def _shell_python_note(catalog: PtcCatalog, *, direct_shell_tool: str | None) -> str:
+def _shell_python_note(
+    catalog: PtcCatalog, *, direct_shell_tool: str | None, canonical: bool
+) -> str:
+    examples = " (e.g. `struct`, `sqlite3`, `subprocess`)" if canonical else ""
     if catalog.shell_function is not None:
-        return _SHELL_PYTHON_NOTE.format(call_python=python_example(catalog))
+        return _SHELL_PYTHON_NOTE.format(examples=examples, call_python=python_example(catalog))
     if direct_shell_tool is not None:
-        return _DIRECT_SHELL_PYTHON_NOTE.format(tool=direct_shell_tool)
+        return _DIRECT_SHELL_PYTHON_NOTE.format(examples=examples, tool=direct_shell_tool)
     return ""
 
 
@@ -295,7 +299,15 @@ def render_instructions(
         if file_write and editor in upfront_names
         else "",
         io_note=_io_note(catalog, file_read=file_read, file_write=file_write),
-        shell_python_note=_shell_python_note(catalog, direct_shell_tool=direct_shell_tool),
+        iteration_note=(
+            "- Keep file I/O out of generator expressions. Use `f.readlines()` before "
+            "`enumerate` or `zip`.\n"
+            if canonical and file_read
+            else ""
+        ),
+        shell_python_note=_shell_python_note(
+            catalog, direct_shell_tool=direct_shell_tool, canonical=canonical
+        ),
         shell_output_note=_shell_output_note(catalog, output_guidance=output_guidance),
         shell_batch_note=_SHELL_BATCH_NOTE.format(function=shell.python_name) if shell else "",
         shared_note=_SHARED_NOTE.format(functions=shared) if shared else "",

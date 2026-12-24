@@ -233,9 +233,34 @@ def test_canonical_timeout_schema_matches_enforced_limit() -> None:
 
 
 @pytest.mark.asyncio
-async def test_canonical_stubs_keep_enums_but_not_schema_bounds_or_shell_aliases() -> None:
-    """Bounds stay schema-enforced at call time; the model-facing text does not list them,
-    nor any alternative shell names."""
+async def test_oversized_shell_deadline_guides_foreground_retry(tmp_path: Path) -> None:
+    marker = tmp_path / "started"
+    agent = McpAgent(
+        AgentConfig(name="deadline", servers=[], shell=True, model="passthrough"),
+        context=Context(config=Settings(), ptc_enabled=True),
+    )
+    try:
+        await agent.list_tools()
+        command = f'echo started > "{marker}"'
+        result = await agent.call_tool(
+            "exec_sandbox",
+            {"code": f"await shell(command={command!r}, timeout=900)"},
+        )
+        assert result.is_error and not marker.exists()
+        message = str(result.content)
+        assert "Command not started" in message
+        assert "omit timeout" in message and "foreground" in message
+        assert "process(action=" in message and "wait" in message
+
+        retry = await agent.call_tool("exec_sandbox", {"code": f"await shell(command={command!r})"})
+        assert not retry.is_error and marker.is_file()
+    finally:
+        await agent.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_canonical_stubs_show_shell_deadline_without_generic_schema_noise() -> None:
+    """Show the hard deadline in compact help, not a dump of every schema bound."""
     agent = McpAgent(
         AgentConfig(name="bounds", servers=[], shell=True, model="passthrough", subagents=True),
         context=Context(config=Settings(), ptc_enabled=True),
@@ -256,6 +281,8 @@ async def test_canonical_stubs_keep_enums_but_not_schema_bounds_or_shell_aliases
 
         command = surface.find("shell")
         assert command is not None and command.stub is not None
+        deadline = command.tool.input_schema["properties"]["timeout"]
+        assert f"{deadline['minimum']}–{deadline['maximum']} seconds" in command.stub
         assert "For longer work, omit timeout" in command.stub
         assert "wait action of `process`" in command.stub
         assert "stop action of `process`" in command.stub
@@ -506,6 +533,43 @@ async def test_ptc_file_policy_only_off_applies(mode: str) -> None:
         assert surface.programmatic is not None
         instructions = surface.programmatic.instructions
         assert ("use `edit_file` without `old_string`" in instructions) == (mode != "off")
+    finally:
+        await agent.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_ptc_distinguishes_create_overwrite_and_exact_edit(tmp_path: Path) -> None:
+    path = tmp_path / "existing.txt"
+    path.write_text("previous content")
+    agent = McpAgent(
+        AgentConfig(name="files", servers=[], shell=True, model="codexresponses.gpt-6.2-sol"),
+        context=Context(config=Settings(), ptc_enabled=True),
+    )
+    try:
+        tools = (await agent.list_tools()).tools
+        description = next(t.description for t in tools if t.name == "exec_sandbox")
+        assert description and "write_text_file" in description
+        assert "never overwrites" in description
+        assert "exact, unique" in description.lower()
+        assert "`struct`, `sqlite3`, `subprocess`" in description
+        collision = await agent.call_tool(
+            "exec_sandbox",
+            {"code": f"await edit_file(path={str(path)!r}, new_string='wrong')"},
+        )
+        assert collision.is_error and "already exists" in str(collision.content)
+        assert path.read_text() == "previous content"
+        result = await agent.call_tool(
+            "exec_sandbox",
+            {
+                "code": (
+                    f"path = {str(path)!r}\n"
+                    "await write_text_file(path=path, content='new')\n"
+                    "await edit_file(path=path, old_string='new', new_string='edited')"
+                )
+            },
+        )
+        assert not result.is_error, result.content
+        assert path.read_text() == "edited"
     finally:
         await agent.shutdown()
 
