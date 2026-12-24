@@ -15,6 +15,7 @@ import re
 from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from html import escape
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeAlias, runtime_checkable
 
@@ -202,6 +203,8 @@ class EventSubscription:
     """Effective poll interval in milliseconds from the latest poll response."""
     origin: SubscriptionOrigin = "user"
     """Who created this subscription: user command, declared config, or model tool."""
+    last_received_at: datetime | None = None
+    """Local receipt time of the last non-duplicate event, not the server's timestamp."""
 
     @property
     def key(self) -> str:
@@ -1147,6 +1150,7 @@ class EventSubscriptionManager:
             return False
         self._deliver(state, "event", occurrence=occurrence)
         state.subscription.delivered += 1
+        state.subscription.last_received_at = datetime.now(UTC)
         return True
 
     def _advance_cursor(self, state: _Running, cursor: str | None) -> None:
