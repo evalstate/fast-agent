@@ -67,6 +67,9 @@ class CompositeFilesystemRuntime:
             key=lambda tool: tool.name,
         )
 
+    def runtime_for_tool(self, name: str) -> FilesystemRuntime | None:
+        return _runtime_for_tool(self.primary, self.fallback, name)
+
     async def call_tool(
         self,
         name: str,
@@ -75,7 +78,7 @@ class CompositeFilesystemRuntime:
         *,
         request_params: RequestParams | None = None,
     ) -> CallToolResult:
-        target_runtime = _runtime_for_tool(self.primary, self.fallback, name)
+        target_runtime = self.runtime_for_tool(name)
         if target_runtime is None:
             return _unsupported_tool_result(name)
 
