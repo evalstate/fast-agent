@@ -161,6 +161,20 @@ class _AlphaHistoryAgent:
 
 
 @pytest.mark.integration
+async def test_new_session_requires_initialize_on_the_same_connection(tmp_path: Path) -> None:
+    client = TestClient()
+    cmd = _serve_cmd(name="fast-agent-acp-handshake-test")
+    async with spawn_agent_process(lambda _: client, *cmd, cwd=tmp_path) as (connection, _):
+        with pytest.raises(RequestError) as exc_info:
+            await connection.new_session(mcp_servers=[], cwd=str(tmp_path))
+        assert exc_info.value.code == -32600
+
+        await _initialize_connection(connection)
+        session = await connection.new_session(mcp_servers=[], cwd=str(tmp_path))
+        assert session.session_id
+
+
+@pytest.mark.integration
 async def test_acp_prompt_saves_session_history(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

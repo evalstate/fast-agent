@@ -106,6 +106,7 @@ async def test_overlapping_prompts_are_serialized() -> None:
         server_name="test",
         permissions_enabled=False,
     )
+    await server.initialize(protocol_version=1)
 
     session_id = "s-1"
     server.sessions[session_id] = instance
@@ -169,6 +170,7 @@ async def test_cancelled_prompt_does_not_poison_next_acp_turn() -> None:
         server_name="test",
         permissions_enabled=False,
     )
+    await server.initialize(protocol_version=1)
 
     session_id = "s-2"
     server.sessions[session_id] = instance
@@ -222,6 +224,7 @@ async def test_prompt_message_id_is_acknowledged_in_response_without_user_echo()
     )
     connection = CapturingConnection()
     server.on_connect(cast("Any", connection))
+    await server.initialize(protocol_version=1)
 
     session_id = "s-3"
     message_id = "0f7c7a2c-7db0-4b16-a4df-b8f4a98055a8"
@@ -268,6 +271,7 @@ async def test_connection_scope_isolates_history_per_acp_session() -> None:
     )
     connection = CapturingConnection()
     server.on_connect(cast("Any", connection))
+    await server.initialize(protocol_version=1)
 
     session_one = await server.new_session(cwd="/tmp", mcp_servers=[])
     session_one_id = session_one.session_id
