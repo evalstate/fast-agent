@@ -90,6 +90,7 @@ TOOLS = [
     ),
     Tool(name="execute", description="Shell", input_schema={"type": "object"}),
 ]
+_RECORD = Tool(name="record", input_schema={"type": "object"}, output_schema={"type": "object"})
 
 
 class RecordingDispatcher:
@@ -399,16 +400,31 @@ async def test_every_generated_function_resolves_and_dispatches_to_its_tool(
 
 
 @pytest.mark.asyncio
-async def test_type_errors_reject_code_before_any_tool_runs(runtime) -> None:
+@pytest.mark.parametrize(
+    "code, diagnostic",
+    [
+        ("await list_tool(from_='x')\nawait orders__get_orders(status='bogus')", "customer_id"),
+        ("await record()\nawait orders__get_orders(customer_id=123)", "orders__get_orders"),
+        ("await record()\nawait orders__get_orders(customer_id=None)", "orders__get_orders"),
+        ("await record()\nawait orders__get_orders(customer_id='c', status='bogus')", "bogus"),
+        (
+            "x = await record()\nx.get('s').upper()\nawait orders__get_orders(customer_id=None)",
+            "orders__get_orders",
+        ),
+        ("await record()\nawait 1", "not awaitable"),
+        ("await record()\nimport struct", "struct"),
+        ("await record()\nmissing_name()", "missing_name"),
+    ],
+)
+async def test_type_errors_reject_code_before_any_tool_runs(runtime, code, diagnostic) -> None:
+    runtime.model_tools([*TOOLS, _RECORD])
     dispatch = RecordingDispatcher()
 
-    result = await runtime.execute(
-        {"code": "await list_tool(from_='x')\nawait orders__get_orders(status='bogus')"},
-        dispatch,
-    )
+    result = await runtime.execute({"code": code}, dispatch)
 
     assert result.is_error
     assert "NOT executed" in _text(result)
+    assert diagnostic in _text(result)
     assert dispatch.calls == []
 
 
@@ -1192,14 +1208,23 @@ async def test_typed_arguments_built_outside_the_call_get_a_hint(runtime) -> Non
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "code",
+    "code, expected_call",
     [
-        "statuses = ['open']\nfor status in statuses:\n    await orders__get_orders(customer_id='c', status=status)",
-        "kwargs = {'customer_id': 'c', 'status': 'open'}\nawait orders__get_orders(**kwargs)",
-        "kwargs = {'created': {'gte': '2026'}, 'filters': []}\nawait find(**kwargs)",
+        (
+            "statuses = ['open']\nfor status in statuses:\n    await orders__get_orders(customer_id='c', status=status)",
+            ("orders__get_orders", {"customer_id": "c", "status": "open"}),
+        ),
+        (
+            "kwargs = {'customer_id': 'c', 'status': 'open'}\nawait orders__get_orders(**kwargs)",
+            ("orders__get_orders", {"customer_id": "c", "status": "open"}),
+        ),
+        (
+            "kwargs = {'created': {'gte': '2026'}, 'filters': []}\nawait find(**kwargs)",
+            ("find", {"created": {"gte": "2026"}, "filters": []}),
+        ),
     ],
 )
-async def test_arguments_the_checker_cannot_type_still_run(runtime, code) -> None:
+async def test_arguments_the_checker_cannot_type_still_run(runtime, code, expected_call) -> None:
     """Widened Literal strings and ``**dict`` values are left to the tool to validate."""
     runtime.model_tools([*TOOLS, Tool(name="find", input_schema=_OBJECT_ARGUMENTS)])
     dispatch = RecordingDispatcher()
@@ -1207,7 +1232,7 @@ async def test_arguments_the_checker_cannot_type_still_run(runtime, code) -> Non
     result = await runtime.execute({"code": code}, dispatch)
 
     assert not result.is_error, _text(result)
-    assert len(dispatch.calls) == 1
+    assert dispatch.calls == [expected_call]
 
 
 @pytest.mark.asyncio
@@ -2053,6 +2078,74 @@ async def test_preimported_stdlib_modules_work_without_import() -> None:
     assert not result.is_error
     text = "\n".join(b.text for b in result.content if isinstance(b, TextContent))
     assert "2 42 2 3 2026" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "guard, expected",
+    [
+        ("m = re.search('a', 'abc')\nassert m\nm.group()", "a"),
+        ("m = re.search('z', 'abc')\nm.group() if m else 'none'", "none"),
+    ],
+)
+async def test_guarded_regex_after_tool_call(runtime, guard, expected) -> None:
+    dispatch = RecordingDispatcher()
+    result = await runtime.execute({"code": f"await list_tool(from_='x')\n{guard}"}, dispatch)
+
+    assert not result.is_error, _text(result)
+    assert _text(result).endswith(f"Result:\n{expected}")
+    assert dispatch.calls == [("list", {"from": "x"})]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code, expected, calls",
+    [
+        ("x = await record()\nx.get('s').upper()", "ABC", [("record", {})]),
+        ("x = await record()\nx.get('rows')[0]['k']", "ok", [("record", {})]),
+        ("x = await record()\n[r['k'] for r in x.get('rows')]", '["ok"]', [("record", {})]),
+        ("x = await record()\nx.get('n') + 1", "3", [("record", {})]),
+        (
+            "x = await record()\nawait orders__get_orders(customer_id=x.get('s'))",
+            "done",
+            [("record", {}), ("orders__get_orders", {"customer_id": "abc"})],
+        ),
+        ("(await label()).upper()", "ABC", [("label", {})]),
+        ("(await label())[0]", "a", [("label", {})]),
+    ],
+    ids=[
+        "optional_attr",
+        "optional_sub",
+        "optional_iter",
+        "optional_op",
+        "optional_arg",
+        "wrapped_attr",
+        "wrapped_sub",
+    ],
+)
+async def test_checked_dynamic_tool_results(runtime, code, expected, calls) -> None:
+    wrapped = {
+        "type": "object",
+        "x-fastmcp-wrap-result": True,
+        "properties": {"result": {"type": "string"}},
+    }
+    label = Tool(name="label", input_schema={"type": "object"}, output_schema=wrapped)
+    runtime.model_tools([*TOOLS, _RECORD, label])
+    seen: list[tuple[str, dict[str, Any]]] = []
+
+    async def dispatch(name: str, arguments: dict[str, Any], call_id: str) -> CallToolResult:
+        seen.append((name, arguments))
+        if name == "orders__get_orders":
+            return CallToolResult(content=[TextContent(type="text", text="done")])
+        record = {"s": "abc", "n": 2, "rows": [{"k": "ok"}]}
+        payload = record if name == "record" else {"result": "abc"}
+        return CallToolResult(content=[], structured_content=payload)
+
+    result = await runtime.execute({"code": code}, dispatch)
+
+    assert seen == calls, _text(result)
+    assert not result.is_error, _text(result)
+    assert _text(result).endswith(f"Result:\n{expected}")
 
 
 @pytest.mark.asyncio

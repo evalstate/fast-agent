@@ -29,7 +29,9 @@ pytest.importorskip("pydantic_monty")
 
 
 @asynccontextmanager
-async def _agent(tmp_path: Path) -> AsyncGenerator[tuple[McpAgent, str]]:
+async def _agent(
+    tmp_path: Path, *, type_check: bool = True
+) -> AsyncGenerator[tuple[McpAgent, str]]:
     """Yield a code-only PTC agent working in ``tmp_path`` and its sandbox shell function."""
     environment = LocalEnvironment(logger=get_logger(__name__), working_directory=tmp_path)
     agent = McpAgent(
@@ -37,7 +39,7 @@ async def _agent(tmp_path: Path) -> AsyncGenerator[tuple[McpAgent, str]]:
         shell_environment=environment,
         context=Context(
             config=Settings(
-                ptc=ProgrammaticToolCallingSettings(enabled=True),
+                ptc=ProgrammaticToolCallingSettings(enabled=True, type_check=type_check),
                 shell_execution=ShellSettings(show_bash=False),
             )
         ),
@@ -482,6 +484,10 @@ async def test_acp_terminal_requires_an_adapter(context_only: bool) -> None:
         await agent.shutdown()
 
 
+async def _no_dispatch(_name, _arguments, _call_id) -> CallToolResult:
+    pytest.fail("Native file access must not dispatch MCP tools")
+
+
 @pytest.mark.asyncio
 async def test_named_mcp_tools_do_not_grant_host_filesystem_access(tmp_path) -> None:
     from fast_agent.ptc.runtime import ProgrammaticToolRuntime
@@ -495,17 +501,97 @@ async def test_named_mcp_tools_do_not_grant_host_filesystem_access(tmp_path) -> 
     )
     (tmp_path / "secret").write_text("not available")
 
-    async def call(_name, _arguments, _call_id) -> CallToolResult:
-        pytest.fail("Native file access must not dispatch MCP tools")
-
     try:
         result = await runtime.execute(
-            {"code": "open('secret').read()"}, call, cwd=tmp_path.as_posix()
+            {"code": "open('secret').read()"}, _no_dispatch, cwd=tmp_path.as_posix()
         )
     finally:
         await runtime.close()
     assert result.is_error and "PermissionError" in _text(result)
     assert "not available" not in _text(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("type_check", [True, False])
+@pytest.mark.parametrize("read", [True, False])
+@pytest.mark.parametrize("write", [True, False])
+@pytest.mark.parametrize("path", ["../shared", "link"])
+async def test_native_file_permissions_across_parent_and_symlink_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    type_check: bool,
+    read: bool,
+    write: bool,
+    path: str,
+) -> None:
+    from fast_agent.ptc.runtime import ProgrammaticToolRuntime
+
+    # The working directory resolves relative names; it is not a filesystem jail.
+    host = tmp_path / "host"
+    host.mkdir()
+    monkeypatch.chdir(host)
+    monkeypatch.setenv("HOME", host.as_posix())
+    work = tmp_path / "work"
+    work.mkdir()
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    if path == "link":
+        (work / "link").symlink_to(shared, target_is_directory=True)
+    source = shared / "input"
+    source.write_text("original")
+    code = f"""
+base = {path!r}
+def attempt(action):
+    try:
+        return action()
+    except PermissionError:
+        return "denied"
+
+reads = [
+    attempt(lambda: pathlib.Path(base, "input").read_text()),
+    attempt(lambda: open(base + "/input").read()),
+    [name for _, _, files in os.walk(base) for name in files],
+    attempt(lambda: [entry.name for entry in os.scandir(base)]),
+]
+writes = [
+    attempt(lambda: open(base + "/input", "w").write("new")),
+    attempt(lambda: pathlib.Path(base, "output").write_text("copy")),
+]
+[os.getenv("HOME"), reads, writes]
+"""
+    runtime = ProgrammaticToolRuntime(
+        ProgrammaticToolCallingSettings(enabled=True, type_check=type_check)
+    )
+    runtime.model_tools([], file_read=read, file_write=write)
+
+    try:
+        result = await runtime.execute({"code": code}, _no_dispatch, cwd=work.as_posix())
+    finally:
+        await runtime.close()
+
+    home, reads, writes = _value(result)
+    assert home == (Path.home().as_posix() if read else None)
+    if read:
+        assert reads == ["original", "original", ["input"], ["input"]]
+    else:
+        # os.walk ignores directory access errors by default.
+        assert reads == ["denied", "denied", [], "denied"]
+    assert writes == ([3, 4] if write else ["denied", "denied"])
+    assert source.read_text() == ("new" if write else "original")
+    output = shared / "output"
+    if write:
+        assert output.read_text() == "copy"
+    else:
+        assert not output.exists()
+
+
+def test_filesystem_leaves_unrelated_os_callbacks_to_monty() -> None:
+    from pydantic_monty import NOT_HANDLED
+
+    from fast_agent.ptc.files import SandboxFilesystem
+
+    files = SandboxFilesystem(read=True, write=True)
+    assert files(name="os.urandom", args=(1,), kwargs={}, is_async=True) is NOT_HANDLED
 
 
 @pytest.mark.asyncio
@@ -799,15 +885,16 @@ async def test_expanduser_works_without_exposing_other_env_vars(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("type_check", [True, False])
 async def test_shell_environment_is_allowlisted_and_refreshed_per_run(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, type_check: bool
 ) -> None:
     monkeypatch.setenv("HC_TERMINAL_ID", "t25k")
     monkeypatch.setenv("HC_TERMINAL_SOCKET", "/run/example.sock")
     monkeypatch.setenv("EXAMPLE_API_KEY", "secret")
     monkeypatch.setenv("BUILD_ID", "first")
     monkeypatch.setenv("USER", "demo")
-    async with _agent(tmp_path) as (agent, _):
+    async with _agent(tmp_path, type_check=type_check) as (agent, _):
         assert agent.context is not None
         settings = agent.context.config
         assert settings is not None
