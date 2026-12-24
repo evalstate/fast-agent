@@ -273,27 +273,55 @@ async def test_canonical_stubs_keep_enums_but_not_schema_bounds_or_shell_aliases
         await agent.shutdown()
 
 
-DIRECT_BASELINE = json.loads(Path(__file__).with_name("direct_names_v0.json").read_text())
+# Full surfaces captured from git archive 146a72df8; digests are refreshed with
+# surface_fixtures.py when a change deliberately alters a surface.
+PARENT_SURFACES = [(mode, row) for mode in SURFACE_MODES for row in surface_rows(mode)]
+DIRECT_NAMES: dict[tuple[str, ShellToolProfile], list[str]] = {
+    (row["model"], row["profile"]): row["names"]
+    for row in json.loads(Path(__file__).with_name("direct_names_v0.json").read_text())
+}
+# Match the exact model string and profile, and only direct rows without extras.
+DIRECT_SURFACE_KEYS = {
+    (row["model"], row["profile"])
+    for mode, row in PARENT_SURFACES
+    if mode == "direct" and not row["extras"]
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "baseline"), PARENT_SURFACES)
+async def test_full_surface_matches_parent(mode: SurfaceMode, baseline: SurfaceRow) -> None:
+    record = await surface_record(mode, baseline)
+    if mode == "direct" and not baseline["extras"]:
+        names = DIRECT_NAMES.get((baseline["model"], baseline["profile"]))
+        if names is not None:
+            assert [tool["name"] for tool in record["tools"]] == names, baseline
+    assert surface_digest(record) == baseline["sha256"], (mode, baseline)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "baseline", DIRECT_BASELINE, ids=lambda row: f"{row['model']}-{row['profile']}"
+    ("model", "profile", "names"),
+    [
+        pytest.param(model, profile, names, id=f"{model}-{profile}")
+        for (model, profile), names in DIRECT_NAMES.items()
+        if (model, profile) not in DIRECT_SURFACE_KEYS
+    ],
 )
-async def test_direct_names_captured_before_change(baseline: dict) -> None:
+async def test_direct_names_captured_before_change(
+    model: str, profile: ShellToolProfile, names: list[str]
+) -> None:
     agent = McpAgent(
-        AgentConfig(name="direct", servers=[], shell=True, model=baseline["model"]),
+        AgentConfig(name="direct", servers=[], shell=True, model=model),
         context=Context(
             config=Settings(
-                shell_execution=ShellSettings(
-                    tool_profile=baseline["profile"], enable_attach_media="on"
-                )
+                shell_execution=ShellSettings(tool_profile=profile, enable_attach_media="on")
             ),
             ptc_enabled=False,
         ),
     )
     try:
-        assert [t.name for t in (await agent.list_tools()).tools] == baseline["names"]
+        assert [t.name for t in (await agent.list_tools()).tools] == names
     finally:
         await agent.shutdown()
 
@@ -584,18 +612,6 @@ async def test_route_names_override_config_and_rebuild_on_switch() -> None:
         assert surface.programmatic is None and surface.find("bash") is not None
     finally:
         await agent.shutdown()
-
-
-# Full surfaces captured from git archive 146a72df8; digests are refreshed with
-# surface_fixtures.py when a change deliberately alters a surface.
-PARENT_SURFACES = [(mode, row) for mode in SURFACE_MODES for row in surface_rows(mode)]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("mode", "baseline"), PARENT_SURFACES)
-async def test_full_surface_matches_parent(mode: SurfaceMode, baseline: SurfaceRow) -> None:
-    digest = surface_digest(await surface_record(mode, baseline))
-    assert digest == baseline["sha256"], (mode, baseline)
 
 
 @pytest.mark.asyncio
