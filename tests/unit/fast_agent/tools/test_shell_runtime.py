@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 from mcp_types import CallToolResult, TextContent
@@ -2948,16 +2949,24 @@ async def test_direct_executor_timeout_with_inherited_pipe_does_not_hang(
         encoding="utf-8",
     )
 
-    started = time.monotonic()
+    async def wait_for_descendant(_pid: int | None) -> None:
+        # on_started runs before the idle watchdog. Don't charge interpreter
+        # startup to the 100 ms timeout intended for the inherited pipe.
+        while not pid_path.exists() or not pid_path.read_text():
+            await asyncio.sleep(0.01)
+        deadline.reschedule(asyncio.get_running_loop().time() + 1)
+
+    callbacks = Mock(spec=ShellExecutionCallbacks)
+    callbacks.on_started.side_effect = wait_for_descendant
     try:
-        execution = await executor.execute(
-            ShellExecutionRequest(command=f'"{sys.executable}" "{script_path}"')
-        )
+        async with asyncio.timeout(5) as deadline:
+            execution = await executor.execute(
+                ShellExecutionRequest(command=f'"{sys.executable}" "{script_path}"'),
+                callbacks=callbacks,
+            )
     finally:
         _terminate_pid(pid_path)
-    elapsed = time.monotonic() - started
 
-    assert elapsed < 1
     assert execution.timed_out is True
     assert execution.io_drain_timed_out is True
     assert "before idle timeout" in execution.result.stdout
