@@ -16,14 +16,17 @@
 | `deepseek41-hf` | `hf.deepseek-ai/DeepSeek-V4.1-Flash:fireworks-ai` |
 | `ergo` | `hf.Amazon-FMR/Ergo:amazon-bedrock` |
 | `glimmer` | `hf.meta-models/Muse-Glimmer-30B:deepinfra?temperature=1.0&top_p=0.95&top_k=64` |
-| `glm` | `hf.zai-org/GLM-5.3:deepinfra` |
+| `glm` | `hf.zai-org/GLM-5.4:primeintellect` |
 | `GLM 5.2 (deepinfra)` | `hf.zai-org/GLM-5.2:deepinfra` |
 | `GLM 5.3 (deepinfra)` | `hf.zai-org/GLM-5.3:deepinfra` |
 | `GLM 5.3 Flash (deepinfra)` | `hf.zai-org/GLM-5.3-Flash:deepinfra` |
+| `GLM 5.4 (modal)` | `hf.zai-org/GLM-5.4:modal` |
+| `GLM 5.4 (primeintellect)` | `hf.zai-org/GLM-5.4:primeintellect` |
 | `glm5` | `hf.zai-org/GLM-5:amazon-bedrock` |
 | `glm52` | `hf.zai-org/GLM-5.2:deepinfra` |
 | `glm53` | `hf.zai-org/GLM-5.3:deepinfra` |
 | `glm53flash` | `hf.zai-org/GLM-5.3-Flash:deepinfra` |
+| `glm54` | `hf.zai-org/GLM-5.4:primeintellect` |
 | `google/gemma-4-26b-a4b-it` | `google/gemma-4-26b-a4b-it` |
 | `google/gemma-4-31b-it` | `google/gemma-4-31b-it` |
 | `gpt-oss` | `hf.openai/gpt-oss-120b:cerebras` |
@@ -74,3 +77,4 @@
 | `zai-org/glm-5.2` | `zai-org/glm-5.2` |
 | `zai-org/glm-5.3` | `zai-org/glm-5.3` |
 | `zai-org/glm-5.3-flash` | `zai-org/glm-5.3-flash` |
+| `zai-org/glm-5.4` | `zai-org/glm-5.4` |

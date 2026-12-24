@@ -58,7 +58,8 @@ are not silently redirected.
 | Preset | Current backend |
 | --- | --- |
 | `kimi`, `kimithink`, `deepseek41-hf`, `deepseek-v41-hf` | Fireworks |
-| `glm`, `glm53`, `glm53flash`, `glm52`, `glimmer`, `hy4` | DeepInfra |
+| `glm`, `glm54` | Prime Intellect (GLM-5.4, added December 24) |
+| `glm53`, `glm53flash`, `glm52`, `glimmer`, `hy4` | DeepInfra |
 | `beam` | Reflection |
 | `glm5` | Amazon Bedrock (JSON object mode with local validation) |
 | `minimax2.5` | DigitalOcean (65,536 context, 58,982 maximum output) |
@@ -72,7 +73,7 @@ The older Kimi K3 picker entry and `inkling` retain their working Fireworks
 and DeepInfra routes respectively. `deepseek-hf` still selects the December
 checkpoint, not the original September version.
 
-All 22 built-in picker entries returned text in live fast-agent checks. We
+All 22 picker entries tested on December 23 returned text in live fast-agent checks. We
 also tested the replacements with tool calls, structured output and, where
 supported, images. These were small requests, not full context-window tests.
 
@@ -108,14 +109,54 @@ Reasoning is fixed and always enabled — Amazon Ergo always reasons, and `reaso
 
 Structured output uses `json_schema`. When tools are available, fast-agent uses the two-phase `defer` policy (tools first, then a schema-only final turn without tools), because combined `tools` + `json_schema` requests can skip tool calls. Programmatic tool calling (`ptc`) is off by default; enable it with `ergo?ptc=on` or `--ptc`.
 
+## GLM-5.4
+
+[GLM-5.4](https://huggingface.co/zai-org/GLM-5.4) is first in the Hugging Face
+model picker: **GLM 5.4 (primeintellect)** (`glm` or `glm54`), then
+**GLM 5.4 (modal)** (`glm:modal`), the higher-throughput alternative. The
+[HF router listing](https://router.huggingface.co/v1/models) on December 24
+quoted $1.20/$4.00 per million input/output tokens for Prime Intellect and
+$1.40/$4.40 for Modal. Use `glm53` to stay on GLM-5.3.
+
+```bash
+fast-agent --model glm
+fast-agent --model "glm54:modal?reasoning=high"
+fast-agent --model "glm?ptc=off"
+fast-agent --model "glm?context_window=256k&max_tokens=32768"
+```
+
+Both presets enable programmatic tool calling (PTC) by default. Use `?ptc=off`
+for direct calls. For structured output with tools, fast-agent runs tools first
+and requests `json_schema` separately. These defaults are based on the published
+route capabilities, not a live PTC comparison.
+
+HF advertises **text only** and a **1,048,576-token context** shared by input
+and output. The default auto-compaction threshold is 85% (891,290 input tokens).
+A smaller `context_window` changes the window used for compaction.
+
+By default, fast-agent omits `max_tokens` and lets the backend choose the output
+budget. It does not reserve the advertised maximum for every request. Explicit
+`max_tokens` values are capped at the route limit below, not dynamically reduced
+by the prompt size. Leave enough context for both the prompt and completion.
+
+| HF backend | Maximum completion tokens |
+| --- | ---: |
+| Prime Intellect, Modal and other listed routes except those below | 943,718 |
+| Baseten | 262,144 |
+| Amazon Bedrock, Inworld, Mistral, Parasail | 131,072 |
+
+Reasoning is mandatory: `low`, `high` or `max` (default). `off` maps
+to `low`. fast-agent replays `reasoning_content` across tool calls, matching
+the [chat template](https://huggingface.co/zai-org/GLM-5.4/blob/main/chat_template.jinja).
+
 ## GLM-5.3 and GLM-5.3-Flash
 
-`glm` and `glm53` select `hf.zai-org/GLM-5.3:deepinfra`; `glm53flash` selects
+`glm53` selects `hf.zai-org/GLM-5.3:deepinfra`; `glm53flash` selects
 `hf.zai-org/GLM-5.3-Flash:deepinfra`. `glm52` selects GLM-5.2 on DeepInfra.
 For the native provider, see [Z.ai](zai.md).
 
 ```bash
-fast-agent --model glm
+fast-agent --model glm53
 fast-agent --model "glm53flash?reasoning=low"
 fast-agent --model "hf.zai-org/GLM-5.3:deepinfra?reasoning=high"
 fast-agent --model "hf.zai-org/GLM-5.3-Flash:deepinfra?reasoning=max"

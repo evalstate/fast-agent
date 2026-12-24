@@ -1329,6 +1329,17 @@ class ModelDatabase:
         fast=True,
     )
 
+    # HF Router advertises text-only input even though the checkpoint has a vision tower.
+    GLM_5_4_HF = _model_variant(
+        GLM_5_3,
+        default_provider=Provider.HUGGINGFACE,
+        context_window=1_048_576,
+        max_output_tokens=943_718,
+        json_mode="schema",
+        structured_tool_policy="defer",
+        ptc_enabled=True,
+    )
+
     HY4_FLASH_DEV = ModelParameters(
         context_window=960000,
         max_output_tokens=65536,
@@ -1743,6 +1754,7 @@ class ModelDatabase:
                 "tokenizes": ["text/plain", "image/jpeg", "image/png"],
             }
         ),
+        "zai-org/glm-5.4": GLM_5_4_HF,
         "minimaxai/minimax-m2": GLM_46,
         "minimaxai/minimax-m2.1": MINIMAX_21,
         "minimaxai/minimax-m2.5": MINIMAX_25,
