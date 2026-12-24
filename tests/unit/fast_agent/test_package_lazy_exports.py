@@ -13,20 +13,21 @@ if TYPE_CHECKING:
 
 @pytest.fixture(autouse=True)
 def restore_fast_agent_import_state() -> Iterator[None]:
+    # Reloading a submodule also rebinds it on its parent package. Start with a
+    # fresh package tree so those writes cannot leak into later tests.
     original_modules = {
-        name: module for name, module in sys.modules.items() if name.startswith("fast_agent")
+        name: sys.modules.pop(name)
+        for name in list(sys.modules)
+        if name == "fast_agent" or name.startswith("fast_agent.")
     }
     yield
     for name in list(sys.modules):
-        if name.startswith("fast_agent"):
-            sys.modules.pop(name, None)
+        if name == "fast_agent" or name.startswith("fast_agent."):
+            del sys.modules[name]
     sys.modules.update(original_modules)
 
 
 def test_package_import_defers_config_until_public_export_access() -> None:
-    sys.modules.pop("fast_agent", None)
-    sys.modules.pop("fast_agent.config", None)
-
     fast_agent = importlib.import_module("fast_agent")
 
     assert "fast_agent.config" not in sys.modules
@@ -35,9 +36,6 @@ def test_package_import_defers_config_until_public_export_access() -> None:
 
 
 def test_package_import_defers_types_until_public_export_access() -> None:
-    sys.modules.pop("fast_agent", None)
-    sys.modules.pop("fast_agent.types", None)
-
     fast_agent = importlib.import_module("fast_agent")
 
     assert "fast_agent.types" not in sys.modules
@@ -46,18 +44,12 @@ def test_package_import_defers_types_until_public_export_access() -> None:
 
 
 def test_a2a_package_import_defers_server_stack() -> None:
-    sys.modules.pop("fast_agent.a2a", None)
-    sys.modules.pop("fast_agent.a2a.server", None)
-
     importlib.import_module("fast_agent.a2a")
 
     assert "fast_agent.a2a.server" not in sys.modules
 
 
 def test_a2a_connect_import_defers_config() -> None:
-    sys.modules.pop("fast_agent.a2a.connect", None)
-    sys.modules.pop("fast_agent.config", None)
-
     connect = importlib.import_module("fast_agent.a2a.connect")
 
     assert "fast_agent.config" not in sys.modules
@@ -65,9 +57,6 @@ def test_a2a_connect_import_defers_config() -> None:
 
 
 def test_commands_option_parsing_import_defers_command_runtime() -> None:
-    sys.modules.pop("fast_agent.commands", None)
-    sys.modules.pop("fast_agent.commands.context", None)
-
     importlib.import_module("fast_agent.commands.option_parsing")
 
     assert "fast_agent.commands.context" not in sys.modules
@@ -83,10 +72,6 @@ def test_commands_option_parsing_import_defers_command_runtime() -> None:
 
 
 def test_mcp_connect_targets_import_defers_content_helpers() -> None:
-    sys.modules.pop("fast_agent.mcp", None)
-    sys.modules.pop("fast_agent.mcp.helpers", None)
-    sys.modules.pop("fast_agent.mcp.helpers.content_helpers", None)
-
     connect = importlib.import_module("fast_agent.mcp.connect_targets")
 
     assert "fast_agent.mcp.helpers" not in sys.modules
@@ -104,11 +89,6 @@ def test_mcp_connect_targets_import_defers_content_helpers() -> None:
 
 
 def test_mcp_auth_context_import_defers_server_auth_stack() -> None:
-    sys.modules.pop("fast_agent.mcp.auth", None)
-    sys.modules.pop("fast_agent.mcp.auth.context", None)
-    sys.modules.pop("fast_agent.mcp.auth.huggingface", None)
-    sys.modules.pop("fast_agent.mcp.auth.middleware", None)
-
     context = importlib.import_module("fast_agent.mcp.auth.context")
 
     assert "fast_agent.mcp.auth.huggingface" not in sys.modules
@@ -129,10 +109,6 @@ def test_mcp_auth_context_import_defers_server_auth_stack() -> None:
 
 
 def test_hooks_type_import_defers_hook_runtime() -> None:
-    sys.modules.pop("fast_agent.hooks", None)
-    sys.modules.pop("fast_agent.hooks.lifecycle_hook_types", None)
-    sys.modules.pop("fast_agent.hooks.compaction", None)
-
     importlib.import_module("fast_agent.hooks.lifecycle_hook_types")
 
     assert "fast_agent.hooks.compaction" not in sys.modules
@@ -148,10 +124,6 @@ def test_hooks_type_import_defers_hook_runtime() -> None:
 
 
 def test_runtime_request_import_defers_llm_request_params() -> None:
-    sys.modules.pop("fast_agent.cli.runtime", None)
-    sys.modules.pop("fast_agent.cli.runtime.run_request", None)
-    sys.modules.pop("fast_agent.llm.request_params", None)
-
     runtime = importlib.import_module("fast_agent.cli.runtime")
 
     assert runtime.AgentRunRequest.__name__ == "AgentRunRequest"

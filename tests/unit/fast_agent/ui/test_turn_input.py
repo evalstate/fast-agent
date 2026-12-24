@@ -197,12 +197,12 @@ async def test_partial_paste_survives_turn_to_prompt_handoff(monkeypatch, split:
                 prompt = PromptSession()
 
                 def finish_paste() -> None:
-                    os.write(master, _PASTE[split:] + b"\r")
+                    # pre_run precedes raw mode. Send Enter once the prompt is reading.
+                    asyncio.get_running_loop().call_soon(os.write, master, _PASTE[split:] + b"\r")
 
-                result = await asyncio.wait_for(
-                    prompt.prompt_async(pre_run=finish_paste),
-                    timeout=1,
-                )
+                # Bound a stuck prompt, not the time a loaded CI worker takes to resume.
+                async with asyncio.timeout(5):
+                    result = await prompt.prompt_async(pre_run=finish_paste)
                 assert result == "draft first café\nsecond 📁 half"
     finally:
         os.close(master)
