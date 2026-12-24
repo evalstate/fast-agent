@@ -1084,5 +1084,25 @@ async def test_new_connection_requires_initialize_again() -> None:
 
     server.on_connect(cast("Any", object()))
 
-    with pytest.raises(RequestError):
+    with pytest.raises(RequestError) as exc_info:
         await server.list_sessions()
+    assert exc_info.value.code == -32600
+
+
+@pytest.mark.asyncio
+async def test_failed_initialize_keeps_session_methods_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = _build_server(_build_instance(["main"]))
+
+    def fail_response(**kwargs: Any) -> None:
+        raise RuntimeError("cannot construct initialize response")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("fast_agent.acp.server.agent_acp_server.InitializeResponse", fail_response)
+        with pytest.raises(RuntimeError, match="cannot construct initialize response"):
+            await server.initialize(protocol_version=1)
+
+    with pytest.raises(RequestError) as exc_info:
+        await server.list_sessions()
+    assert exc_info.value.code == -32600
