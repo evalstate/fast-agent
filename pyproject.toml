@@ -149,6 +149,7 @@ filterwarnings = [
 testpaths = ["tests"]
 
 [dependency-groups]
+optional-tests = ["duckdb-cli>=2.0.1"]
 dev = [
     "boto3>=1.44.4",
     "cryptography>=45",

@@ -43,6 +43,22 @@ results from production tables. The catalog filtering test uses a small input
 with duplicates, a retired model, and a second provider, so it can detect broken
 filtering and ordering without copying the live catalog.
 
+## Optional dependencies
+
+CI also runs the tests below on Python 3.14 and fails on any skip. The
+`optional-tests` group supplies the DuckDB **CLI**, separate from the Python
+package installed by `batch-parquet`. Disable Python UTF-8 mode so the pipe
+encoding tests can exercise a non-UTF-8 locale.
+
+```sh
+PYTHONUTF8=0 uv run --locked --python 3.14 --group optional-tests \
+  --extra privacy --extra batch-parquet --extra trackio pytest -v -ra \
+  tests/unit/fast_agent/privacy/test_viterbi.py \
+  tests/unit/fast_agent/batch/test_input.py::test_parquet_rows_and_count_with_duckdb_engine \
+  tests/unit/fast_agent/batch/test_duckdb_cli_encoding.py \
+  tests/unit/fast_agent/batch/test_trackio_install.py
+```
+
 ## MCP catalog request budgets
 
 ```sh

@@ -155,15 +155,48 @@ jobs:
           uv run python --version
           uv run pytest -n 2 --dist loadfile -v -ra --durations=20 ${{ matrix.path }} ${{ matrix.args }}
 
+  optional-tests:
+    name: Optional dependency contracts
+    runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: "3.14"
+      # Exercise the DuckDB CLI's encoding handling, not Python's UTF-8 mode.
+      PYTHONUTF8: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          enable-cache: true
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.UV_PYTHON }}
+
+      - name: Test privacy, Parquet, DuckDB CLI and Trackio without skips
+        run: |
+          uv run --locked --group optional-tests --extra privacy --extra batch-parquet --extra trackio \
+            pytest -v -ra --junitxml="$RUNNER_TEMP/optional.xml" \
+            tests/unit/fast_agent/privacy/test_viterbi.py \
+            tests/unit/fast_agent/batch/test_input.py::test_parquet_rows_and_count_with_duckdb_engine \
+            tests/unit/fast_agent/batch/test_duckdb_cli_encoding.py \
+            tests/unit/fast_agent/batch/test_trackio_install.py
+          python - "$RUNNER_TEMP/optional.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          if ET.parse(sys.argv[1]).find(".//skipped") is not None:
+              sys.exit("Optional dependency tests must run without skips")
+          PY
+
   test:
     name: test
     runs-on: ubuntu-latest
     needs:
       - unit-test
       - integration-test
+      - optional-tests
     steps:
       - name: Report combined status
-        run: echo "unit-test and integration-test completed"
+        run: echo "unit-test, integration-test and optional-tests completed"
 
   package-test:
     env:

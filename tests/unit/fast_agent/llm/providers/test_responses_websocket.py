@@ -2603,12 +2603,15 @@ async def test_connect_websocket_dials_responses_path_with_query() -> None:
     async with serve(handler, "127.0.0.1", 0) as server:
         port = next(iter(server.sockets)).getsockname()[1]
         connection = await connect_websocket(
-            url=f"ws://127.0.0.1:{port}/v1/responses?api-version=x&a=1&a=2",
+            url=(
+                f"ws://127.0.0.1:{port}/v1/responses"
+                "?api-version=2026-08-01&route=one&route=two#ignored"
+            ),
             headers={"Authorization": "Bearer test"},
         )
         await connection.session.close()
 
-    assert paths == ["/v1/responses?api-version=x&a=1&a=2"]
+    assert paths == ["/v1/responses?api-version=2026-08-01&route=one&route=two"]
 
 
 @dataclass

@@ -1028,6 +1028,19 @@ wheels = [
 ]
 
 [[package]]
+name = "duckdb-cli"
+version = "2.0.1"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/65/7d/62d6878f09d81e57bc829d39f65517cea3dd433f9945f1e8d990a5dfe165/duckdb_cli-2.0.1-py3-none-macosx_12_0_arm64.whl", hash = "sha256:3d560caaeab701d267325ea0cd9f75c5679b291378f019f7abf61bdb242f76f5", size = 19354398, upload-time = "2026-11-20T13:40:40.212Z" },
+    { url = "https://files.pythonhosted.org/packages/91/4e/647e7de7707f7879271dacb90fc40d15b7b0819a46067fb1ef060678588e/duckdb_cli-2.0.1-py3-none-macosx_12_0_x86_64.whl", hash = "sha256:c1c8a877b9d4b9c98de574b75901fad52e570716c5fe17a78cec881404f12484", size = 21689529, upload-time = "2026-11-20T13:40:42.728Z" },
+    { url = "https://files.pythonhosted.org/packages/33/f1/88537dac2de8dcf1560eeeaa2da05576abf8c54c6ec8d5f2190a5d6a05ce/duckdb_cli-2.0.1-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:0086b3175b3bb7867fcc26558729c1764b61eb86f968fb14a7a4eac66105e028", size = 22620255, upload-time = "2026-11-20T13:40:45.127Z" },
+    { url = "https://files.pythonhosted.org/packages/6a/a4/402c39041ccd4a0f6fac4e63ae42215a42d11336bace1278c48541febdf8/duckdb_cli-2.0.1-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:44131cf22c717febcb9bb9f1ae117690f1e2ff6947a3154150ddf2ad40d8b31b", size = 24763757, upload-time = "2026-11-20T13:40:47.941Z" },
+    { url = "https://files.pythonhosted.org/packages/fe/46/7285b62f611b4932dc578fa2ea43134103080bd75f2f53c927767313c804/duckdb_cli-2.0.1-py3-none-win_amd64.whl", hash = "sha256:73cbd17c5eece8003937c6d94f5f86ee51023639c3878c76bc196b63e10407bf", size = 19895426, upload-time = "2026-11-20T13:40:50.613Z" },
+    { url = "https://files.pythonhosted.org/packages/78/5b/12e8c60a23fb276490219e2b05d0d115161bdd9b5f8dc22d1762d383bf62/duckdb_cli-2.0.1-py3-none-win_arm64.whl", hash = "sha256:0f58ac6c8aa1dd4e08457001e57efeb17b423c39fd90d470f30287ab8b919f8a", size = 18515869, upload-time = "2026-11-20T13:40:53.686Z" },
+]
+
+[[package]]
 name = "email-validator"
 version = "2.4.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1184,6 +1197,9 @@ dev = [
     { name = "vulture" },
     { name = "zensical" },
 ]
+optional-tests = [
+    { name = "duckdb-cli" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -1264,6 +1280,7 @@ dev = [
     { name = "vulture", specifier = "==2.16" },
     { name = "zensical", specifier = "==0.1.5" },
 ]
+optional-tests = [{ name = "duckdb-cli", specifier = ">=2.0.1" }]
 
 [[package]]
 name = "fastmcp-slim"
