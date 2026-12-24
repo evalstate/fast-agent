@@ -6,13 +6,11 @@ import asyncio
 import json
 import os
 import socket
-from functools import partial
 from typing import TYPE_CHECKING
 
 import google.auth
 import httpx2
 import pytest
-from anthropic import AsyncAnthropicVertex
 from google.oauth2.credentials import Credentials
 from typer.testing import CliRunner
 
@@ -126,9 +124,9 @@ async def test_claude_vertex_aliases_stream_using_adc(
 
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as client:
         monkeypatch.setattr(
-            llm_anthropic_vertex,
-            "AsyncAnthropicVertex",
-            partial(AsyncAnthropicVertex, http_client=client, max_retries=0),
+            llm_anthropic_vertex.AnthropicVertexLLM,
+            "_anthropic_http_client",
+            lambda self, base_url: client,
         )
         result = await asyncio.to_thread(
             CliRunner().invoke,
