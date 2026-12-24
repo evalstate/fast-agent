@@ -332,6 +332,10 @@ class ACPTerminalRuntime:
         )
 
     @property
+    def permission_handler(self) -> ToolPermissionHandler | None:
+        return self._permission_handler
+
+    @property
     def tool(self) -> Tool:
         """Get the execute tool definition."""
         return self._tool

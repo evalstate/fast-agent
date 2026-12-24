@@ -3384,7 +3384,7 @@ class MCPAggregator(ContextDependent):
                 content=[TextContent(type="text", text=mismatch_error)],
             )
 
-        permission_error = await self._tool_permission_error_result(
+        permission_error = await self.tool_permission_error_result(
             local_tool_name=local_tool_name,
             server_name=display_server_name,
             namespaced_tool_name=namespaced_tool_name,
@@ -3535,7 +3535,7 @@ class MCPAggregator(ContextDependent):
                 server, event="stale_rejection" if rejected else "stale_signal"
             )
 
-    async def _tool_permission_error_result(
+    async def tool_permission_error_result(
         self,
         *,
         local_tool_name: str,
