@@ -883,7 +883,10 @@ async def test_expanduser_works_without_exposing_other_env_vars(tmp_path: Path) 
     expected_home = Path.home().as_posix()
 
     async with _agent(tmp_path) as (agent, _):
-        expanded = await _run(agent, "os.path.expanduser('~/.fast-agent')")
+        path = "path = pathlib.Path('~/.fast-agent')\n"
+        failed = await _run(agent, path + "path.expanduser()")
+        assert failed.is_error and "os.path.expanduser(str(path))" in _text(failed)
+        expanded = await _run(agent, path + "str(pathlib.Path(os.path.expanduser(str(path))))")
         assert not expanded.is_error, _text(expanded)
         assert _value_text(expanded) == f"{expected_home}/.fast-agent"
 
@@ -973,6 +976,10 @@ async def test_generator_file_access_suggests_a_loop(tmp_path: Path, type_check:
         assert failed.is_error
         assert "`for` loop" in _text(failed)
         assert "gather" not in _text(failed)
+
+        gen = "def gen():\n    for p in paths:\n        yield p.read_text()\n"
+        failed = await _run(agent, paths + gen + "any(gen())")
+        assert failed.is_error and "`for` loop" in _text(failed)
 
         fixed = await _run(agent, paths + "for p in paths:\n    if p.read_text():\n        break")
         assert not fixed.is_error, _text(fixed)

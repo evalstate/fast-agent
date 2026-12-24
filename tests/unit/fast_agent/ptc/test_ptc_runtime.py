@@ -316,6 +316,17 @@ await asyncio.gather(*(orders__get_orders(customer_id=i) for i in ["a", "b"]))
         assert "do not repeat" in detail
         assert dispatch.calls == [("orders__get_orders", {"customer_id": "prior"})]
 
+        gen = "def gen():\n    yield orders__get_orders(customer_id='next')\n"
+        failed = await runtime.execute({"code": gen + "await asyncio.gather(*gen())"}, dispatch)
+        assert failed.is_error and "asyncio.gather(*list(gen()))" in _text(failed)
+        assert dispatch.calls == [("orders__get_orders", {"customer_id": "prior"})]
+
+        fixed = await runtime.execute(
+            {"code": gen + "await asyncio.gather(*list(gen()))"}, dispatch
+        )
+        assert not fixed.is_error, _text(fixed)
+        assert dispatch.calls[-1] == ("orders__get_orders", {"customer_id": "next"})
+
         result = await runtime.execute(
             {
                 "code": """
@@ -329,7 +340,7 @@ rs = await asyncio.gather(*[settle(delete_everything() if i == "bad"
         )
         assert not result.is_error, _text(result)
         assert _text(result).endswith('Result:\n["dict", "RuntimeError", "dict"]')
-        assert len(dispatch.calls) == 4
+        assert len(dispatch.calls) == 5
         assert ("delete_everything", {}) in dispatch.calls
         for customer in ("a", "b"):
             assert ("orders__get_orders", {"customer_id": customer}) in dispatch.calls
@@ -1230,6 +1241,7 @@ async def test_closed_object_arguments_show_their_keys_and_reject_unknown_ones(r
     assert "labels: dict[str, Any] = ..." in description
     for rejected in (unknown, nested, missing):
         assert rejected.is_error and "NOT executed" in _text(rejected)
+        assert "inline in the call" not in _text(rejected)
     assert "Hint: `created` of `find` takes {gte?: str, lte?: str}." in _text(unknown)
     assert "Hint: `filters[].window` of `find` takes {gte?: str, lte?: str}." in _text(nested)
     assert not valid.is_error, _text(valid)
@@ -1249,18 +1261,17 @@ async def test_closed_object_arguments_show_their_keys_and_reject_unknown_ones(r
 async def test_typed_arguments_built_outside_the_call_get_a_hint(runtime) -> None:
     runtime.model_tools([*TOOLS, Tool(name="find", input_schema=_OBJECT_ARGUMENTS)])
     dispatch = RecordingDispatcher()
-    code = "created = {'gte': '2026'}\nawait find(created=created)"
+    setup = "created = {'gte': '2026'}\n"
 
-    result = await runtime.execute({"code": code}, dispatch)
-    annotated = await runtime.execute(
-        {"code": "from typing import Any\n" + re.sub(r"^(\w+) =", r"\1: Any =", code)}, dispatch
+    result = await runtime.execute({"code": setup + "await find(created=created)"}, dispatch)
+    fixed = await runtime.execute(
+        {"code": setup + "await find(created={'gte': created['gte']})"}, dispatch
     )
 
     assert result.is_error and "NOT executed" in _text(result)
-    assert "Hint: write Literal and dict arguments inline in the call" in _text(result)
-    # The hint's way out: a variable annotated `Any` is accepted.
-    assert not annotated.is_error, _text(annotated)
-    assert len(dispatch.calls) == 1
+    assert "explicit dict keys" in _text(result)
+    assert not fixed.is_error, _text(fixed)
+    assert dispatch.calls == [("find", {"created": {"gte": "2026"}})]
 
 
 @pytest.mark.asyncio
@@ -2041,6 +2052,15 @@ async def test_syntax_errors_are_explained_with_a_nested_quote_hint(type_check) 
 
 
 @pytest.mark.asyncio
+async def test_deep_expression_hint_does_not_invent_a_file_tool(runtime) -> None:
+    code = " + ".join(["1"] * 500)
+    result = await runtime.execute({"code": code}, RecordingDispatcher())
+
+    assert result.is_error and "smaller steps" in _text(result)
+    assert "write_text_file" not in _text(result)
+
+
+@pytest.mark.asyncio
 async def test_syntax_errors_explain_backtick_string_delimiters() -> None:
     runtime = ProgrammaticToolRuntime(ProgrammaticToolCallingSettings(enabled=True))
     runtime.model_tools(TOOLS)
@@ -2544,6 +2564,12 @@ async def test_sandbox_error_hints_match_available_tools(
         assert "Remove the `subprocess` import" in guidance
         assert ("await shell(command=...)" in guidance) == with_shell
         assert "open()" not in guidance
+
+        for code in ("os.system('true')", "from os import system"):
+            guidance = await hint_for(code)
+            assert ("await shell(command=...)" in guidance) == with_shell
+            assert "open()" not in guidance
+        assert "pathlib.Path" in await hint_for("import shutil")
         assert not dispatcher.calls
 
         for code, hint in [
@@ -2568,6 +2594,30 @@ async def test_sandbox_error_hints_match_available_tools(
             guidance = await hint_for(code)
             assert hint in guidance, (code, guidance)
             assert "shell(" not in guidance
+    finally:
+        await rt.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("type_check", [True, False])
+async def test_hint_respects_write_only_access_and_direct_shell(type_check: bool) -> None:
+    from fast_agent.tools.shell_tool_definitions import build_ptc_shell_tool
+
+    shell = programmatic_shell_tool(build_ptc_shell_tool(shell_name="bash"))
+    rt = ProgrammaticToolRuntime(
+        ProgrammaticToolCallingSettings(type_check=type_check, direct_tools=[shell.name])
+    )
+    try:
+        rt.model_tools([], file_write=True)
+        result = await rt.execute({"code": "import glob"}, RecordingDispatcher())
+        assert result.is_error and "write-only" in _text(result)
+        assert "Path.glob" not in _text(result)
+
+        rt.model_tools([shell])
+        for code in ("import subprocess", "os.system('true')"):
+            result = await rt.execute({"code": code}, RecordingDispatcher())
+            assert result.is_error and f"`{shell.name}` tool" in _text(result)
+            assert f"await {shell.name}(" not in _text(result)
     finally:
         await rt.close()
 

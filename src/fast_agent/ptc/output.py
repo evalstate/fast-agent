@@ -22,9 +22,8 @@ class SandboxHelper:
     prelude: str
 
 
-# Keep plain Python: Monty does not support decorators, classes, generators, open(..., errors=...),
-# or Path.read_text(errors=...). Fall back to binary decode on ValueError (Monty raises
-# UnicodeDecodeError, a ValueError).
+# On a text decode failure (UnicodeDecodeError is a ValueError), retry in binary mode
+# so we can replace invalid bytes without requiring errors= support from open().
 SLICE_FILE_HELPER = SandboxHelper(
     names=frozenset({"slice_file"}),
     stubs="""\
@@ -56,8 +55,8 @@ def slice_file(path: str | pathlib.Path, start: int = 1, end: int | None = None)
 )
 
 SLICE_FILE_NOTE = (
-    " Use `print(slice_file(path, start=1, end=None))` (pre-defined, no `await`) to inspect "
-    "1-based inclusive numbered line ranges with a header instead of writing your own reader."
+    " `print(slice_file(path, start=1, end=None))` (predefined, no `await`) shows numbered lines "
+    "(1-based, inclusive) with a header."
 )
 
 SHOW_HELPER = SandboxHelper(
@@ -70,15 +69,15 @@ import re
 from typing import Any
 
 
-def _grep(text: str, pattern: str, context: int = 0, limit: int = 50) -> str:
-    lines = text.splitlines()
-    matches = [i for i, line in enumerate(lines) if re.search(pattern, line, re.IGNORECASE)]
-    selected = set()
-    for i in matches[:max(0, limit)]:
-        for j in range(max(0, i - max(0, context)), min(len(lines), i + max(0, context) + 1)):
-            selected.add(j)
-    result = [str(i + 1) + ": " + lines[i] for i in sorted(selected)]
-    remaining = len(matches) - max(0, limit)
+def _grep(text: str, pattern: str) -> str:
+    result = []
+    remaining = 0
+    for number, line in enumerate(text.splitlines(), 1):
+        if re.search(pattern, line, re.IGNORECASE):
+            if len(result) < 50:
+                result.append(str(number) + ": " + line)
+            else:
+                remaining += 1
     if remaining > 0:
         result.append("[" + str(remaining) + " more matches]")
     return "\\n".join(result)
@@ -132,38 +131,30 @@ def show(r: dict[str, Any] | list[Any] | tuple[Any, ...], n: int = 40, pattern: 
 """,
 )
 
-_RESULT_SHAPE = (
-    "returns a dict of stdout, stderr, exit_code, status ('completed', 'failed', 'running', "
-    "...), process_id and truncated (True if output was dropped; up to a million characters "
-    "per stream)"
-)
+# The prompt gives the overall print cap; the shell stub lists the result fields.
 _PRINT_NOTE = (
-    "- Shell: `r = {call}` " + _RESULT_SHAPE + ". Print only what you need, not `r` (a dict "
-    "prints as one escaped line): `r['exit_code']`, the end of build and test logs "
-    "(`r['stdout'][-3000:]`), or lines you pick out. `print(show(r))` displays exit_code, status "
-    "and both streams (full up to `2*n` lines, default `n=40`). Pass `pattern='error|fail'` to "
-    "`show` for numbered matches, or a list/`{{label: r}}` dict for a batch. You see at most about "
-    "{limit} of printed output; a longer print loses its middle.{running}{stored}{retained}\n"
+    "Print only what you need, not `r` (one escaped line): "
+    "`print(r['stderr'][-3000:], r['stdout'][-3000:])` or `print(show(r))`"
 )
-_PRINT_RUNNING = " If still 'running', `r = {wait}` gets the next output; recheck `r['status']`."
-_HELPERS_NOTE = (
-    "- Shell: `r = {call}` " + _RESULT_SHAPE + ". Print `show(r)`, not `r` (a dict prints as "
-    "one escaped line): it gives exit_code and status, then stderr and stdout, each in full up "
-    "to `2*n` lines (default `n=40`, otherwise first `n//4` and last `n` lines around an "
-    "omitted-lines marker); pass `n=200` for more lines, `pattern='error|fail'` for numbered "
-    "matches, or a list/`{{label: r}}` dict for a batch. You see at most about {limit} of printed "
-    "output; a longer print loses its middle.{running}{stored}{retained}\n"
+_HELPERS_NOTE = "Print `show(r)`, not `r` (one escaped line)"
+_SHOW_NOTE = (
+    " for exit_code, status ('completed', 'failed', 'running', ...), then stderr and stdout "
+    "(full up to `2*n` lines each, default `n=40`)."
 )
-_HELPERS_RUNNING = " If still 'running', `print(show({wait}))` shows new output; recheck status."
-_STORE_NOTE = ' To use `r` in a later run, `await store("r", r)`.'
-_RETAINED_NOTE = " `{read}` searches kept output, if any."
+_HELPERS_LIMITS = (
+    " Longer streams show the first `n//4` and last `n` lines with omissions marked. "
+    "Try `n=200` for more."
+)
+_SHOW_OPTIONS = (
+    " Pass `pattern='error|fail'` for numbered matches or a list/`{label: r}` for batches. "
+    "`r['truncated']` flags lost output (limit: 1M characters per stream)."
+)
 
 
 def shell_output_note(
     guidance: PtcOutputGuidance,
     *,
     call: str,
-    result_byte_limit: int,
     wait: str | None,
     read: str | None,
 ) -> str:
@@ -171,12 +162,14 @@ def shell_output_note(
     if guidance == "off":
         return ""
     helpers = guidance == "helpers"
-    running = (_HELPERS_RUNNING if helpers else _PRINT_RUNNING).format(wait=wait) if wait else ""
-    retained = _RETAINED_NOTE.format(read=read) if read else ""
-    return (_HELPERS_NOTE if helpers else _PRINT_NOTE).format(
-        call=call,
-        limit=f"{max(1, round(result_byte_limit / 1000))} KB",
-        running=running,
-        stored=_STORE_NOTE,
-        retained=retained,
-    )
+    note = f"- Shell: `r = {call}`. " + (_HELPERS_NOTE if helpers else _PRINT_NOTE) + _SHOW_NOTE
+    if helpers:
+        note += _HELPERS_LIMITS
+    note += _SHOW_OPTIONS
+    if wait:
+        example = f"print(show({wait}))" if helpers else f"r = {wait}"
+        note += f" If 'running', `{example}` for new output; recheck status."
+    note += ' Save for later: `await store("r", r)`.'
+    if read:
+        note += f" `{read}` searches kept output, if any."
+    return note + "\n"

@@ -30,16 +30,9 @@ PTC_BATCHING_INSTRUCTION = PTC_BATCHING_INSTRUCTION_TEMPLATE.format(tool=PTC_TOO
 
 # Helpers defined in every sandbox session before model code runs. Common data/async
 # modules are pre-imported because models routinely use them without importing in fresh runs.
-BASE_PRELUDE = """\
-import asyncio
-import collections
-import datetime
-import itertools
-import json
-import math
-import os
-import pathlib
-import re
+_PREIMPORTS = "asyncio, collections, datetime, itertools, json, math, os, pathlib, re"
+BASE_PRELUDE = f"""\
+import {_PREIMPORTS}
 
 
 async def settle(awaitable):
@@ -53,22 +46,21 @@ async def settle(awaitable):
 # says what the sandbox is, how to call functions and what comes back. Keep every claim here
 # checked against Monty: models act on it literally.
 _INSTRUCTIONS = """\
-Run a Python script in a sandbox: a restricted Python 3.15 interpreter (Monty), separate from \
+Run Python in a sandbox: a restricted Python 3.15 interpreter (Monty), separate from \
 the machine's Python. Use `print()` or the final expression for text output \
-(capped at about {output_limit}; longer output loses its middle): compute counts, sorts, \
-filters, and compact per-item summaries in code rather than printing raw dumps.{final_call_note}
+(capped at about {output_limit}; longer output loses its middle): filter and summarize \
+before printing.{final_call_note}
 {input_note}\
-- Sandbox imports: {modules}. Partial APIs; no external packages. \
-`os.environ` and `os.getenv()` see only allowlisted variables. Unsupported: \
-subclassing built-ins (except `object`), `async with`, `async for`, `except*`.
-- Python string syntax only: use `'...'`, `"..."`, or `'''...'''`/`\"\"\"...\"\"\"`, never \
-backticks (`` `...` ``); avoid nesting the same triple-quote delimiter inside a string \
-(write multi-line scripts to a file instead of embedding heredocs).
+- Sandbox imports: {modules}. Partial APIs (no `pydantic.BaseModel`); no external packages. \
+`os.environ` and `os.getenv()` see only allowlisted variables{home}. Unsupported: \
+subclassing built-ins (except `object` and `type`), `async with`, `async for`, `except*`.
+- Use Python quotes, not backticks. Avoid nesting identical triple quotes; write multi-line \
+scripts to a file instead of embedding heredocs.
 {shell_python_note}\
 {functions_note}\
 {search_note}\
 - Independent calls can run concurrently: `a, b = await asyncio.gather(f(x=1), g(y=2))` \
-(asyncio, collections, datetime, itertools, json, math, os, pathlib and re are pre-imported). `settle(aw)` returns an exception instead of raising, so \
+(pre-imported: {preimports}). `settle(aw)` returns an exception instead of raising, so \
 `await asyncio.gather(*[settle(f(x=x)) for x in xs])` collects every result \
 (`return_exceptions=` is unsupported).
 {shell_batch_note}\
@@ -92,9 +84,9 @@ Available functions:
 {stubs}```
 """
 _SEARCH_NOTE = (
-    "- Additional functions are searchable on demand: "
-    '`print(await search_tools(query="operation object"))` to inspect signatures, then call '
-    "them in the next run. If you know the signature, call it in code without searching.\n"
+    "- More functions are searchable on demand: "
+    '`print(await search_tools(query="operation object"))` for signatures to use next run. '
+    "Call known functions without searching.\n"
 )
 SEARCH_EXAMPLE_CALL = 'await search_tools(query="...")'
 _FREEFORM_INPUT_NOTE = (
@@ -106,8 +98,8 @@ _FREEFORM_INPUT_NOTE = (
 _FUNCTIONS_NOTE = (
     "- The functions below are defined in the sandbox{only_code}. Call them as "
     '`r = await name(arg="value")` (no import). After `*`, use keyword arguments only. '
-    "In signatures `= ...` means optional; in examples replace `...` with a value. "
-    "Pass `None` only where the type allows it. Where other instructions "
+    "Omit optional arguments (`= ...`) unless needed. Pass `None` only if allowed. "
+    "Replace `...` in examples with a value. Where other instructions "
     "{mapping}\n"
 )
 _TOOL_MAPPING = (
@@ -183,7 +175,6 @@ def _shell_output_note(
     catalog: PtcCatalog,
     *,
     output_guidance: PtcOutputGuidance,
-    result_byte_limit: int,
 ) -> str:
     shell = catalog.shell_function
     if output_guidance == "off" or shell is None:
@@ -203,7 +194,6 @@ def _shell_output_note(
     return shell_output_note(
         output_guidance,
         call=shell.example_call(),
-        result_byte_limit=result_byte_limit,
         wait=wait,
         read=read,
     )
@@ -294,6 +284,8 @@ def render_instructions(
     editor = catalog.builtin_function_name(EDIT_FILE_TOOL_NAME) if canonical else None
     return _INSTRUCTIONS.format(
         modules=", ".join(sorted(SANDBOX_MODULES | {"os.path"})),
+        preimports=_PREIMPORTS,
+        home=" and `HOME`" if file_read else "",
         final_call_note=(
             " Assign the final call's result to a variable to suppress its output."
             if canonical
@@ -312,14 +304,12 @@ def render_instructions(
         shell_exit_note=_SHELL_EXIT_NOTE if shell else "",
         functions_note=_functions_note(catalog),
         search_note=_SEARCH_NOTE if catalog.search_active else "",
-        create_note=_CREATE_NOTE.format(editor=editor) if editor in upfront_names else "",
+        create_note=_CREATE_NOTE.format(editor=editor)
+        if file_write and editor in upfront_names
+        else "",
         io_note=_io_note(catalog, file_read=file_read, file_write=file_write),
         shell_python_note=_shell_python_note(catalog, direct_shell_tool=direct_shell_tool),
-        shell_output_note=_shell_output_note(
-            catalog,
-            output_guidance=output_guidance,
-            result_byte_limit=result_byte_limit,
-        ),
+        shell_output_note=_shell_output_note(catalog, output_guidance=output_guidance),
         shell_batch_note=_SHELL_BATCH_NOTE.format(function=shell.python_name) if shell else "",
         shared_note=_SHARED_NOTE.format(functions=shared) if shared else "",
         input_note=_FREEFORM_INPUT_NOTE if freeform else "",

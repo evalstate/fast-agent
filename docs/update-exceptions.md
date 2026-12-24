@@ -415,8 +415,9 @@ across file-access modes in `test_ptc_files.py`.
 - **Generator suspension (`src/fast_agent/ptc/runtime.py`)**
   - Monty 1.8.0b4 supports lazy generators and native `next()`, but
     [starred unpacking cannot suspend for host calls](https://github.com/pydantic/monty/blob/87776badcbdee75d8c053d4f51461750a510a8c2/docs/limitations/generators.md#L17-L25).
-    Suggest a list comprehension for independent `gather` calls or a loop for
-    OS operations in synchronous consumers like `any`. Never replay: earlier
+    Both generator expressions and `yield` functions can hit this error. Suggest
+    `gather(*[...])` or `gather(*list(gen()))` for independent calls and a loop
+    for OS operations in synchronous consumers like `any`. Never replay: earlier
     calls may have completed. `next(list)` is intentionally rejected as in CPython.
   - Check on upgrade: when upstream's `test_llm_gather_fan_out` passes,
     retire the tool hint and require successful dispatch in both checker modes
@@ -437,9 +438,9 @@ across file-access modes in `test_ptc_files.py`.
   - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`.
 
 - **Read-only `HOME` passthrough for `os.path.expanduser("~")` (`src/fast_agent/ptc/files.py`)**
-  - `SandboxFilesystem.__call__` allows `os.getenv("HOME")` (only `"HOME"`,
-    returning `Path.home().as_posix()` when `read=True`). Other environment
-    access remains subject to the configured allowlist.
+  - With `read=True`, `SandboxFilesystem` sets `HOME` to `Path.home().as_posix()`
+    for both `os.getenv()` and `os.environ`, overriding any supplied value.
+    Other environment access remains subject to the configured allowlist.
   - Why: `pydantic-monty 1.8.0b4` implements `os.path.expanduser("~")` via
     `os.getenv("HOME")` and lacks `Path.home()`.
   - Check on upgrade: if Monty adds a dedicated home-dir OS callback or
@@ -468,16 +469,23 @@ across file-access modes in `test_ptc_files.py`.
     nested objects against invalid literal arguments. Remove the unpacking
     exception when upstream reliably distinguishes them. The checker is
     not a substitute for validating inputs at the tool boundary.
-  - Tests: `tests/unit/fast_agent/ptc/test_ptc_runtime.py`.
+  - For explicitly typed `additionalProperties`, the canonical checker stub
+    narrows `**kwargs` only for scalar types without aliases or patterns.
+    Monty treats raw aliases as extras and can reject valid computed records
+    or `list[int]` values for `list[float]`. The model can still see the shape.
+    Recheck these examples before narrowing more types.
+  - Tests: `tests/unit/fast_agent/ptc/test_ptc_runtime.py`,
+    `tests/unit/fast_agent/ptc/test_ptc_argument_contract.py`.
 
 - **Targeted Monty gap hints (`src/fast_agent/ptc/runtime.py`)**
-  - `_sandbox_gap_hint()` and `_syntax_error_result()` match `pydantic-monty 1.8.0b4`
-    diagnostics for:
-    - `Path.home()`, `open(..., "x")` exclusive creation mode, unknown
+  - `_direct_io_hint()`, `_sandbox_gap_hint()` and `_syntax_error_result()`
+    match `pydantic-monty 1.8.0b4` diagnostics for:
+    - `Path.home()`, `Path.expanduser()`, `open(..., "x")` exclusive creation, unknown
       encodings and `Source is too deeply nested`;
-    - `subprocess` and unavailable stdlib modules such as `struct`;
+    - `subprocess`, `os.system()` and unavailable modules such as `shutil` and `struct`;
     - `async with`, `async for`, `except*`, `asyncio.Semaphore`,
-      unsupported subclassing and `gather(..., return_exceptions=True)`.
+      subclassing built-ins other than `object` and `type`, and
+      `gather(..., return_exceptions=True)`.
       The latter is now an `unknown-argument` error before execution in
       checked mode, but a runtime error with checking off.
   - Check on upgrade: re-run the real-Monty hint tests and remove or narrow
