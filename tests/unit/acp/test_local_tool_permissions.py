@@ -1,7 +1,9 @@
 """Built-in local tools must ask the ACP permission handler before they run (#1213)."""
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from mcp_types import CallToolResult, TextContent
@@ -12,6 +14,7 @@ from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.mcp_agent import McpAgent
 from fast_agent.context import Context
 from fast_agent.mcp.tool_permission_handler import ToolPermissionResult
+from fast_agent.tools.composite_filesystem_runtime import CompositeFilesystemRuntime
 from fast_agent.tools.local_filesystem_runtime import LocalFilesystemRuntime
 
 
@@ -28,19 +31,6 @@ class DenyAll:
     ) -> ToolPermissionResult:
         self.requests.append(tool_name)
         return ToolPermissionResult(allowed=False)
-
-
-class NoClientCalls:
-    """ACP connection that fails the test if a denied tool reaches the client."""
-
-    async def send_request(self, method: str, params: dict | None = None) -> dict:
-        raise AssertionError(f"denied tool reached the client: {method}")
-
-    async def read_text_file(self, **kwargs: Any) -> None:
-        raise AssertionError("denied read reached the client")
-
-    async def write_text_file(self, **kwargs: Any) -> None:
-        raise AssertionError("denied write reached the client")
 
 
 def _agent(tmp_path: Path) -> tuple[McpAgent, DenyAll]:
@@ -74,13 +64,6 @@ def _arguments(tmp_path: Path) -> dict[str, Any]:
     }
 
 
-def _local_tool_names(agent: McpAgent) -> list[str]:
-    shell = agent.shell_runtime
-    filesystem = agent._shell.filesystem_runtime
-    assert shell is not None and filesystem is not None
-    return [tool.name for tool in [*shell.tools, *filesystem.tools]]
-
-
 async def _assert_each_call_denied(
     agent: McpAgent, handler: DenyAll, tmp_path: Path, names: list[str]
 ) -> None:
@@ -100,33 +83,92 @@ async def _assert_each_call_denied(
 @pytest.mark.asyncio
 async def test_denied_shell_and_filesystem_tools_do_not_run(tmp_path: Path) -> None:
     agent, handler = _agent(tmp_path)
-    names = _local_tool_names(agent)
+    names = [tool.name for tool in (await agent.list_tools()).tools]
     assert agent.shell_runtime is not None and agent.shell_runtime.tools
+    assert {tool.name for tool in agent.shell_runtime.tools} <= set(names)
     assert {"write_text_file", "apply_patch", "edit_file"} <= set(names)
 
     await _assert_each_call_denied(agent, handler, tmp_path, names)
 
 
 @pytest.mark.asyncio
-async def test_acp_client_runtimes_ask_exactly_once(tmp_path: Path) -> None:
+@pytest.mark.parametrize("client_checks_permission", [True, False])
+async def test_acp_client_runtimes_ask_exactly_once(
+    tmp_path: Path, client_checks_permission: bool
+) -> None:
     agent, handler = _agent(tmp_path)
-    connection: Any = NoClientCalls()
+    connection = AsyncMock()
+    client_handler = handler if client_checks_permission else None
     agent.set_filesystem_runtime(
-        ACPFilesystemRuntime(connection, "session", "test", permission_handler=handler)
+        ACPFilesystemRuntime(connection, "session", "test", permission_handler=client_handler)
     )
     agent.set_external_runtime(
-        ACPTerminalRuntime(connection, "session", "test", permission_handler=handler)
+        ACPTerminalRuntime(connection, "session", "test", permission_handler=client_handler)
     )
-    names = _local_tool_names(agent)
+    names = [tool.name for tool in (await agent.list_tools()).tools]
+
+    assert {"execute", "read_text_file", "write_text_file", "edit_file"} <= set(names)
 
     # ACP runtimes report their own denial text, so check the prompt count here.
     for name in names:
         handler.requests.clear()
         result = await agent.call_tool(name, _arguments(tmp_path), f"use-{name}")
 
-        assert len(handler.requests) == 1, name
+        assert handler.requests == [name]
         assert result.is_error
+    assert not connection.mock_calls
     assert not (tmp_path / "executed").exists()
+
+
+@pytest.mark.asyncio
+async def test_nested_acp_filesystem_asks_once_on_allow(tmp_path: Path) -> None:
+    agent, _ = _agent(tmp_path)
+    handler = AsyncMock()
+    handler.check_permission.return_value = ToolPermissionResult.allow()
+    agent.aggregator.set_permission_handler(handler)
+    connection = AsyncMock()
+    connection.read_text_file.return_value = SimpleNamespace(content="client")
+    client = ACPFilesystemRuntime(connection, "session", "test", permission_handler=handler)
+    local = agent._shell.filesystem_runtime
+    assert local is not None
+    agent.set_filesystem_runtime(
+        CompositeFilesystemRuntime(CompositeFilesystemRuntime(client, local), local)
+    )
+
+    result = await agent.call_tool("read_text_file", {"path": "seed"}, "read")
+
+    assert not result.is_error
+    connection.read_text_file.assert_awaited_once()
+    handler.check_permission.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_approved_write_stays_on_selected_filesystem(tmp_path: Path) -> None:
+    agent, _ = _agent(tmp_path)
+    fallback = agent._shell.filesystem_runtime
+    assert fallback is not None
+    primary = LocalFilesystemRuntime(agent.logger, tmp_path / "other", enable_write=False)
+    agent.set_filesystem_runtime(CompositeFilesystemRuntime(primary, fallback))
+
+    def approve(**kwargs: Any) -> ToolPermissionResult:
+        primary.set_enabled_tools(enable_read=True, enable_write=True, enable_apply_patch=False)
+        return ToolPermissionResult.allow()
+
+    handler = AsyncMock()
+    handler.check_permission.side_effect = approve
+    agent.aggregator.set_permission_handler(handler)
+
+    arguments = {"path": "seed", "content": "approved"}
+    result = await agent.call_tool("write_text_file", arguments, "write")
+
+    assert not result.is_error
+    assert (tmp_path / "seed").read_text() == "approved"
+    handler.check_permission.assert_awaited_once_with(
+        tool_name="write_text_file",
+        server_name="local_filesystem",
+        arguments=arguments,
+        tool_use_id="write",
+    )
 
 
 @pytest.mark.asyncio

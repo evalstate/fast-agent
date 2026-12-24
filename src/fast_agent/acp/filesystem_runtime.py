@@ -134,6 +134,10 @@ class ACPFilesystemRuntime:
         )
 
     @property
+    def permission_handler(self) -> ToolPermissionHandler | None:
+        return self._permission_handler
+
+    @property
     def tools(self) -> list[Tool]:
         """Get all enabled filesystem tools."""
         return [spec.tool() for spec in enabled_tool_specs(self._tool_specs)]

@@ -123,7 +123,10 @@ from fast_agent.skills import SKILLS_DEFAULT, SkillManifest
 from fast_agent.skills.mcp_prompt import with_mcp_skills_notice
 from fast_agent.skills.registry import SkillRegistry
 from fast_agent.tools.codex_web_search import CodexWebSearchAdapter
-from fast_agent.tools.composite_filesystem_runtime import CompositeFilesystemRuntime
+from fast_agent.tools.composite_filesystem_runtime import (
+    CompositeFilesystemRuntime,
+    unsupported_filesystem_tool_result,
+)
 from fast_agent.tools.elicitation import (
     get_elicitation_tool,
     run_elicitation_form,
@@ -147,7 +150,7 @@ from fast_agent.tools.invocation_context import model_output_budget
 from fast_agent.tools.mcp_skills_tool import McpSkillsToolRuntime
 from fast_agent.tools.skill_reader import READ_SKILL_TOOL_NAME, SkillReader
 from fast_agent.tools.tasks_tool import TasksToolRuntime
-from fast_agent.tools.tool_sources import ACP_FILESYSTEM_TOOL_SOURCE
+from fast_agent.tools.tool_sources import ACP_FILESYSTEM_TOOL_SOURCE, ACP_TERMINAL_TOOL_SOURCE
 from fast_agent.tools.tool_surface import SurfaceTool, ToolContextCounts, ToolSurface
 from fast_agent.types import (
     PromptMessageExtended,
@@ -1346,8 +1349,12 @@ class McpAgent(ABC, ToolAgent):
         arguments: dict[str, Any] | None,
         tool_use_id: str | None,
         request_params: RequestParams | None,
+        *,
+        runtime: ExternalRuntime | FilesystemRuntime | None = None,
     ) -> CallToolResult | None:
-        """Gate a built-in tool with the permission handler that MCP tools use."""
+        """Gate a built-in tool unless its runtime already checks this handler."""
+        if getattr(runtime, "permission_handler", None) is self._aggregator.permission_handler:
+            return None
         return await self._aggregator.tool_permission_error_result(
             local_tool_name=name,
             server_name=source,
@@ -1366,8 +1373,19 @@ class McpAgent(ABC, ToolAgent):
         request_params: RequestParams | None = None,
         builtin_only: bool = False,
     ) -> CallToolResult | None:
-        if self._external_runtime is not None and name == self._external_runtime.tool.name:
-            return await self._external_runtime.execute(arguments or {}, tool_use_id)
+        external_runtime = self._external_runtime
+        if external_runtime is not None and name == external_runtime.tool.name:
+            denial = await self._local_permission_denial(
+                name,
+                ACP_TERMINAL_TOOL_SOURCE,
+                arguments,
+                tool_use_id,
+                request_params,
+                runtime=external_runtime,
+            )
+            if denial is not None:
+                return denial
+            return await external_runtime.execute(arguments or {}, tool_use_id)
 
         filesystem_runtime = self._shell.filesystem_runtime
         if filesystem_runtime and self._shell.is_filesystem_runtime_tool(name):
@@ -1376,14 +1394,19 @@ class McpAgent(ABC, ToolAgent):
                 if isinstance(filesystem_runtime, CompositeFilesystemRuntime)
                 else filesystem_runtime
             )
-            # ACP client filesystem tools ask for permission themselves.
-            if target and target.metadata().get("type") != ACP_FILESYSTEM_TOOL_SOURCE:
-                denial = await self._local_permission_denial(
-                    name, "local_filesystem", arguments, tool_use_id, request_params
-                )
-                if denial is not None:
-                    return denial
-            return await filesystem_runtime.call_tool(
+            if target is None:
+                return unsupported_filesystem_tool_result(name)
+            source = (
+                ACP_FILESYSTEM_TOOL_SOURCE
+                if target.metadata().get("type") == ACP_FILESYSTEM_TOOL_SOURCE
+                else "local_filesystem"
+            )
+            denial = await self._local_permission_denial(
+                name, source, arguments, tool_use_id, request_params, runtime=target
+            )
+            if denial is not None:
+                return denial
+            return await target.call_tool(
                 name,
                 arguments,
                 tool_use_id,
@@ -1410,13 +1433,14 @@ class McpAgent(ABC, ToolAgent):
                 defer_display_to_tool_result=self._defer_shell_display_to_tool_result,
             )
 
-        if self._image_gen_runtime and self._image_gen_runtime.owns_tool(name):
+        image_gen_runtime = self._image_gen_runtime
+        if image_gen_runtime and image_gen_runtime.owns_tool(name):
             denial = await self._local_permission_denial(
                 name, "local_image_gen", arguments, tool_use_id, request_params
             )
             if denial is not None:
                 return denial
-            return await self._image_gen_runtime.call_tool(
+            return await image_gen_runtime.call_tool(
                 name,
                 arguments,
                 tool_use_id=tool_use_id,
