@@ -4,7 +4,7 @@
 
 **Starting point:** fast-agent `0.11.5` at `d0c012cfb` (the later shell-test-only commit does not change PTC). Local trial outputs are in `.artifacts/monty-1.8.0b4/` and `.artifacts/ptc-file-panel-{01,02}/`, not required to build or test the project. Archive the inputs, aggregate results and review findings separately; never check in histories or provider credentials.
 
-**Blocked at M4c:** keep shipping 1.7.0. A starred generator that builds external calls fails on 1.8.0b4, even with the `next` shim. Earlier calls can already have completed. Do not merge the beta pin or replay the script. See the [reproducer and restart gate](#m4c-blocker).
+**Progress:** M4c resumed with explicit acceptance of Monty's [starred generator limitation](#m4c-decision). Synchronous consumers of OS calls have the same limitation. Retain the compact inventory (skip optional M5); proceed to M6. No release approval implied.
 
 ## Decision: preserve short scripts by handling diagnostics correctly
 
@@ -176,9 +176,9 @@ Astra and Claude Code reviewed the diff. The 29 focused tests passed on both pin
 - `66872aa9d`: removed `_STUB_GAP` from retry eligibility and I/O hints. Checked `map`, `os.walk` and `os.scandir` together in a populated directory without reaching the retry classifier. The 16-case permission matrix passed across both checker modes.
 - Both diffs independently passed 1,918 PTC and contract-panel tests and both reviews. These removals depend on the beta; neither belongs on 1.7 alone.
 
-### M4c blocker
+### M4c decision
 
-**Do not adopt 1.8.0b4.** The M4c attempt was reverted, including its tests and docs. This isolates the issue but does not fix the integration branch. A bare Monty probe on CPython 3.15.1 needs neither fast-agent nor a real tool:
+The initial M4c attempt was reverted to isolate a regression that persists even with the `next` wrapper. A bare Monty probe on CPython 3.15.1 needs neither fast-agent nor a real tool:
 
 ```python
 import asyncio
@@ -206,4 +206,19 @@ asyncio.run(main())
 
 With fast-agent, both checker modes, with and without the `next` wrapper, showed the same beta failure. A generator of three `settle(...)` calls also went from three dispatches to zero. Native `next` on pure generators passed lazy consumption, default and exhaustion checks; `next(list)` correctly fails without the shim.
 
-Astra and Claude Code both recommend waiting for an upstream fix. Do not automatically rewrite generators, replay after failure, or substitute a passing list comprehension for the release test. Require the direct, prior-call and settled cases with exactly two, three and three dispatches respectively, correct results and no duplicates in both checker modes. Then revisit M4c and rerun the adoption gate. M5 and M6 have not run. The 1.7 integration rollback point is `7dbb500ff`; the release branch was not changed.
+Both reviewers initially recommended waiting. Upstream [explicitly marked the same example as an expected failure](https://github.com/pydantic/monty/commit/92b3277b5755f9643e0212f6b988978b1657ab32). The user accepted this limitation. Remove the `next` wrapper, do not rewrite scripts or replay failures, and suggest a list comprehension on the generator suspension error. Test completed-call reporting and a separate corrected submission with both checker modes. Revisit when upstream's `test_llm_gather_fan_out` passes.
+
+#### Static gather backtest
+
+Two independent local AST scans used the M0 indexes. The unit is a parsed outer script containing a direct `asyncio.gather` call with the indicated starred argument, counted once per shape. List literals are separate from list comprehensions. Earlier scripts are not replayed.
+
+| Cohort | Matched / parsed | `*(… for …)` | `*[… for …]` | Literal `*[…]` |
+|---|---:|---:|---:|---:|
+| Work | 32,054 / 31,932 | 55 | 11,790 | 0 |
+| Benchmark | 86,400 / 85,365 | 1 | 1,748 | 42 |
+
+All 55 work cases had no recorded outer error, spanned four session directories, and matched a tool name in that script’s dispatch metadata (52 directly, three via `settle`). 26 had an earlier-line `await`, not proof of a prior side effect. The single benchmark generator case called a local async helper and was already error-flagged; it is not a confirmed tool-call regression. Matching a name is not proof of which expression dispatched. Aliases, indirect construction and unparsable scripts limit coverage. The work history changed since M0: 280 of the original 32,334 indexed calls were unavailable for this scan.
+
+A separate file-operation name screen found 33 work scripts and six benchmark scripts with potential OS calls inside generators. This includes consumers that may work and name collisions; these are not counted as failures. Real `join` / `any` probes with `Path.read_text` / `Path.exists` worked on 1.7 but hit the same suspension limit on the beta. Recommend a loop on that specific OS error, preserving early exit rather than encouraging eager reads.
+
+M4c passed 1,923 PTC and contract-panel tests after both reviews. The list example already appears in the instructions. No new prompt guidance or inference run: the M3 and M4 minimal, Bash and PowerShell descriptions were byte-identical. The 1.7 integration rollback point is `7dbb500ff`.

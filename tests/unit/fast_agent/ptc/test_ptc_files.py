@@ -929,22 +929,53 @@ async def test_shell_environment_is_allowlisted_and_refreshed_per_run(
 
 
 @pytest.mark.asyncio
-async def test_next_accepts_eager_generator_expressions(tmp_path: Path) -> None:
-    async with _agent(tmp_path) as (agent, _):
+@pytest.mark.parametrize("type_check", [True, False])
+async def test_next_consumes_generators_lazily(tmp_path: Path, type_check: bool) -> None:
+    async with _agent(tmp_path, type_check=type_check) as (agent, _):
         result = await _run(
             agent,
-            "first = next(x for x in [1, 2, 3] if x > 1)\n"
-            "fallback = next((x for x in [1, 2, 3] if x > 9), 'none')\n"
-            "from_iter = next(iter(['a', 'b']))\n"
-            "print(json.dumps([first, fallback, from_iter]))\n",
+            """
+seen = []
+def visit(x):
+    seen.append(x)
+    return x
+
+items = (visit(x) for x in [1, 2, 3] if x > 1)
+before = len(seen)
+first = next(items)
+after = len(seen)
+second = next(items, "none")
+fallback = next(items, "none")
+print(json.dumps([before, first, after, second, fallback, seen, next(iter(["a", "b"]))]))
+""",
         )
         assert not result.is_error, _text(result)
         payload = json.loads(_text(result).split("Output:\n", 1)[1])
-        assert payload == [2, "none", "a"]
+        assert payload == [0, 2, 1, 3, "none", [2, 3], "a"]
 
         empty = await _run(agent, "next(x for x in [] if x)")
         assert empty.is_error
         assert "StopIteration" in _text(empty)
+
+        not_iterator = await _run(agent, "next([1, 2])")
+        assert not_iterator.is_error
+        expected = "invalid-argument-type" if type_check else "TypeError"
+        assert expected in _text(not_iterator)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("type_check", [True, False])
+async def test_generator_file_access_suggests_a_loop(tmp_path: Path, type_check: bool) -> None:
+    (tmp_path / "a").write_text("yes")
+    async with _agent(tmp_path, type_check=type_check) as (agent, _):
+        paths = "paths = [pathlib.Path('a'), pathlib.Path('missing')]\n"
+        failed = await _run(agent, paths + "any(p.read_text() for p in paths)")
+        assert failed.is_error
+        assert "`for` loop" in _text(failed)
+        assert "gather" not in _text(failed)
+
+        fixed = await _run(agent, paths + "for p in paths:\n    if p.read_text():\n        break")
+        assert not fixed.is_error, _text(fixed)
 
 
 @pytest.mark.asyncio

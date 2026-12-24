@@ -42,15 +42,6 @@ import pathlib
 import re
 
 
-_builtin_next = next
-
-
-def next(iterator, *default):
-    if isinstance(iterator, list):
-        iterator = iter(iterator)
-    return _builtin_next(iterator, *default)
-
-
 async def settle(awaitable):
     try:
         return await awaitable

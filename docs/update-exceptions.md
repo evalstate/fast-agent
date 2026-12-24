@@ -412,16 +412,17 @@ These no longer need a retry or a hint exception. On upgrades, verify `map`
 in `test_ptc_runtime.py` and directory iteration with checking on and off
 across file-access modes in `test_ptc_files.py`.
 
-- **`next()` shim for eager generator expressions (`src/fast_agent/ptc/prompt.py`)**
-  - `BASE_PRELUDE` wraps builtin `next()` so `next(iterator, *default)` wraps a
-    `list` in `iter(...)` before calling `_builtin_next`.
-  - Why: `pydantic-monty 1.7.0` evaluates generator expressions eagerly as `list`,
-    causing `next(x for x in ... if ...)` to fail with
-    `TypeError: 'list' object is not an iterator`.
-  - Check on upgrade: test `next(x for x in [1, 2] if x > 1)` inside Monty
-    without the `BASE_PRELUDE` wrapper; remove the `next` shim once generator
-    expressions evaluate to lazy iterators.
-  - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`.
+- **Generator suspension (`src/fast_agent/ptc/runtime.py`)**
+  - Monty 1.8.0b4 supports lazy generators and native `next()`, but
+    [starred unpacking cannot suspend for host calls](https://github.com/pydantic/monty/blob/87776badcbdee75d8c053d4f51461750a510a8c2/docs/limitations/generators.md#L17-L25).
+    Suggest a list comprehension for independent `gather` calls or a loop for
+    OS operations in synchronous consumers like `any`. Never replay: earlier
+    calls may have completed. `next(list)` is intentionally rejected as in CPython.
+  - Check on upgrade: when upstream's `test_llm_gather_fan_out` passes,
+    retire the tool hint and require successful dispatch in both checker modes
+    in `test_ptc_runtime.py::test_gather_generator_hint_preserves_prior_calls`.
+    Check `any` and `join` over `Path` reads independently before removing
+    the OS hint (see `test_ptc_files.py::test_generator_file_access_suggests_a_loop`).
 
 - **`PurePosixPath` return from `path_resolve()` / `path_absolute()` (`src/fast_agent/ptc/files.py`)**
   - `SandboxFilesystem.path_resolve()` and `path_absolute()` return

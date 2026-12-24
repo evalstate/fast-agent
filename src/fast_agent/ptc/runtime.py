@@ -1211,6 +1211,20 @@ def _argument_type_hints(detail: str, catalog: PtcCatalog) -> str:
 
 def _sandbox_gap_hint(detail: str, catalog: PtcCatalog) -> str:
     """Explain unsupported sandbox operations without inventing tools."""
+    if "in <genexpr>" in detail and detail.rstrip().endswith(
+        "cannot suspend in this synchronous context"
+    ):
+        if "NotImplementedError: OS function " in detail:
+            return (
+                "\nHint: Move the OS operation into a `for` loop. Break early for `any` or `all`. "
+                "Check for earlier side effects before continuing."
+            )
+        if "NotImplementedError: external function " in detail:
+            return (
+                "\nHint: This generator cannot call tools here. For independent calls in "
+                "`gather`, use a list comprehension: `await asyncio.gather(*[f(x) for x in items])`. "
+                "Check which calls completed; do not repeat them."
+            )
     if (
         "gather() does not yet support keyword arguments" in detail
         or "error[unknown-argument] Argument `return_exceptions` does not match any known "

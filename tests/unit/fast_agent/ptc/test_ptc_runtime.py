@@ -292,6 +292,52 @@ async def test_settle_gathers_every_result_and_survives_conversation_reset(runti
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("type_check", [True, False])
+async def test_gather_generator_hint_preserves_prior_calls(type_check: bool) -> None:
+    runtime = ProgrammaticToolRuntime(
+        ProgrammaticToolCallingSettings(enabled=True, type_check=type_check)
+    )
+    runtime.model_tools(TOOLS)
+    dispatch = RecordingDispatcher()
+    try:
+        failed = await runtime.execute(
+            {
+                "code": """
+await orders__get_orders(customer_id="prior")
+await asyncio.gather(*(orders__get_orders(customer_id=i) for i in ["a", "b"]))
+"""
+            },
+            dispatch,
+        )
+        assert failed.is_error
+        detail = _text(failed)
+        assert "Calls that completed (avoid repeating side effects): orders__get_orders" in detail
+        assert "asyncio.gather(*[f(x) for x in items])" in detail
+        assert "do not repeat" in detail
+        assert dispatch.calls == [("orders__get_orders", {"customer_id": "prior"})]
+
+        result = await runtime.execute(
+            {
+                "code": """
+rs = await asyncio.gather(*[settle(delete_everything() if i == "bad"
+                                    else orders__get_orders(customer_id=i))
+                            for i in ["a", "bad", "b"]])
+[type(r).__name__ for r in rs]
+"""
+            },
+            dispatch,
+        )
+        assert not result.is_error, _text(result)
+        assert _text(result).endswith('Result:\n["dict", "RuntimeError", "dict"]')
+        assert len(dispatch.calls) == 4
+        assert ("delete_everything", {}) in dispatch.calls
+        for customer in ("a", "b"):
+            assert ("orders__get_orders", {"customer_id": customer}) in dispatch.calls
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
 async def test_prelude_preimports_os_and_pathlib(runtime) -> None:
     """``os`` and ``pathlib`` are pre-imported so fresh runs can use them without importing."""
     dispatch = RecordingDispatcher()
