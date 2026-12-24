@@ -8,6 +8,10 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as get_version
 from typing import TYPE_CHECKING
 
+from fast_agent.acp.permission_store import (
+    invalidate_permission_caches,
+    resolve_permissions_path,
+)
 from fast_agent.commands.protocols import InstructionAwareAgent
 from fast_agent.commands.renderers.status_markdown import (
     render_permissions_markdown,
@@ -19,11 +23,12 @@ from fast_agent.commands.status_summaries import (
     build_status_summary,
     build_system_prompt_summary,
 )
-from fast_agent.paths import resolve_home_paths
 from fast_agent.utils.action_normalization import normalize_action_token
 from fast_agent.utils.text import strip_to_none
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from fast_agent.acp.slash_commands import SlashCommandHandler
 
 
@@ -105,9 +110,14 @@ async def handle_status_system(handler: "SlashCommandHandler") -> str:
     return render_system_prompt_markdown(summary, heading="system prompt")
 
 
+def _session_permissions_path(handler: "SlashCommandHandler") -> Path:
+    acp_context = handler._acp_context
+    return resolve_permissions_path(acp_context.session_cwd if acp_context else None)
+
+
 def handle_status_auth(handler: "SlashCommandHandler") -> str:
     heading = "permissions"
-    auths_path = resolve_home_paths().permissions_file
+    auths_path = _session_permissions_path(handler)
     resolved_path = auths_path.resolve()
 
     if not auths_path.exists():
@@ -138,8 +148,10 @@ def handle_status_auth(handler: "SlashCommandHandler") -> str:
 
 def handle_status_authreset(handler: "SlashCommandHandler") -> str:
     heading = "reset permissions"
-    auths_path = resolve_home_paths().permissions_file
+    auths_path = _session_permissions_path(handler)
     resolved_path = auths_path.resolve()
+    # Even with no file, live caches may hold decisions (manual delete, failed save).
+    invalidate_permission_caches()
 
     if not auths_path.exists():
         summary = build_permissions_summary(

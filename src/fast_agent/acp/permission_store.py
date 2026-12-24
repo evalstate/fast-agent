@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
+from fast_agent.config import get_settings
 from fast_agent.constants import DEFAULT_HOME_DIR
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.paths import resolve_home_paths
@@ -17,6 +18,32 @@ from fast_agent.utils.async_utils import run_in_thread
 from fast_agent.utils.markdown import escape_markdown_table_cell
 
 logger = get_logger(__name__)
+
+# Bumped on reset; cached decisions from an older generation are discarded.
+_generation = 0
+
+
+def permission_generation() -> int:
+    return _generation
+
+
+def invalidate_permission_caches() -> None:
+    """Make stores and session caches forget cached decisions on their next check."""
+    global _generation
+    _generation += 1
+
+
+def resolve_permissions_path(cwd: str | Path | None = None) -> Path:
+    """The auths.md shared by the store and /status. A default home follows the session cwd."""
+    settings = get_settings()
+    project_local = settings._fast_agent_no_home or (
+        settings.home is None and settings._fast_agent_home_source == "default"
+    )
+    return resolve_home_paths(
+        settings,
+        cwd=Path(cwd) if cwd else Path.cwd(),
+        override=DEFAULT_HOME_DIR if project_local else None,
+    ).permissions_file
 
 
 class PermissionDecision(str, Enum):
@@ -131,12 +158,9 @@ class PermissionStore:
         Args:
             cwd: Working directory for the session. If None, uses current directory.
         """
-        self._cwd = Path(cwd) if cwd else Path.cwd()
-        override = DEFAULT_HOME_DIR if cwd is not None else None
-        home_paths = resolve_home_paths(cwd=self._cwd, override=override)
-        self._file_path = home_paths.permissions_file
+        self._file_path = resolve_permissions_path(cwd)
         self._cache: dict[PermissionEntry, PermissionDecision] = {}
-        self._loaded = False
+        self._loaded_generation: int | None = None
         self._lock = asyncio.Lock()
 
     @property
@@ -150,19 +174,20 @@ class PermissionStore:
 
     async def _ensure_loaded(self) -> None:
         """Ensure permissions are loaded from disk (lazy loading)."""
-        if self._loaded:
-            return
-
-        if self._file_path.exists():
-            try:
-                await self._load_from_file()
-            except Exception as e:
-                logger.warning(
-                    f"Failed to load permissions file: {e}",
-                    name="permission_store_load_error",
-                )
-                # Continue without persisted permissions
-        self._loaded = True
+        # Loop: a reset can land while the file is being read.
+        while self._loaded_generation != _generation:
+            generation = _generation
+            self._cache.clear()
+            if self._file_path.exists():
+                try:
+                    await self._load_from_file()
+                except Exception as e:
+                    logger.warning(
+                        f"Failed to load permissions file: {e}",
+                        name="permission_store_load_error",
+                    )
+                    # Continue without persisted permissions
+            self._loaded_generation = generation
 
     async def _load_from_file(self) -> None:
         """Load permissions from the markdown file."""
