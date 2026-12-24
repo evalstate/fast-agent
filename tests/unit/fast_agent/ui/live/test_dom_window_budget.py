@@ -117,6 +117,64 @@ async def test_window_boundary_is_stable_and_oversized_turns_can_be_revealed(
         assert restored not in app.query(TranscriptTurnContainer)
 
 
+@pytest.mark.asyncio
+async def test_short_followup_keeps_large_mounted_answer_until_window_refills() -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    reducer.begin_turn("Earlier")
+    reducer.end_turn()
+    previous = reducer.begin_turn("Investigate")
+    for i in range(8):
+        cell = reducer.start_sandbox_cell(str(i), code="print(1)")
+        reducer.finish_sandbox_cell(str(i), result_text="ok")
+        cell.calls = [
+            SandboxChildCall(f"{i}-{j}", "read", state="completed", full_result="ok")
+            for j in range(4)
+        ]
+    reducer.append_prose("Previous answer\n" * 40)
+    reducer.end_turn()
+
+    latest = reducer.begin_turn("Follow up")
+    app = WorkbenchApp(store=store, reducer=reducer)
+    app._dom_window_nodes = turn_dom_node_budget(previous) + turn_dom_node_budget(latest)
+    async with app.run_test(size=(90, 36)) as pilot:
+        await pilot.pause()
+        mounted, current = app.query(TranscriptTurnContainer)
+        reducer.start_sandbox_cell("next", code="print(2)")
+        reducer.finish_sandbox_cell("next", result_text="ok")
+        reducer.append_prose("Short reply")
+        app.sync_from_store()
+        await pilot.pause()
+
+        # Detailed reserves child rows even though Clean has room for the
+        # previous answer. Crossing the cap must not blank the top of the pane.
+        scroll = app.query_one("#transcript-scroll")
+        assert mounted.region.overlaps(scroll.content_region)
+        assert current.region.overlaps(scroll.content_region)
+        for _ in range(4):
+            assert list(app.query(TranscriptTurnContainer)) == [mounted, current]
+            assert app.query_one(EarlierTurnsBanner).hidden_count == 1
+            await pilot.press("f3")
+        reducer.end_turn()
+        await pilot.pause()
+        assert list(app.query(TranscriptTurnContainer)) == [mounted, current]
+
+        # The same history on a cold start still obeys the original cap.
+        cold = WorkbenchApp(store=store, reducer=reducer)
+        cold._dom_window_nodes = app._dom_window_nodes
+        assert cold._select_windowed_turns(store.turns) == ([latest], 2)
+
+        # The grace is bounded, not a permanent pin or a larger page.
+        reducer.begin_turn("More work")
+        for i in range(5):
+            reducer.start_sandbox_cell(f"extra-{i}", code="print(3)")
+            reducer.finish_sandbox_cell(f"extra-{i}", result_text="ok")
+        app.sync_from_store()
+        await pilot.pause()
+        assert [c.turn for c in app.query(TranscriptTurnContainer)] == store.turns[-2:]
+        assert app.query_one(EarlierTurnsBanner).hidden_count == 2
+
+
 def test_sealed_fences_are_not_reparsed_on_stream_updates() -> None:
     store = SessionActivityStore()
     reducer = ActivityReducer(store)
