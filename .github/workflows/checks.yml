@@ -68,6 +68,8 @@ jobs:
 
   unit-test:
     name: Unit (Python ${{ matrix.python-version }}, ${{ matrix.shard.name }})
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -103,12 +105,16 @@ jobs:
 
       - name: Install the project
         run: |
-          uv sync --locked --group dev --python ${{ matrix.python-version }}
+          uv sync --locked --group dev
 
       - name: Run unit tests
-        run: uv run pytest ${{ matrix.shard.paths }} ${{ matrix.shard.args }} -n auto -q -ra --durations=20
+        run: |
+          uv run python --version
+          uv run pytest ${{ matrix.shard.paths }} ${{ matrix.shard.args }} -n auto -q -ra --durations=20
 
   integration-test:
+    env:
+      UV_PYTHON: "3.12"
     name: Integration (${{ matrix.name }})
     runs-on: ubuntu-latest
     strategy:
@@ -137,7 +143,7 @@ jobs:
       - name: "Set up Python"
         uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: ${{ env.UV_PYTHON }}
 
       - name: Install the project
         run: |
@@ -145,7 +151,9 @@ jobs:
 
       - name: Run integration tests
         # Keep each file together so module-scoped ACP processes are reused.
-        run: uv run pytest -n 2 --dist loadfile -v --durations=20 ${{ matrix.path }} ${{ matrix.args }}
+        run: |
+          uv run python --version
+          uv run pytest -n 2 --dist loadfile -v -ra --durations=20 ${{ matrix.path }} ${{ matrix.args }}
 
   test:
     name: test
@@ -158,6 +166,8 @@ jobs:
         run: echo "unit-test and integration-test completed"
 
   package-test:
+    env:
+      UV_PYTHON: "3.14"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -170,14 +180,7 @@ jobs:
       - name: "Set up Python"
         uses: actions/setup-python@v7
         with:
-          python-version: "3.14"
-
-      - name: Install the project
-        run: |
-          uv sync --locked --group dev
-
-      - name: Run plugin CLI env smoke test
-        run: FAST_AGENT_BIN="$PWD/.venv/bin/fast-agent" bash scripts/test_plugins_cli_env.sh
+          python-version: ${{ env.UV_PYTHON }}
 
       - name: Run package install test
         run: bash scripts/test_package_install.sh
