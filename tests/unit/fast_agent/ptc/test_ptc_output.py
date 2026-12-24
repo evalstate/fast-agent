@@ -47,8 +47,8 @@ if TYPE_CHECKING:
 
 pytest.importorskip("pydantic_monty")
 
-PRINT_MARKER = "Print only what you need, not `r`"
-HELPERS_MARKER = "Print `show(r)`, not `r`"
+PRINT_MARKER = "print(r['stderr'][-3000:], r['stdout'][-3000:])"
+HELPERS_MARKER = "`print(show(r))` previews"
 
 
 def _text(result: CallToolResult) -> str:
@@ -143,7 +143,7 @@ def test_guidance_only_adds_its_note(
         runtime, tools, tool_format=tool_format, output_guidance=guidance, result_byte_limit=33_000
     )
     shell = _shell_function(runtime)
-    note = next(line for line in on.splitlines() if line.startswith("- Shell:"))
+    note = on[on.index("- Shell:") :].partition("\n- ")[0]
     # Turning guidance off removes only its note.
     assert on.replace(note + "\n", "", 1) == off
     assert "- Shell:" not in off
@@ -151,19 +151,21 @@ def test_guidance_only_adds_its_note(
     assert (HELPERS_MARKER in note) is (guidance == "helpers")
     assert f"`r = {shell.example_call()}`" in note
     assert on.count("about 33 KB") == 1
-    assert "stdout" in note and "stderr" in note
+    assert "print(show(r))" in note
     assert "r['truncated']" in note and "1M" in note
-    assert "pattern='error|fail'" in note
-    if guidance == "print":
-        assert "r['stdout'][-3000:]" in note
+    assert "pattern='error|fail'" in note and "{label: r}" in note
+    assert "recheck status" in note and "'running'" in note
+    assert "stdout" in note and "stderr" in note
     assert 'await store("r", r)' in note
     if profile == "native":
-        assert "poll_process(process_id=r['process_id'])" in note
+        assert "r = await poll_process(process_id=r['process_id']); print(show(r))" in note
         assert "read_output" not in note
     else:
-        assert "process(action='wait', process_id=r['process_id'])" in note
+        assert (
+            "r = await process(action='wait', process_id=r['process_id']); print(show(r))" in note
+        )
         assert "process(action='read_output', process_id=..., query='error')" in note
-        assert "searches kept output, if any." in note
+        assert "retained output" in note
 
 
 def test_guidance_needs_a_local_shell_in_code(tmp_path: Path) -> None:

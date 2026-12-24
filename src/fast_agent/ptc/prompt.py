@@ -46,36 +46,34 @@ async def settle(awaitable):
 # says what the sandbox is, how to call functions and what comes back. Keep every claim here
 # checked against Monty: models act on it literally.
 _INSTRUCTIONS = """\
-Run Python in a sandbox: a restricted Python 3.15 interpreter (Monty), separate from \
-the machine's Python. Use `print()` or the final expression for text output \
-(capped at about {output_limit}; longer output loses its middle): filter and summarize \
-before printing.{final_call_note}
+Run code in Monty, a restricted Python 3.15 interpreter separate from the machine's Python. \
+`print()` and the final expression share about {output_limit}. \
+Long output loses its middle; summarize.{final_call_note}
 {input_note}\
-- Sandbox imports: {modules}. Partial APIs (no `pydantic.BaseModel`); no external packages. \
-`os.environ` and `os.getenv()` see only allowlisted variables{home}. Unsupported: \
-subclassing built-ins (except `object` and `type`), `async with`, `async for`, `except*`.
-- Use Python quotes, not backticks. Avoid nesting identical triple quotes; write multi-line \
-scripts to a file instead of embedding heredocs.
-{shell_python_note}\
 {functions_note}\
 {search_note}\
-- Independent calls can run concurrently: `a, b = await asyncio.gather(f(x=1), g(y=2))` \
-(pre-imported: {preimports}). `settle(aw)` returns an exception instead of raising, so \
-`await asyncio.gather(*[settle(f(x=x)) for x in xs])` collects every result \
+- Gather independent calls: `a, b = await asyncio.gather(f(x=1), g(y=2))`. Collect \
+exceptions with predefined `settle`: `await asyncio.gather(*[settle(f(x=x)) for x in xs])` \
 (`return_exceptions=` is unsupported).
 {shell_batch_note}\
 {shell_output_note}\
-{create_note}\
-{io_note}\
-{shared_note}\
 - Use structured results directly. Text is `str` unless it parses as a JSON object or array. \
 Multiple unstructured blocks give a list, none give `None`. \
 Call failures raise `RuntimeError`{shell_exit_note}.
+{shared_note}\
+- Pre-imported: {preimports}.
+- Sandbox imports: {modules}. Partial APIs (no `pydantic.BaseModel`); no external packages. \
+`os.environ` and `os.getenv()` see only allowlisted variables{home}. Unsupported: \
+subclassing built-ins (except `object` and `type`), `async with`, `async for`, `except*`.
+- Use Python quotes, not backticks or nested triple quotes.
+{shell_python_note}\
+{create_note}\
+{io_note}\
 {attach_media_note}\
-- If a function returns `{{"media_id": ...}}` handles for images, audio or binary resources, \
-include those handles in the final expression to see the media. Printing handles does not \
-attach them. A structured result with such blocks is `{{"structured_content": ..., "content": [...]}}`.
-- {store_note}{type_check_note} Runtime errors do not undo earlier side effects.
+- Include `{{"media_id": ...}}` handles in the final expression to see media. \
+Printing handles does not attach them. Structured results with media look like \
+`{{"structured_content": ..., "content": [...]}}`.
+- {store_note}{type_check_note} Runtime errors leave earlier side effects intact; don't repeat them.
 """
 
 _FUNCTIONS_BLOCK = """
@@ -85,40 +83,29 @@ Available functions:
 """
 _SEARCH_NOTE = (
     "- More functions are searchable on demand: "
-    '`print(await search_tools(query="operation object"))` for signatures to use next run. '
-    "Call known functions without searching.\n"
+    '`print(await search_tools(query="operation object"))` for signatures. Skip if known.\n'
 )
 SEARCH_EXAMPLE_CALL = 'await search_tools(query="...")'
-_FREEFORM_INPUT_NOTE = (
-    "This is a FREEFORM tool: send the Python source itself, not JSON, quotes or markdown fences.\n"
-)
+_FREEFORM_INPUT_NOTE = "FREEFORM: send raw Python, not JSON or markdown fences.\n"
 # The sandbox callables are always "functions"; "tool" means only something the model can call
 # directly (the code tool, or a function also exposed as a direct tool). Models act on "tool"
 # by emitting a direct tool call, so the wording must not blur the two.
 _FUNCTIONS_NOTE = (
-    "- The functions below are defined in the sandbox{only_code}. Call them as "
-    '`r = await name(arg="value")` (no import). After `*`, use keyword arguments only. '
-    "Omit optional arguments (`= ...`) unless needed. Pass `None` only if allowed. "
-    "Replace `...` in examples with a value. Where other instructions "
-    "{mapping}\n"
+    '- Call functions{only_code} as `r = await name(arg="value")` (no import). '
+    "Use keywords after `*`. Omit unused optional arguments (`= ...`); pass `None` only if allowed. "
+    "Replace `...` in examples with a value. {mapping}\n"
 )
-_TOOL_MAPPING = (
-    'say to use a tool of the same name (e.g. "use the `{tool}` tool"), call `{call}` here.'
-)
-_FUNCTION_MAPPING = "name a tool exposed here, call its corresponding Python function."
+_TOOL_MAPPING = "If told to use a tool of the same name, e.g. `{tool}`, call `{call}` here."
+_FUNCTION_MAPPING = "If told to use a tool exposed here, call the corresponding Python function."
 _SHELL_BATCH_NOTE = (
-    "- Run independent shell commands as separate gathered `{function}` calls rather than "
-    "chained with `;` or `&&`, so each keeps its own stdout, stderr and exit_code: "
-    "`cmds = [...]` then `rs = await asyncio.gather(*[{function}(command=c) for c in cmds])`.\n"
+    "- Run independent shell commands as gathered `{function}` calls, not with `;` or `&&`: "
+    "`rs = await asyncio.gather(*[{function}(command=c) for c in cmds])`.\n"
 )
-_SHELL_EXIT_NOTE = (
-    "; a shell command that exits non-zero does not raise: check `r['exit_code']`, or pass "
-    "`check=True`"
-)
+_SHELL_EXIT_NOTE = "; nonzero shell exits don't raise. Check `r['exit_code']` or pass `check=True`"
 # Running the machine's Python from a file avoids a heredoc inside a string inside a shell call.
 _SHELL_PYTHON_NOTE = (
-    "- For other modules, packages or heavy computation, use the machine's Python: write the "
-    "script to a file, then run it with `{call_python}` or the project's Python command.\n"
+    "- For other modules or heavy computation, save a script and run it with `{call_python}` "
+    "or the project's Python command.\n"
 )
 _DIRECT_SHELL_PYTHON_NOTE = (
     "- For other modules, packages or heavy computation, run a script with the machine's "
@@ -166,7 +153,7 @@ def _functions_note(catalog: PtcCatalog) -> str:
     else:
         return ""
     return _FUNCTIONS_NOTE.format(
-        only_code="" if catalog.shared_functions else ", and code is the only way to call them",
+        only_code="" if catalog.shared_functions else " only in code",
         mapping=mapping,
     )
 
@@ -235,7 +222,7 @@ def _io_note(catalog: PtcCatalog, *, file_read: bool, file_write: bool) -> str:
         return _IO_NOTE.format(how=how)
 
     if file_read and file_write:
-        access = "reading and writing (`os.listdir`, `os.walk`, `os.path.exists`, `os.makedirs`)"
+        access = "reading and writing"
     else:
         access = "reading only" if file_read else "writing only"
     note = _FILES_NOTE.format(
@@ -254,7 +241,7 @@ def _io_note(catalog: PtcCatalog, *, file_read: bool, file_write: bool) -> str:
         case "cmd":
             commands = "a Python script"
         case _:
-            commands = "commands such as `head -c` or `xxd`"
+            commands = "`head -c` or `xxd`"
     return note + _READ_LIMITS_NOTE.format(
         binary=format_size(MAX_BINARY_READ_BYTES),
         text=format_size(MAX_TEXT_READ_BYTES),

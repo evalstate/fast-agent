@@ -132,22 +132,14 @@ def show(r: dict[str, Any] | list[Any] | tuple[Any, ...], n: int = 40, pattern: 
 )
 
 # The prompt gives the overall print cap; the shell stub lists the result fields.
-_PRINT_NOTE = (
-    "Print only what you need, not `r` (one escaped line): "
-    "`print(r['stderr'][-3000:], r['stdout'][-3000:])` or `print(show(r))`"
-)
-_HELPERS_NOTE = "Print `show(r)`, not `r` (one escaped line)"
-_SHOW_NOTE = (
-    " for exit_code, status ('completed', 'failed', 'running', ...), then stderr and stdout "
-    "(full up to `2*n` lines each, default `n=40`)."
-)
-_HELPERS_LIMITS = (
-    " Longer streams show the first `n//4` and last `n` lines with omissions marked. "
-    "Try `n=200` for more."
+_PRINT_NOTE = "`print(r['stderr'][-3000:], r['stdout'][-3000:])` or `print(show(r))`"
+_HELPERS_NOTE = (
+    "`print(show(r))` previews exit_code, status, stderr and stdout (head/tail; default `n=40`)"
 )
 _SHOW_OPTIONS = (
-    " Pass `pattern='error|fail'` for numbered matches or a list/`{label: r}` for batches. "
-    "`r['truncated']` flags lost output (limit: 1M characters per stream)."
+    "`show` accepts lists, `{label: r}` or `pattern='error|fail'` for numbered matches. "
+    "`r['truncated']` flags lost output (1M chars/stream). "
+    'Save: `await store("r", r)`.'
 )
 
 
@@ -161,15 +153,10 @@ def shell_output_note(
     """Render the guidance for ``call``; ``wait`` and ``read`` are process calls, if any."""
     if guidance == "off":
         return ""
-    helpers = guidance == "helpers"
-    note = f"- Shell: `r = {call}`. " + (_HELPERS_NOTE if helpers else _PRINT_NOTE) + _SHOW_NOTE
-    if helpers:
-        note += _HELPERS_LIMITS
-    note += _SHOW_OPTIONS
+    preview = _HELPERS_NOTE if guidance == "helpers" else _PRINT_NOTE
+    note = f"- Shell: `r = {call}`. {preview}. {_SHOW_OPTIONS}"
     if wait:
-        example = f"print(show({wait}))" if helpers else f"r = {wait}"
-        note += f" If 'running', `{example}` for new output; recheck status."
-    note += ' Save for later: `await store("r", r)`.'
+        note += f"\n  If 'running', `r = {wait}; print(show(r))` for new output; recheck status."
     if read:
-        note += f" `{read}` searches kept output, if any."
+        note += f" `{read}` searches retained output, if any."
     return note + "\n"
