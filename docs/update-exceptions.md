@@ -407,6 +407,11 @@ the remaining differences in behavior and the import measurements.
 
 ## `pydantic-monty`
 
+Monty 1.8.0b4 includes checker stubs for `map`, `os.walk` and `os.scandir`.
+These no longer need a retry or a hint exception. On upgrades, verify `map`
+in `test_ptc_runtime.py` and directory iteration with checking on and off
+across file-access modes in `test_ptc_files.py`.
+
 - **`next()` shim for eager generator expressions (`src/fast_agent/ptc/prompt.py`)**
   - `BASE_PRELUDE` wraps builtin `next()` so `next(iterator, *default)` wraps a
     `list` in `iter(...)` before calling `_builtin_next`.

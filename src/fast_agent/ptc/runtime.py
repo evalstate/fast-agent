@@ -164,10 +164,6 @@ _GATHER_HINT = (
     "\nHint: in `asyncio.gather(*[f(x) for x in [...]])` the comprehension needs its own `]` "
     "before `)`. Binding the list first (`items = [...]`) avoids this."
 )
-# pydantic-monty (through 1.7) runs os.walk, os.scandir and map, but its type-checker stubs omit them.
-_STUB_GAP = re.compile(
-    r"Module `os` has no member `(?:walk|scandir)`|Name `map` used when not defined"
-)
 # How Monty renders a coroutine from a function call that was never awaited.
 _UNAWAITED_CALL = re.compile(r"<coroutine external_future\(\d+\)>")
 _MAX_HINT_EXAMPLES = 4
@@ -648,12 +644,7 @@ class ProgrammaticToolRuntime:
         if not catalog.functions:
             return ""
         if self._file_read or self._file_write:
-            unsupported = (
-                line
-                for line in detail.splitlines()
-                if _UNSUPPORTED_IO_ERROR.search(line) and not _STUB_GAP.search(line)
-            )
-            if next(unsupported, None) is None:
+            if not _UNSUPPORTED_IO_ERROR.search(detail):
                 return ""
             return (
                 "\nHint: that is not available in the sandbox. Use `open()`, `pathlib.Path` "
@@ -1377,7 +1368,7 @@ def _only_false_positives(diagnostics: str, code: str) -> bool:
         line, column, kind, detail = match.groups()
         if kind == "missing-union-attribute" and _UNION_ATTRIBUTE.fullmatch(detail):
             continue
-        if kind in _INFERRED_SHAPE_ERRORS or _STUB_GAP.fullmatch(detail):
+        if kind in _INFERRED_SHAPE_ERRORS:
             continue
         if kind != "invalid-argument-type":
             return False

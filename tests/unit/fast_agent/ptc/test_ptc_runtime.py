@@ -499,7 +499,7 @@ async def test_printed_coroutine_text_is_not_mistaken_for_an_unawaited_call(runt
 
 
 @pytest.mark.asyncio
-async def test_builtins_missing_from_monty_stubs_still_run(runtime) -> None:
+async def test_map_iterates_with_type_checking(runtime) -> None:
     result = await runtime.execute({"code": "list(map(str, [1, 2]))"}, RecordingDispatcher())
 
     assert not result.is_error, _text(result)
