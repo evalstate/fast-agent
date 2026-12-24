@@ -32,6 +32,8 @@ from fast_agent.types import PromptMessageExtended
 from fast_agent.types.llm_stop_reason import LlmStopReason
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from fast_agent.interfaces import AgentProtocol
     from fast_agent.mcp.message_roles import MessageRole
 
@@ -317,6 +319,7 @@ async def test_load_session_falls_back_when_primary_agent_was_removed(
         request_store=_SessionStore(session=_persisted()),
         active_agent="renamed",
     )
+    await harness.server.initialize(protocol_version=1)
     harness.install(monkeypatch)
 
     response = await harness.server.load_session(cwd="/workspace", session_id="s-1", mcp_servers=[])
@@ -333,6 +336,7 @@ async def test_new_session_recomputes_primary_agent_for_new_instances(tmp_path: 
     primary_instance = _build_instance(["main"])
     refreshed_instance = _build_instance(["renamed"])
     server = _build_server(primary_instance, created_instance=refreshed_instance)
+    await server.initialize(protocol_version=1)
 
     response = await server.new_session(
         cwd=str(tmp_path.resolve()),
@@ -445,6 +449,7 @@ async def test_load_session_does_not_rollback_state_reused_by_another_request(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     harness = _load_harness(request_store=_SessionStore(session=_persisted()))
+    await harness.server.initialize(protocol_version=1)
     harness.install(monkeypatch)
     server, session_state = harness.server, harness.session_state
     instance = session_state.instance
@@ -482,6 +487,7 @@ async def test_load_session_uses_request_cwd_for_session_manager(
         request_store=_SessionStore(workspace, session=_persisted(cwd=str(workspace.resolve()))),
         expected_cwd=str(workspace.resolve()),
     )
+    await harness.server.initialize(protocol_version=1)
     harness.install(monkeypatch)
 
     response = await harness.server.load_session(
@@ -520,6 +526,7 @@ async def test_load_session_caches_prompt_only_when_hydrator_restored_it(
             "prompts": {"main": "Persisted session prompt"},
         },
     )
+    await harness.server.initialize(protocol_version=1)
     harness.install(monkeypatch)
 
     response = await harness.server.load_session(cwd="/workspace", session_id="s-1", mcp_servers=[])
@@ -550,6 +557,7 @@ async def test_list_sessions_keeps_legacy_sessions_when_cwd_matches(
     tmp_path,
 ) -> None:
     server = _build_server(_build_instance(["main"]))
+    await server.initialize(protocol_version=1)
     workspace = tmp_path / "workspace"
     sessions: list[StoredSession] = [
         _stored_session("legacy"),
@@ -583,6 +591,7 @@ async def test_list_sessions_uses_manager_workspace_for_legacy_sessions(
     tmp_path,
 ) -> None:
     server = _build_server(_build_instance(["main"]))
+    await server.initialize(protocol_version=1)
     workspace = tmp_path / "workspace"
     manager = _SessionStore(
         workspace,
@@ -606,6 +615,7 @@ async def test_list_sessions_uses_request_cwd_for_session_manager(
     tmp_path,
 ) -> None:
     server = _build_server(_build_instance(["main"]))
+    await server.initialize(protocol_version=1)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     manager = _SessionStore(workspace, sessions=[_stored_session("workspace-session")])
@@ -639,6 +649,7 @@ async def test_load_session_prefers_workspace_duplicate_session_across_stores(
         app_store=store("app", datetime(2024, 1, 1, 11, 0, 0)),
         expected_cwd=str(workspace.resolve()),
     )
+    await harness.server.initialize(protocol_version=1)
     harness.install(monkeypatch)
 
     response = await harness.server.load_session(
@@ -680,6 +691,7 @@ async def test_load_session_marks_selected_manager_session_current(
 
     manager = _CurrentSessionStore(workspace, session=candidate_session)
     harness = _load_harness(request_store=manager)
+    await harness.server.initialize(protocol_version=1)
     harness.install(monkeypatch)
 
     response = await harness.server.load_session(
@@ -697,6 +709,7 @@ async def test_list_sessions_prefers_workspace_duplicate_session_across_stores(
     tmp_path,
 ) -> None:
     server = _build_server(_build_instance(["main"]))
+    await server.initialize(protocol_version=1)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     cwd = str(workspace.resolve())
@@ -748,6 +761,7 @@ async def test_load_session_falls_back_to_app_store(
         app_store=_SessionStore(tmp_path / "server", session=_persisted("app", cwd=app_cwd)),
         expected_cwd=str(workspace.resolve()),
     )
+    await harness.server.initialize(protocol_version=1)
     harness.install(monkeypatch)
 
     response = await harness.server.load_session(
@@ -766,6 +780,7 @@ async def test_load_session_rejects_noncanonical_identifier(
 ) -> None:
     primary_instance = _build_instance(["main"])
     server = _build_server(primary_instance)
+    await server.initialize(protocol_version=1)
     requested_ids: list[str] = []
 
     class _Manager:
@@ -804,6 +819,7 @@ async def test_load_session_rejects_noncanonical_identifier(
 @pytest.mark.asyncio
 async def test_list_sessions_rejects_relative_cwd() -> None:
     server = _build_server(_build_instance(["main"]))
+    await server.initialize(protocol_version=1)
 
     with pytest.raises(RequestError) as exc_info:
         await server.list_sessions(cwd="relative/path")
@@ -814,6 +830,7 @@ async def test_list_sessions_rejects_relative_cwd() -> None:
 @pytest.mark.asyncio
 async def test_list_sessions_rejects_invalid_cursor() -> None:
     server = _build_server(_build_instance(["main"]))
+    await server.initialize(protocol_version=1)
 
     with pytest.raises(RequestError) as exc_info:
         await server.list_sessions(cursor="not-a-valid-cursor")
@@ -824,6 +841,7 @@ async def test_list_sessions_rejects_invalid_cursor() -> None:
 @pytest.mark.asyncio
 async def test_list_sessions_rejects_boolean_cursor_offset() -> None:
     server = _build_server(_build_instance(["main"]))
+    await server.initialize(protocol_version=1)
     payload = json.dumps({"version": 1, "offset": True}, separators=(",", ":")).encode("utf-8")
     cursor = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
 
@@ -836,6 +854,7 @@ async def test_list_sessions_rejects_boolean_cursor_offset() -> None:
 @pytest.mark.asyncio
 async def test_set_session_mode_rejects_unknown_session_as_invalid_params() -> None:
     server = _build_server(_build_instance(["main"]))
+    await server.initialize(protocol_version=1)
 
     with pytest.raises(RequestError) as exc_info:
         await server.set_session_mode(session_id="missing", mode_id="main")
@@ -852,6 +871,7 @@ async def test_set_session_mode_rejects_unknown_session_as_invalid_params() -> N
 async def test_set_session_mode_rejects_unknown_mode_as_invalid_params() -> None:
     instance = _build_instance(["main", "review"])
     server = _build_server(instance)
+    await server.initialize(protocol_version=1)
     server.sessions["session-1"] = instance
     server._session_state["session-1"] = ACPSessionState(
         session_id="session-1",
@@ -946,6 +966,7 @@ async def test_reload_agent_cards_rehydrates_persisted_session_state(
 @pytest.mark.asyncio
 async def test_load_session_rejects_relative_cwd() -> None:
     server = _build_server(_build_instance(["main"]))
+    await server.initialize(protocol_version=1)
 
     with pytest.raises(RequestError) as exc_info:
         await server.load_session(
@@ -964,6 +985,7 @@ async def test_sdk_positional_session_arguments_are_forwarded() -> None:
     from acp.schema import ListSessionsResponse, LoadSessionResponse, ResumeSessionResponse
 
     server = _build_server(_build_instance(["main"]))
+    await server.initialize(protocol_version=1)
     with patch.object(
         server._session_store,
         "list_sessions",
@@ -1021,3 +1043,46 @@ async def test_unadvertised_requests_return_method_not_found(
         await router(method, params, is_notification=False)
 
     assert error.value.code == -32601
+
+
+_PRE_INITIALIZE_CALLS: dict[str, Callable[[AgentACPServer], Awaitable[object]]] = {
+    "session/new": lambda server: server.new_session(cwd="/tmp", mcp_servers=[]),
+    "session/load": lambda server: server.load_session(cwd="/tmp", session_id="s-1"),
+    "session/resume": lambda server: server.resume_session(cwd="/tmp", session_id="s-1"),
+    "session/list": lambda server: server.list_sessions(),
+    "session/set_mode": lambda server: server.set_session_mode(session_id="s-1", mode_id="main"),
+    "session/prompt": lambda server: server.prompt(prompt=[], session_id="s-1"),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", _PRE_INITIALIZE_CALLS)
+async def test_session_methods_are_rejected_before_initialize(
+    monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    server = _build_server(_build_instance(["main"]))
+
+    async def fail_if_called(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("session state must not be set up before initialize")
+
+    monkeypatch.setattr(server, "_initialize_session_state", fail_if_called)
+
+    with pytest.raises(RequestError) as exc_info:
+        await _PRE_INITIALIZE_CALLS[method](server)
+
+    assert exc_info.value.code == -32600
+    assert exc_info.value.data == {
+        "details": f"ACP connection must be initialized before {method!r}"
+    }
+
+
+@pytest.mark.asyncio
+async def test_new_connection_requires_initialize_again() -> None:
+    server = _build_server(_build_instance(["main"]))
+    await server.initialize(protocol_version=1)
+    await server.list_sessions()
+
+    server.on_connect(cast("Any", object()))
+
+    with pytest.raises(RequestError):
+        await server.list_sessions()
