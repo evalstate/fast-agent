@@ -4,7 +4,7 @@
 
 **Starting point:** fast-agent `0.11.5` at `d0c012cfb` (the later shell-test-only commit does not change PTC). Local trial outputs are in `.artifacts/monty-1.8.0b4/` and `.artifacts/ptc-file-panel-{01,02}/`, not required to build or test the project. Archive the inputs, aggregate results and review findings separately; never check in histories or provider credentials.
 
-**Progress:** M1–M3 reviewed on the integration branch. Next: M4a/b/c → M6. M5 is optional. The beta is not approved for release.
+**Blocked at M4c:** keep shipping 1.7.0. A starred generator that builds external calls fails on 1.8.0b4, even with the `next` shim. Earlier calls can already have completed. Do not merge the beta pin or replay the script. See the [reproducer and restart gate](#m4c-blocker).
 
 ## Decision: preserve short scripts by handling diagnostics correctly
 
@@ -169,3 +169,41 @@ Astra and Claude Code reviewed the diff. The 29 focused tests passed on both pin
 - 1,918 PTC + contract-panel tests passed with the locked beta on 3.15.1. Only the Monty umbrella, client and runtime changed version in the lock. Clean pip (3.12), uv (3.15), `uv tool install` and a separate consuming project (3.14) ran the installed wheel smoke with no prerelease override. Only 1.7.0 was stable at the index check.
 - Both checker modes imported 47 names, including `os.path`. New canonical bindings reserve all 46 top-level names. Four real synthetic upgrade/rollback chains preserved old names and data. Astra found a separate profile-only collision: `io_tool()` reached `io` because that arm lacks a ledger. Preserving the old reservations for profile allocation only fixed the reproduced misroute. Claude Code prompted a public built-in method probe: the old blanket hint no longer had a demonstrated positive and misdirected typos, so it was removed.
 - Reviewed full surface records before replacing digests: zero of 60 direct rows changed. Only Python version and module/syntax lines changed in the 60 profile rows; no signature, routing metadata or file guidance drift. Historical panel snapshots remain frozen. Measured minimal/Bash/PowerShell descriptions: 717/2,370/2,376 `o200k_base` tokens (−16 each; −15 each `cl100k_base`). No extra guard instructions. Roll back M2b and M3 together to `7dbb500ff`.
+
+### M4a and M4b acceptance record
+
+- `95f25b6c9`: removed the `sorted` wrapper. Native sorting matched CPython 3.12–3.15 on mixed relative and absolute paths, including `/` before `.`, which the wrapper got wrong. Explicit keys, reverse, directory results and mixed-type failure passed.
+- `66872aa9d`: removed `_STUB_GAP` from retry eligibility and I/O hints. Checked `map`, `os.walk` and `os.scandir` together in a populated directory without reaching the retry classifier. The 16-case permission matrix passed across both checker modes.
+- Both diffs independently passed 1,918 PTC and contract-panel tests and both reviews. These removals depend on the beta; neither belongs on 1.7 alone.
+
+### M4c blocker
+
+**Do not adopt 1.8.0b4.** The M4c attempt was reverted, including its tests and docs. This isolates the issue but does not fix the integration branch. A bare Monty probe on CPython 3.15.1 needs neither fast-agent nor a real tool:
+
+```python
+import asyncio
+from pydantic_monty import AsyncMonty
+
+async def main():
+    calls = []
+
+    async def ping(x):
+        calls.append(x)
+        return x
+
+    async with AsyncMonty(min_processes=1, max_processes=1) as pool:
+        async with pool.checkout(type_check=False) as session:
+            code = "import asyncio\nawait asyncio.gather(*(ping(i) for i in range(2)))"
+            try:
+                print(await session.feed_run(code, external_lookup={"ping": ping}))
+            finally:
+                print("calls:", calls)
+
+asyncio.run(main())
+```
+
+1.7.0 returns `[0, 1]` with calls `[0, 1]`. The beta raises `NotImplementedError: external function 'ping' cannot suspend in this synchronous context` with no calls. Prefixing the gather with `await ping(9)` changes calls from `[9, 0, 1]` to `[9]`. A list comprehension inside `gather(*[...])` works on both. The failure is not universal to lazy iterators: `await next(ping(i) for i in range(2))` calls only `ping(0)` on the beta.
+
+With fast-agent, both checker modes, with and without the `next` wrapper, showed the same beta failure. A generator of three `settle(...)` calls also went from three dispatches to zero. Native `next` on pure generators passed lazy consumption, default and exhaustion checks; `next(list)` correctly fails without the shim.
+
+Astra and Claude Code both recommend waiting for an upstream fix. Do not automatically rewrite generators, replay after failure, or substitute a passing list comprehension for the release test. Require the direct, prior-call and settled cases with exactly two, three and three dispatches respectively, correct results and no duplicates in both checker modes. Then revisit M4c and rerun the adoption gate. M5 and M6 have not run. The 1.7 integration rollback point is `7dbb500ff`; the release branch was not changed.
