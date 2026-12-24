@@ -3,6 +3,10 @@ name: tests
 on:
   workflow_call:
 
+# Pin uv as well as setup-python: the checkout contains a .python-version.
+env:
+  UV_PYTHON: "3.15"
+
 jobs:
   format:
     runs-on: ubuntu-latest
@@ -17,7 +21,7 @@ jobs:
       - name: "Set up Python"
         uses: actions/setup-python@v7
         with:
-          python-version: "3.14"
+          python-version: ${{ env.UV_PYTHON }}
 
       - name: Install the project
         run: |
@@ -39,7 +43,7 @@ jobs:
       - name: "Set up Python"
         uses: actions/setup-python@v7
         with:
-          python-version: "3.14"
+          python-version: ${{ env.UV_PYTHON }}
 
       - name: Set up Java
         uses: actions/setup-java@v6
@@ -67,14 +71,11 @@ jobs:
         run: uv run scripts/check_internal_resources.py
 
   unit-test:
-    name: Unit (Python ${{ matrix.python-version }}, ${{ matrix.shard.name }})
-    env:
-      UV_PYTHON: ${{ matrix.python-version }}
+    name: Unit (${{ matrix.shard.name }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.14", "3.15"]
         shard:
           - name: llm
             paths: tests/unit/fast_agent/llm tests/unit/llm
@@ -101,7 +102,7 @@ jobs:
       - name: "Set up Python"
         uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: ${{ env.UV_PYTHON }}
 
       - name: Install the project
         run: |
@@ -113,8 +114,6 @@ jobs:
           uv run pytest ${{ matrix.shard.paths }} ${{ matrix.shard.args }} -n auto -q -ra --durations=20
 
   integration-test:
-    env:
-      UV_PYTHON: "3.12"
     name: Integration (${{ matrix.name }})
     runs-on: ubuntu-latest
     strategy:
@@ -159,6 +158,7 @@ jobs:
     name: Optional dependency contracts
     runs-on: ubuntu-latest
     env:
+      # onnxruntime 1.32 has no CPython 3.15 wheel.
       UV_PYTHON: "3.14"
       # Exercise the DuckDB CLI's encoding handling, not Python's UTF-8 mode.
       PYTHONUTF8: "0"
@@ -187,20 +187,10 @@ jobs:
               sys.exit("Optional dependency tests must run without skips")
           PY
 
-  test:
-    name: test
-    runs-on: ubuntu-latest
-    needs:
-      - unit-test
-      - integration-test
-      - optional-tests
-    steps:
-      - name: Report combined status
-        run: echo "unit-test, integration-test and optional-tests completed"
-
   package-test:
+    name: Minimum Python (3.12, wheel and runtime)
     env:
-      UV_PYTHON: "3.14"
+      UV_PYTHON: "3.12"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -217,3 +207,24 @@ jobs:
 
       - name: Run package install test
         run: bash scripts/test_package_install.sh
+
+      - name: Exercise async execution, startup imports, terminal handoff and stdio MCP
+        run: |
+          uv run --locked pytest -q -ra \
+            tests/unit/fast_agent/core/test_asyncio_executor.py \
+            tests/unit/fast_agent/ui/live/test_live_startup_imports.py \
+            tests/unit/fast_agent/ui/live/test_startup_workbench_pty.py::test_first_prompt_reports_idle_only_after_startup \
+            tests/integration/api/test_cli_and_mcp_server.py::test_agent_server_stdio_roundtrips_and_lists_prompts
+
+  # Branch protection requires "checks / test". Don't let a failed dependency
+  # turn this into a skipped (and therefore passing) check.
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [unit-test, integration-test, optional-tests, package-test]
+    steps:
+      - name: Require every test job to pass
+        env:
+          JOBS: ${{ toJSON(needs) }}
+        run: jq -e 'all(.[]; .result == "success")' <<< "$JOBS"

@@ -1,0 +1,46 @@
+name: Python compatibility
+
+on:
+  schedule:
+    - cron: "17 4 * * 1" # Weekly, Monday UTC
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      complement-main:
+        description: Skip the 3.15 suites and 3.12 wheel covered by Main Checks
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  compatibility:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13", "3.14", "3.15"]
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          enable-cache: true
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Test installed wheel
+        if: ${{ !inputs.complement-main || matrix.python-version != '3.12' }}
+        run: bash scripts/test_package_install.sh
+
+      # Keep one runner per interpreter outside the latency-sensitive PR path.
+      - name: Run full unit and integration suites
+        if: ${{ !inputs.complement-main || matrix.python-version != '3.15' }}
+        run: |
+          uv sync --locked --group dev
+          uv run pytest tests/unit -n auto --dist=worksteal -q -ra --durations=20
+          uv run pytest tests/integration -n 2 --dist=loadfile -q -ra --durations=20
