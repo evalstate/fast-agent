@@ -426,6 +426,12 @@ class ACPTerminalRuntime:
             )
             return result
 
+        except asyncio.CancelledError:
+            if terminal_id:
+                # Shielded so the cleanup still reaches the client while this task is cancelled.
+                await asyncio.shield(self._kill_and_release_terminal(terminal_id))
+            raise
+
         except Exception as e:
             self.logger.error(
                 f"Error executing terminal command: {e}",
@@ -583,11 +589,7 @@ class ACPTerminalRuntime:
         self, *, terminal_id: str, tool_call_id: str | None
     ) -> CallToolResult:
         self.logger.warning(f"Terminal {terminal_id} timed out after {self.timeout_seconds}s")
-        try:
-            kill_params = {"sessionId": self.session_id, "terminalId": terminal_id}
-            await self.connection._conn.send_request("terminal/kill", kill_params)
-        except Exception as kill_error:
-            self.logger.error(f"Error killing terminal: {kill_error}")
+        await self._kill_terminal(terminal_id)
 
         output_result = await self._terminal_output(terminal_id)
         terminal_output = _coerce_terminal_output_result(output_result)
@@ -629,6 +631,17 @@ class ACPTerminalRuntime:
         if signal:
             result_text = f"{result_text}\n\n[Terminated by signal: {signal}]"
         return f"{result_text}\n\n[Exit code: {exit_code}]"
+
+    async def _kill_terminal(self, terminal_id: str) -> None:
+        try:
+            kill_params = {"sessionId": self.session_id, "terminalId": terminal_id}
+            await self.connection._conn.send_request("terminal/kill", kill_params)
+        except Exception as kill_error:
+            self.logger.error(f"Error killing terminal: {kill_error}")
+
+    async def _kill_and_release_terminal(self, terminal_id: str) -> None:
+        await self._kill_terminal(terminal_id)
+        await self._release_terminal(terminal_id)
 
     async def _release_terminal(self, terminal_id: str) -> None:
         """

@@ -1,5 +1,6 @@
 """Unit tests for ACPTerminalRuntime."""
 
+import asyncio
 import os
 from types import SimpleNamespace
 from typing import Any
@@ -524,6 +525,48 @@ async def test_session_id_in_all_terminal_requests():
         if should_have_session:
             assert "sessionId" in params
             assert params["sessionId"] == "test-session-123"
+
+
+class HangingExitConnection(RecordingConnection):
+    """Connection whose terminal never exits and whose kill request fails."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+        self.waiting = asyncio.Event()
+
+    async def send_request(self, method: str, params: dict | None = None) -> dict:
+        await super().send_request(method, params)
+        if method == "terminal/create":
+            return {"terminalId": "terminal-1"}
+        if method == "terminal/wait_for_exit":
+            self.waiting.set()
+            await asyncio.Event().wait()
+        if method == "terminal/kill":
+            raise RuntimeError("kill failed")
+        return {}
+
+
+@pytest.mark.asyncio
+async def test_cancel_kills_and_releases_terminal() -> None:
+    conn = HangingExitConnection()
+    runtime = ACPTerminalRuntime(
+        connection=SimpleNamespace(_conn=conn),
+        session_id="test-session",
+        activation_reason="test",
+        timeout_seconds=90,
+    )
+    task = asyncio.create_task(runtime.execute({"command": "sleep 60"}))
+    await conn.waiting.wait()
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    expected_params = {"sessionId": "test-session", "terminalId": "terminal-1"}
+    assert conn.calls[2:] == [
+        ("terminal/kill", expected_params),
+        ("terminal/release", expected_params),
+    ]
 
 
 # Note: Timeout handling is difficult to test reliably in unit tests due to
