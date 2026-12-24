@@ -469,7 +469,7 @@ the remaining differences in behavior and the import measurements.
   - Check on upgrade: re-run the real-Monty hint tests and remove or narrow
     individual matchers as upstream Monty adds support for those constructs or
     changes its error wording. If exclusive creation becomes available, also
-    remove the `open(path, "x")` caveat from `edit_file` in `ptc/builtin_docs.py`.
+    remove the create-if-absent guidance in `src/fast_agent/ptc/prompt.py`.
   - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`,
     `tests/unit/fast_agent/ptc/test_ptc_runtime.py`.
 

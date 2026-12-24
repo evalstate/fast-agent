@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from fast_agent.ptc.builtin_docs import MEDIA_FORMATS_META, SHELL_NAME_META, shell_dialect
 from fast_agent.ptc.output import SLICE_FILE_NOTE, PtcOutputGuidance, shell_output_note
+from fast_agent.tools.edit_file_tool import EDIT_FILE_TOOL_NAME
 from fast_agent.utils.tool_names import POLL_PROCESS_TOOL_NAME, PROCESS_TOOL_NAME
 
 if TYPE_CHECKING:
@@ -95,6 +96,7 @@ backticks (`` `...` ``); avoid nesting the same triple-quote delimiter inside a 
 (`return_exceptions=` is unsupported).
 {shell_batch_note}\
 {shell_output_note}\
+{create_note}\
 {io_note}\
 {shared_note}\
 - Use structured results directly. Text is `str` unless it parses as a JSON object or array. \
@@ -159,6 +161,10 @@ _SHARED_NOTE = (
     "process results.\n"
 )
 _IO_NOTE = "- Sandbox Python has no direct access to files, commands or the network.{how}\n"
+_CREATE_NOTE = (
+    "- For create-if-absent text files, use `{editor}` without `old_string`; "
+    'sandbox `open(path, "x")` is unsupported.\n'
+)
 _FILES_NOTE = (
     "- Files are the machine's real files, relative to the working directory. "
     "Use `open()`, `pathlib.Path` and `os` for {access}.{slice_note}{commands}\n"
@@ -172,6 +178,11 @@ _COMMANDS_NOTE = " Use functions for commands and network access."
 _TYPE_CHECK_NOTE = " Type-check failures prevent execution."
 # Each run gets a fresh sandbox; the store is the only state that carries between runs.
 _STORE_NOTE = (
+    "Each run starts in a fresh sandbox; variables, functions and imports reset. "
+    'Persist data with `await store("rows", rows)` then `rows = await load("rows")`.'
+)
+# ptc-vocab-v0: keep the profile comparison arm unchanged.
+_PROFILE_STORE_NOTE = (
     "Each run starts in a fresh sandbox; variables, functions and imports do not carry over. "
     'Use `await store("rows", rows)` then `rows = await load("rows")` in a later run. '
     "`await stored()` lists saved keys and sizes."
@@ -303,6 +314,7 @@ def render_instructions(
     shared = ", ".join(f"`{name}`" for name in catalog.shared_functions if name in upfront_names)
     shell = catalog.shell_function
     attach = catalog.attach_media_function
+    editor = catalog.builtin_function_name(EDIT_FILE_TOOL_NAME) if canonical else None
     return _INSTRUCTIONS.format(
         final_call_note=(
             " Assign the final call's result to a variable to suppress its output."
@@ -322,6 +334,7 @@ def render_instructions(
         shell_exit_note=_SHELL_EXIT_NOTE if shell else "",
         functions_note=_functions_note(catalog),
         search_note=_SEARCH_NOTE if catalog.search_active else "",
+        create_note=_CREATE_NOTE.format(editor=editor) if editor in upfront_names else "",
         io_note=_io_note(catalog, file_read=file_read, file_write=file_write),
         shell_python_note=_shell_python_note(catalog, direct_shell_tool=direct_shell_tool),
         shell_output_note=_shell_output_note(
@@ -332,7 +345,7 @@ def render_instructions(
         shell_batch_note=_SHELL_BATCH_NOTE.format(function=shell.python_name) if shell else "",
         shared_note=_SHARED_NOTE.format(functions=shared) if shared else "",
         input_note=_FREEFORM_INPUT_NOTE if freeform else "",
-        store_note=_STORE_NOTE,
+        store_note=_STORE_NOTE if canonical else _PROFILE_STORE_NOTE,
         type_check_note=_TYPE_CHECK_NOTE if type_check else "",
     )
 

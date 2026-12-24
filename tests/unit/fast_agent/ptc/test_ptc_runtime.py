@@ -2199,7 +2199,8 @@ async def test_nested_ptc_calls_record_start_offset_and_timing_ms(runtime) -> No
 async def test_exclusive_creation_hint_requires_builtin_editor(runtime) -> None:
     user_tool = Tool(name="edit_file", input_schema={"type": "object"})
     for tools in ([], [user_tool]):
-        runtime.model_tools(tools, file_write=True)
+        sandbox = runtime.model_tools(tools, file_write=True)[0]
+        assert "create-if-absent" not in (sandbox.description or "")
         result = await runtime.execute({"code": "open('file.txt', 'x')"}, RecordingDispatcher())
         assert result.is_error
         assert "exclusive creation mode is not supported" in _text(result)

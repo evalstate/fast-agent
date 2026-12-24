@@ -187,7 +187,8 @@ async def test_compact_help_retains_argument_semantics_and_single_staging_rule()
                 assert f"        {arg}: " in entry.stub
         description = (await agent.list_tools()).tools[0].description or ""
         assert "overwrite" in description and "fails if the file exists" in description
-        assert 'unsupported `open(path, "x")`' in description
+        assert description.count('`open(path, "x")`') == 1
+        assert description.index("For create-if-absent") < description.index("- Files are")
         assert "non-overlapping matches" in description
         assert "Assign the final call's result to a variable to suppress its output." in description
         assert "Suppresses normal auto-yield" in description
@@ -457,6 +458,9 @@ async def test_ptc_file_policy_only_off_applies(mode: str) -> None:
         assert surface.find("apply_patch") is None
         assert (surface.find("write_text_file") is None) == (mode == "off")
         assert (surface.find("edit_file") is None) == (mode == "off")
+        assert surface.programmatic is not None
+        instructions = surface.programmatic.instructions
+        assert ("use `edit_file` without `old_string`" in instructions) == (mode != "off")
     finally:
         await agent.shutdown()
 

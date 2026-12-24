@@ -112,10 +112,7 @@ def compact_builtin_docs(function: PtcFunction, tool: Tool) -> PtcFunction:
             "or an error with match locations.",
             path="Absolute or relative file path.",
             new_string="Full contents on create; replacement on edit. Empty deletes matched text.",
-            old_string=(
-                "Exact match. Omit or pass empty to create; fails if the file exists. "
-                'Use this for text files instead of unsupported `open(path, "x")`.'
-            ),
+            old_string="Exact match. Omit or pass empty to create; fails if the file exists.",
             replace_all="Replace all non-overlapping matches. Default: require one match.",
         )
     if tool.name == ATTACH_MEDIA_TOOL_NAME and MEDIA_FORMATS_META in meta:
