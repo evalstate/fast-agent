@@ -2197,7 +2197,13 @@ async def test_workbench_syncs_new_transcript_cards_before_their_children_mount(
         assert not turn_container.query("#peer-header")
         turn_container.sync_turn(turn)
 
-        await pilot.pause()
+        # The sandbox composes a nested stdout widget. Its first Resize can
+        # arrive after the other cards have rendered, even after pilot.pause().
+        sandbox = turn_container.query_one(SandboxCellWidget)
+        async with asyncio.timeout(3):
+            while not sandbox.is_mounted or not sandbox.size.width:
+                await pilot.pause()
+        await pilot.pause()  # Process the Resize posted by layout.
         peer = turn_container.query_one(PeerCardWidget)
         assert "t1k9 w1-tty" in str(peer.query_one("#peer-header", ChromeStatic).render())
         assert "/tmp/fa-report-w1-tty.md" in str(
@@ -2207,7 +2213,6 @@ async def test_workbench_syncs_new_transcript_cards_before_their_children_mount(
         assert "checking worker report" in str(
             thought.query_one("#thought-body", PayloadStatic).render()
         )
-        sandbox = turn_container.query_one(SandboxCellWidget)
         assert "x = 1" in str(sandbox.query_one("#sbx-code", PayloadStatic).render())
         tool = turn_container.query_one(ToolRowWidget)
         assert "a.py" in str(tool.query_one("#tool-header", ChromeStatic).render())
