@@ -65,6 +65,17 @@ When upgrading any dependency listed below:
 
 ---
 
+## `uvloop`
+
+- **Python 3.13 only (`pyproject.toml`)**: keep `uvloop==0.22.1`. Version 0.23.0
+  forwards `eager_start` to the task factory on Python 3.13, where the standard
+  `asyncio.eager_task_factory` installed by Textual does not accept it. This
+  breaks Workbench startup and shutdown. Before unifying the pins, run
+  `uv run --python 3.13 pytest tests/unit/fast_agent/ui/live/test_live_nonblocking_tty_and_signatures.py`
+  on Linux with the candidate version.
+
+---
+
 ## `textual`
 
 - **Fullscreen terminal driver and Workbench sticky scroll (`src/fast_agent/ui/live/fullscreen.py`, `workbench_app.py`)**
