@@ -43,6 +43,17 @@ results from production tables. The catalog filtering test uses a small input
 with duplicates, a retired model, and a second provider, so it can detect broken
 filtering and ordering without copying the live catalog.
 
+## PTC catalog coverage
+
+The canonical vocabulary test checks every model with `auto` and every
+explicit shell profile on a model whose native shell differs from canonical
+PTC. To run the full model × profile matrix instead:
+
+```sh
+FAST_AGENT_TEST_PTC_EXHAUSTIVE=1 uv run --locked pytest -q \
+  tests/unit/fast_agent/ptc/test_ptc_vocabulary.py::test_catalog_ptc_contract
+```
+
 ## Optional dependencies
 
 CI also runs the tests below on Python 3.14 and fails on any skip. The

@@ -128,8 +128,16 @@ async def _model_call(agent: McpAgent, name: str, arguments: dict[str, str]) -> 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["nested", "direct", "off"])
-@pytest.mark.parametrize("names", ["canonical", "profile"])
+@pytest.mark.parametrize(
+    ("mode", "names"),
+    [
+        ("nested", "canonical"),
+        ("direct", "canonical"),
+        ("off", "canonical"),  # PTC naming is ignored when PTC is off.
+        ("nested", "profile"),
+        ("direct", "profile"),
+    ],
+)
 async def test_mcp_direct_and_code_dispatch(
     recording_case: RecordingCase, mode: str, names: Literal["canonical", "profile"]
 ) -> None:
@@ -481,10 +489,16 @@ async def test_mcp_alias_checks_destination_not_other_servers(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("enabled", "names"), [(False, "canonical"), (True, "canonical"), (True, "profile")]
+    ("enabled", "names", "direct"),
+    [
+        (False, "canonical", True),  # A nonempty direct_tools is ignored when PTC is off.
+        (True, "canonical", False),
+        (True, "profile", False),
+        (True, "canonical", True),
+        (True, "profile", True),
+    ],
 )
 @pytest.mark.parametrize("patterns", [[], ["read_text_file"], None])
-@pytest.mark.parametrize("direct", [False, True])
 async def test_mcp_filter_preserves_filesystem_collision_dispatch(
     recording_case: RecordingCase,
     tmp_path: Path,

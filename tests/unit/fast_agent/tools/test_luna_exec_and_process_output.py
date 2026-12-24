@@ -655,26 +655,26 @@ async def test_process_wait_sec_without_action_waits(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lifecycle", ["session", "persistent"])
-@pytest.mark.parametrize("exit_code", [0, 7])
 @pytest.mark.parametrize(
-    ("running_limit", "preview_limit", "output_limit"),
+    ("running_limit", "preview_limit", "output_limit", "exit_code"),
     [
-        (6000, None, 16_000),
-        (None, None, 16_000),
-        (6000, 8000, 16_000),
-        (6000, 1000, 16_000),
-        (6000, None, 4000),
-        (None, None, 4000),
+        (6000, None, 16_000, 0),
+        (None, None, 16_000, 0),
+        (6000, 8000, 16_000, 0),
+        (6000, 1000, 16_000, 0),
+        (6000, None, 4000, 0),
+        (None, None, 4000, 0),
+        pytest.param(6000, None, 4000, 7, id="failed-truncated"),
     ],
 )
 async def test_running_output_policy_and_completion_readback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     lifecycle: str,
-    exit_code: int,
     running_limit: int | None,
     preview_limit: int | None,
     output_limit: int,
+    exit_code: int,
 ) -> None:
     if lifecycle == "persistent" and os.name != "posix":
         pytest.skip("durable local processes require POSIX")

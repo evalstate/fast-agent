@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -86,11 +87,27 @@ SIGNATURES = {
 }
 
 
+def _catalog_ptc_cases() -> list[tuple[ShellToolProfile, str]]:
+    models = sorted(ModelDatabase.MODELS)
+    explicit_profiles: tuple[ShellToolProfile, ...] = (
+        "minimal_process",
+        "grok_shell",
+        "luna_exec",
+        "freeform_shell",
+        "native",
+    )
+    if os.environ.get("FAST_AGENT_TEST_PTC_EXHAUSTIVE") == "1":
+        return [(profile, model) for profile in ("auto", *explicit_profiles) for model in models]
+
+    # Luna defaults to the legacy luna_exec profile (exec), not canonical PTC shell.
+    return [
+        *(("auto", model) for model in models),
+        *((profile, "gpt-5.6-luna") for profile in explicit_profiles),
+    ]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", sorted(ModelDatabase.MODELS))
-@pytest.mark.parametrize(
-    "profile", ["auto", "minimal_process", "grok_shell", "luna_exec", "freeform_shell", "native"]
-)
+@pytest.mark.parametrize(("profile", "model"), _catalog_ptc_cases())
 async def test_catalog_ptc_contract(model: str, profile: ShellToolProfile) -> None:
     agent = McpAgent(
         AgentConfig(name="contract", servers=[], shell=True, model=model, subagents=True),
