@@ -98,12 +98,14 @@ class _IdleTimeoutAsyncStream(AsyncIterator[T]):
         *,
         idle_timeout_seconds: float | None,
         first_event_timeout_seconds: float | None = None,
+        is_startup_event: "Callable[[T], bool] | None" = None,
         monotonic: "Callable[[], float]" = time.monotonic,
     ) -> None:
         self._stream = stream
         self._iterator = stream.__aiter__()
         self._idle_timeout_seconds = idle_timeout_seconds
-        self._first_event_timeout_seconds = first_event_timeout_seconds
+        self._startup_remaining = first_event_timeout_seconds
+        self._is_startup_event = is_startup_event
         self._monotonic = monotonic
         self._events_received = 0
         self._first_event_wait_seconds: float | None = None
@@ -130,11 +132,9 @@ class _IdleTimeoutAsyncStream(AsyncIterator[T]):
     async def __anext__(self) -> T:
         wait_started = self._monotonic()
         next_event = self._iterator.__anext__()
-        active_timeout = (
-            self._first_event_timeout_seconds
-            if self._events_received == 0 and self._first_event_timeout_seconds is not None
-            else self._idle_timeout_seconds
-        )
+        active_timeout = self._startup_remaining
+        if active_timeout is None:
+            active_timeout = self._idle_timeout_seconds
         if active_timeout is None:
             event = await next_event
         else:
@@ -151,6 +151,20 @@ class _IdleTimeoutAsyncStream(AsyncIterator[T]):
                 ) from exc
 
         wait_seconds = self._monotonic() - wait_started
+        if self._startup_remaining is not None:
+            # Lifecycle events can precede prefill. Share one startup budget across
+            # them, never shortening the ordinary per-event idle allowance.
+            if (
+                self._is_startup_event is not None
+                and self._idle_timeout_seconds is not None
+                and self._startup_remaining > self._idle_timeout_seconds
+                and self._is_startup_event(event)
+            ):
+                self._startup_remaining = max(
+                    self._idle_timeout_seconds, self._startup_remaining - wait_seconds
+                )
+            else:
+                self._startup_remaining = None
         if self._events_received == 0:
             self._first_event_wait_seconds = wait_seconds
         else:
@@ -169,6 +183,7 @@ def with_stream_idle_timeout(
     *,
     idle_timeout_seconds: float | None,
     first_event_timeout_seconds: float | None = None,
+    is_startup_event: "Callable[[T], bool] | None" = None,
     monotonic: "Callable[[], float]" = time.monotonic,
 ) -> "_IdleTimeoutAsyncStream[T]":
     """Return a stream iterator that times out only between provider events."""
@@ -177,6 +192,7 @@ def with_stream_idle_timeout(
         stream,
         idle_timeout_seconds=idle_timeout_seconds,
         first_event_timeout_seconds=first_event_timeout_seconds,
+        is_startup_event=is_startup_event,
         monotonic=monotonic,
     )
 

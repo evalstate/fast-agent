@@ -20,7 +20,9 @@ from openai.types.responses import (
 
 from fast_agent import trace
 from fast_agent.llm.provider.openai.codex_responses import CodexResponsesLLM
+from fast_agent.llm.provider.openai.openresponses import OpenResponsesLLM
 from fast_agent.llm.provider.openai.responses import ResponsesLLM
+from fast_agent.llm.provider.streaming_timeouts import StreamIdleTimeoutError
 from fast_agent.llm.request_params import RequestParams
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.types import LlmStopReason
@@ -178,6 +180,40 @@ class _ResponsesSseHarness(_SimulatedSseMixin, ResponsesLLM):
     def __init__(self, *, safety_buffering: bool = False) -> None:
         ResponsesLLM.__init__(self, model="gpt-test", transport="sse")
         self.sse_stream = _DelayedResponsesSseStream(safety_buffering=safety_buffering)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after_output, explicit", [(False, None), (True, None), (False, 45)])
+async def test_local_responses_startup_includes_prefill_after_lifecycle_events(
+    after_output: bool, explicit: int | None
+) -> None:
+    class PrefillStream(_DelayedResponsesSseStream):
+        async def __anext__(self) -> Any:
+            if self._index < 2:
+                event = ("response.created", "response.in_progress")[self._index]
+                self._index += 1
+                return SimpleNamespace(type=event, response=self.final_response)
+            if after_output and self._index == 2:
+                self._index += 1
+                return SimpleNamespace(type="response.output_text.delta", delta="hello")
+            # Surface the active deadline without waiting minutes for it to expire.
+            raise TimeoutError
+
+    class LocalSse(_SimulatedSseMixin, OpenResponsesLLM):
+        pass
+
+    llm = LocalSse(model="local")
+    llm.sse_stream = PrefillStream()
+    params = llm.get_request_params(RequestParams(streaming_timeout=explicit) if explicit else None)
+    with pytest.raises(StreamIdleTimeoutError) as exc:
+        await llm._responses_completion_sse(
+            input_items=[], request_params=params, tools=None, model_name="local"
+        )
+    assert exc.value.events_received == (3 if after_output else 2)
+    if after_output or explicit:
+        assert exc.value.timeout_seconds == (explicit or 300)
+    else:
+        assert 590 < exc.value.timeout_seconds <= 600
 
 
 class _CodexResponsesSseHarness(_SimulatedSseMixin, CodexResponsesLLM):

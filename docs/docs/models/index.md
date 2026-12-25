@@ -601,7 +601,15 @@ Reasoning, Verbosity and Task Budget settings are also available from the `/mode
 
 --8<-- "_generated/streaming_timeout_defaults.md"
 
-Set the maximum time between provider stream events with `streaming_timeout`:
+For local and custom OpenAI-compatible endpoints (`generic`, `openresponses`,
+and dedicated HF endpoints), the automatic limits are 600 seconds for stream
+startup and 300 seconds between events. On Responses SSE, the initial
+`response.created`, `response.queued`, and `response.in_progress` events
+share the startup allowance while the server processes the prompt. Reasoning
+and tool argument deltas count as activity. A request can run longer than
+either limit while events keep arriving.
+
+Set `streaming_timeout` to override **both** limits:
 
 - `responses.gpt-5.5?streaming_timeout=300` waits up to 300 seconds between events.
 - `responses.gpt-5.5?streaming_timeout=none` disables stream-idle enforcement.

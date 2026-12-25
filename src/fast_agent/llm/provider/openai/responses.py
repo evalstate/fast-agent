@@ -149,6 +149,7 @@ _ROUTE_BOUND_CHECKPOINT_ORIGINS = frozenset(
 MIN_RESPONSES_MAX_TOKENS = 16
 DEFAULT_RESPONSES_BASE_URL = "https://api.openai.com/v1"
 RESPONSES_DIAGNOSTICS_CHANNEL = "fast-agent-provider-diagnostics"
+_RESPONSE_STARTUP_EVENTS = {"response.created", "response.in_progress", "response.queued"}
 RESPONSE_INCLUDE_REASONING = "reasoning.encrypted_content"
 RESPONSE_INCLUDE_WEB_SEARCH_SOURCES = "web_search_call.action.sources"
 OPENAI_TOOL_SEARCH_TOOL = {"type": "tool_search", "execution": "server"}
@@ -1901,6 +1902,7 @@ class ResponsesLLM(
                         stream,
                         idle_timeout_seconds=timeout,
                         first_event_timeout_seconds=start_timeout,
+                        is_startup_event=lambda event: event.type in _RESPONSE_STARTUP_EVENTS,
                     )
                     try:
                         response, streamed_summary = await self._process_stream(
