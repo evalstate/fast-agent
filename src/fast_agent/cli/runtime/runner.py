@@ -133,6 +133,9 @@ def run_request(request: AgentRunRequest) -> None:
                 if convert_to_cancel:
                     request_runner_ctrl_c_cancel(main_task)
                     continue
+                if request.mode == "interactive" and not request.is_repl:
+                    # Drain cleanup in finally, not the remainder of the one-shot request.
+                    main_task.cancel()
                 raise
     except SystemExit as exc:
         write_interactive_trace("cli.runner.system_exit", code=exc.code)
