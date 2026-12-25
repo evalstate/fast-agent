@@ -49,7 +49,9 @@ prefers reported costs and can estimate missing costs using its pricing catalog.
 ## Tencent Hy4.1 Flash
 
 `hy4.1-flash` selects `hf.tencent/Hy4.1-flash:deepinfra`. The older
-`hy4-flash` preset still selects Hy4 Flash. The new route supports text and
+`hy4-flash` alias still works but no longer appears in the picker.
+Hy4.1 Flash enables PTC by default; use `hy4.1-flash?ptc=off` to disable it.
+The new route supports text and
 images, tools and structured output, with a 1,048,576-token context and up to
 131,072 output tokens. Reasoning defaults to `high`; use `?reasoning=off` to
 send `reasoning_effort: none` through HF.

@@ -57,8 +57,10 @@ def test_hy4_aliases_resolve_and_shape_default_request(alias: str, expected_mode
 
     hf_entries = ModelSelectionCatalog.list_entries(provider=Provider.HUGGINGFACE)
     matched = [entry for entry in hf_entries if entry.alias == alias]
-    assert len(matched) == 1
-    assert matched[0].model == f"hf.{wire_model}"
+    if alias == "hy4-flash":
+        assert not matched
+    else:
+        assert [entry.model for entry in matched] == [f"hf.{wire_model}"]
 
 
 @pytest.mark.parametrize("alias", ("hy4", "hy4-flash", "hy4.1-flash"))
@@ -88,6 +90,8 @@ def test_hy41_flash_pins_deepinfra_and_keeps_live_limits() -> None:
     assert _request(llm)["model"] == "tencent/Hy4.1-flash:deepinfra"
     assert llm.resolved_model.context_window == 1_048_576
     assert llm.resolved_model.max_output_tokens == 131_072
+    assert llm.resolved_model.resolve_ptc_enabled() is True
+    assert ModelFactory.resolve_model_spec("hy4.1-flash?ptc=off").resolve_ptc_enabled() is False
     assert _request(_llm("hf.tencent/Hy4.1-flash?reasoning=off"))["reasoning_effort"] == "none"
 
 

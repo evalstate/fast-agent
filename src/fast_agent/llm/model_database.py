@@ -1382,7 +1382,7 @@ class ModelDatabase:
     )
 
     HY4_FLASH_HF = _model_variant(HY4_HF, fast=True)
-    HY41_FLASH_HF = _model_variant(HY4_FLASH_HF, max_output_tokens=131_072, ptc_enabled=False)
+    HY41_FLASH_HF = _model_variant(HY4_FLASH_HF, max_output_tokens=131_072)
 
     AMAZON_ERGO_HF = ModelParameters(
         context_window=1_048_576,
