@@ -112,7 +112,7 @@ def iter_jsonl_stream(handle: TextIO) -> Iterable[RowCandidate]:
 
 
 def iter_jsonl_rows(path: Path) -> Iterable[RowCandidate]:
-    with path.open("r", encoding="utf-8") as handle:
+    with path.open("r", encoding="utf-8-sig") as handle:
         yield from iter_jsonl_stream(handle)
 
 
@@ -164,7 +164,7 @@ def _duplicate_csv_headers(fieldnames: Sequence[str]) -> list[str]:
 
 
 def iter_csv_rows(path: Path) -> Iterable[RowCandidate]:
-    with path.open("r", encoding="utf-8", newline="") as handle:
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
         yield from iter_csv_stream(handle)
 
 
@@ -251,7 +251,7 @@ def _iter_hf_text_rows(
         with filesystem.open(source, "rb") as binary_handle:
             import io
 
-            with io.TextIOWrapper(binary_handle, encoding="utf-8", newline="") as text_handle:
+            with io.TextIOWrapper(binary_handle, encoding="utf-8-sig", newline="") as text_handle:
                 if suffix == ".jsonl":
                     yield from iter_jsonl_stream(text_handle)
                 else:
