@@ -75,6 +75,19 @@ def test_deepseek_0731_routes_by_model_id_apply_route_profiles(
     assert request["reasoning_effort"] == effort
 
 
+@pytest.mark.parametrize("effort", [None, "low", "high", "max"])
+def test_nemochonk_mistral_only_sends_explicit_effort(effort: str | None) -> None:
+    model = "mistralai/NemoChonk-Nano-95B-A7B-Preview:mistral"
+    query = f"?reasoning={effort}" if effort else ""
+    request = _factory_request(f"hf.{model}{query}")
+    assert request["model"] == model
+    assert "max_tokens" not in request
+    if effort is None:
+        assert "reasoning_effort" not in request
+    else:
+        assert request["reasoning_effort"] == effort
+
+
 @pytest.mark.parametrize(
     ("model", "reasoning_strength"),
     (

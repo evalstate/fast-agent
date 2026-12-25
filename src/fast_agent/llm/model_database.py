@@ -1200,6 +1200,19 @@ class ModelDatabase:
         default_provider=Provider.HUGGINGFACE,
     )
 
+    NEMOCHONK_NANO = ModelParameters(
+        context_window=1_048_576,
+        max_output_tokens=262_144,
+        tokenizes=OPENAI_VISION,
+        json_mode="schema",
+        reasoning="reasoning_content",
+        # Leave the default to the deployment: HF Mistral advertises high, vLLM uses low.
+        reasoning_effort_spec=ReasoningEffortSpec(
+            kind="effort", allowed_efforts=["low", "high", "max"]
+        ),
+        default_provider=Provider.HUGGINGFACE,
+    )
+
     # No published output ceiling: 128K is a nominal budget; the route omits max_tokens.
     INKLING_2_SMALL_HF = ModelParameters(
         context_window=1_048_576,
@@ -1730,6 +1743,7 @@ class ModelDatabase:
         "meta-models/muse-glimmer-1.5-30b": MUSE_GLIMMER_15,
         "meta-models/muse-glimmer-1.5-30b-nvfp4": MUSE_GLIMMER_15,
         "reflection/beam-1.0-501b-a23b": BEAM_1_HF,
+        "mistralai/nemochonk-nano-95b-a7b-preview": NEMOCHONK_NANO,
         "thinkingmachines/inkling-2-small": INKLING_2_SMALL_HF,
         "thinkingmachines/inkling-2-mini": INKLING_2_SMALL_HF,
         "kimi-k3": KIMI_K3,
@@ -1886,6 +1900,9 @@ class ModelDatabase:
         ),
         (Provider.HUGGINGFACE, "qwen/qwen4-35b-a3b"): "Qwen/Qwen4-35B-A3B",
         (Provider.HUGGINGFACE, "qwen/qwen4-35b-a3b-fp8"): "Qwen/Qwen4-35B-A3B-FP8",
+        (Provider.HUGGINGFACE, "mistralai/nemochonk-nano-95b-a7b-preview"): (
+            "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+        ),
         (Provider.HUGGINGFACE, "thinkingmachines/inkling-2-mini"): (
             "thinkingmachines/Inkling-2-Mini"
         ),

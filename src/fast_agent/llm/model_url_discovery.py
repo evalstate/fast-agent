@@ -589,8 +589,14 @@ async def interrogate_model_url_model(
             model_alias = details.model_alias
             model_root = model_root or props.model_path
             chat_template_caps = details.chat_template_caps
-        if tokenizes is None and listing.input_modalities is not None:
-            tokenizes = llamacpp_input_tokenizes(listing.input_modalities)
+
+    # Some gateways augment the standard vLLM model card with input modalities.
+    if (
+        catalog.server_kind in {"llamacpp", "vllm"}
+        and tokenizes is None
+        and listing.input_modalities is not None
+    ):
+        tokenizes = llamacpp_input_tokenizes(listing.input_modalities)
     parent = _vllm_base_listing(catalog, listing)
     if parent is not None:
         runtime_context_window = runtime_context_window or parent.max_model_len
@@ -741,7 +747,8 @@ def build_ephemeral_model_url_overlay(
             )
             else None
         ),
-        tokenizes=list(runtime_params.tokenizes),
+        # Only live modalities should override an explicit --model-profile.
+        tokenizes=list(discovered.tokenizes) if discovered.tokenizes is not None else None,
         reasoning_effort_spec=(
             caps.reasoning_effort_override(runtime_params.reasoning_effort_spec)
             if caps is not None

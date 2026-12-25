@@ -746,6 +746,14 @@ HUGGINGFACE_ROUTE_PROFILES = RouterProfileRegistry(
             )
         ),
         RouterProfileRule(
+            model="mistralai/nemochonk-nano-95b-a7b-preview",
+            backends=frozenset({"mistral", HUGGINGFACE_CUSTOM_ENDPOINT_BACKEND, None}),
+            profile=HuggingFaceRouteProfile(
+                reasoning=TopLevelReasoningEffort(default_effort=None, toggle_disable=False),
+                omit_default_max_tokens=True,
+            ),
+        ),
+        RouterProfileRule(
             model=_AMAZON_ERGO,
             backends=frozenset({"amazon-bedrock", None}),
             profile=HuggingFaceRouteProfile(

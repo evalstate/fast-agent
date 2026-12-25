@@ -372,6 +372,70 @@ async def test_glimmer_15_discovery_keeps_wire_id_and_live_limits(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("wire_id", "root", "query"),
+    [
+        ("mistralai/NemoChonk-Nano-95B-A7B-Preview", None, ""),
+        ("nano", "mistralai/NemoChonk-Nano-95B-A7B-Preview", ""),
+        ("./mistral-5-nano-mxfp4", None, "profile=mistralai/NemoChonk-Nano-95B-A7B-Preview"),
+    ],
+)
+async def test_vllm_nemochonk_effort_preserves_served_name_and_limits(
+    wire_id: str, root: str | None, query: str
+) -> None:
+    transport = _vllm_transport(wire_id, max_model_len=65_536, root=root)
+    catalog = await discover_model_url_catalog("http://localhost:8000", transport=transport)
+    discovered = await interrogate_model_url_model(
+        catalog=catalog, model_id=wire_id, transport=transport
+    )
+    overlay = build_ephemeral_model_url_overlay(discovered=discovered, catalog=catalog)
+    register_ephemeral_model_overlay(overlay)
+    spec = overlay.name + (f"?{query}" if query else "")
+    prefix = spec + ("&" if query else "?")
+    resolved = ModelFactory.resolve_model_spec(spec)
+    assert resolved.context_window == 65_536
+    assert resolved.max_output_tokens == 65_536
+    assert resolved.model_params is not None
+    assert "image/png" in resolved.model_params.tokenizes
+
+    agent = LlmAgent(AgentConfig("nano"), context=Context(config=Settings()))
+    for effort in (None, "high"):
+        llm = ModelFactory.create_factory(prefix + f"reasoning={effort}" if effort else spec)(agent)
+        assert isinstance(llm, GenericLLM)
+        request = llm._prepare_api_request([], None, llm.default_request_params)
+        assert request["model"] == wire_id
+        assert "max_tokens" not in request
+        if effort is None:
+            assert "reasoning_effort" not in request
+        else:
+            assert request["reasoning_effort"] == effort
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("modalities", [["text"], ["text", "image"]])
+async def test_vllm_gateway_modalities_take_priority_over_explicit_profile(
+    modalities: list[str],
+) -> None:
+    card = {
+        "id": "served",
+        "owned_by": "vllm",
+        "architecture": {"input_modalities": modalities},
+    }
+    transport, _ = _mock_transport({"/v1/models": (200, {"data": [card]})})
+    catalog = await discover_model_url_catalog("http://localhost:8000", transport=transport)
+    discovered = await interrogate_model_url_model(
+        catalog=catalog, model_id="served", transport=transport
+    )
+    overlay = build_ephemeral_model_url_overlay(discovered=discovered, catalog=catalog)
+    register_ephemeral_model_overlay(overlay)
+    resolved = ModelFactory.resolve_model_spec(
+        f"{overlay.name}?profile=mistralai/NemoChonk-Nano-95B-A7B-Preview"
+    )
+    assert resolved.model_params is not None
+    assert ("image/png" in resolved.model_params.tokenizes) == ("image" in modalities)
+
+
+@pytest.mark.asyncio
 async def test_discover_vllm_matches_model_database_by_root_and_overrides_context(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

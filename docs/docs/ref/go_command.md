@@ -397,6 +397,21 @@ fast-agent --model-url "https://<endpoint>.endpoints.huggingface.cloud" --model-
 fast-agent --model-url http://localhost:8000 --model "?reasoning=medium" --url https://mcp.example.com/mcp --auth "$MCP_TOKEN"
 ```
 
+vLLM's standard model listing does not say which reasoning levels the model
+accepts. If the server lists a local path or alias instead of the repository ID,
+use `--model-profile` to select the model's capabilities without changing the
+name sent to the server:
+
+```bash
+fast-agent --model-url http://localhost:8000 \
+  --model-profile mistralai/NemoChonk-Nano-95B-A7B-Preview \
+  --model '?reasoning=high'
+```
+
+For NemoChonk Nano, `low`, `high` and `max` set the top-level `reasoning_effort`
+field. Omit `?reasoning=...` to keep the server default. [Mistral's vLLM fork](https://github.com/mistral/Mistral5-NemoChonk-Preview)
+documents `low`, while the Hugging Face `:mistral` route advertises `high`.
+
 How `--model-url` resolves the endpoint:
 
 - **URL normalization and backend detection:** Accepts a bare origin or `.../v1` (schemeless `*.endpoints.huggingface.cloud` defaults to `https://`; embedded URL userinfo is rejected), probes `GET <base_url>/models`, and auto-detects **llama.cpp** (`owned_by == "llamacpp"` or `GET /props`), **vLLM** (`owned_by == "vllm"`, plus optional `GET /version`), or a **generic OpenAI-compatible** endpoint.
