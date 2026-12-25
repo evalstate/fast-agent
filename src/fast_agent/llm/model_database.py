@@ -134,6 +134,9 @@ class ModelParameters(BaseModel):
     long_context_window: int | None = None
     """Optional extended context window when explicitly requested by query params."""
 
+    openresponses_plain_reasoning: bool = False
+    """OpenResponses accepts explicit effort and plain reasoning items, not encrypted replay."""
+
     response_transports: tuple[Literal["sse", "websocket"], ...] | None = None
     """Supported transports for Responses APIs, if the model exposes alternatives."""
 
@@ -1206,6 +1209,7 @@ class ModelDatabase:
         tokenizes=OPENAI_VISION,
         json_mode="schema",
         reasoning="reasoning_content",
+        openresponses_plain_reasoning=True,
         # Leave the default to the deployment: HF Mistral advertises high, vLLM uses low.
         reasoning_effort_spec=ReasoningEffortSpec(
             kind="effort", allowed_efforts=["low", "high", "max"]

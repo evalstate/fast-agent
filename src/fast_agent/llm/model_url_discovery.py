@@ -717,6 +717,7 @@ def build_ephemeral_model_url_overlay(
     catalog: ModelUrlDiscoveryCatalog,
     overlay_name: str | None = None,
     unique_route: bool = False,
+    use_responses: bool = False,
 ) -> LoadedModelOverlay:
     """Build an in-memory runnable overlay for `fast-agent --model-url`."""
     resolved_name = overlay_name or default_model_url_overlay_name(
@@ -726,10 +727,8 @@ def build_ephemeral_model_url_overlay(
     if unique_route and not overlay_name:
         # Keep picker routes distinct without treating their keys as user-chosen aliases.
         resolved_name = f"{resolved_name[:48]}-{uuid4().hex[:16]}"
-    runtime_params = build_model_url_runtime_model_parameters(
-        discovered,
-        provider=catalog.auth.provider,
-    )
+    provider = Provider.OPENRESPONSES if use_responses else catalog.auth.provider
+    runtime_params = build_model_url_runtime_model_parameters(discovered, provider=provider)
     conn_auth, conn_api_key_env, override_api_key = catalog.auth.overlay_connection_auth()
     model_leaf = discovered.listing.model_id.rsplit("/", 1)[-1] or discovered.listing.model_id
     label = discovered.model_alias or model_leaf
@@ -772,7 +771,7 @@ def build_ephemeral_model_url_overlay(
     )
     manifest = ModelOverlayManifest(
         name=resolved_name,
-        provider=catalog.auth.provider,
+        provider=provider,
         model=discovered.listing.model_id,
         profile=discovered.matched_database_model,
         connection=ModelOverlayConnection(

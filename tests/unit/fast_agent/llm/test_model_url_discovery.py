@@ -660,6 +660,37 @@ def test_go_cli_model_url_option_validation_and_routing() -> None:
     )
 
 
+def test_model_url_responses_preserves_alias_and_sends_only_explicit_effort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = _vllm_transport(
+        "nano:local", max_model_len=65536, root="mistralai/NemoChonk-Nano-95B-A7B-Preview"
+    )
+
+    async def discover(url: str, **kwargs: object):
+        return await discover_model_url_catalog(url, transport=transport, allow_implicit_auth=False)
+
+    monkeypatch.setattr("fast_agent.llm.model_url_discovery.discover_model_url_catalog", discover)
+    spec = _resolve_model_url_model(
+        model_url="http://localhost:8000",
+        model_api="responses",
+        model_auth=None,
+        model_api_key_env=None,
+        requested_model=None,
+        config_path=None,
+        quiet=True,
+    )
+    agent = LlmAgent(AgentConfig("nano"), context=Context(config=Settings()))
+    for query, expected in [("", None), ("?reasoning=high", {"effort": "high"})]:
+        llm = ModelFactory.create_factory(spec + query)(agent)
+        assert isinstance(llm, OpenResponsesLLM)
+        args = llm._build_response_args([], llm.default_request_params, None)
+        assert args["model"] == "nano:local"
+        assert args["store"] is False
+        assert args.get("reasoning") == expected
+        assert not {"reasoning_effort", "max_output_tokens", "include"} & args.keys()
+
+
 def test_resolve_model_url_model_preserves_query_suffix_and_does_not_print_secret(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -785,7 +816,9 @@ async def test_no_auth_model_url_overlay_constructs_openai_client_without_api_ke
     ],
     ids=["generic-unauthenticated", "generic-explicit-auth", "hf-auth"],
 )
+@pytest.mark.parametrize("use_responses", [False, True])
 async def test_model_url_overlay_suppresses_inherited_provider_and_sdk_ambient_headers(
+    use_responses: bool,
     monkeypatch: pytest.MonkeyPatch,
     url: str,
     model_auth: str | None,
@@ -820,20 +853,25 @@ async def test_model_url_overlay_suppresses_inherited_provider_and_sdk_ambient_h
         discovered=discovered,
         catalog=catalog,
         overlay_name=overlay_name,
+        use_responses=use_responses,
     )
     register_ephemeral_model_overlay(overlay)
 
     context = Context(config=settings)
     agent = LlmAgent(AgentConfig(f"agent-{overlay_name}"), context=context)
     llm = ModelFactory.create_factory(overlay.name)(agent, context=context)
-    assert isinstance(llm, (GenericLLM, HuggingFaceLLM))
+    if use_responses:
+        assert isinstance(llm, OpenResponsesLLM)
+        client = llm._responses_client()
+    else:
+        assert isinstance(llm, (GenericLLM, HuggingFaceLLM))
+        client = llm._openai_client()
     assert llm._default_headers() == {}
-    client = llm._openai_client()
     built = client._build_request(
         FinalRequestOptions(
             method="post",
-            url="/chat/completions",
-            json_data={"model": "served-model", "messages": []},
+            url="/responses" if use_responses else "/chat/completions",
+            json_data={"model": "served-model"},
         )
     )
     lower_headers = {k.lower(): v for k, v in built.headers.items()}

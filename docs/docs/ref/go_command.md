@@ -412,6 +412,19 @@ For NemoChonk Nano, `low`, `high` and `max` set the top-level `reasoning_effort`
 field. Omit `?reasoning=...` to keep the server default. [Mistral's vLLM fork](https://github.com/mistral/Mistral5-NemoChonk-Preview)
 documents `low`, while the Hugging Face `:mistral` route advertises `high`.
 
+Chat Completions is the default. For servers that implement `POST /v1/responses`,
+opt in to the experimental OpenResponses route with `--model-api responses`:
+
+```bash
+fast-agent --model-url http://localhost:8000 --model-api responses \
+  --model-profile mistralai/NemoChonk-Nano-95B-A7B-Preview \
+  --model '?reasoning=high'
+```
+
+Discovery still uses the model listing, not a generation probe. The Responses
+route sends `reasoning.effort` for Nano and replays tool history client-side
+with `store: false`. It does not retry a failed request on a different API.
+
 How `--model-url` resolves the endpoint:
 
 - **URL normalization and backend detection:** Accepts a bare origin or `.../v1` (schemeless `*.endpoints.huggingface.cloud` defaults to `https://`; embedded URL userinfo is rejected), probes `GET <base_url>/models`, and auto-detects **llama.cpp** (`owned_by == "llamacpp"` or `GET /props`), **vLLM** (`owned_by == "vllm"`, plus optional `GET /version`), or a **generic OpenAI-compatible** endpoint.
