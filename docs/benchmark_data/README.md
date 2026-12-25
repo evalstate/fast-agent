@@ -119,7 +119,8 @@ replacement lineage and usage completeness still come from Harbor/bench-run. A
 missing scored v2 file, invalid scan or disagreement with Harbor stops generation.
 The private event journal is never an alternative.
 
-The two native Glimmer TB4.1 releases have an explicit exception for one trial each.
+The two native Glimmer TB4.1 releases and the 0.11.5 Sol Medium TB4.1 release
+have an explicit exception for one trial each.
 Both the site `bucket` and the public release cohort must list the same reported trial
 folders in `atif_v1_only_trials`. Only those folders use their digest-checked original
 `agent/trajectory.json` and Harbor usage. A v2 file in an exception folder or any
