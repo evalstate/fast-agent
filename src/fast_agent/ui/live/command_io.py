@@ -1051,6 +1051,10 @@ def _live_help_markdown(
         "- Standard commands: `/model` / `/model switch`, `/image-gen`, `/tools` / `/tools select`, `/a2a`, `/tasks`, `/events`, `/process`, `/skills`, `/session`, `/compact`, `/warm`, `/prompts`, `/system`, `/usage`, `/subagents`, `/card`, `/agent`, `/plugins` (`/plugins review`), `/reload`, `/attach`, `!` / `!cmd` / `!!` / `!!!cmd`\n"
         "- Model shortcuts: `Shift+Tab` service tier · `F5` agent mode · `F6` reasoning · `F7` verbosity · `F8` web search · `F9` web fetch\n"
     )
+    newline_aliases = (
+        "- Newline shortcuts: `Shift+Enter` and `Alt+Enter` insert a newline in either mode; `Ctrl+M` does too when the terminal reports it separately from `Enter`.\n"
+        "  Legacy terminal input often merges `Ctrl+M` with `Enter`, so its existing mode-dependent `Enter` behavior is preserved.\n"
+    )
     plugin_line = ""
     bindings = getattr(plugin_keymap, "bindings", None)
     if bindings:
@@ -1062,12 +1066,14 @@ def _live_help_markdown(
         return (
             "Live stream commands & keys:\n"
             + common_cmds
-            + "- Keys: `Ctrl+O` full-screen view · `Shift+Enter` newline · `Ctrl+Z` undo · `Alt+R` reflow · `Ctrl+L` redraw · `Esc` stop/close"
+            + newline_aliases
+            + "- Keys: `Ctrl+O` full-screen view · `Shift+Enter` / `Alt+Enter` newline · `Ctrl+Z` undo · `Alt+R` reflow · `Ctrl+L` redraw · `Esc` stop/close"
             + plugin_line
         )
     return (
         "Live transcript / workbench commands & keys:\n"
         + common_cmds
+        + newline_aliases
         + "- Keys: `Ctrl+O` stream view · `Shift+Up` focus transcript · `F4` inspector · `Ctrl+Y` copy latest · `Alt+Y` copy picker · `Ctrl+L` clear screen · `Ctrl+G`/`F5` cycle agent · `Esc` stop/close"
         + plugin_line
     )

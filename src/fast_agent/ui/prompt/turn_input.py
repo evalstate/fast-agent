@@ -711,7 +711,7 @@ class TurnInputReader:
 
         key = key_press.key
         if key in (Keys.ControlM, Keys.ControlJ):
-            if self._multiline:
+            if key == Keys.ControlJ and self._multiline:
                 self._submit_draft()
             else:
                 self._clear_completions()

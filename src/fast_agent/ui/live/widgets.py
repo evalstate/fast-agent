@@ -4529,25 +4529,18 @@ class _ComposerTextArea(TextArea):
     async def _on_key(self, event: events.Key) -> None:
         multiline = bool(getattr(self.app, "multiline_mode", False))
         comp = self._composer_parent()
-        if event.key == "enter":
+        if event.key in ("enter", "ctrl+j", "shift+enter", "alt+enter", "ctrl+m"):
             event.prevent_default()
             event.stop()
-            checker = getattr(self.app, "consume_suppressed_hc_enter", None)
-            if callable(checker) and checker():
-                return
-            if comp is not None and comp.has_selected_completion():
-                comp.accept_completion()
-                return
-            if multiline:
-                self.insert("\n")
-                return
-            if comp is not None:
-                comp.submit()
-            return
-        if event.key in ("shift+enter", "ctrl+j", "alt+enter"):
-            event.prevent_default()
-            event.stop()
-            if multiline:
+            if event.key == "enter":
+                checker = getattr(self.app, "consume_suppressed_hc_enter", None)
+                if callable(checker) and checker():
+                    return
+                if comp is not None and comp.has_selected_completion():
+                    comp.accept_completion()
+                    return
+            submit_key = "ctrl+j" if multiline else "enter"
+            if event.key == submit_key:
                 if comp is not None:
                     comp.submit()
             else:

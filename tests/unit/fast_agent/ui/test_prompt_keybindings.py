@@ -169,6 +169,18 @@ def test_ctrl_c_binding_exits_with_prompt_input_interrupt() -> None:
     assert isinstance(app.exception, PromptInputInterrupt)
 
 
+def test_alt_enter_inserts_newline_in_classic_prompt() -> None:
+    kb = create_keybindings()
+    binding = _binding_for(kb, Keys.Escape, Keys.ControlM)
+    buffer = Buffer()
+    buffer.text = "first"
+    buffer.cursor_position = len(buffer.text)
+
+    binding.handler(SimpleNamespace(current_buffer=buffer, app=None))
+
+    assert buffer.text == "first\n"
+
+
 @pytest.mark.asyncio
 async def test_alt_v_pastes_clipboard_image_as_attachment(monkeypatch, tmp_path) -> None:
     image_path = tmp_path / "clipboard.png"

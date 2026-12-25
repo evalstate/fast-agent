@@ -905,11 +905,11 @@ def test_turn_input_reader_ctrl_t_toggles_multiline_mid_turn(pipe: PipeInput) ->
     assert toggled == [True, False]
     assert reader.snapshot().multiline is False
 
-    # Alt+Enter inserts newline in normal mode, and submits in multiline mode
+    # Alt+Enter inserts a newline in both modes. Ctrl+J submits in multiline mode.
     pipe.send_text("a\x1b\rb\r")
     assert reader.take_messages() == ["a\nb"]
-    pipe.send_text("\x14c\rd\x1b\r")
-    assert reader.take_messages() == ["c\nd"]
+    pipe.send_text("\x14c\rd\x1b\r\n")
+    assert reader.take_messages() == ["c\nd\n"]
 
 
 def test_ctrl_t_redraws_dock_hint_without_editing_the_draft(pipe: PipeInput) -> None:
@@ -929,7 +929,7 @@ def test_ctrl_t_redraws_dock_hint_without_editing_the_draft(pipe: PipeInput) -> 
         unsubscribe()
 
     assert len(hints) == 2
-    assert "Alt+⏎ submit" in hints[0]
+    assert "Alt+⏎ newline" in hints[0]
     assert "Alt+⏎ newline" in hints[1]
 
 
