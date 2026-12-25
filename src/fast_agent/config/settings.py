@@ -406,6 +406,7 @@ class Settings(BaseSettings):
     _fast_agent_global_plugin_home: str | None = PrivateAttr(default=None)
     _fast_agent_no_home: bool = PrivateAttr(default=False)
     _fast_agent_settings_source: Literal["manual", "discovered"] = PrivateAttr(default="manual")
+    _parallel_stdio_startup: bool = PrivateAttr(default=False)
     _herdr_interactive: bool = PrivateAttr(default=False)
     _herdr_override: bool | None = PrivateAttr(default=None)
     _herdr_worker_parent: str | None = PrivateAttr(default=None)

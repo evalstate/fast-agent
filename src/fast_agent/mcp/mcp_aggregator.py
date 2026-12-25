@@ -914,7 +914,7 @@ class MCPAggregator(ContextDependent):
 
     async def load_servers(self, *, force_connect: bool = False) -> None:
         """
-        Discover tools from each server in parallel and build an index of namespaced tool names.
+        Overlap local handshakes, then discover and index tools in configured order.
         Also populate the prompt cache.
 
         Set force_connect=True to override load_on_start guards (e.g., when a user issues /connect).
@@ -953,7 +953,10 @@ class MCPAggregator(ContextDependent):
 
     def _start_local_connections(self) -> None:
         """Overlap stdio handshakes, never registry commits or interactive OAuth."""
-        if not self._owns_connection_manager or not startup_screen_pending():
+        if not self._owns_connection_manager:
+            return
+        settings = self._require_context().config
+        if not (startup_screen_pending() or (settings and settings._parallel_stdio_startup)):
             return
         local = {}
         for name in self._configured_server_names:

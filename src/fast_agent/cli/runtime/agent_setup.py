@@ -1257,6 +1257,7 @@ def _build_fast_agent(request: AgentRunRequest):
         fast._settings._herdr_override = request.herdr if request.is_repl else bool(request.herdr)
         fast._settings._herdr_worker_parent = request.herdr_worker_parent
 
+    fast._settings._parallel_stdio_startup = request.mode == "interactive" and not request.is_repl
     if not request.is_repl and not runtime_quiet and fast._settings.logger.show_chat:
         # Scrollback installs its own event-bus listener. Prevent the Rich dock
         # from painting during Core.initialize before scrollback owns stdout.
