@@ -9,7 +9,7 @@ import pytest
 @pytest.fixture
 def generate(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "docs"))
-    import generate_benchmark_data as generator
+    from docs import generate_benchmark_data as generator
 
     monkeypatch.setattr(generator, "DATA_DIR", tmp_path)
     return generator
