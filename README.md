@@ -21,7 +21,7 @@ Requires Python 3.12+ and [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
 # Install or upgrade the CLI
-uv tool install -U fast-agent-mcp
+uv tool install -U --python 3.12 fast-agent-mcp
 
 # Verify providers, OAuth, and terminal capabilities
 fast-agent check
