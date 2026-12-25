@@ -560,3 +560,25 @@ def test_parquet_rows_and_count_with_duckdb_engine(tmp_path):
     assert [
         row.row for row in iter_parquet_rows([str(path)], sql="SELECT count(*) AS n FROM input")
     ] == [{"n": 5}]
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+@pytest.mark.parametrize(
+    ("filename", "content"),
+    [
+        ("rows.csv", "name,city\nAda,London\nBob,Paris\n"),
+        (
+            "rows.jsonl",
+            '{"name": "Ada", "city": "London"}\n{"name": "Bob", "city": "Paris"}\n',
+        ),
+    ],
+)
+def test_text_input_accepts_a_byte_order_mark(tmp_path, filename, content, encoding):
+    path = tmp_path / filename
+    path.write_bytes(content.encode(encoding))
+    uri = f"hf://datasets/org/data/{filename}"
+    filesystem = FakeHfFileSystem({uri: content.encode(encoding)})
+
+    expected = [{"name": "Ada", "city": "London"}, {"name": "Bob", "city": "Paris"}]
+    assert [row.row for row in iter_input_rows(path)] == expected
+    assert [row.row for row in iter_hf_rows(uri, filesystem=filesystem)] == expected
