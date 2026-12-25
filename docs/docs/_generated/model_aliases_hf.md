@@ -33,6 +33,7 @@
 | `gpt-oss-20b` | `hf.openai/gpt-oss-20b` |
 | `hy4` | `hf.tencent/Hy4:deepinfra` |
 | `hy4-flash` | `hf.tencent/Hy4-flash:deepinfra` |
+| `hy4.1-flash` | `hf.tencent/Hy4.1-flash:deepinfra` |
 | `inkling` | `hf.thinkingmachines/Inkling-2-Small:deepinfra` |
 | `kimi` | `hf.moonshotai/Kimi-K3.1-Pro:fireworks-ai` |
 | `Kimi K3 (fireworks-ai)` | `hf.moonshotai/Kimi-K3:fireworks-ai` |
@@ -48,6 +49,7 @@
 | `meta-models/muse-glimmer-1.5-30b-nvfp4` | `meta-models/muse-glimmer-1.5-30b-nvfp4` |
 | `meta-models/muse-glimmer-30b` | `meta-models/muse-glimmer-30b` |
 | `minimax2.5` | `hf.MiniMaxAI/MiniMax-M2.5:digitalocean?temperature=1.0&top_p=0.95&top_k=40` |
+| `mistralai/nemochonk-nano-95b-a7b-preview` | `mistralai/nemochonk-nano-95b-a7b-preview` |
 | `moonshotai/kimi-k2` | `moonshotai/kimi-k2` |
 | `moonshotai/kimi-k2-instruct-0905` | `moonshotai/kimi-k2-instruct-0905` |
 | `moonshotai/kimi-k2-thinking` | `moonshotai/kimi-k2-thinking` |
@@ -72,6 +74,7 @@
 | `reflection/beam-1.0-501b-a23b` | `reflection/beam-1.0-501b-a23b` |
 | `tencent/hy4` | `tencent/hy4` |
 | `tencent/hy4-flash` | `tencent/hy4-flash` |
+| `tencent/hy4.1-flash` | `tencent/hy4.1-flash` |
 | `thinkingmachines/inkling-2-mini` | `thinkingmachines/inkling-2-mini` |
 | `thinkingmachines/inkling-2-small` | `thinkingmachines/inkling-2-small` |
 | `zai-org/glm-5.2` | `zai-org/glm-5.2` |

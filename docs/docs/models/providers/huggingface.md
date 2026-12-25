@@ -46,6 +46,19 @@ with the inference usage. The session summary and ATIF export include a total
 only when every recorded inference has a known cost. The `usage-tracker` plugin
 prefers reported costs and can estimate missing costs using its pricing catalog.
 
+## Tencent Hy4.1 Flash
+
+`hy4.1-flash` selects `hf.tencent/Hy4.1-flash:deepinfra`. The older
+`hy4-flash` preset still selects Hy4 Flash. The new route supports text and
+images, tools and structured output, with a 1,048,576-token context and up to
+131,072 output tokens. Reasoning defaults to `high`; use `?reasoning=off` to
+send `reasoning_effort: none` through HF.
+
+```bash
+fast-agent --model hy4.1-flash
+fast-agent --model 'hy4.1-flash?reasoning=off'
+```
+
 ## Inference Provider changes — 23 December 2026
 
 The [HF router catalog](https://router.huggingface.co/v1/models) no longer lists

@@ -1382,6 +1382,7 @@ class ModelDatabase:
     )
 
     HY4_FLASH_HF = _model_variant(HY4_HF, fast=True)
+    HY41_FLASH_HF = _model_variant(HY4_FLASH_HF, max_output_tokens=131_072, ptc_enabled=False)
 
     AMAZON_ERGO_HF = ModelParameters(
         context_window=1_048_576,
@@ -1705,6 +1706,7 @@ class ModelDatabase:
         "hy4-flash-dev": HY4_FLASH_DEV,
         "tencent/hy4": HY4_HF,
         "tencent/hy4-flash": HY4_FLASH_HF,
+        "tencent/hy4.1-flash": HY41_FLASH_HF,
         # Amazon FMR models
         "amazon-fmr/ergo": AMAZON_ERGO_HF,
         # Google Gemini Models (vanilla aliases and versioned)
@@ -1915,6 +1917,7 @@ class ModelDatabase:
         ),
         (Provider.HUGGINGFACE, "tencent/hy4"): "tencent/Hy4",
         (Provider.HUGGINGFACE, "tencent/hy4-flash"): "tencent/Hy4-flash",
+        (Provider.HUGGINGFACE, "tencent/hy4.1-flash"): "tencent/Hy4.1-flash",
         (Provider.HUGGINGFACE, "amazon-fmr/ergo"): "Amazon-FMR/Ergo",
     }
 

@@ -274,6 +274,11 @@ class ModelSelectionCatalog:
                 display_label="Hy4 (deepinfra)",
             ),
             _builtin_entry(
+                "hy4.1-flash",
+                display_label="Hy4.1 Flash (deepinfra)",
+                fast=True,
+            ),
+            _builtin_entry(
                 "hy4-flash",
                 display_label="Hy4 Flash (deepinfra)",
                 fast=True,

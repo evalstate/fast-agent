@@ -4450,6 +4450,28 @@
       }
     },
     {
+      "id": "tencent-hy4.1-flash-hf-deepinfra",
+      "match": {
+        "model": {
+          "values": [
+            "tencent/hy4.1-flash"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "deepinfra"
+        ]
+      },
+      "rates": {
+        "input": "0.056",
+        "output": "0.2248",
+        "cache_read": "0.0024"
+      }
+    },
+    {
       "id": "deepseek-v4.1-flash-1017-hf-fireworks-ai",
       "match": {
         "model": {
