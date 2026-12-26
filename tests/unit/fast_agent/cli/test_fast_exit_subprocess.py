@@ -65,11 +65,12 @@ def _assert_fast_exit(tmp_path: Path) -> None:
     events = [json.loads(line) for line in (tmp_path / "shutdown.jsonl").read_text().splitlines()]
     decisions = [event for event in events if event["event"] == "shutdown.fast_exit"]
     assert len(decisions) == 1, events
+    assert decisions[0]["policy"] == "auto"
     assert decisions[0]["selected"] is True, decisions[0]
     assert (tmp_path / "gc-probe").read_text() == "frozen"
 
 
-def test_auto_one_shot_finishes_writes_and_reaps_mcp(
+def test_default_one_shot_finishes_writes_and_reaps_mcp(
     tmp_path: Path, cli_env: dict[str, str]
 ) -> None:
     (tmp_path / "probe.py").write_text(
@@ -97,7 +98,7 @@ Path("mcp.closed").touch()
             "run.atif.jsonl",
         ],
         cwd=tmp_path,
-        env={**cli_env, "FAST_AGENT_SHUTDOWN": "auto"},
+        env=cli_env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -121,7 +122,7 @@ Path("mcp.closed").touch()
     _assert_fast_exit(tmp_path)
 
 
-def test_auto_ctrl_d_restores_terminal(tmp_path: Path, cli_env: dict[str, str]) -> None:
+def test_default_ctrl_d_restores_terminal(tmp_path: Path, cli_env: dict[str, str]) -> None:
     termios = pytest.importorskip("termios")
     master, slave = os.openpty()
     try:
@@ -130,7 +131,7 @@ def test_auto_ctrl_d_restores_terminal(tmp_path: Path, cli_env: dict[str, str]) 
         with subprocess.Popen(
             GO,
             cwd=tmp_path,
-            env={**cli_env, "FAST_AGENT_SHUTDOWN": "auto"},
+            env=cli_env,
             stdin=slave,
             stdout=slave,
             stderr=slave,
@@ -160,13 +161,14 @@ def test_auto_ctrl_d_restores_terminal(tmp_path: Path, cli_env: dict[str, str]) 
 @pytest.mark.parametrize(
     ("argv", "policy", "code"),
     [
-        pytest.param((*GO, "--message", "ok"), None, 0, id="default"),
-        pytest.param((*GO, "--prompt-file", "missing.txt"), "auto", 1, id="failed-turn"),
+        pytest.param((*GO, "--message", "ok"), "normal", 0, id="opt-out"),
+        pytest.param((*GO, "--message", "ok"), "unknown", 0, id="unknown-policy"),
+        pytest.param((*GO, "--prompt-file", "missing.txt"), None, 1, id="failed-turn"),
         pytest.param((*GO, "--no-home", "--message", "ok"), "fast", 0, id="no-home"),
         pytest.param((*CLI, "--help"), "fast", 0, id="help"),
     ],
 )
-def test_no_freeze_outside_opted_in_success(
+def test_no_freeze_when_disabled_or_ineligible(
     tmp_path: Path, cli_env: dict[str, str], argv: tuple[str, ...], policy: str | None, code: int
 ) -> None:
     if policy:

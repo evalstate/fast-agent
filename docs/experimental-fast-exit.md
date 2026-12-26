@@ -1,20 +1,25 @@
-# Experimental standalone CLI shutdown
+# Standalone CLI shutdown
 
-Normal CPython shutdown is the default. To try the experiment in a checkout:
+The standalone CLI defaults to `FAST_AGENT_SHUTDOWN=auto` on CPython.
+Set `FAST_AGENT_SHUTDOWN=normal` to restore ordinary interpreter shutdown.
+Other Python implementations always use normal shutdown.
+
+To monitor decisions in a checkout:
 
 ```bash
-FAST_AGENT_SHUTDOWN=auto uv run python -m fast_agent.cli go --model passthrough
+export FAST_AGENT_SHUTDOWN_DEBUG_TRACE="$HOME/fast-agent-shutdown.jsonl"
+uv run python -m fast_agent.cli go --model passthrough -m hello
+grep '"shutdown.fast_exit"' "$FAST_AGENT_SHUTDOWN_DEBUG_TRACE" | tail -1
 ```
 
-Send a message, then press Ctrl+D on an empty composer. To see the decision,
-set `FAST_AGENT_SHUTDOWN_DEBUG_TRACE` to a local JSONL file. The
-`shutdown.fast_exit` event reports `selected`, `blockers`, and `missing`.
-No decision event means the hook was not armed (or the trace could not be written).
+The trace appends records across runs. The `shutdown.fast_exit` event reports
+`policy`, `selected`, `blockers`, and `missing`. No decision event for a run
+means the hook was not armed (or the trace could not be written).
 Use an updated `fast-agent` console script or `python -m fast_agent.cli`;
 a previously installed launcher may still call the embedded entry point.
 
-- `normal` (also unset or unknown): unchanged interpreter shutdown.
-- `auto`: opt in for ordinary, session-backed interactive and one-shot runs.
+- `normal` (also empty or unknown values): unchanged interpreter shutdown.
+- `auto` (default): consider session-backed interactive and one-shot runs.
   Declarative agent and tool cards are eligible, including those discovered
   in the home directory. Watch/reload, configured plugin tools or review/turn
   hooks, and custom environments still opt out.
@@ -33,6 +38,6 @@ unexpected GC state, collects unreachable cycles, then rechecks before calling
 **Limit:** this is evidence about known cleanup paths, not proof that every
 extension has flushed its data. Freezing can prevent destructors from running
 for objects still referenced by module globals. Third-party code may retain
-such objects without the CLI knowing. Leave the switch unset if that matters.
-Use per-command opt-in, not a global environment setting. Set `normal` or
-unset the variable to compare or revert.
+such objects without the CLI knowing. For example, a temporary file held in
+a cycle by a module global may remain after exit. Use `FAST_AGENT_SHUTDOWN=normal`
+if you depend on this cleanup.
