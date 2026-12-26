@@ -456,6 +456,7 @@ class LoadedModelOverlay:
     override_api_key: str | None = field(default=None, repr=False)
     preserve_wire_model_name: bool = False
     isolate_origin_headers: bool = False
+    default_plain_reasoning: bool = False
     display_name_override: str | None = None
 
     @property
@@ -592,12 +593,13 @@ class LoadedModelOverlay:
             return None
 
         if existing is not None:
-            return existing.model_copy(
-                update=self._existing_model_update_payload(
-                    context_window=context_window,
-                    max_output_tokens=max_output_tokens,
-                )
+            update = self._existing_model_update_payload(
+                context_window=context_window,
+                max_output_tokens=max_output_tokens,
             )
+            if self.default_plain_reasoning:
+                update["openresponses_plain_reasoning"] = existing.model_url_plain_reasoning()
+            return existing.model_copy(update=update)
 
         return ModelParameters(
             context_window=context_window,

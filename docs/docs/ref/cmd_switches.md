@@ -200,6 +200,11 @@ fast-agent --local --attach screenshot.png -m "Describe this image"
 
 # Auto-configure a vLLM, llama.cpp, or OpenAI-compatible endpoint by URL
 fast-agent --model-url http://localhost:8000
+
+# Opt in to Responses on a server that supports it (default: Chat Completions)
+fast-agent --model-url http://localhost:8000 --model-api responses --model '?reasoning=high'
+
+# Read the endpoint token from an environment variable
 fast-agent --model-url "https://<endpoint>.endpoints.huggingface.cloud" --model-api-key-env HF_TOKEN
 
 # Interactively discover llama.cpp models (probes LLAMA_ARG_HOST/PORT, :9931, :8080 when --url is omitted)

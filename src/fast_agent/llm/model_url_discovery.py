@@ -666,6 +666,11 @@ def build_model_url_runtime_model_parameters(
                 "max_output_tokens": max_output_tokens,
                 "tokenizes": tokenizes,
                 "reasoning_effort_spec": live_reasoning_spec,
+                "openresponses_plain_reasoning": (
+                    base_params.model_url_plain_reasoning()
+                    if provider == Provider.OPENRESPONSES
+                    else base_params.openresponses_plain_reasoning
+                ),
                 "default_provider": provider,
             }
         )
@@ -685,6 +690,7 @@ def build_model_url_runtime_model_parameters(
         json_mode="schema",
         reasoning=reasoning_mode,
         reasoning_effort_spec=live_reasoning_spec,
+        openresponses_plain_reasoning=provider == Provider.OPENRESPONSES,
         default_provider=provider,
     )
 
@@ -795,6 +801,7 @@ def build_ephemeral_model_url_overlay(
         override_api_key=override_api_key,
         preserve_wire_model_name=True,
         isolate_origin_headers=True,
+        default_plain_reasoning=use_responses,
         # Generated names are lookup keys, not user-facing aliases.
         display_name_override=None if overlay_name else model_leaf,
     )

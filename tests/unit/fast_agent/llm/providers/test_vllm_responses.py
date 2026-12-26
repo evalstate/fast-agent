@@ -10,10 +10,19 @@ from fast_agent.llm.provider.openai.responses import _ResponsesCompletionResult
 from fast_agent.types import LlmStopReason
 
 
+@pytest.mark.parametrize(
+    "model",
+    [
+        "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        "meta-models/Muse-Glimmer-1.5-30B",
+        "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+    ],
+)
 @pytest.mark.parametrize("status", ["completed", "incomplete"])
-def test_nano_stateless_tool_round_trip(status: str) -> None:
-    model = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
-    llm = ModelFactory.create_factory(f"openresponses.{model}")(LlmAgent(AgentConfig("nano")))
+def test_plain_reasoning_stateless_tool_round_trip(model: str, status: str) -> None:
+    llm = ModelFactory.create_factory(f"openresponses.{model}?reasoning=high")(
+        LlmAgent(AgentConfig("vllm"))
+    )
     assert isinstance(llm, OpenResponsesLLM)
     reasoning = {
         "type": "reasoning",
@@ -65,6 +74,8 @@ def test_nano_stateless_tool_round_trip(status: str) -> None:
         )
     )
     args = llm._build_response_args(items, llm.default_request_params, None)
+    assert args["reasoning"] == {"effort": "high"}
+    assert "reasoning.encrypted_content" not in args.get("include", [])
     assert "previous_response_id" not in args
     assert args["input"][0] == reasoning
     call, result = args["input"][1:]

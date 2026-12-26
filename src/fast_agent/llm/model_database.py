@@ -211,6 +211,22 @@ class ModelParameters(BaseModel):
     fast: bool = False
     """Whether this model is recommended for fast/simple tasks."""
 
+    def model_url_plain_reasoning(self) -> bool:
+        """Resolve replay before a --model-url overlay replaces the profile provider."""
+        if "openresponses_plain_reasoning" in self.model_fields_set:
+            return self.openresponses_plain_reasoning
+        # Hosted profiles can require opaque state. The reasoning output style
+        # alone isn't enough: DeepSeek also uses "openai" but replays text.
+        return self.default_provider not in {
+            Provider.OPENAI,
+            Provider.RESPONSES,
+            Provider.CODEX_RESPONSES,
+            Provider.ANTHROPIC,
+            Provider.GOOGLE,
+            Provider.XAI,
+            Provider.META_AI,
+        }
+
 
 def _effort_spec(
     levels: list[ReasoningEffortLevel],
@@ -1174,6 +1190,7 @@ class ModelDatabase:
         tokenizes=[*OPENAI_VISION, "video/mp4", "video/webm"],
         json_mode=None,
         reasoning="reasoning_content",
+        openresponses_plain_reasoning=True,
         reasoning_effort_spec=_effort_spec(["low", "medium", "high", "xhigh"], default="xhigh"),
         default_provider=Provider.HUGGINGFACE,
         default_temperature=1.0,

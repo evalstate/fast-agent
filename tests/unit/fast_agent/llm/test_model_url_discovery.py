@@ -660,12 +660,19 @@ def test_go_cli_model_url_option_validation_and_routing() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("alias", "root"),
+    [
+        ("new:local", "example/Uncatalogued-Model"),
+        ("oss:local", "openai/gpt-oss-120b"),
+        ("nano:local", "mistralai/NemoChonk-Nano-95B-A7B-Preview"),
+        ("glimmer:local", "meta-models/Muse-Glimmer-1.5-30B"),
+    ],
+)
 def test_model_url_responses_preserves_alias_and_sends_only_explicit_effort(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, alias: str, root: str
 ) -> None:
-    transport = _vllm_transport(
-        "nano:local", max_model_len=65536, root="mistralai/NemoChonk-Nano-95B-A7B-Preview"
-    )
+    transport = _vllm_transport(alias, max_model_len=65536, root=root)
 
     async def discover(url: str, **kwargs: object):
         return await discover_model_url_catalog(url, transport=transport, allow_implicit_auth=False)
@@ -680,15 +687,49 @@ def test_model_url_responses_preserves_alias_and_sends_only_explicit_effort(
         config_path=None,
         quiet=True,
     )
-    agent = LlmAgent(AgentConfig("nano"), context=Context(config=Settings()))
+    agent = LlmAgent(AgentConfig("vllm"), context=Context(config=Settings()))
     for query, expected in [("", None), ("?reasoning=high", {"effort": "high"})]:
         llm = ModelFactory.create_factory(spec + query)(agent)
         assert isinstance(llm, OpenResponsesLLM)
         args = llm._build_response_args([], llm.default_request_params, None)
-        assert args["model"] == "nano:local"
+        assert args["model"] == alias
         assert args["store"] is False
         assert args.get("reasoning") == expected
         assert not {"reasoning_effort", "max_output_tokens", "include"} & args.keys()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("root", "profile", "encrypted"),
+    [
+        ("gpt-5-mini", None, True),
+        ("gemini-2.5-pro", None, True),
+        ("claude-sonnet-4-6", None, True),
+        ("deepseek-v4-pro", None, False),
+        ("example/Uncatalogued-Model", "gpt-5-mini", True),
+        ("gpt-5-mini", "openai/gpt-oss-120b", False),
+    ],
+)
+async def test_model_url_responses_uses_effective_profile_for_replay(
+    root: str, profile: str | None, encrypted: bool
+) -> None:
+    transport = _vllm_transport("served-alias", max_model_len=65536, root=root)
+    catalog = await discover_model_url_catalog(
+        "http://localhost:8000", transport=transport, allow_implicit_auth=False
+    )
+    discovered = await interrogate_model_url_model(
+        catalog=catalog, model_id="served-alias", transport=transport
+    )
+    overlay = build_ephemeral_model_url_overlay(
+        discovered=discovered, catalog=catalog, use_responses=True
+    )
+    register_ephemeral_model_overlay(overlay)
+    spec = overlay.name + (f"?profile={profile}" if profile else "")
+    llm = ModelFactory.create_factory(spec)(LlmAgent(AgentConfig("vllm")))
+    assert isinstance(llm, OpenResponsesLLM)
+    args = llm._build_response_args([], llm.default_request_params, None)
+    assert args["model"] == "served-alias"
+    assert ("reasoning.encrypted_content" in args.get("include", [])) is encrypted
 
 
 def test_resolve_model_url_model_preserves_query_suffix_and_does_not_print_secret(

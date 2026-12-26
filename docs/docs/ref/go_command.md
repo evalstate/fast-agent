@@ -52,6 +52,8 @@ writes only JSON to stdout. See
 - `--model`, `--models <model_string>`: Select a model for this run (e.g., haiku, sonnet, gpt-4)
 - `--model`, `--models <model1>,<model2>,...`: Run one agent per model in parallel and print a side-by-side comparison of responses
 - `--model-url <url>`: Auto-configure a vLLM, llama.cpp, or generic OpenAI-compatible model endpoint for this run (bare origin or `.../v1`)
+- `--model-api <chat|responses>`: Choose Chat Completions (default) or the experimental Responses API for `--model-url`
+- `--model-profile <catalog-model>`: Use a catalog model's capabilities without changing the model name sent to the server
 - `--model-auth <token>`: Bearer token for `--model-url` (optional `Bearer ` prefix; kept in memory only and separate from MCP `--auth`). Prefer `--model-api-key-env` (or `HF_TOKEN` / config) to avoid exposing tokens in shell history or process lists
 - `--model-api-key-env <ENV_VAR>`: Environment variable name containing the API key for `--model-url` (preferred over `--model-auth` for avoiding argv visibility)
 - `--environment`, `-E <name>`: Select a named execution environment from config
@@ -408,7 +410,7 @@ fast-agent --model-url http://localhost:8000 \
   --model '?reasoning=high'
 ```
 
-For NemoChonk Nano, `low`, `high` and `max` set the top-level `reasoning_effort`
+For NemoChonk Nano on Chat Completions, `low`, `high` and `max` set the top-level `reasoning_effort`
 field. Omit `?reasoning=...` to keep the server default. [Mistral's vLLM fork](https://github.com/mistral/Mistral5-NemoChonk-Preview)
 documents `low`, while the Hugging Face `:mistral` route advertises `high`.
 
@@ -419,11 +421,23 @@ opt in to the experimental OpenResponses route with `--model-api responses`:
 fast-agent --model-url http://localhost:8000 --model-api responses \
   --model-profile mistralai/NemoChonk-Nano-95B-A7B-Preview \
   --model '?reasoning=high'
+
+# If the server already lists Muse Glimmer 1.5 by its catalog ID, omit --model-profile.
+fast-agent --model-url http://localhost:8000 --model-api responses \
+  --model 'meta-models/Muse-Glimmer-1.5-30B?reasoning=high'
 ```
 
-Discovery still uses the model listing, not a generation probe. The Responses
-route sends `reasoning.effort` for Nano and replays tool history client-side
-with `store: false`. It does not retry a failed request on a different API.
+With `--model-url --model-api responses`, fast-agent defaults to plain reasoning
+replay, even for models outside the catalog. It sends `reasoning.effort` only
+when selected and replays reasoning text and item IDs alongside tool calls and
+results with `store: false`. A matched profile or an explicit `--model-profile`
+can override this default for models that require encrypted reasoning.
+
+Discovery uses the model listing, not a generation probe. Failed requests are
+not retried on a different API. On vLLM 0.36.0, the Responses API can
+[duplicate the beginning-of-sequence token](https://github.com/vllm-project/vllm/pull/72260)
+for templates that already include it, such as Glimmer 1.5. Use `--model-api chat`
+to avoid this on affected servers.
 
 How `--model-url` resolves the endpoint:
 
