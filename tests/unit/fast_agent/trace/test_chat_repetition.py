@@ -186,7 +186,7 @@ def _assert_usage(step: Step, status: str, tokens: int | None) -> None:
     assert step.metrics.output_tokens == tokens
 
 
-@pytest.mark.parametrize("provider", [OpenAILLM, GenericLLM, HuggingFaceLLM])
+@pytest.mark.parametrize("provider", [OpenAILLM, GenericLLM, HuggingFaceLLM, GroqLLM])
 async def test_recovery_after_three_rejections(
     provider: type[OpenAILLM], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -464,13 +464,14 @@ async def test_chat_recovers_reasoning_exhaustion_by_default(
     assert guard["discarded"] and guard["discard_reason"] == "reasoning_exhaustion"
 
 
+@pytest.mark.parametrize("provider", [GenericLLM, GroqLLM])
 @pytest.mark.parametrize("setting", ["true", "false"])
 async def test_exhaustion_setting_keeps_exact_repetition_recovery(
-    setting: str, monkeypatch: pytest.MonkeyPatch
+    provider: type[OpenAILLM], setting: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("REPETITION_GUARD__RECOVER_REASONING_EXHAUSTION", setting)
     chat = _Chat(rejects=1)
-    llm = _generic(chat, monkeypatch)
+    llm = _groq(chat, monkeypatch) if provider is GroqLLM else _generic(chat, monkeypatch)
     reply = await llm.generate([Prompt.user("hello")], tools=[_LOOKUP])
     assert reply.first_text() == "accepted"
     original, retry = chat.bodies
@@ -478,11 +479,11 @@ async def test_exhaustion_setting_keeps_exact_repetition_recovery(
     assert "recover_reasoning_exhaustion" not in original
 
 
-@pytest.mark.parametrize("setting", ["true", "false"])
-async def test_groq_keeps_exact_reasoning_loops_uninterrupted(
-    setting: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(("enabled", "request_override"), [("false", True), ("true", False)])
+async def test_groq_respects_global_and_request_opt_out(
+    enabled: str, request_override: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("REPETITION_GUARD__RECOVER_REASONING_EXHAUSTION", setting)
+    monkeypatch.setenv("REPETITION_GUARD__ENABLED", enabled)
 
     async def emit(self: _Stream) -> AsyncIterator[bytes]:
         yield _chunk({"role": "assistant"})
@@ -497,7 +498,9 @@ async def test_groq_keeps_exact_reasoning_loops_uninterrupted(
     llm = _groq(chat, monkeypatch)
     events: list[str] = []
     llm.add_stream_listener(lambda chunk: events.append(chunk.event))
-    reply = await llm.generate([Prompt.user("hello")], tools=[_LOOKUP])
+    reply = await llm.generate(
+        [Prompt.user("hello")], RequestParams(repetition_guard=request_override), tools=[_LOOKUP]
+    )
 
     assert len(chat.bodies) == 1
     assert "rollback" not in events
@@ -888,8 +891,9 @@ async def test_transport_retry_reuses_hint_and_does_not_restart_budget(
     ] == [1, 2, 3, 3, 4]
 
 
+@pytest.mark.parametrize("provider", [GenericLLM, GroqLLM])
 async def test_nonstream_replacement_retains_final_receipt_and_stays_nonstream(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    provider: type[OpenAILLM], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     class Fallback(_Chat):
         def respond(self, request: httpx2.Request) -> httpx2.Response:
@@ -918,7 +922,7 @@ async def test_nonstream_replacement_retains_final_receipt_and_stays_nonstream(
             )
 
     chat = Fallback(rejects=0)
-    llm = _generic(chat, monkeypatch)
+    llm = _groq(chat, monkeypatch) if provider is GroqLLM else _generic(chat, monkeypatch)
     output = tmp_path / "fallback.atif.jsonl"
     async with trace.capture_run(output):
         with trace.invocation("test", ["hello"]):

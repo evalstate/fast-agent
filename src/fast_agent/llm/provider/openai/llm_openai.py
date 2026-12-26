@@ -1540,23 +1540,12 @@ class OpenAILLM(
             return resolve_extended_stream_start_timeout(request_params)
         return request_params.streaming_timeout
 
-    def _detect_exact_repetition(self) -> bool:
-        # Length-stop classification is shared by all Chat adapters. Keep the
-        # existing, independent mid-stream interruption policy unchanged.
-        return self.provider in (Provider.OPENAI, Provider.GENERIC, Provider.HUGGINGFACE)
-
     async def _observe_openai_stream(
         self, stream: AsyncIterable[Any], model: str, upstream_provider: str | None
     ) -> AsyncIterator[Any]:
         usage = self.usage_accumulator.current_request()
         guard = usage.guard if usage else None
-        monitor = (
-            ChatRepetitionMonitor(
-                structured=guard.structured, detect_repetition=self._detect_exact_repetition()
-            )
-            if guard
-            else None
-        )
+        monitor = ChatRepetitionMonitor(structured=guard.structured) if guard else None
         try:
             async for chunk in stream:
                 self._track_openai_response_usage(
@@ -1901,7 +1890,7 @@ class OpenAILLM(
             upstream_provider=upstream_provider,
             receipt=True,
         )
-        if guard and self._detect_exact_repetition():
+        if guard:
             monitor = ChatRepetitionMonitor(structured=guard.structured)
             try:
                 monitor.observe(response, streaming=False)

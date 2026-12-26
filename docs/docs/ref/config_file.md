@@ -1289,10 +1289,11 @@ llm_retries: 2
 
 ### Runaway reasoning
 
-Exact repetition detection is on by default for all models on OpenAI Chat
-Completions (`openai`), Generic Chat (`generic`) and Hugging Face Chat (`hf`).
-It checks exposed reasoning even when reasoning display is off. It does not
-request hidden reasoning or run on other adapters or the Responses API.
+Exact repetition detection is on by default for every model and provider
+using fast-agent's shared Chat Completions implementation. It checks exposed
+reasoning even when reasoning display is off, including when a stream falls
+back to a non-streaming response. It does not request hidden reasoning or
+apply to the Responses API.
 
 ```yaml
 repetition_guard:
@@ -1350,9 +1351,8 @@ Or set the environment variable:
 export REPETITION_GUARD__RECOVER_REASONING_EXHAUSTION=false
 ```
 
-Unlike exact repetition detection, this recovery applies to all adapters
-using the shared streamed Chat Completions implementation. It does not apply
-to the Responses API. All of these conditions must hold:
+The same Chat Completions adapters support this recovery, but only for
+streamed responses. All of these conditions must hold:
 
 - the repetition guard is enabled with `max_replacements` of at least 1;
 - the first attempt offers tools, sets no explicit `max_tokens` or

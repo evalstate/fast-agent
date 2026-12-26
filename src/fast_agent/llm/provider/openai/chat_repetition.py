@@ -50,9 +50,8 @@ class ChatRepetitionMonitor:
     streamed message snapshot or the SDK's accumulated completion as a delta.
     """
 
-    def __init__(self, *, structured: bool, detect_repetition: bool = True) -> None:
+    def __init__(self, *, structured: bool) -> None:
         self._structured = structured
-        self._detect_repetition = detect_repetition
         self._runs: dict[int, _Run] = {}
         self._interrupted = False
         # Manual Chat accumulation can drop refusals, audio and extra choices.
@@ -145,8 +144,6 @@ class ChatRepetitionMonitor:
             self._end(index)
 
     def _feed(self, index: int, text: str, *, reasoning: bool) -> None:
-        if not self._detect_repetition:
-            return
         run = self._runs.get(index)
         if run and run.reasoning != reasoning:
             self._end(index)
