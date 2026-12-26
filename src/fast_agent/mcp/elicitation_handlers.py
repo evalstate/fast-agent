@@ -17,6 +17,7 @@ from mcp_types import (
     ElicitResult,
     ErrorData,
 )
+from pydantic import ValidationError
 
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.utils.text import strip_casefold
@@ -352,7 +353,13 @@ async def _handle_form_elicitation(
     content = _parse_elicitation_content(response, params.requested_schema)
     if content is None:
         return ElicitResult(action="decline")
-    return ElicitResult(action="accept", content=content)
+    try:
+        return ElicitResult(action="accept", content=content)
+    except ValidationError:
+        # SDK wire limits can be stricter than the form schema. Never truncate
+        # selections or log the validation error, which includes submitted data.
+        logger.warning("Declining elicitation response that failed MCP result validation")
+        return ElicitResult(action="decline")
 
 
 def make_forms_elicitation_handler(

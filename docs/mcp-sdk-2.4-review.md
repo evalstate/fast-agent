@@ -8,6 +8,17 @@ Pin `mcp[skills]` and `mcp-types` together. The extra requires PyYAML, already
 pinned by fast-agent; no new runtime distribution is needed. The SDK now
 requires Python 3.11+ and supports 3.15, within fast-agent's 3.12–3.15 range.
 
+## [2.4.1 patch](https://github.com/modelcontextprotocol/python-sdk/compare/v2.4.0...v2.4.1) — 26 December 2026
+
+- `ElicitResult` now limits each multi-select field to 1,000 strings. Let the
+  SDK enforce this at submission; decline invalid responses rather than silently
+  truncating a user's choices.
+- SDK servers now bound JSON nesting on modern Streamable HTTP, recover request
+  IDs on parse errors where possible, and limit messages formatted by the SDK
+  logging helper to 4,096 characters. These are not global fast-agent log limits.
+- No client routing changes. The [Events header workaround](update-exceptions.md#mcp)
+  remains necessary.
+
 ## What to use for Skills (SEP-2640, provisional)
 
 | SDK surface | Decision |
