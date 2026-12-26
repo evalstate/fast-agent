@@ -655,13 +655,28 @@ class EventSubscriptionManager:
                     f"delivery (offers {offered})"
                 )
 
+            async def initial_request[T](send: Callable[[], Awaitable[T]]) -> T:
+                # The background rediscovery loop isn't running yet. A header
+                # mismatch rejected the request before delivery; retry it once.
+                try:
+                    return await send()
+                except MCPError as exc:
+                    if exc.code != HEADER_MISMATCH:
+                        raise
+                    current = await self._find_event_type(server_name, name, refresh=True)
+                    if current is None or not current.supports(delivery):
+                        raise
+                    return await send()
+
             if delivery == "push":
-                opened_stream = await self._requests.open_event_stream(
-                    server_name,
-                    name,
-                    subscription.arguments,
-                    cursor=request_cursor,
-                    max_age_ms=max_age_ms if cursor is not None else None,
+                opened_stream = await initial_request(
+                    lambda: self._requests.open_event_stream(
+                        server_name,
+                        name,
+                        subscription.arguments,
+                        cursor=request_cursor,
+                        max_age_ms=max_age_ms if cursor is not None else None,
+                    )
                 )
                 if (
                     switching_mode
@@ -689,12 +704,14 @@ class EventSubscriptionManager:
                 self._refresh_wake_latch()
                 return state.subscription
 
-            result = await self._requests.poll_events(
-                server_name,
-                name,
-                subscription.arguments,
-                cursor=request_cursor,
-                max_age_ms=max_age_ms if cursor is not None else None,
+            result = await initial_request(
+                lambda: self._requests.poll_events(
+                    server_name,
+                    name,
+                    subscription.arguments,
+                    cursor=request_cursor,
+                    max_age_ms=max_age_ms if cursor is not None else None,
+                )
             )
             if switching_mode and existing is not None and self._running.get(key) is not existing:
                 if once and existing.subscription.status == "completed":

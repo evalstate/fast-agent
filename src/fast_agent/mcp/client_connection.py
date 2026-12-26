@@ -299,7 +299,17 @@ class MCPClientConnection:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        await self.client.__aexit__(exc_type, exc_val, exc_tb)
+        try:
+            await self.client.__aexit__(exc_type, exc_val, exc_tb)
+        except ExceptionGroup as group:
+            # Exiting a request-scoped client can wrap the caller's MCPError in
+            # nested AnyIO task groups. Let the original error propagate unchanged
+            # for protocol recovery, but never discard a separate teardown failure.
+            error: Exception = group
+            while isinstance(error, ExceptionGroup) and len(error.exceptions) == 1:
+                error = error.exceptions[0]
+            if not isinstance(exc_val, MCPError) or error is not exc_val:
+                raise
 
     async def wait_for_transport_closed(self) -> None:
         """Wait until the transport stops delivering server messages.

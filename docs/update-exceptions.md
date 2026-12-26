@@ -367,13 +367,14 @@ the remaining differences in behavior and the import measurements.
   - Tests: `tests/unit/fast_agent/mcp/test_client_gateway.py`.
 
 - **Events routing headers and caller-minted stream IDs (`src/fast_agent/mcp/client_connection.py`, `src/fast_agent/mcp/events_subscriptions.py`, `src/fast_agent/mcp/events_stream.py`)**
-  - MCP 2.4.0 sets `Mcp-Name` for custom methods, but `ClientSession._headers_for_params`
+  - MCP 2.4.0 and 2.4.1 set `Mcp-Name` for custom methods, but `ClientSession._headers_for_params`
     only mirrors `x-mcp-header` arguments for `tools/call`. SEP-3415 also requires
     `Mcp-Param-*` on Streamable HTTP `events/poll` and `events/stream` requests.
     Cache the SDK's `x_mcp_header_map` with each server's event descriptors, not
     just on the connection that listed them. Refresh or discard the maps with
     discovery, including when an invalid event type is filtered out.
-  - The typed request API accepts neither headers nor a caller-supplied request ID.
+  - `ClientSession.send_request()` accepts `ClientMessageMetadata`, but only
+    forwards its resumption hints, not `metadata.headers`. It cannot set a request ID.
     `MCPClientConnection._send_events_request()` uses `ClientSession._stamp()` and
     `ClientSession._dispatcher.send_raw_request()` with `CallOptions["headers"]`,
     encoding `Mcp-Name` and using `mcp_param_headers` on the serialized arguments.
@@ -382,6 +383,10 @@ the remaining differences in behavior and the import measurements.
   - Streams also need `CallOptions["request_id"]` to register the notification
     route before sending. The public `NotificationFilter` delivers notifications
     in wire order. Omit the read timeout because heartbeats govern stream liveness.
+  - On request-scoped connections AnyIO can wrap a server `MCPError` on exit.
+    `MCPClientConnection.__aexit__` preserves the original exception only when
+    it is the sole leaf, so `HeaderMismatch` can trigger one re-list and retry
+    without hiding teardown failures.
   - Check on upgrade: prefer public Events or per-request header APIs. Remove
     manual mirroring when the SDK handles both methods, including when discovery
     ran on a different connection. Keep the raw stream path until the SDK also

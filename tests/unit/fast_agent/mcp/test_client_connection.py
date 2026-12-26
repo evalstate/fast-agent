@@ -10,7 +10,13 @@ import pytest
 from anyio import Event, create_task_group, sleep_forever
 from mcp.client import Client
 from mcp.client.streamable_http import streamable_http_client
-from mcp.shared.exceptions import MCPDeprecationWarning, MCPError, SessionNotFoundError
+from mcp.shared.exceptions import (
+    MCPDeprecationWarning,
+    MCPError,
+    RequestTimeoutError,
+    SessionNotFoundError,
+)
+from mcp.shared.inbound import validate_mcp_param_headers
 from mcp.shared.message import SessionMessage
 from mcp.shared.subscriptions import SUBSCRIPTION_ID_META_KEY
 from mcp_types import (
@@ -1296,11 +1302,13 @@ class EventHeadersSimulator(StatefulStreamableHTTPSimulator):
         )
 
     @asynccontextmanager
-    async def connect(self) -> AsyncGenerator[MCPClientConnection]:
+    async def connect(self, *, timeout: float | None = None) -> AsyncGenerator[MCPClientConnection]:
         callbacks = MCPClientCallbackRuntime(server_name="test-server", server_config=None)
         async with httpx2.AsyncClient(transport=httpx2.MockTransport(self)) as http_client:
             transport = streamable_http_client("https://example.test/mcp", http_client=http_client)
-            async with MCPClientConnection(transport, callbacks, protocol_mode="modern") as client:
+            async with MCPClientConnection(
+                transport, callbacks, protocol_mode="modern", read_timeout_seconds=timeout
+            ) as client:
                 yield client
 
 
@@ -1323,24 +1331,26 @@ async def test_events_requests_mirror_x_mcp_header_arguments_as_mcp_param_header
         assert headers.get("mcp-param-severity") is None, method
 
 
+class _EventHeadersAggregator(MCPAggregator):
+    def __init__(self, simulator: EventHeadersSimulator) -> None:
+        super().__init__(
+            server_names=["east", "west"], connection_persistence=False, context=Context()
+        )
+        self.initialized = True
+        self.simulator = simulator
+
+    async def get_capabilities(self, server_name: str) -> ServerCapabilities:
+        return ServerCapabilities(extensions={EVENTS_EXTENSION: {}})
+
+    async def _execute_temporary_server_operation(self, server_name: str, try_execute: Any) -> Any:
+        async with self.simulator.connect() as client:
+            return await try_execute(client)
+
+
 @pytest.mark.asyncio
 async def test_event_headers_survive_temporary_connections_and_follow_server_cache() -> None:
     simulator = EventHeadersSimulator()
-
-    class TemporaryAggregator(MCPAggregator):
-        async def get_capabilities(self, server_name: str) -> ServerCapabilities:
-            return ServerCapabilities(extensions={EVENTS_EXTENSION: {}})
-
-        async def _execute_temporary_server_operation(
-            self, server_name: str, try_execute: Any
-        ) -> Any:
-            async with simulator.connect() as client:
-                return await try_execute(client)
-
-    aggregator = TemporaryAggregator(
-        server_names=["east", "west"], connection_persistence=False, context=Context()
-    )
-    aggregator.initialized = True
+    aggregator = _EventHeadersAggregator(simulator)
     arguments = {"region": "us-west1"}
     await aggregator.events.list_descriptors("west")
     simulator.annotation = "Location"
@@ -1373,3 +1383,59 @@ async def test_invalid_event_annotation_on_relist_removes_old_routing_header(
         assert (await connection.list_events(cursor=cursor)).events == []
         await connection.poll_events("incident.created", arguments)
         assert "mcp-param-region" not in simulator.seen["events/poll"]
+
+
+@pytest.mark.asyncio
+async def test_initial_poll_retries_header_mismatch_with_refreshed_schema() -> None:
+    attempts: list[tuple[str, int]] = []
+
+    class StrictServer(EventHeadersSimulator):
+        async def __call__(self, request: httpx2.Request) -> httpx2.Response:
+            if request.headers.get("mcp-method") == "events/poll":
+                params = json.loads(request.content)["params"]
+                attempts.append((params["cursor"], params["maxAgeMs"]))
+                schema = {
+                    "properties": {"region": {"type": "string", "x-mcp-header": self.annotation}}
+                }
+                rejection = validate_mcp_param_headers(schema, params["arguments"], request.headers)
+                if rejection:
+                    return httpx2.Response(
+                        400,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": rejection.code, "message": rejection.message},
+                        },
+                    )
+            return await super().__call__(request)
+
+    simulator = StrictServer()
+    manager = _EventHeadersAggregator(simulator).events
+    await manager.list_descriptors("west")
+    simulator.annotation = "Location"
+    try:
+        with anyio.fail_after(3):
+            await manager.subscribe(
+                "west", "incident.created", {"region": "us-west1"}, cursor="c0", max_age_ms=500
+            )
+        assert attempts == [("c0", 500), ("c0", 500)]
+        assert "mcp-param-region" not in simulator.seen["events/poll"]
+        assert simulator.seen["events/poll"]["mcp-param-location"] == "us-west1"
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_annotated_poll_keeps_sdk_read_timeout() -> None:
+    class StalledServer(EventHeadersSimulator):
+        async def __call__(self, request: httpx2.Request) -> httpx2.Response:
+            if request.headers.get("mcp-method") == "events/poll":
+                await sleep_forever()
+            if request.headers.get("mcp-method") == "notifications/cancelled":
+                return httpx2.Response(202)
+            return await super().__call__(request)
+
+    async with StalledServer().connect(timeout=0.25) as connection:
+        await connection.list_events()
+        with anyio.fail_after(3), pytest.raises(RequestTimeoutError):
+            await connection.poll_events("incident.created", {"region": "us-west1"})
