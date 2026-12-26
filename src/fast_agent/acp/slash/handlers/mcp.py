@@ -429,7 +429,9 @@ async def _handle_mcp_connect_command(
             "[--timeout <seconds>] [--oauth|--no-oauth] [--reconnect|--no-reconnect]"
         )
     try:
-        request = parse_connect_command_text(remainder)
+        request = parse_connect_command_text(
+            remainder, resolve_configured_name=resolve_configured_name
+        )
     except ValueError as exc:
         return f"{heading}\n\n{exc}"
 
