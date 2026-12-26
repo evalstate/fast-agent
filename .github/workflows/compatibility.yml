@@ -16,12 +16,21 @@ permissions:
 
 jobs:
   compatibility:
-    name: Python ${{ matrix.python-version }}
+    name: Python ${{ matrix.python-version }} (${{ matrix.suite }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.12", "3.13", "3.14", "3.15"]
+        suite: [unit, integration, wheel]
+        # Keep full suites together, but run each on its own runner. At release
+        # time omit only the jobs already covered by Main Checks.
+        mode:
+          - ${{ inputs.complement-main && 'release' || 'full' }}
+        exclude:
+          - {mode: release, python-version: "3.12", suite: wheel}
+          - {mode: release, python-version: "3.15", suite: unit}
+          - {mode: release, python-version: "3.15", suite: integration}
     env:
       UV_PYTHON: ${{ matrix.python-version }}
     steps:
@@ -34,13 +43,17 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Test installed wheel
-        if: ${{ !inputs.complement-main || matrix.python-version != '3.12' }}
+        if: matrix.suite == 'wheel'
         run: bash scripts/test_package_install.sh
 
-      # Keep one runner per interpreter outside the latency-sensitive PR path.
-      - name: Run full unit and integration suites
-        if: ${{ !inputs.complement-main || matrix.python-version != '3.15' }}
-        run: |
-          uv sync --locked --group dev
-          uv run pytest tests/unit -n auto --dist=worksteal -q -ra --durations=20
-          uv run pytest tests/integration -n 2 --dist=loadfile -q -ra --durations=20
+      - name: Install test dependencies
+        if: matrix.suite != 'wheel'
+        run: uv sync --locked --group dev
+
+      - name: Run unit tests
+        if: matrix.suite == 'unit'
+        run: uv run pytest tests/unit -n auto --dist=worksteal -q -ra --durations=20
+
+      - name: Run integration tests
+        if: matrix.suite == 'integration'
+        run: uv run pytest tests/integration -n 2 --dist=loadfile -q -ra --durations=20
