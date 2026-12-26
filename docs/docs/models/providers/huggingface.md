@@ -164,6 +164,16 @@ Reasoning is mandatory: `low`, `high` or `max` (default). `off` maps
 to `low`. fast-agent replays `reasoning_content` across tool calls, matching
 the [chat template](https://huggingface.co/zai-org/GLM-5.4/blob/main/chat_template.jinja).
 
+If a tool-enabled request spends its whole output budget on reasoning, without
+an answer or a tool call, you can opt in to one retry with a temporary
+recovery note. See
+[reasoning exhaustion recovery](../../ref/config_file.md#reasoning-exhaustion-recovery)
+(off by default; not specific to this model or provider):
+
+```bash
+export REPETITION_GUARD__RECOVER_REASONING_EXHAUSTION=true
+```
+
 ## GLM-5.3 and GLM-5.3-Flash
 
 `glm53` selects `hf.zai-org/GLM-5.3:deepinfra`; `glm53flash` selects

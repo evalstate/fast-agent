@@ -66,14 +66,27 @@ class RepetitionGuard:
     dispatched: bool = False
     empty_retry_used: bool = False
     nonstream_fallback_used: bool = False
+    stream_veto: str | None = "unobserved_stream"
+    length_recovery_skip: str | None = None
+    length_trailer: str | None = None
+    recover_reasoning_exhaustion: bool = False  # Configured policy for this request.
+    exhaustion_recovery: bool = False  # The one replacement has been selected.
 
     @property
     def hint_index(self) -> int:
+        if self.exhaustion_recovery and self.generation > 1:
+            return 1
         # One unchanged retry before the two distinct hints.
         return max(0, self.generation - 2)
 
     @property
     def hint(self) -> str | None:
+        if self.exhaustion_recovery:
+            return (
+                "[Runtime recovery note] The previous generation reached its output limit "
+                "before taking an action. Keep planning brief. Take one small, concrete "
+                "step with an available tool if appropriate, respecting the original instructions."
+            )
         if not self.hint_index:
             return None
         return "[Runtime recovery note] " + _HINTS[self.hint_index - 1]
@@ -100,7 +113,20 @@ class RepetitionGuard:
         }
         if not opening:
             result["discarded"] = isinstance(failure, RepetitionDetected)
-        if self.hint_index:
+            if self.length_trailer:
+                result["length_trailer"] = self.length_trailer
+            if self.length_recovery_skip:
+                result["length_recovery_skip"] = self.length_recovery_skip
+        if self.exhaustion_recovery:
+            if self.generation == 1:
+                result.update(
+                    discarded=True, discard_reason="reasoning_exhaustion", output_complete=True
+                )
+            else:
+                result.update(
+                    hint_kind="reasoning_exhaustion", hint_version=1, hint_placement="trailing_user"
+                )
+        elif self.hint_index:
             result.update(hint_version=1, hint_placement="trailing_user")
         if self.last_rejected_id:
             result["last_rejected_id"] = self.last_rejected_id

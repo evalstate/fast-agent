@@ -124,6 +124,7 @@ if TYPE_CHECKING:
     from openai.types.completion_usage import CompletionUsage
 
     from fast_agent.config import OpenAISettings
+    from fast_agent.llm.usage_tracking import RequestUsage
 
 _logger = get_logger(__name__)
 
@@ -367,6 +368,8 @@ class OpenAILLM(
     # Config section name override (falls back to provider value)
     config_section: str | None = None
     provider_profile: ClassVar[OpenAIProviderProfile | None] = None
+
+    _supports_chat_guard: ClassVar[bool] = True
 
     # Chat Completions can retain the cached tool prefix with tool_choice="none".
     supports_compaction_tool_schemas: ClassVar[bool] = True
@@ -1537,12 +1540,23 @@ class OpenAILLM(
             return resolve_extended_stream_start_timeout(request_params)
         return request_params.streaming_timeout
 
+    def _detect_exact_repetition(self) -> bool:
+        # Length-stop classification is shared by all Chat adapters. Keep the
+        # existing, independent mid-stream interruption policy unchanged.
+        return self.provider in (Provider.OPENAI, Provider.GENERIC, Provider.HUGGINGFACE)
+
     async def _observe_openai_stream(
         self, stream: AsyncIterable[Any], model: str, upstream_provider: str | None
     ) -> AsyncIterator[Any]:
         usage = self.usage_accumulator.current_request()
         guard = usage.guard if usage else None
-        monitor = ChatRepetitionMonitor(structured=guard.structured) if guard else None
+        monitor = (
+            ChatRepetitionMonitor(
+                structured=guard.structured, detect_repetition=self._detect_exact_repetition()
+            )
+            if guard
+            else None
+        )
         try:
             async for chunk in stream:
                 self._track_openai_response_usage(
@@ -1559,6 +1573,8 @@ class OpenAILLM(
         finally:
             if monitor and guard:
                 guard.visible_match = monitor.visible_match
+                guard.stream_veto = monitor.stream_veto
+                guard.length_trailer = monitor.length_trailer
 
     async def _discard_repetition(self, hit: RepetitionDetected, *, stream: Any = None) -> None:
         """Seal the rejected inference even if cleanup is interrupted."""
@@ -1627,6 +1643,84 @@ class OpenAILLM(
         ):
             raise RepetitionError("repetition_unsafe_replay", "no context for recovery note")
         return {**arguments, "messages": messages}
+
+    def _recover_reasoning_limit(
+        self,
+        request: _OpenAICompletionRequest,
+        result: _OpenAICompletionResponse,
+        usage: RequestUsage,
+    ) -> bool:
+        """One completed, metered reasoning-only length stop, before history is updated."""
+        guard = usage.guard
+        if not guard or not result.streamed:
+            return False
+        choices = _openai_choices(result.response)
+        if not choices or getattr(choices[0], "finish_reason", None) != "length":
+            return False
+
+        args = request.arguments
+        extra = args.get("extra_body") or {}
+        # Keep only bounded classifications. Never emit raw provider fields.
+        if guard.stream_veto:
+            guard.length_recovery_skip = guard.stream_veto
+        elif guard.exhaustion_recovery:
+            guard.length_recovery_skip = "recovery_exhausted"
+        elif not guard.max_replacements:
+            guard.length_recovery_skip = "no_budget"
+        elif usage.attempt != 1:
+            guard.length_recovery_skip = "prior_attempt"
+        elif guard.structured or any(
+            body.get("response_format") is not None for body in (args, extra)
+        ):
+            guard.length_recovery_skip = "structured"
+        elif not usage.pending or usage.pending.prompt.total is None or usage.partial:
+            guard.length_recovery_skip = "incomplete_receipt"
+        elif not args.get("tools") or args.get("tool_choice") == "none":
+            guard.length_recovery_skip = "no_tools"
+        elif any(key in extra for key in ("model", "tools", "tool_choice")):
+            guard.length_recovery_skip = "request_override"
+        elif any(
+            body.get(field) is not None
+            for body in (args, extra)
+            for field in ("max_tokens", "max_completion_tokens")
+        ):
+            guard.length_recovery_skip = "explicit_limit"
+        else:
+            # Use the reported breakdown, never the model name or an inferred cap.
+            # Allow a small framing margin, not an unaccounted partial answer.
+            tokens = usage.pending.completion
+            if tokens.total is None or tokens.reasoning is None:
+                guard.length_recovery_skip = "missing_token_counts"
+            elif tokens.total < 65_536 or not 0 <= tokens.total - tokens.reasoning <= 16:
+                guard.length_recovery_skip = "token_threshold"
+        if guard.length_recovery_skip:
+            return False
+        # Validate the existing replay restrictions before discarding anything.
+        # An ineligible reply must retain its original MAX_TOKENS semantics.
+        try:
+            self._repetition_arguments(args, replace(guard, generation=2, exhaustion_recovery=True))
+        except RepetitionError:
+            guard.length_recovery_skip = "unsafe_replay"
+            return False
+        # Classify even in observation-only mode: this reason identifies calls
+        # that passed every check but would require an opt-in to spend more tokens.
+        if not guard.recover_reasoning_exhaustion:
+            guard.length_recovery_skip = "recovery_disabled"
+            return False
+        guard.exhaustion_recovery = True
+        rejected_id = usage.response_id
+        guard.empty_retry_used = True
+        # This was a completed inference. Keep normal attribution (including
+        # reasoning effort) but do not advance context or retain raw usage.
+        assert usage.pending is not None
+        self._finalize_turn_usage(
+            usage.pending.model_copy(update={"discarded": True, "raw_usage": None})
+        )
+        self._record_inference(usage, Prompt.assistant(stop_reason=LlmStopReason.MAX_TOKENS))
+        self._notify_stream_listeners(StreamChunk(event="rollback"))
+        guard.last_rejected_id = rejected_id
+        guard.generation += 1
+        return True
 
     def _uses_prompt_image_limits(self) -> bool:
         return False
@@ -1746,7 +1840,9 @@ class OpenAILLM(
             await self._discard_repetition(hit, stream=stream)
             raise
         except EmptyStreamError as exc:
-            if not self._fallback_to_non_streaming_on_empty_stream(request.model_name):
+            if (
+                guard and guard.exhaustion_recovery
+            ) or not self._fallback_to_non_streaming_on_empty_stream(request.model_name):
                 self._record_stream_outcome(
                     timed_stream.timing,
                     error=exc,
@@ -1805,7 +1901,7 @@ class OpenAILLM(
             upstream_provider=upstream_provider,
             receipt=True,
         )
-        if guard:
+        if guard and self._detect_exact_repetition():
             monitor = ChatRepetitionMonitor(structured=guard.structured)
             try:
                 monitor.observe(response, streaming=False)
@@ -1888,23 +1984,33 @@ class OpenAILLM(
                         arguments=self._repetition_arguments(normalized_request.arguments, guard),
                     )
                     if usage and usage.response_id is None:
-                        self.logger.warning(
-                            f"Repetition detected; retrying {guard.generation - 1}/{guard.max_replacements}"
-                        )
+                        if guard.exhaustion_recovery:
+                            self.logger.warning(
+                                "Reasoning exhausted the output budget; retrying once with a tool-use hint"
+                            )
+                        else:
+                            self.logger.warning(
+                                f"Repetition detected; retrying {guard.generation - 1}/{guard.max_replacements}"
+                            )
                         image_fit = usage.image_fit
-                        usage.begin_attempt(cause="repetition")
+                        cause = (
+                            "reasoning_exhaustion" if guard.exhaustion_recovery else "repetition"
+                        )
+                        usage.begin_attempt(cause=cause)
                         if image_fit is not None:
                             self._record_image_fit(
-                                image_fit, wire_format="chat_completions", trigger="repetition"
+                                image_fit, wire_format="chat_completions", trigger=cause
                             )
                 try:
                     result = await self._create_openai_streaming_response(
                         client, wire_request, capture_filename
                     )
+                    if usage and self._recover_reasoning_limit(wire_request, result, usage):
+                        continue
                     break
                 except RepetitionDetected:
                     assert guard is not None
-                    if guard.generation > guard.max_replacements:
+                    if guard.exhaustion_recovery or guard.generation > guard.max_replacements:
                         raise RepetitionError(
                             "repetition_exhausted", "replacement limit reached"
                         ) from None

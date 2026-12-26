@@ -1298,6 +1298,7 @@ reasoning from the provider.
 repetition_guard:
   enabled: true
   max_replacements: 3
+  recover_reasoning_exhaustion: false
 ```
 
 The guard checks for exact repetition every 128 Unicode characters and at
@@ -1330,6 +1331,48 @@ With ATIF v2 capture, each observed call has its own agent step. Interrupted
 steps record `error.code: repetition`; the `ai.fast-agent` extension includes
 the generation, hint index and match location, not the discarded text.
 Partial usage is a lower bound and missing usage is unknown.
+
+### Reasoning exhaustion recovery
+
+**Off by default.** When a model spends its output budget on reasoning
+alone, fast-agent can retry once, even if the model never repeated itself.
+Enable this in `fast-agent.yaml`:
+
+```yaml
+repetition_guard:
+  enabled: true
+  max_replacements: 3   # must be at least 1
+  recover_reasoning_exhaustion: true
+```
+
+Or set the environment variable:
+
+```bash
+export REPETITION_GUARD__RECOVER_REASONING_EXHAUSTION=true
+```
+
+There is no provider or model allowlist. Recovery applies only to streamed
+OpenAI-compatible Chat Completions, and only when all of these hold:
+
+- the repetition guard is enabled with `max_replacements` of at least 1;
+- the request offers tools, sets no explicit `max_tokens` or
+  `max_completion_tokens`, and asks for no structured output;
+- the stream ends with `length` after reasoning only, with no visible content
+  or tool calls;
+- the provider reports complete usage with at least 65,536 completion tokens
+  (including reasoning) and at most 16 tokens outside reasoning;
+- the request can be replayed safely.
+
+The retry adds a temporary user-role note asking for a brief, concrete next
+step. The note never enters conversation history. Recovery happens at most
+once per request; a second length stop is returned as `MAX_TOKENS`. Both
+calls keep their usage and cost, so the retry can incur additional charges.
+
+When the option is off, fast-agent still classifies the stop. An ATIF step
+records `length_recovery_skip: recovery_disabled` only when the response
+would otherwise have qualified. Other exclusions keep their own reasons
+(for example `explicit_limit`, `no_tools` or `token_threshold`). See
+[ATIF output-limit diagnostics](../guides/atif.md#diagnose-an-output-limit).
 
 ## Example Full Configuration
 

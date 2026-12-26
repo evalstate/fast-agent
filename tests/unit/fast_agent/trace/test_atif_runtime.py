@@ -16,6 +16,7 @@ from fast_agent.history.compaction import CompactionError, compact_conversation
 from fast_agent.llm.internal.passthrough import PassthroughLLM
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.trace.writer import Journal, journal_path
+from fast_agent.types import LlmStopReason
 from tests.unit.fast_agent.history.test_atif_reconstruction import _exchange
 from tests.unit.fast_agent.history.test_compaction import _FakeAgent, _turn
 from tests.unit.fast_agent.trace.test_inference import _usage
@@ -29,6 +30,26 @@ pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
 def _rows(path: Path, kind: str) -> list[dict[str, Any]]:
     rows = (json.loads(line) for line in path.read_text().splitlines())
     return [row[kind] for row in rows if row["type"] == kind]
+
+
+async def test_output_limit_is_terminal_only_for_the_affected_turn(tmp_path: Path) -> None:
+    output = tmp_path / "limit.atif.jsonl"
+    partial = Prompt.assistant("partial", stop_reason=LlmStopReason.MAX_TOKENS)
+    async with trace.capture_run(output):
+        with trace.invocation("resumed", ["hello"]):
+            trace.model_returned(partial)
+        with trace.invocation("resumed", ["continue"]):
+            trace.model_returned(Prompt.assistant("done", stop_reason=LlmStopReason.END_TURN))
+        with trace.invocation("terminal", ["hello"]):
+            trace.model_returned(partial)
+
+    resumed, terminal = _rows(output, "trajectory")
+    assert resumed["status"] == "completed" and terminal["status"] == "failed"
+    notes = [row["data"] for row in _rows(output, "extension")]
+    assert any(n["kind"] == "turn.resumed" and n["previous_status"] == "failed" for n in notes)
+    last = _rows(output, "step")[-1]
+    assert last["stop_reason"] == "max_tokens" and "error" not in last
+    assert last["content"] == [{"type": "text", "text": "partial"}]
 
 
 async def test_separate_overlapping_routes_with_reused_action_ids(tmp_path: Path) -> None:

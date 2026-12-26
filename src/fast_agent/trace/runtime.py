@@ -55,13 +55,19 @@ class _Trajectory:
     incomplete_usage: bool = False
     input_event_id: str | None = None
     status: str | None = None
+    # ATIF derives failure from a terminal max_tokens, not an intermediate one.
+    # Keep this separate from explicit outcomes (e.g. cancellation).
+    last_model_stop: str | None = None
     error_code: str | None = None
     # Correlation IDs can repeat on the next inference. Each dispatch takes
     # its own native ID before yielding; receipts never look up a reused ID.
     declarations: dict[str, str] = field(default_factory=dict)
 
+    def inferred_status(self) -> str:
+        return "failed" if self.last_model_stop == "max_tokens" else "completed"
+
     def final_status(self, failure: BaseException | None = None) -> dict[str, object]:
-        status = self.status or (_failure(failure) if failure else "completed")
+        status = self.status or (_failure(failure) if failure else self.inferred_status())
         if self.error_code and status == "failed":
             return {"status": status, "error": {"code": self.error_code}}
         return {"status": status}
@@ -453,6 +459,7 @@ def invocation(
         if trajectory.status not in (None, "completed"):
             note("turn.resumed", previous_status=trajectory.status)
         trajectory.status = None
+        trajectory.last_model_stop = None
         trajectory.error_code = None
         trajectory.input_event_id = None
         try:
@@ -464,7 +471,7 @@ def invocation(
             trajectory.status = _failure(exc)
             raise
         finally:
-            trajectory.status = trajectory.status or "completed"
+            trajectory.status = trajectory.status or trajectory.inferred_status()
             trajectory.busy = False
 
 
@@ -616,9 +623,9 @@ def model_returned(
             turn=usage,
             partial=partial,
             failure=failure,
+            repetition_guard=repetition_guard,
         )
-        if repetition_guard is not None:
-            step["extensions"]["ai.fast-agent"]["repetition_guard"] = repetition_guard
+        scope.trajectory.last_model_stop = step["stop_reason"]
         if input_images is not None:
             step["extensions"]["ai.fast-agent"]["input_images"] = input_images
         # ATIF derives elapsed time from step bounds, not metrics.duration_ms.

@@ -789,11 +789,17 @@ jq -r 'select(.type == "step" and .step.source == "agent") | .step |
 | `stream/recovered.atif.jsonl` | Three interrupted streams repeat an eight-character pattern across 4,096 characters. Usage is partial, unknown, unknown, then reported on success. The first replacement is unchanged; the next two use different hints. |
 | `exhausted/exhausted.atif.jsonl` | Four discarded generations, no accepted answer. The `repetition.terminated` record reports `repetition_exhausted`. |
 
-Each recording has a matching `*.atif-e.jsonl` journal. A discarded step
-has `error.code: repetition` and `discarded: true`, but no discarded text
-or actions. The replacement links back to the rejected `metrics.response_id`
-through `last_rejected_id`. Counts are in Unicode code points, not tokens.
+Each recording has a matching `*.atif-e.jsonl` journal. In these exact-loop
+examples, a discarded step has `error.code: repetition` and `discarded: true`,
+but no discarded text or actions. The replacement links back to the rejected
+`metrics.response_id` through `last_rejected_id`. Counts are in Unicode code
+points, not tokens.
 
+A reasoning-only output limit is different: the native stop is `max_tokens`,
+not a repetition error. With the opt-in
+[reasoning exhaustion recovery](../docs/ref/config_file.md#reasoning-exhaustion-recovery),
+a replacement, if sent, has `cause: reasoning_exhaustion`; otherwise a guarded
+stream records a `length_recovery_skip` reason.
 
 ## 14. Canonical actions
 

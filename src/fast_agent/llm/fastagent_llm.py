@@ -174,6 +174,9 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
     PARAM_MCP_TOOLS = "tools"
     PARAM_MCP_TOOL_CHOICE = "tool_choice"
 
+    # Only the Chat Completions transport observes deltas and owns replay.
+    _supports_chat_guard: ClassVar[bool] = False
+
     # Base set of fields that should always be excluded
     BASE_EXCLUDE_FIELDS: ClassVar[set[str]] = {
         "repetition_guard",
@@ -872,6 +875,11 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                 if self._is_request_too_large(e):
                     break  # resending the same request can't help; report it once
                 if attempt < retries:
+                    request = self.usage_accumulator.current_request()
+                    if request and request.guard and request.guard.exhaustion_recovery:
+                        # The one extra dispatch after an exhausted output budget is final,
+                        # even if the replacement fails before returning a receipt.
+                        break
                     self._notify_stream_listeners(StreamChunk(event="rollback"))
                     wait_seconds = self._retry_wait_seconds(attempt)
                     retry_records.append(
@@ -1333,11 +1341,12 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
     ) -> Generator[Callable[[PromptMessageExtended], TurnUsage | None]]:
         """Own response telemetry once, including requests whose output is discarded."""
         with self.usage_accumulator.capture_request(params.model or self.model_name) as request:
-            if self.provider in (Provider.OPENAI, Provider.GENERIC, Provider.HUGGINGFACE):
+            if self._supports_chat_guard:
                 policy = getattr(self.context.config, "repetition_guard", None)
                 if policy and policy.enabled_for_request(params.repetition_guard):
                     request.guard = RepetitionGuard(
                         max_replacements=0 if warming else policy.max_replacements,
+                        recover_reasoning_exhaustion=policy.recover_reasoning_exhaustion,
                         structured=structured
                         or params.structured_schema is not None
                         or params.response_format is not None,

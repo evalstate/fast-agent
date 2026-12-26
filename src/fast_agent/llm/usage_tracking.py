@@ -785,6 +785,9 @@ class RequestUsage:
             self.guard.cause = cause
             self.guard.dispatched = False
             self.guard.visible_match = None
+            self.guard.stream_veto = "unobserved_stream"
+            self.guard.length_trailer = None
+            self.guard.length_recovery_skip = None
             dispatch = False
         self.attempt_started_at = trace.model_started(
             self.response_id, model=self.model, dispatch=dispatch
