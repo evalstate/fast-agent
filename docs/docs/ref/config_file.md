@@ -1266,7 +1266,20 @@ image_gen:
   resolution: 2k
 ```
 
-Supported routes are OpenAI (`OPENAI_API_KEY`), OpenAI Codex OAuth (`fast-agent auth provider login codex`), xAI (`XAI_API_KEY` or `fast-agent auth provider login xai`), and Google (`GOOGLE_API_KEY`).
+An explicit image model or provider shorthand (for example, `--image-gen=xai`)
+overrides `image_gen.model`. If neither is set, fast-agent uses the main
+model's provider when supported. Otherwise it picks the first available
+credential in this order:
+
+| Provider shorthand | Default image model | Credentials |
+| --- | --- | --- |
+| `codex` | `codexresponses.gpt-image-2.6-flare` | `fast-agent auth provider login codex` |
+| `openai` | `openai.gpt-image-2.6-flare` | `OPENAI_API_KEY` |
+| `xai` | `xai.grok-imagine-image-2.0` | `fast-agent auth provider login xai` or `XAI_API_KEY` |
+| `google` or `nano-banana` | `google.gemini-nano-banana-3` | `GOOGLE_API_KEY` |
+
+To pin a different model, use its full name, for example
+`--image-gen-model codexresponses.gpt-image-2.6-sunburst`.
 
 ## LLM Retries
 

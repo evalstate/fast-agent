@@ -19,7 +19,7 @@ When running a **fast-agent** application (typically `uv run agent.py`), you hav
 
 | Option | Description | Example |
 |--------|-------------|---------|
-| `--model MODEL` | Override the default model for the agent | `--model gpt-4o` |
+| `--model MODEL` | Override the default model for the agent | `--model "$MODEL"` |
 | `--agent AGENT` | Specify which agent to use (default: "default") | `--agent researcher` |
 | `-m, --message MESSAGE` | Send a single message to the agent and exit | `--message "Hello world"` |
 | `-p, --prompt-file <path-or-uri>` | Load and apply a prompt file from a path, HTTP(S) URL, `file://` URI, or `hf://` URI | `--prompt-file conversation.txt` |
@@ -45,14 +45,14 @@ redirected output is unchanged. For the packaged CLI's output rules, see
 ### Examples
 
 ```bash
-# Run interactively with specified model
-uv run agent.py --model sonnet
+# Run interactively with the model string in the MODEL shell variable
+uv run agent.py --model "$MODEL"
 
 # Run specific agent
 uv run agent.py --agent researcher
 
 # Run with specific agent and model
-uv run agent.py --agent researcher --model gpt-4o
+uv run agent.py --agent researcher --model "$MODEL"
 
 # Send a message to an agent and exit
 uv run agent.py --agent summarizer --message "Summarize this document"
@@ -100,6 +100,19 @@ or `--tui` for the classic interactive interface during 0.11.x. See the
 [`go` terminal display options](go_command.md#terminal-display).
 
 For ephemeral runs with no implicit home side effects, use `--no-home`.
+
+To [connect directly to a model endpoint](go_command.md#connecting-directly-to-a-model-endpoint-model-url):
+
+```bash
+# Auto-configure a vLLM, llama.cpp, or OpenAI-compatible endpoint by URL
+fast-agent --model-url http://localhost:8000
+
+# Opt in to Responses on a server that supports it (default: Chat Completions)
+fast-agent --model-url http://localhost:8000 --model-api responses --model '?reasoning=high'
+
+# Read the endpoint token from an environment variable
+fast-agent --model-url "https://<endpoint>.endpoints.huggingface.cloud" --model-api-key-env HF_TOKEN
+```
 
 Select a configured execution environment with `--environment` / `-E`:
 
@@ -197,15 +210,6 @@ fast-agent model doctor
 # Connect directly to a running local llama.cpp server (probes :9931 then :8080)
 fast-agent local
 fast-agent --local --attach screenshot.png -m "Describe this image"
-
-# Auto-configure a vLLM, llama.cpp, or OpenAI-compatible endpoint by URL
-fast-agent --model-url http://localhost:8000
-
-# Opt in to Responses on a server that supports it (default: Chat Completions)
-fast-agent --model-url http://localhost:8000 --model-api responses --model '?reasoning=high'
-
-# Read the endpoint token from an environment variable
-fast-agent --model-url "https://<endpoint>.endpoints.huggingface.cloud" --model-api-key-env HF_TOKEN
 
 # Interactively discover llama.cpp models (probes LLAMA_ARG_HOST/PORT, :9931, :8080 when --url is omitted)
 fast-agent model llamacpp

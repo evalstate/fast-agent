@@ -87,6 +87,7 @@ nav = [
       { "Hugging Face" = "models/providers/huggingface.md" },
       { "Google" = "models/providers/google.md" },
       { "Vertex AI" = "models/providers/vertex.md" },
+      { "Custom Endpoints" = "models/providers/custom-endpoints.md" },
       { "llama.cpp" = "models/providers/llamacpp.md" },
       { "Azure" = "models/providers/azure.md" },
       { "Bedrock" = "models/providers/bedrock.md" },
