@@ -12,7 +12,7 @@ import hashlib
 import json
 import random
 import re
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -34,6 +34,7 @@ from fast_agent.mcp.events_extension import (
     EVENTS_NOT_FOUND,
     EVENTS_UNSUPPORTED,
     EventDescriptor,
+    EventHeaderMap,
     EventOccurrence,
     EventStreamActive,
     EventStreamError,
@@ -342,6 +343,14 @@ class _Running:
         return True
 
 
+@dataclass(slots=True)
+class _EventCatalog:
+    """Routing is available per page, even before a full listing has been cached."""
+
+    descriptors: list[EventDescriptor] | None = None
+    header_maps: dict[str, EventHeaderMap] = field(default_factory=dict)
+
+
 class EventSubscriptionManager:
     """Run a poll loop or a stream per event subscription and queue what they deliver."""
 
@@ -369,7 +378,7 @@ class EventSubscriptionManager:
         self._sleep = sleep
         self._running: dict[str, _Running] = {}
         self._terminated: dict[str, EventSubscription] = {}
-        self._descriptor_cache: dict[str, list[EventDescriptor]] = {}
+        self._descriptor_cache: defaultdict[str, _EventCatalog] = defaultdict(_EventCatalog)
         self._subscribe_lock = asyncio.Lock()
         self._inbox: list[EventInboxItem] = []
         # A gap notice for each subscription that lost items to a full inbox.
@@ -500,8 +509,15 @@ class EventSubscriptionManager:
     def cached_descriptors(self, server_name: str) -> list[EventDescriptor] | None:
         """Return cached ``events/list`` descriptors for ``server_name``, or None."""
         server_name = self.canonical_server_name(server_name)
-        cached = self._descriptor_cache.get(server_name)
-        return list(cached) if cached is not None else None
+        catalog = self._descriptor_cache.get(server_name)
+        if catalog is None or catalog.descriptors is None:
+            return None
+        return list(catalog.descriptors)
+
+    def event_header_maps(self, server_name: str) -> dict[str, EventHeaderMap]:
+        """Share routing maps across temporary connections and reconnects to this server."""
+        server_name = self.canonical_server_name(server_name)
+        return self._descriptor_cache[server_name].header_maps
 
     def clear_descriptor_cache(self, server_name: str | None = None) -> None:
         """Clear cached descriptors for one server, or all servers when ``server_name`` is None."""
@@ -515,8 +531,8 @@ class EventSubscriptionManager:
     ) -> list[EventDescriptor]:
         """List event types for ``server_name``, caching results lazily per server."""
         server_name = self.canonical_server_name(server_name)
-        if not refresh and server_name in self._descriptor_cache:
-            return list(self._descriptor_cache[server_name])
+        if not refresh and (cached := self.cached_descriptors(server_name)) is not None:
+            return cached
         descriptors: list[EventDescriptor] = []
         cursor: str | None = None
         for _ in range(MAX_LIST_PAGES):
@@ -525,7 +541,12 @@ class EventSubscriptionManager:
             cursor = page.next_cursor
             if not cursor:
                 break
-        self._descriptor_cache[server_name] = descriptors
+        catalog = self._descriptor_cache[server_name]
+        catalog.descriptors = descriptors
+        if not cursor:
+            # A completed paginated refresh also retires types no longer advertised.
+            for name in catalog.header_maps.keys() - {event.name for event in descriptors}:
+                del catalog.header_maps[name]
         return list(descriptors)
 
     async def list_event_types(

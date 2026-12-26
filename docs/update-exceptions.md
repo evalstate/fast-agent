@@ -366,23 +366,33 @@ the remaining differences in behavior and the import measurements.
     for JSON replies, or switch to a public wire-message observer if added.
   - Tests: `tests/unit/fast_agent/mcp/test_client_gateway.py`.
 
-- **Caller-minted Events stream `request_id` (`src/fast_agent/mcp/client_connection.py`, `src/fast_agent/mcp/events_stream.py`)**
-  - Since MCP 2.4, the public `NotificationFilter` routes Events and Tasks
-    notifications synchronously in wire order without patching the session.
-  - `MCPClientConnection._send_stream_request()` uses `ClientSession._stamp()` and
-    `ClientSession._dispatcher.send_raw_request(..., opts)` with
-    `CallOptions(request_id=...)` (omitting `timeout` so idle push streams are not
-    killed by the session read timeout) while preserving `Mcp-Name` header encoding
-    and `StreamEventsResult` validation.
-  - Why: the typed request APIs do not accept a `request_id`, which the client
-    needs to register the notification route before sending the request.
-  - Check on upgrade: verify `ClientSession._stamp`,
-    `ClientSession._dispatcher.send_raw_request`, and `CallOptions["request_id"]`,
-    or migrate to public SDK Events / caller-id APIs when added.
+- **Events routing headers and caller-minted stream IDs (`src/fast_agent/mcp/client_connection.py`, `src/fast_agent/mcp/events_subscriptions.py`, `src/fast_agent/mcp/events_stream.py`)**
+  - MCP 2.4.0 sets `Mcp-Name` for custom methods, but `ClientSession._headers_for_params`
+    only mirrors `x-mcp-header` arguments for `tools/call`. SEP-3415 also requires
+    `Mcp-Param-*` on Streamable HTTP `events/poll` and `events/stream` requests.
+    Cache the SDK's `x_mcp_header_map` with each server's event descriptors, not
+    just on the connection that listed them. Refresh or discard the maps with
+    discovery, including when an invalid event type is filtered out.
+  - The typed request API accepts neither headers nor a caller-supplied request ID.
+    `MCPClientConnection._send_events_request()` uses `ClientSession._stamp()` and
+    `ClientSession._dispatcher.send_raw_request()` with `CallOptions["headers"]`,
+    encoding `Mcp-Name` and using `mcp_param_headers` on the serialized arguments.
+    Annotated polls retain `Client.read_timeout_seconds`; unannotated polls stay on
+    the public API.
+  - Streams also need `CallOptions["request_id"]` to register the notification
+    route before sending. The public `NotificationFilter` delivers notifications
+    in wire order. Omit the read timeout because heartbeats govern stream liveness.
+  - Check on upgrade: prefer public Events or per-request header APIs. Remove
+    manual mirroring when the SDK handles both methods, including when discovery
+    ran on a different connection. Keep the raw stream path until the SDK also
+    supports pre-registering the route. Until then verify `_stamp`,
+    `_dispatcher.send_raw_request`, and both `CallOptions` fields.
   - Tests: `tests/unit/fast_agent/mcp/test_client_connection.py`,
+    `tests/unit/fast_agent/mcp/test_mcp_aggregator_events.py`,
     `tests/unit/fast_agent/mcp/test_events_stream.py`,
     `tests/unit/fast_agent/mcp/test_events_subscriptions.py`,
     `tests/integration/mcp_2026/test_modern_events.py`.
+
 - **Forced-modern client entry (`src/fast_agent/mcp/client_connection.py`)**
   - `_ForcedModernClient.__aenter__()` reads/sets `Client._entered`, calls
     `Client._build_session(exit_stack)`, and assigns `Client._session` and

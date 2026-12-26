@@ -44,6 +44,7 @@ from fast_agent.core.logging.logger import get_logger
 from fast_agent.mcp.definition_tags import META_STALE_KEY, is_stale_result
 from fast_agent.mcp.events_extension import (
     EventDescriptor,
+    EventHeaderMap,
     ListEventsRequest,
     ListEventsRequestParams,
     ListEventsResult,
@@ -256,8 +257,8 @@ class MCPClientConnection:
         )
         self._tasks_extension = TasksClientExtension(callbacks)
         self._transport_closed = asyncio.Event()
-        # Event name -> x-mcp-header map from events/list, for Mcp-Param-* headers.
-        self._event_param_headers: dict[str, dict[tuple[str, ...], str]] = {}
+        # Standalone callers have no aggregator to own their discovery state.
+        self._event_param_headers: dict[str, EventHeaderMap] = {}
 
         def route_notification(
             message: MCPMessage[ClientSession],
@@ -523,7 +524,9 @@ class MCPClientConnection:
         params = method.params_type(uri=uri, cursor=cursor)
         return await self._request(self.client.request(method, params))
 
-    async def list_events(self, *, cursor: str | None = None) -> ListEventsResult:
+    async def list_events(
+        self, *, cursor: str | None = None, header_maps: dict[str, EventHeaderMap] | None = None
+    ) -> ListEventsResult:
         """List event types published under the MCP Events extension.
 
         SEP-3415 requires leaving out an event type whose ``x-mcp-header``
@@ -531,13 +534,18 @@ class MCPClientConnection:
         """
         request = ListEventsRequest(params=ListEventsRequestParams(cursor=cursor))
         result = await self.request(request, ListEventsResult)
+        if header_maps is None:
+            header_maps = self._event_param_headers
+        if cursor is None and not result.next_cursor:
+            header_maps.clear()
         kept: list[EventDescriptor] = []
         for event in result.events:
             reason = find_invalid_x_mcp_header(event.input_schema)
             if reason is None:
                 kept.append(event)
-                self._event_param_headers[event.name] = x_mcp_header_map(event.input_schema)
+                header_maps[event.name] = x_mcp_header_map(event.input_schema)
             else:
+                header_maps.pop(event.name, None)
                 logger.warning(
                     f"Dropping event type '{event.name}': invalid x-mcp-header ({reason})"
                 )
@@ -552,6 +560,7 @@ class MCPClientConnection:
         cursor: str | None = None,
         max_age_ms: int | None = None,
         max_events: int | None = None,
+        header_map: EventHeaderMap | None = None,
     ) -> PollEventsResult:
         """Poll one subscription under the MCP Events extension."""
         request = PollEventsRequest(
@@ -563,11 +572,15 @@ class MCPClientConnection:
                 max_events=max_events,
             )
         )
+        if header_map is None:
+            header_map = self._event_param_headers.get(name)
+        if not header_map:
+            return await self.request(request, PollEventsResult)
         opts: CallOptions = {}
-        timeout = self.client.session._session_read_timeout_seconds
+        timeout = self.client.read_timeout_seconds
         if timeout is not None:
             opts["timeout"] = timeout
-        raw = await self._request(self._send_events_request(request, opts))
+        raw = await self._request(self._send_events_request(request, opts, header_map))
         return PollEventsResult.model_validate(raw, by_name=False)
 
     async def open_event_stream(
@@ -577,6 +590,7 @@ class MCPClientConnection:
         *,
         cursor: str | None = None,
         max_age_ms: int | None = None,
+        header_map: EventHeaderMap | None = None,
     ) -> EventStream:
         """Open one push subscription under the MCP Events extension.
 
@@ -591,20 +605,23 @@ class MCPClientConnection:
                 max_age_ms=max_age_ms,
             )
         )
-        return await self._event_streams.open(
-            lambda request_id: self._request(self._send_stream_request(request, request_id))
-        )
+        if header_map is None:
+            header_map = self._event_param_headers.get(name, {})
 
-    async def _send_stream_request(
-        self, request: StreamEventsRequest, request_id: RequestId
-    ) -> StreamEventsResult:
-        """Send ``events/stream`` with an explicit caller-minted ``request_id``."""
-        # The heartbeat is the liveness signal, so omit the session read timeout.
-        raw = await self._send_events_request(request, {"request_id": request_id})
-        return StreamEventsResult.model_validate(raw, by_name=False)
+        async def send(request_id: RequestId) -> StreamEventsResult:
+            # The heartbeat is the liveness signal, so omit the session read timeout.
+            raw = await self._request(
+                self._send_events_request(request, {"request_id": request_id}, header_map)
+            )
+            return StreamEventsResult.model_validate(raw, by_name=False)
+
+        return await self._event_streams.open(send)
 
     async def _send_events_request(
-        self, request: PollEventsRequest | StreamEventsRequest, opts: CallOptions
+        self,
+        request: PollEventsRequest | StreamEventsRequest,
+        opts: CallOptions,
+        header_map: EventHeaderMap,
     ) -> dict[str, Any]:
         """Send a named ``events/*`` request with its Streamable HTTP routing headers.
 
@@ -618,15 +635,10 @@ class MCPClientConnection:
         method: str = data["method"]
         session._stamp(data, opts)
         headers = opts.setdefault("headers", {})
-        params_data: dict[str, Any] = data.get("params") or {}
-        name = params_data.get("name")
-        if not isinstance(name, str):
-            raise ValueError(f"{method} requires params['name'] for Mcp-Name")
-        headers.setdefault(MCP_NAME_HEADER, encode_header_value(name))
-        header_map = self._event_param_headers.get(name)
-        if header_map:
-            headers.update(mcp_param_headers(header_map, params_data.get("arguments") or {}))
-        return await session._dispatcher.send_raw_request(method, data.get("params"), opts)
+        params = data["params"]
+        headers.setdefault(MCP_NAME_HEADER, encode_header_value(params["name"]))
+        headers.update(mcp_param_headers(header_map, params["arguments"]))
+        return await session._dispatcher.send_raw_request(method, params, opts)
 
     async def _request(self, operation: Awaitable[T]) -> T:
         try:
