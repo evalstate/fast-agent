@@ -114,6 +114,19 @@ def test_load_directory_helper(tmp_path: Path) -> None:
     assert {manifest.name for manifest in manifests} == {"alpha", "beta"}
 
 
+def test_load_directory_accepts_a_byte_order_mark(tmp_path: Path) -> None:
+    skills_dir = tmp_path / "skills"
+    manifest_path = write_skill(skills_dir, "alpha", description="Alpha skill")
+    manifest_path.write_text(manifest_path.read_text(encoding="utf-8"), encoding="utf-8-sig")
+
+    manifests, errors = SkillRegistry.load_directory_with_errors(skills_dir)
+
+    assert errors == []
+    assert [(manifest.name, manifest.description) for manifest in manifests] == [
+        ("alpha", "Alpha skill")
+    ]
+
+
 def test_load_manifests_deduplicates_skill_names_case_insensitively(tmp_path: Path) -> None:
     first_dir = tmp_path / "first"
     second_dir = tmp_path / "second"
