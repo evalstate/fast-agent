@@ -4,6 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, TypeVar
 
+from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.event_progress import ProgressAction
 
@@ -115,6 +116,7 @@ class Core:
 
             await _context_mod.cleanup_context()
         except asyncio.CancelledError:
+            block_fast_exit("core.cleanup.cancelled")
             self.logger.debug("Cleanup cancelled error during shutdown")
 
         self._context = None

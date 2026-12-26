@@ -8,6 +8,7 @@ import threading
 from contextlib import contextmanager
 from typing import Literal
 
+from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.integrations.program_status import (
     BlockedKind,
     ProgramStatusReporter,
@@ -469,7 +470,7 @@ def release_agent() -> None:
         if reporter is not None:
             reporter.release()
     except Exception:
-        pass
+        block_fast_exit("herdr.release")
 
 
 def _reset_for_tests() -> None:

@@ -23,6 +23,7 @@ from fast_agent.constants import (
     MAX_TERMINAL_OUTPUT_BYTE_LIMIT,
     MIN_PROCESS_POLL_WAIT_SECONDS,
 )
+from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.event_progress import ProgressAction
 from fast_agent.ptc.vocabulary import PTC_SHELL_FUNCTION
 from fast_agent.tools.apply_patch_tool import APPLY_PATCH_INPUT_FIELD as FREEFORM_TOOL_INPUT_FIELD
@@ -1970,10 +1971,12 @@ class ShellRuntime:
                 process.terminated = process.lifecycle == "session"
                 process.task.cancel()
         if processes:
-            await asyncio.gather(
+            results = await asyncio.gather(
                 *(process.task for process in processes),
                 return_exceptions=True,
             )
+            if any(isinstance(result, Exception) for result in results):
+                block_fast_exit("shell.close")
         if self._retained_output_directory is not None:
             shutil.rmtree(self._retained_output_directory, ignore_errors=True)
             self._retained_output_directory = None

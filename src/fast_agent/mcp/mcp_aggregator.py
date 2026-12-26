@@ -40,9 +40,11 @@ from pydantic import BaseModel, ConfigDict
 from fast_agent.config import MCPServerSettings
 from fast_agent.context_dependent import ContextDependent
 from fast_agent.core.exceptions import ServerSessionTerminatedError
+from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.logging.progress_payloads import build_progress_payload
 from fast_agent.core.model_resolution import get_context_cli_model_override, resolve_model_spec
+from fast_agent.core.shutdown import suppress_shutdown_error
 from fast_agent.event_progress import ProgressAction
 from fast_agent.mcp import (
     aggregator_app_integrations,
@@ -827,6 +829,7 @@ class MCPAggregator(ContextDependent):
                     await self._persistent_connection_manager.__aexit__(None, None, None)
                 self.initialized = False
             except Exception as e:
+                block_fast_exit("mcp.manager_cleanup.failed")
                 logger.error(f"Error during connection manager cleanup: {e}")
             finally:
                 await self._release_owned_runtime_definitions(disconnect=False)
@@ -984,7 +987,7 @@ class MCPAggregator(ContextDependent):
         await asyncio.gather(*pending.values(), return_exceptions=True)
         manager = self._require_connection_manager()
         for name in pending:
-            with suppress(Exception):
+            with suppress_shutdown_error("mcp.startup_disconnect"):
                 await manager.disconnect_server(name)
 
     async def _load_configured_servers(self, *, force_connect: bool) -> None:
@@ -1022,7 +1025,7 @@ class MCPAggregator(ContextDependent):
             if self._startup_connections:
                 await self._discard_startup_connections()
             for result in reversed(attached_results):
-                with suppress(Exception):
+                with suppress_shutdown_error("mcp.startup_detach"):
                     await self.detach_server(result.server_name)
             registry = self._require_server_registry()
             for server_name in servers_to_load:
@@ -2003,7 +2006,7 @@ class MCPAggregator(ContextDependent):
             owner=self._attachment_owner,
         )
         if self._persistent_connection_manager is not None:
-            with suppress(Exception):
+            with suppress_shutdown_error("mcp.rollback_disconnect"):
                 await self._persistent_connection_manager.disconnect_server(server_name)
         if clear_existing:
             await self._stop_server_background_work(server_name)

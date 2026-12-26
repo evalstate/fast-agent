@@ -13,6 +13,9 @@ def set_asyncio_exception_handler(loop: asyncio.AbstractEventLoop) -> None:
     logger = logging.getLogger("fast_agent.asyncio")
 
     def _handler(_loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+        from fast_agent.core.exit_status import block_fast_exit
+
+        block_fast_exit("runner.asyncio_error")
         message = context.get("message", "(no message)")
         task = context.get("task")
         future = context.get("future")

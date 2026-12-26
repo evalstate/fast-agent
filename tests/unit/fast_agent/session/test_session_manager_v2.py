@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 
 from fast_agent.agents.agent_types import AgentConfig
+from fast_agent.core.exit_status import ExitStatus, exit_status
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.session import (
     HandleState,
@@ -930,7 +931,13 @@ async def test_close_cleanly_aborted_wait_cancelled_drain_and_manager_close_reta
         save_c = asyncio.create_task(s_c.save_history(cast("AgentProtocol", agent)))
         await asyncio.to_thread(entered_c.wait, 5.0)
 
-        mgr.close()
+        status = ExitStatus("auto")
+        token = exit_status.set(status)
+        try:
+            mgr.close()
+        finally:
+            exit_status.reset(token)
+        assert "session.undrained" in status.blockers
         assert mgr.owns_session(s_c) is True
         assert probe.is_session_owned(s_c.session_id) is True
 
@@ -1050,6 +1057,31 @@ async def test_stage2_concurrent_watermark_reset_and_cwd_patch_survive_commit(
     finally:
         monkeypatch.setattr(exporter_mod, "atomic_write_bytes", real_write)
         mgr.close()
+
+
+def test_deferred_close_failure_blocks_fast_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_commit() -> None:
+        raise OSError("disk full")
+
+    manager = _make_manager(tmp_path)
+    status = ExitStatus("auto")
+    token = exit_status.set(status)
+    try:
+        first = manager.create_session()
+        first.enter_auxiliary_write()
+        try:
+            manager.create_session()
+            assert not status.blockers
+            monkeypatch.setattr(first, "_commit_clean_close_metadata", fail_commit)
+        finally:
+            first.exit_auxiliary_write()
+        assert first.state is HandleState.CLOSED
+        assert "session.deferred_close" in status.blockers
+    finally:
+        exit_status.reset(token)
+        manager.close()
 
 
 @pytest.mark.asyncio

@@ -26,6 +26,7 @@ from mcp_types import JSONRPCNotification, SubscriptionFilter
 
 from fast_agent.context_dependent import ContextDependent
 from fast_agent.core.exceptions import ServerInitializationError, walk_exception_chain
+from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.event_progress import ProgressAction
 from fast_agent.mcp.client_callback_runtime import MCPClientCallbackRuntime
@@ -476,6 +477,12 @@ async def _server_lifecycle_task(server_conn: ServerConnection) -> None:
         try:
             if not server_conn._shutdown_event.is_set():
                 await _run_server_lifecycle(server_conn)
+        except asyncio.CancelledError:
+            # TaskGroup treats cancellation as success. Only blocked startup
+            # is intentionally cancelled; initialized clients must finish closing.
+            if server_conn.is_initialized():
+                block_fast_exit("mcp.client_cleanup.cancelled")
+            raise
         finally:
             # Shutdown can skip startup entirely or cancel __aenter__ without
             # passing through an exception handler. Release startup waiters too.
@@ -777,6 +784,7 @@ def _handle_shutdown_cleanup_error(
     if not server_conn._shutdown_event.is_set():
         return False
 
+    block_fast_exit("mcp.client_cleanup.failed")
     logger.debug(
         f"{server_conn.server_name}: Exception during {cleanup_scope} cleanup "
         f"(expected during shutdown): {redact_mcp_failure_text(str(exc))}"

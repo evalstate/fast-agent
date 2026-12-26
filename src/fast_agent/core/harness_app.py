@@ -11,6 +11,7 @@ from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypeAlias, runtime_checkable
 
+from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.skills import SkillManifest, SkillRegistry
 from fast_agent.types import AgentRequest, AgentResponse, PromptMessageExtended, RequestParams
 from fast_agent.utils.text import strip_casefold
@@ -379,6 +380,7 @@ def _load_harness_app_factory(entrypoint: str) -> HarnessAppFactory:
             f"harness_app.entrypoint must use 'module:function' format, got {entrypoint!r}."
         )
 
+    block_fast_exit("python.harness_app")
     module = import_module(module_name.strip())
     factory = getattr(module, attribute_name.strip())
     if not callable(factory):

@@ -8,7 +8,6 @@ import re
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict, cast
 from urllib.parse import urlparse, urlunparse
@@ -17,7 +16,8 @@ from aiohttp import WSMsgType
 from openai import AsyncOpenAI
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from fast_agent.core.shutdown import write_shutdown_trace
+from fast_agent.core.exit_status import block_fast_exit
+from fast_agent.core.shutdown import suppress_shutdown_error, write_shutdown_trace
 from fast_agent.llm.provider.openai.responses_events import (
     is_responses_failure_event,
     is_responses_terminal_event,
@@ -639,6 +639,7 @@ async def close_websocket_connection(connection: ManagedWebSocketConnection) -> 
             try:
                 await connection.websocket.close()
             except Exception:
+                block_fast_exit("websocket.close.failed")
                 websocket_outcome = "failed"
         if not connection.session.closed:
             try:
@@ -670,9 +671,9 @@ async def _close_connection_attempt(
     client: AsyncOpenAI,
     manager: ResponsesConnectionManagerLike,
 ) -> None:
-    with suppress(Exception):
+    with suppress_shutdown_error("websocket.manager_cleanup"):
         await manager.__aexit__(None, None, None)
-    with suppress(Exception):
+    with suppress_shutdown_error("websocket.client_cleanup"):
         await client.close()
 
 

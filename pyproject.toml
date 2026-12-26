@@ -171,9 +171,9 @@ dev = [
 ]
 
 [project.scripts]
-fast-agent = "fast_agent.cli.__main__:main"
+fast-agent = "fast_agent.cli.__main__:standalone_main"
 apply_patch = "fast_agent.patch.cli:main"
-fast-agent-mcp = "fast_agent.cli.__main__:main"
+fast-agent-mcp = "fast_agent.cli.__main__:standalone_main"
 fast-agent-acp = "fast_agent.cli.commands.acp:main"
 
 

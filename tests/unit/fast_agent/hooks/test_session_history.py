@@ -11,6 +11,7 @@ from mcp_types import TextContent
 
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.context import Context
+from fast_agent.core.exit_status import ExitStatus, exit_status
 from fast_agent.hooks.hook_context import HookContext
 from fast_agent.hooks.session_history import _session_history_context, save_session_history
 from fast_agent.llm.request_params import RequestParams
@@ -368,15 +369,24 @@ async def test_failed_turn_boundary_save_is_shown_but_failed_checkpoint_is_not(
     history = [PromptMessageExtended(role="user", content=[TextContent(type="text", text="hi")])]
     agent = _Agent(acp_context=None, history=history, session_manager=_FailingManager("app"))
 
-    for hook_type in ("after_tool_loop_iteration", "after_turn_complete"):
-        await save_session_history(
-            HookContext(
-                runner=SimpleNamespace(iteration=1, request_params=None),
-                agent=agent,
-                message=history[-1],
-                hook_type=hook_type,
+    status = ExitStatus("auto")
+    token = exit_status.set(status)
+    try:
+        for hook_type in ("after_tool_loop_iteration", "after_turn_complete"):
+            await save_session_history(
+                HookContext(
+                    runner=SimpleNamespace(iteration=1, request_params=None),
+                    agent=agent,
+                    message=history[-1],
+                    hook_type=hook_type,
+                )
             )
-        )
+            if hook_type == "after_tool_loop_iteration":
+                assert not status.blockers
+    finally:
+        exit_status.reset(token)
+
+    assert "session.save" in status.blockers
 
     assert shown == ["session not saved: checkpoint is busy"]
 
