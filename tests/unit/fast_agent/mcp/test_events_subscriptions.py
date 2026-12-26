@@ -295,6 +295,26 @@ async def test_not_found_rediscovers_once_then_terminates() -> None:
 
 
 @pytest.mark.asyncio
+async def test_initial_stream_header_mismatch_retries_only_once() -> None:
+    poller = _Poller(
+        [],
+        delivery=["push"],
+        streams=[
+            MCPError(HEADER_MISMATCH, "Header changed"),
+            MCPError(HEADER_MISMATCH, "Still mismatched"),
+            AssertionError("Unexpected third stream attempt"),
+        ],
+    )
+    manager = _manager(poller, _Sleeps())
+    with pytest.raises(MCPError, match="Still mismatched"):
+        await manager.subscribe("demo", EVENT, ARGS, cursor="c0", max_age_ms=500)
+    assert poller.list_calls == 2
+    assert poller.stream_cursors == ["c0", "c0"]
+    assert poller.stream_max_age_ms == [500, 500]
+    assert manager.subscriptions() == []
+
+
+@pytest.mark.asyncio
 async def test_header_mismatch_relists_once_and_keeps_the_cursor() -> None:
     poller = _Poller(
         [

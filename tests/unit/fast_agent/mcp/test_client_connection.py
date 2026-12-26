@@ -1,8 +1,8 @@
 import json
 import warnings
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 import anyio
 import httpx2
@@ -10,7 +10,13 @@ import pytest
 from anyio import Event, create_task_group, sleep_forever
 from mcp.client import Client
 from mcp.client.streamable_http import streamable_http_client
-from mcp.shared.exceptions import MCPDeprecationWarning, MCPError, SessionNotFoundError
+from mcp.shared.exceptions import (
+    MCPDeprecationWarning,
+    MCPError,
+    RequestTimeoutError,
+    SessionNotFoundError,
+)
+from mcp.shared.inbound import validate_mcp_param_headers
 from mcp.shared.message import SessionMessage
 from mcp.shared.subscriptions import SUBSCRIPTION_ID_META_KEY
 from mcp_types import (
@@ -22,11 +28,13 @@ from mcp_types import (
     JSONRPCRequest,
     JSONRPCResponse,
     PromptReference,
+    ServerCapabilities,
     TextContent,
     TextResourceContents,
 )
 
 from fast_agent.config import MCPServerSettings
+from fast_agent.context import Context
 from fast_agent.core.exceptions import ServerSessionTerminatedError
 from fast_agent.mcp.client_callback_runtime import MCPClientCallbackRuntime
 from fast_agent.mcp.client_connection import MCPClientConnection
@@ -40,6 +48,7 @@ from fast_agent.mcp.events_extension import (
     ListEventsResult,
     PollEventsResult,
 )
+from fast_agent.mcp.mcp_aggregator import MCPAggregator
 from fast_agent.mcp.skills_extension import (
     SKILLS_EXTENSION,
     GetSkillResult,
@@ -1234,20 +1243,20 @@ async def test_wait_for_transport_closed_returns_when_server_output_ends() -> No
             await connection.list_tools()
 
 
-@pytest.mark.asyncio
-async def test_events_requests_mirror_x_mcp_header_arguments_as_mcp_param_headers() -> None:
-    """SEP-3415: events/poll and events/stream carry Mcp-Param-{Name} for annotated arguments."""
-    simulator = StatefulStreamableHTTPSimulator()
-    seen: dict[str, httpx2.Headers] = {}
+class EventHeadersSimulator(StatefulStreamableHTTPSimulator):
+    def __init__(self) -> None:
+        super().__init__()
+        self.annotation = "Region"
+        self.seen: dict[str, httpx2.Headers] = {}
 
-    async def respond(request: httpx2.Request) -> httpx2.Response:
+    async def __call__(self, request: httpx2.Request) -> httpx2.Response:
         if request.method != "POST":
-            return await simulator(request)
+            return await super().__call__(request)
         payload = json.loads(request.content)
         method = payload["method"]
         if method in {"initialize", "notifications/initialized", "server/discover"}:
-            return await simulator(request)
-        seen[method] = request.headers
+            return await super().__call__(request)
+        self.seen[method] = request.headers
         if method == "events/list":
             result: dict[str, object] = {
                 "resultType": "complete",
@@ -1258,7 +1267,7 @@ async def test_events_requests_mirror_x_mcp_header_arguments_as_mcp_param_header
                         "inputSchema": {
                             "type": "object",
                             "properties": {
-                                "region": {"type": "string", "x-mcp-header": "Region"},
+                                "region": {"type": "string", "x-mcp-header": self.annotation},
                                 "severity": {"type": "string"},
                             },
                         },
@@ -1292,19 +1301,141 @@ async def test_events_requests_mirror_x_mcp_header_arguments_as_mcp_param_header
             json={"jsonrpc": "2.0", "id": payload["id"], "result": result},
         )
 
-    callbacks = MCPClientCallbackRuntime(server_name="test-server", server_config=None)
+    @asynccontextmanager
+    async def connect(self, *, timeout: float | None = None) -> AsyncGenerator[MCPClientConnection]:
+        callbacks = MCPClientCallbackRuntime(server_name="test-server", server_config=None)
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(self)) as http_client:
+            transport = streamable_http_client("https://example.test/mcp", http_client=http_client)
+            async with MCPClientConnection(
+                transport, callbacks, protocol_mode="modern", read_timeout_seconds=timeout
+            ) as client:
+                yield client
+
+
+@pytest.mark.asyncio
+async def test_events_requests_mirror_x_mcp_header_arguments_as_mcp_param_headers() -> None:
+    """SEP-3415: events/poll and events/stream carry Mcp-Param-{Name} for annotated arguments."""
+    simulator = EventHeadersSimulator()
     arguments = {"region": "us-west1", "severity": "high"}
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as http_client:
-        transport = streamable_http_client("https://example.test/mcp", http_client=http_client)
-        async with MCPClientConnection(transport, callbacks, protocol_mode="modern") as connection:
-            await connection.list_events()
-            await connection.poll_events("incident.created", arguments)
-            with anyio.fail_after(3):
-                stream = await connection.open_event_stream("incident.created", arguments)
-                [frame async for frame in stream]
+    async with simulator.connect() as connection:
+        await connection.list_events()
+        await connection.poll_events("incident.created", arguments)
+        with anyio.fail_after(3):
+            stream = await connection.open_event_stream("incident.created", arguments)
+            [frame async for frame in stream]
 
     for method in ("events/poll", "events/stream"):
-        headers = seen[method]
+        headers = simulator.seen[method]
         assert headers.get("mcp-name") == "incident.created", method
         assert headers.get("mcp-param-region") == "us-west1", method
         assert headers.get("mcp-param-severity") is None, method
+
+
+class _EventHeadersAggregator(MCPAggregator):
+    def __init__(self, simulator: EventHeadersSimulator) -> None:
+        super().__init__(
+            server_names=["east", "west"], connection_persistence=False, context=Context()
+        )
+        self.initialized = True
+        self.simulator = simulator
+
+    async def get_capabilities(self, server_name: str) -> ServerCapabilities:
+        return ServerCapabilities(extensions={EVENTS_EXTENSION: {}})
+
+    async def _execute_temporary_server_operation(self, server_name: str, try_execute: Any) -> Any:
+        async with self.simulator.connect() as client:
+            return await try_execute(client)
+
+
+@pytest.mark.asyncio
+async def test_event_headers_survive_temporary_connections_and_follow_server_cache() -> None:
+    simulator = EventHeadersSimulator()
+    aggregator = _EventHeadersAggregator(simulator)
+    arguments = {"region": "us-west1"}
+    await aggregator.events.list_descriptors("west")
+    simulator.annotation = "Location"
+    await aggregator.events.list_descriptors("east")
+    await aggregator.poll_events("west", "incident.created", arguments)
+    headers = simulator.seen["events/poll"]
+    assert headers.get("mcp-param-region") == "us-west1"
+    assert "mcp-param-location" not in headers
+
+    aggregator.events.clear_descriptor_cache("west")
+    await aggregator.poll_events("west", "incident.created", arguments)
+    assert "mcp-param-region" not in simulator.seen["events/poll"]
+    await aggregator.poll_events("east", "incident.created", arguments)
+    assert simulator.seen["events/poll"].get("mcp-param-location") == "us-west1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cursor", [None, "page-2"])
+async def test_invalid_event_annotation_on_relist_removes_old_routing_header(
+    cursor: str | None,
+) -> None:
+    simulator = EventHeadersSimulator()
+    arguments = {"region": "us-west1"}
+    async with simulator.connect() as connection:
+        await connection.list_events()
+        await connection.poll_events("incident.created", arguments)
+        assert simulator.seen["events/poll"].get("mcp-param-region") == "us-west1"
+
+        simulator.annotation = "invalid token"
+        assert (await connection.list_events(cursor=cursor)).events == []
+        await connection.poll_events("incident.created", arguments)
+        assert "mcp-param-region" not in simulator.seen["events/poll"]
+
+
+@pytest.mark.asyncio
+async def test_initial_poll_retries_header_mismatch_with_refreshed_schema() -> None:
+    attempts: list[tuple[str, int]] = []
+
+    class StrictServer(EventHeadersSimulator):
+        async def __call__(self, request: httpx2.Request) -> httpx2.Response:
+            if request.headers.get("mcp-method") == "events/poll":
+                params = json.loads(request.content)["params"]
+                attempts.append((params["cursor"], params["maxAgeMs"]))
+                schema = {
+                    "properties": {"region": {"type": "string", "x-mcp-header": self.annotation}}
+                }
+                rejection = validate_mcp_param_headers(schema, params["arguments"], request.headers)
+                if rejection:
+                    return httpx2.Response(
+                        400,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": rejection.code, "message": rejection.message},
+                        },
+                    )
+            return await super().__call__(request)
+
+    simulator = StrictServer()
+    manager = _EventHeadersAggregator(simulator).events
+    await manager.list_descriptors("west")
+    simulator.annotation = "Location"
+    try:
+        with anyio.fail_after(3):
+            await manager.subscribe(
+                "west", "incident.created", {"region": "us-west1"}, cursor="c0", max_age_ms=500
+            )
+        assert attempts == [("c0", 500), ("c0", 500)]
+        assert "mcp-param-region" not in simulator.seen["events/poll"]
+        assert simulator.seen["events/poll"]["mcp-param-location"] == "us-west1"
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_annotated_poll_keeps_sdk_read_timeout() -> None:
+    class StalledServer(EventHeadersSimulator):
+        async def __call__(self, request: httpx2.Request) -> httpx2.Response:
+            if request.headers.get("mcp-method") == "events/poll":
+                await sleep_forever()
+            if request.headers.get("mcp-method") == "notifications/cancelled":
+                return httpx2.Response(202)
+            return await super().__call__(request)
+
+    async with StalledServer().connect(timeout=0.25) as connection:
+        await connection.list_events()
+        with anyio.fail_after(3), pytest.raises(RequestTimeoutError):
+            await connection.poll_events("incident.created", {"region": "us-west1"})

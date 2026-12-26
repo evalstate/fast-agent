@@ -4436,7 +4436,9 @@ class MCPAggregator(ContextDependent):
         server_name = await self._require_events_server(server_name)
         return await self.run_on_server(
             server_name,
-            lambda client: client.list_events(cursor=cursor),
+            lambda client: client.list_events(
+                cursor=cursor, header_maps=self.events.event_header_maps(server_name)
+            ),
             operation_type="events/list",
             replay_safe=True,
             interactive=True,
@@ -4459,6 +4461,7 @@ class MCPAggregator(ContextDependent):
             lambda client: client.poll_events(
                 name,
                 arguments or {},
+                header_map=self.events.event_header_maps(server_name).get(name, {}),
                 cursor=cursor,
                 max_age_ms=max_age_ms,
                 max_events=max_events,
@@ -4495,6 +4498,7 @@ class MCPAggregator(ContextDependent):
             lambda client: client.open_event_stream(
                 name,
                 arguments or {},
+                header_map=self.events.event_header_maps(server_name).get(name, {}),
                 cursor=cursor,
                 max_age_ms=max_age_ms,
             ),
