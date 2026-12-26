@@ -5,6 +5,8 @@ from fast_agent.trace.runtime import (
     TraceError,
     action,
     background,
+    canonical,
+    canonical_update,
     capture_run,
     child,
     compacted,
@@ -23,6 +25,7 @@ from fast_agent.trace.runtime import (
     outcome,
     reject_action,
     timestamp,
+    worker_launched,
     worker_output,
 )
 
@@ -31,6 +34,8 @@ __all__ = [
     "TraceError",
     "action",
     "background",
+    "canonical",
+    "canonical_update",
     "capture_run",
     "child",
     "compacted",
@@ -49,5 +54,6 @@ __all__ = [
     "outcome",
     "reject_action",
     "timestamp",
+    "worker_launched",
     "worker_output",
 ]

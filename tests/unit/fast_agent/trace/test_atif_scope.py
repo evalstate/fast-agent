@@ -62,7 +62,7 @@ async def test_initial_resolved_instructions_are_recorded_once(tmp_path: Path) -
         await agent.send("continue")
 
     (trajectory,) = _records(output, "trajectory")
-    assert trajectory["agent"]["name"] == "worker"
+    assert trajectory["agent"]["role"] == "worker"
     assert trajectory["agent"]["system_instructions"] == "Workspace: demo-fixture"
     assert journal_path(output).read_text().count("Workspace: demo-fixture") == 1
     assert [s["source"] for s in _records(output, "step")] == ["user", "agent"] * 2
@@ -167,7 +167,8 @@ async def test_unsaved_clone_links_to_the_declaring_action(tmp_path: Path, built
         await agent.shutdown()
 
     parent, clone = _records(output, "trajectory")
-    assert parent["agent"]["name"] == "parent"
+    assert parent["agent"]["name"] == clone["agent"]["name"] == "fast-agent"
+    assert parent["agent"]["role"] == "parent"
     if not builtin:
         assert parent["agent"]["system_instructions"] == "Delegate"
         assert clone["agent"]["system_instructions"] == "Inspect"
@@ -177,6 +178,10 @@ async def test_unsaved_clone_links_to_the_declaring_action(tmp_path: Path, built
     (action,) = [act for step in steps for act in step.get("actions", [])]
     assert clone["parent_action_id"] == action["action_id"]
     assert action["name"] == name
+    assert action["canonical"]["type"] == "subagent"
+    assert action["canonical"]["subagent"]["agent_name"] == clone["agent"]["role"]
+    if builtin:
+        assert action["canonical"]["subagent"]["prompt"] == "delegated"
     assert action["output"][0]["text"] == "delegated"
     assert sum(step["source"] == "user" for step in steps) == 2
 
@@ -221,7 +226,7 @@ async def test_parallel_branches_share_one_intent_not_action_ids(tmp_path: Path)
         await parallel.send("***CALL_TOOL lookup {}")
 
     trajectories = _records(output, "trajectory")
-    routes = {t["agent"]["name"]: t for t in trajectories}
+    routes = {t["agent"]["role"]: t for t in trajectories}
     assert set(routes) == {"parallel", "one", "two", "aggregate"}
     assert routes["parallel"]["step_count"] == 1
     steps = _records(output, "step")

@@ -459,7 +459,7 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
                 if not hooks_set:
                     await emit_progress("run")
                 clone.load_message_history([])
-                with trace.child(clone.name):
+                with trace.child(clone.name, prompt=input_text):
                     response = await clone.generate([Prompt.user(input_text)], None)
                 return response.last_text() or ""
             finally:

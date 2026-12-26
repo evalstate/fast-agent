@@ -861,6 +861,7 @@ class ProgrammaticToolRuntime:
             try:
                 async with await self._checkout(catalog) as session:
                     await session.feed_run(prelude)
+                    trace.canonical("script_exec", language="python", source=code)
                     try:
                         value = await self._feed(session, code, lookup, output, files, cwd)
                     except Exception:
@@ -1331,6 +1332,9 @@ def _search_function(
                 catalog, **kwargs, byte_limit=byte_limit, cell_state=cell_state
             )
             if trace.enabled():
+                trace.canonical(
+                    "resource_discovery", query=kwargs.get("query") or "", types=["tool"]
+                )
                 receipt(CallToolResult(content=[TextContent(type="text", text=result.text)]))
         record.update(status="completed", is_error=False)
         calls.stats.completed.append(SEARCH_FUNCTION_NAME)

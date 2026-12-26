@@ -653,8 +653,8 @@ it builds each request; the conversation history is never changed:
 3. If the router still answers 413, fast-agent removes older images, aiming for
    half the previous request size. It retries once if the body is smaller, even
    when the text alone exceeds that target. See the
-   [ATIF retry example in the historical 0.11.0 collection](https://huggingface.co/buckets/evalstate/atif-v2-demo#retry-after-http-413)
-   or the [local 0.11.3 demo guide](https://github.com/evalstate/fast-agent/tree/dev/0.11.3/docs/atif-v2-demo#2-images-in-a-provider-request).
+   [ATIF retry walkthrough](https://huggingface.co/buckets/evalstate/atif-v2-demo#retry-after-http-413)
+   and the [image fitting recordings](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/02-image-fitting).
 
 These byte and resizing limits apply to the Hugging Face router only.
 Dedicated endpoints use a separate [image count limit](additional.md#images-per-prompt).

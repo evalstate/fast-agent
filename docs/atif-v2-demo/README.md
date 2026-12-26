@@ -1,60 +1,53 @@
-# fast-agent ATIF trace examples
+# fast-agent ATIF v2 examples
 
 [Recording reference](https://fast-agent.ai/guides/atif/) ·
-[Reasoning guard examples](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/dev-0.11.4) ·
-[Attachment examples](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/dev-0.11.3) ·
-[Historical 0.11.0 collection](https://huggingface.co/buckets/evalstate/atif-v2-demo)
+[Examples bucket](https://huggingface.co/buckets/evalstate/atif-v2-demo) ·
+[Reproduction script](https://huggingface.co/buckets/evalstate/atif-v2-demo/resolve/reproduce.py)
 
-This guide describes **fast-agent 0.11.4 development source**, not a
-release. Generate the full collection locally, or download individual
-groups with their own checksums. For the [reasoning guard](#13-repetition-guard):
+Choose a **directory** to browse the files or a **walkthrough** to see what
+to compare. For a first example, open `01-tool-truncation/cli/` and compare
+the full tool result in v2 with the page saved in v1.8 from the same run.
+
+| Directory | Walkthrough |
+| --- | --- |
+| [01-tool-truncation](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/01-tool-truncation) | [Full result, bounded page, structured output and hook edit](#1-tool-output-limits-and-file-paging) |
+| [02-image-fitting](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/02-image-fitting) | [Staging, capability filtering, fitting and HTTP 413 recovery](#2-images-in-a-provider-request) |
+| [03-stream-retry](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/03-stream-retry) | [Cumulative usage, backoff, idle timeout and unknown usage](#3-streaming-failures-and-usage) |
+| [04-compaction](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/04-compaction) | [Summary generation with and without context replacement](#4-context-compaction) |
+| [05-interrupted-tools](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/05-interrupted-tools) | [Completion, cancellation and a hard kill](#5-interrupted-tool-batches) |
+| [06-subagents](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/06-subagents) | [Successful delegation and a failed spawn](#6-in-process-subagents) |
+| [07-herdr](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/07-herdr) | [Session lineage across three CLI processes](#7-herdr-workers) |
+| [08-code-mode](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/08-code-mode) | [Nested calls from one declared action](#8-code-mode) |
+| [09-mcp-events](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/09-mcp-events) | [Queueing, delivery, task resumption and sampling](#9-mcp-events-tasks-and-sampling) |
+| [10-capture-metadata](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/10-capture-metadata) | [Producer declaration and resolved system instructions](#10-direct-capture-and-first-request-instructions) |
+| [11-tool-failures](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/11-tool-failures) | [Rejection, returned errors, executor exceptions and output policy](#11-rejected-calls-returned-errors-and-exceptions) |
+| [12-attachments](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/12-attachments) | [Recoverable PNG and PDF attachments, request fitting, shared blobs and exclusion](#12-retained-attachments) |
+| [13-repetition-guard](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/13-repetition-guard) | [Streaming recovery, a long cycle after fallback and exhausted replacements](#13-repetition-guard) |
+| [14-canonical-actions](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/14-canonical-actions) | [Shell, task control, skill reads and nested MCP calls](#14-canonical-actions) |
+
+## Download and verify
 
 ```bash
-hf buckets sync hf://buckets/evalstate/atif-v2-demo/dev-0.11.4 ./atif-guard
-(cd atif-guard && sha256sum -c SHA256SUMS)
-```
-
-For the earlier [attachment examples](#12-retained-attachments):
-
-```bash
-hf buckets sync hf://buckets/evalstate/atif-v2-demo/dev-0.11.3 ./atif-attachments
-cd atif-attachments
+hf buckets sync hf://buckets/evalstate/atif-v2-demo ./atif-v2-demo
+cd atif-v2-demo
 sha256sum -c SHA256SUMS
 ```
 
-The recordings are unmodified output: synthetic inputs, local processes,
-mock provider transports and simulated usage. Model names, token counts,
-costs and timings are test data, not benchmark results.
+Run the `jq` commands below from the downloaded directory. The recordings
+are unmodified output from offline fixtures with synthetic inputs, local
+processes, mock provider transports and simulated usage. Model names, token
+counts, costs and timings are test data, not benchmark results.
 
-Groups 1–9 at the bucket root are the separate historical **0.11.0**
-collection from
-[commit `a1d273db7`](https://github.com/evalstate/fast-agent/tree/a1d273db73bb8e26801c8c9979269d5d0d17b56e).
-Use the root [README](https://huggingface.co/buckets/evalstate/atif-v2-demo)
-and [reproduction script](https://huggingface.co/buckets/evalstate/atif-v2-demo/resolve/reproduce.py)
-only with that snapshot. The paths below refer to the development examples.
-
-| Directory | What to inspect |
-| --- | --- |
-| [01-tool-truncation](#1-tool-output-limits-and-file-paging) | Full result, bounded page, structured output and hook edit |
-| [02-image-fitting](#2-images-in-a-provider-request) | Staging, capability filtering, fitting and HTTP 413 recovery |
-| [03-stream-retry](#3-streaming-failures-and-usage) | Cumulative usage, backoff, idle timeout and unknown usage |
-| [04-compaction](#4-context-compaction) | Summary generation with and without context replacement |
-| [05-interrupted-tools](#5-interrupted-tool-batches) | Completion, cancellation and a hard kill |
-| [06-subagents](#6-in-process-subagents) | Successful delegation and a failed spawn |
-| [07-herdr](#7-herdr-workers) | Session lineage across three CLI processes |
-| [08-code-mode](#8-code-mode) | Nested calls from one declared action |
-| [09-mcp-events](#9-mcp-events-tasks-and-sampling) | Queueing, delivery, task resumption and sampling |
-| [10-capture-metadata](#10-direct-capture-and-first-request-instructions) | Producer declaration and resolved system instructions |
-| [11-tool-failures](#11-rejected-calls-returned-errors-and-exceptions) | Rejection, returned errors, executor exceptions and output policy |
-| [12-attachments](#12-retained-attachments) | Recoverable PNG and PDF attachments, request fitting, shared blobs and exclusion |
-| [13-repetition-guard](#13-repetition-guard) | Streaming recovery, a long cycle after fallback and exhausted replacements |
+All examples were recorded together with **fast-agent 0.11.6 development
+source**. The numbers identify topics, not releases. Start with
+[canonical actions](#14-canonical-actions) to compare different tool names
+by the operation they represent.
 
 ## Generate and inspect locally
 
-From the root of the 0.11.4 development checkout, use Linux with `uv`, a PTY
-and loopback networking. No provider credentials or hosted inference are
-needed. `uv` may need to install dependencies unless the environment is
-already prepared.
+Run the commands below from the root of a matching fast-agent source checkout.
+You need Linux with `uv`, a PTY and loopback networking. No provider credentials or hosted inference are
+needed. `uv` may need to install dependencies.
 
 ```bash
 umask 077
@@ -64,7 +57,7 @@ cd "$stage/recordings"
 sha256sum -c SHA256SUMS
 ```
 
-Run the `jq` commands below from this `recordings/` directory. Each consolidated
+The same `jq` commands work here. Each consolidated
 `*.atif.jsonl` has a sibling `*.atif-e.jsonl` journal. Match `step.event_ids`
 to `event.event_id` to inspect updates. The hard-killed process left only
 its journal; the generator does not recover or fill in missing files.
@@ -75,10 +68,10 @@ paired Code Mode failure exports in group 11.
 The generator runs the listed fixtures with an empty home and an allowlisted
 environment, copies the trace bytes as written, and includes only blobs
 referenced in those files. It validates their relative paths, byte lengths
-and SHA-256 digests. `SHA256SUMS` covers the traces, blobs and seven
-byte-for-byte copies in `previews/`. The current fixtures yield 44
-journals, 43 consolidated files, five v1.8 exports and 15 blobs. Check behavior rather than expecting byte-identical reruns:
-IDs, timestamps and measured durations can change.
+and SHA-256 digests. The collection contains 50 journals,
+49 consolidated files, five v1.8 exports, 15 blobs and seven byte-for-byte
+copies in `12-attachments/previews/`. Compare behavior rather than expecting
+byte-identical reruns: IDs, timestamps and measured durations can change.
 
 The comparisons describe fast-agent's exporter. Other v1.8 writers can
 store additional facts in `extra`. In v2, fast-agent adds fields under
@@ -191,7 +184,7 @@ Copying the trace to another machine does not copy that file.
 defines `BlobReference` for trace content located by digest or URI.
 [ATIF v1.8](https://github.com/harbor-framework/atif/blob/python-v2.0.0/spec/v1.8/SPEC.md)
 can reference media by URI but lacks the v2 blob type. fast-agent writes
-a v1.8 export without the v2 sibling blob layout. In v2, retained media
+a v1.8 export without the v2 sibling blob layout. In newer v2 recordings, retained media
 parts have a canonical, trace-relative `source.uri` under `blobs/sha256/`,
 plus `source.digest` and `source.size_bytes`. A digest-only observation or
 preparation decision has no file to copy. Text and structured receipts
@@ -483,26 +476,26 @@ retains `probe:first`. The second has no `end_time`. Look for
 The model requests two tools in one response. Both start. Tool A returns,
 then the process is killed while fast-agent waits for B. Neither final
 export is published. The v2 journal contains the two declarations, two
-dispatches and A's result.
+dispatches, their MCP server and tool names, and A's result.
 
 Inspect updates for native actions in the journal:
 
 ```bash
 jq -c 'select(.type == "event" and .event.action)
-  | .event.action | {action_id, start_time, end_time, errored,
+  | .event.action | {action_id, start_time, end_time, route: .canonical.mcp, errored,
                      has_output: has("output")}' \
   05-interrupted-tools/killed/trajectory.atif-e.jsonl
 ```
 
 Match these updates by `action_id` to the declarations in
 `event.step.actions[]`. A has an `end_time` and output. B has a
-`start_time` only. Check the target system before retrying B if it could
+`start_time` and a route but no result. Check the target system before retrying B if it could
 have changed state. [Recovering the journal](https://fast-agent.ai/guides/atif/#recover-an-interrupted-recording)
 cannot establish whether the remote operation finished.
 
 | Outcome | Evidence |
 | --- | --- |
-| Rejected before execution | `action.rejected` extension, no dispatch |
+| Rejected before execution | `dispatch_status: "rejected"` on the native action, no dispatch |
 | Tool returned an error | Native `errored: true`, `error.code: tool_error` |
 | Local executor raised | Native `end_time`, `error.code: tool_exception`, no result |
 | Caller cancelled a wait or lost the connection | `action.interrupted` if the recorder could still run; remote outcome unknown |
@@ -540,7 +533,7 @@ recorded child. fast-agent can embed those children in `subagent_trajectories`.
 
 This test runs three fast-agent CLI processes with a simulated `hc`
 terminal hierarchy. The test starts the processes directly rather than
-calling `herdr_delegate`, so there is no `hc.launch` record in the coordinator.
+calling `herdr_delegate`, so the coordinator has no launch action.
 Each process uses the local passthrough model. Inspect the session links:
 
 ```bash
@@ -567,9 +560,9 @@ the script is a test string. The nested dispatch records `[redacted]`.
 **ATIF v2.** The outer call appears in `step.actions[]`. Each inner call
 has an `action.dispatched` extension with `parent_action_id` pointing to
 the outer action. Match its `action.received` by the inner `action_id`.
-If an inner call starts a subagent, `action.child` links that dispatch to
-`child_trajectory_id`. The native child points to the nearest declared
-action, `exec_sandbox`.
+For an inner subagent launch, look for `canonical.subagent.trajectory_id`
+in the matching `action.canonical` extension. `action.child` only supplies
+links that do not fit there, such as additional children of one dispatch.
 
 **ATIF v1.8.** Inspect the outer result's
 [`extra.ptc_calls`](https://fast-agent.ai/ref/export_command/#ptc-tool-call-metadata-in-atif)
@@ -625,23 +618,23 @@ jq -r 'select(.event.trajectory.agent.system_instructions)
 The commands return (one line each):
 
 ```text
-{"version":1,"media_version":1,"producer":{"name":"fast-agent","version":"0.11.3","capture_mode":"direct","event_producer":true}}
+{"version":1,"media_version":1,"producer":{"name":"fast-agent","version":"0.11.6","capture_mode":"direct","event_producer":true}}
 Workspace: demo-fixture
 ```
 
 The producer is a declaration by the live event writer, not a standard
 ATIF field, authentication, or a claim that the run is complete. The
-`SIGKILL` journal has it too. A `native_logs` adapter or major-version ATIF
-converter does not create a direct recording. Older direct captures can
+`SIGKILL` journal includes it even though the run never finished.
+A `native_logs` adapter or major-version ATIF converter does not create a direct recording. Older direct captures can
 lack the declaration. The [recording reference](https://fast-agent.ai/guides/atif/#fast-agent-extensions-in-atif-v2)
 describes the extension namespace.
 
 To see a subsequent session update keep the same producer while marking
-usage as incomplete, run this against the missing-usage retry fixture:
+usage as incomplete, inspect the recovered stream in group 13:
 
 ```bash
 jq -c 'select(.event.session) | .event.session.extensions["ai.fast-agent"]
-   | {producer, token_totals}' 03-stream-retry/unknown/retry.atif-e.jsonl
+   | {producer, token_totals}' 13-repetition-guard/stream/recovered.atif-e.jsonl
 ```
 
 The first patch has no `token_totals`; later patches report
@@ -682,10 +675,10 @@ action and nested receipt. The excluded example records zero for both and
 marks each output `{"strategy":"omitted","reason":"policy"}`. The exception
 has zero parts and **no** omission marker: the executor produced no result.
 A rejection has no execution `start_time`, even if the consolidated action
-has a derived `end_time`. In the journal, match `action.rejected` to the
-native `action_id`, and match a nested receipt to its `action.dispatched`
-record by `action_id` (with `parent_action_id` linking back to the outer
-call).
+has a derived `end_time`. In the journal, join `event.action` to the
+declaration by `action_id`. Its `extensions["ai.fast-agent"]` gives the
+rejection reason; no separate rejection record is needed. Match nested
+receipts to `action.dispatched` by their own `action_id`.
 
 Both `returned-*` directories contain a v1.8 export of saved messages
 from the same respective run, written without re-executing the tool:
@@ -708,14 +701,14 @@ and before provider fitting. Its `source.uri` is relative to the recording,
 not the original working directory. Keep the sibling `blobs/` tree when
 copying a case. Each case has both a journal and a consolidated trace.
 
-[Browse the seven retained files](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/dev-0.11.3/previews)
-or open `previews/` locally. These are exact copies, not thumbnails or
+[Browse the seven retained files](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/12-attachments/previews)
+or open `12-attachments/previews/` locally. These are exact copies, not thumbnails or
 additional evidence. The two boards below show the staged PNGs **before**
 provider fitting.
 
 | Unchanged request | Resized request |
 | --- | --- |
-| ![48 by 48 board](https://huggingface.co/buckets/evalstate/atif-v2-demo/resolve/dev-0.11.3/previews/unchanged.png) | ![128 by 128 board](https://huggingface.co/buckets/evalstate/atif-v2-demo/resolve/dev-0.11.3/previews/resized.png) |
+| ![48 by 48 board](https://huggingface.co/buckets/evalstate/atif-v2-demo/resolve/12-attachments/previews/unchanged.png) | ![128 by 128 board](https://huggingface.co/buckets/evalstate/atif-v2-demo/resolve/12-attachments/previews/resized.png) |
 
 `source.filename` is the original basename, not the display label, the
 blob's location or a guarantee of its format. Follow `source.uri` for
@@ -758,7 +751,7 @@ To inspect the retained board after verifying the collection checksums:
 
 ```bash
 file 12-attachments/resized/blobs/sha256/*/*
-sha256sum 12-attachments/resized/blobs/sha256/*/* previews/resized.png
+sha256sum 12-attachments/resized/blobs/sha256/*/* 12-attachments/previews/resized.png
 ```
 
 Both hashes match the blob filename. With a development build of
@@ -800,3 +793,38 @@ Each recording has a matching `*.atif-e.jsonl` journal. A discarded step
 has `error.code: repetition` and `discarded: true`, but no discarded text
 or actions. The replacement links back to the rejected `metrics.response_id`
 through `last_rejected_id`. Counts are in Unicode code points, not tokens.
+
+
+## 14. Canonical actions
+
+Compare the raw call with its [standard operation](https://atif.harborframework.com/spec/v2.0/references/canonical-actions).
+In the freeform shell example, `terminal` accepts a string with a working
+directory and timeout directive. The managed shell fixture reports exit code
+**7** even though its simulated stdout mentions 0.
+
+```bash
+jq -c 'select(.type == "step") | .step.actions[]? |
+  {name, arguments, canonical}' 14-canonical-actions/shell/shell.atif.jsonl
+```
+
+| Fixture | Tool or operation | `canonical.type` | What to inspect |
+| --- | --- | --- | --- |
+| `files/` | `read_text_file` | `file_read` | A ranged read of `SKILL.md` is not evidence of skill activation. |
+| `files/` | `write_text_file`, `edit_file` | `file_write` | Create versus edit when known. |
+| `patch/` | `apply_patch` | `multi`, `file_delete` | The first patch has ordered `file_move`, `file_delete` and `file_write` effects, not additional calls. |
+| `shell/`, `process/` | `terminal`, `exec` | `shell_command` | The actual command, working directory, timeout and observed exit code or process handle. |
+| `process/` | `process` | `task_list`, `task_status`, `task_stop` | Follow the task ID from launch through status checks and a stop request. |
+| `skills/` | `read_skill` | `skill_activate`, `skill_reference` | The registered manifest versus another file in the bundle. Denied or undecodable reads have no mapping. |
+| `code-mode/` | `exec_sandbox` | `script_exec` | Outer Python script. |
+| `code-mode/` | `search_tools`, `svc__read_file` | `resource_discovery`, `mcp_tool` | Inner calls. The name `read_file` alone does not prove a filesystem read. |
+
+```bash
+jq -c 'select(.type == "extension") | .extension.data |
+  select(.kind == "action.canonical") | {action_id, canonical}' \
+  14-canonical-actions/code-mode/script.atif.jsonl
+```
+
+Match the inner IDs to `action.dispatched` and `action.received`. Canonical
+updates describe an existing call, not another execution. Compare the native
+MCP calls in [group 5](#5-interrupted-tool-batches) and the subagent links
+in [group 6](#6-in-process-subagents).

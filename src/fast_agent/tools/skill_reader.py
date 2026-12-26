@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from mcp_types import CallToolResult, TextContent, Tool
 
+from fast_agent import trace
 from fast_agent.tools.filesystem_tool_args import (
     coerce_required_string_argument,
     coerce_tool_arguments,
@@ -43,12 +44,11 @@ class SkillReader:
         self._skill_manifests = skill_manifests
         self._logger = logger
 
-        # Build set of allowed skill directories for security
-        self._allowed_directories: set[Path] = set()
-        for manifest in skill_manifests:
-            if manifest.path:
-                # Allow reading from the skill's directory and subdirectories
-                self._allowed_directories.add(manifest.path.parent.resolve())
+        self._skills_by_root = {
+            manifest.path.parent.resolve(): manifest
+            for manifest in skill_manifests
+            if manifest.path
+        }
 
         self._tool = set_tool_source(
             Tool(
@@ -82,35 +82,30 @@ class SkillReader:
         """Whether the skill reader is enabled (has skills available)."""
         return bool(self._skill_manifests)
 
-    def _is_path_allowed(self, path: Path) -> bool:
-        """Check if the path is within an allowed skill directory."""
-        resolved = path.resolve()
-        for allowed_dir in self._allowed_directories:
-            try:
-                resolved.relative_to(allowed_dir)
-                return True
-            except ValueError:
-                continue
-        return False
-
     async def execute(self, arguments: dict[str, Any] | None = None) -> CallToolResult:
         """Read a skill file."""
-        path, validation_error = self._validated_skill_path(arguments)
-        if validation_error is not None:
-            return validation_error
+        target = self._validated_skill_path(arguments)
+        if isinstance(target, CallToolResult):
+            return target
 
+        path, manifest, relative = target
         try:
             content = path.read_text(encoding="utf-8")
             self._logger.debug(f"Read skill file: {path} ({len(content)} bytes)")
-            return _text_result(content, is_error=False)
         except Exception as exc:
             self._logger.error(f"Failed to read skill file: {exc}")
             return _text_result(f"Error reading file: {exc}", is_error=True)
 
+        if relative == Path(manifest.path.name):
+            trace.canonical("skill_activate", skill_name=manifest.name)
+        else:
+            trace.canonical("skill_reference", skill_name=manifest.name, path=relative.as_posix())
+        return _text_result(content, is_error=False)
+
     def _validated_skill_path(
         self,
         arguments: dict[str, Any] | None,
-    ) -> tuple[Path, None] | tuple[Path, CallToolResult]:
+    ) -> tuple[Path, SkillManifest, Path] | CallToolResult:
         try:
             payload = {} if arguments is None else coerce_tool_arguments(arguments)
             path_str = coerce_required_string_argument(
@@ -119,27 +114,29 @@ class SkillReader:
                 strip=True,
             )
         except ValueError as exc:
-            return Path(), _text_result(
-                str(exc),
+            return _text_result(str(exc), is_error=True)
+
+        path = Path(path_str)
+        if not path.is_absolute():
+            return _text_result(
+                "Path must be absolute. Use the path from <location> in available_skills.",
                 is_error=True,
             )
 
-        path = Path(path_str)
-        error_message = self._skill_path_error_message(path)
-        if error_message is not None:
-            return path, _text_result(error_message, is_error=True)
-        return path, None
-
-    def _skill_path_error_message(self, path: Path) -> str | None:
-        if not path.is_absolute():
-            return "Path must be absolute. Use the path from <location> in available_skills."
-        if not self._is_path_allowed(path):
-            return f"Access denied: {path} is not within an allowed skill directory."
+        # Use the closest registered root for both access control and attribution.
+        resolved = path.resolve()
+        for root in (resolved, *resolved.parents):
+            if root in self._skills_by_root:
+                break
+        else:
+            return _text_result(
+                f"Access denied: {path} is not within an allowed skill directory.", is_error=True
+            )
         if not path.exists():
-            return f"File not found: {path}"
+            return _text_result(f"File not found: {path}", is_error=True)
         if not path.is_file():
-            return f"Path is not a file: {path}"
-        return None
+            return _text_result(f"Path is not a file: {path}", is_error=True)
+        return resolved, self._skills_by_root[root], resolved.relative_to(root)
 
 
 def _text_result(text: str, *, is_error: bool) -> CallToolResult:

@@ -100,6 +100,67 @@ async def test_failure_output_policy_for_native_and_nested_tools(
             assert redaction["strategy"] == "omitted" and redaction["reason"] == "policy"
 
 
+async def test_canonical_facts_stay_with_dispatch_across_parallel_calls(
+    tmp_path: Path,
+) -> None:
+    from tests.unit.fast_agent.trace.test_actions import _request
+
+    output = tmp_path / "overlay.atif.jsonl"
+    both_started = asyncio.Barrier(2)
+
+    async def dispatch(call: str) -> None:
+        with trace.action(call, "read_text_file") as receipt:
+            trace.canonical("mcp_tool", server_name=call, tool_name="read")
+            await both_started.wait()
+            trace.canonical("file_read", path=f"{call}.txt", line_start=1)
+            trace.canonical_update("file_read", line_end=5, digest=None)
+            receipt(CallToolResult(content=[TextContent(text="original receipt")]))
+
+    async with trace.capture_run(output):
+        trace.model_returned(_request(left="alias", right="alias", fake="read_text_file"))
+        await asyncio.gather(dispatch("left"), dispatch("right"))
+        with trace.action("fake", "read_text_file", local=True) as receipt:
+            receipt(CallToolResult(content=[]))
+        trace.canonical("shell_command", command="outside a dispatch")
+
+    [step] = _rows(output, "step")
+    left, right, fake = step["actions"]
+    for action, server in [(left, "left"), (right, "right")]:
+        assert action["name"] == "alias" and not action.get("arguments")
+        assert action["output"][0]["text"] == "original receipt"
+        assert action["canonical"] == {
+            "type": "file_read",
+            "mcp": {"server_name": server, "tool_name": "read"},
+            "file_read": {"path": f"{server}.txt", "line_start": 1, "line_end": 5},
+        }
+    assert "canonical" not in fake
+
+
+async def test_one_dispatch_does_not_blend_repeated_operations(tmp_path: Path) -> None:
+    from tests.unit.fast_agent.trace.test_actions import _request
+
+    output = tmp_path / "multiple.atif.jsonl"
+    async with trace.capture_run(output):
+        trace.model_returned(_request(a="run", b="delegate"))
+        with trace.action("a", "run"):
+            trace.canonical("shell_command", command="first")
+            trace.canonical_update("shell_command", exit_code=0)
+            trace.canonical("shell_command", command="second")
+            trace.canonical_update("shell_command", task_id="second")
+        with trace.action("b", "delegate"):
+            with trace.child("one", prompt="first") as first:
+                pass
+            with trace.child("two"):
+                pass
+    [step] = _rows(output, "step")
+    run, delegate = step["actions"]
+    assert run["canonical"]["shell_command"] == {"command": "first", "exit_code": 0}
+    assert delegate["canonical"]["subagent"]["trajectory_id"] == first
+    assert delegate["canonical"]["subagent"]["prompt"] == "first"
+    _, one, two = _rows(output, "trajectory")
+    assert one["parent_action_id"] == two["parent_action_id"] == delegate["action_id"]
+
+
 async def test_dynamic_child_links_to_native_action_and_exact_dispatch(tmp_path: Path) -> None:
     output = tmp_path / "nested.atif.jsonl"
     async with trace.capture_run(output):
@@ -114,10 +175,60 @@ async def test_dynamic_child_links_to_native_action_and_exact_dispatch(tmp_path:
     [native] = _rows(output, "step")[1]["actions"]
     [_, worker] = _rows(output, "trajectory")
     assert worker["parent_action_id"] == native["action_id"]
-    dispatch, edge = [row["data"] for row in _rows(output, "extension")]
+    assert "canonical" not in native
+    dispatch, overlay = [row["data"] for row in _rows(output, "extension")]
+    assert overlay["kind"] == "action.canonical"
+    assert overlay["action_id"] == dispatch["action_id"]
+    assert overlay["canonical"]["subagent"]["trajectory_id"] == child_id
     assert dispatch["parent_action_id"] == native["action_id"]
-    assert edge["action_id"] == dispatch["action_id"]
-    assert edge["child_trajectory_id"] == child_id
+
+
+async def test_nested_children_without_a_canonical_slot_keep_their_edges(tmp_path: Path) -> None:
+    output = tmp_path / "children.atif.jsonl"
+    async with trace.capture_run(output):
+        with trace.action("inner", "delegate"):
+            with trace.child("worker") as first:
+                pass
+            with trace.child("another") as second:
+                pass
+            with trace.child("summary", reason="compaction") as summary:
+                pass
+
+    dispatch, overlay, *edges = [row["data"] for row in _rows(output, "extension")]
+    assert overlay["canonical"]["subagent"]["trajectory_id"] == first
+    assert [edge["child_trajectory_id"] for edge in edges] == [second, summary]
+    assert all(
+        edge["kind"] == "action.child" and edge["action_id"] == dispatch["action_id"]
+        for edge in edges
+    )
+
+
+@pytest.mark.parametrize("native", [True, False])
+async def test_another_worker_in_one_dispatch_keeps_a_separate_link(
+    tmp_path: Path, native: bool
+) -> None:
+    from tests.unit.fast_agent.trace.test_actions import _request
+
+    output = tmp_path / "coordinator.atif.jsonl"
+    async with trace.capture_run(output):
+        if native:
+            trace.model_returned(_request(call="delegate"))
+        with trace.action("call", "delegate"):
+            trace.worker_launched("t1", "first", "Check", "a.atif.jsonl")
+            trace.canonical("mcp_tool", server_name="svc", tool_name="delegate")
+            trace.worker_launched("t2", "second", "Review", "b.atif.jsonl")
+
+    notes = [row["data"] for row in _rows(output, "extension")]
+    if native:
+        [launch] = _rows(output, "step")[0]["actions"]
+    else:
+        launch = [n for n in notes if n["kind"] == "action.canonical"][-1]
+    assert launch["task_id"] == "t1"
+    assert launch["canonical"]["subagent"]["uri"] == "a.atif.jsonl"
+    assert launch["canonical"]["mcp"]["server_name"] == "svc"
+    [extra] = [n for n in notes if n["kind"] == "hc.launch"]
+    assert extra["action_id"] == launch["action_id"]
+    assert extra["terminal_id"] == "t2" and extra["uri"] == "b.atif.jsonl"
 
 
 async def test_late_context_is_fenced_but_run_observer_survives_turn(tmp_path: Path) -> None:
@@ -276,7 +387,7 @@ async def test_sibling_status_and_new_live_turn_do_not_inherit_failure(tmp_path:
                     trace.model_returned(Prompt.assistant("done"))
             with trace.invocation("second", ["another"]):
                 raise ValueError("second failed")
-    statuses = {t["agent"]["name"]: t["status"] for t in _rows(output, "trajectory")}
+    statuses = {t["agent"]["role"]: t["status"] for t in _rows(output, "trajectory")}
     assert statuses == {"first": "completed", "second": "failed", "routed": "completed"}
     assert "generated control text" not in journal_path(output).read_text()
     assert "cancelled" in journal_path(output).read_text()

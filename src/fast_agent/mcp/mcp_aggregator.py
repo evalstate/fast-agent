@@ -37,6 +37,7 @@ from mcp_types import (
 from opentelemetry import trace
 from pydantic import BaseModel, ConfigDict
 
+from fast_agent import trace as agent_trace
 from fast_agent.config import MCPServerSettings
 from fast_agent.context_dependent import ContextDependent
 from fast_agent.core.exceptions import ServerSessionTerminatedError
@@ -3462,6 +3463,9 @@ class MCPAggregator(ContextDependent):
             try:
                 try:
                     with use_mcp_task_progress_callback(task_progress_callback):
+                        agent_trace.canonical(
+                            "mcp_tool", server_name=display_server_name, tool_name=local_tool_name
+                        )
                         result = await self._execute_on_server(
                             server_name=server_name,
                             operation_type="tools/call",

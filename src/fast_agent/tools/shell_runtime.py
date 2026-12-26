@@ -13,6 +13,7 @@ from typing import Any, Literal, TypedDict
 
 from mcp_types import CallToolResult, Tool
 
+from fast_agent import trace
 from fast_agent.config import Settings, ShellSettings
 from fast_agent.constants import (
     BACKGROUND_LAUNCH_SETTLE_SECONDS,
@@ -197,6 +198,22 @@ class _ProcessListResult(TypedDict):
 
 
 type _ProcessToolAction = Literal["list", "read_output", "stop", "poll"]
+
+
+def _trace_process_action(action: _ProcessToolAction | None, result: CallToolResult) -> None:
+    """Only model-facing lifecycle calls, not internal polls for a checked command."""
+    if action == "list":
+        trace.canonical("task_list", task_type="process", include_completed=True)
+        return
+    metadata = process_result_metadata(result)
+    if metadata is None or (task_id := metadata.get("process_id")) is None:
+        return
+    if action == "stop":
+        trace.canonical("task_stop", task_id=task_id)
+    elif action == "read_output":
+        trace.canonical("task_status", task_id=task_id, wait=False)
+    elif action == "poll" and (wait := metadata.get("poll_wait_sec")) is not None:
+        trace.canonical("task_status", task_id=task_id, wait=wait > 0, wait_timeout_sec=wait)
 
 
 def _coerce_output_byte_limit(output_byte_limit: int | None) -> int:
@@ -1769,6 +1786,7 @@ class ShellRuntime:
         if process_call is None:
             return text_result(f"Error: unknown shell runtime tool {name!r}", is_error=True)
         action, result = process_call
+        _trace_process_action(action, result)
         if not programmatic:
             return result
         if action == "poll":
@@ -1802,6 +1820,8 @@ class ShellRuntime:
                 if process is not None and process.lifecycle == "session":
                     await self._terminate_managed_process_task(process)
                 raise
+        if metadata is not None and "exit_code" in metadata:
+            trace.canonical_update("shell_command", exit_code=metadata["exit_code"])
         return result
 
     async def _call_process_tool(
@@ -2092,10 +2112,18 @@ class ShellRuntime:
             )
             return text_result(f"Command execution failed: {exc}", is_error=True)
 
+        trace.canonical(
+            "shell_command",
+            command=parsed.command,
+            cwd=str(snapshot.spec.cwd),
+            task_id=snapshot.spec.process_id,
+        )
         settled, status, result = await self._durable_bridge.finalize_launch(
             snapshot,
             settle_seconds=BACKGROUND_LAUNCH_SETTLE_SECONDS,
         )
+        if settled.status.exit_code is not None:
+            trace.canonical_update("shell_command", exit_code=settled.status.exit_code)
         progress_details = (
             f"running ({settled.spec.process_id})"
             if status == "running"
@@ -2232,6 +2260,14 @@ class ShellRuntime:
                     defer_display_to_tool_result=defer_display_to_tool_result,
                     streams=streams,
                 )
+                # Idle/foreground yields return a live handle, not an execution timeout.
+                trace.canonical(
+                    "shell_command",
+                    command=process.command,
+                    cwd=process.working_directory,
+                    timeout_sec=parsed.hard_timeout_seconds,
+                    task_id=process.process_id if parsed.background else None,
+                )
                 initial_yield_reason: Literal["idle", "foreground"] | None = None
                 yielded_reason: str | None
                 if parsed.background:
@@ -2292,9 +2328,11 @@ class ShellRuntime:
                 result = self._managed_process_result(process, yielded_reason=yielded_reason)
                 if process.task.done() and not process.task.cancelled():
                     if process.task.exception() is None:
+                        shell_result = process.task.result().result
+                        trace.canonical_update("shell_command", exit_code=shell_result.exit_code)
                         result = self._display_controller.finalize_result(
                             result,
-                            shell_result=process.task.result().result,
+                            shell_result=shell_result,
                             output_state=process.output_state,
                             display_state=process.display_state,
                             tool_use_id=tool_use_id,
@@ -2316,6 +2354,7 @@ class ShellRuntime:
                 process_status = metadata["process_status"] if metadata is not None else "failed"
                 if process_status == "running" and not keep_foreground:
                     process.run_mode = "background"
+                    trace.canonical_update("shell_command", task_id=process.process_id)
                 reported_status = (
                     "foreground"
                     if keep_foreground and process_status == "running"

@@ -5,6 +5,8 @@ from typing import Any, Final
 
 from mcp_types import Tool
 
+from fast_agent.patch.errors import ApplyPatchError, InvalidHunkError, InvalidPatchError
+from fast_agent.patch.parser import Hunk, parse_patch
 from fast_agent.utils.tool_names import matches_tool_name
 
 APPLY_PATCH_TOOL_NAME: Final = "apply_patch"
@@ -80,6 +82,18 @@ def extract_apply_patch_input(arguments: Mapping[str, Any] | None) -> str | None
         return None
     stripped = raw_input.strip()
     return stripped or None
+
+
+def parse_patch_hunks(patch_text: str) -> list[Hunk]:
+    """Parse once for execution and tracing, preserving the patch tool's diagnostics."""
+    try:
+        return parse_patch(patch_text).hunks
+    except InvalidPatchError as exc:
+        raise ApplyPatchError(f"Invalid patch: {exc}") from exc
+    except InvalidHunkError as exc:
+        raise ApplyPatchError(
+            f"Invalid patch hunk on line {exc.line_number}: {exc.message}"
+        ) from exc
 
 
 def _string_mapping_value(mapping: Mapping[str, Any], key: str) -> str | None:
