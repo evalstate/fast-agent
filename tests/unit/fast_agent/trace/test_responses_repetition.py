@@ -40,7 +40,9 @@ _SECRETS = ("discarded-prose", "enc-private", _CYCLE)
 _LOOKUP = Tool(name="lookup", input_schema={"type": "object"})
 _LIMIT = 65_536
 
-Script = Literal["loop", "tool_loop", "summary_loop", "accept", "tool", "limit"]
+Script = Literal[
+    "loop", "tool_loop", "summary_loop", "tail", "accept", "sparse", "raw", "tool", "limit"
+]
 
 
 def _usage(tokens: int, reasoning: int = 0) -> dict[str, Any]:
@@ -120,9 +122,16 @@ class _Stream(httpx2.AsyncByteStream):
     def _scripted(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Return events before and after the point a guard should stop reading."""
         n = self.number
-        if self.script == "accept":
+        if self.script == "raw":
+            completed = self._completed([], 2)
+            completed["response"].update(output=None, output_text="accepted")
+            return [completed], []
+        if self.script in ("accept", "sparse"):
             opening, closing, item = _message(f"msg_{n}", "accepted", 0)
-            return [*opening, *closing, self._completed([item], 2)], []
+            completed = self._completed([item], 2)
+            if self.script == "sparse":
+                completed["response"]["output"] = None
+            return [*opening, *closing, completed], []
         if self.script == "tool":
             call = _call("lookup-1")
             return [_added(0, call), _done(0, call), self._completed([call], 23)], []
@@ -130,7 +139,7 @@ class _Stream(httpx2.AsyncByteStream):
             return self.owner.limit_events(self), []
         # Exact loops arrive as raw reasoning deltas, after discardable visible prose.
         raw = self.script != "summary_loop"
-        text = _CYCLE * 512
+        text = ("!" if self.script == "tail" else "") + _CYCLE * 512
         reasoning = {"type": "reasoning", "id": f"rs_{n}", "summary": [], "content": []}
         final_reasoning = {
             **reasoning,
@@ -147,6 +156,10 @@ class _Stream(httpx2.AsyncByteStream):
             "summary_index": 0,
             "delta": _CYCLE * 128,
         }
+        if self.script == "tail":
+            # The leading character pushes the match one past the last detector stride.
+            loop["delta"] = text
+            return [_added(0, reasoning), loop, self._completed([final_reasoning], 2000)], []
         opening, closing, message = _message(f"msg_{n}", "discarded-prose", 1)
         output = [final_reasoning, message]
         before = [_added(0, reasoning), *opening]
@@ -169,6 +182,8 @@ class _Stream(httpx2.AsyncByteStream):
     async def __aiter__(self) -> AsyncIterator[bytes]:
         before, after = self._scripted()
         created = {"type": "response.created", "response": self.response("in_progress", [])}
+        if self.script == "sparse":
+            del created["response"]["output"]
         for number, event in enumerate([created, *before, None, *after]):
             if event is None:
                 if after:
@@ -237,6 +252,7 @@ def _llm(
     monkeypatch: pytest.MonkeyPatch,
     *,
     provider: type[ResponsesLLM] = ResponsesLLM,
+    model: str = "synthetic",
     enabled: bool = True,
     recover: bool = True,
 ) -> ResponsesLLM:
@@ -249,7 +265,7 @@ def _llm(
     settings.repetition_guard.recover_reasoning_exhaustion = recover
     llm = provider(
         context=Context(config=settings),
-        model="synthetic",
+        model=model,
         context_window=131_072,
         transport="sse",
         web_search=False,
@@ -321,7 +337,31 @@ def _assert_request_shape(body: dict[str, Any]) -> None:
     assert not any(tool.get("type") == "web_search" for tool in body.get("tools", []))
 
 
+@pytest.mark.parametrize("script", ["sparse", "raw"])
+async def test_openresponses_preserves_sparse_output_with_guard_enabled(
+    script: Script, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    server = _Responses(script)
+    llm = _llm(server, monkeypatch, provider=OpenResponsesLLM)
+    reply = await _generate(llm, tmp_path / "sparse.atif.jsonl")
+    assert reply.first_text() == "accepted"
+    assert len(server.bodies) == 1
+
+
 # Exact repetition
+
+
+async def test_loop_detected_after_terminal_receipt_keeps_complete_usage(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    llm = _llm(_Responses("tail", "accept"), monkeypatch)
+    output = tmp_path / "tail.atif.jsonl"
+    await _generate(llm, output)
+    discarded, accepted = _agent_steps(output)
+    guard = _guard(discarded)
+    assert guard and guard["discarded"] and guard["output_complete"]
+    _assert_usage(discarded, "reported", 2000)
+    assert accepted.message_text == "accepted"
 
 
 @pytest.mark.parametrize(
@@ -366,6 +406,7 @@ async def test_reasoning_text_loop_recovers_after_two_rejections(
         if generation < 3:
             assert step.stop_reason == "errored"
             assert step.error and step.error.code == "repetition"
+            assert not guard["output_complete"]
             assert not step.content and not step.actions and step.modified_fields
             assert (guard["period"], guard["offset"], guard["window"]) == (8, 4096, 4096)
     assert len(ids) == 3
@@ -663,3 +704,41 @@ async def test_reasoning_only_incomplete_respects_policy(
         assert guard is None
     else:
         assert guard and guard["length_recovery_skip"] == skip and not guard["discarded"]
+
+
+@pytest.mark.parametrize(
+    "provider, model", [(ResponsesLLM, "gpt-5.2"), (XAIResponsesLLM, "grok-4.7")]
+)
+@pytest.mark.parametrize("limit_source", [None, "request", "metadata", "extra_body"])
+async def test_catalog_output_ceiling_is_not_a_caller_cap(
+    provider: type[ResponsesLLM],
+    model: str,
+    limit_source: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    server = _Responses("limit", "accept")
+    llm = _llm(server, monkeypatch, provider=provider, model=model)
+    cap = llm.default_request_params.max_tokens
+    assert cap is not None
+    params = RequestParams()
+    if limit_source == "request":
+        params.max_tokens = cap
+    elif limit_source == "metadata":
+        params.metadata = {"max_output_tokens": cap}
+    elif limit_source == "extra_body":
+        params.metadata = {"extra_body": {"max_output_tokens": cap}}
+
+    output = tmp_path / "catalog-limit.atif.jsonl"
+    reply = await _generate(llm, output, params, [_LOOKUP])
+    assert server.bodies[0]["max_output_tokens"] == cap
+    if limit_source is None:
+        original, recovered = server.bodies
+        _assert_appended_note(original, recovered)
+        assert reply.first_text() == "accepted"
+    else:
+        assert len(server.bodies) == 1
+        assert reply.stop_reason == LlmStopReason.MAX_TOKENS
+        (step,) = _agent_steps(output)
+        guard = _guard(step)
+        assert guard and guard["length_recovery_skip"] == "explicit_limit"

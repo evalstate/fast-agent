@@ -1376,6 +1376,9 @@ conditions must hold:
   (including reasoning) and at most 16 tokens outside reasoning;
 - the request can be replayed safely.
 
+On Responses, a limit supplied by the model catalog is not an explicit cap.
+Setting the same value yourself still disables this retry.
+
 The retry adds a temporary user-role note asking for a brief, concrete next
 step. The note never enters conversation history. Recovery happens at most
 once per request; a second length stop is returned as `MAX_TOKENS`. Both

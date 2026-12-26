@@ -151,7 +151,7 @@ class OpenResponsesLLM(OpenResponsesStreamingMixin, ResponsesLLM):
             return channels
         # Keep exact provider text separate from display summaries and imported history.
         blocks: list[ContentBlock] = []
-        for item in response.output:
+        for item in getattr(response, "output", None) or []:
             if item.type != "reasoning" or not item.content:
                 continue
             text = "".join(part.text for part in item.content if part.type == "reasoning_text")
@@ -190,7 +190,7 @@ class OpenResponsesLLM(OpenResponsesStreamingMixin, ResponsesLLM):
         if getattr(response, "status", None) == "incomplete" or any(
             item.type in {"function_call", "custom_tool_call"}
             and getattr(item, "status", None) in {"in_progress", "incomplete"}
-            for item in response.output
+            for item in getattr(response, "output", None) or []
         ):
             return None
         return super()._extract_tool_calls(response, replay_metadata=replay_metadata)

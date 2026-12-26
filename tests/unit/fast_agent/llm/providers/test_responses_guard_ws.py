@@ -8,6 +8,7 @@ import pytest
 import pytest_asyncio
 from mcp import Tool
 from test_responses_websocket import (
+    _COPILOT_HEADERS_FRAME,
     _CapturingLogger,
     _FakeResponsesClient,
     _FakeSession,
@@ -21,7 +22,7 @@ from fast_agent.llm.provider.openai.responses import ResponsesLLM
 from fast_agent.llm.provider.openai.responses_websocket import ManagedWebSocketConnection
 from fast_agent.llm.repetition import RepetitionError
 from fast_agent.mcp.prompt import Prompt
-from fast_agent.types import LlmStopReason
+from fast_agent.types import LlmStopReason, RequestParams
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -35,7 +36,7 @@ class _GuardWebSocketLLM(ResponsesLLM):
     def __init__(self) -> None:
         super().__init__(
             context=Context(config=Settings.model_construct()),
-            model="gpt-test",
+            model="gpt-5.2",
             transport="auto",
         )
         self.logger = cast("Any", _CapturingLogger())
@@ -175,6 +176,31 @@ async def test_ws_exact_reasoning_repetition_retries_unchanged_on_fresh_peer(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("frame", "should_retry"),
+    [
+        (_COPILOT_HEADERS_FRAME, True),
+        ({**_COPILOT_HEADERS_FRAME, "extension": {}}, False),
+        ({"headers": []}, False),
+    ],
+    ids=["headers-only", "unknown-extension", "malformed-headers"],
+)
+async def test_ws_guard_treats_only_headers_frame_as_neutral(
+    llm: _GuardWebSocketLLM, frame: dict[str, Any], should_retry: bool
+) -> None:
+    first = llm.queue_peer(
+        _ws_event(frame), _reasoning_delta("x" * 4096), _completed("resp_first", "first")
+    )
+    if should_retry:
+        llm.queue_peer(_completed("resp_retry", "retried"))
+
+    reply = await llm.generate([Prompt.user("Try a synthetic request")])
+
+    assert reply.first_text() == ("retried" if should_retry else "first")
+    assert first.closed is should_retry
+
+
+@pytest.mark.asyncio
 async def test_ws_unconfirmed_close_prevents_replacement(
     llm: _GuardWebSocketLLM, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -202,6 +228,19 @@ async def test_ws_terminal_output_text_is_preserved(llm: _GuardWebSocketLLM) -> 
     reply = await llm.generate([Prompt.user("Try a synthetic request")], tools=[_LOOKUP])
     assert reply.stop_reason == LlmStopReason.MAX_TOKENS
     assert reply.first_text() == "partial answer"
+    assert len(llm.connections) == 1
+
+
+@pytest.mark.asyncio
+async def test_ws_explicit_extra_body_limit_matching_catalog_is_respected(
+    llm: _GuardWebSocketLLM,
+) -> None:
+    cap = llm.default_request_params.max_tokens
+    assert cap is not None
+    llm.queue_peer(*_reasoning_limit())
+    params = RequestParams(metadata={"extra_body": {"max_output_tokens": cap}})
+    reply = await llm.generate([Prompt.user("Try a synthetic request")], params, tools=[_LOOKUP])
+    assert reply.stop_reason == LlmStopReason.MAX_TOKENS
     assert len(llm.connections) == 1
 
 

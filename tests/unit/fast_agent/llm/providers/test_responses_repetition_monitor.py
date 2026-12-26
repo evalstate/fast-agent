@@ -211,6 +211,25 @@ def test_openresponses_final_only_unsafe_output_preempts_pending_tail(item: dict
     assert monitor.stream_veto == "unsafe_replay"
 
 
+@pytest.mark.parametrize("output", [{}, {"output": None}], ids=["missing", "null"])
+@pytest.mark.parametrize("raw_output_text", [{}, {"output_text": "partial"}])
+def test_typed_sparse_response_preserves_raw_text_visibility(
+    output: dict[str, Any], raw_output_text: dict[str, str]
+) -> None:
+    monitor = ResponsesRepetitionMonitor(structured=False)
+    monitor.observe({"type": "response.created", "response": Response.model_construct(**output)})
+    response = Response.model_construct(
+        status="incomplete",
+        incomplete_details=IncompleteDetails(reason="max_output_tokens"),
+        **output,
+        **raw_output_text,
+    )
+    monitor.observe({"type": "response.incomplete", "response": response})
+    monitor.finish(response)
+    assert monitor.stream_veto == ("visible_content" if raw_output_text else None)
+    assert not monitor.unsafe_replay
+
+
 def test_typed_message_content_survives_terminal_snapshot_disagreement() -> None:
     monitor = ResponsesRepetitionMonitor(structured=False)
     message = ResponseOutputMessage.model_validate(

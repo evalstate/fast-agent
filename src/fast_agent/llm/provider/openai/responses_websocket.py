@@ -150,6 +150,16 @@ def _to_attr_object(value: Any) -> Any:
     return value
 
 
+def is_responses_websocket_headers_frame(event: object) -> bool:
+    """Recognize Copilot's untyped metadata without ignoring other untyped frames."""
+    if not isinstance(event, _AttrObjectView) or event._data.keys() != {"headers"}:
+        return False
+    headers = event._data["headers"]
+    return isinstance(headers, _AttrObjectView) and all(
+        isinstance(value, str) for value in headers._data.values()
+    )
+
+
 def _stream_event_started(event_type: str | None) -> bool:
     if not event_type:
         return False

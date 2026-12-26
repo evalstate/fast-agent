@@ -5,7 +5,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 from mcp_types import CallToolRequest, CallToolRequestParams, ContentBlock, TextContent
-from openai.types.responses import ResponseReasoningItem, ResponseUsage
+from openai.types.responses import Response, ResponseReasoningItem, ResponseUsage
 from pydantic_core import from_json
 
 from fast_agent.core.logging.json_serializer import snapshot_json_value
@@ -38,6 +38,16 @@ from fast_agent.utils.reasoning_chunk_join import (
     join_reasoning_summary_parts,
 )
 from fast_agent.utils.text import strip_casefold
+
+
+def raw_response_output_text(response: Any) -> str | None:
+    """Read a provider's top-level text without invoking the SDK's computed property."""
+    if isinstance(response, Response):
+        # The property iterates output, which may be missing or null on sparse events.
+        response = response.model_extra or {}
+    if isinstance(response, dict):
+        return response.get("output_text")
+    return getattr(response, "output_text", None)
 
 
 class ResponsesOutputMixin:

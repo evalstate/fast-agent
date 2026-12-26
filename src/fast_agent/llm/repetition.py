@@ -78,6 +78,7 @@ class RepetitionGuard:
     # Responses classifies the actual request after transport planning.
     unsafe_replay: bool = False
     length_request_skip: str | None = None
+    catalog_output_limit: int | None = None
 
     def length_exclusion(
         self, usage: RequestUsage, *, request_skip: str | None = None

@@ -45,10 +45,14 @@ def guarded_arguments(arguments: dict[str, Any], usage: RequestUsage | None) -> 
         guard.length_request_skip = "unsafe_replay"
     elif not tools or arguments.get("tool_choice") == "none":
         guard.length_request_skip = "no_tools"
-    elif any(
-        body.get(key) is not None
-        for body in (arguments, extra)
-        for key in ("max_output_tokens", "max_tokens", "max_completion_tokens")
+    elif (
+        arguments.get("max_output_tokens") not in (None, guard.catalog_output_limit)
+        or extra.get("max_output_tokens") is not None
+        or any(
+            body.get(key) is not None
+            for body in (arguments, extra)
+            for key in ("max_tokens", "max_completion_tokens")
+        )
     ):
         guard.length_request_skip = "explicit_limit"
     elif any(

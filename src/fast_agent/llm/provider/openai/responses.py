@@ -80,7 +80,10 @@ from fast_agent.llm.provider.openai.responses_content import (
 )
 from fast_agent.llm.provider.openai.responses_files import ResponsesFileMixin
 from fast_agent.llm.provider.openai.responses_guard import guarded_arguments
-from fast_agent.llm.provider.openai.responses_output import ResponsesOutputMixin
+from fast_agent.llm.provider.openai.responses_output import (
+    ResponsesOutputMixin,
+    raw_response_output_text,
+)
 from fast_agent.llm.provider.openai.responses_streaming import ResponsesStreamingMixin
 from fast_agent.llm.provider.openai.responses_websocket import (
     ManagedWebSocketConnection,
@@ -922,6 +925,12 @@ class ResponsesLLM(
         default_model = profile.default_model if profile is not None else DEFAULT_RESPONSES_MODEL
         return self._initialize_default_params_with_model_fallback(kwargs, default_model)
 
+    def _initialize_base_default_params(self, kwargs: dict[str, Any]) -> RequestParams:
+        params = super()._initialize_base_default_params(kwargs)
+        # The catalog ceiling goes on the wire, but isn't a caller-supplied limit.
+        params.model_fields_set.discard("max_tokens")
+        return params
+
     def _provider_config_fallback_sections(self) -> tuple[str, ...]:
         profile = self.provider_profile
         if profile is not None:
@@ -1609,7 +1618,7 @@ class ResponsesLLM(
             )
 
         if not response_content_blocks:
-            output_text = getattr(response, "output_text", None)
+            output_text = raw_response_output_text(response)
             if output_text:
                 response_content_blocks.append(TextContent(type="text", text=output_text))
         return response_content_blocks
@@ -1909,6 +1918,15 @@ class ResponsesLLM(
         if not usage or not (guard := usage.guard):
             return await send()
 
+        # WebSockets flatten extra_body, so check the original overrides too.
+        metadata = params.metadata or {}
+        guard.catalog_output_limit = (
+            params.max_tokens
+            if "max_tokens" not in params.model_fields_set
+            and "max_output_tokens" not in metadata
+            and "max_output_tokens" not in (metadata.get("extra_body") or {})
+            else None
+        )
         while True:
             try:
                 response, summary = await send()
@@ -1942,7 +1960,7 @@ class ResponsesLLM(
                 skip = guard.length_request_skip
                 if guard.unsafe_replay or not repetition_replay_allowed():
                     skip = "unsafe_replay"
-                elif params.max_tokens is not None:
+                elif params.max_tokens is not None and "max_tokens" in params.model_fields_set:
                     skip = "explicit_limit"
                 elif getattr(response, "usage", None) is None:
                     skip = "incomplete_receipt"

@@ -7,6 +7,8 @@ from fast_agent.llm.provider.openai.responses_events import (
     RESPONSES_TERMINAL_EVENT_TYPES,
     RESPONSES_TEXT_DELTA_EVENT_TYPES,
 )
+from fast_agent.llm.provider.openai.responses_output import raw_response_output_text
+from fast_agent.llm.provider.openai.responses_websocket import is_responses_websocket_headers_frame
 from fast_agent.llm.repetition import RepetitionDetected
 from fast_agent.llm.repetition_detector import RepetitionDetector, RepetitionMatch
 
@@ -88,6 +90,8 @@ class ResponsesRepetitionMonitor:
 
         # The whole event must be safe before a delta or a pending tail can match.
         event_type = _get(event, "type")
+        if not isinstance(event_type, str) and is_responses_websocket_headers_frame(event):
+            return
         if (response := _get(event, "response")) is not None:
             self._inspect_response(response)
         self._inspect_item(_get(event, "item"))
@@ -132,6 +136,7 @@ class ResponsesRepetitionMonitor:
 
     def finish(self, response: Any) -> None:
         """Check final output before flushing the last genuine delta run."""
+        self._terminal = True
         self._inspect_response(response)
         self._length = (
             _get(response, "status") == "incomplete"
@@ -148,7 +153,7 @@ class ResponsesRepetitionMonitor:
         if _unsafe_payload(response):
             self._disable_replay()
             return
-        self._visible |= bool(_get(response, "output_text"))
+        self._visible |= bool(raw_response_output_text(response))
         output = _get(response, "output")
         if isinstance(output, (list, tuple)):
             for item in output:
@@ -230,5 +235,7 @@ class ResponsesRepetitionMonitor:
             received=run.received,
         )
         if reasoning:
-            raise RepetitionDetected(**details)
+            hit = RepetitionDetected(**details)
+            hit.output_complete = self._terminal
+            raise hit
         self.visible_match = details
