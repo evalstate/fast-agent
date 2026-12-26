@@ -1,15 +1,27 @@
 ---
-title: Custom Endpoints
+title: "Custom Endpoints: vLLM and llama.cpp"
 description: Connect fast-agent to vLLM, llama.cpp or another OpenAI-compatible server by URL.
+social:
+  title: Custom Endpoints
+  alt: Connect fast-agent to vLLM, llama.cpp or another OpenAI-compatible server by URL.
 ---
 
-# Custom Endpoints
+# Custom Endpoints: vLLM and llama.cpp
 
-If you have a running server and know its URL, start with:
+Use `--model-url` to connect to **vLLM**, **llama.cpp** (`llama-server`) or
+another OpenAI-compatible model server. For a local server, use the port
+it listens on:
 
 ```bash
+# vLLM
 fast-agent go --model-url http://localhost:8000
+
+# llama.cpp
+fast-agent go --model-url http://localhost:8080
 ```
+
+If you don't know which port llama.cpp is using, [`fast-agent local`](llamacpp.md)
+checks `9931` and `8080` for you.
 
 You don't need to know the model ID or configure a provider. The connection
 lasts for this run. To save a connection for later, use the

@@ -51,7 +51,7 @@ writes only JSON to stdout. See
 - `--client-metadata-url TEXT`: OAuth Client ID Metadata Document URL for URL-based servers when dynamic client registration is not available
 - `--model`, `--models <model_string>`: Select a [model string](../models/index.md#model-string-format) for this run. Use `--model` without a value to open the [model picker](../models/index.md#selecting-a-model).
 - `--model`, `--models <model1>,<model2>,...`: Run one agent per model in parallel and [compare responses side by side](#comparison-mode-multiple-models)
-- `--model-url <url>`: [Connect directly to a model endpoint](#connecting-directly-to-a-model-endpoint-model-url) using a bare origin or `.../v1`
+- `--model-url <url>`: [Connect to vLLM, llama.cpp or another OpenAI-compatible model server](#connecting-directly-to-a-model-endpoint-model-url) using a bare origin or `.../v1`
 - `--model-api <chat|responses>`: Choose Chat Completions (default) or the experimental Responses API for `--model-url`
 - `--model-profile <catalog-model>`: Use a catalog model's capabilities without changing the model name sent to the server
 - `--model-auth <token>`: Bearer token for `--model-url` (optional `Bearer ` prefix; kept in memory only and separate from MCP `--auth`). Prefer `--model-api-key-env` (or `HF_TOKEN` / config) to avoid exposing tokens in shell history or process lists
@@ -381,8 +381,9 @@ The `--auth` parameter provides authentication for URL-based MCP servers:
 
 ### Connecting directly to a model endpoint (`--model-url`)
 
-Use `--model-url` to connect to an OpenAI-compatible server without saving
-a configuration. Supply the server origin or its `/v1` URL.
+Use `--model-url` to connect to vLLM, llama.cpp or another OpenAI-compatible
+model server without saving a configuration. Supply the server origin or its
+`/v1` URL. Use `--url` separately for MCP servers.
 
 ```bash
 # Use the first loaded model, or the first listed if none is marked loaded
