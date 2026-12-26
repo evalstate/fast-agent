@@ -165,14 +165,10 @@ to `low`. fast-agent replays `reasoning_content` across tool calls, matching
 the [chat template](https://huggingface.co/zai-org/GLM-5.4/blob/main/chat_template.jinja).
 
 If a tool-enabled request spends its whole output budget on reasoning, without
-an answer or a tool call, you can opt in to one retry with a temporary
-recovery note. See
+an answer or a tool call, fast-agent can retry once with a temporary recovery
+note. This is on by default and is not specific to GLM. See
 [reasoning exhaustion recovery](../../ref/config_file.md#reasoning-exhaustion-recovery)
-(off by default; not specific to this model or provider):
-
-```bash
-export REPETITION_GUARD__RECOVER_REASONING_EXHAUSTION=true
-```
+for the eligibility checks and how to opt out.
 
 ## GLM-5.3 and GLM-5.3-Flash
 

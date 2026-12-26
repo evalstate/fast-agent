@@ -69,7 +69,7 @@ class RepetitionGuard:
     stream_veto: str | None = "unobserved_stream"
     length_recovery_skip: str | None = None
     length_trailer: str | None = None
-    recover_reasoning_exhaustion: bool = False  # Configured policy for this request.
+    recover_reasoning_exhaustion: bool = True  # Configured policy for this request.
     exhaustion_recovery: bool = False  # The one replacement has been selected.
 
     @property

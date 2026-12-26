@@ -397,6 +397,30 @@ async def test_reasoning_only_length_recovers_one_tool_action(
         assert "private-plan-123" not in text and note["content"] not in text
 
 
+async def test_ergo_reasoning_only_limit_resumes_tool_use_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("REPETITION_GUARD", raising=False)
+    monkeypatch.delenv("REPETITION_GUARD__RECOVER_REASONING_EXHAUSTION", raising=False)
+    chat = _LengthChat(tokens=131_072, reasoning=131_072)
+    factory = ModelFactory.create_factory(
+        "hf.Amazon-FMR/Ergo:amazon-bedrock?reasoning=high&ptc=off"
+    )
+    llm = factory(
+        agent=LlmAgent(AgentConfig(name="test")), context=Context(config=Settings(_env_file=None))
+    )
+    assert isinstance(llm, HuggingFaceLLM)
+    monkeypatch.setattr(llm, "_openai_client", chat.client)
+    llm.retry_count = 0
+    reply = await llm.generate([Prompt.user("hello"), *_exchange(1)], tools=[_LOOKUP])
+
+    original, recovery = chat.bodies
+    assert original["model"] == "Amazon-FMR/Ergo:amazon-bedrock"
+    assert recovery["messages"][:-1] == original["messages"]
+    assert reply.stop_reason == LlmStopReason.TOOL_USE
+    assert list(reply.tool_calls or {}) == ["lookup-1"]
+
+
 def _groq(chat: _Chat, monkeypatch: pytest.MonkeyPatch) -> GroqLLM:
     settings = Settings(_env_file=None, groq=GroqSettings(base_url=_ENDPOINT))
     llm = GroqLLM(context=Context(config=settings), model="synthetic", context_window=131_072)
@@ -407,10 +431,11 @@ def _groq(chat: _Chat, monkeypatch: pytest.MonkeyPatch) -> GroqLLM:
 
 @pytest.mark.parametrize("provider", [GenericLLM, GroqLLM])
 @pytest.mark.parametrize("reasoning", [65_536, 65_520], ids=["no-margin", "16-token-margin"])
-async def test_chat_recovers_reasoning_exhaustion_with_env_opt_in(
+async def test_chat_recovers_reasoning_exhaustion_by_default(
     provider: type[OpenAILLM], reasoning: int, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setenv("REPETITION_GUARD__RECOVER_REASONING_EXHAUSTION", "true")
+    monkeypatch.delenv("REPETITION_GUARD", raising=False)
+    monkeypatch.delenv("REPETITION_GUARD__RECOVER_REASONING_EXHAUSTION", raising=False)
     chat = _LengthChat(reasoning=reasoning)
     llm = _groq(chat, monkeypatch) if provider is GroqLLM else _generic(chat, monkeypatch)
     events: list[str] = []
@@ -479,23 +504,18 @@ async def test_groq_keeps_exact_reasoning_loops_uninterrupted(
     assert reply.stop_reason == LlmStopReason.END_TURN and reply.first_text() == "accepted"
 
 
-@pytest.mark.parametrize("setting", [None, "false"], ids=["default", "opt-out"])
 @pytest.mark.parametrize(
     ("content", "skip"),
     [(None, "recovery_disabled"), ("partial answer", "visible_content")],
 )
 async def test_disabled_exhaustion_recovery_classifies_and_preserves_output(
-    setting: str | None,
     content: str | None,
     skip: str,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     monkeypatch.delenv("REPETITION_GUARD", raising=False)
-    if setting is None:
-        monkeypatch.delenv("REPETITION_GUARD__RECOVER_REASONING_EXHAUSTION", raising=False)
-    else:
-        monkeypatch.setenv("REPETITION_GUARD__RECOVER_REASONING_EXHAUSTION", setting)
+    monkeypatch.setenv("REPETITION_GUARD__RECOVER_REASONING_EXHAUSTION", "false")
     chat = _LengthChat(delta={"content": content} if content else None)
     llm = _generic(chat, monkeypatch)
     events: list[str] = []

@@ -460,7 +460,7 @@ is different from spending the whole budget reasoning. A terminal
 is a verifier reward.
 
 With [reasoning exhaustion recovery](../ref/config_file.md#reasoning-exhaustion-recovery)
-(opt-in), inspect `step.extensions["ai.fast-agent"].repetition_guard` on
+(on by default), inspect `step.extensions["ai.fast-agent"].repetition_guard` on
 **both** attempts. This policy shares the guard's replay safety checks, not
 its exact-pattern test.
 
@@ -468,7 +468,7 @@ its exact-pattern test.
 | --- | --- |
 | `max_tokens`, `discarded: true`, `discard_reason: reasoning_exhaustion` | The first response finished (`output_complete: true`) but was withheld for recovery. `modified_fields.content.redactions` records a policy omission. No invented empty answer, action, or `error.code: repetition`. |
 | `cause: reasoning_exhaustion` | A replacement was dispatched. Same `request_id`, new `metrics.response_id`; `last_rejected_id` points to the first response. `hint_kind: reasoning_exhaustion`, `hint_index: 1` identifies the temporary user-role note, not a new user turn. |
-| `max_tokens`, `discarded: false`, `length_recovery_skip` | No recovery for this step. `recovery_disabled` appears only when the step was otherwise eligible but the option is off (the default). Other reasons name the first exclusion, whether or not the option is on: for example `explicit_limit` preserves a requested cap, `visible_content` preserves partial text, `no_tools` means the request offered no tools, `incomplete_receipt` means no complete usage receipt, `token_threshold` means the reported counts didn't qualify, and `recovery_exhausted` means the one replacement also hit the limit with reasoning alone. |
+| `max_tokens`, `discarded: false`, `length_recovery_skip` | No recovery for this step. `recovery_disabled` appears only when the step was otherwise eligible but the option is off. Other reasons name the first exclusion, whether or not the option is on: for example `explicit_limit` preserves a requested cap, `visible_content` preserves partial text, `no_tools` means the request offered no tools, `incomplete_receipt` means no complete usage receipt, `token_threshold` means the reported counts didn't qualify, and `recovery_exhausted` means the one replacement also hit the limit with reasoning alone. |
 
 `length_trailer: repeated_length` means the provider repeated `length`
 on an empty choice after the first stop. `empty_delta` means an empty

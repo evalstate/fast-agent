@@ -1289,16 +1289,16 @@ llm_retries: 2
 
 ### Runaway reasoning
 
-OpenAI Chat Completions (`openai`), Generic Chat (`generic`) and Hugging Face
-Chat (`hf`) check exposed reasoning for exact repetition, even when reasoning
-display is off. This does not apply to the Responses API or request hidden
-reasoning from the provider.
+Exact repetition detection is on by default for all models on OpenAI Chat
+Completions (`openai`), Generic Chat (`generic`) and Hugging Face Chat (`hf`).
+It checks exposed reasoning even when reasoning display is off. It does not
+request hidden reasoning or run on other adapters or the Responses API.
 
 ```yaml
 repetition_guard:
   enabled: true
   max_replacements: 3
-  recover_reasoning_exhaustion: false
+  recover_reasoning_exhaustion: true
 ```
 
 The guard checks for exact repetition every 128 Unicode characters and at
@@ -1334,28 +1334,28 @@ Partial usage is a lower bound and missing usage is unknown.
 
 ### Reasoning exhaustion recovery
 
-**Off by default.** When a model spends its output budget on reasoning
+**On by default.** When a model spends its output budget on reasoning
 alone, fast-agent can retry once, even if the model never repeated itself.
-Enable this in `fast-agent.yaml`:
+To disable only this retry and keep exact repetition detection, set this in
+`fast-agent.yaml`:
 
 ```yaml
 repetition_guard:
-  enabled: true
-  max_replacements: 3   # must be at least 1
-  recover_reasoning_exhaustion: true
+  recover_reasoning_exhaustion: false
 ```
 
 Or set the environment variable:
 
 ```bash
-export REPETITION_GUARD__RECOVER_REASONING_EXHAUSTION=true
+export REPETITION_GUARD__RECOVER_REASONING_EXHAUSTION=false
 ```
 
-There is no provider or model allowlist. Recovery applies only to streamed
-OpenAI-compatible Chat Completions, and only when all of these hold:
+Unlike exact repetition detection, this recovery applies to all adapters
+using the shared streamed Chat Completions implementation. It does not apply
+to the Responses API. All of these conditions must hold:
 
 - the repetition guard is enabled with `max_replacements` of at least 1;
-- the request offers tools, sets no explicit `max_tokens` or
+- the first attempt offers tools, sets no explicit `max_tokens` or
   `max_completion_tokens`, and asks for no structured output;
 - the stream ends with `length` after reasoning only, with no visible content
   or tool calls;

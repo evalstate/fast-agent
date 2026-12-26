@@ -13,7 +13,7 @@ def test_repetition_guard_defaults_and_request_veto(monkeypatch: pytest.MonkeyPa
     guard = Settings(_env_file=None).repetition_guard
 
     assert guard.max_replacements == 3
-    assert guard.recover_reasoning_exhaustion is False
+    assert guard.recover_reasoning_exhaustion is True
     assert RequestParams().repetition_guard is None
     assert guard.enabled_for_request(None)
     assert guard.enabled_for_request(True)
@@ -25,11 +25,11 @@ def test_repetition_guard_nested_environment_and_global_veto(
 ) -> None:
     monkeypatch.setenv("REPETITION_GUARD__ENABLED", "false")
     monkeypatch.setenv("REPETITION_GUARD__MAX_REPLACEMENTS", "2")
-    monkeypatch.setenv("REPETITION_GUARD__RECOVER_REASONING_EXHAUSTION", "true")
+    monkeypatch.setenv("REPETITION_GUARD__RECOVER_REASONING_EXHAUSTION", "false")
     guard = Settings(_env_file=None).repetition_guard
 
     assert guard.max_replacements == 2
-    assert guard.recover_reasoning_exhaustion is True
+    assert guard.recover_reasoning_exhaustion is False
     assert not guard.enabled_for_request(None)
     assert not guard.enabled_for_request(True)
 

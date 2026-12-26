@@ -175,7 +175,7 @@ class RepetitionGuardSettings(BaseModel):
     max_replacements: int = Field(default=3, strict=True, ge=0, le=3)
     """Replacement generations, including the plain retry. Zero stops without retrying."""
 
-    recover_reasoning_exhaustion: bool = False
+    recover_reasoning_exhaustion: bool = True
     """Allow one recovery from an eligible reasoning-only output limit, independent of exact repetition."""
 
     @field_validator("max_replacements", mode="before")

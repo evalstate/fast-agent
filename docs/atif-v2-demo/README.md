@@ -796,7 +796,7 @@ but no discarded text or actions. The replacement links back to the rejected
 points, not tokens.
 
 A reasoning-only output limit is different: the native stop is `max_tokens`,
-not a repetition error. With the opt-in
+not a repetition error. With the default
 [reasoning exhaustion recovery](../docs/ref/config_file.md#reasoning-exhaustion-recovery),
 a replacement, if sent, has `cause: reasoning_exhaustion`; otherwise a guarded
 stream records a `length_recovery_skip` reason.
