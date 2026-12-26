@@ -32,6 +32,7 @@ PTC defaults to **on** for these catalog model IDs, including aliases that resol
 - `qwen/qwen4-35b-a3b-fp8`
 - `tencent/hy4`
 - `tencent/hy4-flash`
+- `tencent/hy4.1-flash`
 - `zai-org/glm-5.3-flash`
 - `zai-org/glm-5.4`
 

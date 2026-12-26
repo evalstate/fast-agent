@@ -386,6 +386,20 @@ def test_rollup_statuses() -> None:
     assert rollup(gift, unknown).cost_usd is None
 
 
+def test_hy41_flash_prices_only_deepinfra_on_hf() -> None:
+    catalog = pricing.load_catalog(pricing.BUNDLED_CATALOG_PATH)
+    attempt = _attempt(
+        "tencent/Hy4.1-flash",
+        provider=Provider.HUGGINGFACE,
+        upstream_provider="deepinfra",
+        cache_read=400_000,
+    )
+    # 600k uncached, 400k cached, 100k output.
+    assert price_turn_usage(attempt, catalog=catalog).cost_usd == pytest.approx(0.05704)
+    unrouted = attempt.model_copy(update={"upstream_provider": None})
+    assert price_turn_usage(unrouted, catalog=catalog).cost_usd is None
+
+
 def test_glm54_pricing_uses_the_reported_hf_backend() -> None:
     catalog = pricing.load_catalog(pricing.BUNDLED_CATALOG_PATH)
     attempt = _attempt(

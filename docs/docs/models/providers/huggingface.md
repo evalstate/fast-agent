@@ -46,6 +46,21 @@ with the inference usage. The session summary and ATIF export include a total
 only when every recorded inference has a known cost. The `usage-tracker` plugin
 prefers reported costs and can estimate missing costs using its pricing catalog.
 
+## Tencent Hy4.1 Flash
+
+`hy4.1-flash` selects `hf.tencent/Hy4.1-flash:deepinfra`. The older
+`hy4-flash` alias still works but no longer appears in the picker.
+Hy4.1 Flash enables PTC by default; use `hy4.1-flash?ptc=off` to disable it.
+The new route supports text and
+images, tools and structured output, with a 1,048,576-token context and up to
+131,072 output tokens. Reasoning defaults to `high`; use `?reasoning=off` to
+send `reasoning_effort: none` through HF.
+
+```bash
+fast-agent --model hy4.1-flash
+fast-agent --model 'hy4.1-flash?reasoning=off'
+```
+
 ## Inference Provider changes — 23 December 2026
 
 The [HF router catalog](https://router.huggingface.co/v1/models) no longer lists
@@ -148,6 +163,12 @@ by the prompt size. Leave enough context for both the prompt and completion.
 Reasoning is mandatory: `low`, `high` or `max` (default). `off` maps
 to `low`. fast-agent replays `reasoning_content` across tool calls, matching
 the [chat template](https://huggingface.co/zai-org/GLM-5.4/blob/main/chat_template.jinja).
+
+If a tool-enabled request spends its whole output budget on reasoning, without
+an answer or a tool call, fast-agent can retry once with a temporary recovery
+note. This is on by default and is not specific to GLM. See
+[reasoning exhaustion recovery](../../ref/config_file.md#reasoning-exhaustion-recovery)
+for the eligibility checks and how to opt out.
 
 ## GLM-5.3 and GLM-5.3-Flash
 
@@ -370,6 +391,25 @@ For vLLM 0.35, use the checkpoint's `nano_v3` reasoning plugin and
 `qwen3_coder` tool parser. `--enable-prefix-caching` also enables aligned
 Mamba caching; omit the [removed `--mamba-cache-mode` flag](https://github.com/vllm-project/vllm/pull/63830).
 
+## NemoChonk Nano on a dedicated endpoint
+
+If vLLM lists a local path or alias, supply the catalog profile separately:
+
+```bash
+fast-agent go --model-url http://localhost:8000 \
+  --model-profile mistralai/NemoChonk-Nano-95B-A7B-Preview \
+  --model '?reasoning=high'
+```
+
+On Chat Completions, `low`, `high` and `max` set the top-level
+`reasoning_effort` field. Omit `--model '?reasoning=high'` to keep the
+server default. [Mistral's vLLM fork](https://github.com/mistral/Mistral5-NemoChonk-Preview)
+documents `low`, while the Hugging Face `:mistral` route advertises `high`.
+
+For a server that supports the [experimental Responses API](custom-endpoints.md#choose-chat-completions-or-responses),
+add `--model-api responses` to the same command. This sends the selected
+effort as `reasoning.effort` instead.
+
 ## Muse Glimmer 1.5 on a dedicated endpoint
 
 Set `hf.base_url` to your endpoint's OpenAI-compatible `/v1` URL and use
@@ -381,9 +421,21 @@ fast-agent --model "hf.meta-models/Muse-Glimmer-1.5-30B?reasoning=high&ptc=on"
 ```
 
 For the NVFP4 checkpoint, use `hf.meta-models/Muse-Glimmer-1.5-30B-NVFP4`.
-The dedicated endpoint profile passes `low`, `medium`, `high` or `xhigh`
-(default) via `chat_template_kwargs.reasoning_effort`. It leaves the output
-limit to the server unless you set `max_tokens`.
+On Chat Completions the dedicated endpoint profile passes `low`, `medium`,
+`high` or `xhigh` (default) via `chat_template_kwargs.reasoning_effort`.
+It leaves the output limit to the server unless you set `max_tokens`.
+
+To try [Responses](custom-endpoints.md#choose-chat-completions-or-responses)
+when the server lists the checkpoint by its catalog ID, omit `--model-profile`:
+
+```bash
+fast-agent go --model-url http://localhost:8000 --model-api responses \
+  --model 'meta-models/Muse-Glimmer-1.5-30B?reasoning=high'
+```
+
+On vLLM 0.36.0, use `--model-api chat` instead. The Responses API can
+[duplicate the beginning-of-sequence token](https://github.com/vllm-project/vllm/pull/72260)
+when the template already includes it, as Glimmer 1.5's does.
 
 The model supports up to 1,048,576 tokens, but a deployment may serve less.
 Use `--model-url` for discovery or set `context_window` to the deployed
@@ -607,8 +659,8 @@ it builds each request; the conversation history is never changed:
 3. If the router still answers 413, fast-agent removes older images, aiming for
    half the previous request size. It retries once if the body is smaller, even
    when the text alone exceeds that target. See the
-   [ATIF retry example in the historical 0.11.0 collection](https://huggingface.co/buckets/evalstate/atif-v2-demo#retry-after-http-413)
-   or the [local 0.11.3 demo guide](https://github.com/evalstate/fast-agent/tree/dev/0.11.3/docs/atif-v2-demo#2-images-in-a-provider-request).
+   [ATIF retry walkthrough](https://huggingface.co/buckets/evalstate/atif-v2-demo#retry-after-http-413)
+   and the [image fitting recordings](https://huggingface.co/buckets/evalstate/atif-v2-demo/tree/02-image-fitting).
 
 These byte and resizing limits apply to the Hugging Face router only.
 Dedicated endpoints use a separate [image count limit](additional.md#images-per-prompt).

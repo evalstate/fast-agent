@@ -1,6 +1,6 @@
 [project]
 name = "fast-agent-mcp"
-version = "0.11.5"
+version = "0.11.6"
 description = "Code, Build and Evaluate agents - excellent Model and Skills/MCP/ACP/A2A Support"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -171,11 +171,13 @@ dev = [
 ]
 
 [project.scripts]
-fast-agent = "fast_agent.cli.__main__:main"
+fast-agent = "fast_agent.cli.__main__:standalone_main"
 apply_patch = "fast_agent.patch.cli:main"
-fast-agent-mcp = "fast_agent.cli.__main__:main"
+fast-agent-mcp = "fast_agent.cli.__main__:standalone_main"
 fast-agent-acp = "fast_agent.cli.commands.acp:main"
 
+[project.entry-points."atif.adapters"]
+fast-agent = "fast_agent.atif_store:FastAgentStore"
 
 [tool.ruff]
 line-length = 100

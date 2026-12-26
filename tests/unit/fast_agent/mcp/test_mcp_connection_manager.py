@@ -3,6 +3,7 @@ import sys
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import MagicMock
 
 import httpx2
 import pytest
@@ -20,6 +21,7 @@ from mcp_types import DiscoverResult, SubscriptionFilter, TextContent
 from fast_agent.config import MCPServerAuthSettings, MCPServerSettings, Settings
 from fast_agent.context import Context
 from fast_agent.core.exceptions import ServerInitializationError
+from fast_agent.core.exit_status import ExitStatus, exit_status
 from fast_agent.mcp.auth.context import request_bearer_token
 from fast_agent.mcp.client_callback_runtime import MCPClientCallbackRuntime
 from fast_agent.mcp.client_gateway import (
@@ -1247,6 +1249,30 @@ async def test_connection_manager_does_not_leak_cancel_scope_into_caller() -> No
         await manager.__aenter__()
 
     await manager.__aexit__(None, None, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [None, RuntimeError, asyncio.CancelledError])
+async def test_client_cleanup_in_lifecycle_task_vetoes_fast_exit_on_failure(
+    failure: type[BaseException] | None,
+) -> None:
+    connection = _make_server_connection()
+    client = MagicMock(discover_result=None, wait_for_transport_closed=None)
+    client.__aexit__.side_effect = failure
+    connection._client_connection_factory = lambda: client
+
+    status = ExitStatus(policy="fast")
+    token = exit_status.set(status)
+    try:
+        async with asyncio.timeout(1), asyncio.TaskGroup() as group:
+            group.create_task(_server_lifecycle_task(connection))
+            await connection.wait_for_initialized()
+            connection.shutdown_lifecycle()
+    finally:
+        exit_status.reset(token)
+
+    client.__aexit__.assert_awaited_once()
+    assert bool(status.blockers) == (failure is not None)
 
 
 @pytest.mark.asyncio

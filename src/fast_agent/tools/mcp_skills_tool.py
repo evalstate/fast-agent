@@ -23,6 +23,7 @@ from mcp_types import (
     Tool,
 )
 
+from fast_agent import trace
 from fast_agent.constants import READ_MCP_SKILL_TOOL_NAME as READ_MCP_SKILL_TOOL_NAME
 from fast_agent.skills.mcp_registry import _resource_relative_path, _skill_root
 from fast_agent.skills.mcp_runtime import (
@@ -423,8 +424,16 @@ async def execute_mcp_skills_tool(
             offset=offset,
             max_bytes=max_bytes,
         )
+        # Only a verified SKILL.md read pins the skill in the acting window.
         if read_result.is_skill_md:
+            trace.canonical("skill_activate", skill_name=read_result.skill.name)
             return _format_skill_md_result(read_result)
+        if read_result.relative_path is not None:
+            trace.canonical(
+                "skill_reference",
+                skill_name=read_result.skill.name,
+                path=read_result.relative_path,
+            )
         if read_result.content_kind == "text":
             return _format_companion_text_result(read_result)
         return _format_media_or_binary_result(read_result)

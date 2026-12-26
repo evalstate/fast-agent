@@ -203,7 +203,7 @@ def test_parallel_prompt_file_captures_all_branches_even_if_results_fail(
     assert "compare offline" in (tmp_path / "v1.json").read_text()
     records = [json.loads(line) for line in (tmp_path / "run.atif.jsonl").read_text().splitlines()]
     assert {"passthrough", "silent"} <= {
-        r["trajectory"]["agent"]["name"] for r in records if r["type"] == "trajectory"
+        r["trajectory"]["agent"]["role"] for r in records if r["type"] == "trajectory"
     }
     user_steps = [
         r["step"] for r in records if r["type"] == "step" and r["step"]["source"] == "user"

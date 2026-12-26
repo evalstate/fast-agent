@@ -174,6 +174,9 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
     PARAM_MCP_TOOLS = "tools"
     PARAM_MCP_TOOL_CHOICE = "tool_choice"
 
+    # The transport must observe raw deltas and own the replay boundary.
+    _supports_repetition_guard: ClassVar[bool] = False
+
     # Base set of fields that should always be excluded
     BASE_EXCLUDE_FIELDS: ClassVar[set[str]] = {
         "repetition_guard",
@@ -872,6 +875,10 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                 if self._is_request_too_large(e):
                     break  # resending the same request can't help; report it once
                 if attempt < retries:
+                    request = self.usage_accumulator.current_request()
+                    if request and request.guard and request.guard.prevent_transport_retry:
+                        # Do not rebuild a replacement or switch its transport after failure.
+                        break
                     self._notify_stream_listeners(StreamChunk(event="rollback"))
                     wait_seconds = self._retry_wait_seconds(attempt)
                     retry_records.append(
@@ -1333,11 +1340,12 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
     ) -> Generator[Callable[[PromptMessageExtended], TurnUsage | None]]:
         """Own response telemetry once, including requests whose output is discarded."""
         with self.usage_accumulator.capture_request(params.model or self.model_name) as request:
-            if self.provider in (Provider.OPENAI, Provider.GENERIC, Provider.HUGGINGFACE):
+            if self._supports_repetition_guard:
                 policy = getattr(self.context.config, "repetition_guard", None)
                 if policy and policy.enabled_for_request(params.repetition_guard):
                     request.guard = RepetitionGuard(
                         max_replacements=0 if warming else policy.max_replacements,
+                        recover_reasoning_exhaustion=policy.recover_reasoning_exhaustion,
                         structured=structured
                         or params.structured_schema is not None
                         or params.response_format is not None,
@@ -1426,6 +1434,36 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         """Provider boundary: observe cumulative usage before awaiting the next frame."""
         if request := self.usage_accumulator.current_request():
             request.observe(turn, partial=partial)
+
+    def _discard_reasoning_exhaustion(
+        self,
+        usage: "RequestUsage",
+        *,
+        requested_service_tier: Literal["fast", "flex", "ultrafast"] | None = None,
+    ) -> bool:
+        """Seal the completed inference before issuing the sole replacement."""
+        guard = usage.guard
+        assert guard is not None
+        # When disabled, distinguish otherwise eligible stops from policy vetoes.
+        if not guard.recover_reasoning_exhaustion:
+            guard.length_recovery_skip = "recovery_disabled"
+            return False
+        guard.exhaustion_recovery = True
+        guard.prevent_transport_retry = True
+        rejected_id = usage.response_id
+        guard.empty_retry_used = True
+        # This was a completed inference. Keep normal attribution (including
+        # reasoning effort) but do not advance context or retain raw usage.
+        assert usage.pending is not None
+        self._finalize_turn_usage(
+            usage.pending.model_copy(update={"discarded": True, "raw_usage": None}),
+            requested_service_tier=requested_service_tier,
+        )
+        self._record_inference(usage, Prompt.assistant(stop_reason=LlmStopReason.MAX_TOKENS))
+        self._notify_stream_listeners(StreamChunk(event="rollback"))
+        guard.last_rejected_id = rejected_id
+        guard.generation += 1
+        return True
 
     def _close_failed_attempt(self, error: BaseException | None) -> "RequestUsage | None":
         """Seal a failed attempt before any asynchronous cleanup or backoff."""

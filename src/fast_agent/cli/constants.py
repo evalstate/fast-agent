@@ -125,6 +125,7 @@ GO_SPECIFIC_OPTIONS = {
     "--model",
     "--local",
     "--model-url",
+    "--model-api",
     "--model-auth",
     "--model-api-key-env",
     "--model-profile",

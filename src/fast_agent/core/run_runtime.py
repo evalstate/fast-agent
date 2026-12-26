@@ -18,6 +18,7 @@ from fast_agent.core.exceptions import (
     ServerConfigError,
     ServerInitializationError,
 )
+from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.run_lifecycle import FastAgentRunLifecycle
 from fast_agent.core.server_runtime import (
@@ -25,7 +26,11 @@ from fast_agent.core.server_runtime import (
     resolve_server_instance_scope,
     run_server_mode,
 )
-from fast_agent.core.shutdown import TUI_SHUTDOWN_TIMEOUT_SECONDS, ShutdownBudget
+from fast_agent.core.shutdown import (
+    TUI_SHUTDOWN_TIMEOUT_SECONDS,
+    ShutdownBudget,
+    suppress_shutdown_error,
+)
 from fast_agent.mcp.prompts.prompt_load import load_prompt
 from fast_agent.tools.environment_registry import UnknownEnvironmentError, environment_name
 from fast_agent.ui.one_shot import one_shot_display
@@ -232,13 +237,13 @@ class FastAgentRunMixin:
         if self._server_managed_instances and self._server_instance_dispose is not None:
             remaining_instances = list(self._server_managed_instances)
             for instance in remaining_instances:
-                with suppress(Exception):
+                with suppress_shutdown_error("instance.shutdown"):
                     await self._server_instance_dispose(instance)
             self._server_managed_instances.clear()
             return
 
         for agent in active_agents.values():
-            with suppress(Exception):
+            with suppress_shutdown_error("agent.shutdown"):
                 await agent.shutdown()
 
     async def _finalize_run(
@@ -267,6 +272,7 @@ class FastAgentRunMixin:
                 timeout=shutdown_timeout,
             )
         except asyncio.TimeoutError:
+            block_fast_exit("agents.timed_out")
             logger.warning(
                 "Timed out while shutting down agents after exit request",
                 timeout_seconds=shutdown_timeout,
@@ -368,7 +374,7 @@ class FastAgentRunMixin:
                     if environment_name(lifecycle_state.runtime.shell_environment) is not None:
 
                         async def close_environment() -> None:
-                            with suppress(Exception):
+                            with suppress_shutdown_error("environment"):
                                 await lifecycle_state.runtime.shell_environment.close()
 
                         if shutdown_budget is None:

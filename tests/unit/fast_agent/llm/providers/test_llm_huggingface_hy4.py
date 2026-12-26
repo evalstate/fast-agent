@@ -38,6 +38,7 @@ def _request(llm: HuggingFaceLLM, params: RequestParams | None = None) -> dict[s
     (
         ("hy4", "tencent/Hy4"),
         ("hy4-flash", "tencent/Hy4-flash"),
+        ("hy4.1-flash", "tencent/Hy4.1-flash"),
     ),
 )
 def test_hy4_aliases_resolve_and_shape_default_request(alias: str, expected_model_id: str) -> None:
@@ -56,11 +57,13 @@ def test_hy4_aliases_resolve_and_shape_default_request(alias: str, expected_mode
 
     hf_entries = ModelSelectionCatalog.list_entries(provider=Provider.HUGGINGFACE)
     matched = [entry for entry in hf_entries if entry.alias == alias]
-    assert len(matched) == 1
-    assert matched[0].model == f"hf.{wire_model}"
+    if alias == "hy4-flash":
+        assert not matched
+    else:
+        assert [entry.model for entry in matched] == [f"hf.{wire_model}"]
 
 
-@pytest.mark.parametrize("alias", ("hy4", "hy4-flash"))
+@pytest.mark.parametrize("alias", ("hy4", "hy4-flash", "hy4.1-flash"))
 @pytest.mark.parametrize(
     ("setting", "expected_effort"),
     (
@@ -82,6 +85,16 @@ def test_hy4_reasoning_wire_contract(alias: str, setting: str | None, expected_e
     assert "thinking" not in request
 
 
+def test_hy41_flash_pins_deepinfra_and_keeps_live_limits() -> None:
+    llm = _llm("hy4.1-flash", configured_backend="together")
+    assert _request(llm)["model"] == "tencent/Hy4.1-flash:deepinfra"
+    assert llm.resolved_model.context_window == 1_048_576
+    assert llm.resolved_model.max_output_tokens == 131_072
+    assert llm.resolved_model.resolve_ptc_enabled() is True
+    assert ModelFactory.resolve_model_spec("hy4.1-flash?ptc=off").resolve_ptc_enabled() is False
+    assert _request(_llm("hf.tencent/Hy4.1-flash?reasoning=off"))["reasoning_effort"] == "none"
+
+
 def test_hy4_explicit_max_tokens_and_ptc_query_override() -> None:
     parsed = ModelFactory.parse_model_spec("hy4-flash?ptc=off")
     assert parsed.query_overrides.ptc is False
@@ -92,7 +105,7 @@ def test_hy4_explicit_max_tokens_and_ptc_query_override() -> None:
 
 
 def test_hy4_preserves_raw_reasoning_for_replay() -> None:
-    for alias in ("hy4", "hy4-flash"):
+    for alias in ("hy4", "hy4-flash", "hy4.1-flash"):
         llm = _llm(alias)
         assert llm.model_name is not None
         assert llm._preserves_raw_reasoning_history(llm.model_name) is True
@@ -104,6 +117,7 @@ def test_hy4_preserves_raw_reasoning_for_replay() -> None:
         ("hf.tencent/hy4:tencent", "tencent/Hy4:tencent"),
         ("hf.tencent/hy4:together", "tencent/Hy4:together"),
         ("hf.tencent/hy4-flash:tencent", "tencent/Hy4-flash:tencent"),
+        ("hf.tencent/hy4.1-flash:deepinfra", "tencent/Hy4.1-flash:deepinfra"),
     ),
 )
 def test_hy4_lowercase_ids_recover_canonical_wire_casing(spec: str, expected_wire: str) -> None:

@@ -14,9 +14,10 @@ from typing import TYPE_CHECKING, Any
 
 from mcp_types import CallToolResult, TextContent
 
-from fast_agent.patch.engine import apply_patch as run_apply_patch
+from fast_agent import trace
+from fast_agent.patch.engine import apply_hunks_to_files, print_summary
 from fast_agent.patch.errors import ApplyPatchError
-from fast_agent.tools.apply_patch_tool import extract_apply_patch_input
+from fast_agent.tools.apply_patch_tool import extract_apply_patch_input, parse_patch_hunks
 from fast_agent.tools.attach_media import (
     DEFAULT_ATTACH_MEDIA_MAX_BYTES,
     attach_media_tool_result,
@@ -36,6 +37,12 @@ from fast_agent.tools.filesystem_tool_args import (
     parse_read_text_file_arguments,
     parse_write_text_file_arguments,
     permission_denied_message,
+)
+from fast_agent.tools.filesystem_trace import (
+    file_scope,
+    record_edit_result,
+    record_patch,
+    record_read,
 )
 from fast_agent.utils.text import split_lines
 
@@ -91,11 +98,20 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
             return self._working_directory.resolve()
         return (Path.cwd() / self._working_directory).resolve()
 
-    def _resolve_path(self, raw_path: str) -> Path:
+    def _resolve_path(self, raw_path: str) -> tuple[Path, str | None]:
         candidate = Path(raw_path).expanduser()
         if candidate.is_absolute():
-            return candidate.resolve()
-        return (self._base_directory() / candidate).resolve()
+            resolved = candidate.resolve()
+            root = self._working_directory
+            if trace.enabled() and root is not None and root.is_absolute():
+                try:
+                    return resolved, file_scope(resolved, root.resolve())
+                except (OSError, RuntimeError):
+                    pass
+            return resolved, None
+        root = self._base_directory()
+        resolved = (root / candidate).resolve()
+        return resolved, file_scope(resolved, root)
 
     async def read_text_file(
         self, arguments: dict[str, Any] | None = None, tool_use_id: str | None = None
@@ -108,7 +124,8 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
         except ValueError as exc:
             return text_result(str(exc), is_error=True)
 
-        resolved_path = self._resolve_path(parsed.path)
+        resolved_path, scope = self._resolve_path(parsed.path)
+        record_read(parsed, scope)
 
         try:
             content = resolved_path.read_text(encoding="utf-8", errors="replace")
@@ -138,7 +155,8 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
         except ValueError as exc:
             return text_result(str(exc), is_error=True)
 
-        resolved_path = self._resolve_path(parsed.path)
+        resolved_path, scope = self._resolve_path(parsed.path)
+        trace.canonical("file_write", path=parsed.path, scope=scope)
         try:
             resolved_path.parent.mkdir(parents=True, exist_ok=True)
             resolved_path.write_text(parsed.content, encoding="utf-8", errors="replace", newline="")
@@ -205,18 +223,20 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
             )
 
         stdout = io.StringIO()
-        stderr = io.StringIO()
         base_directory = self._base_directory()
         try:
-            run_apply_patch(patch_text, stdout, stderr, base_directory=base_directory)
+            hunks = parse_patch_hunks(patch_text)
+            affected = apply_hunks_to_files(hunks, base_directory=base_directory)
         except ApplyPatchError as exc:
             self._logger.error(f"Error applying patch: {exc}")
-            error_text = stderr.getvalue().strip() or str(exc)
+            error_text = str(exc).strip()
             return CallToolResult(
                 content=[TextContent(type="text", text=error_text)],
                 is_error=True,
             )
 
+        record_patch(hunks, base_directory)
+        print_summary(affected, stdout)
         output = stdout.getvalue().strip()
         if not output:
             output = "Success. Updated the requested files."
@@ -248,7 +268,8 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
                 is_error=True,
             )
 
-        resolved_path = self._resolve_path(edit_input.path)
+        resolved_path, scope = self._resolve_path(edit_input.path)
+        trace.canonical("file_write", path=edit_input.path, scope=scope)
         result_payload = run_edit_file(
             resolved_path,
             display_path=edit_input.path,
@@ -256,6 +277,7 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
             new_string=edit_input.new_string,
             replace_all=edit_input.replace_all,
         )
+        record_edit_result(result_payload)
         structured_payload = serialize_edit_file_result(result_payload)
         payload_text = json.dumps(structured_payload, ensure_ascii=False, indent=2)
         is_error = structured_payload["success"] is False

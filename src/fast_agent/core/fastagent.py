@@ -49,6 +49,7 @@ from fast_agent.core.exceptions import (
     ServerConfigError,
     ServerInitializationError,
 )
+from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.core.instruction_utils import apply_instruction_context
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.managed_runtime import ManagedRuntimeMixin
@@ -1323,4 +1324,4 @@ class AgentInstance:
                 if inspect.isawaitable(result):
                     await result
             except Exception:
-                pass
+                block_fast_exit("agent.shutdown.failed")

@@ -386,6 +386,7 @@ class OpenResponsesStreamingMixin(ResponsesStreamingBaseMixin):
                 category=UserWarning,
             )
             await self._consume_responses_stream(
+                state=state,
                 stream=stream,
                 capture_filename=capture_filename,
                 model=model,

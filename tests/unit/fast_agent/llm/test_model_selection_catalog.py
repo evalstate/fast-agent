@@ -171,9 +171,9 @@ def test_deepseek_catalog_exposes_native_responses_models() -> None:
     assert aliases == ["DeepSeek V4.1 Flash", "DeepSeek V4 Pro"]
 
 
-def test_glm54_routes_lead_hf_picker() -> None:
+def test_glm54_routes_remain_distinct_in_hf_picker() -> None:
     entries = ModelSelectionCatalog.list_current_entries(Provider.HUGGINGFACE)
-    default, alternative = [entry for entry in entries if not entry.local][:2]
+    default, alternative = [entry for entry in entries if entry.alias.startswith("GLM 5.4 (")]
     assert default.model == BUILTIN_MODEL_ALIASES["glm"]
     assert alternative.model == "hf.zai-org/GLM-5.4:modal"
 

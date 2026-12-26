@@ -2,9 +2,9 @@ import asyncio
 import json
 import os
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import partial
 from typing import Any, ClassVar, Literal
 from uuid import uuid4
@@ -79,7 +79,11 @@ from fast_agent.llm.provider.openai.responses_content import (
     developer_message_item,
 )
 from fast_agent.llm.provider.openai.responses_files import ResponsesFileMixin
-from fast_agent.llm.provider.openai.responses_output import ResponsesOutputMixin
+from fast_agent.llm.provider.openai.responses_guard import guarded_arguments
+from fast_agent.llm.provider.openai.responses_output import (
+    ResponsesOutputMixin,
+    raw_response_output_text,
+)
 from fast_agent.llm.provider.openai.responses_streaming import ResponsesStreamingMixin
 from fast_agent.llm.provider.openai.responses_websocket import (
     ManagedWebSocketConnection,
@@ -125,8 +129,10 @@ from fast_agent.llm.provider.streaming_timeouts import (
 from fast_agent.llm.provider.tls_errors import ProviderTLSError, is_tls_verification_error
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import format_reasoning_setting, parse_reasoning_setting
+from fast_agent.llm.repetition import RepetitionDetected, RepetitionError, repetition_replay_allowed
 from fast_agent.llm.request_params import RequestParams
 from fast_agent.llm.retry_telemetry import append_retry_channel
+from fast_agent.llm.stream_types import StreamChunk
 from fast_agent.llm.text_verbosity import parse_text_verbosity
 from fast_agent.llm.upload_progress import run_with_upload_progress
 from fast_agent.llm.usage_tracking import TurnUsage
@@ -149,6 +155,7 @@ _ROUTE_BOUND_CHECKPOINT_ORIGINS = frozenset(
 MIN_RESPONSES_MAX_TOKENS = 16
 DEFAULT_RESPONSES_BASE_URL = "https://api.openai.com/v1"
 RESPONSES_DIAGNOSTICS_CHANNEL = "fast-agent-provider-diagnostics"
+_RESPONSE_STARTUP_EVENTS = {"response.created", "response.in_progress", "response.queued"}
 RESPONSE_INCLUDE_REASONING = "reasoning.encrypted_content"
 RESPONSE_INCLUDE_WEB_SEARCH_SOURCES = "web_search_call.action.sources"
 OPENAI_TOOL_SEARCH_TOOL = {"type": "tool_search", "execution": "server"}
@@ -320,6 +327,8 @@ class ResponsesLLM(
     FastAgentLLM[dict[str, Any], Any],
 ):
     """LLM implementation for OpenAI's Responses models."""
+
+    _supports_repetition_guard: ClassVar[bool] = True
 
     config_section: str | None = None
     provider_profile: ClassVar[ResponsesProviderProfile | None] = None
@@ -916,6 +925,12 @@ class ResponsesLLM(
         default_model = profile.default_model if profile is not None else DEFAULT_RESPONSES_MODEL
         return self._initialize_default_params_with_model_fallback(kwargs, default_model)
 
+    def _initialize_base_default_params(self, kwargs: dict[str, Any]) -> RequestParams:
+        params = super()._initialize_base_default_params(kwargs)
+        # The catalog ceiling goes on the wire, but isn't a caller-supplied limit.
+        params.model_fields_set.discard("max_tokens")
+        return params
+
     def _provider_config_fallback_sections(self) -> tuple[str, ...]:
         profile = self.provider_profile
         if profile is not None:
@@ -1432,6 +1447,7 @@ class ResponsesLLM(
         except ResponsesWebSocketError as error:
             if (
                 context.transport != RESPONSES_TRANSPORT_AUTO
+                or self._responses_replacement_pending()
                 or error.stream_started
                 or provider_policy_code(error)
             ):
@@ -1602,7 +1618,7 @@ class ResponsesLLM(
             )
 
         if not response_content_blocks:
-            output_text = getattr(response, "output_text", None)
+            output_text = raw_response_output_text(response)
             if output_text:
                 response_content_blocks.append(TextContent(type="text", text=output_text))
         return response_content_blocks
@@ -1738,6 +1754,10 @@ class ResponsesLLM(
         if self._keep_warm_request or not self._is_empty_responses_completion(message):
             return message
 
+        if self._responses_replacement_pending():
+            return self._empty_responses_error(
+                context=context, attempts=(empty_completion_diagnostics(message),)
+            )
         self._record_retried_completion(Prompt.assistant("", stop_reason=LlmStopReason.END_TURN))
         diagnostics = empty_completion_diagnostics(message)
         self.logger.warning(
@@ -1843,9 +1863,114 @@ class ResponsesLLM(
         )
         return self._response_sse_stream(
             client=client,
-            arguments=request.arguments,
+            arguments=guarded_arguments(
+                request.arguments, self.usage_accumulator.current_request()
+            ),
             timeout_seconds=request.timeout_seconds,
         )
+
+    async def _read_responses_attempt(
+        self,
+        stream: Any,
+        model: str,
+        capture_filename: Any,
+        timeout: float | None,
+        transport: ResponsesActiveTransport,
+    ) -> tuple[Any, list[str]]:
+        try:
+            result = await self._process_stream(stream, model, capture_filename)
+        except RepetitionDetected as hit:
+            # Seal the attempt before awaiting stream shutdown. A cleanup exception
+            # must not turn an intervention into a retryable transport error.
+            usage = self.usage_accumulator.current_request()
+            assert usage and usage.guard and usage.response_id
+            rejected_id = usage.response_id
+            self._close_failed_attempt(hit)
+            usage.guard.last_rejected_id = rejected_id
+            self._notify_stream_listeners(StreamChunk(event="rollback"))
+            raise
+        except Exception as error:
+            self._record_stream_outcome(
+                stream.timing,
+                error=error,
+                model=model,
+                timeout_seconds=timeout,
+                transport=transport,
+            )
+            raise
+        self._record_stream_outcome(
+            stream.timing, error=None, model=model, timeout_seconds=timeout, transport=transport
+        )
+        return result
+
+    def _responses_replacement_pending(self) -> bool:
+        usage = self.usage_accumulator.current_request()
+        return bool(usage and usage.guard and usage.guard.last_rejected_id)
+
+    async def _guarded_responses(
+        self,
+        send: Callable[[], Awaitable[tuple[Any, list[str]]]],
+        params: RequestParams,
+        model: str,
+    ) -> tuple[Any, list[str]]:
+        """Reuse normalized input. Each send exits its stream/connection scope before replay."""
+        usage = self.usage_accumulator.current_request()
+        if not usage or not (guard := usage.guard):
+            return await send()
+
+        # WebSockets flatten extra_body, so check the original overrides too.
+        metadata = params.metadata or {}
+        guard.catalog_output_limit = (
+            params.max_tokens
+            if "max_tokens" not in params.model_fields_set
+            and "max_output_tokens" not in metadata
+            and "max_output_tokens" not in (metadata.get("extra_body") or {})
+            else None
+        )
+        while True:
+            try:
+                response, summary = await send()
+            except Exception as error:
+                if not isinstance(usage.failure, RepetitionDetected):
+                    raise
+                closed = error is usage.failure
+                trace.note(
+                    "repetition.cleanup",
+                    response_id=guard.last_rejected_id,
+                    outcome="closed" if closed else "failed",
+                )
+                if not closed:
+                    raise RepetitionError(
+                        "repetition_unsafe_replay", "stream cleanup unconfirmed"
+                    ) from error
+                if guard.exhaustion_recovery or guard.generation > guard.max_replacements:
+                    raise RepetitionError(
+                        "repetition_exhausted", "replacement limit reached"
+                    ) from None
+                if guard.unsafe_replay or not repetition_replay_allowed():
+                    raise RepetitionError(
+                        "repetition_unsafe_replay", "unsafe Responses request"
+                    ) from None
+                guard.generation += 1
+                guard.prevent_transport_retry = True
+                usage.begin_attempt(cause="repetition")
+                continue
+
+            if self._map_response_stop_reason(response) == LlmStopReason.MAX_TOKENS:
+                skip = guard.length_request_skip
+                if guard.unsafe_replay or not repetition_replay_allowed():
+                    skip = "unsafe_replay"
+                elif params.max_tokens is not None and "max_tokens" in params.model_fields_set:
+                    skip = "explicit_limit"
+                elif getattr(response, "usage", None) is None:
+                    skip = "incomplete_receipt"
+                guard.length_recovery_skip = guard.length_exclusion(usage, request_skip=skip)
+                if not guard.length_recovery_skip and self._discard_reasoning_exhaustion(
+                    usage, requested_service_tier=self._resolve_service_tier(params, model)
+                ):
+                    usage.begin_attempt(cause="reasoning_exhaustion")
+                    continue
+            return response, summary
 
     async def _responses_completion_sse(
         self,
@@ -1896,33 +2021,25 @@ class ResponsesLLM(
                     if image_report is not None and image_report.over_budget is not None
                     else "provider",
                 )
-                async with self._open_responses_sse_request(client, request) as stream:
-                    timed_stream = with_stream_idle_timeout(
-                        stream,
-                        idle_timeout_seconds=timeout,
-                        first_event_timeout_seconds=start_timeout,
-                    )
-                    try:
-                        response, streamed_summary = await self._process_stream(
-                            timed_stream, model_name, capture_filename
+
+                async def send() -> tuple[Any, list[str]]:
+                    async with self._open_responses_sse_request(client, request) as stream:
+                        timed_stream = with_stream_idle_timeout(
+                            stream,
+                            idle_timeout_seconds=timeout,
+                            first_event_timeout_seconds=start_timeout,
+                            is_startup_event=lambda event: event.type in _RESPONSE_STARTUP_EVENTS,
                         )
-                    except Exception as error:
-                        self._record_stream_outcome(
-                            timed_stream.timing,
-                            error=error,
-                            model=model_name,
-                            timeout_seconds=timeout,
-                            transport=RESPONSES_TRANSPORT_SSE,
+                        return await self._read_responses_attempt(
+                            timed_stream,
+                            model_name,
+                            capture_filename,
+                            timeout,
+                            RESPONSES_TRANSPORT_SSE,
                         )
-                        raise
-                    self._record_stream_outcome(
-                        timed_stream.timing,
-                        error=None,
-                        model=model_name,
-                        timeout_seconds=timeout,
-                        transport=RESPONSES_TRANSPORT_SSE,
-                    )
-                return response, streamed_summary, normalized_input
+
+                response, summary = await self._guarded_responses(send, request_params, model_name)
+                return response, summary, normalized_input
         except AuthenticationError as e:
             raise ProviderKeyError(
                 "Invalid OpenAI API key",
@@ -2101,6 +2218,9 @@ class ResponsesLLM(
                 transmitted=image_slots(wire_items, "responses"),
                 skipped_items=skipped_items,
             )
+        planned_request = replace(
+            planned_request, arguments=guarded_arguments(planned_request.arguments, usage)
+        )
         await send_response_request(attempt_state.connection.websocket, planned_request)
         self._record_ws_phase(context.phase_timings, "send_request", phase_started_at)
         attempt_state.stream = WebSocketResponsesStream(
@@ -2112,8 +2232,18 @@ class ResponsesLLM(
         response, streamed_summary = await self._process_responses_ws_stream(
             context, attempt_state.stream
         )
-        attempt_state.planner.commit(context.arguments, planned_request, response)
-        attempt_state.keep_connection = True
+        # A temporary note must never become a server-side continuation prefix.
+        # Retire incomplete turns before deciding whether to replay the original.
+        if not (
+            usage
+            and usage.guard
+            and (
+                usage.guard.hint
+                or self._map_response_stop_reason(response) == LlmStopReason.MAX_TOKENS
+            )
+        ):
+            attempt_state.planner.commit(context.arguments, planned_request, response)
+            attempt_state.keep_connection = True
         self._record_responses_ws_success(attempt_state, reconnected, context)
         return _ResponsesCompletionResult(
             response=response,
@@ -2131,25 +2261,12 @@ class ResponsesLLM(
             stream,
             idle_timeout_seconds=context.timeout,
         )
-        try:
-            response, streamed_summary = await self._process_stream(
-                timed_stream, context.model_name, context.capture_filename
-            )
-        except Exception as error:
-            self._record_stream_outcome(
-                timed_stream.timing,
-                error=error,
-                model=context.model_name,
-                timeout_seconds=context.timeout,
-                transport=RESPONSES_TRANSPORT_WEBSOCKET,
-            )
-            raise
-        self._record_stream_outcome(
-            timed_stream.timing,
-            error=None,
-            model=context.model_name,
-            timeout_seconds=context.timeout,
-            transport=RESPONSES_TRANSPORT_WEBSOCKET,
+        response, streamed_summary = await self._read_responses_attempt(
+            timed_stream,
+            context.model_name,
+            context.capture_filename,
+            context.timeout,
+            RESPONSES_TRANSPORT_WEBSOCKET,
         )
         self._record_ws_phase(context.phase_timings, "stream_total", stream_started_at)
         if stream.first_event_monotonic is not None:
@@ -2240,6 +2357,12 @@ class ResponsesLLM(
             reusable=attempt_state.is_reusable,
             keep=attempt_state.keep_connection,
         )
+        if attempt_state.connection.close_failed:
+            usage = self.usage_accumulator.current_request()
+            if usage and usage.guard:
+                usage.guard.unsafe_replay = True
+                if isinstance(usage.failure, RepetitionDetected):
+                    raise RepetitionError("repetition_unsafe_replay", "WebSocket cleanup failed")
 
     def _log_responses_ws_retry(
         self,
@@ -2317,6 +2440,12 @@ class ResponsesLLM(
             tools=tools,
             model_name=model_name,
         )
+        response, summary = await self._guarded_responses(
+            partial(self._send_responses_ws, context), request_params, model_name
+        )
+        return response, summary, context.normalized_input
+
+    async def _send_responses_ws(self, context: _ResponsesWsContext) -> tuple[Any, list[str]]:
         last_error: ResponsesWebSocketError | None = None
         reconnected = False
         for attempt in range(2):
@@ -2334,7 +2463,11 @@ class ResponsesLLM(
                     attempt_state=attempt_state,
                     reconnected=reconnected,
                 )
-                return result.response, result.streamed_summary, result.input_items
+                return result.response, result.streamed_summary
+            except (RepetitionDetected, RepetitionError):
+                # A policy decision is not a dropped connection. The finally block
+                # retires the socket and its planner before recovery can dispatch.
+                raise
             except ResponsesWebSocketError as error:
                 failure = error
                 last_error = self._handle_responses_ws_error(
@@ -2365,6 +2498,9 @@ class ResponsesLLM(
                 await self._release_responses_ws_attempt(attempt_state)
 
             if attempt_state.retry_after_release:
+                if self._responses_replacement_pending():
+                    assert last_error is not None
+                    raise last_error
                 self._record_provider_retry(failure)
                 reconnected = True
                 self._log_responses_ws_retry(

@@ -476,6 +476,11 @@ async def test_generated_image_receipt_contains_preview_not_saved_bytes(
     for document, rows, _, actions in _captured_receipts(output):
         (action,) = actions
         assert encoded not in document
+        if rows[0]["meta"]["document_type"] == "trajectories":
+            assert action["canonical"]["type"] == "generate_media"
+            generation = action["canonical"]["generate_media"]
+            assert generation["modality"] == "image" and generation["prompt"] == "Blue"
+            assert generation["model"]["name"] == "gpt-image-2.6-flare"
         generated = _generation_record(rows, action)
         assert generated["source"] == _source("image/png", original)
         assert generated["retention"] == "digest_only"

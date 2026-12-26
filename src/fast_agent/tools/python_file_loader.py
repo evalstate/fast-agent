@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fast_agent.core.exceptions import AgentConfigError
+from fast_agent.core.exit_status import block_fast_exit
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -79,6 +80,7 @@ def load_callable_from_file_spec(
             f"Resolved path: {module_path}",
         )
 
+    block_fast_exit("python.callable")
     module = importlib.util.module_from_spec(spec_obj)
     if register_module:
         # Decorators and postponed annotations resolve types through sys.modules.

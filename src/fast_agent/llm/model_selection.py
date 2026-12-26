@@ -247,14 +247,6 @@ class ModelSelectionCatalog:
         ),
         Provider.HUGGINGFACE: (
             _builtin_entry(
-                "GLM 5.4 (primeintellect)",
-                display_label="GLM 5.4 (primeintellect)",
-            ),
-            _builtin_entry(
-                "GLM 5.4 (modal)",
-                display_label="GLM 5.4 (modal)",
-            ),
-            _builtin_entry(
                 "deepseek-hf",
                 display_label="DeepSeek V4.1 Flash (fireworks-ai)",
                 description="1214 checkpoint",
@@ -263,6 +255,14 @@ class ModelSelectionCatalog:
                 "deepseek-hf-coreweave",
                 display_label="DeepSeek V4.1 Flash (coreweave)",
                 description="1214 checkpoint",
+            ),
+            _builtin_entry(
+                "GLM 5.4 (primeintellect)",
+                display_label="GLM 5.4 (primeintellect)",
+            ),
+            _builtin_entry(
+                "GLM 5.4 (modal)",
+                display_label="GLM 5.4 (modal)",
             ),
             _builtin_entry(
                 "ergo",
@@ -274,8 +274,8 @@ class ModelSelectionCatalog:
                 display_label="Hy4 (deepinfra)",
             ),
             _builtin_entry(
-                "hy4-flash",
-                display_label="Hy4 Flash (deepinfra)",
+                "hy4.1-flash",
+                display_label="Hy4.1 Flash (deepinfra)",
                 fast=True,
             ),
             _builtin_entry(

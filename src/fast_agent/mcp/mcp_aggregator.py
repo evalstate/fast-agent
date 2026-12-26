@@ -37,12 +37,15 @@ from mcp_types import (
 from opentelemetry import trace
 from pydantic import BaseModel, ConfigDict
 
+from fast_agent import trace as agent_trace
 from fast_agent.config import MCPServerSettings
 from fast_agent.context_dependent import ContextDependent
 from fast_agent.core.exceptions import ServerSessionTerminatedError
+from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.logging.progress_payloads import build_progress_payload
 from fast_agent.core.model_resolution import get_context_cli_model_override, resolve_model_spec
+from fast_agent.core.shutdown import suppress_shutdown_error
 from fast_agent.event_progress import ProgressAction
 from fast_agent.mcp import (
     aggregator_app_integrations,
@@ -827,6 +830,7 @@ class MCPAggregator(ContextDependent):
                     await self._persistent_connection_manager.__aexit__(None, None, None)
                 self.initialized = False
             except Exception as e:
+                block_fast_exit("mcp.manager_cleanup.failed")
                 logger.error(f"Error during connection manager cleanup: {e}")
             finally:
                 await self._release_owned_runtime_definitions(disconnect=False)
@@ -914,7 +918,7 @@ class MCPAggregator(ContextDependent):
 
     async def load_servers(self, *, force_connect: bool = False) -> None:
         """
-        Discover tools from each server in parallel and build an index of namespaced tool names.
+        Overlap local handshakes, then discover and index tools in configured order.
         Also populate the prompt cache.
 
         Set force_connect=True to override load_on_start guards (e.g., when a user issues /connect).
@@ -953,7 +957,10 @@ class MCPAggregator(ContextDependent):
 
     def _start_local_connections(self) -> None:
         """Overlap stdio handshakes, never registry commits or interactive OAuth."""
-        if not self._owns_connection_manager or not startup_screen_pending():
+        if not self._owns_connection_manager:
+            return
+        settings = self._require_context().config
+        if not (startup_screen_pending() or (settings and settings._parallel_stdio_startup)):
             return
         local = {}
         for name in self._configured_server_names:
@@ -981,7 +988,7 @@ class MCPAggregator(ContextDependent):
         await asyncio.gather(*pending.values(), return_exceptions=True)
         manager = self._require_connection_manager()
         for name in pending:
-            with suppress(Exception):
+            with suppress_shutdown_error("mcp.startup_disconnect"):
                 await manager.disconnect_server(name)
 
     async def _load_configured_servers(self, *, force_connect: bool) -> None:
@@ -1019,7 +1026,7 @@ class MCPAggregator(ContextDependent):
             if self._startup_connections:
                 await self._discard_startup_connections()
             for result in reversed(attached_results):
-                with suppress(Exception):
+                with suppress_shutdown_error("mcp.startup_detach"):
                     await self.detach_server(result.server_name)
             registry = self._require_server_registry()
             for server_name in servers_to_load:
@@ -2000,7 +2007,7 @@ class MCPAggregator(ContextDependent):
             owner=self._attachment_owner,
         )
         if self._persistent_connection_manager is not None:
-            with suppress(Exception):
+            with suppress_shutdown_error("mcp.rollback_disconnect"):
                 await self._persistent_connection_manager.disconnect_server(server_name)
         if clear_existing:
             await self._stop_server_background_work(server_name)
@@ -3456,6 +3463,9 @@ class MCPAggregator(ContextDependent):
             try:
                 try:
                     with use_mcp_task_progress_callback(task_progress_callback):
+                        agent_trace.canonical(
+                            "mcp_tool", server_name=display_server_name, tool_name=local_tool_name
+                        )
                         result = await self._execute_on_server(
                             server_name=server_name,
                             operation_type="tools/call",

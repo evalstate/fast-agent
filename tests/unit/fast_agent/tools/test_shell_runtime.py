@@ -1804,6 +1804,47 @@ async def test_runtime_close_during_foreground_auto_await_records_termination() 
 
 
 @pytest.mark.asyncio
+async def test_runtime_close_releases_resource_observers_without_disrupting_sibling(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import shutil
+    import threading
+
+    # Identify only workers that actually sample this test's directory.
+    workers: set[threading.Thread] = set()
+    disk_usage = shutil.disk_usage
+
+    def record_disk_usage(path: str):
+        if path == str(tmp_path):
+            workers.add(threading.current_thread())
+        return disk_usage(path)
+
+    monkeypatch.setattr(shutil, "disk_usage", record_disk_usage)
+    first = _runtime(shell_environment=_LocalManagedShellEnvironment(), working_directory=tmp_path)
+    sibling = _runtime(
+        shell_environment=_LocalManagedShellEnvironment(), working_directory=tmp_path
+    )
+    with suppress_interactive_display("monitor_only"):
+        try:
+            try:
+                await first.execute({"command": "build", "background": True})
+                assert workers
+                await sibling.execute({"command": "install", "background": True})
+            finally:
+                await first.close()
+
+            result = await sibling.poll_process({"process_id": "process-1"})
+            metadata = (result.meta or {})[FAST_AGENT_SHELL_PROCESS_METADATA]
+            assert "disk_free_bytes" in metadata["resource_snapshot"]
+        finally:
+            await sibling.close()
+
+    for worker in workers:
+        await asyncio.to_thread(worker.join, timeout=1)
+        assert not worker.is_alive(), f"Idle resource observer survived close: {worker}"
+
+
+@pytest.mark.asyncio
 async def test_poll_resource_warning_is_anchored_to_same_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

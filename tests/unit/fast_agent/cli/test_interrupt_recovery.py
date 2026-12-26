@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -223,9 +224,14 @@ async def test_double_ctrl_c_exits_with_prompt_exit_error(
     assert "Second Ctrl+C received; exiting fast-agent." in err
 
 
-def test_run_request_tags_ctrl_c_cancel_with_sentinel(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("one_shot", [False, True])
+def test_run_request_ctrl_c_only_marks_repl_cancellation_recoverable(
+    monkeypatch: pytest.MonkeyPatch, one_shot: bool
+) -> None:
     seen_cancel_args: list[tuple[Any, ...]] = []
     request = _make_interactive_request()
+    if one_shot:
+        request = replace(request, message="hello", execution_mode=None)
 
     async def fake_run_agent_request(_req: AgentRunRequest) -> None:
         try:
@@ -268,6 +274,10 @@ def test_run_request_tags_ctrl_c_cancel_with_sentinel(monkeypatch: pytest.Monkey
         interrupt_once,
     )
 
-    run_request(request)
-
-    assert seen_cancel_args == [(CTRL_C_CANCEL_MESSAGE,)]
+    if one_shot:
+        with pytest.raises(KeyboardInterrupt):
+            run_request(request)
+        assert seen_cancel_args == [()]
+    else:
+        run_request(request)
+        assert seen_cancel_args == [(CTRL_C_CANCEL_MESSAGE,)]

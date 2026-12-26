@@ -134,6 +134,9 @@ class ModelParameters(BaseModel):
     long_context_window: int | None = None
     """Optional extended context window when explicitly requested by query params."""
 
+    openresponses_plain_reasoning: bool = False
+    """OpenResponses accepts explicit effort and plain reasoning items, not encrypted replay."""
+
     response_transports: tuple[Literal["sse", "websocket"], ...] | None = None
     """Supported transports for Responses APIs, if the model exposes alternatives."""
 
@@ -207,6 +210,22 @@ class ModelParameters(BaseModel):
 
     fast: bool = False
     """Whether this model is recommended for fast/simple tasks."""
+
+    def model_url_plain_reasoning(self) -> bool:
+        """Resolve replay before a --model-url overlay replaces the profile provider."""
+        if "openresponses_plain_reasoning" in self.model_fields_set:
+            return self.openresponses_plain_reasoning
+        # Hosted profiles can require opaque state. The reasoning output style
+        # alone isn't enough: DeepSeek also uses "openai" but replays text.
+        return self.default_provider not in {
+            Provider.OPENAI,
+            Provider.RESPONSES,
+            Provider.CODEX_RESPONSES,
+            Provider.ANTHROPIC,
+            Provider.GOOGLE,
+            Provider.XAI,
+            Provider.META_AI,
+        }
 
 
 def _effort_spec(
@@ -1171,6 +1190,7 @@ class ModelDatabase:
         tokenizes=[*OPENAI_VISION, "video/mp4", "video/webm"],
         json_mode=None,
         reasoning="reasoning_content",
+        openresponses_plain_reasoning=True,
         reasoning_effort_spec=_effort_spec(["low", "medium", "high", "xhigh"], default="xhigh"),
         default_provider=Provider.HUGGINGFACE,
         default_temperature=1.0,
@@ -1197,6 +1217,20 @@ class ModelDatabase:
         # Both HF upstreams require reasoning on every assistant turn.
         reasoning="reasoning_content",
         reasoning_effort_spec=BEAM_1_REASONING_EFFORT_SPEC,
+        default_provider=Provider.HUGGINGFACE,
+    )
+
+    NEMOCHONK_NANO = ModelParameters(
+        context_window=1_048_576,
+        max_output_tokens=262_144,
+        tokenizes=OPENAI_VISION,
+        json_mode="schema",
+        reasoning="reasoning_content",
+        openresponses_plain_reasoning=True,
+        # Leave the default to the deployment: HF Mistral advertises high, vLLM uses low.
+        reasoning_effort_spec=ReasoningEffortSpec(
+            kind="effort", allowed_efforts=["low", "high", "max"]
+        ),
         default_provider=Provider.HUGGINGFACE,
     )
 
@@ -1365,6 +1399,7 @@ class ModelDatabase:
     )
 
     HY4_FLASH_HF = _model_variant(HY4_HF, fast=True)
+    HY41_FLASH_HF = _model_variant(HY4_FLASH_HF, max_output_tokens=131_072)
 
     AMAZON_ERGO_HF = ModelParameters(
         context_window=1_048_576,
@@ -1688,6 +1723,7 @@ class ModelDatabase:
         "hy4-flash-dev": HY4_FLASH_DEV,
         "tencent/hy4": HY4_HF,
         "tencent/hy4-flash": HY4_FLASH_HF,
+        "tencent/hy4.1-flash": HY41_FLASH_HF,
         # Amazon FMR models
         "amazon-fmr/ergo": AMAZON_ERGO_HF,
         # Google Gemini Models (vanilla aliases and versioned)
@@ -1730,6 +1766,7 @@ class ModelDatabase:
         "meta-models/muse-glimmer-1.5-30b": MUSE_GLIMMER_15,
         "meta-models/muse-glimmer-1.5-30b-nvfp4": MUSE_GLIMMER_15,
         "reflection/beam-1.0-501b-a23b": BEAM_1_HF,
+        "mistralai/nemochonk-nano-95b-a7b-preview": NEMOCHONK_NANO,
         "thinkingmachines/inkling-2-small": INKLING_2_SMALL_HF,
         "thinkingmachines/inkling-2-mini": INKLING_2_SMALL_HF,
         "kimi-k3": KIMI_K3,
@@ -1886,6 +1923,9 @@ class ModelDatabase:
         ),
         (Provider.HUGGINGFACE, "qwen/qwen4-35b-a3b"): "Qwen/Qwen4-35B-A3B",
         (Provider.HUGGINGFACE, "qwen/qwen4-35b-a3b-fp8"): "Qwen/Qwen4-35B-A3B-FP8",
+        (Provider.HUGGINGFACE, "mistralai/nemochonk-nano-95b-a7b-preview"): (
+            "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+        ),
         (Provider.HUGGINGFACE, "thinkingmachines/inkling-2-mini"): (
             "thinkingmachines/Inkling-2-Mini"
         ),
@@ -1894,6 +1934,7 @@ class ModelDatabase:
         ),
         (Provider.HUGGINGFACE, "tencent/hy4"): "tencent/Hy4",
         (Provider.HUGGINGFACE, "tencent/hy4-flash"): "tencent/Hy4-flash",
+        (Provider.HUGGINGFACE, "tencent/hy4.1-flash"): "tencent/Hy4.1-flash",
         (Provider.HUGGINGFACE, "amazon-fmr/ergo"): "Amazon-FMR/Ergo",
     }
 
