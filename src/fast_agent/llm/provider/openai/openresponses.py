@@ -251,6 +251,11 @@ class OpenResponsesLLM(OpenResponsesStreamingMixin, ResponsesLLM):
     @asynccontextmanager
     async def _open_responses_sse_request(self, client: AsyncOpenAI, request: _ResponsesSseRequest):
         resolved = self._prompt_image_limits.for_request(self, request.arguments, key="input")
+        if self._responses_replacement_pending():
+            # Reuse the exact accepted fit, including a request-local 400 correction.
+            async with super()._open_responses_sse_request(client, request) as stream:
+                yield stream
+            return
         if resolved is None:
             # Do not attribute an earlier file rewrite to a replacement payload.
             async with super()._open_responses_sse_request(
@@ -288,6 +293,12 @@ class OpenResponsesLLM(OpenResponsesStreamingMixin, ResponsesLLM):
                 stream = await stack.enter_async_context(
                     super()._open_responses_sse_request(client, retry)
                 )
+                attempt = retry
+            # Remember this fit locally before yielding, but only teach the shared
+            # image policy after a complete stream, as before.
+            request.arguments = attempt.arguments
+            request.image_report = attempt.image_report
+            request.image_trigger = attempt.image_trigger
             yield stream
         if learned is not None:
             self._prompt_image_limits.remember(self, model, learned)

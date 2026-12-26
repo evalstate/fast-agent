@@ -551,6 +551,7 @@ class ManagedWebSocketConnection:
     last_used_monotonic: float = 0.0
     reuse_key: str | None = field(default=None, repr=False)
     session_state: WebSocketSessionState = field(default_factory=WebSocketSessionState)
+    close_failed: bool = False
 
 
 async def connect_websocket(
@@ -639,6 +640,7 @@ async def close_websocket_connection(connection: ManagedWebSocketConnection) -> 
             try:
                 await connection.websocket.close()
             except Exception:
+                connection.close_failed = True
                 block_fast_exit("websocket.close.failed")
                 websocket_outcome = "failed"
         if not connection.session.closed:

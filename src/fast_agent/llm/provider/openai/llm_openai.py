@@ -369,7 +369,7 @@ class OpenAILLM(
     config_section: str | None = None
     provider_profile: ClassVar[OpenAIProviderProfile | None] = None
 
-    _supports_chat_guard: ClassVar[bool] = True
+    _supports_repetition_guard: ClassVar[bool] = True
 
     # Chat Completions can retain the cached tool prefix with tool_choice="none".
     supports_compaction_tool_schemas: ClassVar[bool] = True
@@ -1649,39 +1649,20 @@ class OpenAILLM(
 
         args = request.arguments
         extra = args.get("extra_body") or {}
-        # Keep only bounded classifications. Never emit raw provider fields.
-        if guard.stream_veto:
-            guard.length_recovery_skip = guard.stream_veto
-        elif guard.exhaustion_recovery:
-            guard.length_recovery_skip = "recovery_exhausted"
-        elif not guard.max_replacements:
-            guard.length_recovery_skip = "no_budget"
-        elif usage.attempt != 1:
-            guard.length_recovery_skip = "prior_attempt"
-        elif guard.structured or any(
-            body.get("response_format") is not None for body in (args, extra)
-        ):
-            guard.length_recovery_skip = "structured"
-        elif not usage.pending or usage.pending.prompt.total is None or usage.partial:
-            guard.length_recovery_skip = "incomplete_receipt"
+        skip = None
+        if any(body.get("response_format") is not None for body in (args, extra)):
+            skip = "structured"
         elif not args.get("tools") or args.get("tool_choice") == "none":
-            guard.length_recovery_skip = "no_tools"
+            skip = "no_tools"
         elif any(key in extra for key in ("model", "tools", "tool_choice")):
-            guard.length_recovery_skip = "request_override"
+            skip = "request_override"
         elif any(
             body.get(field) is not None
             for body in (args, extra)
             for field in ("max_tokens", "max_completion_tokens")
         ):
-            guard.length_recovery_skip = "explicit_limit"
-        else:
-            # Use the reported breakdown, never the model name or an inferred cap.
-            # Allow a small framing margin, not an unaccounted partial answer.
-            tokens = usage.pending.completion
-            if tokens.total is None or tokens.reasoning is None:
-                guard.length_recovery_skip = "missing_token_counts"
-            elif tokens.total < 65_536 or not 0 <= tokens.total - tokens.reasoning <= 16:
-                guard.length_recovery_skip = "token_threshold"
+            skip = "explicit_limit"
+        guard.length_recovery_skip = guard.length_exclusion(usage, request_skip=skip)
         if guard.length_recovery_skip:
             return False
         # Validate the existing replay restrictions before discarding anything.
@@ -1691,25 +1672,7 @@ class OpenAILLM(
         except RepetitionError:
             guard.length_recovery_skip = "unsafe_replay"
             return False
-        # Classify even in observation-only mode: this reason identifies calls
-        # that passed every check but would require an opt-in to spend more tokens.
-        if not guard.recover_reasoning_exhaustion:
-            guard.length_recovery_skip = "recovery_disabled"
-            return False
-        guard.exhaustion_recovery = True
-        rejected_id = usage.response_id
-        guard.empty_retry_used = True
-        # This was a completed inference. Keep normal attribution (including
-        # reasoning effort) but do not advance context or retain raw usage.
-        assert usage.pending is not None
-        self._finalize_turn_usage(
-            usage.pending.model_copy(update={"discarded": True, "raw_usage": None})
-        )
-        self._record_inference(usage, Prompt.assistant(stop_reason=LlmStopReason.MAX_TOKENS))
-        self._notify_stream_listeners(StreamChunk(event="rollback"))
-        guard.last_rejected_id = rejected_id
-        guard.generation += 1
-        return True
+        return self._discard_reasoning_exhaustion(usage)
 
     def _uses_prompt_image_limits(self) -> bool:
         return False
@@ -1757,7 +1720,7 @@ class OpenAILLM(
             if request.learned_image_limit is not None:
                 _save_stream_request(capture_filename, arguments)
             if usage:
-                usage.chat_dispatched()
+                usage.guard_dispatched()
             return await await_stream_start(
                 client.chat.completions.create(**arguments, timeout=_openai_streaming_timeout()),
                 timeout_seconds=timeout,

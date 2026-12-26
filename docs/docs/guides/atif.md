@@ -438,7 +438,9 @@ jq 'select(.type == "step") | .step |
 - `period` is the length of the repeating pattern, `window` the minimum
   exact span required for that period and `stride` the spacing between
   checks. `offset` is the exclusive end of the match within one continuous
-  reasoning run for `choice`.
+  reasoning run for `choice`. On Responses this is the output index
+  (or zero if only the item ID is present). Only raw reasoning text deltas,
+  not summaries or encrypted items, can establish a Responses loop.
   `received` includes the rest of the triggering frame. All lengths are
   Unicode code points, not tokens.
 - `output_complete: true` means the full response was received before it
@@ -450,8 +452,9 @@ jq 'select(.type == "step") | .step |
 
 ### Diagnose an output limit
 
-A provider's `length` finish is `step.stop_reason: max_tokens` (fast-agent
-`maxTokens`). It is not evidence of a reasoning loop, a context-window
+A Chat Completions `length` finish and a Responses `incomplete` result with
+reason `max_output_tokens` both map to `step.stop_reason: max_tokens`
+(fast-agent `maxTokens`). This is not evidence of a reasoning loop, a context-window
 overflow, or the agent's turn limit. Check `step.metrics.output_tokens`
 and `reasoning_tokens` alongside the content and actions: a partial answer
 is different from spending the whole budget reasoning. A terminal
@@ -470,13 +473,18 @@ its exact-pattern test.
 | `cause: reasoning_exhaustion` | A replacement was dispatched. Same `request_id`, new `metrics.response_id`; `last_rejected_id` points to the first response. `hint_kind: reasoning_exhaustion`, `hint_index: 1` identifies the temporary user-role note, not a new user turn. |
 | `max_tokens`, `discarded: false`, `length_recovery_skip` | No recovery for this step. `recovery_disabled` appears only when the step was otherwise eligible but the option is off. Other reasons name the first exclusion, whether or not the option is on: for example `explicit_limit` preserves a requested cap, `visible_content` preserves partial text, `no_tools` means the request offered no tools, `incomplete_receipt` means no complete usage receipt, `token_threshold` means the reported counts didn't qualify, and `recovery_exhausted` means the one replacement also hit the limit with reasoning alone. |
 
-`length_trailer: repeated_length` means the provider repeated `length`
+For Responses, a complete usage receipt can identify reasoning exhaustion
+even when reasoning text is hidden. `unsafe_replay` can indicate a stateful
+continuation, a hosted tool or evidence of a tool action. The guard does
+not replay such requests.
+
+On Chat Completions, `length_trailer: repeated_length` means the provider repeated `length`
 on an empty choice after the first stop. `empty_delta` means an empty
 choice followed without another finish marker. Neither is a new inference;
 a usage-only frame with no choices needs no such marker.
 
-The skip reason is the first applicable exclusion on a guarded streamed Chat
-Completions request, not provider text. Missing guard metadata (guard
+The skip reason is the first applicable exclusion on a guarded streamed
+request, not provider text. Missing guard metadata (guard
 disabled, non-streamed, or another API) or an older trace with no skip
 reason cannot establish why a retry was skipped. Check the replacement's own stop and error fields: a dispatch
 does **not** imply success. Each observed attempt contributes its own

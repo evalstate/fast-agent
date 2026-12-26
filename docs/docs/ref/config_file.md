@@ -1289,11 +1289,17 @@ llm_retries: 2
 
 ### Runaway reasoning
 
-Exact repetition detection is on by default for every model and provider
-using fast-agent's shared Chat Completions implementation. It checks exposed
-reasoning even when reasoning display is off, including when a stream falls
-back to a non-streaming response. It does not request hidden reasoning or
-apply to the Responses API.
+Exact repetition detection is on by default for all models using fast-agent's
+Chat Completions or Responses adapters, including Codex, xAI and OpenResponses.
+It checks exposed reasoning even when reasoning display is off. It never
+requests hidden reasoning.
+
+- Chat Completions checks reasoning deltas and non-streaming fallbacks.
+- Responses checks `response.reasoning_text.delta` events within a single
+  output item and content part, over SSE or WebSocket. It does **not** scan
+  summaries, encrypted reasoning or final snapshots for loops. A provider
+  exposing only summaries can still qualify for [reasoning exhaustion
+  recovery](#reasoning-exhaustion-recovery).
 
 ```yaml
 repetition_guard:
@@ -1319,6 +1325,12 @@ charges, independently of `llm_retries`. The fourth match ends the call with
 `repetition_exhausted`. If replay is unsafe (for example, an ACP client may
 already have received output), the call stops with `repetition_unsafe_replay`
 instead. Closing a local stream does not prove the provider stopped billing.
+
+On Responses, the guard won't replay requests that use hosted tools, stored
+responses, background execution, a server-side conversation or a continuation
+(`previous_response_id` or Codex turn state). Once the stream shows a tool
+call or refusal, the guard leaves it alone. WebSocket replacements use a fresh
+connection so temporary recovery notes never become a continuation prefix.
 
 `max_replacements` accepts 0–3. Set it to `0` to detect and stop without
 retrying. Set `enabled: false` or `REPETITION_GUARD__ENABLED=false` to
@@ -1351,14 +1363,15 @@ Or set the environment variable:
 export REPETITION_GUARD__RECOVER_REASONING_EXHAUSTION=false
 ```
 
-The same Chat Completions adapters support this recovery, but only for
-streamed responses. All of these conditions must hold:
+This applies to streamed Chat Completions and Responses. All of these
+conditions must hold:
 
 - the repetition guard is enabled with `max_replacements` of at least 1;
-- the first attempt offers tools, sets no explicit `max_tokens` or
-  `max_completion_tokens`, and asks for no structured output;
-- the stream ends with `length` after reasoning only, with no visible content
-  or tool calls;
+- the first attempt offers local tools, sets no explicit `max_tokens`,
+  `max_completion_tokens` or `max_output_tokens`, and asks for no structured output;
+- Chat Completions ends with `length` after exposed reasoning, or Responses
+  ends with `status: incomplete` and `incomplete_details.reason: max_output_tokens`;
+- there is no visible answer or tool call;
 - the provider reports complete usage with at least 65,536 completion tokens
   (including reasoning) and at most 16 tokens outside reasoning;
 - the request can be replayed safely.

@@ -781,7 +781,7 @@ class RequestUsage:
         self.pending = None
         self.partial = False
         if self.guard:
-            # Chat knows the actual send boundary, after normalization/image fitting.
+            # The transport knows the actual send boundary after normalization and fitting.
             self.guard.cause = cause
             self.guard.dispatched = False
             self.guard.visible_match = None
@@ -796,7 +796,7 @@ class RequestUsage:
         if self.attempt_started_at is not None:
             self.attempt_clock = RequestTimingCapture(start_time=time.perf_counter())
 
-    def chat_dispatched(self) -> None:
+    def guard_dispatched(self) -> None:
         if not self.guard or self.response_id is None:
             return
         self.guard.dispatched = True

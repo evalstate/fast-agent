@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Generator
 
+    from fast_agent.llm.usage_tracking import RequestUsage
+
 _REPLAY_ALLOWED = ContextVar("repetition_replay_allowed", default=True)
 _HINTS = (
     (
@@ -71,6 +73,37 @@ class RepetitionGuard:
     length_trailer: str | None = None
     recover_reasoning_exhaustion: bool = True  # Configured policy for this request.
     exhaustion_recovery: bool = False  # The one replacement has been selected.
+
+    prevent_transport_retry: bool = False
+    # Responses classifies the actual request after transport planning.
+    unsafe_replay: bool = False
+    length_request_skip: str | None = None
+
+    def length_exclusion(
+        self, usage: RequestUsage, *, request_skip: str | None = None
+    ) -> str | None:
+        """Require an uninterrupted first attempt with a complete, metered receipt."""
+        if self.stream_veto:
+            return self.stream_veto
+        if self.exhaustion_recovery:
+            return "recovery_exhausted"
+        if not self.max_replacements:
+            return "no_budget"
+        if usage.attempt != 1:
+            return "prior_attempt"
+        if self.structured:
+            return "structured"
+        if request_skip:
+            return request_skip
+        if not usage.pending or usage.pending.prompt.total is None or usage.partial:
+            return "incomplete_receipt"
+        tokens = usage.pending.completion
+        if tokens.total is None or tokens.reasoning is None:
+            return "missing_token_counts"
+        # Allow a small framing margin, not an unaccounted partial answer.
+        if tokens.total < 65_536 or not 0 <= tokens.total - tokens.reasoning <= 16:
+            return "token_threshold"
+        return None
 
     @property
     def hint_index(self) -> int:
