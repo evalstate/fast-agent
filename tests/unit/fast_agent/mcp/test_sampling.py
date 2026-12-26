@@ -86,3 +86,38 @@ async def test_sample_reports_why_generation_stopped(
 
     assert isinstance(result, CreateMessageResult)
     assert result.stop_reason == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response_text", "expected"),
+    [
+        pytest.param((), "", id="no-text"),
+        pytest.param(("Part one. ", "Part two."), "Part one. Part two.", id="several-blocks"),
+    ],
+)
+async def test_sample_returns_all_of_the_model_text(
+    monkeypatch: pytest.MonkeyPatch, response_text: tuple[str, ...], expected: str
+) -> None:
+    class _TextLLM:
+        async def generate(self, *_args: object, **_kwargs: object):
+            return Prompt.assistant(*response_text, stop_reason=LlmStopReason.MAX_TOKENS)
+
+    monkeypatch.setattr(sampling, "create_sampling_llm", lambda *_args: _TextLLM())
+    params = CreateMessageRequestParams(
+        max_tokens=5,
+        messages=[SamplingMessage(role="user", content=TextContent(type="text", text="Hello"))],
+    )
+
+    result = await sampling.sample(
+        params,
+        server_name="test",
+        server_config=MCPServerSettings(sampling=MCPSamplingSettings(model="passthrough")),
+        agent_model=None,
+        api_key=None,
+        app_context=None,
+    )
+
+    assert isinstance(result, CreateMessageResult)
+    assert isinstance(result.content, TextContent)
+    assert result.content.text == expected
