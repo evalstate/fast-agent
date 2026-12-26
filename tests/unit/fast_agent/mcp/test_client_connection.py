@@ -1232,3 +1232,79 @@ async def test_wait_for_transport_closed_returns_when_server_output_ends() -> No
 
         with pytest.raises(MCPError, match="Connection closed"):
             await connection.list_tools()
+
+
+@pytest.mark.asyncio
+async def test_events_requests_mirror_x_mcp_header_arguments_as_mcp_param_headers() -> None:
+    """SEP-3415: events/poll and events/stream carry Mcp-Param-{Name} for annotated arguments."""
+    simulator = StatefulStreamableHTTPSimulator()
+    seen: dict[str, httpx2.Headers] = {}
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method != "POST":
+            return await simulator(request)
+        payload = json.loads(request.content)
+        method = payload["method"]
+        if method in {"initialize", "notifications/initialized", "server/discover"}:
+            return await simulator(request)
+        seen[method] = request.headers
+        if method == "events/list":
+            result: dict[str, object] = {
+                "resultType": "complete",
+                "events": [
+                    {
+                        "name": "incident.created",
+                        "delivery": ["poll", "push"],
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "region": {"type": "string", "x-mcp-header": "Region"},
+                                "severity": {"type": "string"},
+                            },
+                        },
+                    }
+                ],
+            }
+        elif method == "events/poll":
+            result = {
+                "resultType": "complete",
+                "events": [],
+                "cursor": "c1",
+                "hasMore": False,
+                "nextPollMs": 30_000,
+            }
+        else:
+            assert method == "events/stream"
+            request_id = payload["id"]
+            meta = {"_meta": {SUBSCRIPTION_ID_META_KEY: request_id}}
+            frames = [
+                {"jsonrpc": "2.0", "method": "notifications/events/active", "params": meta},
+                {"jsonrpc": "2.0", "id": request_id, "result": {"resultType": "complete"}},
+            ]
+            return httpx2.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                text="".join(f"event: message\ndata: {json.dumps(f)}\n\n" for f in frames),
+            )
+        return httpx2.Response(
+            200,
+            headers={"content-type": "application/json"},
+            json={"jsonrpc": "2.0", "id": payload["id"], "result": result},
+        )
+
+    callbacks = MCPClientCallbackRuntime(server_name="test-server", server_config=None)
+    arguments = {"region": "us-west1", "severity": "high"}
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as http_client:
+        transport = streamable_http_client("https://example.test/mcp", http_client=http_client)
+        async with MCPClientConnection(transport, callbacks, protocol_mode="modern") as connection:
+            await connection.list_events()
+            await connection.poll_events("incident.created", arguments)
+            with anyio.fail_after(3):
+                stream = await connection.open_event_stream("incident.created", arguments)
+                [frame async for frame in stream]
+
+    for method in ("events/poll", "events/stream"):
+        headers = seen[method]
+        assert headers.get("mcp-name") == "incident.created", method
+        assert headers.get("mcp-param-region") == "us-west1", method
+        assert headers.get("mcp-param-severity") is None, method
