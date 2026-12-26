@@ -298,13 +298,17 @@ When upgrading any dependency listed below:
 
 ## `mcp`
 
-See the [2.4.0 review](mcp-sdk-2.4-review.md) for the SDK changes adopted,
-the remaining differences in behavior and the import measurements.
+Upgrade `mcp[skills]` and `mcp-types` together.
 
 - **Provisional Skills helpers (`src/fast_agent/mcp/skills_extension.py`, `src/fast_agent/skills/mcp_registry.py`, `src/fast_agent/skills/mcp_runtime.py`)**
   - SDK 2.4 supplies the request parameters, `Skill` validation and `verify_file`.
     Keep local single-page result models: the SDK coerces resource sizes, omits
     `result_type` and its high-level client merges pages before host checks.
+    `SkillsClient.list_skills` keeps the first entry for duplicate URIs;
+    fast-agent rejects ambiguous entries and keeps completed pages if a later
+    fetch fails. `SkillsClient.read_file` accepts one match among other items;
+    fast-agent requires exactly one item, pins active revisions and refreshes
+    on manifest drift.
   - Check on upgrade: remove local models when strict sizes, complete results,
     cursor access and omitted vs. zero TTL survive decoding. Preserve catalog
     budgets, ambiguous-URI rejection and per-entry filtering. Recheck YAML 1.2
