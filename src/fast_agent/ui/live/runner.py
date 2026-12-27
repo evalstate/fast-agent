@@ -1197,7 +1197,7 @@ async def _run_stream_mode(
 
     return HostHandoff(
         reason=exit_reason,
-        draft=stream_session.buffer,
+        draft=stream_session.expanded_buffer,
         multiline=stream_session.multiline_mode,
         history=stream_session.history,
         agent=controller.current_agent,

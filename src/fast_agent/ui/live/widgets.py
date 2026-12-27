@@ -8,6 +8,7 @@ import logging
 import re
 from collections import OrderedDict
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
@@ -17,6 +18,7 @@ from textual.css.query import NoMatches
 from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import Static, TextArea
+from textual.widgets.text_area import Edit
 
 from fast_agent.integrations.hc_children import (
     hc_message_heading,
@@ -31,6 +33,7 @@ from fast_agent.ui.live.command_io import (
     resolve_missing_draft_file_refs,
     scan_draft_tokens,
 )
+from fast_agent.ui.live.draft_tokens import DraftFileAliases
 from fast_agent.ui.live.host_services import text_cache_key as _text_cache_key
 from fast_agent.ui.live.inspector_view import (
     inference_turns,
@@ -132,8 +135,10 @@ if TYPE_CHECKING:
     from textual.app import ComposeResult
     from textual.geometry import Size
     from textual.timer import Timer
+    from textual.widgets.text_area import Document, EditResult
 
     from fast_agent.config import TerminalImageSettings
+    from fast_agent.ui.live.draft_tokens import DraftAliasSnapshot
     from fast_agent.ui.terminal_images.renderer import ImageArtifact
 
 logger = logging.getLogger(__name__)
@@ -4473,6 +4478,28 @@ class QueuedInputBar(ChromeStatic):
         )
 
 
+@dataclass
+class _ComposerEdit(Edit):
+    """Let Textual batch, discard and replay bindings with the exact same edits as text."""
+
+    aliases: DraftFileAliases
+    before: DraftAliasSnapshot
+    after_edit: DraftAliasSnapshot
+
+    def do(self, text_area: TextArea, record_selection: bool = True) -> EditResult:
+        self.aliases.restore(self.after_edit)
+        return super().do(text_area, record_selection)
+
+    def undo(self, text_area: TextArea) -> EditResult:
+        self.aliases.restore(self.before)
+        return super().undo(text_area)
+
+
+# Textual splits with str.splitlines() but only preserves a trailing CR/LF.
+# Normalize the other breaks before computing tile and caret offsets.
+_COMPOSER_LINE_BREAK = re.compile(r"\r\n|[\r\v\f\x1c-\x1e\x85\u2028\u2029]")
+
+
 class _ComposerTextArea(TextArea):
     """Multi-line TextArea where Enter submits, Shift+Enter/Ctrl+J inserts newline, and <hc> paste is intercepted."""
 
@@ -4508,6 +4535,125 @@ class _ComposerTextArea(TextArea):
                 return anc
         return None
 
+    @property
+    def draft_document(self) -> Document:
+        # The plain-text document supports character offsets, unlike DocumentBase.
+        return cast("Document", self.document)
+
+    def load_text(
+        self,
+        text: str,
+        *,
+        snapshot: DraftAliasSnapshot | None = None,
+        undoable: bool = False,
+        cursor: int | None = None,
+    ) -> None:
+        comp = self._composer_parent()
+        if comp is None:
+            super().load_text(text)
+            return
+        aliases = comp._file_aliases
+        before = aliases.clone()
+        if snapshot is None:
+            if cursor is not None:
+                cursor -= text.count("\r\n", 0, cursor)
+            text = _COMPOSER_LINE_BREAK.sub("\n", text)
+            text, cursor = aliases.load(text, cursor=cursor)
+        else:
+            aliases.restore(snapshot)
+        after = aliases.clone()
+        if not undoable:
+            super().load_text(text)
+        elif self.text != text or before != after:
+            super().edit(
+                _ComposerEdit(text, (0, 0), self.document.end, False, aliases, before, after)
+            )
+        target = len(text) if cursor is None else max(0, min(cursor, len(text)))
+        self.move_cursor(self.draft_document.get_location_from_index(target))
+
+    def edit(self, edit: Edit, *, compact: bool | Literal["paste"] = False) -> EditResult:
+        """Track exact edits, including keyboard, selection, cut and paste operations."""
+        edit.text = _COMPOSER_LINE_BREAK.sub("\n", edit.text)
+        comp = self._composer_parent()
+        if comp is None or not (comp._file_aliases or compact):
+            return super().edit(edit)
+        aliases = comp._file_aliases
+        doc = self.draft_document
+        text = self.text
+        start = doc.get_index_from_location(edit.top)
+        end = doc.get_index_from_location(min(edit.bottom, doc.end))
+        atomic = aliases.atomic_edit_range(text, start, end)
+        if atomic:
+            start, end = atomic
+
+        before = aliases.clone()
+        display, caret = aliases.replace(text, start, end, edit.text, compact=compact)
+        tracked = _ComposerEdit(
+            display[start:caret],
+            doc.get_location_from_index(start),
+            doc.get_location_from_index(end),
+            edit.maintain_selection_offset,
+            aliases,
+            before,
+            aliases.clone(),
+        )
+        if atomic:
+            self.history.checkpoint()
+        result = super().edit(tracked)
+        if atomic:
+            self.history.checkpoint()
+        return result
+
+    def _clipboard_selection(self, *, cut: bool) -> str | None:
+        comp = self._composer_parent()
+        if comp is None or not comp._file_aliases:
+            return None
+        aliases = comp._file_aliases
+        text = self.text
+        doc = self.draft_document
+        if self.selection.is_empty:
+            if not cut:
+                return None
+            # Textual cuts the cursor line, including its terminator when present.
+            row, _ = self.cursor_location
+            start = doc.get_index_from_location((row, 0))
+            end = doc.get_index_from_location(min((row + 1, 0), doc.end))
+        else:
+            start, end = sorted(map(doc.get_index_from_location, self.selection))
+            if cut:
+                # Match the atomic deletion performed by edit(), even for a partial tile.
+                start, end = aliases.atomic_edit_range(text, start, end) or (start, end)
+        selected, _ = aliases.expand_range(text, start, end)
+        return selected
+
+    def action_copy(self) -> None:
+        selected = self._clipboard_selection(cut=False)
+        if selected is None:
+            super().action_copy()
+        else:
+            self.app.copy_to_clipboard(selected)
+
+    def action_cut(self) -> None:
+        if self.read_only:
+            return
+        selected = self._clipboard_selection(cut=True)
+        if selected is None:
+            super().action_cut()
+            return
+        if self.selection.is_empty:
+            self.action_delete_line()
+        else:
+            self.delete(*self.selection, maintain_selection_offset=False)
+        self.app.copy_to_clipboard(selected)
+
+    def action_paste(self) -> None:
+        if not self.read_only and not self.handle_pasted_text(self.app.clipboard):
+            super().action_paste()
+
+    def replace_draft(self, start: int, end: int, text: str, *, compact: bool = True) -> None:
+        location = self.draft_document.get_location_from_index
+        self.edit(Edit(text, location(start), location(end), False), compact=compact)
+
     def get_line(self, line_index: int) -> Text:
         line = super().get_line(line_index)
         plain = line.plain
@@ -4515,13 +4661,26 @@ class _ComposerTextArea(TextArea):
             return line
         comp = self._composer_parent()
         missing_refs = comp._missing_file_refs if comp is not None else None
+        file_aliases = comp._file_aliases if comp is not None else None
         cur_row, cur_col = self.cursor_location
         line_cursor = cur_col if cur_row == line_index else None
+        code_spans = None
+        line_offset = 0
+        if file_aliases or "^" in plain:
+            line_offset = self.draft_document.get_index_from_location((line_index, 0))
+            full_text = self.text
+            if "`" in full_text or "~" in full_text:
+                from fast_agent.ptc.mentions import markdown_code_spans
+
+                code_spans = markdown_code_spans(full_text)
         for tok in scan_draft_tokens(
             plain,
             is_first_line=(line_index == 0),
             cursor_offset=line_cursor,
             missing_refs=missing_refs,
+            file_aliases=file_aliases,
+            code_spans=code_spans,
+            line_offset=line_offset,
         ):
             line.stylize(resolve_style(draft_token_style_slot(tok.kind)), tok.start, tok.end)
         return line
@@ -4539,7 +4698,7 @@ class _ComposerTextArea(TextArea):
                 comp.accept_completion()
                 return
             if multiline:
-                self.insert("\n")
+                self.replace("\n", *self.selection, maintain_selection_offset=False)
                 return
             if comp is not None:
                 comp.submit()
@@ -4551,7 +4710,7 @@ class _ComposerTextArea(TextArea):
                 if comp is not None:
                     comp.submit()
             else:
-                self.insert("\n")
+                self.replace("\n", *self.selection, maintain_selection_offset=False)
             return
         if (event.character == "?" or event.key == "question_mark") and not self.text:
             toggle_help = getattr(self.app, "action_toggle_shortcuts", None)
@@ -4616,11 +4775,6 @@ class _ComposerTextArea(TextArea):
             event.stop()
             self.run_worker(self._paste_clipboard_image_async(), exclusive=False)
             return
-        if event.key == "ctrl+v" and not getattr(self.app, "clipboard", ""):
-            if comp is not None and comp.image_paste_enabled:
-                self.run_worker(
-                    self._paste_clipboard_image_async(quiet_if_empty=True), exclusive=False
-                )
         if event.key == "f10":
             event.prevent_default()
             event.stop()
@@ -4632,21 +4786,24 @@ class _ComposerTextArea(TextArea):
                     event.prevent_default()
                     event.stop()
                     return
-        if event.key == "ctrl+w":
+        if event.key == "ctrl+w" and self.selection.is_empty:
             cur = LiveComposer._cursor_offset(self)
-            new_buf, new_cur, consumed = CompletionAdapter.pop_path_segment_backward(self.text, cur)
+            if comp is not None and comp._file_aliases:
+                # Ctrl+W also consumes whitespace between the caret and the previous tile.
+                probe = len(self.text[:cur].rstrip())
+                span = comp._file_aliases.atomic_edit_range(self.text, probe - 1, probe)
+                if span is not None:
+                    event.prevent_default()
+                    event.stop()
+                    self.replace_draft(span[0], cur, "", compact=False)
+                    return
+            _, new_cur, consumed = CompletionAdapter.pop_path_segment_backward(self.text, cur)
             if consumed:
                 event.prevent_default()
                 event.stop()
-                old_text = self.text
                 if comp is not None:
                     comp.keep_sticky_path_menu()
-                self.replace(
-                    "",
-                    LiveComposer._offset_to_location(old_text, new_cur),
-                    LiveComposer._offset_to_location(old_text, cur),
-                )
-                self.move_cursor(LiveComposer._offset_to_location(self.text, new_cur))
+                self.replace_draft(new_cur, cur, "", compact=False)
                 if comp is not None:
                     comp._update_completion_hint(self.text)
                 return
@@ -4723,14 +4880,14 @@ class _ComposerTextArea(TextArea):
         return False
 
     def clear_attachments(self) -> bool:
-        try:
-            from fast_agent.ui.prompt.attachment_tokens import strip_local_attachment_tokens
-
-            cleaned = strip_local_attachment_tokens(self.text)
-        except Exception:
-            cleaned = re.sub(r"\s*\^(?:file|url):\S+", "", self.text)
+        comp = self._composer_parent()
+        if comp is None:
+            return False
+        cleaned = comp._file_aliases.strip_tokens(self.text)
         if cleaned != self.text:
+            self.history.checkpoint()
             self.replace(cleaned, (0, 0), self.document.end)
+            self.history.checkpoint()
             toast_fn = getattr(self.app, "set_toast", None)
             if callable(toast_fn):
                 toast_fn("attachments cleared")
@@ -4743,16 +4900,9 @@ class _ComposerTextArea(TextArea):
         comp = self._composer_parent()
         if comp is not None:
             comp.mark_paste_in_progress()
-        row, col = self.cursor_location
-        lines = self.text.split("\n")
-        before_char = (
-            lines[row][col - 1]
-            if (0 <= row < len(lines) and col > 0 and col <= len(lines[row]))
-            else ""
-        )
-        lead = " " if before_char and not before_char.isspace() else ""
-        snippet = f"{lead}{' '.join(tokens)} "
-        self.insert(snippet)
+        start = self.draft_document.get_index_from_location(min(self.selection))
+        lead = " " if start and not self.text[start - 1].isspace() else ""
+        self.edit(Edit(f"{lead}{' '.join(tokens)} ", *self.selection, False), compact=True)
 
     async def _paste_clipboard_image_async(self, *, quiet_if_empty: bool = False) -> None:
         comp = self._composer_parent()
@@ -4769,8 +4919,7 @@ class _ComposerTextArea(TextArea):
             )
 
             pasted = await asyncio.to_thread(paste_clipboard_image_to_temp_png)
-            token = build_local_attachment_token(pasted.path)
-            self._insert_attachment_tokens([token])
+            self._insert_attachment_tokens([build_local_attachment_token(pasted.path)])
             if callable(toast_fn):
                 toast_fn("attached clipboard image")
         except ClipboardNoImageError:
@@ -4780,43 +4929,63 @@ class _ComposerTextArea(TextArea):
             if not quiet_if_empty and callable(toast_fn):
                 toast_fn(f"clipboard image: {exc}")
 
+    def handle_pasted_text(self, text: str) -> bool:
+        """Handle image paths or compactable ``^file:`` tokens in pasted text.
+
+        Returns True if the paste was fully handled and inserted.
+        """
+        draft = self.text.lstrip()
+        if draft.startswith(("/", "!")):
+            return False
+        comp = self._composer_parent()
+        # Hash-led prompts accept explicit file tokens, but keep bare paths literal.
+        allow_image_paste = not draft.startswith("#")
+        if not text:
+            if allow_image_paste and (comp is None or comp.image_paste_enabled):
+                self.run_worker(
+                    self._paste_clipboard_image_async(quiet_if_empty=True), exclusive=False
+                )
+                return True
+            return False
+        if allow_image_paste:
+            with suppress(Exception):
+                from fast_agent.ui.prompt.attachment_tokens import build_local_attachment_token
+                from fast_agent.ui.prompt.pasted_paths import (
+                    pasted_image_paths,
+                    unsupported_image_paste_message,
+                )
+
+                toast_fn = getattr(self.app, "set_toast", None)
+                if comp is None or comp.image_paste_enabled:
+                    img_paths = pasted_image_paths(text)
+                    if img_paths:
+                        self._insert_attachment_tokens(
+                            [build_local_attachment_token(p) for p in img_paths]
+                        )
+                        if callable(toast_fn):
+                            toast_fn("attached image")
+                        return True
+                elif callable(toast_fn):
+                    msg = unsupported_image_paste_message(text)
+                    if msg:
+                        toast_fn(msg)
+        if comp is not None and "^file:" in text.lower():
+            comp.mark_paste_in_progress()
+            self.edit(Edit(text, *self.selection, False), compact="paste")
+            return True
+        return False
+
     def _on_paste(self, event: events.Paste) -> None:  # ty: ignore[incompatible-method-override]
         if is_hc_message(event.text):
             event.prevent_default()
             event.stop()
             self.post_message(self.HcPasteIntercepted(event.text))
             return
-        comp = self._composer_parent()
-        literal_context = self.text.lstrip().startswith(("/", "!", "#"))
-        if not event.text:
-            if not literal_context and (comp is None or comp.image_paste_enabled):
-                event.prevent_default()
-                event.stop()
-                self.run_worker(
-                    self._paste_clipboard_image_async(quiet_if_empty=True), exclusive=False
-                )
+        if self.handle_pasted_text(event.text):
+            event.prevent_default()
+            event.stop()
             return
-        if not literal_context:
-            with suppress(Exception):
-                from fast_agent.ui.prompt.pasted_paths import (
-                    pasted_image_tokens,
-                    unsupported_image_paste_message,
-                )
-
-                toast_fn = getattr(self.app, "set_toast", None)
-                if comp is None or comp.image_paste_enabled:
-                    img_tokens = pasted_image_tokens(event.text)
-                    if img_tokens:
-                        event.prevent_default()
-                        event.stop()
-                        self._insert_attachment_tokens(img_tokens)
-                        if callable(toast_fn):
-                            toast_fn("attached image")
-                        return
-                elif callable(toast_fn):
-                    msg = unsupported_image_paste_message(event.text)
-                    if msg:
-                        toast_fn(msg)
+        comp = self._composer_parent()
         if comp is not None:
             comp.mark_paste_in_progress()
         event.stop()
@@ -4924,6 +5093,7 @@ class LiveComposer(Widget):
         self._history: list[str] = []
         self._history_index: int | None = None
         self._draft_before_history: str = ""
+        self._aliases_before_history: DraftAliasSnapshot = ()
         self._current_candidates: list[CompletionCandidate] = []
         self._completion_snapshot: tuple[str, int] | None = None
         self._menu_idx: int | None = None
@@ -4932,6 +5102,7 @@ class LiveComposer(Widget):
         self._completion_menu_rows: int = 0
         self._pasting: bool = False
         self._no_color: bool = no_color_enabled()
+        self._file_aliases = DraftFileAliases()
         self._missing_file_refs: frozenset[str] = frozenset()
         self._missing_checked_text: str = ""
         self._missing_check_task: Any | None = None
@@ -4965,6 +5136,7 @@ class LiveComposer(Widget):
             editor = _ComposerTextArea(
                 soft_wrap=True,
                 show_line_numbers=False,
+                highlight_cursor_line=False,
                 id="composer-input",
             )
             # A steady cursor keeps a ready terminal silent until input arrives.
@@ -5025,6 +5197,7 @@ class LiveComposer(Widget):
             no_color=self._no_color,
             cursor_offset=cur_offset,
             missing_refs=self._missing_file_refs,
+            file_aliases=self._file_aliases,
         )
         if pill is None:
             return base
@@ -5185,24 +5358,19 @@ class LiveComposer(Widget):
     def text(self) -> str:
         return self.query_one("#composer-input", _ComposerTextArea).text
 
-    @staticmethod
-    def _cursor_offset(ta: _ComposerTextArea) -> int:
-        row, col = ta.cursor_location
-        lines = ta.text.split("\n")
-        if not lines:
-            return 0
-        clamped_row = max(0, min(row, len(lines) - 1))
-        offset = sum(len(lines[i]) + 1 for i in range(clamped_row))
-        return offset + max(0, min(col, len(lines[clamped_row])))
+    @property
+    def expanded_text(self) -> str:
+        return self._file_aliases.expand(self.text)
+
+    def expand_draft_with_cursor(self) -> tuple[str, int]:
+        ta = self.query_one("#composer-input", _ComposerTextArea)
+        cur = self._cursor_offset(ta)
+        expanded, mapped = self._file_aliases.expand_text(ta.text, cursor=cur)
+        return expanded, cur if mapped is None else mapped
 
     @staticmethod
-    def _offset_to_location(text: str, offset: int) -> tuple[int, int]:
-        clamped = max(0, min(offset, len(text)))
-        before = text[:clamped]
-        row = before.count("\n")
-        last_nl = before.rfind("\n")
-        col = clamped if last_nl == -1 else clamped - last_nl - 1
-        return (row, col)
+    def _cursor_offset(ta: _ComposerTextArea) -> int:
+        return ta.draft_document.get_index_from_location(ta.cursor_location)
 
     def mark_paste_in_progress(self) -> None:
         self._pasting = True
@@ -5262,38 +5430,41 @@ class LiveComposer(Widget):
     def _schedule_missing_file_check(self, text: str) -> None:
         import asyncio
 
-        if "^file:" not in text.lower():
+        expanded = self._file_aliases.expand(text)
+        if "^file:" not in expanded.lower():
             if self._missing_check_task is not None and not self._missing_check_task.done():
                 self._missing_check_task.cancel()
             changed = bool(self._missing_file_refs)
             self._missing_file_refs = frozenset()
-            self._missing_checked_text = text
+            self._missing_checked_text = expanded
             if changed and self.is_mounted:
                 self._refresh_top_rule()
                 with suppress(NoMatches):
-                    self.query_one("#composer-input", _ComposerTextArea).refresh()
+                    ta_clear = self.query_one("#composer-input", _ComposerTextArea)
+                    ta_clear.notify_style_update()
+                    ta_clear.refresh()
             return
-        if text == self._missing_checked_text:
+        if expanded == self._missing_checked_text:
             return
         if self._missing_check_task is not None and not self._missing_check_task.done():
             self._missing_check_task.cancel()
-        snap = text
         cwd = self._completion_adapter.path_index.cwd
 
         async def _check() -> None:
-            missing = await asyncio.to_thread(resolve_missing_draft_file_refs, snap, cwd=cwd)
+            missing = await asyncio.to_thread(resolve_missing_draft_file_refs, expanded, cwd=cwd)
             if not self.is_mounted:
                 return
             try:
                 ta = self.query_one("#composer-input", _ComposerTextArea)
             except NoMatches:
                 return
-            if ta.text != snap:
+            if self.expanded_text != expanded:
                 return
-            self._missing_checked_text = snap
+            self._missing_checked_text = expanded
             if missing != self._missing_file_refs:
                 self._missing_file_refs = missing
                 self._refresh_top_rule()
+                ta.notify_style_update()
                 ta.refresh()
 
         with suppress(RuntimeError):
@@ -5327,16 +5498,10 @@ class LiveComposer(Widget):
         if edit is None:
             return False
         rep_start, rep_end, replacement = edit
-        new_cur = rep_start + len(replacement)
         self._menu_idx = None
         self._menu_dismissed_buf = None
         self._force_open = False
-        ta.replace(
-            replacement,
-            self._offset_to_location(old_text, rep_start),
-            self._offset_to_location(old_text, rep_end),
-        )
-        ta.move_cursor(self._offset_to_location(ta.text, new_cur))
+        ta.replace_draft(rep_start, rep_end, replacement)
         self._schedule_missing_file_check(ta.text)
         self._update_completion_hint(ta.text)
         if self.is_mounted:
@@ -5348,17 +5513,15 @@ class LiveComposer(Widget):
 
     def insert_token_at_cursor(self, token: str, *, replace_from: int | None = None) -> None:
         ta = self.query_one("#composer-input", _ComposerTextArea)
-        cur_offset = self._cursor_offset(ta)
-        old_text = ta.text
-        start = cur_offset if replace_from is None else replace_from
-        lead = " " if start > 0 and not old_text[start - 1].isspace() else ""
-        insert = f"{lead}{token}"
-        loc = self._offset_to_location(old_text, cur_offset)
+        if replace_from is None:
+            start, end = sorted(map(ta.draft_document.get_index_from_location, ta.selection))
+        else:
+            start, end = replace_from, self._cursor_offset(ta)
+        lead = " " if start > 0 and not ta.text[start - 1].isspace() else ""
         self._menu_idx = None
         self._menu_dismissed_buf = None
         self._force_open = False
-        ta.replace(insert, self._offset_to_location(old_text, start), loc)
-        ta.move_cursor(self._offset_to_location(ta.text, start + len(insert)))
+        ta.replace_draft(start, end, lead + token)
         self._update_completion_hint(ta.text)
         if self.is_mounted:
             self._refresh_top_rule()
@@ -5373,10 +5536,7 @@ class LiveComposer(Widget):
         self._menu_idx = None
         self._menu_dismissed_buf = None
         self._force_open = False
-        if ta.text != value:
-            ta.replace(value, (0, 0), ta.document.end)
-        target_cur = len(value) if cursor is None else max(0, min(cursor, len(value)))
-        ta.move_cursor(self._offset_to_location(ta.text, target_cur))
+        ta.load_text(value, undoable=True, cursor=cursor)
         self._update_completion_hint(ta.text)
         if self.is_mounted:
             self._refresh_top_rule()
@@ -5412,29 +5572,25 @@ class LiveComposer(Widget):
             return False
         rep_start, rep_end, replacement = edit
         keep_dir_drill = should_keep_completion_dir_drill(cands, self._menu_idx, replacement)
-        new_cur = rep_start + len(replacement)
         self._menu_idx = None
         self._menu_dismissed_buf = None
         self._force_open = bool(keep_dir_drill)
-        if old_text[rep_start:rep_end] != replacement:
-            ta.replace(
-                replacement,
-                self._offset_to_location(old_text, rep_start),
-                self._offset_to_location(old_text, rep_end),
-            )
-        ta.move_cursor(self._offset_to_location(ta.text, new_cur))
+        compact = not keep_dir_drill and "^file:" in replacement.lower()
+        if compact or old_text[rep_start:rep_end] != replacement:
+            ta.replace_draft(rep_start, rep_end, replacement, compact=compact)
+        else:
+            ta.move_cursor(ta.draft_document.get_location_from_index(rep_end))
         self._update_completion_hint(ta.text)
-        self._schedule_async_warmup(ta.text[:new_cur])
+        self._schedule_async_warmup(ta.text[: self._cursor_offset(ta)])
         return True
 
-    def set_text(self, value: str) -> None:
+    def set_text(self, value: str, *, snapshot: DraftAliasSnapshot | None = None) -> None:
         ta = self.query_one("#composer-input", _ComposerTextArea)
-        ta.text = value
-        ta.move_cursor(self._offset_to_location(value, len(value)))
-        self._update_completion_hint(value)
+        ta.load_text(value, snapshot=snapshot)
+        self._update_completion_hint(ta.text)
         if self.is_mounted:
             self._refresh_top_rule()
-            self._update_prompt(value)
+            self._update_prompt(ta.text)
 
     def clear_text(self, *, undoable: bool = False) -> None:
         self._menu_idx = None
@@ -5733,6 +5889,7 @@ class LiveComposer(Widget):
         if direction == "up":
             if self._history_index is None:
                 self._draft_before_history = ta.text
+                self._aliases_before_history = self._file_aliases.clone()
                 self._history_index = len(self._history) - 1
             elif self._history_index > 0:
                 self._history_index -= 1
@@ -5745,12 +5902,12 @@ class LiveComposer(Widget):
                 self.set_text(self._history[self._history_index])
             else:
                 self._history_index = None
-                self.set_text(self._draft_before_history)
+                self.set_text(self._draft_before_history, snapshot=self._aliases_before_history)
 
     def submit(self) -> None:
         # Clear in the key handler, not a later message: the next draft may
         # already be arriving in the same terminal read as the Enter key.
-        cleaned = self.text.strip()
+        cleaned = self._file_aliases.expand(self.text).strip()
         if not cleaned:
             return
         if not self._history or self._history[-1] != cleaned:
