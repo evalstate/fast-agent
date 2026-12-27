@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, get_type_hints
 
 from pydantic import TypeAdapter
 
+from fast_agent import trace
 from fast_agent.core.model_resolution import get_context_cli_model_override, resolve_model_spec
 from fast_agent.integrations.herdr_client import (
     HerdrClient,
@@ -98,7 +99,9 @@ def build_herdr_tools(agent: McpAgent) -> tuple[FunctionTool, ...]:
 
     async def herdr_close(target: str) -> HerdrCloseResult:
         """Kill and remove a direct child by address or name after accepting its work."""
-        return await coordinator().close(target)
+        result = await coordinator().close(target)
+        trace.canonical("task_stop", task_id=result["address"])
+        return result
 
     return tuple(
         build_default_function_tool(

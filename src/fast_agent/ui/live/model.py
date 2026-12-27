@@ -595,6 +595,11 @@ class TurnRecord:
     phases_seen: list[LivePhase] = field(default_factory=list)
     receipt: TurnReceiptItem | None = None
     exit_code: int = 0
+    sealed_revision: int = 0
+
+    def sealed_item_identity(self) -> tuple[int, ...]:
+        """Key both the widget budget and receipt-only sync, including late updates."""
+        return (self.sealed_revision, *map(id, self.items))
 
     @property
     def is_command_turn(self) -> bool:

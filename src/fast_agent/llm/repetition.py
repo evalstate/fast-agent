@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Generator
 
+    from fast_agent.llm.usage_tracking import RequestUsage
+
 _REPLAY_ALLOWED = ContextVar("repetition_replay_allowed", default=True)
 _HINTS = (
     (
@@ -66,14 +68,59 @@ class RepetitionGuard:
     dispatched: bool = False
     empty_retry_used: bool = False
     nonstream_fallback_used: bool = False
+    stream_veto: str | None = "unobserved_stream"
+    length_recovery_skip: str | None = None
+    length_trailer: str | None = None
+    recover_reasoning_exhaustion: bool = True  # Configured policy for this request.
+    exhaustion_recovery: bool = False  # The one replacement has been selected.
+
+    prevent_transport_retry: bool = False
+    # Responses classifies the actual request after transport planning.
+    unsafe_replay: bool = False
+    length_request_skip: str | None = None
+    catalog_output_limit: int | None = None
+
+    def length_exclusion(
+        self, usage: RequestUsage, *, request_skip: str | None = None
+    ) -> str | None:
+        """Require an uninterrupted first attempt with a complete, metered receipt."""
+        if self.stream_veto:
+            return self.stream_veto
+        if self.exhaustion_recovery:
+            return "recovery_exhausted"
+        if not self.max_replacements:
+            return "no_budget"
+        if usage.attempt != 1:
+            return "prior_attempt"
+        if self.structured:
+            return "structured"
+        if request_skip:
+            return request_skip
+        if not usage.pending or usage.pending.prompt.total is None or usage.partial:
+            return "incomplete_receipt"
+        tokens = usage.pending.completion
+        if tokens.total is None or tokens.reasoning is None:
+            return "missing_token_counts"
+        # Allow a small framing margin, not an unaccounted partial answer.
+        if tokens.total < 65_536 or not 0 <= tokens.total - tokens.reasoning <= 16:
+            return "token_threshold"
+        return None
 
     @property
     def hint_index(self) -> int:
+        if self.exhaustion_recovery and self.generation > 1:
+            return 1
         # One unchanged retry before the two distinct hints.
         return max(0, self.generation - 2)
 
     @property
     def hint(self) -> str | None:
+        if self.exhaustion_recovery:
+            return (
+                "[Runtime recovery note] The previous generation reached its output limit "
+                "before taking an action. Keep planning brief. Take one small, concrete "
+                "step with an available tool if appropriate, respecting the original instructions."
+            )
         if not self.hint_index:
             return None
         return "[Runtime recovery note] " + _HINTS[self.hint_index - 1]
@@ -100,7 +147,20 @@ class RepetitionGuard:
         }
         if not opening:
             result["discarded"] = isinstance(failure, RepetitionDetected)
-        if self.hint_index:
+            if self.length_trailer:
+                result["length_trailer"] = self.length_trailer
+            if self.length_recovery_skip:
+                result["length_recovery_skip"] = self.length_recovery_skip
+        if self.exhaustion_recovery:
+            if self.generation == 1:
+                result.update(
+                    discarded=True, discard_reason="reasoning_exhaustion", output_complete=True
+                )
+            else:
+                result.update(
+                    hint_kind="reasoning_exhaustion", hint_version=1, hint_placement="trailing_user"
+                )
+        elif self.hint_index:
             result.update(hint_version=1, hint_placement="trailing_user")
         if self.last_rejected_id:
             result["last_rejected_id"] = self.last_rejected_id

@@ -16,7 +16,7 @@ from mcp_types import (
     Tool,
 )
 
-from fast_agent.config import MCPServerSettings
+from fast_agent.config import MCPServerSettings, Settings
 from fast_agent.context import Context
 from fast_agent.mcp.app_integrations import AppServerConfig
 from fast_agent.mcp.client_callback_runtime import MCPClientCallbackRuntime
@@ -1124,16 +1124,20 @@ async def test_force_reconnect_stops_tasks_only_when_server_identity_changes() -
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["ready", "failure", "cancel", "deferred"])
-async def test_fullscreen_stdio_startup_overlaps_handshakes_but_commits_in_order(
-    monkeypatch: pytest.MonkeyPatch, outcome: str
+@pytest.mark.parametrize("fullscreen", [False, True])
+async def test_stdio_startup_overlaps_handshakes_but_commits_in_order(
+    monkeypatch: pytest.MonkeyPatch, outcome: str, fullscreen: bool
 ) -> None:
-    monkeypatch.setattr("fast_agent.mcp.mcp_aggregator.startup_screen_pending", lambda: True)
+    monkeypatch.setattr("fast_agent.mcp.mcp_aggregator.startup_screen_pending", lambda: fullscreen)
     configs = {
         name: MCPServerSettings(
             name=name, transport="stdio", command="echo", load_on_start=name != "lazy"
         )
         for name in ("alpha", "lazy", "beta")
     }
+    configs["remote"] = MCPServerSettings(
+        name="remote", transport="http", url="https://example.org/mcp"
+    )
     second_started = asyncio.Event()
     first_can_finish = asyncio.Event()
     connected: list[str] = []
@@ -1165,7 +1169,10 @@ async def test_fullscreen_stdio_startup_overlaps_handshakes_but_commits_in_order
             discovered.append(server_name)
             return ListToolsResult(tools=[])
 
-    agg = Servers(server_names=list(configs), context=_build_context(configs))
+    context = _build_context(configs)
+    context.config = Settings()
+    context.config._parallel_stdio_startup = not fullscreen
+    agg = Servers(server_names=list(configs), context=context)
     agg._persistent_connection_manager = cast("MCPConnectionManager", Manager())
     agg._owns_connection_manager = True
     task = asyncio.create_task(agg.load_servers())
@@ -1184,11 +1191,11 @@ async def test_fullscreen_stdio_startup_overlaps_handshakes_but_commits_in_order
             first_can_finish.set()
         if outcome == "ready":
             await task
-            assert discovered == ["alpha", "beta"]
-            assert agg.list_attached_servers() == ["alpha", "beta"]
+            assert discovered == ["alpha", "beta", "remote"]
+            assert agg.list_attached_servers() == ["alpha", "beta", "remote"]
         elif outcome == "deferred":
             await task
-            assert agg.list_attached_servers() == ["alpha"]
+            assert agg.list_attached_servers() == ["alpha", "remote"]
             assert disconnected == ["beta"]
         else:
             with pytest.raises(asyncio.CancelledError if outcome == "cancel" else RuntimeError):

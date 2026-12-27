@@ -486,8 +486,11 @@ def _resolve_model_url_options(
     model: str | None,
     force_model_picker: bool,
     resume: str | None,
+    model_api: str | None = None,
 ) -> str | None:
     if model_url is None:
+        if model_api is not None:
+            raise typer.BadParameter("Requires --model-url.", param_hint="--model-api")
         if model_auth is not None:
             raise typer.BadParameter(
                 "Requires --model-url.",
@@ -613,6 +616,7 @@ def _select_model_url_listing(
 def _resolve_model_url_model(
     *,
     model_url: str,
+    model_api: str | None = None,
     model_auth: str | None,
     model_api_key_env: str | None,
     requested_model: str | None,
@@ -673,6 +677,7 @@ def _resolve_model_url_model(
         overlay = build_ephemeral_model_url_overlay(
             discovered=discovered,
             catalog=catalog,
+            use_responses=model_api == "responses",
         )
     except (
         ModelUrlDiscoveryError,
@@ -686,6 +691,8 @@ def _resolve_model_url_model(
 
     if not quiet:
         details: list[str] = []
+        if model_api == "responses":
+            details.append("Responses")
         if discovered.effective_context_window:
             details.append(f"ctx {discovered.effective_context_window:,}")
         tokenizes = discovered.tokenizes or ()
@@ -770,6 +777,11 @@ def go(
         "--model-url",
         metavar="<url>",
         help="Auto-configure a vLLM, llama.cpp, or OpenAI-compatible model endpoint for this run.",
+    ),
+    model_api: Literal["chat", "responses"] | None = typer.Option(
+        None,
+        "--model-api",
+        help="API for --model-url: Chat Completions (default) or Responses (experimental).",
     ),
     model_auth: str | None = typer.Option(
         None,
@@ -980,6 +992,7 @@ def go(
     )
     model_url = _resolve_model_url_options(
         model_url,
+        model_api=model_api,
         model_auth=model_auth,
         model_api_key_env=model_api_key_env,
         local=local,
@@ -1120,6 +1133,7 @@ def go(
     elif model_url is not None:
         model = _resolve_model_url_model(
             model_url=model_url,
+            model_api=model_api,
             model_auth=model_auth,
             model_api_key_env=model_api_key_env,
             requested_model=model,

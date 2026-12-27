@@ -60,6 +60,12 @@ CASES = {
     "13-repetition-guard/stream": f"{UNIT}/test_chat_repetition.py::test_recovery_after_three_rejections[GenericLLM]",
     "13-repetition-guard/long-cycle": f"{UNIT}/test_chat_repetition.py::test_nonstream_replacement_retains_final_receipt_and_stays_nonstream",
     "13-repetition-guard/exhausted": f"{UNIT}/test_chat_repetition.py::test_unmetered_exhaustion_is_terminal[3]",
+    "14-canonical-actions/files": f"{UNIT}/test_canonical_filesystem.py::test_read_write_edit_evidence[local]",
+    "14-canonical-actions/patch": f"{UNIT}/test_canonical_filesystem.py::test_ordered_patch_has_no_staging_paths_or_payloads[local]",
+    "14-canonical-actions/shell": f"{UNIT}/test_canonical_shell.py::test_freeform_uses_dispatched_command_and_actual_failure",
+    "14-canonical-actions/process": f"{UNIT}/test_canonical_shell.py::test_yield_is_not_a_timeout_and_lifecycle_uses_live_handle",
+    "14-canonical-actions/code-mode": f"{UNIT}/test_canonical_mcp.py::test_code_mode_separates_script_search_and_resolved_mcp[code]",
+    "14-canonical-actions/skills": f"{UNIT}/test_canonical_skills.py::test_read_skill_uses_registered_manifest_not_filename",
 }
 
 
@@ -154,10 +160,12 @@ def collect(work: Path, destination: Path) -> None:
 
 
 def write_attachment_previews(root: Path) -> None:
-    """Make browsable copies for the synthetic fixtures, outside the evidence tree."""
-    previews = root / "previews"
+    """Keep browsable copies with the attachment examples, outside each trace directory."""
+    attachments = root / "12-attachments"
+    previews = attachments / "previews"
+    cases = sorted(attachments.iterdir())
     previews.mkdir()
-    for case in (root / "12-attachments").iterdir():
+    for case in cases:
         (trace,) = case.glob("*.atif.jsonl")
         uris = verify_media(trace)
         if not uris:  # Excluded tool error.

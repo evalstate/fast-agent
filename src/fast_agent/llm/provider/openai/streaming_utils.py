@@ -34,6 +34,7 @@ from fast_agent.llm.provider.openai.tool_stream_state import (
 )
 from fast_agent.llm.stream_types import StreamChunk
 from fast_agent.llm.tool_call_errors import format_incomplete_tool_call_error
+from fast_agent.llm.usage_tracking import current_inference
 from fast_agent.tool_activity_presentation import ToolActivityFamily  # noqa: TC001
 from fast_agent.utils.reasoning_chunk_join import (
     ReasoningTextAccumulator,
@@ -44,6 +45,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
     from fast_agent.core.logging.logger import Logger
+    from fast_agent.llm.provider.openai.responses_repetition import ResponsesRepetitionMonitor
 
 CompletedOutputItem = tuple[int | None, int, Any]
 """An item observed on ``response.output_item.done``: (output_index, sequence, item)."""
@@ -64,6 +66,7 @@ class ResponsesStreamState:
     final_response: Any | None = None
     completed_output_items: list[CompletedOutputItem] = field(default_factory=list)
     stream_event_index: int = 0
+    monitor: ResponsesRepetitionMonitor | None = None
 
     def record_stream_event(self, event: Any, event_type: object) -> None:
         if event_type == "response.output_item.done":
@@ -449,12 +452,23 @@ class ResponsesStreamingBaseMixin(OpenAIToolNotificationMixin):
         capture_filename: Path | None,
         handle_event: Callable[[Any], Awaitable[None]],
         model: str,
+        state: ResponsesStreamState,
     ) -> None:
+        usage = current_inference()
+        guard = usage.guard if usage else None
+        if guard and guard.dispatched:
+            from fast_agent.llm.provider.openai.responses_repetition import (
+                ResponsesRepetitionMonitor,
+            )
+
+            state.monitor = ResponsesRepetitionMonitor(structured=guard.structured)
         # The streaming mixins also run without a Responses output processor.
         observe_usage = getattr(self, "_observe_responses_stream_event_usage", None)
         async for event in stream:
             if observe_usage is not None:
                 observe_usage(event, model)
+            if state.monitor:
+                state.monitor.observe(event)
             _save_stream_chunk(capture_filename, event)
             await handle_event(event)
 
@@ -480,7 +494,7 @@ class ResponsesStreamingBaseMixin(OpenAIToolNotificationMixin):
                 notified_tool_use_ids=state.notified_tool_use_ids,
             )
 
-        return await fetch_and_finalize_stream_response(
+        response = await fetch_and_finalize_stream_response(
             stream=stream,
             final_response=state.final_response,
             fetch_failure_message=fetch_failure_message,
@@ -494,6 +508,14 @@ class ResponsesStreamingBaseMixin(OpenAIToolNotificationMixin):
             emit_tool_fallback=emit_tool_fallback,
             completed_output_items=state.completed_output_items,
         )
+        if monitor := state.monitor:
+            monitor.finish(response)
+            usage = current_inference()
+            if usage and usage.guard:
+                usage.guard.visible_match = monitor.visible_match
+                usage.guard.stream_veto = monitor.stream_veto
+                usage.guard.unsafe_replay |= monitor.unsafe_replay
+        return response
 
     def _emit_tool_notification_fallback(
         self,

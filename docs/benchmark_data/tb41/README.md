@@ -30,6 +30,22 @@ Follow the [review policy](../README.md#review-policy), record decisions in
 usage gaps, provider costs and the masked excerpts. Upload and publication need
 explicit approval. Verify the public bundle before shipping its links.
 
+## Publishing a rerun
+
+Give each release its own site ID and bucket path. Keep the old evidence, manifest
+entry, review, run JSON and catalog entry. Only when the new run is ready to publish,
+add `"supersedes": "<previous-site-id>"` to **the new entry** in `../catalog.json`.
+Link to the most recent run, not the first run in a chain. Never choose by score.
+
+Both runs must be native fast-agent TB4.1 subset results. The new date must be later
+and the model, routed model string, effort, PTC status and timeout must match. A
+different configuration is a separate row. Do not use this link for trial replacements,
+verifier regrades or 4.0 rescores.
+
+Regenerate the data as above. Only the latest run appears in the leaderboard, ledger
+and task averages. Check both run URLs and their comparison: each run retains its
+original ID, source links and review.
+
 ## Verifier-only rescores and comparators
 
 - `rescores/<source-site-run-id>.json` is the validated verifier evidence index.

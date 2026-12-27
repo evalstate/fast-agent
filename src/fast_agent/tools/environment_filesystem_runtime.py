@@ -7,9 +7,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlparse
 
-from fast_agent.patch.errors import ApplyPatchError, InvalidHunkError, InvalidPatchError
-from fast_agent.patch.parser import parse_patch
-from fast_agent.tools.apply_patch_tool import extract_apply_patch_input
+from fast_agent import trace
+from fast_agent.patch.errors import ApplyPatchError
+from fast_agent.tools.apply_patch_tool import extract_apply_patch_input, parse_patch_hunks
 from fast_agent.tools.attach_media import (
     DEFAULT_ATTACH_MEDIA_MAX_BYTES,
     attach_media_tool_result,
@@ -29,6 +29,13 @@ from fast_agent.tools.filesystem_runtime_base import FilesystemRuntimeBase, text
 from fast_agent.tools.filesystem_tool_args import (
     parse_read_text_file_arguments,
     parse_write_text_file_arguments,
+)
+from fast_agent.tools.filesystem_trace import (
+    environment_root,
+    environment_scope,
+    record_edit_result,
+    record_patch,
+    record_read,
 )
 from fast_agent.utils.text import split_lines
 
@@ -87,6 +94,7 @@ class EnvironmentFilesystemRuntime(FilesystemRuntimeBase):
         del tool_use_id
         try:
             parsed = parse_read_text_file_arguments(arguments)
+            record_read(parsed, environment_scope(parsed.path, self._filesystem))
             content = await self._filesystem.read_text(parsed.path)
         except Exception as exc:
             return text_result(f"Error reading file: {exc}", is_error=True)
@@ -106,6 +114,11 @@ class EnvironmentFilesystemRuntime(FilesystemRuntimeBase):
         del tool_use_id
         try:
             parsed = parse_write_text_file_arguments(arguments)
+            trace.canonical(
+                "file_write",
+                path=parsed.path,
+                scope=environment_scope(parsed.path, self._filesystem),
+            )
             await self._filesystem.write_text(parsed.path, parsed.content)
         except Exception as exc:
             return text_result(f"Error writing file: {exc}", is_error=True)
@@ -166,6 +179,11 @@ class EnvironmentFilesystemRuntime(FilesystemRuntimeBase):
                 is_error=True,
             )
 
+        trace.canonical(
+            "file_write",
+            path=edit_input.path,
+            scope=environment_scope(edit_input.path, self._filesystem),
+        )
         with tempfile.TemporaryDirectory(prefix="fast-agent-environment-edit-") as temp_dir:
             local_path = Path(temp_dir) / "target.txt"
             if edit_input.old_string == "":
@@ -207,6 +225,7 @@ class EnvironmentFilesystemRuntime(FilesystemRuntimeBase):
                     )
                 except Exception as exc:
                     return text_result(f"Error writing file: {exc}", is_error=True)
+                record_edit_result(result)
             return text_result(
                 _format_jsonish(serialize_edit_file_result(result)),
                 is_error=result["success"] is False,
@@ -223,21 +242,13 @@ class EnvironmentFilesystemRuntime(FilesystemRuntimeBase):
             )
 
         try:
-            parsed = parse_patch(patch_text)
-        except InvalidPatchError as exc:
-            return text_result(f"Invalid patch: {exc}", is_error=True)
-        except InvalidHunkError as exc:
-            return text_result(
-                f"Invalid patch hunk on line {exc.line_number}: {exc.message}",
-                is_error=True,
-            )
-
-        try:
-            output = await apply_patch_to_environment_filesystem(self._filesystem, parsed.hunks)
+            hunks = parse_patch_hunks(patch_text)
+            output = await apply_patch_to_environment_filesystem(self._filesystem, hunks)
         except ApplyPatchError as exc:
             return text_result(str(exc), is_error=True)
         except Exception as exc:
             return text_result(f"Error applying patch: {exc}", is_error=True)
+        record_patch(hunks, environment_root(self._filesystem))
         return text_result(output, is_error=False)
 
     def metadata(self) -> dict[str, Any]:

@@ -58,6 +58,7 @@ from fast_agent.mcp.oauth_prompt import (
     resolve_live_oauth_callback_prompt,
 )
 from fast_agent.net import SafeAsyncHTTPTransport
+from fast_agent.net.tls_trust import http_tls_context
 from fast_agent.ui import console
 from fast_agent.utils.async_utils import run_in_thread
 from fast_agent.utils.env import env_flag
@@ -1506,6 +1507,9 @@ def _oauth_http_client(server_config: MCPServerSettings) -> httpx.AsyncClient:
             allowed_local_origins=server_config.allowed_local_origins,
             allowed_private_origins=server_config.allowed_private_origins,
         )
+    else:
+        # Discovery and token endpoints may use HTTPS even for a local HTTP server.
+        client_kwargs["verify"] = http_tls_context()
     return httpx.AsyncClient(
         event_hooks={"request": [trace_request], "response": [trace_response]}, **client_kwargs
     )

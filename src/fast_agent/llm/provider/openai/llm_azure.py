@@ -1,7 +1,7 @@
 from importlib import import_module
 from typing import Any
 
-from openai import AsyncAzureOpenAI, AsyncOpenAI, AuthenticationError
+from openai import AsyncAzureOpenAI, AsyncOpenAI, AuthenticationError, DefaultAsyncHttpxClient
 
 from fast_agent.core.exceptions import ProviderKeyError
 from fast_agent.llm.provider.openai.llm_openai import OpenAILLM
@@ -131,47 +131,25 @@ class AzureOpenAILLM(OpenAILLM):
         """
         Returns an AzureOpenAI client, handling both API Key and DefaultAzureCredential.
         """
+        if self.base_url is None:
+            raise ProviderKeyError(
+                "Missing Azure endpoint",
+                "azure_endpoint (base_url) is None at client creation time.",
+            )
+        auth = (
+            {"azure_ad_token_provider": self.get_azure_token}
+            if self.use_default_cred
+            else {"api_key": self.api_key}
+        )
         try:
-            if self.use_default_cred:
-                if self.base_url is None:
-                    raise ProviderKeyError(
-                        "Missing Azure endpoint",
-                        "azure_endpoint (base_url) is None at client creation time.",
-                    )
-                default_headers = self._default_headers()
-                if default_headers:
-                    return AsyncAzureOpenAI(
-                        azure_ad_token_provider=self.get_azure_token,
-                        azure_endpoint=self.base_url,
-                        api_version=self.api_version,
-                        azure_deployment=self.deployment_name,
-                        default_headers=default_headers,
-                    )
-                return AsyncAzureOpenAI(
-                    azure_ad_token_provider=self.get_azure_token,
-                    azure_endpoint=self.base_url,
-                    api_version=self.api_version,
-                    azure_deployment=self.deployment_name,
-                )
-            if self.base_url is None:
-                raise ProviderKeyError(
-                    "Missing Azure endpoint",
-                    "azure_endpoint (base_url) is None at client creation time.",
-                )
-            default_headers = self._default_headers()
-            if default_headers:
-                return AsyncAzureOpenAI(
-                    api_key=self.api_key,
-                    azure_endpoint=self.base_url,
-                    api_version=self.api_version,
-                    azure_deployment=self.deployment_name,
-                    default_headers=default_headers,
-                )
             return AsyncAzureOpenAI(
-                api_key=self.api_key,
+                **auth,
                 azure_endpoint=self.base_url,
                 api_version=self.api_version,
                 azure_deployment=self.deployment_name,
+                default_headers=self._default_headers(),
+                http_client=DefaultAsyncHttpxClient(**self._provider_http_options(self.base_url)),
+                max_retries=0,
             )
         except AuthenticationError as e:
             if self.use_default_cred:

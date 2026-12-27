@@ -732,6 +732,32 @@ def _samples(
     return out
 
 
+def _link_reruns(catalog: dict[str, Any], runs: list[dict[str, Any]]) -> None:
+    """Keep prior native results addressable, but out of the board and aggregates."""
+    native = {
+        r["id"]: r
+        for r in runs
+        if r["benchmark"] == "terminal-bench-4.1-subset"
+        and r["tier"] == "ours"
+        and not r.get("rescore")
+        and not r.get("sample")
+    }
+    identity = ("model", "modelString", "effort", "status", "timeout")
+    for run_id, spec in catalog["runs"].items():
+        if "supersedes" not in spec:
+            continue
+        previous_id = spec["supersedes"]
+        if run_id not in native or previous_id not in native:
+            raise ValueError(f"{run_id}: supersession requires two native TB4.1 runs")
+        current, previous = native[run_id], native[previous_id]
+        if any(current[key] != previous[key] for key in identity):
+            raise ValueError(f"{run_id}: configuration differs from {previous_id}")
+        if current["date"] <= previous["date"] or previous.get("supersededBy"):
+            raise ValueError(f"{previous_id}: expected a single, later successor")
+        current["supersedes"] = previous_id
+        previous["supersededBy"] = run_id
+
+
 def build() -> dict[str, Any]:
     catalog = _load(DATA_DIR / "catalog.json")
     benches = {b["id"]: b for b in catalog["benchmarks"]}
@@ -748,6 +774,9 @@ def build() -> dict[str, Any]:
                 [r for r in runs if r["benchmark"] == source_bench["id"]],
             )
     runs += _samples(catalog, runs, benches)
+    _link_reruns(catalog, runs)
+    archived = [r for r in runs if r.get("supersededBy")]
+    runs = [r for r in runs if not r.get("supersededBy")]
 
     for bench in measured:
         real = [r for r in runs if r["benchmark"] == bench["id"] and not r.get("sample")]
@@ -789,6 +818,7 @@ def build() -> dict[str, Any]:
         "families": catalog["families"],
         "pricing": pricing,
         "runs": runs,
+        **({"archivedRuns": archived} if archived else {}),
         "claims": claims,
         "comparisons": [
             {**c, "benchmark": c.get("benchmark", default_bench)} for c in catalog["comparisons"]

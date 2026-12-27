@@ -150,14 +150,25 @@ With local shell access, every model gets the same keyword-only functions:
 - `shell(command=..., working_directory=..., background=..., timeout=..., check=...)`.
   Only `command` is required. `background=True` starts a service; `check=True` waits
   and raises on failure. Shell results retain `stdout`, `stderr`, `exit_code`, `status`,
-  `process_id`, and `truncated`.
+  `process_id`, and `truncated`. An explicit `timeout` is a **1–600 second hard
+  deadline**, not a wait interval. Out-of-range values are rejected before launch;
+  expiry kills the process group. For a slow build or test without a hard deadline,
+  omit both `timeout` and `background`. If it is still running, repeat
+  `process(action="wait", process_id=...)` until it finishes. Ending the session
+  terminates unfinished foreground jobs. Reserve `background=True` for services
+  that must survive session exit; it cannot be combined with `timeout`.
 - `process(process_id=..., action=..., wait_sec=..., offset=..., limit=..., query=...)`,
   with the existing `list`, `status`, `wait`, `stop`, and `read_output` actions.
-- `write_text_file` and `edit_file`. Model edit preferences and `apply_patch` are
-  direct-mode only. Config `write_text_file_mode: off` still disables writing/editing.
+- `write_text_file` and `edit_file`. Use `write_text_file` for intentional
+  whole-file writes. To create a file without overwriting, call `edit_file`
+  without `old_string`. To edit, supply a unique exact match or set
+  `replace_all=True` for all matches. Only `shell_execution.write_text_file_mode: off`
+  disables both tools in PTC. Model edit preferences and `apply_patch` are
+  direct-mode only.
 - No `read_text_file`: code reads files with `open()`/`pathlib`, and the skills prompt,
   `attach_media` and retained-output notices say so. Add `read_text_file` to
-  `ptc.direct_tools` to keep it as a direct tool.
+  `ptc.direct_tools` to keep it as a direct tool. In the sandbox, keep file I/O
+  out of generator expressions. Use `f.readlines()` before `enumerate` or `zip`.
 - `subagent`, `attach_media`, `get_resource`, `generate_image`, and `edit_image` keep their names when enabled.
   The code tool remains `exec_sandbox` (JSON `code` or freeform `input`).
 
@@ -252,14 +263,23 @@ resolved from the process current working directory.
 `llm_retries` defaults to `2` and is the preferred way to control retry attempts. If unset in
 config, the `FAST_AGENT_RETRIES` environment variable is used as a fallback.
 
-### Provider HTTPS trust
+### Provider TLS trust
 
-`provider_tls_trust` controls CA selection for OpenAI-compatible Chat Completions,
-including dedicated Hugging Face endpoints and their authenticated context-window
-discovery requests. It does not change Azure, Copilot, Responses, MCP, or the separate
-`--model-url` catalog lookup (which still uses HTTPX defaults). This policy applies to
-HTTPS endpoints, not to a proxy serving a plaintext HTTP origin. Plain HTTP chat
-endpoints do not follow redirects; configure the final HTTPS endpoint directly.
+`provider_tls_trust` controls CA selection for:
+
+- Responses providers (OpenAI, Codex, DeepSeek, Meta, xAI and OpenResponses),
+  including secure WebSockets where supported.
+- OpenAI-compatible Chat Completions, including Azure OpenAI and dedicated
+  Hugging Face endpoints and their authenticated context-window discovery.
+- Anthropic Messages, both direct and Claude on Vertex AI.
+- Copilot inference (Chat Completions, Messages and Responses, including secure
+  WebSockets).
+
+This setting covers model requests, not the Azure or Google credential libraries,
+native Google GenAI, Copilot login and image uploads, MCP, or `--model-url`
+catalog lookup. Plain HTTP endpoints do not follow redirects; configure the final
+HTTPS endpoint directly. The setting does not apply to a proxy serving a plaintext
+HTTP origin.
 
 ```yaml
 provider_tls_trust: auto  # auto (default), system, or certifi
@@ -272,16 +292,26 @@ provider_tls_trust: auto  # auto (default), system, or certifi
   intentionally remove public roots, since a removed store can look like a minimal image.
 - `certifi` explicitly uses the packaged public roots **instead of** system roots.
 
-An explicit `SSL_CERT_FILE` or `SSL_CERT_DIR` takes precedence over all three modes
-(file first). Use an OpenSSL-hashed directory for `SSL_CERT_DIR`. A blank or invalid
-override does not enable fallback. For a private CA or TLS-inspecting proxy, configure
-the required CA bundle rather than selecting public roots. Recreate the provider after
-changing trust settings.
+Copilot ignores ambient CA overrides to keep its broker credentials isolated.
+For other covered providers, `SSL_CERT_FILE` or `SSL_CERT_DIR` takes precedence
+over all three modes (file first). Use an OpenSSL-hashed directory for `SSL_CERT_DIR`.
+A blank or invalid override does not enable fallback. For a private CA or TLS-inspecting
+proxy, configure the required CA bundle rather than selecting public roots. Recreate
+the provider after changing trust settings.
 
 A certificate rejection ends the request without a retry or change of roots.
 For `tls_verification`, check the issuer, hostname, certificate dates and system clock.
 For `tls_configuration`, check that the selected CA file or directory is readable
 and contains the intended certificates.
+
+### MCP TLS trust
+
+Remote MCP clients (Streamable HTTP, SSE and OAuth) independently use automatic
+CA selection. On Linux they use `certifi` only when the system store is absent,
+never after a certificate rejection. Ordinary clients honor `SSL_CERT_FILE` and
+`SSL_CERT_DIR`. With `disallow_private_networks`, the DNS-pinned transport ignores
+environment proxies and CA overrides, including on redirects. This transport is
+also used for bounded document downloads. Stdio connections do not use TLS.
 
 ### Prompt-cache warming defaults
 
@@ -1236,7 +1266,20 @@ image_gen:
   resolution: 2k
 ```
 
-Supported routes are OpenAI (`OPENAI_API_KEY`), OpenAI Codex OAuth (`fast-agent auth provider login codex`), xAI (`XAI_API_KEY` or `fast-agent auth provider login xai`), and Google (`GOOGLE_API_KEY`).
+An explicit image model or provider shorthand (for example, `--image-gen=xai`)
+overrides `image_gen.model`. If neither is set, fast-agent uses the main
+model's provider when supported. Otherwise it picks the first available
+credential in this order:
+
+| Provider shorthand | Default image model | Credentials |
+| --- | --- | --- |
+| `codex` | `codexresponses.gpt-image-2.6-flare` | `fast-agent auth provider login codex` |
+| `openai` | `openai.gpt-image-2.6-flare` | `OPENAI_API_KEY` |
+| `xai` | `xai.grok-imagine-image-2.0` | `fast-agent auth provider login xai` or `XAI_API_KEY` |
+| `google` or `nano-banana` | `google.gemini-nano-banana-3` | `GOOGLE_API_KEY` |
+
+To pin a different model, use its full name, for example
+`--image-gen-model codexresponses.gpt-image-2.6-sunburst`.
 
 ## LLM Retries
 
@@ -1246,15 +1289,23 @@ llm_retries: 2
 
 ### Runaway reasoning
 
-OpenAI Chat Completions (`openai`), Generic Chat (`generic`) and Hugging Face
-Chat (`hf`) check exposed reasoning for exact repetition, even when reasoning
-display is off. This does not apply to the Responses API or request hidden
-reasoning from the provider.
+Exact repetition detection is on by default for all models using fast-agent's
+Chat Completions or Responses adapters, including Codex, xAI and OpenResponses.
+It checks exposed reasoning even when reasoning display is off. It never
+requests hidden reasoning.
+
+- Chat Completions checks reasoning deltas and non-streaming fallbacks.
+- Responses checks `response.reasoning_text.delta` events within a single
+  output item and content part, over SSE or WebSocket. It does **not** scan
+  summaries, encrypted reasoning or final snapshots for loops. A provider
+  exposing only summaries can still qualify for [reasoning exhaustion
+  recovery](#reasoning-exhaustion-recovery).
 
 ```yaml
 repetition_guard:
   enabled: true
   max_replacements: 3
+  recover_reasoning_exhaustion: true
 ```
 
 The guard checks for exact repetition every 128 Unicode characters and at
@@ -1275,6 +1326,12 @@ charges, independently of `llm_retries`. The fourth match ends the call with
 already have received output), the call stops with `repetition_unsafe_replay`
 instead. Closing a local stream does not prove the provider stopped billing.
 
+On Responses, the guard won't replay requests that use hosted tools, stored
+responses, background execution, a server-side conversation or a continuation
+(`previous_response_id` or Codex turn state). Once the stream shows a tool
+call or refusal, the guard leaves it alone. WebSocket replacements use a fresh
+connection so temporary recovery notes never become a continuation prefix.
+
 `max_replacements` accepts 0–3. Set it to `0` to detect and stop without
 retrying. Set `enabled: false` or `REPETITION_GUARD__ENABLED=false` to
 disable the guard globally. Use `RequestParams(repetition_guard=False)` for
@@ -1287,6 +1344,51 @@ With ATIF v2 capture, each observed call has its own agent step. Interrupted
 steps record `error.code: repetition`; the `ai.fast-agent` extension includes
 the generation, hint index and match location, not the discarded text.
 Partial usage is a lower bound and missing usage is unknown.
+
+### Reasoning exhaustion recovery
+
+**On by default.** When a model spends its output budget on reasoning
+alone, fast-agent can retry once, even if the model never repeated itself.
+To disable only this retry and keep exact repetition detection, set this in
+`fast-agent.yaml`:
+
+```yaml
+repetition_guard:
+  recover_reasoning_exhaustion: false
+```
+
+Or set the environment variable:
+
+```bash
+export REPETITION_GUARD__RECOVER_REASONING_EXHAUSTION=false
+```
+
+This applies to streamed Chat Completions and Responses. All of these
+conditions must hold:
+
+- the repetition guard is enabled with `max_replacements` of at least 1;
+- the first attempt offers local tools, sets no explicit `max_tokens`,
+  `max_completion_tokens` or `max_output_tokens`, and asks for no structured output;
+- Chat Completions ends with `length` after exposed reasoning, or Responses
+  ends with `status: incomplete` and `incomplete_details.reason: max_output_tokens`;
+- there is no visible answer or tool call;
+- the provider reports complete usage with at least 65,536 completion tokens
+  (including reasoning) and at most 16 tokens outside reasoning;
+- the request can be replayed safely.
+
+On Responses, a limit supplied by the model catalog is not an explicit cap.
+Setting the same value yourself still disables this retry.
+
+The retry adds a temporary user-role note asking for a brief, concrete next
+step. The note never enters conversation history. Recovery happens at most
+once per request; a second length stop is returned as `MAX_TOKENS`. Both
+calls keep their usage and cost, so the retry can incur additional charges.
+
+When the option is off, fast-agent still classifies the stop. An ATIF step
+records `length_recovery_skip: recovery_disabled` only when the response
+would otherwise have qualified. Other exclusions keep their own reasons
+(for example `explicit_limit`, `no_tools` or `token_threshold`). See
+[ATIF output-limit diagnostics](../guides/atif.md#diagnose-an-output-limit).
 
 ## Example Full Configuration
 

@@ -1906,6 +1906,13 @@ class ImageGenRuntime:
                 details=start_detail,
             )
             progress_started = True
+            trace.canonical(
+                "generate_media",
+                modality="image",
+                prompt=prompt,
+                model={"name": self._resolved.model},
+                candidate_count=n,
+            )
             await _notify_handler_progress(0.0, 2.0, start_detail)
             if self._resolved.is_openai_family:
                 openai_args: dict[str, Any] = {

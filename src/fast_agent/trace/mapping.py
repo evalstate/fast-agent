@@ -543,6 +543,7 @@ def agent_step(
     turn: TurnUsage | None = None,
     partial: bool = False,
     failure: BaseException | None = None,
+    repetition_guard: dict[str, object] | None = None,
 ) -> dict[str, Any]:
     """Live attempts own their usage; only standalone messages need history channels."""
     if not live:
@@ -602,7 +603,8 @@ def agent_step(
             else "provider_error"
         )
     thoughts = channel_texts(message, REASONING)
-    if failed:
+    discarded = bool(repetition_guard and repetition_guard.get("discarded"))
+    if failed or discarded:
         # Count suppressed content without projecting it. A transport failure may
         # have only the empty assistant placeholder, not an actual response.
         omitted = sum(
@@ -612,7 +614,7 @@ def agent_step(
         thoughts, parts = [], []
         redactions = (
             [_policy_omission()]
-            if isinstance(failure, RepetitionDetected)
+            if discarded or isinstance(failure, RepetitionDetected)
             else [_policy_omission(omitted)]
             if omitted
             else []
@@ -628,7 +630,7 @@ def agent_step(
     content.extend(parts)
 
     actions = []
-    calls = {} if failed else message.tool_calls or {}
+    calls = {} if failed or discarded else message.tool_calls or {}
     order_inferred = sum(map(bool, (thoughts, parts, calls))) > 1
     for call_id, call in calls.items():
         uid = action_ids[call_id]
@@ -665,7 +667,8 @@ def agent_step(
                 stream_events_received=failure.events_received if idle else None,
                 timeout_seconds=failure.timeout_seconds if idle else None,
                 usage_status=usage_status(turn, partial=partial),
-                empty_response=True if not content and not failed else None,
+                repetition_guard=repetition_guard,
+                empty_response=True if not content and not failed and not discarded else None,
                 error_content_omitted=True if failed else None,
                 remediation=remediation,
                 # The normalized message separates these channels; it cannot

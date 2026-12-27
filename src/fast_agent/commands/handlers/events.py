@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
@@ -25,7 +26,7 @@ from fast_agent.utils.markdown import escape_markdown_table_cell, markdown_code_
 from fast_agent.utils.text import strip_casefold
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import AsyncGenerator, Mapping, Sequence
 
     from fast_agent.commands.context import CommandContext
     from fast_agent.interfaces import AgentProtocol
@@ -194,12 +195,7 @@ async def handle_events(
 
     try:
         if action == "select" and not rest:
-            if await _handle_select(ctx, outcome, aggregator):
-                await _persist_session_events(
-                    ctx,
-                    cast("AgentProtocol", agent),
-                    create_if_missing=bool(aggregator.events.persistable_subscriptions()),
-                )
+            await _handle_select(ctx, outcome, aggregator, cast("AgentProtocol", agent))
         elif action == "list" and len(rest) <= 1:
             text = await _render_event_types(aggregator, rest[0] if rest else None)
             _add_markdown(outcome, text, "events list")
@@ -300,15 +296,31 @@ async def _persist_session_events(
         logger.warning("Failed to persist session event subscriptions", exc_info=True)
 
 
+@asynccontextmanager
+async def persist_event_changes(
+    ctx: CommandContext, agent: AgentProtocol, manager: EventSubscriptionManager
+) -> AsyncGenerator[None]:
+    """Checkpoint changes made in either the global picker or a server's Events tab."""
+    before = _active_subscriptions_signature(manager)
+    try:
+        yield
+    finally:
+        if _active_subscriptions_signature(manager) != before:
+            await _persist_session_events(
+                ctx, agent, create_if_missing=bool(manager.persistable_subscriptions())
+            )
+
+
 async def _handle_select(
     ctx: CommandContext,
     outcome: CommandOutcome,
     aggregator: _EventsAggregator,
-) -> bool:
+    agent: AgentProtocol,
+) -> None:
     if not isinstance(ctx.io, EventsPickerIO):
         status = _render_status(aggregator)
         _add_markdown(outcome, f"{status}\n\n{EVENTS_USAGE}", "events select")
-        return False
+        return
 
     descriptors_by_server: dict[str, list[EventDescriptor]] = {}
     for name in aggregator.server_names:
@@ -324,21 +336,19 @@ async def _handle_select(
             "No attached server supports the MCP events extension.",
             "events select",
         )
-        return False
+        return
 
-    before = _active_subscriptions_signature(aggregator.events)
-    result = await ctx.io.pick_events(
-        manager=aggregator.events,
-        descriptors_by_server=descriptors_by_server,
-    )
-    mutated = _active_subscriptions_signature(aggregator.events) != before
+    async with persist_event_changes(ctx, agent, aggregator.events):
+        result = await ctx.io.pick_events(
+            manager=aggregator.events,
+            descriptors_by_server=descriptors_by_server,
+        )
     if result is None:
-        return mutated
+        return
     if result.buffer_prefill:
         outcome.buffer_prefill = result.buffer_prefill
     if result.message:
         _add_markdown(outcome, result.message, "events select")
-    return mutated
 
 
 @runtime_checkable

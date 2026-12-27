@@ -1578,6 +1578,8 @@ class ActivityReducer:
         ):
             tail.count += increment
             tail.timestamp = time.time()
+            if last_turn.ended_at is not None:
+                last_turn.sealed_revision += 1
             return last_turn
         return None
 
@@ -1607,6 +1609,8 @@ class ActivityReducer:
             ):
                 tail.count += 1
                 tail.timestamp = time.time()
+                if target_turn is not None and target_turn.ended_at is not None:
+                    target_turn.sealed_revision += 1
                 self.store.notify()
                 return tail
 
@@ -3525,6 +3529,14 @@ class ActivityReducer:
         elif self.tools_expand == "always":
             row.expanded = True
 
+        # Standalone tools can report a result after cancellation.
+        active = self.store.active_turn
+        if active is None or active.turn_id != row.turn_id:
+            for owner in reversed(self.store.turns):
+                if owner.turn_id == row.turn_id:
+                    owner.sealed_revision += 1
+                    break
+
         if not self._has_running_operations() and self.store.world.phase == "running":
             self.set_phase("sending")
         else:
@@ -3735,6 +3747,8 @@ class ActivityReducer:
                         changed = True
                 if changed:
                     item.footer_chips = merged
+                    if turn.ended_at is not None:
+                        turn.sealed_revision += 1
                     self.store.notify()
                 return True
         return False

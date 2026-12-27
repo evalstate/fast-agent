@@ -19,6 +19,36 @@ on the recorded outputs of the published agent attempts. We did **not** rerun th
 agents, change their outputs, or choose a different set of attempts. The original
 trace bundles, model costs, replacement lineage and 4.0 scores remain available.
 
+## fast-agent 0.11.5 reruns
+
+A later run of the same model, route, effort, PTC setting and timeout replaces
+the earlier row in the standings and task averages, regardless of score. The
+[previous DeepSeek run](../../run/?id=tb41-deepseek41-flash1214-max) remains
+available for [comparison](../../compare/?a=tb41-deepseek41-flash1214-max&b=tb41-deepseek41-flash1214-max-fa115-ptc).
+The Astra and Sol runs are separate configurations, not replacements for other
+model versions or effort levels.
+
+- [DeepSeek V4.1 Flash 1214 Max](../../run/?id=tb41-deepseek41-flash1214-max-fa115-ptc):
+  two HF sandbox connections timed out before inference. One was during setup.
+  On `session-window-debug` the workspace probe failed before the prompt was
+  staged, but the verifier still scored the untouched workspace zero. We kept
+  the original result and counted one replacement for each incident. Both
+  replacements scored zero, leaving 61/95.
+- [GPT-6.3 Astra Medium](../../run/?id=tb41-astra63-medium-fa115-ptc):
+  one setup replacement and one Docker verifier-only regrade after a failed
+  verifier download changed the score from 51 to 53/95.
+- [GPT-6.2 Sol Medium](../../run/?id=tb41-sol62-medium-fa115-ptc):
+  four infrastructure replacements and 35 Docker verifier-only regrades after
+  HF sandbox permission failures changed the score from 36 to 49/95. One
+  scored attempt (`production-planning__ribFeCV`) has only its original ATIF
+  v1.8 recording. Both manifests name this exception. We kept its verifier
+  zero and neither reran it nor reconstructed a v2 recording.
+
+For these regrades, the pinned verifier evaluated the original outputs without
+another inference run. Costs count the recorded agent work once. The other 284
+scored trials have both original v1.8 and v2.0 recordings. The run pages describe
+the limits of the integrity checks separately from recording coverage.
+
 ## Glimmer 1.5 recording coverage
 
 Each native Muse Glimmer 1.5 30B run has 95 original ATIF v1 recordings and 94

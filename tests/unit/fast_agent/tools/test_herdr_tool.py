@@ -183,13 +183,17 @@ async def test_interactive_startup_and_literal_brief_no_result_wait(hc, tmp_path
 
 @pytest.mark.asyncio
 async def test_delegate_records_each_launch_without_changing_template_argv(hc, tmp_path):
+    from fast_agent.trace.writer import journal_path
+    from tests.unit.fast_agent.trace.test_actions import _request
+
     output = tmp_path / "private run.atif.jsonl"
     hc.agent.context.config._fast_agent_no_home = True
     async with trace.capture_run(output, exclude_tool_errors=True):
         paths = []
-        for _ in range(2):
+        trace.model_returned(_request(native="herdr_delegate", template="herdr_delegate"))
+        for call_id in ("native", "dynamic"):
             hc.replies(_CHILD, _IDLE, _AGENT, _SENT)
-            with trace.action("delegate", "herdr_delegate"):
+            with trace.action(call_id, "herdr_delegate"):
                 await hc.delegate()
             run, _, _, send = hc.calls()
             path = Path(run[run.index("--atif2") + 1])
@@ -199,19 +203,43 @@ async def test_delegate_records_each_launch_without_changing_template_argv(hc, t
             paths.append(path)
         assert paths[0] != paths[1]
         hc.replies(_TEMPLATES, {**_TEMPLATE_CHILD, "first_message": {"sent": True}})
-        await hc.delegate(template="reviewer")
+        with trace.action("template", "herdr_delegate"):
+            await hc.delegate(template="reviewer")
         assert "--atif2" not in hc.calls()[1]
 
-    assert str(tmp_path) not in output.read_text()
-    launches = [
+    for path in (journal_path(output), output):
+        text = path.read_text()
+        assert str(tmp_path) not in text
+        assert "child_file" not in text and "hc.launch" not in text
+    rows = [json.loads(line) for line in output.read_text().splitlines()]
+    [native, template] = [
+        a for row in rows if row["type"] == "step" for a in row["step"]["actions"]
+    ]
+    dispatch, overlay = [row["extension"]["data"] for row in rows if row["type"] == "extension"]
+    assert overlay["kind"] == "action.canonical"
+    assert overlay["action_id"] == dispatch["action_id"] != native["action_id"]
+    for action, path in zip([native, overlay], paths, strict=True):
+        assert action["task_id"] == "t2b"
+        assert action["canonical"]["type"] == "subagent"
+        child = action["canonical"]["subagent"]
+        assert child["agent_name"] == "review" and child["prompt"] == "Check"
+        assert child["uri"] == f"private%20run.children/{path.name}"
+    assert template["task_id"] == "t2b"
+    assert "uri" not in template["canonical"]["subagent"]
+
+
+@pytest.mark.asyncio
+async def test_unbound_worker_launch_keeps_terminal_and_link(tmp_path):
+    output = tmp_path / "coordinator.atif.jsonl"
+    async with trace.capture_run(output):
+        trace.worker_launched("t2b", "review", "Check", "coordinator.children/a.atif.jsonl")
+    [launch] = [
         row["extension"]["data"]
         for line in output.read_text().splitlines()
         if (row := json.loads(line))["type"] == "extension"
-        and row["extension"]["data"]["kind"] == "hc.launch"
     ]
-    assert [row["child_file"] for row in launches] == [paths[0].name, paths[1].name, None]
-    assert launches[0]["action_id"] != launches[1]["action_id"]
-    assert all(row["terminal_id"] == "t2b" for row in launches)
+    assert launch["kind"] == "hc.launch" and launch["terminal_id"] == "t2b"
+    assert launch["uri"] == "coordinator.children/a.atif.jsonl"
 
 
 @pytest.mark.asyncio

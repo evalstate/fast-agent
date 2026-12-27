@@ -24,6 +24,7 @@ from fast_agent.core.exceptions import (
     ServerInitializationError,
     walk_exception_chain,
 )
+from fast_agent.core.exit_status import block_fast_exit, exit_status, mark_exit_ready
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.llm.reasoning_effort import reasoning_setting_telemetry_value
 from fast_agent.mcp.connect_targets import redact_mcp_url
@@ -947,6 +948,7 @@ async def _run_cli_flow(
     )
     if one_shot_response is not None and one_shot_response.stop_reason == LlmStopReason.ERROR:
         raise typer.Exit(1)
+    mark_exit_ready("outputs")
     if request.is_repl:
         raise PromptExitError("User requested to exit fast-agent session")
 
@@ -1257,6 +1259,7 @@ def _build_fast_agent(request: AgentRunRequest):
         fast._settings._herdr_override = request.herdr if request.is_repl else bool(request.herdr)
         fast._settings._herdr_worker_parent = request.herdr_worker_parent
 
+    fast._settings._parallel_stdio_startup = request.mode == "interactive" and not request.is_repl
     if not request.is_repl and not runtime_quiet and fast._settings.logger.show_chat:
         # Scrollback installs its own event-bus listener. Prevent the Rich dock
         # from painting during Core.initialize before scrollback owns stdout.
@@ -1852,6 +1855,22 @@ async def run_agent_request(request: AgentRunRequest) -> None:
     _configure_stdio_server_console(request)
 
     fast = _build_fast_agent(request)
+    if (status := exit_status.get()) is not None:
+        settings = fast._settings
+        if request.schema_model:
+            block_fast_exit("python.schema")
+        if settings.otel and settings.otel.enabled:
+            block_fast_exit("telemetry")
+        if status.policy == "auto" and (
+            request.reload
+            or request.watch
+            or request.environment
+            or settings.default_environment != "local"
+            or settings._plugin_tools
+            or settings._plugin_post_user_turn
+            or settings._plugin_tool_call_review
+        ):
+            block_fast_exit("custom_configuration")
     _apply_fast_args(
         fast,
         request,

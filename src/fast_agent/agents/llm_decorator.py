@@ -59,6 +59,7 @@ from fast_agent.constants import (
 from fast_agent.context import Context
 from fast_agent.core.cache_warmer import CacheWarmer
 from fast_agent.core.exceptions import AgentConfigError
+from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.model_resolution import get_context_model_references, resolve_model_reference
 from fast_agent.hooks.hook_messages import show_hook_failure
@@ -318,6 +319,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
             if inspect.isawaitable(close_result):
                 await close_result
         except Exception as exc:
+            block_fast_exit("llm.close.failed")
             logger.debug(
                 "Failed to close LLM resources during agent shutdown",
                 name=self._name,
@@ -374,6 +376,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
             if hook_descriptor.raises_on_failure:
                 logger.exception("Lifecycle hook failed", hook_type=hook_type)
                 raise AgentConfigError(f"Lifecycle hook '{hook_type}' failed", str(exc)) from exc
+            block_fast_exit("agent.shutdown_hook.failed")
             logger.exception("Lifecycle hook failed during shutdown", hook_type=hook_type)
 
     @property
@@ -705,6 +708,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
             try:
                 await clone.shutdown()
             except BaseException as shutdown_exc:
+                block_fast_exit("agent.detached_shutdown.failed")
                 logger.warning(
                     "Failed to shut down incomplete detached agent",
                     data={"agent_name": clone.name, "error": str(shutdown_exc)},

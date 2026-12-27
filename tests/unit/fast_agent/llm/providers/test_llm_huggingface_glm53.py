@@ -1,4 +1,4 @@
-"""HF GLM-5.3 contracts exercised through model resolution and request shaping."""
+"""HF GLM-5.3 and GLM-5.4 contracts exercised through model resolution and request shaping."""
 
 import json
 import os
@@ -268,15 +268,53 @@ async def _stream_response(
     )
 
 
-@pytest.mark.parametrize("model", _MODELS)
-@pytest.mark.parametrize("backend", (*_BACKENDS, "auto"))
+@pytest.mark.parametrize(
+    "model, backend, effort",
+    (
+        ("glm54", "primeintellect", "max"),
+        ("glm54:modal?reasoning=high", "modal", "high"),
+        ("hf.zai-org/GLM-5.4:nebius?reasoning=low", "nebius", "low"),
+    ),
+)
+def test_glm54_hf_request(model: str, backend: str, effort: str) -> None:
+    llm = _llm(model, configured_backend="deepinfra")
+    params = llm.resolved_model.model_params
+    assert params is not None
+    assert params.tokenizes == ["text/plain"]
+    assert llm.usage_accumulator.context_window_size == 1_048_576
+    request = _request(llm)
+    assert request["model"] == f"zai-org/GLM-5.4:{backend}"
+    assert "max_tokens" not in request
+    _assert_reasoning_wire(request, backend, effort)
+
+
+def test_glm54_explicit_budget_keeps_the_configured_window() -> None:
+    llm = _llm("glm?context_window=256k&max_tokens=32768")
+    assert llm.usage_accumulator.context_window_size == 256_000
+    assert _request(llm)["max_tokens"] == 32_768
+
+
+@pytest.mark.parametrize(
+    "backend, limit",
+    (("primeintellect", 943_718), ("modal", 943_718), ("baseten", 262_144), ("mistral", 131_072)),
+)
+def test_glm54_explicit_output_limit(backend: str, limit: int) -> None:
+    llm = _llm(f"hf.zai-org/GLM-5.4:{backend}?max_tokens=1000000")
+    assert _request(llm)["max_tokens"] == limit
+
+
+@pytest.mark.parametrize(
+    "model, backend",
+    [(model, backend) for model in _MODELS for backend in (*_BACKENDS, "auto")]
+    + [("GLM-5.4", "primeintellect"), ("GLM-5.4", "modal")],
+)
 @pytest.mark.parametrize("explicit_suffix", (False, True))
 @pytest.mark.parametrize("with_tools", (False, True))
 @pytest.mark.parametrize(
     "reasoning", ("first.Second sentence", " \tfirst.\n\nSecond  sentence\t \n")
 )
 @pytest.mark.asyncio
-async def test_glm53_reasoning_replay_is_chunk_boundary_invariant(
+async def test_glm_reasoning_replay_is_chunk_boundary_invariant(
     model: str, backend: str, explicit_suffix: bool, with_tools: bool, reasoning: str
 ) -> None:
     suffix = f":{backend}" if explicit_suffix else ""

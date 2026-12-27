@@ -156,6 +156,23 @@ class ServerStatus(BaseModel):
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
+    # Discovery also caches empty lists for unsupported capabilities. A non-empty
+    # catalogue is useful evidence when the capability snapshot is unavailable.
+    @property
+    def has_tools(self) -> bool:
+        count = self.tools_count
+        if count is None and self.tool_cache is not None:
+            count = self.tool_cache.tool_count
+        return bool(count) or (
+            self.server_capabilities is not None and self.server_capabilities.tools is not None
+        )
+
+    @property
+    def has_prompts(self) -> bool:
+        return bool(self.prompts_count) or (
+            self.server_capabilities is not None and self.server_capabilities.prompts is not None
+        )
+
     @property
     def operation_count(self) -> int:
         """Aggregator operations, including discovery and SDK cache hits."""

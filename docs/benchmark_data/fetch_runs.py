@@ -1279,11 +1279,10 @@ def build_run(
         try:
             rules = ("--rules", str(scan_rules)) if scan_rules else ()
             if "bucket" in run:
-                # A job folder with no trial results (an interrupted replacement) has
-                # nothing to scan, and atif-scan rejects an empty input.
-                inputs = [
-                    j["path"] for j in bucket_jobs if any(Path(j["path"]).glob("*__*/result.json"))
-                ]
+                # A job may contain only superseded results (e.g. a replacement
+                # later regraded). Its recording lives with the scored regrade.
+                scored_jobs = {t["bucket_run"] for t in selected}
+                inputs = [j["path"] for j in bucket_jobs if j["id"] in scored_jobs]
                 extra = (
                     "--min-trials",
                     str(per_task),

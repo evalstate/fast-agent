@@ -10,7 +10,7 @@ import signal
 import subprocess
 import sys
 import time
-from contextlib import suppress
+from contextlib import closing, suppress
 from importlib.metadata import version
 from typing import TYPE_CHECKING, Any
 
@@ -350,12 +350,26 @@ main()
         assert env.wait_exit() == 0
 
 
+def _seed_resume_history(tmp_path: Path) -> None:
+    """Seed the isolated CLI home without launching a second agent."""
+    from fast_agent.mcp.prompt import Prompt
+    from fast_agent.mcp.prompt_serialization import save_json
+    from fast_agent.session.session_manager import SessionManager
+
+    manager = SessionManager(cwd=tmp_path, home_override=tmp_path / ".fast-agent")
+    with closing(manager):
+        session = manager.create_session()
+        save_json(
+            [Prompt.user("earlier-seed"), Prompt.assistant("earlier-reply")],
+            str(session.directory / "history_agent.json"),
+        )
+
+
 @pytest.mark.parametrize("resume", [False, True], ids=["fresh", "resume"])
 def test_startup_workbench_queues_and_dispatches_once(tmp_path: Path, resume: bool) -> None:
     env = _PtyEnv(tmp_path, "barrier", *(["--resume"] if resume else []), picker=not resume)
     if resume:
-        cmd = [*env.cli, "--model", "passthrough", "--message", "earlier-seed"]
-        subprocess.run(cmd, cwd=env.work, env=env.env, check=True, capture_output=True, timeout=15)
+        _seed_resume_history(tmp_path)
     with env:
         assert env.master is not None
         if not resume:
@@ -370,7 +384,7 @@ def test_startup_workbench_queues_and_dispatches_once(tmp_path: Path, resume: bo
         second = '***CALL_TOOL delayed__ping {"msg":"follow-up"}\r'
         os.write(env.master, (first + second + "continued").encode())
         env.wait_for(tag)
-        env.drain(0.4)
+        env.wait_for("continued")
         assert not [e for e in env.events() if e.get("event") == "tools_call"]
         assert f"PONG:{tag}" not in env.text()
         (env.ctl / "release").write_text("go\n", encoding="utf-8")
@@ -378,9 +392,6 @@ def test_startup_workbench_queues_and_dispatches_once(tmp_path: Path, resume: bo
         env.wait_for("PONG:follow-up")
         if resume:
             env.wait_for("earlier-seed")
-        env.drain(0.3)
-        calls = [e for e in env.events() if e.get("event") == "tools_call"]
-        assert [call["args"]["msg"] for call in calls] == [tag, "follow-up"]
         env.assert_one_screen()
         os.write(env.master, b"-draft\r")
         env.wait_for("continued-draft")
@@ -388,6 +399,8 @@ def test_startup_workbench_queues_and_dispatches_once(tmp_path: Path, resume: bo
         os.write(env.master, b"\x04")
         env.wait_for(LEAVE_ALT)
         assert env.wait_exit() == 0
+        calls = [e for e in env.events() if e.get("event") == "tools_call"]
+        assert [call["args"]["msg"] for call in calls] == [tag, "follow-up"]
         assert _wait_dead(env.pids()) == []
 
 

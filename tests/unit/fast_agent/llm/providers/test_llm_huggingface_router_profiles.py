@@ -75,6 +75,19 @@ def test_deepseek_0731_routes_by_model_id_apply_route_profiles(
     assert request["reasoning_effort"] == effort
 
 
+@pytest.mark.parametrize("effort", [None, "low", "high", "max"])
+def test_nemochonk_mistral_only_sends_explicit_effort(effort: str | None) -> None:
+    model = "mistralai/NemoChonk-Nano-95B-A7B-Preview:mistral"
+    query = f"?reasoning={effort}" if effort else ""
+    request = _factory_request(f"hf.{model}{query}")
+    assert request["model"] == model
+    assert "max_tokens" not in request
+    if effort is None:
+        assert "reasoning_effort" not in request
+    else:
+        assert request["reasoning_effort"] == effort
+
+
 @pytest.mark.parametrize(
     ("model", "reasoning_strength"),
     (
@@ -1228,6 +1241,8 @@ def test_deepseek_flash_hf_structured_request_phases(
 @pytest.mark.parametrize(
     ("model", "policy"),
     (
+        ("GLM 5.4 (primeintellect)", "defer"),
+        ("GLM 5.4 (modal)", "defer"),
         ("GLM 5.3 (deepinfra)", "defer"),
         ("glm5", "defer"),
         ("kimi26", "defer"),
@@ -1287,6 +1302,8 @@ def test_structured_with_tool_request_model_override_keeps_provider_policy(
         ("minimax2.5", "json_schema"),
         ("glimmer", "json_object"),
         ("glm", "json_schema"),
+        ("glm53", "json_schema"),
+        ("hf.zai-org/GLM-5.4:baseten", "json_object"),
         ("glm53flash", "json_schema"),
         ("hf.zai-org/GLM-5.3:together", "json_object"),
         ("hf.moonshotai/Kimi-K2.6:novita", "json_object"),
@@ -1551,6 +1568,7 @@ def test_glm52_disabled_efforts_use_none(setting: str) -> None:
         ("hf.thinkingmachines/Inkling-2-Small:together", "minimal"),
         ("hf.thinkingmachines/Inkling-2-Small", "minimal"),
         ("deepseek41-hf", "low"),
+        ("glm54", "low"),
         ("glm53", "low"),
         ("glm53flash", "low"),
         ("kimi", "low"),

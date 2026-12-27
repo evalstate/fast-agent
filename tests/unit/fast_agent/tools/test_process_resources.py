@@ -1,4 +1,8 @@
-import time
+import asyncio
+import gc
+import threading
+import weakref
+from contextvars import ContextVar
 from pathlib import Path
 
 import pytest
@@ -139,23 +143,49 @@ def test_resource_observation_reports_pressure_and_high_cpu() -> None:
     assert "process tree CPU 100% of 2.0-core capacity, 5 processes" in observation
 
 
-@pytest.mark.asyncio
-async def test_sampler_timeout_never_waits_for_blocked_collector() -> None:
-    def blocked_collector(
-        working_directory: str,
-        pid: int | None,
-    ) -> ProcessResourceSnapshot:
-        del working_directory, pid
-        while True:
-            time.sleep(1)
+@pytest.mark.parametrize("cancel", [False, True], ids=["timeout", "cancel"])
+def test_blocked_sample_does_not_pin_loop_or_spawn_more_workers(cancel: bool) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    workers: list[threading.Thread] = []
 
-    sampler = process_resources._ProcessResourceSampler(blocked_collector)
-    started = time.monotonic()
+    def collect(_cwd: str, _pid: int | None) -> ProcessResourceSnapshot:
+        workers.append(threading.current_thread())
+        started.set()
+        release.wait(timeout=5)
+        return _snapshot()
 
-    snapshot = await sampler.sample("/workspace", 1, timeout_seconds=0.01)
+    sampler = process_resources._ProcessResourceSampler(collect)
 
-    assert snapshot is None
-    assert time.monotonic() - started < 0.2
+    async def request() -> weakref.ReferenceType[asyncio.AbstractEventLoop]:
+        # A worker must not inherit application state on free-threaded Python.
+        ContextVar("caller_loop").set(asyncio.get_running_loop())
+        task = asyncio.create_task(
+            sampler.sample("/workspace", 1, timeout_seconds=1 if cancel else 0.01)
+        )
+        assert await asyncio.to_thread(started.wait, 1)
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            assert await asyncio.wait_for(task, 1) is None
+        # A stuck syscall must not accumulate more workers or stale requests.
+        assert await sampler.sample("/workspace", 2) is None
+        return weakref.ref(asyncio.get_running_loop())
+
+    try:
+        loop = asyncio.run(request())
+        gc.collect()
+        assert loop() is None
+    finally:
+        release.set()
+        for worker in workers:
+            worker.join(timeout=1)
+
+    assert len(workers) == 1
+    assert not workers[0].is_alive()
+    assert asyncio.run(sampler.sample("/other", 3)) == _snapshot()
 
 
 @pytest.mark.asyncio

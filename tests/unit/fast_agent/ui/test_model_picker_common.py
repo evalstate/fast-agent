@@ -95,6 +95,15 @@ def test_format_catalog_model_entry_label_includes_tags_and_description() -> Non
     )
 
 
+def test_hf_picker_leads_with_deepseek_1214_and_replaces_hy4_flash() -> None:
+    snapshot = build_snapshot(defer_oauth=True, defer_adc=True)
+    for source in ("curated", "all"):
+        options = model_options_for_provider(snapshot, Provider.HUGGINGFACE, source=source)
+        assert options[0].spec == "hf.deepseek-ai/DeepSeek-V4.1-Flash-1214:fireworks-ai"
+        assert any(option.preset_token == "hy4.1-flash" for option in options)
+        assert not any("tencent/hy4-flash" in option.spec.lower() for option in options)
+
+
 def test_google_picker_offers_helium_instead_of_hydrogen() -> None:
     snapshot = build_snapshot(config_payload={})
     for source in ("curated", "all"):

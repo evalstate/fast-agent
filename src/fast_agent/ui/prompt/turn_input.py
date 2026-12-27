@@ -567,9 +567,8 @@ class TurnInputReader:
 
         async def _run() -> None:
             try:
-                items = await loop.run_in_executor(
-                    None,
-                    lambda: self._collect_completions(completer, document, explicit=explicit),
+                items = await asyncio.to_thread(
+                    self._collect_completions, completer, document, explicit=explicit
                 )
             except asyncio.CancelledError:
                 return

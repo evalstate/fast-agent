@@ -43,7 +43,7 @@ ACP sessions are always connection-scoped.
 `/set-model` supports short aliases from fast-agent's curated Hugging Face list, including:
 
 - `kimi`
-- `glm`
+- `glm` or `glm54` (GLM-5.4 via Prime Intellect)
 - `deepseek-hf` (DeepSeek V4.1 Flash)
 - `kimi25` (thinking profile)
 - `qwen35` (thinking profile)

@@ -30,6 +30,7 @@ from fast_agent.mcp.stdio_tracking_simple import tracking_stdio_client
 from fast_agent.mcp.transport_tracking import ChannelEvent, ChannelName
 from fast_agent.net import SafeAsyncHTTPTransport as _SafeAsyncHTTPTransport
 from fast_agent.net import normalize_http_origin
+from fast_agent.net.tls_trust import http_tls_context
 from fast_agent.utils.count_display import format_count
 from fast_agent.utils.text import strip_casefold
 from fast_agent.utils.transports import uses_mcp_remote_transport
@@ -342,58 +343,46 @@ def _create_transport(
             user_auth_headers=sorted(prepared_auth.user_auth_keys),
         )
 
-    if config.transport == "sse":
+    url = config.url
+
+    def make_client(
+        headers: dict[str, str] | None = None,
+        timeout: httpx2.Timeout | None = None,
+        auth: httpx2.Auth | None = None,
+    ) -> httpx2.AsyncClient:
+        options: dict[str, Any] = {}
         if config.disallow_private_networks:
-
-            def _safe_sse_httpx_client_factory(
-                headers: dict[str, str] | None = None,
-                timeout: httpx2.Timeout | None = None,
-                auth: httpx2.Auth | None = None,
-            ) -> httpx2.AsyncClient:
-                return httpx2.AsyncClient(
-                    headers=headers,
-                    timeout=timeout,
-                    auth=auth,
-                    follow_redirects=True,
-                    trust_env=False,
-                    transport=_SafeAsyncHTTPTransport(
-                        allowed_local_origins=config.allowed_local_origins,
-                        allowed_private_origins=config.allowed_private_origins,
-                    ),
-                )
-
-            return sse_client(
-                config.url,
-                prepared_auth.headers,
-                sse_read_timeout=config.read_transport_sse_timeout_seconds,
-                httpx_client_factory=_safe_sse_httpx_client_factory,
-                auth=prepared_auth.oauth_provider,
+            # The pinned transport handles TLS itself, including redirects.
+            options["trust_env"] = False
+            options["transport"] = _SafeAsyncHTTPTransport(
+                allowed_local_origins=config.allowed_local_origins,
+                allowed_private_origins=config.allowed_private_origins,
             )
+            if config.transport == "sse":
+                options["follow_redirects"] = True
+        elif url.lower().startswith("https://"):
+            options["verify"] = http_tls_context()
+        if config.transport == "http":
+            options["event_hooks"] = _http_diagnostic_hooks(server_name, hooks)
+        return httpx2.AsyncClient(headers=headers, timeout=timeout, auth=auth, **options)
+
+    if config.transport == "sse":
         return sse_client(
-            config.url,
+            url,
             prepared_auth.headers,
             sse_read_timeout=config.read_transport_sse_timeout_seconds,
+            httpx_client_factory=make_client,
             auth=prepared_auth.oauth_provider,
         )
 
-    client_kwargs: dict[str, Any] = {
-        "headers": prepared_auth.headers,
-        "auth": prepared_auth.oauth_provider,
-        "timeout": _http_timeout(config),
-        "event_hooks": _http_diagnostic_hooks(server_name, hooks),
-    }
-    if config.disallow_private_networks:
-        client_kwargs["trust_env"] = False
-        client_kwargs["transport"] = _SafeAsyncHTTPTransport(
-            allowed_local_origins=config.allowed_local_origins,
-            allowed_private_origins=config.allowed_private_origins,
-        )
-    http_client = httpx2.AsyncClient(**client_kwargs)
+    http_client = make_client(
+        prepared_auth.headers, _http_timeout(config), prepared_auth.oauth_provider
+    )
     # Pins belong to individual calls, never the server's default headers.
     http_client.headers.pop(_PRIMITIVE_TAG_HEADER, None)
     return _managed_http_transport_context(
         http_client,
-        streamable_http_client(config.url, http_client=http_client),
+        streamable_http_client(url, http_client=http_client),
     )
 
 

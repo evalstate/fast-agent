@@ -5,7 +5,7 @@ import io
 from importlib.metadata import version
 from typing import TYPE_CHECKING, Any, Final
 
-from openai import AsyncOpenAI, AuthenticationError, DefaultAioHttpClient
+from openai import AsyncOpenAI, AuthenticationError
 from PIL import Image, UnidentifiedImageError
 
 from fast_agent.core.exceptions import ModelConfigError, ProviderKeyError
@@ -25,10 +25,11 @@ from fast_agent.llm.provider.openai.responses_websocket import (
 )
 from fast_agent.llm.provider.request_images import ImageBudget
 from fast_agent.llm.provider_types import Provider
+from fast_agent.llm.repetition import prevent_repetition_replay
 from fast_agent.mcp.mime_utils import guess_mime_type
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Awaitable, Callable, Mapping
 
     import httpx2
     from mcp import Tool
@@ -86,6 +87,25 @@ class CodexResponsesLLM(ResponsesLLM):
         return await super()._apply_prompt_provider_specific(
             multipart_messages, request_params, tools, is_template
         )
+
+    async def _guarded_responses(
+        self,
+        send: Callable[[], Awaitable[tuple[Any, list[str]]]],
+        params: RequestParams,
+        model: str,
+    ) -> tuple[Any, list[str]]:
+        if self._turn_state is not None:
+            # A tool continuation already pinned to a server turn is not stateless.
+            with prevent_repetition_replay():
+                return await super()._guarded_responses(send, params, model)
+
+        async def fresh_attempt() -> tuple[Any, list[str]]:
+            # Both HTTP headers and WS metadata can establish routing state.
+            # A rejected response must not establish it for a replacement.
+            self._turn_state = None
+            return await send()
+
+        return await super()._guarded_responses(fresh_attempt, params, model)
 
     def _observe_response_headers(self, headers: Mapping[str, str]) -> None:
         if self._turn_state is None:
@@ -261,7 +281,8 @@ class CodexResponsesLLM(ResponsesLLM):
             return AsyncOpenAI(
                 api_key=token,
                 base_url=self._base_url(),
-                http_client=DefaultAioHttpClient(
+                max_retries=0,
+                http_client=self._responses_http_client(
                     event_hooks={"response": [self._observe_http_response]}
                 ),
                 default_headers=default_headers,

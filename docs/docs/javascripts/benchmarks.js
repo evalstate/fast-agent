@@ -120,7 +120,7 @@
     var allow = safetyOn();
     var attempts = {};
     data.benchmarks.forEach(function (b) { attempts[b.id] = b.attempts; });
-    var runs = data.runs.map(function (r) {
+    function applyMode(r) {
       if (r.review) {
         var review = Object.assign({}, r.review, { reviewedScore: r.score, reviewedPasses: r.passes, reviewedSe: r.se });
         r = mode !== "recorded"
@@ -144,8 +144,13 @@
         se: clusteredSe(withCodes(r.cells, extra, "a"), attempts[r.benchmark], mode === "recorded" ? "1xa" : "1a"),
         allowance: { added: extra.length, baseScore: r.score, basePasses: r.passes, baseSe: r.se },
       });
+    }
+    return Object.assign({}, data, {
+      runs: data.runs.map(applyMode),
+      archivedRuns: (data.archivedRuns || []).map(applyMode),
+      scoreMode: mode,
+      safetyOn: allow,
     });
-    return Object.assign({}, data, { runs: runs, scoreMode: mode, safetyOn: allow });
   }
   /* A labelled segmented control that re-renders the page and remembers the choice. */
   function modeSwitch(label, aria, options, current, onPick, cls) {
@@ -368,7 +373,7 @@
     data.families.forEach(function (f) {
       families[f.id] = f;
     });
-    data.runs.concat(data.claims).forEach(function (e) {
+    data.runs.concat(data.archivedRuns, data.claims).forEach(function (e) {
       byId[e.id] = e;
     });
     var bench =
@@ -391,6 +396,7 @@
       order: taskOrder(bench.tasks, bench.difficulty),
       full: full,
       runs: data.runs.filter(mine),
+      selectable: data.runs.concat(data.archivedRuns).filter(mine),
       claims: data.claims.filter(mine),
       comparisons: data.comparisons.filter(mine),
       trialsPerRun: bench.tasks.length * bench.attempts,
@@ -1772,6 +1778,16 @@
     h.appendChild(el("p", "fb-mono", m.bench.name + " · " + run.modelString));
     head.appendChild(h);
     root.appendChild(head);
+    [run.supersededBy, run.supersedes].forEach(function (otherId, i) {
+      if (!otherId) return;
+      var other = m.byId[otherId];
+      var row = el("p", "fb-scan__note");
+      row.appendChild(document.createTextNode(i ? "Previous run: " : "Archived run. Superseded by "));
+      row.appendChild(link(runHref(other.id), "", harnessLine(other) + " · " + date(other.date)));
+      row.appendChild(document.createTextNode(" · "));
+      row.appendChild(link(compareHref(run.id, other.id), "", "Compare runs"));
+      root.appendChild(row);
+    });
     if (run.sample) root.appendChild(sampleBanner());
     var banner = scenarioBanner(m, [run]);
     if (banner) root.appendChild(banner);
@@ -1857,6 +1873,10 @@
     }
   }
 
+  function revisionLabel(run) {
+    if (!run.supersededBy && !run.supersedes) return "";
+    return " · " + run.harnessVersion + (run.supersededBy ? " (archived)" : "");
+  }
   function runPicker(m, current) {
     var bar = el("nav", "fb-picker");
     bar.setAttribute("aria-label", "Runs");
@@ -1866,12 +1886,12 @@
     m.data.families.forEach(function (f) {
       var group = el("optgroup");
       group.label = familyName(f);
-      m.runs
+      m.selectable
         .filter(function (r) {
           return r.family === f.id;
         })
         .forEach(function (r) {
-          var o = el("option", "", (r.tier === "ours" ? "" : r.harness + " · ") + title(r) + (r.timeout === "6h" ? " (6h)" : "") + (r.sample ? " (sample)" : ""));
+          var o = el("option", "", (r.tier === "ours" ? "" : r.harness + " · ") + title(r) + (r.timeout === "6h" ? " (6h)" : "") + (r.sample ? " (sample)" : "") + revisionLabel(r));
           o.value = r.id;
           o.selected = r.id === current.id;
           group.appendChild(o);
@@ -1884,7 +1904,7 @@
     // Previous / next run in the picker's order (family, then as listed).
     var seq = [];
     m.data.families.forEach(function (f) {
-      m.runs.forEach(function (r) { if (r.family === f.id) seq.push(r); });
+      m.selectable.forEach(function (r) { if (r.family === f.id) seq.push(r); });
     });
     var at = seq.map(function (r) { return r.id; }).indexOf(current.id);
     var step = el("span", "fb-picker__step");
@@ -2758,8 +2778,8 @@
     [a, b].forEach(function (cur, side) {
       var select = el("select", "fb-select");
       select.setAttribute("aria-label", side ? "Second run" : "First run");
-      m.runs.concat(m.claims).forEach(function (e) {
-        var o = el("option", "", (e.tier === "claim" ? e.source + " claim" : e.harness) + " · " + title(e) + (e.timeout === "6h" ? " (6h)" : "") + (e.sample ? " (sample)" : ""));
+      m.selectable.concat(m.claims).forEach(function (e) {
+        var o = el("option", "", (e.tier === "claim" ? e.source + " claim" : e.harness) + " · " + title(e) + (e.timeout === "6h" ? " (6h)" : "") + (e.sample ? " (sample)" : "") + revisionLabel(e));
         o.value = e.id;
         o.selected = e.id === cur.id;
         select.appendChild(o);

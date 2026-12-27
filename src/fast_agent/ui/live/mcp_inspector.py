@@ -1222,12 +1222,12 @@ def _build_capability_groups(
     server_caps = [
         _CapEntry(
             "tools",
-            "on" if tools else "off",
+            "on" if status.has_tools else "off",
             "listChanged" if (tools and tools.list_changed) else "",
         ),
         _CapEntry(
             "prompts",
-            "on" if prompts else "off",
+            "on" if status.has_prompts else "off",
             "listChanged" if (prompts and prompts.list_changed) else "",
         ),
         _CapEntry("resources", "on" if resources else "off", " · ".join(res_quals)),
@@ -1499,7 +1499,7 @@ def _build_capability_grid_columns(
     completions_cap = sc.completions if sc else None
 
     # Column 1: server primitives
-    if tools or status.tools_count is not None:
+    if status.has_tools:
         tool_parts: list[tuple[str, str]] = []
         if status.tools_count is not None:
             tool_parts.append((str(status.tools_count), "text"))
@@ -1524,7 +1524,7 @@ def _build_capability_grid_columns(
     else:
         skills_item = _GridCapItem("skills", "off", ((dash, "muted"),))
 
-    if prompts or status.prompts_count is not None:
+    if status.has_prompts:
         pr_parts: list[tuple[str, str]] = []
         if status.prompts_count is not None:
             pr_parts.append((str(status.prompts_count), "text"))

@@ -106,7 +106,10 @@ The [model overlay](model_overlays.md) defaults to `.fast-agent/model-overlays/s
 
 ### Connect to llama.cpp or vLLM
 
-Open **My Models** with an empty filter. Select a detected server and press
+Already know the URL? [Connect directly with `--model-url`](providers/custom-endpoints.md)
+without opening the picker.
+
+Otherwise, open **My Models** with an empty filter. Select a detected server and press
 **Enter** to list its models. **Ctrl+R** refreshes the list.
 
 ![My Models finds one llama.cpp model at localhost:9931. vLLM is not detected.](../assets/models/picker/09-local-servers.png)
@@ -394,7 +397,7 @@ The CLI flags `--ptc`, `--ptc-search`, `--ptc-all` and `--no-ptc` take precedenc
 `--ptc-search` enables PTC and forces [tool search](../ref/config_file.md#tool-search)
 even for small catalogs. `--ptc-all` enables PTC with all function stubs upfront.
 
---8<-- "_generated/ptc_model_defaults.md"
+See [PTC model defaults](../ref/config_file.md#ptc-model-defaults) for the catalog list and provider exceptions.
 
 Canonical PTC uses the same `shell`, `process`, and file functions for every model;
 model-specific shell names, profiles, and edit preferences apply only to direct mode.
@@ -601,7 +604,15 @@ Reasoning, Verbosity and Task Budget settings are also available from the `/mode
 
 --8<-- "_generated/streaming_timeout_defaults.md"
 
-Set the maximum time between provider stream events with `streaming_timeout`:
+For local and custom OpenAI-compatible endpoints (`generic`, `openresponses`,
+and dedicated HF endpoints), the automatic limits are 600 seconds for stream
+startup and 300 seconds between events. On Responses SSE, the initial
+`response.created`, `response.queued`, and `response.in_progress` events
+share the startup allowance while the server processes the prompt. Reasoning
+and tool argument deltas count as activity. A request can run longer than
+either limit while events keep arriving.
+
+Set `streaming_timeout` to override **both** limits:
 
 - `responses.gpt-5.5?streaming_timeout=300` waits up to 300 seconds between events.
 - `responses.gpt-5.5?streaming_timeout=none` disables stream-idle enforcement.

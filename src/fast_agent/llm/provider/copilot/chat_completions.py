@@ -444,7 +444,9 @@ class CopilotChatCompletionsLLM(broker.CopilotProviderMixin, OpenAILLM):
     def _openai_client(self) -> AsyncOpenAI:
         from fast_agent.llm.provider.copilot.openai_client import create_openai_client
 
-        return create_openai_client(self._copilot_endpoint.get())
+        return create_openai_client(
+            self._copilot_endpoint.get(), ssl_context=self._provider_ssl_context
+        )
 
     async def _normalize_chat_completion_files(
         self,

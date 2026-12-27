@@ -84,6 +84,8 @@ LIVE_STYLES: dict[str, str] = {
     "code.pill": "bright_black reverse",
     "pill.idle": "bright_black reverse",
     "pill.active": "bold cyan reverse",
+    "attachment.tile": "cyan reverse",
+    "attachment.tile_missing": "red reverse",
     "tab.active": "bold cyan underline",
     "tree.branch": "dim magenta",
     "needs_you": "reverse yellow",

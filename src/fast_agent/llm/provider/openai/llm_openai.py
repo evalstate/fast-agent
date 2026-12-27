@@ -112,7 +112,6 @@ from fast_agent.utils.text import strip_casefold, strip_to_none
 if TYPE_CHECKING:
     from collections.abc import AsyncIterable, AsyncIterator, Callable
     from pathlib import Path
-    from ssl import SSLContext
 
     from mcp import Tool
     from openai import AsyncOpenAI
@@ -125,6 +124,7 @@ if TYPE_CHECKING:
     from openai.types.completion_usage import CompletionUsage
 
     from fast_agent.config import OpenAISettings
+    from fast_agent.llm.usage_tracking import RequestUsage
 
 _logger = get_logger(__name__)
 
@@ -368,6 +368,8 @@ class OpenAILLM(
     # Config section name override (falls back to provider value)
     config_section: str | None = None
     provider_profile: ClassVar[OpenAIProviderProfile | None] = None
+
+    _supports_repetition_guard: ClassVar[bool] = True
 
     # Chat Completions can retain the cached tool prefix with tool_choice="none".
     supports_compaction_tool_schemas: ClassVar[bool] = True
@@ -638,31 +640,15 @@ class OpenAILLM(
 
     @property
     def _classify_provider_tls_errors(self) -> bool:
-        # These subclasses supply their own SDK client and trust policy.
-        return self.provider not in (Provider.AZURE, Provider.COPILOT)
-
-    @cached_property
-    def _chat_ssl_context(self) -> SSLContext | None:
-        """One trust decision per provider, shared by discovery and fresh SDK clients."""
-        from fast_agent.llm.provider.tls_trust import resolve_provider_tls
-
-        base_url = self._effective_openai_base_url()
-        if base_url and base_url.lower().startswith("http://"):
-            return None
-        config = self.context.config
-        trust = resolve_provider_tls(config.provider_tls_trust if config else "auto")
-        if trust.fallback:
-            self.logger.warning(
-                "No Linux system CA store found; using certifi for verified provider HTTPS.",
-                data={"source": trust.source},
-            )
-        return trust.context
+        return True
 
     @cached_property
     def _runtime_probe_cache(self) -> RuntimeProbeCache | None:
         # Do not share authenticated discovery results or failures across trust contexts.
-        context = self._chat_ssl_context
-        return RuntimeProbeCache(context) if context is not None else None
+        base_url = self._effective_openai_base_url()
+        if base_url and base_url.lower().startswith("http://"):
+            return None
+        return RuntimeProbeCache(self._provider_ssl_context)
 
     def _openai_client(self) -> AsyncOpenAI:
         """
@@ -674,14 +660,8 @@ class OpenAILLM(
         """
         from openai import DefaultAioHttpClient
 
-        context = self._chat_ssl_context
-        # Keep local HTTP usable without a CA store. Do not let a redirect
-        # start HTTPS with implicit roots instead of the configured trust policy.
-        make_client = (
-            partial(DefaultAioHttpClient, verify=context)
-            if context is not None
-            else partial(DefaultAioHttpClient, follow_redirects=False)
-        )
+        options = self._provider_http_options(self._effective_openai_base_url())
+        make_client = partial(DefaultAioHttpClient, **options)
         return _build_provider_client(self, make_client)
 
     def _emit_tool_notification_fallback(
@@ -1582,6 +1562,8 @@ class OpenAILLM(
         finally:
             if monitor and guard:
                 guard.visible_match = monitor.visible_match
+                guard.stream_veto = monitor.stream_veto
+                guard.length_trailer = monitor.length_trailer
 
     async def _discard_repetition(self, hit: RepetitionDetected, *, stream: Any = None) -> None:
         """Seal the rejected inference even if cleanup is interrupted."""
@@ -1651,6 +1633,47 @@ class OpenAILLM(
             raise RepetitionError("repetition_unsafe_replay", "no context for recovery note")
         return {**arguments, "messages": messages}
 
+    def _recover_reasoning_limit(
+        self,
+        request: _OpenAICompletionRequest,
+        result: _OpenAICompletionResponse,
+        usage: RequestUsage,
+    ) -> bool:
+        """One completed, metered reasoning-only length stop, before history is updated."""
+        guard = usage.guard
+        if not guard or not result.streamed:
+            return False
+        choices = _openai_choices(result.response)
+        if not choices or getattr(choices[0], "finish_reason", None) != "length":
+            return False
+
+        args = request.arguments
+        extra = args.get("extra_body") or {}
+        skip = None
+        if any(body.get("response_format") is not None for body in (args, extra)):
+            skip = "structured"
+        elif not args.get("tools") or args.get("tool_choice") == "none":
+            skip = "no_tools"
+        elif any(key in extra for key in ("model", "tools", "tool_choice")):
+            skip = "request_override"
+        elif any(
+            body.get(field) is not None
+            for body in (args, extra)
+            for field in ("max_tokens", "max_completion_tokens")
+        ):
+            skip = "explicit_limit"
+        guard.length_recovery_skip = guard.length_exclusion(usage, request_skip=skip)
+        if guard.length_recovery_skip:
+            return False
+        # Validate the existing replay restrictions before discarding anything.
+        # An ineligible reply must retain its original MAX_TOKENS semantics.
+        try:
+            self._repetition_arguments(args, replace(guard, generation=2, exhaustion_recovery=True))
+        except RepetitionError:
+            guard.length_recovery_skip = "unsafe_replay"
+            return False
+        return self._discard_reasoning_exhaustion(usage)
+
     def _uses_prompt_image_limits(self) -> bool:
         return False
 
@@ -1697,7 +1720,7 @@ class OpenAILLM(
             if request.learned_image_limit is not None:
                 _save_stream_request(capture_filename, arguments)
             if usage:
-                usage.chat_dispatched()
+                usage.guard_dispatched()
             return await await_stream_start(
                 client.chat.completions.create(**arguments, timeout=_openai_streaming_timeout()),
                 timeout_seconds=timeout,
@@ -1769,7 +1792,9 @@ class OpenAILLM(
             await self._discard_repetition(hit, stream=stream)
             raise
         except EmptyStreamError as exc:
-            if not self._fallback_to_non_streaming_on_empty_stream(request.model_name):
+            if (
+                guard and guard.exhaustion_recovery
+            ) or not self._fallback_to_non_streaming_on_empty_stream(request.model_name):
                 self._record_stream_outcome(
                     timed_stream.timing,
                     error=exc,
@@ -1911,23 +1936,33 @@ class OpenAILLM(
                         arguments=self._repetition_arguments(normalized_request.arguments, guard),
                     )
                     if usage and usage.response_id is None:
-                        self.logger.warning(
-                            f"Repetition detected; retrying {guard.generation - 1}/{guard.max_replacements}"
-                        )
+                        if guard.exhaustion_recovery:
+                            self.logger.warning(
+                                "Reasoning exhausted the output budget; retrying once with a tool-use hint"
+                            )
+                        else:
+                            self.logger.warning(
+                                f"Repetition detected; retrying {guard.generation - 1}/{guard.max_replacements}"
+                            )
                         image_fit = usage.image_fit
-                        usage.begin_attempt(cause="repetition")
+                        cause = (
+                            "reasoning_exhaustion" if guard.exhaustion_recovery else "repetition"
+                        )
+                        usage.begin_attempt(cause=cause)
                         if image_fit is not None:
                             self._record_image_fit(
-                                image_fit, wire_format="chat_completions", trigger="repetition"
+                                image_fit, wire_format="chat_completions", trigger=cause
                             )
                 try:
                     result = await self._create_openai_streaming_response(
                         client, wire_request, capture_filename
                     )
+                    if usage and self._recover_reasoning_limit(wire_request, result, usage):
+                        continue
                     break
                 except RepetitionDetected:
                     assert guard is not None
-                    if guard.generation > guard.max_replacements:
+                    if guard.exhaustion_recovery or guard.generation > guard.max_replacements:
                         raise RepetitionError(
                             "repetition_exhausted", "replacement limit reached"
                         ) from None

@@ -26,6 +26,7 @@ from fast_agent.constants import (
 )
 from fast_agent.context import Context
 from fast_agent.core.exceptions import ModelConfigError
+from fast_agent.core.exit_status import ExitStatus, exit_status
 from fast_agent.core.logging.events import EventFilter
 from fast_agent.core.logging.transport import AsyncEventBus, FileTransport
 from fast_agent.llm.provider.openai.codex_responses import (
@@ -49,6 +50,7 @@ from fast_agent.llm.provider.openai.responses_websocket import (
     _SdkWebSocket,
     _websocket_handshake_error_detail,
     build_ws_headers,
+    close_websocket_connection,
     connect_websocket,
     merge_headers_case_insensitive,
     resolve_responses_ws_url,
@@ -1193,6 +1195,24 @@ class _ConnectionFactory:
         connection = ManagedWebSocketConnection(session=_FakeSession(), websocket=_FakeWebSocket())
         self.created.append(connection)
         return connection
+
+
+@pytest.mark.asyncio
+async def test_failed_websocket_close_still_closes_session_and_vetoes_fast_exit() -> None:
+    class BrokenSocket(_FakeWebSocket):
+        async def close(self) -> None:
+            raise RuntimeError("close failed")
+
+    connection = ManagedWebSocketConnection(session=_FakeSession(), websocket=BrokenSocket())
+    status = ExitStatus(policy="fast")
+    token = exit_status.set(status)
+    try:
+        await close_websocket_connection(connection)
+    finally:
+        exit_status.reset(token)
+
+    assert connection.session.closed
+    assert status.blockers
 
 
 @pytest.mark.asyncio
@@ -2603,12 +2623,15 @@ async def test_connect_websocket_dials_responses_path_with_query() -> None:
     async with serve(handler, "127.0.0.1", 0) as server:
         port = next(iter(server.sockets)).getsockname()[1]
         connection = await connect_websocket(
-            url=f"ws://127.0.0.1:{port}/v1/responses?api-version=x&a=1&a=2",
+            url=(
+                f"ws://127.0.0.1:{port}/v1/responses"
+                "?api-version=2026-08-01&route=one&route=two#ignored"
+            ),
             headers={"Authorization": "Bearer test"},
         )
         await connection.session.close()
 
-    assert paths == ["/v1/responses?api-version=x&a=1&a=2"]
+    assert paths == ["/v1/responses?api-version=2026-08-01&route=one&route=two"]
 
 
 @dataclass

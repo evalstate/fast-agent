@@ -6,9 +6,11 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import unquote
 
 from rich.text import Text
 
+from fast_agent.ui.live.draft_tokens import DraftFileAliases
 from fast_agent.ui.live.model import QueuedInputMessage
 from fast_agent.ui.live.queue_preview import queue_display_body, queue_source_label
 from fast_agent.ui.live.queue_state import is_editable_queued_input
@@ -66,6 +68,46 @@ def _matches_history_query(text: str, query: str) -> bool:
     return all(term in haystack or _is_subsequence(term, haystack) for term in terms)
 
 
+class _FilePreviews:
+    """Keep compact rows, but identify ambiguous attachment labels in the detail pane."""
+
+    def __init__(self) -> None:
+        self._paths: dict[str, set[str]] = {}
+        self._files: dict[str, dict[str, str]] = {}
+
+    def compact(self, raw: str) -> str:
+        aliases = DraftFileAliases()
+        display, _ = aliases.load(raw)
+        if "[" not in display:
+            return display
+
+        # Keep literal bracket rows as well: a tile may compact to that exact prompt.
+        files = self._files[raw] = {}
+        for _, label, token in aliases.clone():
+            ref = token.removeprefix("^file:").replace("\\", "/")
+            decoded = unquote(ref)
+            path = decoded if decoded.isprintable() else ref
+            self._paths.setdefault(label, set()).add(path)
+            files[label] = path
+        return display
+
+    def hints(self, raw: str, display: str) -> tuple[Text, ...]:
+        hints: list[Text] = []
+        for label, path in self._files.get(raw, {}).items():
+            others = self._paths[label] - {path}
+            if not others and display not in self._files:
+                continue
+            # Detail lines clip on the right. Start with parent/name and grow as needed.
+            parts = path.split("/")
+            suffix = "/".join(parts[-2:])
+            parts = parts[:-2]
+            while parts and any(other.endswith("/" + suffix) for other in others):
+                suffix = parts.pop() + "/" + suffix
+            hint = f"…/{suffix}" if parts else suffix
+            hints.append(Text(sanitize_display_text(hint, preserve_newlines=False), style="dim"))
+        return tuple(hints)
+
+
 def _detail_lines_for_text(text: str) -> tuple[Text, ...]:
     raw_lines = text.splitlines()
     if not raw_lines:
@@ -90,7 +132,8 @@ class HistorySearchSheet(FilterListNavMixin):
         *,
         initial_query: str = "",
     ) -> None:
-        entries: list[tuple[int, str]] = []
+        self._previews = _FilePreviews()
+        entries: list[tuple[int, str, str]] = []
         seen: set[str] = set()
         for raw in reversed(history):
             if not raw or not raw.strip():
@@ -98,16 +141,21 @@ class HistorySearchSheet(FilterListNavMixin):
             if raw in seen:
                 continue
             seen.add(raw)
-            entries.append((len(entries) + 1, raw))
+            entries.append((len(entries) + 1, raw, self._previews.compact(raw)))
 
-        self._entries: list[tuple[int, str]] = entries
+        self._entries: list[tuple[int, str, str]] = entries
         self._nav = FilterListNav(query=initial_query, page_step=_PAGE_STEP)
         self._show_detail: bool = True
 
-    def _filtered_entries(self) -> list[tuple[int, str]]:
+    def _filtered_entries(self) -> list[tuple[int, str, str]]:
         if not self._query.strip():
             return self._entries
-        return [item for item in self._entries if _matches_history_query(item[1], self._query)]
+        return [
+            item
+            for item in self._entries
+            if _matches_history_query(item[1], self._query)
+            or _matches_history_query(item[2], self._query)
+        ]
 
     def _clamp_cursor(self, count: int) -> None:
         if count <= 0:
@@ -120,13 +168,13 @@ class HistorySearchSheet(FilterListNavMixin):
         self._clamp_cursor(len(filtered))
 
         rows: list[SheetRow] = []
-        for recency_idx, entry in filtered:
-            line_count = max(1, len(entry.splitlines()))
+        for recency_idx, _raw, display in filtered:
+            line_count = max(1, len(display.splitlines()))
             meta = f"{line_count} lines" if line_count > 1 else ""
             rows.append(
                 SheetRow(
                     key=f"history-{recency_idx}",
-                    label=_collapse_multiline(entry),
+                    label=_collapse_multiline(display),
                     meta=meta,
                     trail=f"#{recency_idx}" if cols >= 100 else "",
                 )
@@ -134,11 +182,12 @@ class HistorySearchSheet(FilterListNavMixin):
 
         detail: SheetDetail | None = None
         if self._show_detail and filtered:
-            recency_idx, selected_text = filtered[self._cursor]
-            detail_lines = _detail_lines_for_text(selected_text)
+            recency_idx, raw, selected_display = filtered[self._cursor]
+            prompt = _detail_lines_for_text(selected_display)
+            detail_lines = prompt + self._previews.hints(raw, selected_display)
             max_scroll = max(0, len(detail_lines) - 1)
             self._detail_scroll = max(0, min(max_scroll, self._detail_scroll))
-            line_count = len(detail_lines)
+            line_count = len(prompt)
             detail = SheetDetail(
                 lines=detail_lines,
                 title="prompt",
@@ -208,10 +257,7 @@ class HistorySearchSheet(FilterListNavMixin):
             scroll_delta = detail_scroll_delta(event)
             if scroll_delta is not None:
                 if self._show_detail and filtered:
-                    max_scroll = max(0, len(_detail_lines_for_text(filtered[self._cursor][1])) - 1)
-                    self._detail_scroll = max(
-                        0, min(max_scroll, self._detail_scroll + scroll_delta)
-                    )
+                    self._detail_scroll = max(0, self._detail_scroll + scroll_delta)
                 return SheetStep()
 
             handled, mutated = self._nav.handle_filter_key(name)
@@ -452,15 +498,21 @@ class QueueSheet:
             self._on_change()
         return True
 
-    def _detail_lines_for_item(self, item: QueuedInputMessage) -> tuple[Text, ...]:
-        return _detail_lines_for_text(queue_display_body(item))
-
     def frame(self) -> SheetFrame:
         items = self._current_items()
         selected = self._sync_selection(items)
+        previews = _FilePreviews()
+        selected_display = ""
         rows: list[SheetRow] = []
         for item in items:
-            body = _collapse_multiline(queue_display_body(item))
+            display = (
+                previews.compact(item.text)
+                if is_editable_queued_input(item)
+                else queue_display_body(item)
+            )
+            if item is selected:
+                selected_display = display
+            body = _collapse_multiline(display)
             source_label = queue_source_label(item)
             if item.source == "hc_peer":
                 body = _strip_md_heading_prefix(body)
@@ -482,7 +534,9 @@ class QueueSheet:
 
         detail: SheetDetail | None = None
         if self._show_detail and selected is not None:
-            detail_lines = self._detail_lines_for_item(selected)
+            detail_lines = _detail_lines_for_text(selected_display)
+            if is_editable_queued_input(selected):
+                detail_lines += previews.hints(selected.text, selected_display)
             max_scroll = max(0, len(detail_lines) - 1)
             self._detail_scroll = max(0, min(max_scroll, self._detail_scroll))
             if selected.source == "hc_peer":
@@ -636,10 +690,7 @@ class QueueSheet:
             scroll_delta = detail_scroll_delta(event)
             if scroll_delta is not None:
                 if self._show_detail and selected is not None:
-                    max_scroll = max(0, len(self._detail_lines_for_item(selected)) - 1)
-                    self._detail_scroll = max(
-                        0, min(max_scroll, self._detail_scroll + scroll_delta)
-                    )
+                    self._detail_scroll = max(0, self._detail_scroll + scroll_delta)
                 return SheetStep()
 
             return SheetStep()

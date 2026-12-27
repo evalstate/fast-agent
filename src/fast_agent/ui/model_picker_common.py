@@ -777,8 +777,12 @@ def _static_provider_models(provider: Provider) -> list[str]:
     return [
         f"{provider.config_name}.{model}"
         for model in ModelSelectionCatalog.static_model_ids(provider)
-        # Keep Hydrogen available on Vertex but out of the Developer API picker.
-        if provider != Provider.GOOGLE or model != "gemini-4-hydrogen"
+        # Keep these IDs directly addressable without reintroducing them in "All".
+        if (provider, model)
+        not in {
+            (Provider.GOOGLE, "gemini-4-hydrogen"),
+            (Provider.HUGGINGFACE, "tencent/hy4-flash"),
+        }
     ]
 
 

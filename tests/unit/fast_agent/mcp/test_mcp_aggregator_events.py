@@ -7,7 +7,7 @@ import pytest
 from mcp_types import ServerCapabilities
 
 from fast_agent.context import Context
-from fast_agent.mcp.events_extension import ListEventsResult, PollEventsResult
+from fast_agent.mcp.events_extension import EventHeaderMap, ListEventsResult, PollEventsResult
 from fast_agent.mcp.mcp_aggregator import MCPAggregator
 
 
@@ -25,7 +25,9 @@ async def test_events_extension_routes_requests_to_the_named_server() -> None:
     calls: list[tuple[str, str, str, bool, bool, dict[str, Any]]] = []
 
     class _FakeClient:
-        async def list_events(self, *, cursor: str | None = None) -> ListEventsResult:
+        async def list_events(
+            self, *, cursor: str | None = None, header_maps: dict[str, EventHeaderMap]
+        ) -> ListEventsResult:
             calls.append(("client", "list_events", "", True, True, {"cursor": cursor}))
             return ListEventsResult(events=[])
 
@@ -37,6 +39,7 @@ async def test_events_extension_routes_requests_to_the_named_server() -> None:
             cursor: str | None = None,
             max_age_ms: int | None = None,
             max_events: int | None = None,
+            header_map: EventHeaderMap,
         ) -> PollEventsResult:
             calls.append(
                 (

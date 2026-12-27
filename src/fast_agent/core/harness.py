@@ -6,7 +6,7 @@ import asyncio
 import re
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar
 
@@ -18,6 +18,7 @@ from fast_agent.core.agent_instance_factory import (
     CallableAgentInstanceFactory,
 )
 from fast_agent.core.exceptions import PromptExitError
+from fast_agent.core.exit_status import block_fast_exit, exit_status, mark_exit_ready
 from fast_agent.core.harness_persistence import (
     CallbackHarnessSessionPersistence,
     FileHarnessSessionPersistence,
@@ -25,7 +26,11 @@ from fast_agent.core.harness_persistence import (
 )
 from fast_agent.core.live_session_registry import InMemoryLiveSessionRegistry
 from fast_agent.core.run_lifecycle import FastAgentRunLifecycle, FastAgentRunLifecycleState
-from fast_agent.core.shutdown import TUI_SHUTDOWN_TIMEOUT_SECONDS, ShutdownBudget
+from fast_agent.core.shutdown import (
+    TUI_SHUTDOWN_TIMEOUT_SECONDS,
+    ShutdownBudget,
+    suppress_shutdown_error,
+)
 from fast_agent.tools.environment_registry import environment_name
 from fast_agent.types import (
     AgentAuth,
@@ -605,6 +610,18 @@ class AgentHarness:
         exc: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
+        if exc_type is not None and not isinstance(exc, PromptExitError):
+            block_fast_exit("harness.error")
+        # __aenter__ calls us on partial initialization, too.
+        if (
+            self._sessions is None
+            or self._runtime is None
+            or self._local_environment is None
+            or self._lifecycle is None
+            or self._lifecycle_state is None
+        ):
+            block_fast_exit("harness.incomplete")
+
         shutdown_budget = (
             ShutdownBudget(TUI_SHUTDOWN_TIMEOUT_SECONDS, reason="interactive_exit")
             if isinstance(exc, PromptExitError)
@@ -628,16 +645,18 @@ class AgentHarness:
             async def close_runtime() -> None:
                 assert self._runtime is not None
                 for instance in list(self._runtime.managed_instances):
-                    with suppress(Exception):
+                    with suppress_shutdown_error("instance.shutdown"):
                         await self._dispose_instance(instance)
                 if (
                     self._shell_environment is not None
                     and environment_name(self._shell_environment) is not None
                 ):
-                    with suppress(Exception):
+                    with suppress_shutdown_error("environment"):
                         await self._shell_environment.close()
+                else:
+                    block_fast_exit("environment.unmanaged")
                 if self._local_environment is not None:
-                    with suppress(Exception):
+                    with suppress_shutdown_error("harness.local"):
                         await self._local_environment.close()
 
             if shutdown_budget is None:
@@ -665,6 +684,9 @@ class AgentHarness:
 
         if shutdown_budget is not None:
             shutdown_budget.complete()
+
+        if (status := exit_status.get()) is not None and not status.blockers:
+            mark_exit_ready("runtime")
 
     async def session(
         self,
@@ -846,7 +868,12 @@ class AgentHarness:
         if self._runtime is None:
             await instance.shutdown()
             return
-        await self._fast_agent._dispose_agent_instance(self._runtime, instance)
+        # The session registry suppresses disposal errors to keep closing other sessions.
+        try:
+            await self._fast_agent._dispose_agent_instance(self._runtime, instance)
+        except Exception:
+            block_fast_exit("instance.shutdown.failed")
+            raise
 
 
 def _resolve_instance_factory(

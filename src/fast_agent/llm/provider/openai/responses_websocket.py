@@ -8,7 +8,6 @@ import re
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict, cast
 from urllib.parse import urlparse, urlunparse
@@ -17,7 +16,8 @@ from aiohttp import WSMsgType
 from openai import AsyncOpenAI
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from fast_agent.core.shutdown import write_shutdown_trace
+from fast_agent.core.exit_status import block_fast_exit
+from fast_agent.core.shutdown import suppress_shutdown_error, write_shutdown_trace
 from fast_agent.llm.provider.openai.responses_events import (
     is_responses_failure_event,
     is_responses_terminal_event,
@@ -29,6 +29,7 @@ from fast_agent.utils.numeric import int_or_none
 from fast_agent.utils.text import collapse_whitespace, strip_str_to_none
 
 if TYPE_CHECKING:
+    from ssl import SSLContext
     from types import TracebackType
 
     from openai.types.websocket_connection_options import WebSocketConnectionOptions
@@ -62,6 +63,7 @@ class _SdkWebSocketConnectionOptions(ResponsesWebSocketKeepaliveOptions, total=F
     close_timeout: float | None
     max_size: int | None
     open_timeout: float | None
+    ssl: SSLContext
 
 
 class ResponsesWebSocketError(RuntimeError):
@@ -146,6 +148,16 @@ def _to_attr_object(value: Any) -> Any:
     if isinstance(value, list):
         return [_to_attr_object(item) for item in value]
     return value
+
+
+def is_responses_websocket_headers_frame(event: object) -> bool:
+    """Recognize Copilot's untyped metadata without ignoring other untyped frames."""
+    if not isinstance(event, _AttrObjectView) or event._data.keys() != {"headers"}:
+        return False
+    headers = event._data["headers"]
+    return isinstance(headers, _AttrObjectView) and all(
+        isinstance(value, str) for value in headers._data.values()
+    )
 
 
 def _stream_event_started(event_type: str | None) -> bool:
@@ -549,6 +561,7 @@ class ManagedWebSocketConnection:
     last_used_monotonic: float = 0.0
     reuse_key: str | None = field(default=None, repr=False)
     session_state: WebSocketSessionState = field(default_factory=WebSocketSessionState)
+    close_failed: bool = False
 
 
 async def connect_websocket(
@@ -557,6 +570,7 @@ async def connect_websocket(
     headers: Mapping[str, str],
     timeout_seconds: float | None = None,
     keepalive_options: ResponsesWebSocketKeepaliveOptions | None = None,
+    ssl_context: SSLContext | None = None,
     client: AsyncOpenAI | None = None,
 ) -> ManagedWebSocketConnection:
     """Dial with an optional dedicated client, transferring ownership to this helper.
@@ -582,6 +596,8 @@ async def connect_websocket(
         # two-second total shutdown budget.
         "close_timeout": RESPONSES_WEBSOCKET_CLOSE_TIMEOUT_SECONDS,
     }
+    if ssl_context is not None:
+        websocket_options["ssl"] = ssl_context
     if keepalive_options is not None:
         if "ping_interval" in keepalive_options:
             websocket_options["ping_interval"] = keepalive_options["ping_interval"]
@@ -590,7 +606,7 @@ async def connect_websocket(
     manager = client.responses.connect(
         extra_headers=dict(headers),
         # The SDK forwards these options to websockets.connect but its generated
-        # TypedDict doesn't yet include open_timeout or Ping keepalive options.
+        # TypedDict omits ssl, open_timeout and Ping keepalive options.
         websocket_connection_options=cast("WebSocketConnectionOptions", websocket_options),
         # Keep SDK reconnect disabled. Fast-agent owns response-aware replay and
         # resets connection-local continuation state before retrying.
@@ -634,6 +650,8 @@ async def close_websocket_connection(connection: ManagedWebSocketConnection) -> 
             try:
                 await connection.websocket.close()
             except Exception:
+                connection.close_failed = True
+                block_fast_exit("websocket.close.failed")
                 websocket_outcome = "failed"
         if not connection.session.closed:
             try:
@@ -665,9 +683,9 @@ async def _close_connection_attempt(
     client: AsyncOpenAI,
     manager: ResponsesConnectionManagerLike,
 ) -> None:
-    with suppress(Exception):
+    with suppress_shutdown_error("websocket.manager_cleanup"):
         await manager.__aexit__(None, None, None)
-    with suppress(Exception):
+    with suppress_shutdown_error("websocket.client_cleanup"):
         await client.close()
 
 

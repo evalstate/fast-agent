@@ -73,6 +73,7 @@ if TYPE_CHECKING:
     from fast_agent.mcp.aggregator_status import ServerStatus
     from fast_agent.mcp.definition_tags import ServerToolCacheMode, ServerToolCacheState
     from fast_agent.mcp.events_extension import EventDescriptor
+    from fast_agent.mcp.events_subscriptions import EventServerSnapshot
     from fast_agent.skills.mcp_registry import McpRegistrySkill
     from fast_agent.skills.mcp_runtime import McpSkillListSkillsResult
     from fast_agent.tools.tool_surface import ToolContextCounts
@@ -1071,6 +1072,35 @@ class ToolCapabilitySheet(FilterListNavMixin):
         return SheetStep()
 
 
+def _event_row(item: EventsPickerItem, *, marked: bool, scoped: bool = False) -> SheetRow:
+    label = item.name if scoped else f"{item.server_name}/{item.name}"
+    sub = item.subscription
+    if sub is not None:
+        mode = "wake" if sub.wake else "passive"
+        meta = f"{mode} · {sub.delivered} delivered · {sub.status}"
+        if scoped and sub.arguments:
+            label += f" ({item.arguments_text})"
+        return SheetRow(
+            key=item.row_key,
+            label=label,
+            marked=marked,
+            meta=meta,
+            dim=item.is_dimmed,
+            trail=sub.delivery if scoped else "",
+        )
+    req = item.required_args
+    req_txt = f"({', '.join(f'{a}*' for a in req)})" if req else ""
+    delivery = "/".join(item.descriptor.delivery) if item.descriptor else ""
+    desc = (item.descriptor.description or "").strip() if item.descriptor else ""
+    return SheetRow(
+        key=item.row_key,
+        label=label,
+        marked=marked,
+        meta=" · ".join(p for p in (req_txt, delivery, desc) if p),
+        dim=item.is_dimmed,
+    )
+
+
 class EventsPickerSheet:
     """Interactive live sheet for ``/events`` and ``/events select``."""
 
@@ -1187,39 +1217,7 @@ class EventsPickerSheet:
         )
         active_tab = st.group_index % len(st.groups) if st.groups else 0
         visible = st.visible
-        rows: list[SheetRow] = []
-        for item in visible:
-            is_sub = st.is_item_subscribed(item)
-            if item.kind == "subscribed" and item.subscription is not None:
-                sub = item.subscription
-                mode = "wake" if sub.wake else "passive"
-                meta = f"{mode} · {sub.delivered} delivered · {sub.status}"
-                rows.append(
-                    SheetRow(
-                        key=f"sub:{sub.key}",
-                        label=f"{item.server_name}/{item.name}",
-                        folded=None,
-                        marked=item.is_active,
-                        meta=meta,
-                        dim=item.is_dimmed,
-                    )
-                )
-            else:
-                req = item.required_args
-                req_txt = f"({', '.join(f'{a}*' for a in req)})" if req else ""
-                delivery = "/".join(item.descriptor.delivery) if item.descriptor else ""
-                desc = (item.descriptor.description or "").strip() if item.descriptor else ""
-                meta_parts = [p for p in (req_txt, delivery, desc) if p]
-                rows.append(
-                    SheetRow(
-                        key=f"avail:{item.server_name}:{item.name}",
-                        label=f"{item.server_name}/{item.name}",
-                        folded=None,
-                        marked=is_sub,
-                        meta=" · ".join(meta_parts),
-                        dim=item.is_dimmed,
-                    )
-                )
+        rows = tuple(_event_row(item, marked=st.is_item_subscribed(item)) for item in visible)
 
         preview: tuple[Text, ...] = ()
         detail = None
@@ -1247,7 +1245,7 @@ class EventsPickerSheet:
             active_tab=active_tab,
             query=st.query,
             query_placeholder="type to filter events…",
-            rows=tuple(rows),
+            rows=rows,
             cursor=st.cursor,
             preview=preview,
             detail=detail,
@@ -1536,11 +1534,6 @@ def _format_prompt_trail(entry: _McpPromptEntry) -> str:
     return ""
 
 
-def _server_has_prompts(status: ServerStatus) -> bool:
-    sc = status.server_capabilities
-    return bool((sc is not None and sc.prompts is not None) or status.prompts_count is not None)
-
-
 def _server_has_resources(status: ServerStatus) -> bool:
     sc = status.server_capabilities
     return bool(sc is not None and sc.resources is not None)
@@ -1591,9 +1584,44 @@ class _McpSkillList:
         return "no skills"
 
 
-type _McpItemTab = Literal["tools", "prompts", "resources", "skills"]
+@dataclass(slots=True)
+class _McpEventList:
+    controller: EventsPickerController | None = None
+    error: str = ""
+    selected: EventsPickerItem | None = None
+
+    def reconcile(self) -> tuple[tuple[EventsPickerItem, ...], int]:
+        """Follow the selected subscription, not its position in the live list."""
+        if self.controller is None:
+            return (), -1
+        items = self.controller.server_items()
+        cursor = 0
+        if self.selected is not None:
+            key = self.selected.row_key
+            for index, item in enumerate(items):
+                if item.row_key == key:
+                    cursor = index
+                    break
+                # A toggle replaces the offer with its default subscription
+                # (or vice versa), never with a different argument set.
+                if item.name == self.selected.name and (
+                    item.subscription is None
+                    or (item.is_active and not item.subscription.arguments)
+                ):
+                    cursor = index
+        self.selected = items[cursor] if items else None
+        return items, cursor if items else -1
+
+    @property
+    def empty_message(self) -> str:
+        if self.error:
+            return f"error loading events: {sanitize_display_text(self.error[:500])}"
+        return "loading…" if self.controller is None else "no events"
+
+
+type _McpItemTab = Literal["tools", "prompts", "resources", "events", "skills"]
 type _McpView = Literal["list", "connection", "activity", "cache"] | _McpItemTab
-_ITEM_TABS: tuple[_McpItemTab, ...] = ("tools", "prompts", "resources", "skills")
+_ITEM_TABS: tuple[_McpItemTab, ...] = ("tools", "prompts", "resources", "events", "skills")
 # SKILL.md is untrusted and re-wrapped every frame, so bound what a preview holds.
 _SKILL_PREVIEW_MAX_CHARS = 40_000
 _SKILL_PREVIEW_MAX_LINES = 1_000
@@ -1630,6 +1658,8 @@ class McpServerSheet:
         read_tools: Callable[[str], Awaitable[tuple[ToolEntry, ...]]] | None = None,
         list_prompts: Callable[[str], Awaitable[Sequence[Any]]] | None = None,
         list_resources: Callable[[str], Awaitable[Sequence[Any]]] | None = None,
+        load_events: Callable[[str], Awaitable[EventsPickerController]] | None = None,
+        event_snapshot: Callable[[str], EventServerSnapshot | None] | None = None,
         list_skills: Callable[[str, bool], Awaitable[McpSkillListSkillsResult]] | None = None,
         preview_skill: Callable[[str, str], Awaitable[str]] | None = None,
         is_skill_active: Callable[[str, str], bool] | None = None,
@@ -1650,6 +1680,10 @@ class McpServerSheet:
         self._show_tool_detail = True
         self._list_prompts = list_prompts
         self._list_resources = list_resources
+        self._load_events = load_events
+        self._event_snapshot = event_snapshot
+        self._events: dict[str, _McpEventList] = {}
+        self._event_mutations: set[str] = set()
         self._list_skills = list_skills
         self._preview_skill = preview_skill
         self._is_skill_active = is_skill_active
@@ -1728,9 +1762,9 @@ class McpServerSheet:
             reload_tools = self._tools_loader(srv, refresh=True)
             await reload_tools()
         elif (
-            self._view == "skills"
+            self._view in ("events", "skills")
             and (srv := self._current_server_name()) is not None
-            and (effect := self._maybe_fetch_tab(srv, "skills").effect) is not None
+            and (effect := self._maybe_fetch_tab(srv, self._view).effect) is not None
         ):
             await effect()
 
@@ -1743,20 +1777,17 @@ class McpServerSheet:
         if st is not None:
             if st.tool_cache is not None or srv in self._stale_cache:
                 tabs.append(SheetTab("cache", key="cache"))
-            caps = st.server_capabilities
             count = st.tools_count
             if count is None and st.tool_cache is not None:
                 count = st.tool_cache.tool_count
-            if self._read_tools is not None and (
-                count is not None or (caps is not None and caps.tools is not None)
-            ):
+            if self._read_tools is not None and st.has_tools:
                 if self._view == "tools" and self._tools.loaded:
                     count = len(self._tools.entries)
                 badge = str(count) if count is not None else ""
                 if self._view == "tools" and self._tools.state != _ToolFilter.ALL:
                     badge += f"/{len(self._tools.catalog)} · {self._tools.state}"
                 tabs.append(SheetTab("tools", key="tools", badge=badge))
-            if self._list_prompts is not None and _server_has_prompts(st):
+            if self._list_prompts is not None and st.has_prompts:
                 if srv in self._prompts_cache:
                     p_badge = str(len(self._prompts_cache[srv]))
                 elif st.prompts_count is not None:
@@ -1769,6 +1800,12 @@ class McpServerSheet:
                     str(len(self._resources_cache[srv])) if srv in self._resources_cache else ""
                 )
                 tabs.append(SheetTab("resources", key="resources", badge=r_badge))
+            if self._load_events is not None and st.mcp_events_enabled:
+                events = self._events.get(srv)
+                badge = ""
+                if events and events.controller:
+                    badge = str(len(events.controller.state.available_by_server[srv]))
+                tabs.append(SheetTab("events", key="events", badge=badge))
             if self._list_skills is not None and st.mcp_skills_enabled:
                 skills = self._skills.get(srv)
                 s_count = st.skills_count
@@ -1838,6 +1875,24 @@ class McpServerSheet:
     ) -> SheetStep[str | None]:
         if tab == "tools":
             return SheetStep(effect=self._tools_loader(srv))
+        if tab == "events":
+            load_events = self._load_events
+            if load_events is None or (not force and srv in self._events):
+                return SheetStep()
+            # Replacing the state isolates late responses after refresh/reconnect.
+            previous = self._events.get(srv)
+            events = self._events[srv] = _McpEventList(
+                selected=previous.selected if previous else None
+            )
+
+            async def load() -> None:
+                try:
+                    events.controller = await load_events(srv)
+                    events.reconcile()
+                except Exception as exc:
+                    events.error = str(exc) or type(exc).__name__
+
+            return SheetStep(effect=load)
         if tab == "skills":
             if self._list_skills is None or (not force and srv in self._skills):
                 return SheetStep()
@@ -2002,6 +2057,55 @@ class McpServerSheet:
         idx = max(0, min(self._item_cursor, len(entries) - 1))
         return entries[idx]
 
+    def _event_step(self, srv: str, *, inspect: bool = False) -> SheetStep[str | None]:
+        events = self._events.get(srv)
+        if events is None or events.controller is None or events.selected is None:
+            return SheetStep()
+        controller = events.controller
+        item = events.selected
+        if prefill := item.prefill_command():
+            return SheetStep(done=True, result=f"@prefill:{prefill}")
+        if inspect:
+            self._toggle_item_detail()
+            return SheetStep()
+        if self._guard_mutation() or srv in self._event_mutations:
+            return SheetStep()
+        if item.subscription is None and not item.is_subscribable:
+            self._status_msg = f"{item.name} is not subscribable"
+            self._status_kind = "warning"
+            return SheetStep()
+
+        async def toggle() -> None:
+            try:
+                # Never turn a stale subscribe into an update of a subscription
+                # created elsewhere, or act on a different row after a refresh.
+                if self._events.get(srv) is not events or self._guard_mutation():
+                    return
+                key = item.row_key
+                if not any(row.row_key == key for row in controller.server_items()):
+                    self._status_msg = "subscriptions changed — check selection"
+                    self._status_kind = "warning"
+                    return
+                if item.subscription is not None:
+                    await controller.unsubscribe_item(item.subscription.key)
+                else:
+                    await controller.subscribe_item(item)
+            finally:
+                self._event_mutations.discard(srv)
+            if current := self._events.get(srv):
+                current.reconcile()
+            if self._event_snapshot and srv in self._statuses:
+                self._statuses[srv] = self._statuses[srv].model_copy(
+                    update={"mcp_events_subscriptions": self._event_snapshot(srv)}
+                )
+            if self._current_server_name() == srv and self._view == "events":
+                self._status_msg = controller.state.status_message
+                self._status_kind = _events_status_kind(self._status_msg)
+
+        # The guard must survive Ctrl+R replacing this server's controller.
+        self._event_mutations.add(srv)
+        return SheetStep(effect=toggle)
+
     def _current_skill_entry(self, srv: str) -> McpRegistrySkill | None:
         state = self._skills.get(srv)
         if state is None or not state.entries:
@@ -2054,14 +2158,17 @@ class McpServerSheet:
             )
         else:
             body = Text("loading SKILL.md…", style=resolve_style("muted"))
+        return self._wrapped_detail(body, title=entry.name, meta="SKILL.md")
+
+    def _wrapped_detail(self, body: Text, *, title: str = "", meta: str = "") -> SheetDetail:
         # Match the host's split pane when wide, or its full-width drawer otherwise.
         width = int(self._last_cols * 0.56) - 6 if self._last_cols >= 96 else self._last_cols - 4
         lines = _wrap_cell_text(body, max(20, width))
         self._item_detail_scroll = max(0, min(len(lines) - 1, self._item_detail_scroll))
         return SheetDetail(
             lines=tuple(lines),
-            title=entry.name,
-            meta="SKILL.md",
+            title=title,
+            meta=meta,
             scroll=self._item_detail_scroll,
         )
 
@@ -2208,6 +2315,7 @@ class McpServerSheet:
             msg = await self._reconnect_server(target_srv)
             self._prompts_cache.pop(target_srv, None)
             self._resources_cache.pop(target_srv, None)
+            self._events.pop(target_srv, None)
             self._skills.pop(target_srv, None)
             await self._reload_after_change(target_srv, msg or f"reconnected {target_srv}")
 
@@ -2245,8 +2353,8 @@ class McpServerSheet:
             self._status_msg = "refreshing resources…"
             self._status_kind = "info"
             return self._maybe_fetch_tab(srv, "resources", force=True)
-        if self._view == "skills" and srv is not None:
-            return self._maybe_fetch_tab(srv, "skills", force=True)
+        if self._view in ("events", "skills") and srv is not None:
+            return self._maybe_fetch_tab(srv, self._view, force=True)
         if self._refresh_status is None:
             return SheetStep()
         self._status_msg = "refreshing…"
@@ -2255,6 +2363,7 @@ class McpServerSheet:
         async def _do_refresh() -> None:
             self._prompts_cache.clear()
             self._resources_cache.clear()
+            self._events.clear()
             self._skills.clear()
             await self._reload_status()
             self._status_msg = "refreshed"
@@ -2463,6 +2572,55 @@ class McpServerSheet:
                     status_kind=self._status_kind,
                     hints=r_hints,
                     empty_message=r_empty,
+                )
+
+            if self._view == "events":
+                events = self._events.get(cur_srv)
+                items, cursor = events.reconcile() if events else ((), -1)
+                current = items[cursor] if items else None
+                event_detail = None
+                enter = space = None
+                if current:
+                    if self._show_item_detail or self._compact:
+                        display = replace(current, server_name=self._statuses[cur_srv].server_name)
+                        body = sanitize_display_text(format_event_detail_text(display))
+                        event_detail = self._wrapped_detail(Text(body))
+                    if current.prefill_command():
+                        enter = "prefill"
+                    elif not turn_active and cur_srv not in self._event_mutations:
+                        if current.subscription:
+                            space = "unsubscribe" if current.is_active else "remove"
+                        elif current.is_subscribable:
+                            space = "subscribe"
+                actions = [action_hint("ctrl+r", "refresh"), action_hint("e", "all events")]
+                if len(names) > 1:
+                    actions.insert(0, action_hint("[ ]", "server"))
+                return SheetFrame(
+                    title=f"mcp · {self._statuses[cur_srv].server_name}",
+                    summary=f"{pos_prefix}{cur_insp.meta}",
+                    rows=tuple(
+                        _event_row(item, marked=item.is_active, scoped=True) for item in items
+                    ),
+                    cursor=cursor,
+                    tabs=tabs,
+                    active_tab=active_tab,
+                    detail=event_detail,
+                    tall=True,
+                    fill_height=True,
+                    status=self._status_msg,
+                    status_kind=self._status_kind,
+                    hints=list_hints(
+                        move=bool(items),
+                        enter=enter,
+                        space=space,
+                        actions=actions,
+                        detail=bool(items),
+                        show_scroll=event_detail is not None,
+                        in_subview=True,
+                    ),
+                    empty_message=events.empty_message
+                    if events
+                    else "events not loaded — ctrl+r to load",
                 )
 
             if self._view == "skills":
@@ -2749,6 +2907,8 @@ class McpServerSheet:
     def _handle_item_key(self, cur_srv: str, event: KeyEvent) -> SheetStep[str | None]:
         """Item list actions after shared tab navigation."""
         name = event.name
+        if self._view == "events" and name == "enter":
+            return self._event_step(cur_srv, inspect=True)
         if self._view == "skills" and name in ("f1", "enter"):
             return self._toggle_skill_preview(cur_srv)
         if name == "ctrl_f" and self._view == "tools" and self._tools.filterable:
@@ -2783,6 +2943,17 @@ class McpServerSheet:
             showing = self._show_tool_detail if self._view == "tools" else self._show_item_detail
             if showing or self._view == "skills":
                 self._item_detail_scroll = max(0, self._item_detail_scroll + delta)
+            return SheetStep()
+        if self._view == "events":
+            events = self._events.get(cur_srv)
+            if events is not None:
+                items, cursor = events.reconcile()
+                target = step_list_cursor(
+                    cursor, len(items), name, page_step=_PAGE_STEP, row_index=event.row_index
+                )
+                if items and target is not None:
+                    events.selected = items[target]
+                    self._item_detail_scroll = 0
             return SheetStep()
         if self._view == "tools":
             count = len(self._tools.entries)
@@ -2851,6 +3022,8 @@ class McpServerSheet:
             ):
                 return self._toggle_skill_preview(cur_srv)
             if is_space_event(event):
+                if self._view == "events" and cur_srv is not None:
+                    return self._event_step(cur_srv)
                 if self._view in ("tools", "resources"):
                     self._toggle_item_detail()
                 elif not item_tab:

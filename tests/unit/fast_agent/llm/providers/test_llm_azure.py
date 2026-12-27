@@ -27,6 +27,7 @@ class DummyConfig:
     def __init__(self, azure_cfg=None):
         self.azure = azure_cfg or DummyAzureConfig()
         self.logger = DummyLogger()
+        self.provider_tls_trust = "auto"
         self.openai = None  # For compatibility with OpenAIAugmentedLLM
 
     def get(self, key, default=None):

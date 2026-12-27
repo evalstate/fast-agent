@@ -372,6 +372,70 @@ async def test_glimmer_15_discovery_keeps_wire_id_and_live_limits(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("wire_id", "root", "query"),
+    [
+        ("mistralai/NemoChonk-Nano-95B-A7B-Preview", None, ""),
+        ("nano", "mistralai/NemoChonk-Nano-95B-A7B-Preview", ""),
+        ("./mistral-5-nano-mxfp4", None, "profile=mistralai/NemoChonk-Nano-95B-A7B-Preview"),
+    ],
+)
+async def test_vllm_nemochonk_effort_preserves_served_name_and_limits(
+    wire_id: str, root: str | None, query: str
+) -> None:
+    transport = _vllm_transport(wire_id, max_model_len=65_536, root=root)
+    catalog = await discover_model_url_catalog("http://localhost:8000", transport=transport)
+    discovered = await interrogate_model_url_model(
+        catalog=catalog, model_id=wire_id, transport=transport
+    )
+    overlay = build_ephemeral_model_url_overlay(discovered=discovered, catalog=catalog)
+    register_ephemeral_model_overlay(overlay)
+    spec = overlay.name + (f"?{query}" if query else "")
+    prefix = spec + ("&" if query else "?")
+    resolved = ModelFactory.resolve_model_spec(spec)
+    assert resolved.context_window == 65_536
+    assert resolved.max_output_tokens == 65_536
+    assert resolved.model_params is not None
+    assert "image/png" in resolved.model_params.tokenizes
+
+    agent = LlmAgent(AgentConfig("nano"), context=Context(config=Settings()))
+    for effort in (None, "high"):
+        llm = ModelFactory.create_factory(prefix + f"reasoning={effort}" if effort else spec)(agent)
+        assert isinstance(llm, GenericLLM)
+        request = llm._prepare_api_request([], None, llm.default_request_params)
+        assert request["model"] == wire_id
+        assert "max_tokens" not in request
+        if effort is None:
+            assert "reasoning_effort" not in request
+        else:
+            assert request["reasoning_effort"] == effort
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("modalities", [["text"], ["text", "image"]])
+async def test_vllm_gateway_modalities_take_priority_over_explicit_profile(
+    modalities: list[str],
+) -> None:
+    card = {
+        "id": "served",
+        "owned_by": "vllm",
+        "architecture": {"input_modalities": modalities},
+    }
+    transport, _ = _mock_transport({"/v1/models": (200, {"data": [card]})})
+    catalog = await discover_model_url_catalog("http://localhost:8000", transport=transport)
+    discovered = await interrogate_model_url_model(
+        catalog=catalog, model_id="served", transport=transport
+    )
+    overlay = build_ephemeral_model_url_overlay(discovered=discovered, catalog=catalog)
+    register_ephemeral_model_overlay(overlay)
+    resolved = ModelFactory.resolve_model_spec(
+        f"{overlay.name}?profile=mistralai/NemoChonk-Nano-95B-A7B-Preview"
+    )
+    assert resolved.model_params is not None
+    assert ("image/png" in resolved.model_params.tokenizes) == ("image" in modalities)
+
+
+@pytest.mark.asyncio
 async def test_discover_vllm_matches_model_database_by_root_and_overrides_context(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -596,6 +660,78 @@ def test_go_cli_model_url_option_validation_and_routing() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("alias", "root"),
+    [
+        ("new:local", "example/Uncatalogued-Model"),
+        ("oss:local", "openai/gpt-oss-120b"),
+        ("nano:local", "mistralai/NemoChonk-Nano-95B-A7B-Preview"),
+        ("glimmer:local", "meta-models/Muse-Glimmer-1.5-30B"),
+    ],
+)
+def test_model_url_responses_preserves_alias_and_sends_only_explicit_effort(
+    monkeypatch: pytest.MonkeyPatch, alias: str, root: str
+) -> None:
+    transport = _vllm_transport(alias, max_model_len=65536, root=root)
+
+    async def discover(url: str, **kwargs: object):
+        return await discover_model_url_catalog(url, transport=transport, allow_implicit_auth=False)
+
+    monkeypatch.setattr("fast_agent.llm.model_url_discovery.discover_model_url_catalog", discover)
+    spec = _resolve_model_url_model(
+        model_url="http://localhost:8000",
+        model_api="responses",
+        model_auth=None,
+        model_api_key_env=None,
+        requested_model=None,
+        config_path=None,
+        quiet=True,
+    )
+    agent = LlmAgent(AgentConfig("vllm"), context=Context(config=Settings()))
+    for query, expected in [("", None), ("?reasoning=high", {"effort": "high"})]:
+        llm = ModelFactory.create_factory(spec + query)(agent)
+        assert isinstance(llm, OpenResponsesLLM)
+        args = llm._build_response_args([], llm.default_request_params, None)
+        assert args["model"] == alias
+        assert args["store"] is False
+        assert args.get("reasoning") == expected
+        assert not {"reasoning_effort", "max_output_tokens", "include"} & args.keys()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("root", "profile", "encrypted"),
+    [
+        ("gpt-5-mini", None, True),
+        ("gemini-2.5-pro", None, True),
+        ("claude-sonnet-4-6", None, True),
+        ("deepseek-v4-pro", None, False),
+        ("example/Uncatalogued-Model", "gpt-5-mini", True),
+        ("gpt-5-mini", "openai/gpt-oss-120b", False),
+    ],
+)
+async def test_model_url_responses_uses_effective_profile_for_replay(
+    root: str, profile: str | None, encrypted: bool
+) -> None:
+    transport = _vllm_transport("served-alias", max_model_len=65536, root=root)
+    catalog = await discover_model_url_catalog(
+        "http://localhost:8000", transport=transport, allow_implicit_auth=False
+    )
+    discovered = await interrogate_model_url_model(
+        catalog=catalog, model_id="served-alias", transport=transport
+    )
+    overlay = build_ephemeral_model_url_overlay(
+        discovered=discovered, catalog=catalog, use_responses=True
+    )
+    register_ephemeral_model_overlay(overlay)
+    spec = overlay.name + (f"?profile={profile}" if profile else "")
+    llm = ModelFactory.create_factory(spec)(LlmAgent(AgentConfig("vllm")))
+    assert isinstance(llm, OpenResponsesLLM)
+    args = llm._build_response_args([], llm.default_request_params, None)
+    assert args["model"] == "served-alias"
+    assert ("reasoning.encrypted_content" in args.get("include", [])) is encrypted
+
+
 def test_resolve_model_url_model_preserves_query_suffix_and_does_not_print_secret(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -721,7 +857,9 @@ async def test_no_auth_model_url_overlay_constructs_openai_client_without_api_ke
     ],
     ids=["generic-unauthenticated", "generic-explicit-auth", "hf-auth"],
 )
+@pytest.mark.parametrize("use_responses", [False, True])
 async def test_model_url_overlay_suppresses_inherited_provider_and_sdk_ambient_headers(
+    use_responses: bool,
     monkeypatch: pytest.MonkeyPatch,
     url: str,
     model_auth: str | None,
@@ -756,20 +894,25 @@ async def test_model_url_overlay_suppresses_inherited_provider_and_sdk_ambient_h
         discovered=discovered,
         catalog=catalog,
         overlay_name=overlay_name,
+        use_responses=use_responses,
     )
     register_ephemeral_model_overlay(overlay)
 
     context = Context(config=settings)
     agent = LlmAgent(AgentConfig(f"agent-{overlay_name}"), context=context)
     llm = ModelFactory.create_factory(overlay.name)(agent, context=context)
-    assert isinstance(llm, (GenericLLM, HuggingFaceLLM))
+    if use_responses:
+        assert isinstance(llm, OpenResponsesLLM)
+        client = llm._responses_client()
+    else:
+        assert isinstance(llm, (GenericLLM, HuggingFaceLLM))
+        client = llm._openai_client()
     assert llm._default_headers() == {}
-    client = llm._openai_client()
     built = client._build_request(
         FinalRequestOptions(
             method="post",
-            url="/chat/completions",
-            json_data={"model": "served-model", "messages": []},
+            url="/responses" if use_responses else "/chat/completions",
+            json_data={"model": "served-model"},
         )
     )
     lower_headers = {k.lower(): v for k, v in built.headers.items()}

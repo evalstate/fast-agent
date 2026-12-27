@@ -589,8 +589,14 @@ async def interrogate_model_url_model(
             model_alias = details.model_alias
             model_root = model_root or props.model_path
             chat_template_caps = details.chat_template_caps
-        if tokenizes is None and listing.input_modalities is not None:
-            tokenizes = llamacpp_input_tokenizes(listing.input_modalities)
+
+    # Some gateways augment the standard vLLM model card with input modalities.
+    if (
+        catalog.server_kind in {"llamacpp", "vllm"}
+        and tokenizes is None
+        and listing.input_modalities is not None
+    ):
+        tokenizes = llamacpp_input_tokenizes(listing.input_modalities)
     parent = _vllm_base_listing(catalog, listing)
     if parent is not None:
         runtime_context_window = runtime_context_window or parent.max_model_len
@@ -660,6 +666,11 @@ def build_model_url_runtime_model_parameters(
                 "max_output_tokens": max_output_tokens,
                 "tokenizes": tokenizes,
                 "reasoning_effort_spec": live_reasoning_spec,
+                "openresponses_plain_reasoning": (
+                    base_params.model_url_plain_reasoning()
+                    if provider == Provider.OPENRESPONSES
+                    else base_params.openresponses_plain_reasoning
+                ),
                 "default_provider": provider,
             }
         )
@@ -679,6 +690,7 @@ def build_model_url_runtime_model_parameters(
         json_mode="schema",
         reasoning=reasoning_mode,
         reasoning_effort_spec=live_reasoning_spec,
+        openresponses_plain_reasoning=provider == Provider.OPENRESPONSES,
         default_provider=provider,
     )
 
@@ -711,6 +723,7 @@ def build_ephemeral_model_url_overlay(
     catalog: ModelUrlDiscoveryCatalog,
     overlay_name: str | None = None,
     unique_route: bool = False,
+    use_responses: bool = False,
 ) -> LoadedModelOverlay:
     """Build an in-memory runnable overlay for `fast-agent --model-url`."""
     resolved_name = overlay_name or default_model_url_overlay_name(
@@ -720,10 +733,8 @@ def build_ephemeral_model_url_overlay(
     if unique_route and not overlay_name:
         # Keep picker routes distinct without treating their keys as user-chosen aliases.
         resolved_name = f"{resolved_name[:48]}-{uuid4().hex[:16]}"
-    runtime_params = build_model_url_runtime_model_parameters(
-        discovered,
-        provider=catalog.auth.provider,
-    )
+    provider = Provider.OPENRESPONSES if use_responses else catalog.auth.provider
+    runtime_params = build_model_url_runtime_model_parameters(discovered, provider=provider)
     conn_auth, conn_api_key_env, override_api_key = catalog.auth.overlay_connection_auth()
     model_leaf = discovered.listing.model_id.rsplit("/", 1)[-1] or discovered.listing.model_id
     label = discovered.model_alias or model_leaf
@@ -741,7 +752,8 @@ def build_ephemeral_model_url_overlay(
             )
             else None
         ),
-        tokenizes=list(runtime_params.tokenizes),
+        # Only live modalities should override an explicit --model-profile.
+        tokenizes=list(discovered.tokenizes) if discovered.tokenizes is not None else None,
         reasoning_effort_spec=(
             caps.reasoning_effort_override(runtime_params.reasoning_effort_spec)
             if caps is not None
@@ -765,7 +777,7 @@ def build_ephemeral_model_url_overlay(
     )
     manifest = ModelOverlayManifest(
         name=resolved_name,
-        provider=catalog.auth.provider,
+        provider=provider,
         model=discovered.listing.model_id,
         profile=discovered.matched_database_model,
         connection=ModelOverlayConnection(
@@ -789,6 +801,7 @@ def build_ephemeral_model_url_overlay(
         override_api_key=override_api_key,
         preserve_wire_model_name=True,
         isolate_origin_headers=True,
+        default_plain_reasoning=use_responses,
         # Generated names are lookup keys, not user-facing aliases.
         display_name_override=None if overlay_name else model_leaf,
     )

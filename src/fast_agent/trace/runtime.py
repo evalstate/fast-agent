@@ -55,13 +55,19 @@ class _Trajectory:
     incomplete_usage: bool = False
     input_event_id: str | None = None
     status: str | None = None
+    # ATIF derives failure from a terminal max_tokens, not an intermediate one.
+    # Keep this separate from explicit outcomes (e.g. cancellation).
+    last_model_stop: str | None = None
     error_code: str | None = None
     # Correlation IDs can repeat on the next inference. Each dispatch takes
     # its own native ID before yielding; receipts never look up a reused ID.
     declarations: dict[str, str] = field(default_factory=dict)
 
+    def inferred_status(self) -> str:
+        return "failed" if self.last_model_stop == "max_tokens" else "completed"
+
     def final_status(self, failure: BaseException | None = None) -> dict[str, object]:
-        status = self.status or (_failure(failure) if failure else "completed")
+        status = self.status or (_failure(failure) if failure else self.inferred_status())
         if self.error_code and status == "failed":
             return {"status": status, "error": {"code": self.error_code}}
         return {"status": status}
@@ -75,6 +81,9 @@ class _Scope:
     inherit_input: bool = False
     action_id: str | None = None
     native_action_id: str | None = None
+    canonical: dict[str, Any] = field(default_factory=dict)
+    task_id: str | None = None
+    repeated_operation: bool = False
     closed: bool = False
     parent: _Scope | None = None
 
@@ -222,7 +231,11 @@ class Capture:
             self.event(
                 trajectory,
                 trajectory={
-                    "agent": {"name": trajectory.name, "version": self.agent_version},
+                    "agent": {
+                        "name": "fast-agent",
+                        "version": self.agent_version,
+                        "role": trajectory.name,
+                    },
                     "status": "running",
                     **edges,
                 },
@@ -446,6 +459,7 @@ def invocation(
         if trajectory.status not in (None, "completed"):
             note("turn.resumed", previous_status=trajectory.status)
         trajectory.status = None
+        trajectory.last_model_stop = None
         trajectory.error_code = None
         trajectory.input_event_id = None
         try:
@@ -457,7 +471,7 @@ def invocation(
             trajectory.status = _failure(exc)
             raise
         finally:
-            trajectory.status = trajectory.status or "completed"
+            trajectory.status = trajectory.status or trajectory.inferred_status()
             trajectory.busy = False
 
 
@@ -609,9 +623,9 @@ def model_returned(
             turn=usage,
             partial=partial,
             failure=failure,
+            repetition_guard=repetition_guard,
         )
-        if repetition_guard is not None:
-            step["extensions"]["ai.fast-agent"]["repetition_guard"] = repetition_guard
+        scope.trajectory.last_model_stop = step["stop_reason"]
         if input_images is not None:
             step["extensions"]["ai.fast-agent"]["input_images"] = input_images
         # ATIF derives elapsed time from step bounds, not metrics.duration_ms.
@@ -703,6 +717,7 @@ def child(
     agent_name: str,
     *,
     reason: str = "subagent",
+    prompt: str | None = None,
     call_id: str | None = None,
     inherit_input: bool = False,
 ) -> Generator[str | None, None, None]:
@@ -715,17 +730,23 @@ def child(
     with _record(parent):
         edges = {"parent_trajectory_id": parent.trajectory.uid, "parent_reason": reason}
         # Extension-only dispatches cannot be resolved by a native ATIF reader.
-        # Link to the nearest declared action and keep the exact inner edge too.
+        # Link to the nearest declaration; keep the exact inner edge below.
         action_id = parent.native_action_id
         if parent.action_id is None:
             action_id = parent.trajectory.declarations.get(call_id or "")
-        elif parent.action_id != action_id:
-            run.extension(parent, "action.child", {"child_trajectory_id": trajectory.uid})
         if action_id:
             edges["parent_action_id"] = action_id
         if inherit_input and parent.trajectory.input_event_id:
             edges["parent_event_id"] = parent.trajectory.input_event_id
         run.start(trajectory, **edges)
+        linked = reason == "subagent" and _canonical(
+            "subagent",
+            {"trajectory_id": trajectory.uid, "agent_name": agent_name, "prompt": prompt},
+            update=False,
+        )
+        if parent.action_id and parent.action_id != action_id and not linked:
+            # Another child or a different operation already occupies this action.
+            run.extension(parent, "action.child", {"child_trajectory_id": trajectory.uid})
     with _bind(_Scope(run, trajectory, inherit_input=inherit_input, parent=parent)):
         try:
             yield trajectory.uid
@@ -735,6 +756,77 @@ def child(
         finally:
             with _record(parent):
                 run.event(trajectory, trajectory=trajectory.final_status())
+
+
+def canonical(kind: str, **fields: object) -> None:
+    """Describe an operation at dispatch."""
+    _canonical(kind, fields, update=False)
+
+
+def canonical_update(kind: str, **fields: object) -> None:
+    """Complete an already-dispatched operation with observed results."""
+    _canonical(kind, fields, update=True)
+
+
+def worker_launched(terminal_id: str, name: str, prompt: str, uri: str | None) -> None:
+    """Correlate the worker at launch, even if the initial message later fails."""
+    linked = _canonical(
+        "subagent",
+        {"agent_name": name, "prompt": prompt, "uri": uri},
+        update=False,
+        task_id=terminal_id,
+    )
+    if not linked:
+        # A host launch or another launch inside the same call has no free action.
+        note("hc.launch", terminal_id=terminal_id, uri=uri)
+
+
+def _canonical(
+    kind: str, fields: dict[str, object], *, update: bool, task_id: str | None = None
+) -> bool:
+    """Add facts from a resolved implementation, never from the requested tool name.
+
+    Emit a snapshot on each change so even a partial journal preserves dispatch
+    evidence. MCP provenance can accompany one semantic variant. Nested Code
+    Mode calls use their own extension ID, never the enclosing native action.
+    """
+    scope = _active()
+    if scope is None or scope.action_id is None:
+        return False
+    with _record(scope):
+        current = scope.canonical
+        variant = current.get("type", "mcp_tool")
+        if kind == "mcp_tool":
+            key = "mcp"
+            if key in current:
+                return False
+        else:
+            # One declaration, one semantic operation. Never merge two child
+            # launches, or attach a second command's exit to the first.
+            if update:
+                if kind != variant or scope.repeated_operation:
+                    return False
+            elif variant != "mcp_tool":
+                if variant == kind:
+                    scope.repeated_operation = True
+                return False
+            key = variant = kind
+        details = {k: v for k, v in fields.items() if v is not None}
+        updated = {**current, "type": variant, key: {**current.get(key, {}), **details}}
+        if updated == current:
+            return False
+        scope.canonical = updated
+        patch: dict[str, object] = {"canonical": updated}
+        if task_id is not None:
+            scope.task_id = task_id
+        if scope.task_id is not None:
+            patch["task_id"] = scope.task_id
+        if scope.native_action_id == scope.action_id:
+            scope.run.event(scope.trajectory, action={"action_id": scope.action_id, **patch})
+        else:
+            scope.run.extension(scope, "action.canonical", patch)
+        return True
+    return False
 
 
 def _ignore_result(result: CallToolResult) -> None:
@@ -750,11 +842,9 @@ def reject_action(
         return
     run = scope.run
     with _record(scope):
-        data = {"call_id": call_id, "name": name, "reason": reason}
         if native := scope.take_declaration(call_id):
             from fast_agent.trace.mapping import action_rejection
 
-            data["action_id"] = native
             fields = action_rejection(
                 call_id,
                 reason,
@@ -763,7 +853,10 @@ def reject_action(
                 media=run.media,
             )
             run.event(scope.trajectory, action={"action_id": native, **fields})
-        run.extension(scope, "action.rejected", data)
+        else:
+            run.extension(
+                scope, "action.rejected", {"call_id": call_id, "name": name, "reason": reason}
+            )
 
 
 @contextmanager

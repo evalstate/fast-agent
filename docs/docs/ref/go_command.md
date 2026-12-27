@@ -49,9 +49,11 @@ writes only JSON to stdout. See
 - `--url TEXT`: Comma-separated list of HTTP/SSE URLs to connect to directly
 - `--auth TEXT`: Bearer token for authorization with URL-based servers
 - `--client-metadata-url TEXT`: OAuth Client ID Metadata Document URL for URL-based servers when dynamic client registration is not available
-- `--model`, `--models <model_string>`: Select a model for this run (e.g., haiku, sonnet, gpt-4)
-- `--model`, `--models <model1>,<model2>,...`: Run one agent per model in parallel and print a side-by-side comparison of responses
-- `--model-url <url>`: Auto-configure a vLLM, llama.cpp, or generic OpenAI-compatible model endpoint for this run (bare origin or `.../v1`)
+- `--model`, `--models <model_string>`: Select a [model string](../models/index.md#model-string-format) for this run. Use `--model` without a value to open the [model picker](../models/index.md#selecting-a-model).
+- `--model`, `--models <model1>,<model2>,...`: Run one agent per model in parallel and [compare responses side by side](#comparison-mode-multiple-models)
+- `--model-url <url>`: [Connect to vLLM, llama.cpp or another OpenAI-compatible model server](#connecting-directly-to-a-model-endpoint-model-url) using a bare origin or `.../v1`
+- `--model-api <chat|responses>`: Choose Chat Completions (default) or the experimental Responses API for `--model-url`
+- `--model-profile <catalog-model>`: Use a catalog model's capabilities without changing the model name sent to the server
 - `--model-auth <token>`: Bearer token for `--model-url` (optional `Bearer ` prefix; kept in memory only and separate from MCP `--auth`). Prefer `--model-api-key-env` (or `HF_TOKEN` / config) to avoid exposing tokens in shell history or process lists
 - `--model-api-key-env <ENV_VAR>`: Environment variable name containing the API key for `--model-url` (preferred over `--model-auth` for avoiding argv visibility)
 - `--environment`, `-E <name>`: Select a named execution environment from config
@@ -94,8 +96,8 @@ not need to inspect Fast-Agent session files or private message channels.
 - `--resume <id|latest>`: Resume the latest session (or a specific session id) and restore its saved model, web-search/web-fetch state, Delegate/Orchestrate/Harness capability mode, and per-agent shell availability without opening the startup picker. Saved shell access is restored only in the same local workspace; `--no-shell` disables it and `--shell` explicitly enables it. ACP-originated sessions do not inherit shell access. Older sessions without saved shell state require `--shell`. A session already active in another process is rejected; use `fast-agent session fork <id>` to branch its latest committed checkpoint.
 - `--subagents`: Enable the built-in `subagent` tool for the selected or generated agent
 - `--subagent-model <model_string>`: Enable built-in subagents and force every one to use this model
-- `--image-gen` / `--no-image-gen`: Enable or disable the built-in `generate_image` and `edit_image` tools. When enabled without a model, matches the main model's provider (`codexresponses.*` → `codexresponses.gpt-image-2.6-flare`, `openai.*` → `openai.gpt-image-2.6-flare`, `xai.*` → `xai.grok-imagine-image-2.0`, `google.*` → `google.gemini-nano-banana-3`), or falls back to the first available credential (Codex OAuth → `OPENAI_API_KEY` → xAI OAuth/`XAI_API_KEY` → `GOOGLE_API_KEY`)
-- `--image-gen-model <model_string>` (or `--image-gen=<model_string>`): Enable built-in image generation with a specific model or provider shorthand (e.g. `codexresponses.gpt-image-2.6-sunburst`, `openai.gpt-image-2.6-flare`, `xai.grok-imagine-image-2.0`, `google.gemini-nano-banana-3`, `codex`, `openai`, `xai`, `google`, `nano-banana`)
+- `--image-gen` / `--no-image-gen`: Enable or disable the built-in `generate_image` and `edit_image` tools. See [image model selection and defaults](config_file.md#image-generation-settings).
+- `--image-gen-model <model_string>` (or `--image-gen=<model_string>`): Enable image generation with a specific model or provider shorthand.
 - `--prompt-file`, `-p <path or uri>`: Path, HTTP(S) URL, `file://` URI, or `hf://` URI to a prompt file to use (either text or JSON)
 - `--skills-dir`, `--skills <path>`: Override the default skills directory
 - `--stdio "<command> <options>"`: Run the command to attach a STDIO server (enclose arguments in quotes)
@@ -104,7 +106,7 @@ not need to inspect Fast-Agent session files or private message channels.
 - `--shell`, `-x`: Enable a local shell runtime and expose shell tools (canonical `shell` under PTC) (bash or pwsh)
 - `-xx`: Enable both local shell access and built-in subagents
 - `--no-shell`: Disable local shell/filesystem tools, even when skills or agent config request them
-- `--ptc` / `--no-ptc`: Enable or disable [programmatic tool calling](config_file.md#programmatic-tool-calling-ptc), overriding the model string, YAML configuration and model default. Local POSIX environments only.
+- `--ptc` / `--no-ptc`: Enable or disable [programmatic tool calling](config_file.md#programmatic-tool-calling-ptc), overriding the model string, YAML configuration and [model default](config_file.md#ptc-model-defaults). Local POSIX environments only.
 - `--ptc-search`: Enable PTC and force [tool search](config_file.md#tool-search) for eligible functions even when their stubs total 32 KiB or less. Cannot be combined with `--ptc-all` or `--no-ptc`.
 - `--ptc-all`: Enable PTC with all function stubs upfront. Cannot be combined with `--ptc-search` or `--no-ptc`.
 - `--reload`: Enable manual AgentCard reloads with `/reload`
@@ -114,8 +116,6 @@ not need to inspect Fast-Agent session files or private message channels.
 - `--tui`: Use the classic interactive interface (deprecated; removed in 0.12.0). Cannot be combined with Live or one-shot options.
 - `--timeout`, `-t <seconds>`: Maximum one-shot execution duration for `--message` or `--prompt-file` runs
 
---8<-- "_generated/ptc_model_defaults.md"
-
 Global CLI options (apply to all subcommands):
 
 - `--quiet`, `-q`: Disable progress display and logging
@@ -123,38 +123,37 @@ Global CLI options (apply to all subcommands):
 
 ### Examples
 
-Note - you may omit `go` when supplying command line options.
+You can omit `go` when passing options. Most examples use your default model.
+For explicit selection, set `MODEL` to a [model string](../models/index.md#model-string-format)
+in your shell. For comparisons, set `OTHER_MODEL` to a second model string.
 
 ```bash
-# Basic usage with interactive mode
-fast-agent go --model=haiku
+# Start an interactive session
+fast-agent go
+
+# Override the default model for this run
+fast-agent --model "$MODEL"
 
 # Install or reuse a card pack, then launch immediately
-fast-agent go --pack analyst --model haiku
+fast-agent go --pack analyst
 
 # Resolve a pack from a specific marketplace file
-fast-agent go --pack analyst --pack-registry ./marketplace.json --model haiku
+fast-agent go --pack analyst --pack-registry ./marketplace.json
 
 # Multi-agent pack: target one specific agent
-fast-agent go --pack analyst --agent planner --model haiku
+fast-agent go --pack analyst --agent planner
 
-# Basic usage with interactive mode (go omitted)
-fast-agent --model haiku
-
-# Use shell access and built-in subagents (go omitted)
-fast-agent -xx --subagent-model haiku
+# Use shell access and select a model for built-in subagents
+fast-agent -xx --subagent-model "$MODEL"
 
 # Enable built-in generate_image and edit_image tools (auto-selects image model)
-fast-agent go --model codexresponses.gpt-6.2-sol --image-gen
+fast-agent go --image-gen
 
-# Pin a specific image generation model or provider shorthand
-fast-agent go --model sonnet --image-gen=xai.grok-imagine-image-2.0
-
-# Compare responses across multiple models (comparison mode)
-fast-agent --models "kimi,gpt-5-mini?reasoning=low"
+# Select an image provider independently of the main model
+fast-agent go --image-gen=openai
 
 # Specifying servers from configuration
-fast-agent go --servers=fetch,filesystem --model=haiku
+fast-agent go --servers=fetch,filesystem
 
 # Directly connecting to HTTP/SSE servers via URLs
 fast-agent go --url=http://localhost:8001/mcp,http://api.example.com/sse
@@ -166,22 +165,22 @@ fast-agent go --url=https://api.example.com/mcp --auth=YOUR_API_TOKEN
 fast-agent --npx @modelcontextprotocol/server-everything 
 
 # Non-interactive mode with a single message
-fast-agent go --message="What is the weather today?" --model=haiku
+fast-agent go --message="What is the weather today?"
 
 # Unattended runs can also select a model through the environment
-FAST_AGENT_MODEL=haiku fast-agent go --message="Summarize this report"
+FAST_AGENT_MODEL="$MODEL" fast-agent go --message="Summarize this report"
 
 # Attach files or URLs to a one-shot message
-fast-agent go --message "Summarize these" --attach ./report.pdf --attach https://example.com/chart.png --model=haiku
+fast-agent go --message "Summarize these" --attach ./report.pdf --attach https://example.com/chart.png
 
 # Embedded run: home config is read, nothing is written, only the named MCP server is attached
 fast-agent go --isolated --servers docs --message "Find the retry policy" --results ./out.json
 
 # Machine-readable structured one-shot output
-fast-agent go --no-home --model haiku --message "What is the weather in London?" --json-schema ./schema.json
+fast-agent go --no-home --model "$MODEL" --message "What is the weather in London?" --json-schema ./schema.json
 
 # Use a prompt stored in Hugging Face Hub generic storage
-fast-agent go --prompt-file hf://buckets/evalstate/home/demo.md --model=haiku
+fast-agent go --prompt-file hf://buckets/evalstate/home/demo.md
 
 # Target one specific loaded agent when multiple agents are available
 fast-agent go --agent-cards ./agents --agent researcher
@@ -190,10 +189,10 @@ fast-agent go --agent-cards ./agents --agent researcher
 fast-agent go --agent-cards ./agents --agent qa --message "run smoke checks"
 
 # Using a prompt file
-fast-agent go --prompt-file=my-prompt.txt --model=haiku
+fast-agent go --prompt-file=my-prompt.txt
 
 # Attach evidence to the last user message in a prompt file
-fast-agent go --prompt-file=my-prompt.txt --attach ./evidence.pdf --model=haiku
+fast-agent go --prompt-file=my-prompt.txt --attach ./evidence.pdf
 
 # Specify a system prompt file
 fast-agent go -i my_system_prompt.md
@@ -275,7 +274,7 @@ Recommended automation pattern:
 ```bash
 fast-agent go \
   --no-home \
-  --model sonnet \
+  --model "$MODEL" \
   --message "What is the weather in London?" \
   --json-schema ./schema.json
 ```
@@ -292,11 +291,12 @@ How it works:
 - Each model string becomes a separate agent name in the output.
 - Interactive mode (default): every prompt is sent to all models and results are shown in a comparison view.
 - Non-interactive: use `--message` or `--prompt-file` to run once and print results for each model.
+
 ```bash
-fast-agent go --models "sonnet,gpt-5-mini?reasoning=low"
+fast-agent go --models "$MODEL,$OTHER_MODEL"
 
 # Route to one model agent directly (instead of side-by-side parallel output)
-fast-agent go --models "sonnet,gpt-5-mini?reasoning=low" --agent sonnet --message "Summarize this"
+fast-agent go --models "$MODEL,$OTHER_MODEL" --agent "$MODEL" --message "Summarize this"
 ```
 
 ### Agent targeting notes
@@ -381,30 +381,39 @@ The `--auth` parameter provides authentication for URL-based MCP servers:
 
 ### Connecting directly to a model endpoint (`--model-url`)
 
-Use `--model-url <url>` to auto-configure an OpenAI-compatible inference server without creating a config file or saved overlay:
+Use `--model-url` to connect to vLLM, llama.cpp or another OpenAI-compatible
+model server without saving a configuration. Supply the server origin or its
+`/v1` URL. Use `--url` separately for MCP servers.
 
 ```bash
-# Dedicated Hugging Face Inference Endpoint (vLLM; requires https://)
-fast-agent --model-url "https://<endpoint>.endpoints.huggingface.cloud"
+# Use the first loaded model, or the first listed if none is marked loaded
+fast-agent go --model-url http://localhost:8000
 
-# Read the endpoint API key from a specific environment variable (preferred over --model-auth)
-fast-agent --model-url "https://<endpoint>.endpoints.huggingface.cloud" --model-api-key-env MY_ENDPOINT_KEY
+# Request a reasoning level without changing the discovered model
+fast-agent go --model-url http://localhost:8000 --model '?reasoning=high'
 
-# Pass a bearer token directly (optional "Bearer " prefix, kept in memory only)
-fast-agent --model-url "https://<endpoint>.endpoints.huggingface.cloud" --model-auth "$HF_TOKEN"
+# Opt in to Responses on a server that supports it
+fast-agent go --model-url http://localhost:8000 --model-api responses
 
-# Combine with MCP --url / --auth without flag collision, and pass model query overrides
-fast-agent --model-url http://localhost:8000 --model "?reasoning=medium" --url https://mcp.example.com/mcp --auth "$MCP_TOKEN"
+# Authenticate the model endpoint and an MCP server separately
+fast-agent go --model-url https://inference.example.com/v1 --model-api-key-env MY_ENDPOINT_KEY \
+  --url https://mcp.example.com/mcp --auth "$MCP_TOKEN"
 ```
 
-How `--model-url` resolves the endpoint:
+Use `--model <served-id>` to select a different model. If the server lists
+an alias, `--model-profile <catalog-model>` supplies its capabilities without
+changing the ID sent to the server.
 
-- **URL normalization and backend detection:** Accepts a bare origin or `.../v1` (schemeless `*.endpoints.huggingface.cloud` defaults to `https://`; embedded URL userinfo is rejected), probes `GET <base_url>/models`, and auto-detects **llama.cpp** (`owned_by == "llamacpp"` or `GET /props`), **vLLM** (`owned_by == "vllm"`, plus optional `GET /version`), or a **generic OpenAI-compatible** endpoint.
-- **Multi-model selection:** When an endpoint serves multiple models, `--model-url` defaults to the first model marked `loaded`, or otherwise the first listed model. Pass `--model <model-id>` (or `--model "<model-id>?reasoning=medium"`) to choose a specific served model.
-- **Model metadata and live limits:** Matches `(id, root, aliases)` against the built-in `ModelDatabase` while preserving the exact discovered wire model ID, and overrides `context_window` (and clamps live `max_output_tokens`) using live server truth (`max_model_len` on vLLM, `n_ctx` / `n_predict` on llama.cpp) inside an ephemeral in-memory overlay.
-- **Fail-closed authentication precedence:**
-  1. `--model-auth <token>` (in-memory only; never written to overlay YAML or logged; prefer `--model-api-key-env` to avoid argv/process-list visibility)
-  2. `--model-api-key-env <ENV_VAR>` (fails closed if unset or empty)
-  3. For `*.endpoints.huggingface.cloud` (requires `https://`): defaults provider to `hf` and resolves `HF_TOKEN` then merged `hf.api_key` settings (from `fastagent.secrets.yaml` or `fastagent.config.yaml`; never falls back to `~/.cache/huggingface/token`)
-  4. For non-HF hosts: defaults provider to `generic`, using `GENERIC_API_KEY` on `https://` or loopback hosts (`localhost`, `127.0.0.1`, `::1`), or unauthenticated otherwise
-- **Flag constraints:** `--model-url` cannot be combined with `--local`, `--base-url`, `--resume`, or comma-separated multi-model `--models` lists. `--model-auth` and `--model-api-key-env` are mutually exclusive and require `--model-url`.
+Chat Completions is the default. `--model-api responses` is experimental.
+Discovery reads the model list without generating a response. A failed
+request is never retried on a different API.
+
+- `--model-url` cannot be combined with `--local`, `--base-url`, `--resume`
+  or a comma-separated list of models.
+- `--model-api`, `--model-auth` and `--model-api-key-env` require `--model-url`.
+- `--model-auth` and `--model-api-key-env` are mutually exclusive. Prefer
+  `--model-api-key-env` to keep the model token out of the process list.
+  Neither flag affects MCP `--auth`.
+
+See [Custom Endpoints](../models/providers/custom-endpoints.md) for server
+detection, credential lookup, reasoning support and deployment examples.

@@ -228,22 +228,17 @@ async def test_denied_or_unavailable_calls_do_not_dispatch(
 
     updates, notes = _events(output)
     assert not any(n["kind"] in ("action.dispatched", "action.received") for n in notes)
-    rejected = [n for n in notes if n["kind"] == "action.rejected"]
+    assert not any(n["kind"] == "action.rejected" for n in notes)
     rows = [json.loads(line) for line in output.read_bytes().splitlines()]
     [actions] = [r["step"]["actions"] for r in rows if r["type"] == "step"]
     assert actions[0]["arguments"] == {"query": "example"}
     assert [a["name"] for a in actions] == ["absent", "RESTRICTED"]
     assert [a["error"]["code"] for a in actions] == ["tool_unavailable", "tool_review_denied"]
-    assert [(n["call_id"], n["reason"]) for n in rejected] == [
-        ("unknown", "unavailable"),
-        ("denied", "review"),
-    ]
-    for action, update, note in zip(actions, updates, rejected, strict=True):
-        cid = note["call_id"]
+    expected = [("unknown", "unavailable"), ("denied", "review")]
+    for action, update, (cid, reason) in zip(actions, updates, expected, strict=True):
         feedback = result.tool_results[cid]
         assert feedback.is_error
-        assert note["name"] == action["name"]
-        assert action["action_id"] == update["action_id"] == note["action_id"] != cid
+        assert action["action_id"] == update["action_id"] != cid
         for record in (update, action):
             assert "start_time" not in record
             assert record["errored"] and record["error"] == action["error"]
@@ -251,7 +246,7 @@ async def test_denied_or_unavailable_calls_do_not_dispatch(
                 "version": 1,
                 "provider_call_id": cid,
                 "dispatch_status": "rejected",
-                "reason": note["reason"],
+                "reason": reason,
             }
             if exclude_errors:
                 assert not record.get("output")
@@ -285,8 +280,9 @@ async def test_mcp_pre_dispatch_guard_records_the_bounded_feedback(
     text = get_text(result.tool_results["b"].content[0])
     assert text and text != hint
     updates, notes = _events(output)
-    [note] = [n for n in notes if n["kind"] == "action.rejected"]
-    [rejection] = [a for a in updates if a["action_id"] == note["action_id"]]
+    assert not any(n["kind"] == "action.rejected" for n in notes)
+    [rejection] = [a for a in updates if "error" in a]
+    assert rejection["extensions"]["ai.fast-agent"]["provider_call_id"] == "b"
     assert rejection["error"]["code"] == "tool_unavailable"
     assert rejection["output"][0]["text"] == text
     assert len(updates) == (3 if mixed else 1)
@@ -320,12 +316,12 @@ async def test_mixed_agent_tools_review_and_availability_are_recorded_once(
     review.assert_awaited_once()
     assert result.tool_results and not result.tool_results["ok"].is_error
     updates, notes = _events(output)
-    rejected = [n for n in notes if n["kind"] == "action.rejected"]
-    assert [n["call_id"] for n in rejected] == ["deny", "deny_local", "missing"]
+    assert not any(n["kind"] == "action.rejected" for n in notes)
     assert len(updates) == 5
-    for note in rejected:
-        [update] = [a for a in updates if a["action_id"] == note["action_id"]]
-        feedback = result.tool_results[note["call_id"]]
+    for update, cid in zip(updates[:3], ["deny", "deny_local", "missing"], strict=True):
+        metadata = update["extensions"]["ai.fast-agent"]
+        assert metadata["dispatch_status"] == "rejected" and metadata["provider_call_id"] == cid
+        feedback = result.tool_results[cid]
         assert feedback.is_error and update["output"][0]["text"] == get_text(feedback.content[0])
     start, receipt = updates[-2:]
     assert "start_time" in start and start["action_id"] == receipt["action_id"]
@@ -348,10 +344,12 @@ async def test_nested_rejection_cannot_consume_a_sibling_or_reused_call_id(tmp_p
 
     updates, notes = _events(output)
     outer, done, rejection, local, success = updates
-    nested, sibling = [n for n in notes if n["kind"] == "action.rejected"]
+    [nested] = [n for n in notes if n["kind"] == "action.rejected"]
+    assert nested["name"] == "inner" and nested["reason"] == "review"
     assert "action_id" not in nested
     assert nested["parent_action_id"] == outer["action_id"] == done["action_id"]
-    assert rejection["action_id"] == sibling["action_id"] != local["action_id"]
+    assert rejection["action_id"] != local["action_id"]
+    assert rejection["extensions"]["ai.fast-agent"]["provider_call_id"] == nested["call_id"]
     assert rejection["error"]["code"] == "tool_unavailable"
     assert success["action_id"] == local["action_id"] and not success["errored"]
 
@@ -378,7 +376,7 @@ async def test_ptc_search_and_local_call_are_nested_not_extra_agent_steps(tmp_pa
 
     assert result.tool_results and not result.tool_results["outer"].is_error
     actions, notes = _events(output)
-    dispatch, receipt = actions
+    dispatch, *_, receipt = actions
     assert receipt["action_id"] == dispatch["action_id"]
     starts = [n for n in notes if n["kind"] == "action.dispatched"]
     ends = [n for n in notes if n["kind"] == "action.received"]
@@ -497,7 +495,8 @@ async def test_agent_tool_clone_links_to_the_one_executed_action(
 
     assert result.tool_results and not result.tool_results["call"].is_error
     actions, notes = _events(output)
-    dispatch, receipt = actions
+    dispatch, child_link, receipt = actions
+    assert child_link["canonical"]["subagent"]["prompt"] == "please check"
     assert not any(n["kind"] == "action.dispatched" for n in notes)
     assert receipt["action_id"] == dispatch["action_id"]
     rows = [json.loads(line) for line in output.read_bytes().splitlines()]
@@ -505,4 +504,10 @@ async def test_agent_tool_clone_links_to_the_one_executed_action(
     assert {t["agent"]["version"] for t in trajectories} == {version("fast-agent-mcp")}
     (child_trajectory,) = [t for t in trajectories if "parent_trajectory_id" in t]
     assert child_trajectory["parent_action_id"] == dispatch["action_id"]
-    assert child_trajectory["agent"]["name"] == clone.name
+    assert child_trajectory["agent"]["role"] == clone.name
+    [child_id] = [
+        r["trajectory_id"]
+        for r in rows
+        if r["type"] == "trajectory" and "parent_trajectory_id" in r["trajectory"]
+    ]
+    assert child_link["canonical"]["subagent"]["trajectory_id"] == child_id

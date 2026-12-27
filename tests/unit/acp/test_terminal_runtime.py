@@ -1,8 +1,12 @@
 """Unit tests for ACPTerminalRuntime."""
 
+from __future__ import annotations
+
+import asyncio
 import os
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 
 import pytest
 from mcp_types import TextContent
@@ -12,19 +16,27 @@ from fast_agent.constants import DEFAULT_TERMINAL_OUTPUT_BYTE_LIMIT
 from fast_agent.mcp.tool_execution_handler import NoOpToolExecutionHandler
 from fast_agent.mcp.tool_permission_handler import ToolPermissionResult
 
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from mcp_types import CallToolResult
+
 
 class RecordingConnection:
     """Simple async connection that records requests and returns preset responses."""
 
-    def __init__(self, responses: list[dict]):
+    def __init__(self, responses: Sequence[dict | Exception]):
         self._responses = list(responses)
         self.calls: list[tuple[str, dict]] = []
 
     async def send_request(self, method: str, params: dict | None = None) -> dict:
         self.calls.append((method, params or {}))
-        if self._responses:
-            return self._responses.pop(0)
-        return {}
+        if not self._responses:
+            return {}
+        response = self._responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
 
 
 class RecordingToolHandler(NoOpToolExecutionHandler):
@@ -86,7 +98,7 @@ class DenyingPermissionHandler:
 
 
 def build_runtime(
-    responses: list[dict],
+    responses: Sequence[dict | Exception],
     session_id: str = "test-session",
     default_limit: int | None = None,
     tool_handler: RecordingToolHandler | None = None,
@@ -526,8 +538,120 @@ async def test_session_id_in_all_terminal_requests():
             assert params["sessionId"] == "test-session-123"
 
 
-# Note: Timeout handling is difficult to test reliably in unit tests due to
-# asyncio.wait_for() behavior with mocks. The timeout path is tested manually and
-# the code includes proper sessionId in all cleanup calls (kill, output, release).
-# The test_session_id_in_all_terminal_requests test above verifies sessionId is
-# included in the successful path for all terminal methods.
+class HangingExitConnection(RecordingConnection):
+    """Hold wait_for_exit open and optionally stall one cleanup request."""
+
+    def __init__(self, stall: str | None = None) -> None:
+        super().__init__([])
+        self.stall = stall
+        self.waiting = asyncio.Event()
+        self.stalled = asyncio.Event()
+        self.resume = asyncio.Event()
+        self.released = asyncio.Event()
+
+    async def send_request(self, method: str, params: dict | None = None) -> dict:
+        await super().send_request(method, params)
+        if method == "terminal/create":
+            return {"terminalId": "terminal-1"}
+        if method == "terminal/wait_for_exit":
+            self.waiting.set()
+            await asyncio.Event().wait()
+        if method == self.stall:
+            self.stalled.set()
+            await self.resume.wait()
+        elif method == "terminal/kill" and self.stall is None:
+            raise RuntimeError("kill failed")
+        if method == "terminal/release":
+            self.released.set()
+        return {}
+
+
+async def cancel_running_terminal(conn: HangingExitConnection) -> asyncio.Task[CallToolResult]:
+    runtime = ACPTerminalRuntime(
+        connection=SimpleNamespace(_conn=conn),
+        session_id="test-session",
+        activation_reason="test",
+    )
+    task = asyncio.create_task(runtime.execute({"command": "sleep 60"}))
+    await asyncio.wait_for(conn.waiting.wait(), timeout=2)
+    task.cancel()
+    return task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stall", [None, "terminal/kill", "terminal/release"])
+async def test_cancel_kills_and_releases_terminal(
+    stall: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("fast_agent.acp.terminal_runtime._CLEANUP_TIMEOUT_SECONDS", 0.05)
+    conn = HangingExitConnection(stall)
+    task = await cancel_running_terminal(conn)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2)
+
+    expected_params = {"sessionId": "test-session", "terminalId": "terminal-1"}
+    assert conn.calls[2:] == [
+        ("terminal/kill", expected_params),
+        ("terminal/release", expected_params),
+    ]
+    if stall != "terminal/release":
+        assert conn.released.is_set()
+
+
+@pytest.mark.asyncio
+async def test_second_cancel_does_not_interrupt_terminal_cleanup() -> None:
+    conn = HangingExitConnection("terminal/kill")
+    task = await cancel_running_terminal(conn)
+    await asyncio.wait_for(conn.stalled.wait(), timeout=2)
+    task.cancel()
+    conn.resume.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2)
+    await asyncio.wait_for(conn.released.wait(), timeout=2)
+    assert [method for method, _ in conn.calls[2:]] == ["terminal/kill", "terminal/release"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timed_out", [False, True])
+async def test_cancel_during_completion_does_not_touch_released_terminal(
+    timed_out: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    handler = RecordingToolHandler()
+    monkeypatch.setattr(handler, "on_tool_complete", AsyncMock(side_effect=asyncio.CancelledError))
+    responses: Sequence[dict | Exception] = success_responses()
+    if timed_out:
+        responses = [{"terminalId": "terminal-1"}, TimeoutError(), {}, {"output": "partial"}, {}]
+    runtime, conn = build_runtime(responses, tool_handler=handler)
+
+    with pytest.raises(asyncio.CancelledError):
+        await runtime.execute({"command": "echo test"})
+
+    assert [method for method, _ in conn.calls] == [
+        "terminal/create",
+        "terminal/wait_for_exit",
+        *(["terminal/kill"] if timed_out else []),
+        "terminal/output",
+        "terminal/release",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_timeout_preserves_partial_output_when_kill_fails() -> None:
+    runtime, conn = build_runtime(
+        [
+            {"terminalId": "terminal-1"},
+            TimeoutError(),
+            RuntimeError("kill failed"),
+            {"output": "partial"},
+            {},
+        ]
+    )
+    result = await runtime.execute({"command": "echo test"})
+    assert result.is_error
+    assert isinstance(result.content[0], TextContent)
+    assert result.content[0].text == "Command timed out after 90s\n\nOutput so far:\npartial"
+    assert [method for method, _ in conn.calls[2:]] == [
+        "terminal/kill",
+        "terminal/output",
+        "terminal/release",
+    ]

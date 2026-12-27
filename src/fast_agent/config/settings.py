@@ -175,6 +175,9 @@ class RepetitionGuardSettings(BaseModel):
     max_replacements: int = Field(default=3, strict=True, ge=0, le=3)
     """Replacement generations, including the plain retry. Zero stops without retrying."""
 
+    recover_reasoning_exhaustion: bool = True
+    """Allow one recovery from an eligible reasoning-only output limit, independent of exact repetition."""
+
     @field_validator("max_replacements", mode="before")
     @classmethod
     def _parse_max_replacements(cls, value: object) -> object:
@@ -392,7 +395,7 @@ class Settings(BaseSettings):
     repetition_guard: RepetitionGuardSettings = Field(default_factory=RepetitionGuardSettings)
 
     provider_tls_trust: Literal["auto", "system", "certifi"] = "auto"
-    """Default CA trust for OpenAI-compatible Chat when no explicit CA is set."""
+    """CA trust for OpenAI-compatible, Azure OpenAI, Anthropic, Vertex Claude and Copilot inference."""
 
     llm_retries: int = 2
     """
@@ -406,6 +409,7 @@ class Settings(BaseSettings):
     _fast_agent_global_plugin_home: str | None = PrivateAttr(default=None)
     _fast_agent_no_home: bool = PrivateAttr(default=False)
     _fast_agent_settings_source: Literal["manual", "discovered"] = PrivateAttr(default="manual")
+    _parallel_stdio_startup: bool = PrivateAttr(default=False)
     _herdr_interactive: bool = PrivateAttr(default=False)
     _herdr_override: bool | None = PrivateAttr(default=None)
     _herdr_worker_parent: str | None = PrivateAttr(default=None)

@@ -65,6 +65,17 @@ When upgrading any dependency listed below:
 
 ---
 
+## `uvloop`
+
+- **Python 3.13 only (`pyproject.toml`)**: keep `uvloop==0.22.1`. Version 0.23.0
+  forwards `eager_start` to the task factory on Python 3.13, where the standard
+  `asyncio.eager_task_factory` installed by Textual does not accept it. This
+  breaks Workbench startup and shutdown. Before unifying the pins, run
+  `uv run --python 3.13 pytest tests/unit/fast_agent/ui/live/test_live_nonblocking_tty_and_signatures.py`
+  on Linux with the candidate version.
+
+---
+
 ## `textual`
 
 - **Fullscreen terminal driver and Workbench sticky scroll (`src/fast_agent/ui/live/fullscreen.py`, `workbench_app.py`)**
@@ -207,22 +218,37 @@ When upgrading any dependency listed below:
 
 ---
 
-## `httpx2` / `httpcore2` (OpenAI-compatible Chat)
+## `httpx2` / `httpcore2` (provider and MCP clients)
 
-- **Linux system trust selection (`src/fast_agent/llm/provider/tls_trust.py`)**
+- **Linux system trust selection (`src/fast_agent/net/tls_trust.py`)**
   - Mirrors HTTPCore2 2.18.0's compiled OpenSSL paths, distro bundle order and
     verification flags. A lazy directory and an absent store both report zero
     eager roots; only the latter permits fast-agent's `auto` certifi fallback.
-    Uses public SSL and client APIs, not private SDK imports or patches.
+    Used for OpenAI-compatible Chat (including Azure), all Responses adapters,
+    Anthropic (direct and Vertex), Copilot inference, remote MCP (including
+    OAuth) and the DNS-pinned transport. Copilot and pinned requests must not
+    inherit ambient CA overrides. Uses public SSL and client APIs, not private
+    SDK imports or patches.
+  - Azure and Anthropic clients use their SDK's `DefaultAsyncHttpxClient` with
+    explicit trust and disable SDK retries. Fast-agent owns transient retries;
+    certificate failures must not be retried by the SDK before classification.
+    Cloud credential acquisition and server-side Hugging Face token verification
+    remain separate from the model and MCP client transports.
   - On upgrade, compare upstream path selection and test lazy directories,
-    environment overrides, HTTPS proxies and certificate rejection on both
-    transports. Remove the mirror if the public API can distinguish missing
+    environment overrides, HTTPS proxies and certificate rejection on HTTPS
+    and WSS. Remove the mirror if the public API can distinguish missing
     defaults from lazy, restricted or broken stores without a handshake.
   - Tests: `test_tls_trust.py`, `test_chat_tls.py`.
 
 ---
 
 ## `openai`
+
+- **Responses WebSocket TLS (`src/fast_agent/llm/provider/openai/responses_websocket.py`)**
+  - The public `responses.connect(websocket_connection_options=...)` forwards
+    `ssl` to `websockets.connect` even though the SDK's TypedDict omits it.
+    On upgrade, verify that the provider SSL context still reaches the WSS dial
+    (`test_responses_https_and_wss_share_verified_fallback` in `test_tls_trust.py`).
 
 - **Private strict-schema helper (`src/fast_agent/llm/provider/openai/schema_sanitizer.py`)**
   - Imports `openai.lib._pydantic._ensure_strict_json_schema` (private, mutates
@@ -272,13 +298,17 @@ When upgrading any dependency listed below:
 
 ## `mcp`
 
-See the [2.4.0 review](mcp-sdk-2.4-review.md) for the SDK changes adopted,
-the remaining differences in behavior and the import measurements.
+Upgrade `mcp[skills]` and `mcp-types` together.
 
 - **Provisional Skills helpers (`src/fast_agent/mcp/skills_extension.py`, `src/fast_agent/skills/mcp_registry.py`, `src/fast_agent/skills/mcp_runtime.py`)**
   - SDK 2.4 supplies the request parameters, `Skill` validation and `verify_file`.
     Keep local single-page result models: the SDK coerces resource sizes, omits
     `result_type` and its high-level client merges pages before host checks.
+    `SkillsClient.list_skills` keeps the first entry for duplicate URIs;
+    fast-agent rejects ambiguous entries and keeps completed pages if a later
+    fetch fails. `SkillsClient.read_file` accepts one match among other items;
+    fast-agent requires exactly one item, pins active revisions and refreshes
+    on manifest drift.
   - Check on upgrade: remove local models when strict sizes, complete results,
     cursor access and omitted vs. zero TTL survive decoding. Preserve catalog
     budgets, ambiguous-URI rejection and per-entry filtering. Recheck YAML 1.2
@@ -340,23 +370,38 @@ the remaining differences in behavior and the import measurements.
     for JSON replies, or switch to a public wire-message observer if added.
   - Tests: `tests/unit/fast_agent/mcp/test_client_gateway.py`.
 
-- **Caller-minted Events stream `request_id` (`src/fast_agent/mcp/client_connection.py`, `src/fast_agent/mcp/events_stream.py`)**
-  - Since MCP 2.4, the public `NotificationFilter` routes Events and Tasks
-    notifications synchronously in wire order without patching the session.
-  - `MCPClientConnection._send_stream_request()` uses `ClientSession._stamp()` and
-    `ClientSession._dispatcher.send_raw_request(..., opts)` with
-    `CallOptions(request_id=...)` (omitting `timeout` so idle push streams are not
-    killed by the session read timeout) while preserving `Mcp-Name` header encoding
-    and `StreamEventsResult` validation.
-  - Why: the typed request APIs do not accept a `request_id`, which the client
-    needs to register the notification route before sending the request.
-  - Check on upgrade: verify `ClientSession._stamp`,
-    `ClientSession._dispatcher.send_raw_request`, and `CallOptions["request_id"]`,
-    or migrate to public SDK Events / caller-id APIs when added.
+- **Events routing headers and caller-minted stream IDs (`src/fast_agent/mcp/client_connection.py`, `src/fast_agent/mcp/events_subscriptions.py`, `src/fast_agent/mcp/events_stream.py`)**
+  - MCP 2.4.0 and 2.4.1 set `Mcp-Name` for custom methods, but `ClientSession._headers_for_params`
+    only mirrors `x-mcp-header` arguments for `tools/call`. SEP-3415 also requires
+    `Mcp-Param-*` on Streamable HTTP `events/poll` and `events/stream` requests.
+    Cache the SDK's `x_mcp_header_map` with each server's event descriptors, not
+    just on the connection that listed them. Refresh or discard the maps with
+    discovery, including when an invalid event type is filtered out.
+  - `ClientSession.send_request()` accepts `ClientMessageMetadata`, but only
+    forwards its resumption hints, not `metadata.headers`. It cannot set a request ID.
+    `MCPClientConnection._send_events_request()` uses `ClientSession._stamp()` and
+    `ClientSession._dispatcher.send_raw_request()` with `CallOptions["headers"]`,
+    encoding `Mcp-Name` and using `mcp_param_headers` on the serialized arguments.
+    Annotated polls retain `Client.read_timeout_seconds`; unannotated polls stay on
+    the public API.
+  - Streams also need `CallOptions["request_id"]` to register the notification
+    route before sending. The public `NotificationFilter` delivers notifications
+    in wire order. Omit the read timeout because heartbeats govern stream liveness.
+  - On request-scoped connections AnyIO can wrap a server `MCPError` on exit.
+    `MCPClientConnection.__aexit__` preserves the original exception only when
+    it is the sole leaf, so `HeaderMismatch` can trigger one re-list and retry
+    without hiding teardown failures.
+  - Check on upgrade: prefer public Events or per-request header APIs. Remove
+    manual mirroring when the SDK handles both methods, including when discovery
+    ran on a different connection. Keep the raw stream path until the SDK also
+    supports pre-registering the route. Until then verify `_stamp`,
+    `_dispatcher.send_raw_request`, and both `CallOptions` fields.
   - Tests: `tests/unit/fast_agent/mcp/test_client_connection.py`,
+    `tests/unit/fast_agent/mcp/test_mcp_aggregator_events.py`,
     `tests/unit/fast_agent/mcp/test_events_stream.py`,
     `tests/unit/fast_agent/mcp/test_events_subscriptions.py`,
     `tests/integration/mcp_2026/test_modern_events.py`.
+
 - **Forced-modern client entry (`src/fast_agent/mcp/client_connection.py`)**
   - `_ForcedModernClient.__aenter__()` reads/sets `Client._entered`, calls
     `Client._build_session(exit_stack)`, and assigns `Client._session` and
@@ -401,40 +446,42 @@ the remaining differences in behavior and the import measurements.
 - **Removed private `ToolCallTracker._calls` access (`src/fast_agent/acp/tool_progress.py`)**
   - `cleanup_session_tools()` previously inspected `ToolCallTracker._calls`; it
     now forgets locally tracked external IDs via the public `tracker.forget()`
-    method, leaving `field_meta` as the only remaining ACP SDK dependency.
+    method.
+- **Terminal RPC cleanup (`src/fast_agent/acp/terminal_runtime.py`)**
+  - The terminal runtime uses `AgentSideConnection._conn.send_request()` for
+    raw terminal RPCs. Kill and release have independent deadlines. On upgrade,
+    verify a cancelled request does not prevent the next request on the same
+    connection, and recheck whether the public terminal methods can replace
+    raw requests while preserving response handling.
+  - Run `uv run pytest tests/unit/acp/test_terminal_runtime.py tests/integration/acp/test_acp_terminal.py`.
 
 ---
 
 ## `pydantic-monty`
 
-- **`sorted()` shim for `pathlib.Path` ordering (`src/fast_agent/ptc/prompt.py`)**
-  - `BASE_PRELUDE` wraps builtin `sorted()` so `sorted(paths)` (e.g.
-    `sorted(p.iterdir())`, `sorted(p.glob(...))`, `sorted(p.rglob(...))`) falls
-    back to `key=lambda p: p.parts` when `key is None` and all elements are
-    `pathlib.Path` instances.
-  - Why: `pydantic-monty 1.7.0` does not implement rich ordering comparisons
-    (`<`, `<=`, `>`, `>=`) on `PosixPath` (upstream PRs `#1471`, `#1543`).
-  - Check on upgrade: test `pathlib.Path("a") < pathlib.Path("b")` inside Monty;
-    remove the `BASE_PRELUDE` `sorted` wrapper once upstream supports `PosixPath`
-    ordering.
-  - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`.
+Monty 1.8.0b4 includes checker stubs for `map`, `os.walk` and `os.scandir`.
+These no longer need a retry or a hint exception. On upgrades, verify `map`
+in `test_ptc_runtime.py` and directory iteration with checking on and off
+across file-access modes in `test_ptc_files.py`.
 
-- **`next()` shim for eager generator expressions (`src/fast_agent/ptc/prompt.py`)**
-  - `BASE_PRELUDE` wraps builtin `next()` so `next(iterator, *default)` wraps a
-    `list` in `iter(...)` before calling `_builtin_next`.
-  - Why: `pydantic-monty 1.7.0` evaluates generator expressions eagerly as `list`,
-    causing `next(x for x in ... if ...)` to fail with
-    `TypeError: 'list' object is not an iterator`.
-  - Check on upgrade: test `next(x for x in [1, 2] if x > 1)` inside Monty
-    without the `BASE_PRELUDE` wrapper; remove the `next` shim once generator
-    expressions evaluate to lazy iterators.
-  - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`.
+- **Generator suspension (`src/fast_agent/ptc/runtime.py`)**
+  - Monty 1.8.0b4 supports lazy generators and native `next()`, but
+    [starred unpacking cannot suspend for host calls](https://github.com/pydantic/monty/blob/87776badcbdee75d8c053d4f51461750a510a8c2/docs/limitations/generators.md#L17-L25).
+    Both generator expressions and `yield` functions can hit this error. Suggest
+    `gather(*[...])` or `gather(*list(gen()))` for independent calls and a loop
+    for OS operations in synchronous consumers like `any`. Never replay: earlier
+    calls may have completed. `next(list)` is intentionally rejected as in CPython.
+  - Check on upgrade: when upstream's `test_llm_gather_fan_out` passes,
+    retire the tool hint and require successful dispatch in both checker modes
+    in `test_ptc_runtime.py::test_gather_generator_hint_preserves_prior_calls`.
+    Check `any` and `join` over `Path` reads independently before removing
+    the OS hint (see `test_ptc_files.py::test_generator_file_access_suggests_a_loop`).
 
 - **`PurePosixPath` return from `path_resolve()` / `path_absolute()` (`src/fast_agent/ptc/files.py`)**
   - `SandboxFilesystem.path_resolve()` and `path_absolute()` return
     `PurePosixPath` (typed `-> Any` over `AbstractOS`'s `-> str` annotation)
     rather than `str`.
-  - Why: in `pydantic-monty 1.7.0`, returning `str` from `path_resolve` /
+  - Why: in `pydantic-monty 1.8.0b4`, returning `str` from `path_resolve` /
     `path_absolute` hands a Python `str` back to sandbox code instead of a
     `PosixPath`, breaking `Path(...).resolve().exists()`.
   - Check on upgrade: check whether Monty wraps `str` returns from
@@ -443,32 +490,60 @@ the remaining differences in behavior and the import measurements.
   - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`.
 
 - **Read-only `HOME` passthrough for `os.path.expanduser("~")` (`src/fast_agent/ptc/files.py`)**
-  - `SandboxFilesystem.__call__` allows `os.getenv("HOME")` (only `"HOME"`,
-    returning `Path.home().as_posix()` when `read=True`) while keeping all other
-    `os.getenv` / `os.environ` access blocked (`NOT_HANDLED`).
-  - Why: `pydantic-monty 1.7.0` implements `os.path.expanduser("~")` via
+  - With `read=True`, `SandboxFilesystem` sets `HOME` to `Path.home().as_posix()`
+    for both `os.getenv()` and `os.environ`, overriding any supplied value.
+    Other environment access remains subject to the configured allowlist.
+  - Why: `pydantic-monty 1.8.0b4` implements `os.path.expanduser("~")` via
     `os.getenv("HOME")` and lacks `Path.home()`.
   - Check on upgrade: if Monty adds a dedicated home-dir OS callback or
     `Path.home()` support, switch to that and remove the `os.getenv("HOME")`
     special case.
   - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`.
 
+- **Partial union attributes (`src/fast_agent/ptc/runtime.py`)**
+  - Monty 1.8.0b4 splits `unresolved-attribute` into `missing-attribute`
+    and `missing-union-attribute`. Only the latter can qualify for the
+    existing pre-execution retry. For example, `re.search(...).group(1)`
+    can work even though a regex match is optional. A real miss can fail
+    after a tool has run. Never replay a runtime error.
+  - Check on upgrade: verify concise diagnostic headers, both sides of
+    wrapped results, mixed errors, and exact dispatch counts on hits and
+    misses in `tests/unit/fast_agent/ptc/test_ptc_diagnostics.py`.
+
+- **Argument checking before dispatch (`src/fast_agent/ptc/runtime.py`)**
+  - Monty can report an unpacked value against an omitted parameter or widen
+    a valid enum to `str`. `_only_false_positives()` permits a retry for
+    ambiguous named mappings, but rejects concrete `None` and literal
+    mismatches in inline `**{...}` calls. The host AST identifies explicit
+    keys only; it never evaluates values. Ignore quoted contents such as
+    `"Any"` when deciding whether to retry, not when reporting errors.
+  - Check on upgrade: compare valid `**kwargs` with omitted parameters and
+    nested objects against invalid literal arguments. Remove the unpacking
+    exception when upstream reliably distinguishes them. The checker is
+    not a substitute for validating inputs at the tool boundary.
+  - For explicitly typed `additionalProperties`, the canonical checker stub
+    narrows `**kwargs` only for scalar types without aliases or patterns.
+    Monty treats raw aliases as extras and can reject valid computed records
+    or `list[int]` values for `list[float]`. The model can still see the shape.
+    Recheck these examples before narrowing more types.
+  - Tests: `tests/unit/fast_agent/ptc/test_ptc_runtime.py`,
+    `tests/unit/fast_agent/ptc/test_ptc_argument_contract.py`.
+
 - **Targeted Monty gap hints (`src/fast_agent/ptc/runtime.py`)**
-  - `_sandbox_gap_hint()` and `_syntax_error_result()` match `pydantic-monty 1.7.0`
-    error strings and emit concise 1-line hints for:
-    - `Path.home()`, `open(..., "x")` exclusive creation mode, and
-      `Source is too deeply nested`;
-    - `ModuleNotFoundError: No module named 'subprocess'` (`type_check=False`) and
-      unavailable stdlib imports (`io`, `string`, `difflib`, `heapq`, `struct`);
-    - `NotImplementedError: The monty syntax parser does not yet support ...`
-      (`del`, `yield`, method decorators `classmethod`/`staticmethod`/`property`,
-      `async for`, `try*/except*`);
-    - `Name \`super\`/\`staticmethod\`/\`classmethod\` used when not defined` and
-      `NameError: name 'super'/'staticmethod'/'classmethod' is not defined`;
-    - `TypeError: Monty does not support subclassing ...`.
+  - `_direct_io_hint()`, `_sandbox_gap_hint()` and `_syntax_error_result()`
+    match `pydantic-monty 1.8.0b4` diagnostics for:
+    - `Path.home()`, `Path.expanduser()`, `open(..., "x")` exclusive creation, unknown
+      encodings and `Source is too deeply nested`;
+    - `subprocess`, `os.system()` and unavailable modules such as `shutil` and `struct`;
+    - `async with`, `async for`, `except*`, `asyncio.Semaphore`,
+      subclassing built-ins other than `object` and `type`, and
+      `gather(..., return_exceptions=True)`.
+      The latter is now an `unknown-argument` error before execution in
+      checked mode, but a runtime error with checking off.
   - Check on upgrade: re-run the real-Monty hint tests and remove or narrow
     individual matchers as upstream Monty adds support for those constructs or
-    changes its error wording.
+    changes its error wording. If exclusive creation becomes available, also
+    remove the create-if-absent guidance in `src/fast_agent/ptc/prompt.py`.
   - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`,
     `tests/unit/fast_agent/ptc/test_ptc_runtime.py`.
 

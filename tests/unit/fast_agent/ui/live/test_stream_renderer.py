@@ -1478,8 +1478,14 @@ def test_b9_highlight_code_ansi16_lru_copy_safety_and_turn_cursor_pruning() -> N
     assert len(renderer._committed_item_ids) <= 4
 
 
-def test_b10_line_diff_skips_unchanged_prefix_and_matches_virtual_vt() -> None:
+def test_b10_line_diff_skips_unchanged_prefix_and_matches_virtual_vt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """B10: prefix/line diff reduces bytes written and matches full repaint on VirtualVT."""
+    import fast_agent.ui.live.renderers as renderers_mod
+
+    # Compare the same cursor phase even if the two paints straddle a blink.
+    monkeypatch.setattr(renderers_mod, "_flashing_cursor_visible", lambda now=None: True)
     cols, rows = 48, 22
     diff_stream = RecordingStream()
     full_stream = RecordingStream()

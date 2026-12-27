@@ -1018,7 +1018,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         comp.set_completion_adapter(completion_adapter)
         comp.set_agents(self.available_agents, cwd=controller.resolve_active_cwd())
         if comp.text:
-            self._schedule_draft_attachment_check(comp.text)
+            self._schedule_draft_attachment_check(comp.expanded_text)
         self._sync_composer_image_paste()
 
         self._connecting = False
@@ -1602,12 +1602,13 @@ class WorkbenchApp(FullscreenApp[str | None]):
             else:
                 # Sealed payloads are stable; late items or replacements
                 # invalidate the same identity check used by receipt sync.
-                identity = tuple(map(id, turn.items))
+                identity = turn.sealed_item_identity()
                 cached = previous_budgets.get(turn.turn_id)
                 if cached is not None and cached[0] == identity:
                     turn_nodes = cached[1]
                 else:
                     turn_nodes = turn_dom_node_budget(turn)
+                    self._sealed_synced_turn_ids.discard(turn.turn_id)
                 self._sealed_dom_budgets[turn.turn_id] = (identity, turn_nodes)
             is_active = active_turn_id is not None and turn.turn_id == active_turn_id
             # Keep explicitly revealed history through growth and sealing of
@@ -1620,6 +1621,18 @@ class WorkbenchApp(FullscreenApp[str | None]):
                 if len(selected_rev) >= max_turns:
                     break
                 if node_budget_used + turn_nodes > max_nodes:
+                    # A tool-heavy turn can fill a page by itself. Don't tear
+                    # down its visible answer for a short follow-up: allow up
+                    # to a quarter page of newer turns beside one existing tree.
+                    # Never mount extra history or depend on the current F3 mode.
+                    grace_nodes = min(max_nodes, self.DEFAULT_DOM_WINDOW_NODES) // 4
+                    container = self._turn_containers.get(turn.turn_id)
+                    if (
+                        node_budget_used <= grace_nodes
+                        and container is not None
+                        and container.turn is turn
+                    ):
+                        selected_rev.append(turn)
                     break
             selected_rev.append(turn)
             node_budget_used += turn_nodes
@@ -2176,8 +2189,8 @@ class WorkbenchApp(FullscreenApp[str | None]):
     def _get_mounted_composer_text(self) -> str:
         comp = self._w_composer
         if comp is not None:
-            return comp.text
-        return self.query_one("#live-composer", LiveComposer).text
+            return comp.expanded_text
+        return self.query_one("#live-composer", LiveComposer).expanded_text
 
     def _clear_draft_attachments_state(self, *, refresh: bool = False) -> None:
         self._host_services.attachments.clear(notify_change=refresh)
@@ -2200,7 +2213,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         if event.text_area.id == "composer-input":
-            self._schedule_draft_attachment_check(event.text_area.text)
+            self._schedule_draft_attachment_check(self._get_mounted_composer_text())
 
     def on_live_composer_submitted(self, event: LiveComposer.Submitted) -> None:
         self._clear_draft_attachments_state(refresh=False)
@@ -2230,11 +2243,12 @@ class WorkbenchApp(FullscreenApp[str | None]):
             return
         if self._open_sheet() is None and event.text:
             composer = self.query_one("#live-composer", LiveComposer)
-            inp = composer.query_one("#composer-input", TextArea)
+            inp = composer.query_one("#composer-input", _ComposerTextArea)
             if self.focused is not inp:
-                composer.mark_paste_in_progress()
-                inp.insert(event.text)
                 inp.focus()
+                if not inp.handle_pasted_text(event.text):
+                    composer.mark_paste_in_progress()
+                    inp.replace(event.text, *inp.selection, maintain_selection_offset=False)
                 event.stop()
 
     # -- LiveFrontendView public hooks ---------------------------------------
@@ -2254,14 +2268,14 @@ class WorkbenchApp(FullscreenApp[str | None]):
             return self._run_in_app_context(self.get_buffer)
         if not self._ui_mounted:
             return ""
-        return self.query_one("#live-composer", LiveComposer).text
+        return self.query_one("#live-composer", LiveComposer).expanded_text
 
     def get_caret(self) -> int:
         if not self._in_app_context() and self._app_context is not None:
             return self._run_in_app_context(self.get_caret)
         if not self._ui_mounted:
             return 0
-        return self.query_one("#live-composer", LiveComposer).get_caret()
+        return self.query_one("#live-composer", LiveComposer).expand_draft_with_cursor()[1]
 
     def set_buffer_with_caret(self, text: str, caret: int | None = None) -> None:
         if not self._in_app_context() and self._app_context is not None:
@@ -2946,7 +2960,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
                     event.prevent_default()
                     event.stop()
                     inp.focus()
-                    inp.insert(event.character)
+                    inp.replace(event.character, *inp.selection, maintain_selection_offset=False)
                     return
                 if event.key == "backspace":
                     event.prevent_default()
@@ -3105,8 +3119,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
 
             comp.dismiss_completion_menu()
             opened_agent = self.current_agent
-            pre_open_draft = comp.text
-            pre_open_caret = comp.get_caret()
+            pre_open_draft, pre_open_caret = comp.expand_draft_with_cursor()
 
             from fast_agent.ui.live.command_io import (
                 build_live_tool_capability_sheet,
@@ -3153,8 +3166,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
             ):
                 with suppress(NoMatches):
                     comp = self.query_one("#live-composer", LiveComposer)
-                    live_draft = comp.text
-                    live_caret = comp.get_caret()
+                    live_draft, live_caret = comp.expand_draft_with_cursor()
                     replace_partial = resolve_live_tool_replace_partial(
                         sheet,
                         pre_open_draft,
@@ -3218,10 +3230,11 @@ class WorkbenchApp(FullscreenApp[str | None]):
             with suppress(NoMatches):
                 comp = self.query_one("#live-composer", LiveComposer)
                 if comp.text.strip():
-                    merged = f"{comp.text}\n{res.text}"
+                    ta = comp.query_one("#composer-input", _ComposerTextArea)
+                    end = len(ta.text)
+                    ta.replace_draft(end, end, "\n" + res.text)
                 else:
-                    merged = res.text
-                comp.apply_external_edit(merged, len(merged))
+                    comp.apply_external_edit(res.text)
                 comp.focus_input()
 
     def action_open_external_editor(self) -> None:
@@ -3242,8 +3255,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
 
         from fast_agent.ui.prompt.editor import edit_text_in_editor
 
-        draft = ta.text
-        cursor_offset = LiveComposer._cursor_offset(ta)
+        draft, cursor_offset = comp.expand_draft_with_cursor()
         driver = getattr(self, "_driver", None)
         can_suspend = (
             not self.is_headless
@@ -3303,7 +3315,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
             elif outcome.aborted:
                 self.set_toast("edit cancelled · draft unchanged")
             elif outcome.changed:
-                if ta.text == draft:
+                if comp.expanded_text == draft:
                     comp.apply_external_edit(outcome.text, outcome.cursor)
                     if outcome.cleared:
                         self.set_toast("draft cleared in editor · Ctrl+Z undo")
@@ -3971,7 +3983,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
                 self.set_toast("finish or Esc active prompt before Ctrl+O")
                 return
             comp = self.query_one("#live-composer", LiveComposer)
-            self.saved_draft = comp.text
+            self.saved_draft = comp.expanded_text
             self.saved_history = comp.get_history()
             self._switching_mode = True
             self._request_exit("switch_to_stream")
