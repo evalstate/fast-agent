@@ -27,6 +27,7 @@ from fast_agent.ui.live.sheet_host import (
     compact_viewport,
     terminal_url_link,
 )
+from fast_agent.ui.live.styles import make_link_style, resolve_glyph_set
 from fast_agent.ui.sheet_hints import SheetHint, action_hint, enter_hint, esc_hint
 
 if TYPE_CHECKING:
@@ -82,27 +83,31 @@ class OAuthCallbackSheet(InteractiveSheet[str | None]):
             code, style="bold"
         )
         if self._manual is not None:
-            prefix = "Or enter at: " if prefilled else "At: "
-            if len(prefix + self._manual.url) > self._cols - 4:
-                prefix = ""
-            instructions.append(f"\n{prefix}{self._manual.url}")
+            # Keep the full address readable for approval on a second device.
+            url = self._manual.url
+            label = f"{resolve_glyph_set().ext_link} {url}"
+            if len(label) > self._cols - 3:
+                label = url
+            elif len(label + " · Enter code manually") <= self._cols - 3:
+                label += " · Enter code manually"
+            instructions.append("\n").append(label, style=make_link_style(url))
         lines = _wrap_cell_text(instructions, max(1, self._cols - 3))
 
         link = None
         hints = []
         if self._authorization is not None:
-            label = "Open approval link" if prefilled else "Open verification page"
-            if self._compact:
-                label = "Open link"
-            link = terminal_url_link(self._authorization, label)
+            if prefilled:
+                label = "Open link" if self._compact else "Open approval link"
+                link = terminal_url_link(self._authorization, label)
             hints.append(action_hint("ctrl+y", "Copy link" if self._compact else "copy link"))
+        hints.append(action_hint("ctrl+k", "Copy code" if self._compact else "copy code"))
         hints.append(esc_hint("cancel"))
         return SheetFrame(
             title=f"authorize {self.request.server_name}",
             summary="oauth · waiting for approval",
             cursor=-1,
             link_line=link,
-            detail=SheetDetail(lines=lines, selectable=False),
+            detail=SheetDetail(lines=lines),
             empty_message="",
             status=self._status
             or (
@@ -176,16 +181,18 @@ class OAuthCallbackSheet(InteractiveSheet[str | None]):
         self._status_kind = "info"
         self._pending_mismatch_url = None
 
+    def _copy(self, text: str) -> bool:
+        if self._copy_fn is not None:
+            with suppress(Exception):
+                return self._copy_fn(text) is not False
+        return False
+
     def _copy_auth_url(self) -> SheetStep[str | None]:
         if self._authorization is None:
             self._status = "No valid authorization link."
             self._status_kind = "error"
             return SheetStep()
-        copied = False
-        if self._copy_fn is not None:
-            with suppress(Exception):
-                copied = self._copy_fn(self._authorization.url) is not False
-        if copied:
+        if self._copy(self._authorization.url):
             self._status = "copied URL"
             self._status_kind = "info"
         else:
@@ -249,6 +256,10 @@ class OAuthCallbackSheet(InteractiveSheet[str | None]):
         if k == "ctrl_y":
             return self._copy_auth_url()
         if self.request.device_user_code:
+            if k == "ctrl_k":
+                copied = self._copy(self.request.device_user_code)
+                self._status = "Copied code." if copied else "Couldn't copy. Select the code above."
+                self._status_kind = "info" if copied else "warning"
             return SheetStep()
 
         if isinstance(event, (TextEvent, PasteEvent)):

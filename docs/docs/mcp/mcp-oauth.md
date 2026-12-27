@@ -35,7 +35,8 @@ request for sign-in. A tool result containing the text “401” is not a challe
 - **Open the approval link** in your browser, or press **Ctrl+Y** in the live
   terminal to copy it. On HF Gist the link fills in the code for you.
 - **Use another device** by visiting the displayed verification address and
-  typing the short code. No port forwarding or callback URL is needed.
+  typing the short code. Press **Ctrl+K** or drag across the code to copy it.
+  No port forwarding or callback URL is needed.
 
 Check the site, account, permissions and **matching code** before approving,
 even when the link fills it in. Never approve a code someone else sent you.

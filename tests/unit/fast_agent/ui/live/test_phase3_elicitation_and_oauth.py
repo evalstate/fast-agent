@@ -687,7 +687,7 @@ def test_device_oauth_waits_for_external_approval_and_copies_complete_link(cols:
     sheet.set_viewport(cols, 16)
     frame = sheet.frame()
     assert frame.input_value is None
-    assert {hint.key for hint in frame.hints} == {"ctrl+y", "esc"}
+    assert {hint.key for hint in frame.hints} == {"ctrl+y", "ctrl+k", "esc"}
 
     for event in (
         TextEvent("private"),
@@ -698,9 +698,11 @@ def test_device_oauth_waits_for_external_approval_and_copies_complete_link(cols:
         step = sheet.handle(event)
         assert step is not None and not step.done
     assert copied == [complete]
+    sheet.handle(KeyEvent("ctrl_k"))
+    assert copied == [complete, "ABCD-EFGH"]
 
     rendered = layout_frame(sheet.frame(), cols=cols, max_rows=7)
-    assert _rendered_links(rendered) == {complete}
+    assert _rendered_links(rendered) == {complete, manual}
     assert all(not caret and line.cell_len < cols for line, caret in rendered)
     visible = "\n".join(line.plain for line, _ in rendered)
     assert "ABCD-EFGH" in visible
