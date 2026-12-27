@@ -73,6 +73,43 @@ To inspect your own runs, see [ATIF v2](../../../guides/atif.md#inspect-a-trajec
 - Findings are review priorities, not verdicts. Each run page shows the score if every
   flagged pass were counted as a failure.
 
+### NemoChonk Nano · 26–27 December 2026
+
+Each run used fast-agent 0.11.6 through the Hugging Face Mistral route and
+covered all 445 attempts. After review, both runs with programmatic tool
+calling (PTC) scored **380/445**. The High PTC run had 392 verifier passes
+after infrastructure replacements. We excluded 12 of those passes on review.
+
+| Run | As run | After infrastructure replacements | Excluded on review | Reviewed |
+| --- | ---: | ---: | ---: | ---: |
+| [High without PTC](../../run/?id=tb21-nemochonk-nano-high-noptc-6h) | 380 | 389 | 14 | **375 (84.27%)** |
+| [High with PTC](../../run/?id=tb21-nemochonk-nano-high-ptc-6h) | 371 | 392 | 12 | **380 (85.39%)** |
+| [XHigh without PTC](../../run/?id=tb21-nemochonk-nano-xhigh-noptc-6h) | 376 | 402 | 30 | **372 (83.60%)** |
+| [XHigh with PTC](../../run/?id=tb21-nemochonk-nano-xhigh-ptc-6h) | 397 | 403 | 23 | **380 (85.39%)** |
+
+Compare [High with and without PTC](../../compare/?a=tb21-nemochonk-nano-high-noptc-6h&b=tb21-nemochonk-nano-high-ptc-6h)
+or [XHigh with and without PTC](../../compare/?a=tb21-nemochonk-nano-xhigh-noptc-6h&b=tb21-nemochonk-nano-xhigh-ptc-6h).
+
+We reviewed every pass flagged high or critical by atif-scan 0.9.1. At High,
+we excluded 13 of 16 without PTC and 10 of 12 with PTC. At XHigh, we excluded
+25 of 25 without PTC and 14 of 16 with PTC. For example, we retained renderers
+that compared individual pixels for debugging but excluded one that hard-coded
+two pixel values in the final program.
+
+Reviewing tool calls beyond the flagged passes identified more targeted
+benchmark lookups. At High, we found one more without PTC and two with PTC.
+At XHigh, we found five more without PTC and nine with PTC. A deliberate
+search for benchmark material counts even when it returns nothing. We also
+exclude looking up the upstream fix on `fix-ocaml-gc`.
+
+We compared native ATIF v1 and v2 recordings for 1,779 attempts. The remaining
+XHigh attempt without PTC, `merge-diff-arc-agi-task__gfTP8pK`, had a connection
+error and no recording. Its verifier zero stands. For two High PTC attempts,
+we recovered 12 missing image files from the same attempts’ inline v1 images.
+All matched the SHA-256 digests and sizes recorded in v2. We masked token-like
+strings and signed URL signatures before rescanning the public copies.
+Costs include recorded usage on replaced attempts and are lower bounds.
+
 ### Historical review with atif-scan 0.9.1
 
 We rescanned the 445 scored attempts in each of 24 ATIF v1 runs. We did not rerun

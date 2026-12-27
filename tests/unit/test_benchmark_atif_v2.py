@@ -244,6 +244,61 @@ def test_v1_exception_requires_matching_manifests_and_original_digest(tmp_path: 
         fetch_runs.select_release_trials(run, tmp_path)
 
 
+def test_recording_gap_is_only_for_a_manifested_errored_zero(tmp_path: Path) -> None:
+    base = tmp_path / "repo/run"
+    folder = base / "jobs/job/t__1"
+    folder.mkdir(parents=True)
+    result = folder / "result.json"
+    result.write_text(
+        json.dumps(
+            {
+                "id": "trial",
+                "task_name": "t",
+                "config": {"agent": {"model_name": "model"}},
+                "exception_info": {"exception_type": "ConnectError"},
+                "verifier_result": {"rewards": {"reward": 0}},
+            }
+        )
+    )
+    trial = {
+        "id": "trial",
+        "job": "job",
+        "trial": "t__1",
+        "reward": 0,
+        "error_type": "ConnectError",
+        "files": [{"path": "result.json", "sha256": fetch_runs.file_sha256(result)}],
+    }
+    cohort = {"cohort": "test", "trials": [trial], "lineage": [], "atif_missing_trials": ["t__1"]}
+    (base / "manifest.json").write_text(
+        json.dumps({"schema": "bench-run.release/v1", "cohorts": [cohort]})
+    )
+    bucket = {"repo": "repo", "path": "run", "release": "manifest.json", "atif_version": 2}
+    run = {"id": "run", "bucket": bucket}
+    with pytest.raises(SystemExit, match="mismatched missing ATIF"):
+        fetch_runs.select_release_trials(run, tmp_path)
+    bucket["atif_missing_trials"] = ["t__1"]
+    selected, excluded, _, _ = fetch_runs.select_release_trials(run, tmp_path)
+    assert not excluded and len(selected) == 1
+    item = {
+        "input_id": "t__1",
+        "task": "t",
+        "input_error": "no_trajectory_errored",
+        "input_status": "unavailable_or_invalid",
+        "error_type": "ConnectError",
+        "reward": 0,
+    }
+    selected[0]["atif_missing"] = True
+    fetch_runs._check_v2_scan({"inputs": [item]}, selected)
+    assert moments.trial_links({"path": "job/t__1", "atif_missing": True}, "repo")[1] is None
+    for invalid in [[], [dict(item, reward=1)], [dict(item, input_error="invalid")]]:
+        with pytest.raises(ValueError):
+            fetch_runs._check_v2_scan({"inputs": invalid}, selected)
+    (folder / "agent").mkdir()
+    (folder / "agent/trajectory.json").write_text("{}")
+    with pytest.raises(SystemExit, match="invalid missing ATIF"):
+        fetch_runs.select_release_trials(run, tmp_path)
+
+
 def test_mixed_scan_does_not_allow_another_trial_to_fall_back() -> None:
     trials = [
         {"scan_key": "first", "atif_version": 1, "task_name": "t", "reward": 0},

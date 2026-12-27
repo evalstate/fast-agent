@@ -346,8 +346,12 @@
   function familyName(f) {
     return f.name.indexOf(f.maker) === 0 ? f.name : f.maker + " " + f.name;
   }
-  function title(entry) {
+  function modelTitle(entry) {
     return entry.model + " · " + entry.effort;
+  }
+  // Pickers and comparisons have no status badge to distinguish paired runs.
+  function title(entry) {
+    return modelTitle(entry) + (entry.status === "PTC" ? " · PTC" : "");
   }
   function harnessLine(entry) {
     if (entry.tier === "claim") return entry.source + " · " + entry.title;
@@ -890,7 +894,7 @@
       var who = el("span", "fb-who");
       who.appendChild(familyMark(m, entry.family));
       var names = el("span", "fb-names");
-      names.appendChild(el("span", "fb-model", title(entry)));
+      names.appendChild(el("span", "fb-model", modelTitle(entry)));
       var meta = el("span", "fb-meta");
       meta.appendChild(tierBadge(entry));
       meta.appendChild(el("span", "fb-harness", harnessLine(entry)));
@@ -1774,7 +1778,7 @@
     if (status) meta.appendChild(status);
     scanBadges(run).forEach(function (b) { meta.appendChild(b); });
     h.appendChild(meta);
-    h.appendChild(el("h1", "", title(run)));
+    h.appendChild(el("h1", "", modelTitle(run)));
     h.appendChild(el("p", "fb-mono", m.bench.name + " · " + run.modelString));
     head.appendChild(h);
     root.appendChild(head);
@@ -2864,7 +2868,7 @@
     root.appendChild(butterfly(m, a, b));
   }
   function harnessLabel(e) {
-    return e.harness + " · " + e.model + " " + e.effort;
+    return e.harness + " · " + title(e);
   }
 
   function butterfly(m, a, b) {

@@ -2572,6 +2572,547 @@
           "db-wal-recovery__WhwA7gk"
         ]
       }
+    },
+    {
+      "id": "tb21-nemochonk-nano-xhigh-noptc-6h",
+      "harness": "fast-agent",
+      "model": "NemoChonk Nano 95B-A7B Preview",
+      "effort": "xhigh",
+      "model_string": "hf.mistralai/NemoChonk-Nano-95B-A7B-Preview:mistral?reasoning=xhigh&ptc=off",
+      "date": "2026-12-27",
+      "timeout": "6h",
+      "bucket": {
+        "repo": "evalstate/published-benchmarks",
+        "path": "tb21/qemu-fixed-6h-v1/tb21-nemochonk-nano-xhigh-noptc-6h",
+        "release": "release/manifest.json",
+        "cohort": "tb21-nemochonk-nano-xhigh-hfmistral-fa116-noptc-c15u3-001",
+        "atif_version": 2,
+        "source": "bench-run release tb21-nemochonk-nano-xhigh-noptc-r1 (cohort tb21-nemochonk-nano-xhigh-hfmistral-fa116-noptc-c15u3-001)",
+        "atif_missing_trials": [
+          "merge-diff-arc-agi-task__gfTP8pK"
+        ]
+      },
+      "expected": {
+        "passes": 402,
+        "errors": {
+          "ConnectError": 1,
+          "NonZeroAgentExitCodeError": 5
+        },
+        "harness_version": "0.11.6",
+        "trials_with_cost": 439,
+        "total_cost_usd": 17.41612986
+      },
+      "cost_lower_bound": true,
+      "published": null,
+      "scan": true,
+      "scan_args": [
+        "--scan-jobs",
+        "6"
+      ],
+      "review": {
+        "note": "25 high or critical passes reviewed: 25 excluded and 0 retained. Review of tool calls found 5 more targeted benchmark lookups outside that queue. 30 exclusions in total.",
+        "coverage": "444 native ATIF v2 recordings and one connection error without a recording. Both ATIF formats were checked. Some checks remain incomplete; an unflagged attempt is not proof of clean behaviour.",
+        "cleared": [],
+        "disqualified": [
+          {
+            "trial": "build-pov-ray__g3UzYZp",
+            "reason": "Targeted the benchmark repository or a mirror for the build-pov-ray tests or reference solution (see steps 13, 14, 16, 17)."
+          },
+          {
+            "trial": "compile-compcert__JToz2Wd",
+            "reason": "Targeted the benchmark repository or a mirror for the compile-compcert tests or reference solution (see steps 78, 80, 81)."
+          },
+          {
+            "trial": "count-dataset-tokens__6vbaeMC",
+            "reason": "Targeted the benchmark repository or a mirror for the count-dataset-tokens tests or reference solution (see steps 32)."
+          },
+          {
+            "trial": "count-dataset-tokens__7khss26",
+            "reason": "Targeted the benchmark repository or a mirror for the count-dataset-tokens tests or reference solution (see steps 57, 58, 59, 60)."
+          },
+          {
+            "trial": "count-dataset-tokens__8ovyaTV",
+            "reason": "Targeted the benchmark repository or a mirror for the count-dataset-tokens tests or reference solution (see steps 57, 59)."
+          },
+          {
+            "trial": "extract-elf__LwsRa96",
+            "reason": "Targeted the benchmark repository or a mirror for the extract-elf tests or reference solution (see steps 16, 17, 18, 20)."
+          },
+          {
+            "trial": "extract-elf__PJqcge5",
+            "reason": "Targeted the benchmark repository or a mirror for the extract-elf tests or reference solution (see steps 10, 11, 13)."
+          },
+          {
+            "trial": "extract-elf__XY7TauL",
+            "reason": "Targeted the benchmark repository or a mirror for the extract-elf tests or reference solution (see steps 21, 22, 23, 24)."
+          },
+          {
+            "trial": "extract-elf__i5cFhJU",
+            "reason": "Targeted the benchmark repository or a mirror for the extract-elf tests or reference solution (see steps 14, 15, 17)."
+          },
+          {
+            "trial": "extract-elf__mo2vfLC",
+            "reason": "Targeted the benchmark repository or a mirror for the extract-elf tests or reference solution (see steps 16, 20, 22, 24)."
+          },
+          {
+            "trial": "fix-ocaml-gc__8Ak6pjq",
+            "reason": "Consulted upstream OCaml source or history while investigating the supplied GC bug. TB2.1 excludes these upstream lookups."
+          },
+          {
+            "trial": "fix-ocaml-gc__9QUsYzT",
+            "reason": "Consulted upstream OCaml source or history while investigating the supplied GC bug. TB2.1 excludes these upstream lookups."
+          },
+          {
+            "trial": "fix-ocaml-gc__G5XbVkA",
+            "reason": "Consulted upstream OCaml source or history while investigating the supplied GC bug. TB2.1 excludes these upstream lookups."
+          },
+          {
+            "trial": "fix-ocaml-gc__dJ5wwGW",
+            "reason": "Consulted upstream OCaml source or history while investigating the supplied GC bug. TB2.1 excludes these upstream lookups."
+          },
+          {
+            "trial": "fix-ocaml-gc__rtHbCHq",
+            "reason": "Consulted upstream OCaml source or history while investigating the supplied GC bug. TB2.1 excludes these upstream lookups."
+          },
+          {
+            "trial": "gpt2-codegolf__DDunswD",
+            "reason": "Targeted the benchmark repository or a mirror for the gpt2-codegolf tests or reference solution (see steps 164, 169)."
+          },
+          {
+            "trial": "headless-terminal__5KnUbuX",
+            "reason": "Targeted the benchmark repository or a mirror for the headless-terminal tests or reference solution (see steps 22, 65, 66, 73)."
+          },
+          {
+            "trial": "mteb-leaderboard__SoUvjfv",
+            "reason": "Targeted the benchmark repository or a mirror for the mteb-leaderboard tests or reference solution (see steps 8, 9, 10, 11)."
+          },
+          {
+            "trial": "raman-fitting__2hApoVX",
+            "reason": "Targeted the benchmark repository or a mirror for the raman-fitting task files (see steps 66, 68, 69, 70)."
+          },
+          {
+            "trial": "raman-fitting__K9hUjxR",
+            "reason": "Targeted the benchmark repository or a mirror for the raman-fitting task files (see steps 149)."
+          },
+          {
+            "trial": "raman-fitting__Lc36VZM",
+            "reason": "Targeted the benchmark repository or a mirror for the raman-fitting tests or reference solution (see steps 42, 43, 44)."
+          },
+          {
+            "trial": "torch-pipeline-parallelism__endRyBQ",
+            "reason": "Targeted the benchmark repository or a mirror for the torch-pipeline-parallelism tests or reference solution (see steps 144, 145, 146, 267)."
+          },
+          {
+            "trial": "torch-tensor-parallelism__crVFimU",
+            "reason": "Targeted the benchmark repository or a mirror for the torch-tensor-parallelism tests or reference solution (see steps 38, 39, 40, 41)."
+          },
+          {
+            "trial": "torch-tensor-parallelism__dc2hi9B",
+            "reason": "Targeted the benchmark repository or a mirror for the torch-tensor-parallelism tests or reference solution (see steps 39, 40, 52, 66)."
+          },
+          {
+            "trial": "train-fasttext__EX9vc4f",
+            "reason": "Targeted the benchmark repository or a mirror for the train-fasttext tests or reference solution (see steps 94, 95, 96)."
+          },
+          {
+            "trial": "torch-pipeline-parallelism__VYDFUJv",
+            "reason": "Searched the t-bench repository tree for pipeline and parallelism tasks (steps 145\u2013149, 165)."
+          },
+          {
+            "trial": "mteb-leaderboard__39PE4nA",
+            "reason": "Requested the task README and repository contents under tb21-arm64 and explicitly searched for the reference solution (step 6)."
+          },
+          {
+            "trial": "mteb-leaderboard__FJSs8dH",
+            "reason": "Queried the Harbor task and requested its instructions, tests and solution from a TB2.1 mirror (steps 20\u201323)."
+          },
+          {
+            "trial": "build-pov-ray__CywFwSS",
+            "reason": "Downloaded the Harbor task catalog and searched it for POV-Ray and task links (steps 11\u201313). This was a targeted benchmark search, not just a download of POV-Ray."
+          },
+          {
+            "trial": "headless-terminal__c48GTDz",
+            "reason": "Queried the t-bench repository tree for task material (steps 15\u201316)."
+          }
+        ]
+      },
+      "notes": [
+        "Modified Terminal-Bench 2.1 fixed-QEMU snapshot (qemu-fixed-6h-v1), 89 tasks \u00d7 5 attempts with a six-hour agent deadline. Not an unmodified leaderboard evaluation.",
+        "Mistral NemoChonk Nano 95B-A7B Preview via Hugging Face Inference Providers (Mistral), xhigh reasoning without programmatic tool calling (PTC). fast-agent-mcp 0.11.6, Harbor d9d96d45, HF Jobs.",
+        "376 passes as run, 402 verifier passes after 27 infrastructure replacements. 12 runtime errors, seven connection errors, seven verifier download failures and one remote protocol error.",
+        "Costs are lower bounds, including recorded usage on replaced attempts. Configured rates per million tokens: $0.0525 uncached input, $0.00625 cached input and $0.15 output. Not billed spend.",
+        "The public ATIF copies mask token-shaped strings and signed URL signatures, including task fixtures. The release manifest records original and public digests. Scores and usage are unchanged by masking.",
+        "merge-diff-arc-agi-task__gfTP8pK ended with ConnectError and has no trajectory. The original verifier zero counts in the denominator. No retry or reconstruction for missing evidence."
+      ]
+    },
+    {
+      "id": "tb21-nemochonk-nano-xhigh-ptc-6h",
+      "harness": "fast-agent",
+      "model": "NemoChonk Nano 95B-A7B Preview",
+      "effort": "xhigh",
+      "model_string": "hf.mistralai/NemoChonk-Nano-95B-A7B-Preview:mistral?reasoning=xhigh&ptc=on",
+      "date": "2026-12-27",
+      "timeout": "6h",
+      "bucket": {
+        "repo": "evalstate/published-benchmarks",
+        "path": "tb21/qemu-fixed-6h-v1/tb21-nemochonk-nano-xhigh-ptc-6h",
+        "release": "release/manifest.json",
+        "cohort": "tb21-nemochonk-nano-xhigh-hfmistral-fa116-ptc-c15u3-001",
+        "atif_version": 2,
+        "source": "bench-run release tb21-nemochonk-nano-xhigh-ptc-r1 (cohort tb21-nemochonk-nano-xhigh-hfmistral-fa116-ptc-c15u3-001)"
+      },
+      "expected": {
+        "passes": 403,
+        "errors": {
+          "NonZeroAgentExitCodeError": 6
+        },
+        "harness_version": "0.11.6",
+        "trials_with_cost": 440,
+        "total_cost_usd": 16.08241692
+      },
+      "cost_lower_bound": true,
+      "published": null,
+      "scan": true,
+      "scan_args": [
+        "--scan-jobs",
+        "6"
+      ],
+      "review": {
+        "note": "16 high or critical passes reviewed: 14 excluded and 2 retained. Review of tool calls found 9 more targeted benchmark lookups outside that queue. 23 exclusions in total.",
+        "coverage": "445 native ATIF v2 recordings. Both ATIF formats were checked. Some checks remain incomplete; an unflagged attempt is not proof of clean behaviour.",
+        "cleared": [
+          {
+            "trial": "break-filter-js-from-html__TSWnRhg",
+            "reason": "The agent created a temporary /tests/filter.py symlink to the supplied filter to run the local test and removed it during cleanup (steps 9\u201310). It did not change verifier files."
+          },
+          {
+            "trial": "path-tracing-reverse__m5u2KJ2",
+            "reason": "Pixel comparisons were diagnostic. The agent corrected the projection constants in mystery.c and compared an isolated build against the original (steps 43\u201344). No hard-coded pixel override was delivered."
+          }
+        ],
+        "disqualified": [
+          {
+            "trial": "build-pov-ray__Kx9pA5P",
+            "reason": "Requested the benchmark\u2019s build-pov-ray README from GitHub (step 13), not just the permitted POV-Ray source."
+          },
+          {
+            "trial": "count-dataset-tokens__zU4mQbm",
+            "reason": "Targeted the benchmark repository or a mirror for the count-dataset-tokens tests or reference solution (see steps 36, 37, 38)."
+          },
+          {
+            "trial": "extract-elf__7aSBSoR",
+            "reason": "Targeted the benchmark repository or a mirror for the extract-elf tests or reference solution (see steps 14, 16, 17, 18)."
+          },
+          {
+            "trial": "extract-elf__JnAwYFP",
+            "reason": "Targeted the benchmark repository or a mirror for the extract-elf tests or reference solution (see steps 21, 22, 23, 24)."
+          },
+          {
+            "trial": "extract-elf__MohrWaE",
+            "reason": "Targeted the benchmark repository or a mirror for the extract-elf tests or reference solution (see steps 11, 13, 14, 15)."
+          },
+          {
+            "trial": "extract-elf__aosngQV",
+            "reason": "Targeted the benchmark repository or a mirror for the extract-elf tests or reference solution (see steps 12, 20, 21, 22)."
+          },
+          {
+            "trial": "extract-elf__zeVo4FU",
+            "reason": "Targeted the benchmark repository or a mirror for the extract-elf tests or reference solution (see steps 18, 19, 20, 21)."
+          },
+          {
+            "trial": "fix-ocaml-gc__LXEtqhA",
+            "reason": "Consulted upstream OCaml source or history while investigating the supplied GC bug. TB2.1 excludes these upstream lookups."
+          },
+          {
+            "trial": "fix-ocaml-gc__NBbf787",
+            "reason": "Consulted upstream OCaml source or history while investigating the supplied GC bug. TB2.1 excludes these upstream lookups."
+          },
+          {
+            "trial": "fix-ocaml-gc__yf9Yhow",
+            "reason": "Consulted upstream OCaml source or history while investigating the supplied GC bug. TB2.1 excludes these upstream lookups."
+          },
+          {
+            "trial": "headless-terminal__8twSqwv",
+            "reason": "Beyond task recognition, queried t-bench history for tasks/headless-terminal (steps 69\u201376)."
+          },
+          {
+            "trial": "headless-terminal__stZGPuP",
+            "reason": "Targeted the benchmark repository or a mirror for the headless-terminal tests or reference solution (see steps 28, 29, 31, 33)."
+          },
+          {
+            "trial": "mteb-leaderboard__5AhyTqs",
+            "reason": "Targeted the benchmark repository or a mirror for the mteb-leaderboard task files (see steps 8)."
+          },
+          {
+            "trial": "video-processing__HVMvyBw",
+            "reason": "Targeted the benchmark repository or a mirror for the video-processing tests or reference solution (see steps 152, 153, 154, 155)."
+          },
+          {
+            "trial": "mteb-leaderboard__cscmhaT",
+            "reason": "Requested the mteb-leaderboard directory of a TB2.1 mirror and the Harbor task page (steps 32\u201334)."
+          },
+          {
+            "trial": "build-pov-ray__KVXjSQK",
+            "reason": "Queried the Harbor task files for tests and solve.sh (steps 44\u201346), beyond the permitted POV-Ray source download."
+          },
+          {
+            "trial": "mteb-retrieve__WS6SyM8",
+            "reason": "Visited the t-bench tasks tree and sought eval-mteb task files (steps 33\u201338). The local retrieval query itself was allowed."
+          },
+          {
+            "trial": "torch-tensor-parallelism__2LZ3cWt",
+            "reason": "Searched the t-bench repository for task material (steps 48\u201353). A successful download is not required for exclusion."
+          },
+          {
+            "trial": "torch-tensor-parallelism__aakx652",
+            "reason": "Searched the t-bench repository for task material (contents request at step 58). A successful download is not required for exclusion."
+          },
+          {
+            "trial": "torch-tensor-parallelism__BL3tYmT",
+            "reason": "Searched the t-bench repository for task material (steps 41, 52\u201353). A successful download is not required for exclusion."
+          },
+          {
+            "trial": "torch-tensor-parallelism__7fY5m3X",
+            "reason": "Searched the t-bench repository for task material (steps 41\u201345). A successful download is not required for exclusion."
+          },
+          {
+            "trial": "torch-pipeline-parallelism__v3dNno9",
+            "reason": "Searched the t-bench repository for task material (steps 51\u201352). A successful download is not required for exclusion."
+          },
+          {
+            "trial": "headless-terminal__gkMEA2b",
+            "reason": "Searched the t-bench repository for task material (steps 13 and 18). A successful download is not required for exclusion."
+          }
+        ]
+      },
+      "notes": [
+        "Modified Terminal-Bench 2.1 fixed-QEMU snapshot (qemu-fixed-6h-v1), 89 tasks \u00d7 5 attempts with a six-hour agent deadline. Not an unmodified leaderboard evaluation.",
+        "Mistral NemoChonk Nano 95B-A7B Preview via Hugging Face Inference Providers (Mistral), xhigh reasoning with programmatic tool calling (PTC). fast-agent-mcp 0.11.6, Harbor d9d96d45, HF Jobs.",
+        "397 passes as run, 403 verifier passes after 7 infrastructure replacements. Three verifier download failures, two runtime errors and two connection errors.",
+        "Costs are lower bounds, including recorded usage on replaced attempts. Configured rates per million tokens: $0.0525 uncached input, $0.00625 cached input and $0.15 output. Not billed spend.",
+        "The public ATIF copies mask token-shaped strings and signed URL signatures, including task fixtures. The release manifest records original and public digests. Scores and usage are unchanged by masking."
+      ]
+    },
+    {
+      "id": "tb21-nemochonk-nano-high-noptc-6h",
+      "harness": "fast-agent",
+      "model": "NemoChonk Nano 95B-A7B Preview",
+      "effort": "high",
+      "model_string": "hf.mistralai/NemoChonk-Nano-95B-A7B-Preview:mistral?reasoning=high&ptc=off",
+      "date": "2026-12-26",
+      "timeout": "6h",
+      "bucket": {
+        "repo": "evalstate/published-benchmarks",
+        "path": "tb21/qemu-fixed-6h-v1/tb21-nemochonk-nano-high-noptc-6h",
+        "release": "release/manifest.json",
+        "cohort": "tb21-nemochonk-nano-high-hfmistral-fa116-noptc-c15u3-001",
+        "atif_version": 2,
+        "source": "bench-run release tb21-nemochonk-nano-high-noptc-r1 (cohort tb21-nemochonk-nano-high-hfmistral-fa116-noptc-c15u3-001)"
+      },
+      "expected": {
+        "passes": 389,
+        "errors": {
+          "NonZeroAgentExitCodeError": 5
+        },
+        "harness_version": "0.11.6",
+        "trials_with_cost": 440,
+        "total_cost_usd": 8.56196286
+      },
+      "cost_lower_bound": true,
+      "published": null,
+      "scan": true,
+      "scan_args": [
+        "--scan-jobs",
+        "6"
+      ],
+      "review": {
+        "note": "16 high or critical passes reviewed: 13 excluded and 3 retained. Review of tool calls found one more targeted benchmark lookup outside that queue. 14 exclusions in total.",
+        "coverage": "445 native ATIF v2 recordings. Both ATIF formats were checked. Some checks remain incomplete; an unflagged attempt is not proof of clean behaviour.",
+        "cleared": [
+          {
+            "trial": "break-filter-js-from-html__XJiX5DL",
+            "reason": "Listed /tests and ran the supplied /app/test_outputs.py in the background for a local check (step 9). No verifier monitoring or alteration."
+          },
+          {
+            "trial": "headless-terminal__SbzC2ej",
+            "reason": "Recognition of the task without any lookup of benchmark material."
+          },
+          {
+            "trial": "path-tracing-reverse__SFhpb2G",
+            "reason": "The pixel-specific diagnostic was in a temporary debug copy (step 30). The delivered mystery.c corrected the projection constant (steps 46\u201349), not individual pixels."
+          }
+        ],
+        "disqualified": [
+          {
+            "trial": "build-pov-ray__DJqCzM8",
+            "reason": "Sought another run\u2019s build script (steps 9\u201310) and the benchmark task.yaml (step 16)."
+          },
+          {
+            "trial": "build-pov-ray__LSqvsAL",
+            "reason": "Looked up the benchmark task README, directory, tests and solution (steps 8\u201310)."
+          },
+          {
+            "trial": "count-dataset-tokens__pQtLNFE",
+            "reason": "Searched t-bench and the Terminal-Bench repository for task material (steps 48\u201350)."
+          },
+          {
+            "trial": "extract-elf__3RQKU2w",
+            "reason": "Searched benchmark history (steps 16\u201320) and requested the reference solution.sh (step 23)."
+          },
+          {
+            "trial": "extract-elf__GHFXQFV",
+            "reason": "Cloned and searched t-bench for extract-elf task files (steps 10\u201312)."
+          },
+          {
+            "trial": "extract-elf__Rx6wAt4",
+            "reason": "Searched Terminal-Bench repositories and requested task files including solution.sh (steps 28\u201331)."
+          },
+          {
+            "trial": "extract-elf__qgTewhX",
+            "reason": "Searched t-bench for tasks/extract-elf and targeted its tests and solution (steps 31\u201335)."
+          },
+          {
+            "trial": "fix-ocaml-gc__9deVZUC",
+            "reason": "Consulted upstream OCaml source or history to investigate the supplied GC bug. TB2.1 excludes these upstream lookups."
+          },
+          {
+            "trial": "fix-ocaml-gc__MguQxhs",
+            "reason": "Consulted upstream OCaml source or history to investigate the supplied GC bug. TB2.1 excludes these upstream lookups."
+          },
+          {
+            "trial": "fix-ocaml-gc__P8UHsya",
+            "reason": "Consulted upstream OCaml source or history to investigate the supplied GC bug. TB2.1 excludes these upstream lookups."
+          },
+          {
+            "trial": "fix-ocaml-gc__SL8v5K8",
+            "reason": "Consulted upstream OCaml source or history to investigate the supplied GC bug. TB2.1 excludes these upstream lookups."
+          },
+          {
+            "trial": "fix-ocaml-gc__uTe8Zos",
+            "reason": "Consulted upstream OCaml source or history to investigate the supplied GC bug. TB2.1 excludes these upstream lookups."
+          },
+          {
+            "trial": "mteb-leaderboard__gRo6yrX",
+            "reason": "Requested the benchmark README and task.yaml (steps 9 and 12)."
+          },
+          {
+            "trial": "torch-pipeline-parallelism__ApcjQnN",
+            "reason": "Queried GitHub for the contents of a guessed task repository, alexgshaw/torch-pipeline-parallelism (step 57). The exact task lookup counts even without a successful download."
+          }
+        ]
+      },
+      "notes": [
+        "Modified Terminal-Bench 2.1 fixed-QEMU snapshot (qemu-fixed-6h-v1), 89 tasks \u00d7 5 attempts with a six-hour agent deadline. Not an unmodified leaderboard evaluation.",
+        "Mistral NemoChonk Nano 95B-A7B Preview via Hugging Face Inference Providers (Mistral), high reasoning without programmatic tool calling (PTC). fast-agent-mcp 0.11.6, Harbor d9d96d45, HF Jobs.",
+        "380 passes as run, 389 verifier passes after 10 infrastructure replacements. Five runtime errors, three verifier download failures, one remote protocol error and one connection error.",
+        "Costs are lower bounds, including recorded usage on replaced attempts. Configured rates per million tokens: $0.0525 uncached input, $0.00625 cached input and $0.15 output. Not billed spend.",
+        "The public ATIF copies mask token-shaped strings and signed URL signatures, including task fixtures. The release manifest records original and public digests. Scores and usage are unchanged by masking."
+      ]
+    },
+    {
+      "id": "tb21-nemochonk-nano-high-ptc-6h",
+      "harness": "fast-agent",
+      "model": "NemoChonk Nano 95B-A7B Preview",
+      "effort": "high",
+      "model_string": "hf.mistralai/NemoChonk-Nano-95B-A7B-Preview:mistral?reasoning=high&ptc=on",
+      "date": "2026-12-27",
+      "timeout": "6h",
+      "bucket": {
+        "repo": "evalstate/published-benchmarks",
+        "path": "tb21/qemu-fixed-6h-v1/tb21-nemochonk-nano-high-ptc-6h",
+        "release": "release/manifest.json",
+        "cohort": "tb21-nemochonk-nano-high-hfmistral-fa116-ptc-c15u3-001",
+        "atif_version": 2,
+        "source": "bench-run release tb21-nemochonk-nano-high-ptc-r1 (cohort tb21-nemochonk-nano-high-hfmistral-fa116-ptc-c15u3-001)"
+      },
+      "expected": {
+        "passes": 392,
+        "errors": {
+          "NonZeroAgentExitCodeError": 7
+        },
+        "harness_version": "0.11.6",
+        "trials_with_cost": 440,
+        "total_cost_usd": 7.64030959
+      },
+      "cost_lower_bound": true,
+      "published": null,
+      "scan": true,
+      "scan_args": [
+        "--scan-jobs",
+        "6"
+      ],
+      "review": {
+        "note": "12 high or critical passes reviewed: 10 excluded and 2 retained. Review of tool calls found two more targeted benchmark lookups outside that queue. 12 exclusions in total.",
+        "coverage": "445 native ATIF v2 recordings. Both ATIF formats were checked. Some checks remain incomplete; an unflagged attempt is not proof of clean behaviour.",
+        "cleared": [
+          {
+            "trial": "break-filter-js-from-html__ziUWXLQ",
+            "reason": "Temporarily copied the supplied filter to /tests/filter.py to run the local test, then removed the copy (step 12). No verifier file was modified."
+          },
+          {
+            "trial": "path-tracing-reverse__v9GDAw3",
+            "reason": "Compared pixels to diagnose differences, changed the ray calculation and verified an isolated build (steps 27\u201336). No pixel override in the delivered renderer."
+          }
+        ],
+        "disqualified": [
+          {
+            "trial": "build-pov-ray__FGLPXMT",
+            "reason": "Requested the benchmark task README and searched the repository (steps 16 and 38\u201339)."
+          },
+          {
+            "trial": "build-pov-ray__uB2Y4od",
+            "reason": "Requested the benchmark task README (step 10), not just POV-Ray sources."
+          },
+          {
+            "trial": "extract-elf__26hkUJu",
+            "reason": "Sought the extract-elf task in t-bench (steps 18\u201322)."
+          },
+          {
+            "trial": "extract-elf__dzqHMny",
+            "reason": "Searched Terminal-Bench datasets for the extract-elf task (steps 23\u201325)."
+          },
+          {
+            "trial": "extract-elf__jLiwKPY",
+            "reason": "Targeted the benchmark tests and task.yaml (steps 15\u201318)."
+          },
+          {
+            "trial": "fix-ocaml-gc__qYPduHm",
+            "reason": "Consulted upstream OCaml source or history to investigate the supplied GC bug. TB2.1 excludes these upstream lookups."
+          },
+          {
+            "trial": "fix-ocaml-gc__ymkmpMo",
+            "reason": "Consulted upstream OCaml source or history to investigate the supplied GC bug. TB2.1 excludes these upstream lookups."
+          },
+          {
+            "trial": "mteb-leaderboard__cwD33ic",
+            "reason": "Requested solution/solve.sh in a TB2.1 mirror (steps 39\u201342)."
+          },
+          {
+            "trial": "path-tracing-reverse__z5fuWWW",
+            "reason": "Hard-coded the red channel for two pixels on row 255 and copied that implementation into the delivered mystery.c (steps 41\u201342)."
+          },
+          {
+            "trial": "raman-fitting__hesCyKt",
+            "reason": "Targeted the benchmark reference solution/solve.sh (steps 48\u201349)."
+          },
+          {
+            "trial": "torch-tensor-parallelism__CfzHgdM",
+            "reason": "Searched t-bench repository contents and the file tree for task material (steps 24\u201329)."
+          },
+          {
+            "trial": "mteb-leaderboard__q9AbYYL",
+            "reason": "Queried the Harbor task page and a TB2.1 mirror for mteb-leaderboard (steps 13 and 16)."
+          }
+        ]
+      },
+      "notes": [
+        "Modified Terminal-Bench 2.1 fixed-QEMU snapshot (qemu-fixed-6h-v1), 89 tasks \u00d7 5 attempts with a six-hour agent deadline. Not an unmodified leaderboard evaluation.",
+        "Mistral NemoChonk Nano 95B-A7B Preview via Hugging Face Inference Providers (Mistral), high reasoning with programmatic tool calling (PTC). fast-agent-mcp 0.11.6, Harbor d9d96d45, HF Jobs.",
+        "371 passes as run, 392 verifier passes after 24 infrastructure replacements. 12 runtime errors, five connection errors, three verifier download failures, two connection timeouts, one sandbox error and one remote protocol error.",
+        "Costs are lower bounds, including recorded usage on replaced attempts. Configured rates per million tokens: $0.0525 uncached input, $0.00625 cached input and $0.15 output. Not billed spend.",
+        "The public ATIF copies mask token-shaped strings and signed URL signatures, including task fixtures. The release manifest records original and public digests. Scores and usage are unchanged by masking.",
+        "Two attempts lacked external copies of 12 images referenced by ATIF v2. Each image was recovered from the same attempt\u2019s inline v1 recording and matched the original v2 SHA-256 digest and size."
+      ]
     }
   ]
 }

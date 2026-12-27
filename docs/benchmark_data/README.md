@@ -128,6 +128,17 @@ private journal in the mixed mirror stops generation. Use the public mirror with
 atif-scan's default v2-first selection, not a glob that omits the v1-only attempts.
 The builder checks the actual format, task, reward and token totals for every slot.
 
+The NemoChonk Nano TB2.1 XHigh non-PTC run has a `ConnectError` with a verifier
+zero and **neither** recording. `atif_missing_trials` must agree across both
+manifests. The result digest and scanner's `no_trajectory_errored` record are
+required; neither a pass nor a broken recording qualifies. Use default discovery
+so the scanner includes the errored attempt. For all four NemoChonk runs the public
+release manifest's `public_copy` records masking and original digests. Reproduce
+the scans on the public bytes, not the private originals. For High PTC,
+`public_copy.media_from_matching_v1` lists 12 missing external media files
+recovered from the same trials’ inline v1 recordings. Each file matched its
+v2 SHA-256 digest and byte count before validation.
+
 For the integrity cross-check, scan the same job directories separately with
 `--pattern trajectory.json` and `--pattern trajectory.atif.jsonl`, the same
 `--rules` and task settings. Join by trial folder, not by position. Compare

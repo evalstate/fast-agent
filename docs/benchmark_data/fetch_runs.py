@@ -468,7 +468,14 @@ def select_release_trials(
             t["trial"] for t in cohort["trials"]
         ):
             raise SystemExit(f"{run['id']}: mismatched ATIF v1 exceptions")
-        if v1_only and any((base / "jobs").rglob("*.atif-e.jsonl")):
+        missing = set(spec.get("atif_missing_trials", []))
+        if (
+            missing != set(cohort.get("atif_missing_trials", []))
+            or not missing.issubset(t["trial"] for t in cohort["trials"])
+            or missing & v1_only
+        ):
+            raise SystemExit(f"{run['id']}: mismatched missing ATIF exceptions")
+        if (v1_only or missing) and any((base / "jobs").rglob("*.atif-e.jsonl")):
             raise SystemExit(f"{run['id']}: mixed ATIF scan cannot include private journals")
         for trial in cohort["trials"]:
             directory = base / "jobs" / trial["job"] / trial["trial"]
@@ -478,7 +485,19 @@ def select_release_trials(
                 if trace in digests or (directory / trace).exists():
                     raise SystemExit(f"{directory}: ATIF v1 exception has a v2 recording")
                 trace = "agent/trajectory.json"
-            for name in ("result.json", trace):
+            required = ["result.json", trace]
+            if trial["trial"] in missing:
+                if (
+                    trial["reward"] != 0
+                    or not trial["error_type"]
+                    or any(
+                        f in digests or (directory / f).exists()
+                        for f in (trace, "agent/trajectory.json")
+                    )
+                ):
+                    raise SystemExit(f"{directory}: invalid missing ATIF exception")
+                required = ["result.json"]
+            for name in required:
                 if name not in digests or file_sha256(directory / name) != digests[name]:
                     raise SystemExit(f"{directory / name}: missing or mismatched release digest")
     reported = {t["id"] for t in cohort["trials"]}
@@ -780,6 +799,16 @@ def _check_v2_scan(full: Json, selected: list[Json]) -> None:
         key = trial["scan_key"]
         item = inputs.get(key, {})
         doc = item.get("atif_v2") or {}
+        if trial.get("atif_missing"):
+            if (
+                item.get("input_error") == "no_trajectory_errored"
+                and item["input_status"] == "unavailable_or_invalid"
+                and item["task"] == task_of(trial)
+                and item["error_type"] == trial["error_type"]
+                and item["reward"] == trial["reward"] == 0
+            ):
+                continue
+            raise ValueError(f"{key}: expected an errored trial with no recording")
         if trial.get("atif_version") == 1:
             valid_format = not doc
         else:
@@ -937,8 +966,9 @@ def build_run(
     bucket = run.get("bucket", {})
     v2 = bucket.get("atif_version") == 2
     v1_only = set(bucket.get("atif_v1_only_trials", []))
-    if v1_only and not v2:
-        raise SystemExit(f"{run['id']}: ATIF v1 exceptions require a v2 release")
+    missing_atif = set(bucket.get("atif_missing_trials", []))
+    if (v1_only or missing_atif) and not v2:
+        raise SystemExit(f"{run['id']}: ATIF exceptions require a v2 release")
     if "atif_version" in bucket and bucket["atif_version"] not in (1, 2):
         raise SystemExit(f"{run['id']}: unsupported bucket.atif_version")
     if v2 and not (bucket.get("release") and scan and run.get("scan")):
@@ -973,7 +1003,10 @@ def build_run(
         selected, excluded, bucket_reasons, bucket_jobs = select_bucket_trials(run, bucket_root)
         if v2:
             for trial in selected:
-                trial["atif_version"] = 1 if trial["scan_key"] in v1_only else 2
+                if trial["scan_key"] in missing_atif:
+                    trial["atif_missing"] = True
+                else:
+                    trial["atif_version"] = 1 if trial["scan_key"] in v1_only else 2
         excluded_cfg = {**bucket_reasons, **excluded_cfg}
         job_ids = [j["id"] for j in bucket_jobs]
     else:
@@ -1155,6 +1188,7 @@ def build_run(
                         ("name", t.get("trial_name") or t["id"]),
                         ("path", t.get("bucket_path")),
                         ("atif_version", t.get("atif_version")),
+                        ("atif_missing", t.get("atif_missing")),
                         # Hub trials of public jobs link to their Harbor Hub page.
                         ("job", t.get("job_id") if t.get("job_id") in public_jobs else None),
                     )
@@ -1287,7 +1321,7 @@ def build_run(
                     "--min-trials",
                     str(per_task),
                     # Mixed releases use the scanner's native v2-first selection.
-                    *(("--pattern", V2_TRACE) if v2 and not v1_only else ()),
+                    *(("--pattern", V2_TRACE) if v2 and not (v1_only or missing_atif) else ()),
                     *run.get("scan_args", []),
                     *rules,
                     *scan_extra,
@@ -1379,10 +1413,13 @@ def build_run(
                 )
                 if v1_only:
                     out["scan"]["scope"] += (
-                        f" · {len(selected) - len(v1_only)} native ATIF v2, {len(v1_only)} native ATIF v1"
+                        f" · {len(selected) - len(v1_only) - len(missing_atif)} native ATIF v2,"
+                        f" {len(v1_only)} native ATIF v1"
                     )
                 elif v2:
                     out["scan"]["scope"] += " · native ATIF v2"
+                if missing_atif:
+                    out["scan"]["scope"] += f" · {len(missing_atif)} without a recording"
         except (RuntimeError, KeyError, json.JSONDecodeError) as exc:
             if v2:
                 raise
