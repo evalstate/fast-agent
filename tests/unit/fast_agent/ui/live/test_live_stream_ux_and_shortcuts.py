@@ -547,13 +547,14 @@ async def test_live_image_paste_end_to_end_and_mouse_focus_quietness(
 
         comp = app.query_one("#live-composer", LiveComposer)
         ta = comp.query_one("#composer-input", _ComposerTextArea)
-        # Paste Herdr image path via bracketed paste -> converts to `^file:...` token
+        # Paste Herdr image path via bracketed paste -> inserts compact `[shot.png]` token
         ta._on_paste(events.Paste(str(herdr_png)))
         await pilot.pause()
-        assert f"^file:{herdr_png}" in comp.text
+        assert comp.text == "[shot.png] "
+        assert f"^file:{herdr_png}" in comp.expanded_text
 
         # Submit turn -> delivers multimodal PromptMessageExtended to send_func and renders `[shot.png]` chip
-        await app._execute_single_turn(f"check screenshot {comp.text.strip()}")
+        await app._execute_single_turn(f"check screenshot {comp.expanded_text.strip()}")
         await pilot.pause()
         assert len(sent_payloads) == 1
         assert isinstance(sent_payloads[0], PromptMessageExtended)

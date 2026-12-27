@@ -1018,7 +1018,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         comp.set_completion_adapter(completion_adapter)
         comp.set_agents(self.available_agents, cwd=controller.resolve_active_cwd())
         if comp.text:
-            self._schedule_draft_attachment_check(comp.text)
+            self._schedule_draft_attachment_check(comp.expanded_text)
         self._sync_composer_image_paste()
 
         self._connecting = False
@@ -2189,8 +2189,8 @@ class WorkbenchApp(FullscreenApp[str | None]):
     def _get_mounted_composer_text(self) -> str:
         comp = self._w_composer
         if comp is not None:
-            return comp.text
-        return self.query_one("#live-composer", LiveComposer).text
+            return comp.expanded_text
+        return self.query_one("#live-composer", LiveComposer).expanded_text
 
     def _clear_draft_attachments_state(self, *, refresh: bool = False) -> None:
         self._host_services.attachments.clear(notify_change=refresh)
@@ -2213,7 +2213,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         if event.text_area.id == "composer-input":
-            self._schedule_draft_attachment_check(event.text_area.text)
+            self._schedule_draft_attachment_check(self._get_mounted_composer_text())
 
     def on_live_composer_submitted(self, event: LiveComposer.Submitted) -> None:
         self._clear_draft_attachments_state(refresh=False)
@@ -2243,11 +2243,12 @@ class WorkbenchApp(FullscreenApp[str | None]):
             return
         if self._open_sheet() is None and event.text:
             composer = self.query_one("#live-composer", LiveComposer)
-            inp = composer.query_one("#composer-input", TextArea)
+            inp = composer.query_one("#composer-input", _ComposerTextArea)
             if self.focused is not inp:
-                composer.mark_paste_in_progress()
-                inp.insert(event.text)
                 inp.focus()
+                if not inp.handle_pasted_text(event.text):
+                    composer.mark_paste_in_progress()
+                    inp.insert(event.text)
                 event.stop()
 
     # -- LiveFrontendView public hooks ---------------------------------------
@@ -3255,8 +3256,8 @@ class WorkbenchApp(FullscreenApp[str | None]):
 
         from fast_agent.ui.prompt.editor import edit_text_in_editor
 
-        draft = ta.text
-        cursor_offset = LiveComposer._cursor_offset(ta)
+        raw_draft = ta.text
+        draft, cursor_offset = comp.expand_draft_with_cursor()
         driver = getattr(self, "_driver", None)
         can_suspend = (
             not self.is_headless
@@ -3316,7 +3317,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
             elif outcome.aborted:
                 self.set_toast("edit cancelled · draft unchanged")
             elif outcome.changed:
-                if ta.text == draft:
+                if ta.text == raw_draft:
                     comp.apply_external_edit(outcome.text, outcome.cursor)
                     if outcome.cleared:
                         self.set_toast("draft cleared in editor · Ctrl+Z undo")
@@ -3984,7 +3985,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
                 self.set_toast("finish or Esc active prompt before Ctrl+O")
                 return
             comp = self.query_one("#live-composer", LiveComposer)
-            self.saved_draft = comp.text
+            self.saved_draft = comp.expanded_text
             self.saved_history = comp.get_history()
             self._switching_mode = True
             self._request_exit("switch_to_stream")

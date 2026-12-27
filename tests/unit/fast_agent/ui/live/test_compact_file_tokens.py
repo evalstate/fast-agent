@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from textual import events
 
 from fast_agent.ui.live.composer_sheets import HistorySearchSheet
 from fast_agent.ui.live.draft_tokens import (
@@ -22,6 +23,8 @@ from fast_agent.ui.live.queue_preview import queue_preview
 from fast_agent.ui.live.reducer import ActivityReducer
 from fast_agent.ui.live.stream_renderer import PrimaryStreamRenderer
 from fast_agent.ui.live.stream_session import KeyEvent, PasteEvent, StreamSession
+from fast_agent.ui.live.widgets import LiveComposer, _ComposerTextArea
+from fast_agent.ui.live.workbench_app import WorkbenchApp
 from fast_agent.ui.prompt import clipboard_image as clip_mod
 from fast_agent.ui.prompt.attachment_tokens import build_local_attachment_token
 from fast_agent.ui.prompt.clipboard_image import PastedClipboardImage
@@ -66,6 +69,29 @@ def _make_stream_session(
     )
     session._running = True
     return session
+
+
+def _make_workbench_app(
+    tmp_path: Path,
+    *,
+    send_func: Any = None,
+    editor_fn: Any = None,
+    initial_history: list[str] | None = None,
+    allow_mode_switch: bool = False,
+) -> WorkbenchApp:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    adapter = CompletionAdapter(cwd=tmp_path)
+    adapter.path_index.refresh_sync()
+    return WorkbenchApp(
+        store=store,
+        reducer=reducer,
+        send_func=send_func,
+        completion_adapter=adapter,
+        initial_history=initial_history or (),
+        editor_fn=editor_fn,
+        allow_mode_switch=allow_mode_switch,
+    )
 
 
 def test_draft_file_aliases_formatting_collisions_and_boundaries(tmp_path: Path) -> None:
@@ -286,6 +312,110 @@ async def test_stream_session_compact_paste_atomic_delete_undo_f10_and_roundtrip
     assert "2 files" in composer_lines
 
 
+@pytest.mark.asyncio
+async def test_workbench_compact_paste_atomic_delete_undo_f10_editor_and_handoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    herdr1 = _write_png(tmp_path / "herdr-core" / "default" / "files" / "t1" / "My Shot.jpg")
+    herdr2 = _write_png(tmp_path / "herdr-core" / "default" / "files" / "t2" / "My Shot.jpg")
+    pdf = tmp_path / "report.pdf"
+    pdf.write_text("pdf", encoding="utf-8")
+
+    editor_seen: list[tuple[str, int | None]] = []
+
+    def _fake_editor(initial: str, *, cursor: int | None = None) -> EditorOutcome:
+        editor_seen.append((initial, cursor))
+        updated = f"{initial} {build_local_attachment_token(pdf)}"
+        return EditorOutcome(text=updated, cursor=len(updated), changed=True)
+
+    app = _make_workbench_app(tmp_path, editor_fn=_fake_editor, allow_mode_switch=True)
+    submitted_events: list[str] = []
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        comp = app.query_one("#live-composer", LiveComposer)
+        ta = comp.query_one("#composer-input", _ComposerTextArea)
+        comp.focus_input()
+
+        # 1. Paste two same-named Herdr images with spaces -> compact tokens + highlight + pill.
+        ta._on_paste(events.Paste(f"{herdr1}\n{herdr2}"))
+        await pilot.pause()
+        assert comp.text == "[My_Shot.jpg] [My_Shot-2.jpg] "
+        assert build_local_attachment_token(herdr1) in comp.expanded_text
+        assert build_local_attachment_token(herdr2) in comp.expanded_text
+
+        styled = ta.get_line(0)
+        assert len(styled.spans) >= 2
+        assert "2 files" in comp._render_top_rule().plain
+
+        # Wait for debounced draft attachment tracker to summarize expanded attachments.
+        await asyncio.sleep(0.22)
+        await pilot.pause()
+        assert app.store.world.draft_attachment_count == 2
+
+        # 2. Atomic Backspace removes whole second token; Ctrl+Z restores it with mapping intact.
+        await pilot.press("backspace")  # trailing space
+        await pilot.press("backspace")  # whole [My_Shot-2.jpg]
+        await pilot.pause()
+        assert comp.text == "[My_Shot.jpg] "
+        await pilot.press("ctrl+z")
+        await pilot.pause()
+        assert comp.text == "[My_Shot.jpg] [My_Shot-2.jpg]"
+        assert build_local_attachment_token(herdr2) in comp.expanded_text
+
+        # 3. Atomic Delete at start of first token removes whole token; Ctrl+Z restores it.
+        ta.move_cursor((0, 0))
+        await pilot.press("delete")
+        await pilot.pause()
+        assert comp.text == " [My_Shot-2.jpg]"
+        await pilot.press("ctrl+z")
+        await pilot.pause()
+        assert comp.text == "[My_Shot.jpg] [My_Shot-2.jpg]"
+
+        # 4. F10 clears compact attachments and Ctrl+Z restores them.
+        comp.apply_external_edit(
+            f"inspect {build_local_attachment_token(herdr1)} {build_local_attachment_token(herdr2)}"
+        )
+        await pilot.pause()
+        assert comp.text == "inspect [My_Shot.jpg] [My_Shot-2.jpg]"
+        await pilot.press("f10")
+        await pilot.pause()
+        assert comp.text == "inspect"
+        await pilot.press("ctrl+z")
+        await pilot.pause()
+        assert comp.text == "inspect [My_Shot.jpg] [My_Shot-2.jpg]"
+
+        # 5. External editor receives expanded canonical paths and re-compacts returned PDF path.
+        await app._run_external_editor()
+        await pilot.pause()
+        assert len(editor_seen) == 1
+        assert build_local_attachment_token(herdr1) in editor_seen[0][0]
+        assert comp.text == "inspect [My_Shot.jpg] [My_Shot-2.jpg] [report.pdf]"
+        assert build_local_attachment_token(pdf) in comp.expanded_text
+
+        # 6. Submit posts expanded canonical text and recalls compactly via Up arrow.
+        orig_submit = app._submit_text_direct
+        monkeypatch.setattr(app, "_submit_text_direct", lambda txt: submitted_events.append(txt))
+        comp.submit()
+        await pilot.pause()
+        monkeypatch.setattr(app, "_submit_text_direct", orig_submit)
+
+        assert len(submitted_events) == 1
+        assert build_local_attachment_token(herdr1) in submitted_events[0]
+        assert build_local_attachment_token(herdr2) in submitted_events[0]
+        assert build_local_attachment_token(pdf) in submitted_events[0]
+        assert comp.text == ""
+
+        await pilot.press("up")
+        await pilot.pause()
+        assert comp.text == "inspect [My_Shot.jpg] [My_Shot-2.jpg] [report.pdf]"
+
+        # 7. Mode-switch handoff saves expanded canonical draft so target host restores attachments.
+        app.action_handle_ctrl_o()
+        assert build_local_attachment_token(pdf) in app.saved_draft
+
+
 def test_sanitize_control_chars_backticks_and_file_uri_percent_encoding() -> None:
     aliases = DraftFileAliases()
     # Percent-encoded ESC/BEL/C1 control chars and Markdown delimiters must never survive.
@@ -428,3 +558,100 @@ async def test_stream_session_history_browse_does_not_leak_aliases_and_paste_com
     live_line = next(text for text, _chrome in lines if "live" in text and "[report.pdf]" in text)
     assert "\x1b[7;" not in fenced_line and ";7m" not in fenced_line
     assert "\x1b[7;36m[report.pdf]" in live_line
+
+
+@pytest.mark.asyncio
+async def test_fullscreen_review_regressions_ctrl_w_missing_render_history_and_startup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shot = tmp_path / "shot.jpg"
+    shot.write_bytes(b"fake")
+    report = tmp_path / "report.pdf"
+    report.write_bytes(b"%PDF-1.4")
+    gone = tmp_path / "vanished.png"
+    gone_tok = build_local_attachment_token(gone)
+
+    app = _make_workbench_app(tmp_path)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        comp = app.query_one("#live-composer", LiveComposer)
+        ta = comp.query_one("#composer-input", _ComposerTextArea)
+        ta.focus()
+        await pilot.pause()
+
+        # 1. Missing-file tile turns red reverse in rendered strip (TextArea _line_cache cleared).
+        comp.set_text(gone_tok)
+        await pilot.pause()
+        if comp._missing_check_task is not None:
+            await comp._missing_check_task
+        await pilot.pause()
+        strip = ta.render_line(0)
+        tile_styles = [
+            seg.style for seg in strip if "[vanished.png]" in seg.text or "vanished" in seg.text
+        ]
+        assert tile_styles
+        assert any(
+            style is not None
+            and style.reverse
+            and style.color is not None
+            and style.color.name == "red"
+            for style in tile_styles
+        )
+
+        # 2. Ctrl+W deletes compact tile atomically instead of corrupting it to "[report.pdf".
+        comp.set_text(f"see {build_local_attachment_token(report)} ")
+        await pilot.pause()
+        assert comp.text == "see [report.pdf] "
+        await pilot.press("ctrl+w")
+        await pilot.pause()
+        assert comp.text == "see "
+
+        # 3. Non-undoable clear_text() resets _file_aliases (Ctrl+R Alt+Enter path).
+        assert comp._file_aliases
+        comp.clear_text(undoable=False)
+        assert not comp._file_aliases
+
+        # 4. History Up/Down does not leak aliases into user's literal [shot.jpg] draft.
+        comp._history.append(f"old {build_local_attachment_token(shot)}")
+        ta.text = "literal [shot.jpg]"
+        ta.move_cursor((0, len(ta.text)))
+        await pilot.pause()
+        await pilot.press("up")
+        await pilot.pause()
+        assert comp.text == "old [shot.jpg]"
+        assert build_local_attachment_token(shot) in comp.expanded_text
+        await pilot.press("down")
+        await pilot.pause()
+        assert comp.text == "literal [shot.jpg]"
+        assert comp.expanded_text == "literal [shot.jpg]"
+
+        # 5. Pasting raw ^file:/abs/... compacts and avoids colliding with existing literal [shot.jpg].
+        ta._on_paste(events.Paste(f" {build_local_attachment_token(shot)}"))
+        await pilot.pause()
+        assert comp.text == "literal [shot.jpg] [shot-2.jpg]"
+        assert comp.expanded_text == f"literal [shot.jpg] {build_local_attachment_token(shot)}"
+
+        # 6. finish_startup schedules draft attachment check with expanded canonical text.
+        seen_attachment_texts: list[str] = []
+        monkeypatch.setattr(
+            app,
+            "_schedule_draft_attachment_check",
+            lambda txt: seen_attachment_texts.append(txt),
+        )
+        comp.set_text(f"startup {build_local_attachment_token(report)}")
+        await pilot.pause()
+
+        class _DummyController:
+            def attach_view(self, _view: object) -> None:
+                pass
+
+            def resolve_active_cwd(self) -> Path:
+                return tmp_path
+
+        app.finish_startup(
+            controller=_DummyController(),  # type: ignore[arg-type]
+            completion_adapter=comp._completion_adapter,
+            initial_prompt="",
+        )
+        assert seen_attachment_texts == [f"startup {build_local_attachment_token(report)}"]
