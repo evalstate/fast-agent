@@ -45,7 +45,7 @@ _DRAFT_TOKEN_RE = re.compile(
     r"|(?P<agent>@(?P<agent_val>[a-zA-Z0-9_.-]+))"
     r")"
 )
-_FILE_MENTION_TOKEN_RE = re.compile(r"(?:(?<=^)|(?<=\s))(?P<token>\^[fF][iI][lL][eE]:(?P<val>\S+))")
+_FILE_MENTION_TOKEN_RE = re.compile(r"(?<!\S)\^[fF][iI][lL][eE]:(?P<val>\S+)")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
 _CLIPBOARD_PNG_PREFIX = "fast-agent-clipboard-"
 _DEFAULT_MAX_COMPACT_LABEL_LEN = 32
@@ -138,94 +138,86 @@ def _apply_span_replacements(
     return "".join(out_parts), mapped_cursor
 
 
-class DraftFileAliases:
-    """Per-composer mapping between compact ``[filename.ext]`` tokens and canonical ``^file:`` tokens.
+# Ordered (display offset, label, canonical token) occurrences.
+type DraftAliasSnapshot = tuple[tuple[int, str, str], ...]
 
-    Entries stay registered across edits, backspace, and ``F10`` so native undo (``Ctrl+Z``)
-    re-binds restored compact tokens to their original paths. Call :meth:`clear` on submit.
+
+class DraftFileAliases:
+    """Track file tiles in one draft. Save the bindings with the text for undo.
+
+    Use load() for a new canonical draft and replace() for edits to the display.
+    Bracketed text alone never creates a binding in these operations.
     """
 
     def __init__(self, *, max_label_len: int = _DEFAULT_MAX_COMPACT_LABEL_LEN) -> None:
         self._max_label_len = max(8, max_label_len)
-        self._alias_to_token: dict[str, str] = {}
-        self._token_to_alias: dict[str, str] = {}
-        self._pattern: re.Pattern[str] | None = None
-        self._version: int = 0
+        self._snapshot: DraftAliasSnapshot = ()
+        self._version = 0
 
     def __bool__(self) -> bool:
-        return bool(self._alias_to_token)
+        return bool(self._snapshot)
 
     @property
     def version(self) -> int:
         return self._version
 
-    def clone(self) -> dict[str, str]:
-        return dict(self._alias_to_token)
+    def clone(self) -> DraftAliasSnapshot:
+        return self._snapshot
 
-    def restore(self, snapshot: dict[str, str]) -> None:
-        if snapshot == self._alias_to_token:
-            return
-        self._alias_to_token = dict(snapshot)
-        self._token_to_alias = {tok: alias for alias, tok in snapshot.items()}
-        self._pattern = None
-        self._version += 1
+    def restore(self, snapshot: DraftAliasSnapshot) -> None:
+        if snapshot != self._snapshot:
+            self._snapshot = snapshot
+            self._version += 1
 
     def clear(self) -> None:
-        if not self._alias_to_token:
-            return
-        self._alias_to_token.clear()
-        self._token_to_alias.clear()
-        self._pattern = None
-        self._version += 1
+        self.restore(())
 
-    def register_path(self, path: str | Path, *, avoid_in: str | None = None) -> str:
-        from fast_agent.ui.prompt.attachment_tokens import build_local_attachment_token
+    def load(self, text: str, *, cursor: int | None = None) -> tuple[str, int | None]:
+        """Replace the entire draft from canonical text, mapping its cursor to the display."""
+        display, mapped, tiles = self._compact_range(text, 0, len(text), {}, cursor=cursor)
+        self.restore(tiles)
+        return display, mapped
 
-        return self.register_token(build_local_attachment_token(path), avoid_in=avoid_in)
+    def replace(
+        self, text: str, start: int, end: int, replacement: str, *, compact: bool = False
+    ) -> tuple[str, int]:
+        """Edit [start, end) in display coordinates, retaining only untouched tiles."""
+        if start == end and not replacement:
+            return text, start
+        display = text[:start] + replacement + text[end:]
+        before = []
+        after = []
+        for tile in self._snapshot:
+            pos, alias, _ = tile
+            if pos + len(alias) <= start:
+                before.append(tile)
+            elif pos >= end:
+                after.append(tile)
 
-    def register_token(self, canonical_token: str, *, avoid_in: str | None = None) -> str:
-        if canonical_token.lower().startswith("^file:"):
-            canonical_token = f"^file:{canonical_token[6:]}"
-        existing = self._token_to_alias.get(canonical_token)
-        if existing is not None:
-            return existing
-        raw_ref = canonical_token[6:] if canonical_token.startswith("^file:") else canonical_token
-        stem, suffix = _base_compact_stem_and_suffix(raw_ref)
+        inserted: DraftAliasSnapshot = ()
+        if compact:
+            labels = {token: alias for _, alias, token in before + after}
+            display, _, inserted = self._compact_range(
+                display, start, start + len(replacement), labels
+            )
+        delta = len(display) - len(text)
+        shifted = ((pos + delta, alias, token) for pos, alias, token in after)
+        self.restore((*before, *inserted, *shifted))
+        return display, end + delta
 
-        def _is_taken(candidate: str) -> bool:
-            if candidate in self._alias_to_token:
-                return self._alias_to_token[candidate] != canonical_token
-            return bool(avoid_in and candidate in avoid_in)
-
-        base_label = _truncate_compact_name(stem, suffix, max_len=self._max_label_len)
-        alias = f"[{base_label}]"
-        if _is_taken(alias):
-            index = 2
-            while True:
-                disambig = f"-{index}{suffix}"
-                candidate_label = _truncate_compact_name(
-                    stem, disambig, max_len=self._max_label_len
-                )
-                alias = f"[{candidate_label}]"
-                if not _is_taken(alias):
-                    break
-                index += 1
-        self._alias_to_token[alias] = canonical_token
-        self._token_to_alias[canonical_token] = alias
-        self._pattern = None
-        self._version += 1
-        return alias
-
-    def _compiled_pattern(self) -> re.Pattern[str] | None:
-        if not self._alias_to_token:
-            return None
-        if self._pattern is None:
-            ordered = sorted(self._alias_to_token, key=len, reverse=True)
-            joined = "|".join(re.escape(key) for key in ordered)
-            # Match whitespace-bounded tokens and common trailing sentence punctuation
-            # (excluding `(` so Markdown links like `[label](url)` stay untouched).
-            self._pattern = re.compile(rf"(?:(?<=^)|(?<=\s))(?P<alias>{joined})(?=$|\s|[.,;:!?)])")
-        return self._pattern
+    def _label(self, token: str, labels: dict[str, str], text: str) -> str:
+        if token in labels:
+            return labels[token]
+        stem, suffix = _base_compact_stem_and_suffix(token.removeprefix("^file:"))
+        index = 1
+        while True:
+            ending = suffix if index == 1 else f"-{index}{suffix}"
+            label = _truncate_compact_name(stem, ending, max_len=self._max_label_len)
+            alias = f"[{label}]"
+            if alias not in labels.values() and alias not in text:
+                labels[token] = alias
+                return alias
+            index += 1
 
     def iter_matches(
         self,
@@ -236,35 +228,34 @@ class DraftFileAliases:
         line_offset: int = 0,
     ) -> list[tuple[int, int, str, str]]:
         """Return ``(start, end, alias, canonical_token)`` matches in ``text``."""
-        if not text or "[" not in text:
+        if not self or "[" not in text:
             return []
-        pattern = self._compiled_pattern()
-        if pattern is None:
-            return []
-        eff_spans = code_spans
-        in_code_span = None
-        if eff_spans is not None:
-            if eff_spans:
-                from fast_agent.ptc.mentions import in_code_span as _in_code_span
-
-                in_code_span = _in_code_span
-        elif skip_code_spans and ("`" in text or "~" in text):
-            from fast_agent.ptc.mentions import in_code_span as _in_code_span
+        if code_spans is None and skip_code_spans and ("`" in text or "~" in text):
             from fast_agent.ptc.mentions import markdown_code_spans
 
-            eff_spans = markdown_code_spans(text)
-            in_code_span = _in_code_span
+            code_spans = markdown_code_spans(text)
+            span_offset = 0
+        else:
+            span_offset = line_offset
+        if code_spans:
+            from fast_agent.ptc.mentions import in_code_span
+
         out: list[tuple[int, int, str, str]] = []
-        for m in pattern.finditer(text):
-            start, end = m.start("alias"), m.end("alias")
-            if (
-                eff_spans
-                and in_code_span is not None
-                and in_code_span(line_offset + start, eff_spans)
-            ):
+        for pos, alias, token in self._snapshot:
+            start = pos - line_offset
+            if start >= len(text):
+                break
+            if start < 0 or not text.startswith(alias, start):
                 continue
-            alias = m.group("alias")
-            out.append((start, end, alias, self._alias_to_token[alias]))
+            end = start + len(alias)
+            if start and not text[start - 1].isspace():
+                continue
+            # Allow sentence punctuation but not Markdown links like [label](url).
+            if end < len(text) and not (text[end].isspace() or text[end] in ".,;:!?)"):
+                continue
+            if code_spans and in_code_span(span_offset + start, code_spans):
+                continue
+            out.append((start, end, alias, token))
         return out
 
     def expand_text(
@@ -288,38 +279,42 @@ class DraftFileAliases:
         expanded, _ = self.expand_text(text)
         return expanded
 
-    def compact_text(
+    def _compact_range(
         self,
         text: str,
+        start: int,
+        end: int,
+        labels: dict[str, str],
         *,
         cursor: int | None = None,
-        avoid_in: str | None = None,
-    ) -> tuple[str, int | None]:
-        if not text or "^file:" not in text.lower():
-            return text, cursor
-        code_spans = None
+    ) -> tuple[str, int | None, DraftAliasSnapshot]:
+        """Only compact complete mentions within the range, with full draft context."""
+        if "^file:" not in text[start:end].lower():
+            return text, cursor, ()
+        code_spans = ()
         if "`" in text or "~" in text:
             from fast_agent.ptc.mentions import in_code_span, markdown_code_spans
 
             code_spans = markdown_code_spans(text)
-        else:
-            in_code_span = None
-        avoid_corpus = f"{avoid_in}\n{text}" if avoid_in else text
         replacements: list[tuple[int, int, str]] = []
-        for m in _FILE_MENTION_TOKEN_RE.finditer(text):
-            start, end = m.start("token"), m.end("token")
-            if code_spans and in_code_span is not None and in_code_span(start, code_spans):
+        tiles = []
+        delta = 0
+        # Do not truncate the regex at end: adjacent suffix text may extend the path.
+        for m in _FILE_MENTION_TOKEN_RE.finditer(text, start):
+            if m.end() > end:
+                break
+            if code_spans and in_code_span(m.start(), code_spans):
                 continue
-            raw_val = m.group("val")
-            if not _is_absolute_file_ref(raw_val):
+            raw = m.group("val")
+            if not _is_absolute_file_ref(raw):
                 continue
-            alias = self.register_token(m.group("token"), avoid_in=avoid_corpus)
-            replacements.append((start, end, alias))
-        return _apply_span_replacements(text, replacements, cursor=cursor)
-
-    def compact(self, text: str, *, avoid_in: str | None = None) -> str:
-        compacted, _ = self.compact_text(text, avoid_in=avoid_in)
-        return compacted
+            token = f"^file:{raw}"
+            alias = self._label(token, labels, text)
+            replacements.append((m.start(), m.end(), alias))
+            tiles.append((m.start() + delta, alias, token))
+            delta += len(alias) - len(token)
+        display, mapped = _apply_span_replacements(text, replacements, cursor=cursor)
+        return display, mapped, tuple(tiles)
 
     def strip_tokens(self, text: str) -> str:
         from fast_agent.ui.prompt.attachment_tokens import strip_local_attachment_tokens
@@ -327,29 +322,22 @@ class DraftFileAliases:
         expanded = self.expand(text)
         return strip_local_attachment_tokens(expanded)
 
-    def atomic_delete_span(
-        self,
-        text: str,
-        cursor: int,
-        direction: Literal["backward", "forward"],
-    ) -> tuple[int, int] | None:
-        """Return ``(start, end)`` when Backspace/Delete hits a registered compact token."""
-        if not self._alias_to_token or not text or "[" not in text:
+    def atomic_edit_range(self, text: str, start: int, end: int) -> tuple[int, int] | None:
+        """Widen a nonempty selection or deletion to cover every tile it touches."""
+        if start >= end:
             return None
-        clamped = max(0, min(cursor, len(text)))
-        for start, end, _alias, _canonical in self.iter_matches(text, skip_code_spans=True):
-            if direction == "backward" and start < clamped <= end:
-                return (start, end)
-            if direction == "forward" and start <= clamped < end:
-                return (start, end)
-        return None
+        hit = False
+        for left, right, _, _ in self.iter_matches(text):
+            if left < end and start < right:
+                start, end = min(start, left), max(end, right)
+                hit = True
+        return (start, end) if hit else None
 
 
 def compact_file_tokens_for_display(text: str) -> str:
     """Statelessly compact absolute ``^file:`` tokens into ``[filename.ext]`` for previews."""
-    if not text or "^file:" not in text.lower():
-        return text
-    return DraftFileAliases().compact(text)
+    display, _ = DraftFileAliases().load(text)
+    return display
 
 
 def _local_attachment_exists(raw_val: str, *, cwd: Path | None) -> bool:
@@ -372,24 +360,15 @@ def resolve_missing_draft_file_refs(
     """Check ``^file:`` references in ``text`` off the render path and return missing raw values."""
     if not text or "^file:" not in text.lower():
         return frozenset()
-    checked: dict[str, bool] = {}
-    missing: set[str] = set()
-    for ln in text.split("\n"):
-        for m in _DRAFT_TOKEN_RE.finditer(ln):
-            if m.group("caret") is None:
-                continue
-            if (m.group("caret_kind") or "").lower() != "file":
-                continue
-            cval = m.group("caret_val") or ""
-            if not cval:
-                continue
-            exists = checked.get(cval)
-            if exists is None:
-                exists = _local_attachment_exists(cval, cwd=cwd)
-                checked[cval] = exists
-            if not exists:
-                missing.add(cval)
-    return frozenset(missing)
+    from fast_agent.ptc.mentions import in_code_span, markdown_code_spans
+
+    spans = markdown_code_spans(text)
+    refs = {
+        match.group("val")
+        for match in _FILE_MENTION_TOKEN_RE.finditer(text)
+        if not in_code_span(match.start(), spans)
+    }
+    return frozenset(ref for ref in refs if not _local_attachment_exists(ref, cwd=cwd))
 
 
 def scan_draft_tokens(
@@ -415,7 +394,12 @@ def scan_draft_tokens(
                     value=m_cmd.group(0),
                 )
             )
+    if code_spans:
+        from fast_agent.ptc.mentions import in_code_span
+
     for m in _DRAFT_TOKEN_RE.finditer(line):
+        if code_spans and in_code_span(line_offset + m.start(), code_spans):
+            continue
         if m.group("caret") is not None:
             ckind = (m.group("caret_kind") or "").lower()
             cval = m.group("caret_val") or ""
@@ -503,7 +487,7 @@ def format_draft_pill(
     tools = 0
     mcps = 0
     full_code_spans: Sequence[tuple[int, int]] | None = None
-    if file_aliases and ("`" in text or "~" in text):
+    if "`" in text or "~" in text:
         from fast_agent.ptc.mentions import markdown_code_spans
 
         full_code_spans = markdown_code_spans(text)

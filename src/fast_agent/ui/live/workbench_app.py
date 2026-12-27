@@ -2248,7 +2248,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
                 inp.focus()
                 if not inp.handle_pasted_text(event.text):
                     composer.mark_paste_in_progress()
-                    inp.insert(event.text)
+                    inp.replace(event.text, *inp.selection, maintain_selection_offset=False)
                 event.stop()
 
     # -- LiveFrontendView public hooks ---------------------------------------
@@ -2268,14 +2268,14 @@ class WorkbenchApp(FullscreenApp[str | None]):
             return self._run_in_app_context(self.get_buffer)
         if not self._ui_mounted:
             return ""
-        return self.query_one("#live-composer", LiveComposer).text
+        return self.query_one("#live-composer", LiveComposer).expanded_text
 
     def get_caret(self) -> int:
         if not self._in_app_context() and self._app_context is not None:
             return self._run_in_app_context(self.get_caret)
         if not self._ui_mounted:
             return 0
-        return self.query_one("#live-composer", LiveComposer).get_caret()
+        return self.query_one("#live-composer", LiveComposer).expand_draft_with_cursor()[1]
 
     def set_buffer_with_caret(self, text: str, caret: int | None = None) -> None:
         if not self._in_app_context() and self._app_context is not None:
@@ -2960,7 +2960,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
                     event.prevent_default()
                     event.stop()
                     inp.focus()
-                    inp.insert(event.character)
+                    inp.replace(event.character, *inp.selection, maintain_selection_offset=False)
                     return
                 if event.key == "backspace":
                     event.prevent_default()
@@ -3119,8 +3119,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
 
             comp.dismiss_completion_menu()
             opened_agent = self.current_agent
-            pre_open_draft = comp.text
-            pre_open_caret = comp.get_caret()
+            pre_open_draft, pre_open_caret = comp.expand_draft_with_cursor()
 
             from fast_agent.ui.live.command_io import (
                 build_live_tool_capability_sheet,
@@ -3167,8 +3166,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
             ):
                 with suppress(NoMatches):
                     comp = self.query_one("#live-composer", LiveComposer)
-                    live_draft = comp.text
-                    live_caret = comp.get_caret()
+                    live_draft, live_caret = comp.expand_draft_with_cursor()
                     replace_partial = resolve_live_tool_replace_partial(
                         sheet,
                         pre_open_draft,
@@ -3232,10 +3230,11 @@ class WorkbenchApp(FullscreenApp[str | None]):
             with suppress(NoMatches):
                 comp = self.query_one("#live-composer", LiveComposer)
                 if comp.text.strip():
-                    merged = f"{comp.text}\n{res.text}"
+                    ta = comp.query_one("#composer-input", _ComposerTextArea)
+                    end = len(ta.text)
+                    ta.replace_draft(end, end, "\n" + res.text)
                 else:
-                    merged = res.text
-                comp.apply_external_edit(merged, len(merged))
+                    comp.apply_external_edit(res.text)
                 comp.focus_input()
 
     def action_open_external_editor(self) -> None:
@@ -3256,7 +3255,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
 
         from fast_agent.ui.prompt.editor import edit_text_in_editor
 
-        raw_draft = ta.text
         draft, cursor_offset = comp.expand_draft_with_cursor()
         driver = getattr(self, "_driver", None)
         can_suspend = (
@@ -3317,7 +3315,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
             elif outcome.aborted:
                 self.set_toast("edit cancelled · draft unchanged")
             elif outcome.changed:
-                if ta.text == raw_draft:
+                if comp.expanded_text == draft:
                     comp.apply_external_edit(outcome.text, outcome.cursor)
                     if outcome.cleared:
                         self.set_toast("draft cleared in editor · Ctrl+Z undo")
