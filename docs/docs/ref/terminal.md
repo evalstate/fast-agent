@@ -683,6 +683,12 @@ reboot.
   after `Ctrl+Z`, and cleared on intentional exit (`STOP`, `EXIT`, `Ctrl+D`, or
   double `Ctrl+C`). Exiting due to terminal close, `SIGHUP`, or `SIGTERM`
   leaves the record intact so the terminal can restore it.
+- For `local` and `--model-url`, the terminal command uses the session's saved
+  model and omits the original endpoint URL. Runs with `--model-auth`,
+  `--model-api-key-env` or `--auth` don't publish a resume command. The
+  same applies when the endpoint used credentials from the environment or
+  configuration automatically, or an older session needs an explicit URL.
+  [Resume a private endpoint manually](../models/providers/custom-endpoints.md#resume-a-session).
 - To disable OSC 7577 reporting while still stripping `OSC7577_TOKEN` from
   child environments, set `FAST_AGENT_DISABLE_PROGRAM_RESUME=1`.
 

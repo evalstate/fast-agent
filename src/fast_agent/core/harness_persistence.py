@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 
     from fast_agent.core.fastagent import AgentInstance
     from fast_agent.interfaces import AgentProtocol
+    from fast_agent.session.hydrator import SessionHydrationPolicy
     from fast_agent.session.session_manager import Session, SessionManager
     from fast_agent.session.terminal_pointers import HcParentSessionTarget
 
@@ -45,6 +46,7 @@ class FileHarnessSessionPersistence:
 
     home: str | Path | None
     hc_parent: HcParentSessionTarget | None = None
+    hydration_policy: SessionHydrationPolicy | None = None
 
     async def create_or_load(
         self,
@@ -113,6 +115,7 @@ class FileHarnessSessionPersistence:
                 session=persisted_session,
                 agents=instance.agents,
                 fallback_agent_name=fallback_agent_name,
+                policy=self.hydration_policy,
             )
             from fast_agent.session.session_manager import ResumeSessionAgentsResult
 

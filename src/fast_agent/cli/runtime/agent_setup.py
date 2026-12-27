@@ -1053,7 +1053,7 @@ async def _pick_startup_model(request: AgentRunRequest, settings: Settings) -> s
         # Resume exactly what was shown, even if a newer session has appeared.
         request.force_model_picker = False
         request.resume = choice.session_id
-        request.model = _resume_bootstrap_model(request)
+        request.model = await _resume_bootstrap_model(request)
         return "session resumption"
 
     request.model = choice
@@ -1076,11 +1076,13 @@ async def _select_startup_model_if_needed(request: AgentRunRequest) -> str | Non
             )
         return await _pick_startup_model(request, settings)
 
-    if request.model is not None:
+    if request.model is not None and (request.resume is None or "," in request.model):
         return None
 
     if request.resume is not None:
-        request.model = _resume_bootstrap_model(request)
+        request.model = await _resume_bootstrap_model(request)
+        if request.resume_model_override:
+            return None  # The CLI supplied the replacement, not the snapshot.
         # Resuming a session: the persisted session snapshot owns the model
         # (restored by session hydration during run). Showing the startup
         # picker here is both misleading and ineffective -- its selection is
@@ -1844,6 +1846,7 @@ async def run_agent_request(request: AgentRunRequest) -> None:
             with herdr_startup_hold():
                 await resolve_hc_startup_recovery(request)
         startup_model_source_override = await _select_startup_model_if_needed(request)
+        request.resume_endpoint = None  # Drop startup-only connection options, including raw auth.
     except PromptExitError as exc:
         raise SystemExit(0) from exc
     except SessionCheckpointBusyError as exc:

@@ -23,10 +23,30 @@ fast-agent go --model-url http://localhost:8080
 If you don't know which port llama.cpp is using, [`fast-agent local`](llamacpp.md)
 checks `9931` and `8080` for you.
 
-You don't need to know the model ID or configure a provider. The connection
-lasts for this run. To save a connection for later, use the
+You don't need to know the model ID or configure a provider. The session
+remembers the endpoint. To reuse it in a **new** session, save it with the
 [model picker](../index.md#connect-to-llamacpp-or-vllm) or a
 [model overlay](../model_overlays.md#connection-settings).
+
+## Resume a session
+
+With the server running, use `fast-agent --resume` or `fast-agent --resume <id>`.
+fast-agent looks for the exact saved model ID, even if a different model is
+now loaded. You don't need to repeat `--model` or `--model-api`.
+
+If the URL changed or an older session didn't record it, supply it again.
+For a private endpoint, repeat the URL and authentication options. fast-agent
+doesn't save the token or send an environment key to a URL read from a session.
+
+```bash
+fast-agent --resume --model-url http://localhost:9000
+fast-agent --resume --model-url https://inference.example.com/v1 --model-api-key-env MY_ENDPOINT_KEY
+```
+
+If you started with [`fast-agent local`](llamacpp.md#resume-a-local-session)
+instead of `--model-url`, use `--base-url` to change the address.
+If the server is no longer available, use `fast-agent --resume --model my-saved-model`
+to continue with a different configured model without contacting the old endpoint.
 
 ## Select a model and its capabilities
 

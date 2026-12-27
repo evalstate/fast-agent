@@ -161,7 +161,25 @@ keeping the live server's limits and capabilities authoritative.
 
 In router mode with multiple models, fast-agent picks the single loaded model
 automatically or opens the interactive picker without autoloading unloaded models while
-browsing.
+browsing. Use `fast-agent local --model` to open the local picker even when
+only one model is loaded.
+
+## Resume a local session
+
+For a session started with `fast-agent local` or `fast-agent go --local`,
+run `fast-agent --resume` without `--model`. fast-agent checks the original
+endpoint for the exact saved model ID. Older local sessions without a saved
+URL use the discovery order above.
+
+If the server moved or an older session used a custom port, specify the address:
+
+```bash
+fast-agent --resume --base-url http://localhost:19931
+```
+
+If you started with `--model-url`, [resume with that flag](custom-endpoints.md#resume-a-session)
+instead, even if the server runs llama.cpp. To continue without the old server,
+use `fast-agent --resume --model my-saved-model` with a different configured model.
 
 ## Persisted and remote overlays
 

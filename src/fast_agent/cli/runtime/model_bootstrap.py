@@ -6,7 +6,7 @@ import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import partial
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
@@ -483,16 +483,7 @@ def _startup_session_choice(stored: StoredSession) -> StartupSession:
 
 
 def _startup_model_is_available(stored: StoredSession) -> bool:
-    from fast_agent.llm.model_overlays import is_ephemeral_model_overlay
-
-    for agent in stored.snapshot.continuation.agents.values():
-        # The model URL connector leaves this provenance marker, not a manifest
-        # that can be reloaded. Don't resume the conversation onto a guessed route.
-        if any(PureWindowsPath(ref.ref).name == "<model-url>" for ref in agent.model_overlay_refs):
-            alias = (agent.model_spec or "").partition("?")[0].strip()
-            if not is_ephemeral_model_overlay(alias):
-                return False
-    return True
+    return not stored.snapshot.requires_endpoint_options
 
 
 def _startup_session(home: Path | None) -> StartupSession | None:

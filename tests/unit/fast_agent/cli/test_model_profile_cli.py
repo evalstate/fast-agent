@@ -250,6 +250,29 @@ def test_local_one_shot_does_not_open_model_picker_on_tty(
     assert result.stderr == ""
 
 
+@pytest.mark.parametrize("command", [["local"], ["go", "--local"]])
+def test_local_bare_model_uses_only_local_picker(
+    monkeypatch: pytest.MonkeyPatch, command: list[str]
+) -> None:
+    from fast_agent.ui.llamacpp_model_picker import LlamaCppModelPickerResult
+
+    _patch_local_llamacpp_discovery(monkeypatch, with_multiple_tty_models=True)
+    captured: list[AgentRunRequest] = []
+    monkeypatch.setattr(go_command, "run_request", captured.append)
+    choices = []
+
+    async def pick(models, **kwargs):
+        choices.append([model.model_id for model in models])
+        return LlamaCppModelPickerResult(action="start_now", model_id="my-local-lora.gguf")
+
+    monkeypatch.setattr("fast_agent.ui.llamacpp_model_picker.run_llamacpp_model_picker_async", pick)
+    result = CliRunner().invoke(cli_main.app, [*command, "--model", "--no-home"])
+    assert result.exit_code == 0, result.output
+    assert choices == [["my-local-lora.gguf", "other.gguf"]]
+    assert captured[0].model == "llamacpp-my-local-lora-gguf"
+    assert not captured[0].force_model_picker
+
+
 def test_go_local_forwards_query_params_and_folds_model_profile(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from fast_agent.cli.constants import option_value_step
 from fast_agent.integrations.program_resume import ProgramResumeCommand
 
 if TYPE_CHECKING:
@@ -18,10 +19,9 @@ if TYPE_CHECKING:
 _CAPTURED_ARGV: tuple[str, ...] | None = None
 _CAPTURED_CWD: Path | None = None
 
-# Flags whose presence makes resuming either invalid (--local/--model-url
-# conflict with --resume) or unsafe (raw bearer tokens should not be persisted
-# in terminal resume records).
-_NON_RESUMABLE_FLAGS = frozenset({"--local", "--model-url", "--model-auth", "--auth"})
+# Never put bearer tokens in terminal records. Authenticated model endpoints
+# require the user to explicitly supply the endpoint again.
+_NON_RESUMABLE_FLAGS = frozenset({"--model-api-key-env", "--model-auth", "--auth"})
 
 
 def capture_cli_invocation(
@@ -78,8 +78,9 @@ def _replay_args(raw_args: Sequence[str]) -> list[str] | None:
     """Clean original CLI arguments for ``--resume <session_id>`` replay.
 
     Returns ``None`` when the invocation carries flags that cannot be resumed
-    safely (e.g. ``--local``, ``--model-url``, or raw bearer-token flags).
+    safely (e.g. raw bearer-token flags).
     """
+    raw_args = list(raw_args)
     cleaned: list[str] = []
     has_go_subcommand = False
     index = 0
@@ -88,8 +89,13 @@ def _replay_args(raw_args: Sequence[str]) -> list[str] | None:
     while index < total:
         arg = raw_args[index]
 
-        if arg == "local" and not has_go_subcommand and not cleaned:
-            return None
+        # The snapshot owns the active endpoint, including any /model switch.
+        # Don't replay the initial selector or put raw URLs in terminal records.
+        if arg == "local" and not has_go_subcommand:
+            arg = "go"
+        if arg.partition("=")[0] in {"--local", "--base-url", "--model-url", "--model-api"}:
+            index += option_value_step(raw_args, index)
+            continue
         if arg in _NON_RESUMABLE_FLAGS or any(
             arg.startswith(f"{flag}=") for flag in _NON_RESUMABLE_FLAGS
         ):
@@ -148,8 +154,10 @@ def _replay_args(raw_args: Sequence[str]) -> list[str] | None:
 
         if arg == "go" and not has_go_subcommand:
             has_go_subcommand = True
+        step = option_value_step(raw_args, index)
         cleaned.append(arg)
-        index += 1
+        cleaned.extend(raw_args[index + 1 : index + step])
+        index += step
 
     if not has_go_subcommand:
         cleaned.insert(0, "go")
