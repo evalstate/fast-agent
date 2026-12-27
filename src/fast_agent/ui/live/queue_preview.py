@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from fast_agent.integrations.hc_children import unwrap_hc_message
+from fast_agent.ui.live.draft_tokens import compact_file_tokens_for_display
 from fast_agent.ui.live.styles import sanitize_display_text
 
 if TYPE_CHECKING:
@@ -44,7 +45,7 @@ def queue_display_body(message: QueuedInputMessage) -> str:
     """Return the display body without touching the queued text or payload."""
     if message.source in ("hc_peer", "hc_notice"):
         return unwrap_hc_message(message.text)
-    return message.text
+    return compact_file_tokens_for_display(message.text)
 
 
 def queue_preview(message: QueuedInputMessage) -> str:

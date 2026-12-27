@@ -5,7 +5,16 @@ from __future__ import annotations
 import base64
 from pathlib import Path
 
-from fast_agent.ui.live.draft_tokens import DraftFileAliases, compact_file_tokens_for_display
+from fast_agent.ui.live.composer_sheets import HistorySearchSheet
+from fast_agent.ui.live.draft_tokens import (
+    DraftFileAliases,
+    compact_file_tokens_for_display,
+    format_draft_pill,
+    scan_draft_tokens,
+)
+from fast_agent.ui.live.model import QueuedInputMessage
+from fast_agent.ui.live.queue_preview import queue_preview
+from fast_agent.ui.live.stream_session import KeyEvent
 from fast_agent.ui.prompt.attachment_tokens import build_local_attachment_token
 
 _PNG_1X1 = base64.b64decode(
@@ -130,3 +139,95 @@ def test_trailing_punctuation_preserves_attachment_without_breaking_markdown_lin
 
     md = "See [shot.jpg](https://example.com) for docs"
     assert aliases.expand(md) == md
+
+
+def test_draft_file_aliases_scan_pill_and_cursor_mapping(tmp_path: Path) -> None:
+    from fast_agent.ui.live.draft_tokens import draft_token_style_slot
+    from fast_agent.ui.live.styles import resolve_style
+
+    aliases = DraftFileAliases()
+    img = _write_png(tmp_path / "shot.jpg")
+    alias = aliases.register_path(img)
+    canonical = build_local_attachment_token(img)
+
+    line = f"look at {alias} and [literal.jpg]"
+    toks = scan_draft_tokens(line, file_aliases=aliases)
+    assert [(t.kind, line[t.start : t.end]) for t in toks] == [("file_tile", "[shot.jpg]")]
+    assert draft_token_style_slot("file_tile") == "attachment.tile"
+    assert resolve_style("attachment.tile").reverse is True
+    assert resolve_style("attachment.tile_missing").reverse is True
+
+    pill = format_draft_pill(line, no_color=True, file_aliases=aliases)
+    assert pill is not None
+    assert "1 file" in pill.plain
+
+    raw_ref = canonical[len("^file:") :]
+    missing_toks = scan_draft_tokens(line, missing_refs=frozenset({raw_ref}), file_aliases=aliases)
+    assert missing_toks[0].kind == "missing_file_tile"
+
+
+def test_tilde_and_multiline_fenced_code_blocks_skip_compaction_and_highlighting() -> None:
+    aliases = DraftFileAliases()
+    tok = aliases.register_path(Path("/tmp/shot.jpg"))
+    assert tok == "[shot.jpg]"
+
+    tilde_block = "~~~\n^file:/tmp/other.png\n[shot.jpg]\n~~~\nreal [shot.jpg]"
+    assert aliases.compact(tilde_block) == tilde_block
+    assert aliases.expand(tilde_block) == (
+        "~~~\n^file:/tmp/other.png\n[shot.jpg]\n~~~\nreal ^file:/tmp/shot.jpg"
+    )
+
+    fenced = "```\n[shot.jpg]\n```\noutside [shot.jpg]"
+    pill = format_draft_pill(fenced, no_color=True, file_aliases=aliases)
+    assert pill is not None
+    assert "1 file" in pill.plain
+
+
+def test_missing_file_tile_warns_even_when_cursor_touches_tile() -> None:
+    aliases = DraftFileAliases()
+    tok = aliases.register_path(Path("/tmp/gone.png"))
+    missing = frozenset({"/tmp/gone.png"})
+
+    tokens = scan_draft_tokens(
+        tok,
+        cursor_offset=len(tok),
+        missing_refs=missing,
+        file_aliases=aliases,
+    )
+    assert len(tokens) == 1
+    assert tokens[0].kind == "missing_file_tile"
+
+
+def test_queue_preview_and_history_sheet_display_compact_tokens(tmp_path: Path) -> None:
+    clip = _write_png(tmp_path / "fast-agent-clipboard-abc123.png")
+    pdf = tmp_path / "My Report.pdf"
+    pdf.write_text("pdf", encoding="utf-8")
+    raw = f"review {build_local_attachment_token(clip)} {build_local_attachment_token(pdf)}"
+
+    assert compact_file_tokens_for_display(raw) == "review [clipboard.png] [My_Report.pdf]"
+    queued = QueuedInputMessage("q1", "user", None, raw)
+    assert queue_preview(queued) == "you: review [clipboard.png] [My_Report.pdf]"
+    assert queued.text == raw
+
+    sheet = HistorySearchSheet([raw], initial_query="clipboard.png")
+    frame = sheet.frame(cols=100)
+    assert len(frame.rows) == 1
+    assert frame.rows[0].label == "review [clipboard.png] [My_Report.pdf]"
+
+
+def test_history_search_sheet_compacts_detail_pane_while_returning_canonical() -> None:
+    raw = "inspect ^file:/Users/me/Desktop/shot.png\nsecond line ^file:/tmp/report.pdf"
+    sheet = HistorySearchSheet([raw])
+    frame = sheet.frame(cols=100)
+
+    assert frame.rows[0].label == "inspect [shot.png] ↵ second line [report.pdf]"
+    assert frame.detail is not None
+    detail_text = "\n".join(ln.plain for ln in frame.detail.lines)
+    assert "[shot.png]" in detail_text
+    assert "[report.pdf]" in detail_text
+    assert "/Users/me/Desktop/shot.png" not in detail_text
+    assert "/tmp/report.pdf" not in detail_text
+
+    step = sheet.handle(KeyEvent("enter"))
+    assert step is not None and step.done and step.result is not None
+    assert step.result.text == raw

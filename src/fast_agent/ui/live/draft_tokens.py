@@ -17,6 +17,8 @@ if TYPE_CHECKING:
 type DraftTokenKind = Literal[
     "file",
     "missing_file",
+    "file_tile",
+    "missing_file_tile",
     "url",
     "tool",
     "mcp",
@@ -396,6 +398,9 @@ def scan_draft_tokens(
     is_first_line: bool = False,
     cursor_offset: int | None = None,
     missing_refs: Collection[str] | None = None,
+    file_aliases: DraftFileAliases | None = None,
+    code_spans: Sequence[tuple[int, int]] | None = None,
+    line_offset: int = 0,
 ) -> list[DraftToken]:
     """Pure lexical scan of a draft line for mention/attachment/command highlight spans."""
     tokens: list[DraftToken] = []
@@ -437,12 +442,34 @@ def scan_draft_tokens(
         elif m.group("agent") is not None:
             aval = m.group("agent_val") or ""
             tokens.append(DraftToken(start=m.start(), end=m.end(), kind="agent", value=aval))
+    if file_aliases:
+        alias_matches = file_aliases.iter_matches(
+            line,
+            skip_code_spans=True,
+            code_spans=code_spans,
+            line_offset=line_offset,
+        )
+        if alias_matches:
+            for start, end, _alias, canonical in alias_matches:
+                cval = canonical[6:] if canonical.lower().startswith("^file:") else canonical
+                is_missing = missing_refs is not None and cval in missing_refs
+                tokens.append(
+                    DraftToken(
+                        start=start,
+                        end=end,
+                        kind="missing_file_tile" if is_missing else "file_tile",
+                        value=cval,
+                    )
+                )
+            tokens.sort(key=lambda tok: (tok.start, tok.end))
     return tokens
 
 
-def draft_token_style_slot(
-    kind: Literal["file", "missing_file", "url", "tool", "mcp", "path_ref", "agent", "command"],
-) -> str:
+def draft_token_style_slot(kind: DraftTokenKind) -> str:
+    if kind == "file_tile":
+        return "attachment.tile"
+    if kind == "missing_file_tile":
+        return "attachment.tile_missing"
     if kind == "missing_file":
         return "state.fail_dim"
     if kind == "tool":
@@ -463,9 +490,10 @@ def format_draft_pill(
     ascii_mode: bool = False,
     cursor_offset: int | None = None,
     missing_refs: Collection[str] | None = None,
+    file_aliases: DraftFileAliases | None = None,
 ) -> Text | None:
     """Return a compact attachment/tool summary pill for the composer rule, or None."""
-    if not text or "^" not in text:
+    if not text or ("^" not in text and not file_aliases):
         return None
     from fast_agent.ui.live.styles import resolve_style
 
@@ -474,6 +502,11 @@ def format_draft_pill(
     urls = 0
     tools = 0
     mcps = 0
+    full_code_spans: Sequence[tuple[int, int]] | None = None
+    if file_aliases and ("`" in text or "~" in text):
+        from fast_agent.ptc.mentions import markdown_code_spans
+
+        full_code_spans = markdown_code_spans(text)
     char_offset = 0
     for idx, ln in enumerate(text.split("\n")):
         line_end = char_offset + len(ln)
@@ -487,10 +520,13 @@ def format_draft_pill(
             is_first_line=(idx == 0),
             cursor_offset=line_cursor,
             missing_refs=missing_refs,
+            file_aliases=file_aliases,
+            code_spans=full_code_spans,
+            line_offset=char_offset,
         ):
-            if tok.kind == "file":
+            if tok.kind in ("file", "file_tile"):
                 files += 1
-            elif tok.kind == "missing_file":
+            elif tok.kind in ("missing_file", "missing_file_tile"):
                 missing += 1
             elif tok.kind == "url":
                 urls += 1
@@ -546,7 +582,6 @@ def extract_mentioned_paths(text: str) -> list[str]:
     """Extract referenced ``#path`` and ``^file:path`` values from submitted text."""
     if not text or ("#" not in text and "^file:" not in text.lower()):
         return []
-    from urllib.parse import unquote
 
     out: list[str] = []
     for idx, ln in enumerate(text.split("\n")):

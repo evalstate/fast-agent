@@ -90,7 +90,9 @@ class HistorySearchSheet(FilterListNavMixin):
         *,
         initial_query: str = "",
     ) -> None:
-        entries: list[tuple[int, str]] = []
+        from fast_agent.ui.live.draft_tokens import compact_file_tokens_for_display
+
+        entries: list[tuple[int, str, str]] = []
         seen: set[str] = set()
         for raw in reversed(history):
             if not raw or not raw.strip():
@@ -98,16 +100,21 @@ class HistorySearchSheet(FilterListNavMixin):
             if raw in seen:
                 continue
             seen.add(raw)
-            entries.append((len(entries) + 1, raw))
+            entries.append((len(entries) + 1, raw, compact_file_tokens_for_display(raw)))
 
-        self._entries: list[tuple[int, str]] = entries
+        self._entries: list[tuple[int, str, str]] = entries
         self._nav = FilterListNav(query=initial_query, page_step=_PAGE_STEP)
         self._show_detail: bool = True
 
-    def _filtered_entries(self) -> list[tuple[int, str]]:
+    def _filtered_entries(self) -> list[tuple[int, str, str]]:
         if not self._query.strip():
             return self._entries
-        return [item for item in self._entries if _matches_history_query(item[1], self._query)]
+        return [
+            item
+            for item in self._entries
+            if _matches_history_query(item[1], self._query)
+            or _matches_history_query(item[2], self._query)
+        ]
 
     def _clamp_cursor(self, count: int) -> None:
         if count <= 0:
@@ -120,13 +127,13 @@ class HistorySearchSheet(FilterListNavMixin):
         self._clamp_cursor(len(filtered))
 
         rows: list[SheetRow] = []
-        for recency_idx, entry in filtered:
-            line_count = max(1, len(entry.splitlines()))
+        for recency_idx, _raw, display in filtered:
+            line_count = max(1, len(display.splitlines()))
             meta = f"{line_count} lines" if line_count > 1 else ""
             rows.append(
                 SheetRow(
                     key=f"history-{recency_idx}",
-                    label=_collapse_multiline(entry),
+                    label=_collapse_multiline(display),
                     meta=meta,
                     trail=f"#{recency_idx}" if cols >= 100 else "",
                 )
@@ -134,8 +141,8 @@ class HistorySearchSheet(FilterListNavMixin):
 
         detail: SheetDetail | None = None
         if self._show_detail and filtered:
-            recency_idx, selected_text = filtered[self._cursor]
-            detail_lines = _detail_lines_for_text(selected_text)
+            recency_idx, _raw, selected_display = filtered[self._cursor]
+            detail_lines = _detail_lines_for_text(selected_display)
             max_scroll = max(0, len(detail_lines) - 1)
             self._detail_scroll = max(0, min(max_scroll, self._detail_scroll))
             line_count = len(detail_lines)
@@ -208,7 +215,7 @@ class HistorySearchSheet(FilterListNavMixin):
             scroll_delta = detail_scroll_delta(event)
             if scroll_delta is not None:
                 if self._show_detail and filtered:
-                    max_scroll = max(0, len(_detail_lines_for_text(filtered[self._cursor][1])) - 1)
+                    max_scroll = max(0, len(_detail_lines_for_text(filtered[self._cursor][2])) - 1)
                     self._detail_scroll = max(
                         0, min(max_scroll, self._detail_scroll + scroll_delta)
                     )
