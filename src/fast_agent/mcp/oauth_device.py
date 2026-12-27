@@ -66,7 +66,7 @@ def supports_device_grant(server_url: str, discovery: Discovery) -> bool:
 
 
 class DeviceGrantUnsupported(OAuthError):
-    """The provider rejected this grant type before a code was displayed."""
+    """Device setup failed before the user was asked to approve a code."""
 
 
 def _string(data: dict[str, Any], key: str) -> str:
@@ -97,7 +97,7 @@ async def _post(
         follow_redirects=False,
         headers={"Accept": "application/json", "Accept-Encoding": "identity"},
     ) as response:
-        if response.status_code not in (200, 201, 400):
+        if response.status_code not in (200, 201, 400, 401, 403):
             raise OAuthError(f"Device authorization failed (HTTP {response.status_code})")
         body = bytearray()
         async for chunk in response.aiter_bytes():
@@ -108,8 +108,10 @@ async def _post(
         result = json.loads(body)
     except (ValueError, RecursionError):
         raise OAuthError("Invalid device authorization response") from None
-    if not isinstance(result, dict) or (response.status_code == 400 and not result.get("error")):
+    if not isinstance(result, dict) or (response.is_error and not result.get("error")):
         raise OAuthError("Invalid device authorization response")
+    if result.get("error") == "access_denied":
+        raise AuthorizationFailedError("Device authorization denied")
     return result
 
 
@@ -149,8 +151,6 @@ class DeviceGrant:
                 continue
             if error == "expired_token":
                 raise TimeoutError
-            if error == "access_denied":
-                raise AuthorizationFailedError("Device authorization denied")
             if error or _string(response, "token_type").lower() != "bearer":
                 raise AuthorizationFailedError("Device authorization failed")
             ttl = response.get("expires_in")
@@ -178,6 +178,22 @@ async def start_device_grant(
     discovery: Discovery,
     scopes: tuple[str, ...],
 ) -> DeviceGrant:
+    # Device support is optional. Fall back to PKCE only during negotiation,
+    # never on explicit denial or after a code has been presented.
+    try:
+        return await _negotiate_device_grant(http, server_url, discovery, scopes)
+    except AuthorizationFailedError:
+        raise
+    except (OAuthError, httpx.HTTPError, httpx.InvalidURL, ValueError):
+        raise DeviceGrantUnsupported("Device authorization unavailable") from None
+
+
+async def _negotiate_device_grant(
+    http: httpx.AsyncClient,
+    server_url: str,
+    discovery: Discovery,
+    scopes: tuple[str, ...],
+) -> DeviceGrant:
     server = discovery.authorization_server
     origin = httpx.URL(server_url)
     _endpoint(origin, server.issuer)
@@ -193,13 +209,7 @@ async def start_device_grant(
             "grant_types": [_DEVICE_GRANT],
         },
     )
-    if (
-        info.get("error")
-        in ("invalid_client_metadata", "invalid_redirect_uri", "unsupported_grant_type")
-        or info.get("token_endpoint_auth_method", "none") != "none"
-    ):
-        raise DeviceGrantUnsupported("Device client registration not supported")
-    if "error" in info:
+    if "error" in info or info.get("token_endpoint_auth_method", "none") != "none":
         raise OAuthError("Device authorization requires public client registration")
     client = RegisteredClient(
         issuer=server.issuer,
@@ -211,8 +221,6 @@ async def start_device_grant(
     if scopes:
         form["scope"] = " ".join(scopes)
     data = await _post(http, device, data=form)
-    if data.get("error") in ("unauthorized_client", "unsupported_grant_type"):
-        raise DeviceGrantUnsupported("Device grant not supported")
     code = _string(data, "user_code")
     if "error" in data or not re.fullmatch(r"[A-Za-z0-9 -]{4,32}", code):
         raise OAuthError("Invalid device authorization response")

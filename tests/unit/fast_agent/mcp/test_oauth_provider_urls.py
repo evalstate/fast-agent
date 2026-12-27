@@ -1085,14 +1085,23 @@ async def test_device_login(
         "client_identity",
         "opt_out",
         "env_override",
-        "registration",
+        ("/register", 400, "invalid_client_metadata"),
+        ("/register", 400, "invalid_request"),
+        ("/register", 401, None),
+        ("/register", 403, None),
+        ("/register", 422, None),
+        ("/register", 503, None),
+        ("/device", 503, None),
+        ("/device", None, None),
         "not_public",
         "unsupported_grant",
         "url_only",
     ],
 )
 async def test_device_incompatibility_keeps_the_browser_flow(
-    world: OAuthWorld, monkeypatch: pytest.MonkeyPatch, reason: str
+    world: OAuthWorld,
+    monkeypatch: pytest.MonkeyPatch,
+    reason: str | tuple[str, int | None, str | None],
 ) -> None:
     origin = "https://resource.example"
     world.publish(issuer=origin)
@@ -1112,14 +1121,19 @@ async def test_device_incompatibility_keeps_the_browser_flow(
     if reason == "unsupported_grant":
         metadata["grant_types_supported"] = ["authorization_code"]
     world.add_server(issuer=origin, **metadata)
-    if reason == "registration":
+    if isinstance(reason, tuple):
+        endpoint, status, error = reason
         handle = world.handle
 
         def reject_device(request: httpx.Request) -> httpx.Response:
-            if request.url.path == "/register" and b"device_code" in request.content:
-                world.requests.append(request)
-                return httpx.Response(400, json={"error": "invalid_client_metadata"})
-            return handle(request)
+            if request.url.path != endpoint or (
+                endpoint == "/register" and b"device_code" not in request.content
+            ):
+                return handle(request)
+            world.requests.append(request)
+            if status is None:
+                raise httpx.ReadTimeout("Device endpoint timed out")
+            return httpx.Response(status, json={"error": error} if error else None)
 
         monkeypatch.setattr(world, "handle", reject_device)
 
@@ -1139,5 +1153,35 @@ async def test_device_incompatibility_keeps_the_browser_flow(
             response = await _call(world, _provider(world, event_handler=on_event, **config))
     assert response.is_success
     assert len(world.authorizations) == 1
-    assert len(world.requested("/register")) == (2 if reason == "registration" else 1)
-    assert not world.requested("/device")
+    assert len(world.requested("/register")) == (2 if isinstance(reason, tuple) else 1)
+    assert len(world.requested("/device")) == int(
+        isinstance(reason, tuple) and reason[0] == "/device"
+    )
+
+
+@pytest.mark.asyncio
+async def test_device_setup_denial_does_not_start_browser_login(
+    world: OAuthWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin = "https://resource.example"
+    world.publish(issuer=origin)
+    world.add_server(issuer=origin, device_authorization_endpoint=origin + "/device")
+    handle = world.handle
+
+    def deny(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/device":
+            return httpx.Response(403, json={"error": "access_denied"})
+        return handle(request)
+
+    async def unexpected_prompt(req: OAuthCallbackPromptRequest) -> None:
+        pytest.fail("A denied grant should not prompt again")
+
+    monkeypatch.setattr(world, "handle", deny)
+
+    async def on_event(event: OAuthEvent) -> None:
+        assert event.event_type != "authorization_url"
+
+    with use_live_oauth_callback_prompt(unexpected_prompt), pytest.raises(AuthorizationFailedError):
+        await _call(world, _provider(world, event_handler=on_event))
+    assert len(world.requested("/register")) == 1
+    assert not world.requested("/token")
