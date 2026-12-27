@@ -669,6 +669,83 @@ def test_oauth_callback_parse_and_sheet_validation() -> None:
     assert cancel is not None and cancel.done is True and cancel.result is None
 
 
+@pytest.mark.parametrize("cols", [120, 40, 32])
+def test_device_oauth_waits_for_external_approval_and_copies_complete_link(cols: int) -> None:
+    manual = "https://github.com/login/device"
+    complete = f"{manual}?user_code=ABCD-EFGH&state=private"
+    request = OAuthCallbackPromptRequest(
+        "github",
+        complete,
+        "",
+        None,
+        "private reason",
+        device_user_code="ABCD-EFGH",
+        device_verification_uri=manual,
+    )
+    copied: list[str] = []
+    sheet = OAuthCallbackSheet(request, copy_fn=copied.append)
+    sheet.set_viewport(cols, 16)
+    frame = sheet.frame()
+    assert frame.input_value is None
+    assert {hint.key for hint in frame.hints} == {"ctrl+y", "esc"}
+
+    for event in (
+        TextEvent("private"),
+        PasteEvent("https://example.com/cb?code=private"),
+        KeyEvent("enter"),
+        KeyEvent("ctrl_y"),
+    ):
+        step = sheet.handle(event)
+        assert step is not None and not step.done
+    assert copied == [complete]
+
+    rendered = layout_frame(sheet.frame(), cols=cols, max_rows=7)
+    assert _rendered_links(rendered) == {complete}
+    assert all(not caret and line.cell_len < cols for line, caret in rendered)
+    visible = "\n".join(line.plain for line, _ in rendered)
+    assert "ABCD-EFGH" in visible
+    assert manual in "".join(line.plain.strip() for line, _ in rendered)
+    assert "private" not in visible and "user_code=" not in visible
+    assert "callback" not in visible and "submit" not in visible
+
+    cancel = sheet.handle(KeyEvent("escape"))
+    assert cancel is not None and cancel.done and cancel.result is None
+
+
+def test_device_without_a_prefilled_link_explains_manual_entry() -> None:
+    url = "https://example.com/device"
+    sheet = OAuthCallbackSheet(
+        OAuthCallbackPromptRequest(
+            "test", url, "", None, "", device_user_code="ABCD-EFGH", device_verification_uri=url
+        )
+    )
+    lines = layout_frame(sheet.frame(), 80, 10)
+    assert "Enter code: ABCD-EFGH" in "\n".join(line.plain for line, _ in lines)
+    assert _rendered_links(lines) == {url}
+
+
+def test_device_oauth_copy_failure_keeps_link_out_of_transcript() -> None:
+    manual = "https://example.com/device"
+    request = OAuthCallbackPromptRequest(
+        "test",
+        f"{manual}?user_code=ABCD-EFGH",
+        "",
+        None,
+        "",
+        device_user_code="ABCD-EFGH",
+        device_verification_uri=manual,
+    )
+    transcript: list[str] = []
+    sheet = OAuthCallbackSheet(request, copy_fn=lambda _: False, show_url_fn=transcript.append)
+    sheet.set_viewport(40, 16)
+    step = sheet.handle(KeyEvent("ctrl_y"))
+    assert step is not None and not step.done
+    assert transcript == []
+    assert sheet.frame().status_kind == "warning"
+    visible = "\n".join(line.plain for line, _ in layout_frame(sheet.frame(), 40, 6))
+    assert manual in visible and "ABCD-EFGH" in visible and "user_code=" not in visible
+
+
 @pytest.mark.asyncio
 async def test_live_oauth_prompt_resolution_and_capture_without_stdin_or_stderr() -> None:
     seen_reqs: list[OAuthCallbackPromptRequest] = []
@@ -699,7 +776,7 @@ async def test_live_oauth_prompt_resolution_and_capture_without_stdin_or_stderr(
     assert res == "http://127.0.0.1:3030/callback?code=live_code&state=st42"
     assert len(seen_reqs) == 1
     assert seen_reqs[0].authorization_url == "https://linear.app/oauth/authorize"
-    assert seen_reqs[0].redirect_uri == "http://localhost:3030/callback"
+    assert seen_reqs[0].redirect_uri == "http://127.0.0.1:3030/callback"
     assert seen_reqs[0].reason == "port 3030 in use"
     mock_stderr.assert_not_called()
     mock_stdin.assert_not_called()

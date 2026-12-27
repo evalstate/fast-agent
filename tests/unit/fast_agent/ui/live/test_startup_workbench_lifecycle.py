@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import sys
 from types import SimpleNamespace
 from typing import Any
@@ -238,3 +239,47 @@ def _status_bar(app: WorkbenchApp) -> str:
     # The label is deliberately withheld for fast launches.
     app._startup_started_at -= 10
     return app._render_keybar(cols=120).plain
+
+
+@pytest.mark.asyncio
+async def test_startup_login_signals_herdr_while_textual_captures_stdout(
+    headless: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fast_agent.integrations import herdr_lifecycle
+    from fast_agent.mcp.oauth_client import _capture_pasted_oauth_callback, _OAuthCallbackContext
+    from fast_agent.mcp.oauth_prompt import (
+        OAuthCallbackPromptRequest,
+        use_live_oauth_callback_prompt,
+    )
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    terminal = Terminal()
+    monkeypatch.setattr(sys, "stdout", terminal)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.delenv("FAST_AGENT_DISABLE_PROGRAM_STATUS", raising=False)
+
+    async def prompt(request: OAuthCallbackPromptRequest) -> str:
+        assert "7501;state=blocked:app=fast-agent:kind=auth" in terminal.getvalue()
+        return request.redirect_uri + "?code=test&state=state"
+
+    context = _OAuthCallbackContext(
+        event_handler=None,
+        server_name="startup",
+        emit_console_output=False,
+        abort_event=None,
+        selected_redirect_port=3030,
+        redirect_path="/callback",
+        allow_paste_fallback=True,
+    )
+    herdr_lifecycle._reset_for_tests()
+    try:
+        with startup_screen_scope():
+            async with startup_workbench(default_agent="main"):
+                with use_live_oauth_callback_prompt(prompt):
+                    await _capture_pasted_oauth_callback(context)
+                assert "7501;state=working:app=fast-agent" in terminal.getvalue()
+    finally:
+        herdr_lifecycle._reset_for_tests()

@@ -53,6 +53,11 @@ from rich.text import Text
 from fast_agent.core.keyring_utils import maybe_print_keyring_access_notice
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.mcp.oauth_callback_parse import extract_oauth_callback_params
+from fast_agent.mcp.oauth_device import (
+    DeviceGrantUnsupported,
+    start_device_grant,
+    supports_device_grant,
+)
 from fast_agent.mcp.oauth_prompt import (
     OAuthCallbackPromptRequest,
     resolve_live_oauth_callback_prompt,
@@ -69,6 +74,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Sequence
 
     from fast_agent.config import MCPServerSettings
+    from fast_agent.mcp.oauth_device import DeviceGrant
     from fast_agent.mcp.oauth_prompt import LiveOAuthCallbackPromptFn
 
 logger = get_logger(__name__)
@@ -497,6 +503,15 @@ _MAX_METADATA_BYTES = 256 * 1024
 _METADATA_TIMEOUT_SECONDS = 30
 
 
+class _DeviceAuthorizationRequired(OAuthError):
+    """Switch grants after SDK discovery and scope selection, before browser registration."""
+
+    def __init__(self, discovery: Discovery, scopes: Sequence[str]) -> None:
+        super().__init__("Device authorization required")
+        self.discovery = discovery
+        self.scopes = tuple(scopes)
+
+
 class _EndpointOAuthSteps(OAuthSteps):
     """Also accept metadata that describes a parent of the MCP endpoint.
 
@@ -507,6 +522,9 @@ class _EndpointOAuthSteps(OAuthSteps):
 
     def __init__(self, http_client_factory: Callable[[], httpx.AsyncClient]) -> None:
         self._http_client_factory = http_client_factory
+        # A single authorization attempt only. Do not change silent requests or
+        # repeat discovery without the server's original challenge.
+        self.prefer_device: ContextVar[bool] = ContextVar("prefer_device", default=False)
 
     async def discover(self, ctx: StepContext, /) -> Discovery:
         ctx = self._without_query(ctx)
@@ -563,6 +581,8 @@ class _EndpointOAuthSteps(OAuthSteps):
     async def get_client(
         self, ctx: StepContext, discovery: Discovery, scopes: Sequence[str], /
     ) -> RegisteredClient:
+        if self.prefer_device.get() and supports_device_grant(ctx.server_url, discovery):
+            raise _DeviceAuthorizationRequired(discovery, scopes)
         client = await super().get_client(ctx, discovery, scopes)
         # Fail before the user signs in, not at the token request after it.
         method = client.token_endpoint_auth_method
@@ -897,6 +917,64 @@ def _pasted_callback_url(context: _OAuthCallbackContext, pasted: str) -> str:
     return f"http://127.0.0.1:{context.selected_redirect_port}{context.redirect_path}?{query}"
 
 
+async def _wait_for_device(
+    grant: DeviceGrant,
+    http: httpx.AsyncClient,
+    context: _OAuthCallbackContext,
+) -> Tokens:
+    """Keep the device secret in the poller, never in the UI or event stream."""
+    from fast_agent.integrations.herdr_lifecycle import herdr_blocked
+
+    live = resolve_live_oauth_callback_prompt() if context.allow_paste_fallback else None
+    message = f"Open {grant.verification_uri} and enter code {grant.user_code}"
+    if live is None:
+        _safe_console_print(message, markup=False)
+        if grant.link != grant.verification_uri:
+            _safe_console_print(f"Or open the approval link: {grant.link}", markup=False)
+        _safe_console_print(
+            "Check that the code matches before approving. This request resumes automatically."
+        )
+    tasks: set[asyncio.Future[Any]] = set()
+    try:
+        async with asyncio.timeout(grant.expires_in):
+            if live is not None:
+                request = OAuthCallbackPromptRequest(
+                    server_name=context.server_name,
+                    authorization_url=grant.link,
+                    redirect_uri="",
+                    abort_event=context.abort_event,
+                    reason="Waiting for device authorization",
+                    device_user_code=grant.user_code,
+                    device_verification_uri=grant.verification_uri,
+                )
+                tasks.add(asyncio.ensure_future(live(request)))
+            poll = asyncio.create_task(grant.poll(http))
+            tasks.add(poll)
+            with herdr_blocked(kind="auth", activate=live is not None):
+                while True:
+                    done, _ = await asyncio.wait(
+                        tasks, timeout=0.2, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if context.abort_event is not None and context.abort_event.is_set():
+                        raise OAuthFlowCancelledError("OAuth authorization cancelled")
+                    if poll in done:
+                        return poll.result()
+                    if done:
+                        next(iter(done)).result()
+                        raise OAuthFlowCancelledError("OAuth authorization cancelled")
+    except AuthorizationFailedError as exc:
+        await _emit_oauth_error(context, str(exc))
+        raise
+    except TimeoutError:
+        message = "OAuth device code expired. Reconnect to request a new one."
+        await _emit_oauth_error(context, message, is_timeout=True)
+        raise OAuthCallbackTimeoutError(message) from None
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def _wait_for_callback_or_paste(
     server: _CallbackServer,
     context: _OAuthCallbackContext,
@@ -913,7 +991,7 @@ async def _wait_for_callback_or_paste(
     request = OAuthCallbackPromptRequest(
         server_name=context.server_name,
         authorization_url=context.authorization_url,
-        redirect_uri=f"http://localhost:{context.selected_redirect_port}{context.redirect_path}",
+        redirect_uri=f"http://127.0.0.1:{context.selected_redirect_port}{context.redirect_path}",
         abort_event=context.abort_event,
         reason="Waiting for browser authorization",
         awaiting_browser=True,
@@ -928,7 +1006,7 @@ async def _wait_for_callback_or_paste(
     loop = asyncio.get_running_loop()
     deadline: float | None = None
     try:
-        with herdr_blocked(kind="auth"):
+        with herdr_blocked(kind="auth", activate=True):
             while True:
                 done, pending = await asyncio.wait(
                     pending, timeout=0.2, return_when=asyncio.FIRST_COMPLETED
@@ -1094,11 +1172,11 @@ async def _capture_pasted_oauth_callback(
             req = OAuthCallbackPromptRequest(
                 server_name=context.server_name,
                 authorization_url=context.authorization_url,
-                redirect_uri=f"http://localhost:{context.selected_redirect_port}{context.redirect_path}",
+                redirect_uri=f"http://127.0.0.1:{context.selected_redirect_port}{context.redirect_path}",
                 abort_event=context.abort_event,
                 reason=reason or "Local callback server unavailable",
             )
-            with herdr_blocked(kind="auth"):
+            with herdr_blocked(kind="auth", activate=True):
                 pasted = await _await_with_abort(live_prompt(req), context.abort_event)
             if pasted is None:
                 raise OAuthFlowCancelledError("OAuth authorization cancelled")
@@ -1537,6 +1615,13 @@ def build_oauth_provider(
         return None
 
     server_name = server_config.name or "default"
+    auth_config = server_config.auth
+    explicit_client = (auth_config and auth_config.client_metadata_url) or os.getenv(
+        "FAST_AGENT_OAUTH_CLIENT_METADATA_URL"
+    )
+    prefer_device = not explicit_client and env_flag(
+        "FAST_AGENT_MCP_DEVICE_CODE", default=auth_config is None or auth_config.device_code
+    )
     selected_redirect_port = _select_oauth_redirect_port(settings.redirect_port)
     if env_flag(_OAUTH_TRACE_ENV):
         _print_oauth_trace(
@@ -1581,19 +1666,51 @@ def build_oauth_provider(
         try:
             if challenge is None:
                 challenge = await _request_challenge(auth.server_url, http_client_factory)
-            request = await auth.start_authorization(challenge)
+            context = _OAuthCallbackContext(
+                event_handler=event_handler,
+                server_name=server_name,
+                emit_console_output=emit_console_output,
+                abort_event=abort_event,
+                selected_redirect_port=selected_redirect_port,
+                redirect_path=settings.redirect_path,
+                allow_paste_fallback=allow_paste_fallback,
+            )
+            # URL-only integrations cannot display the comparison code.
+            live = allow_paste_fallback and resolve_live_oauth_callback_prompt() is not None
+            prefer = steps.prefer_device.set(prefer_device and (live or emit_console_output))
+            try:
+                try:
+                    request = await auth.start_authorization(challenge)
+                finally:
+                    steps.prefer_device.reset(prefer)
+            except _DeviceAuthorizationRequired as device:
+                await _emit_oauth_wait_start(
+                    replace(context, emit_console_output=False),
+                    "Waiting for device authorization…",
+                )
+                try:
+                    async with _live_login_lock(), http_client_factory() as http:
+                        grant = await start_device_grant(
+                            http, auth.server_url, device.discovery, device.scopes
+                        )
+                        if emit_console_output and settings.persist_mode == "keyring":
+                            await _print_authorization_link(
+                                grant.link, warn_if_no_keyring=True, show_link=False
+                            )
+                        tokens = await _wait_for_device(grant, http, context)
+                except DeviceGrantUnsupported:
+                    # Only registration or grant negotiation can signal this,
+                    # never denial, cancellation, timeout or a polling error.
+                    pass
+                else:
+                    await auth.set_tokens(tokens)
+                    return
+                finally:
+                    await _emit_oauth_wait_end(context)
+                request = await auth.start_authorization(challenge)
             await _show_authorization_url(request.url)
             callback_url = await _handle_oauth_callback(
-                _OAuthCallbackContext(
-                    event_handler=event_handler,
-                    server_name=server_name,
-                    emit_console_output=emit_console_output,
-                    abort_event=abort_event,
-                    selected_redirect_port=selected_redirect_port,
-                    redirect_path=settings.redirect_path,
-                    allow_paste_fallback=allow_paste_fallback,
-                    authorization_url=request.url,
-                )
+                replace(context, authorization_url=request.url)
             )
             await auth.finish_authorization(callback_url)
         except Exception as exc:
