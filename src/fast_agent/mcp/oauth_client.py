@@ -506,10 +506,13 @@ _METADATA_TIMEOUT_SECONDS = 30
 class _DeviceAuthorizationRequired(OAuthError):
     """Switch grants after SDK discovery and scope selection, before browser registration."""
 
-    def __init__(self, discovery: Discovery, scopes: Sequence[str]) -> None:
+    def __init__(
+        self, discovery: Discovery, scopes: Sequence[str], client: RegisteredClient | None
+    ) -> None:
         super().__init__("Device authorization required")
         self.discovery = discovery
         self.scopes = tuple(scopes)
+        self.client = client
 
 
 class _EndpointOAuthSteps(OAuthSteps):
@@ -524,7 +527,9 @@ class _EndpointOAuthSteps(OAuthSteps):
         self._http_client_factory = http_client_factory
         # A single authorization attempt only. Do not change silent requests or
         # repeat discovery without the server's original challenge.
-        self.prefer_device: ContextVar[bool] = ContextVar("prefer_device", default=False)
+        self.device_mode: ContextVar[Literal["off", "auto", "cimd"]] = ContextVar(
+            "device_mode", default="off"
+        )
 
     async def discover(self, ctx: StepContext, /) -> Discovery:
         ctx = self._without_query(ctx)
@@ -581,8 +586,19 @@ class _EndpointOAuthSteps(OAuthSteps):
     async def get_client(
         self, ctx: StepContext, discovery: Discovery, scopes: Sequence[str], /
     ) -> RegisteredClient:
-        if self.prefer_device.get() and supports_device_grant(ctx.server_url, discovery):
-            raise _DeviceAuthorizationRequired(discovery, scopes)
+        mode = self.device_mode.get()
+        if mode != "off" and supports_device_grant(ctx.server_url, discovery):
+            if (
+                ctx.client_metadata_url
+                and discovery.authorization_server.client_id_metadata_document_supported
+            ):
+                # Use the SDK's public client identity for both grants. No /register
+                # endpoint is required, and fast-agent never fetches its own document.
+                client = await super().get_client(ctx, discovery, scopes)
+                raise _DeviceAuthorizationRequired(discovery, scopes, client)
+            if mode == "auto" and discovery.authorization_server.registration_endpoint:
+                # Device DCR has different metadata from an authorization-code client.
+                raise _DeviceAuthorizationRequired(discovery, scopes, None)
         client = await super().get_client(ctx, discovery, scopes)
         # Fail before the user signs in, not at the token request after it.
         method = client.token_endpoint_auth_method
@@ -1616,10 +1632,10 @@ def build_oauth_provider(
 
     server_name = server_config.name or "default"
     auth_config = server_config.auth
-    explicit_client = (auth_config and auth_config.client_metadata_url) or os.getenv(
-        "FAST_AGENT_OAUTH_CLIENT_METADATA_URL"
+    explicit_client = (auth_config and auth_config.client_metadata_url) or strip_to_none(
+        os.getenv("FAST_AGENT_OAUTH_CLIENT_METADATA_URL")
     )
-    prefer_device = not explicit_client and env_flag(
+    prefer_device = env_flag(
         "FAST_AGENT_MCP_DEVICE_CODE", default=auth_config is None or auth_config.device_code
     )
     selected_redirect_port = _select_oauth_redirect_port(settings.redirect_port)
@@ -1677,12 +1693,15 @@ def build_oauth_provider(
             )
             # URL-only integrations cannot display the comparison code.
             live = allow_paste_fallback and resolve_live_oauth_callback_prompt() is not None
-            prefer = steps.prefer_device.set(prefer_device and (live or emit_console_output))
+            mode: Literal["off", "auto", "cimd"] = "off"
+            if prefer_device and (live or emit_console_output):
+                mode = "cimd" if explicit_client else "auto"
+            prefer = steps.device_mode.set(mode)
             try:
                 try:
                     request = await auth.start_authorization(challenge)
                 finally:
-                    steps.prefer_device.reset(prefer)
+                    steps.device_mode.reset(prefer)
             except _DeviceAuthorizationRequired as device:
                 await _emit_oauth_wait_start(
                     replace(context, emit_console_output=False),
@@ -1691,7 +1710,7 @@ def build_oauth_provider(
                 try:
                     async with _live_login_lock(), http_client_factory() as http:
                         grant = await start_device_grant(
-                            http, auth.server_url, device.discovery, device.scopes
+                            http, auth.server_url, device.discovery, device.scopes, device.client
                         )
                         if emit_console_output and settings.persist_mode == "keyring":
                             await _print_authorization_link(

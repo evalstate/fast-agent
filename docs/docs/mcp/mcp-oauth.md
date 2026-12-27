@@ -43,7 +43,7 @@ even when the link fills it in. Never approve a code someone else sent you.
 Press **Esc** to cancel. Cancelling, denying or letting a code expire does not
 start a second login.
 
-<img src="pics/oauth-consent.png" width="340" alt="HF Gist asks the signed-in user to match the device code and review permission to list, publish, edit and delete gists.">
+<img src="pics/oauth-consent.png" width="340" alt="HF Gist displays the metadata host fast-agent.ai, the matching code, and the requested gist permissions.">
 
 After approval, fast-agent retries the challenged request with the new
 credential. **Don't submit the tool call again.** Here the original publish
@@ -67,13 +67,27 @@ live terminal reports `blocked` with `kind=auth` over
 [OSC 7501](../ref/terminal.md#terminal-program-status-osc-7501), so Herdr
 can show **Needs you** until you respond.
 
+## How the client is registered
+
+A [Client ID Metadata Document (CIMD)](https://fast-agent.ai/oauth/client-v3.json)
+lets a server use the document’s HTTPS URL as the client ID. When the server
+advertises CIMD support, fast-agent can use this ID for **both device approval
+and browser sign-in**, without calling `/register`. The server fetches the
+document. A public client ID is not a secret or proof of who is running the app.
+
+By default, servers without CIMD can still use dynamic client registration.
+If you supply your own document, include `urn:ietf:params:oauth:grant-type:device_code`
+in `grant_types` to allow device approval and `authorization_code` with your
+loopback callback in `redirect_uris` for browser sign-in.
+
 ## Browser callback instead
 
 fast-agent prefers [device authorization (RFC 8628)](https://www.rfc-editor.org/rfc/rfc8628)
-when the server offers a compatible public client with dynamic registration
-on the same HTTPS origin (or loopback for development). If that isn't
-available, fast-agent uses a browser callback with PKCE. Explicit client
-metadata URLs and integrations that can only display a link use PKCE too.
+for public clients when the device and token endpoints share the MCP server’s
+HTTPS origin (or loopback for development). If device setup is unavailable,
+fast-agent uses a browser callback with PKCE. Integrations that can only show
+a link use PKCE too. Once a device code is shown, declining or cancelling
+does not switch to another sign-in method.
 
 To choose the callback flow for a single run:
 
