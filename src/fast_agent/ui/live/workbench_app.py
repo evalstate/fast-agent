@@ -2024,7 +2024,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
                 for hint in (toggle, stdout, *copies):
                     if hint and len(base) + len(sep) + len(hint) <= cols:
                         base += sep + hint
-        move = "up/dn/tab move" if ascii_mode else "↑↓/tab move"
+        move = "up/dn navigate" if ascii_mode else "↑↓ navigate"
         for suffix in (f"{move}{sep}esc back", "esc back", "esc"):
             if len(base) + len(sep) + len(suffix) <= cols:
                 base += sep + suffix
@@ -2897,6 +2897,14 @@ class WorkbenchApp(FullscreenApp[str | None]):
                     event.stop()
                     sheet.host.handle_event(ev)
                     return
+        if event.key in ("shift+up", "shift+down") and self._transcript_nav_active():
+            event.prevent_default()
+            event.stop()
+            if event.key == "shift+up":
+                self.action_step_expandable(-1)
+            else:
+                self._return_from_nav_to_composer()
+            return
         if (
             event.key == "shift+tab"
             and self._open_sheet() is None

@@ -5266,14 +5266,16 @@ class LiveComposer(Widget):
     def _render_placeholder(self) -> str:
         if self._navigating_transcript:
             is_ascii = resolve_glyph_set().prompt == ">"
-            action = (
-                "c copy" if isinstance(self.app.focused, AssistantProseWidget) else "Enter toggle"
-            )
+            focused = self.app.focused
+            if isinstance(focused, AssistantProseWidget):
+                action = "c copy"
+            elif isinstance(focused, ExpandableCard):
+                action = "Enter toggle" if is_ascii else "←→ toggle"
+            else:
+                action = "Enter load earlier"
             if is_ascii:
-                back = "Esc to queue" if self._busy else "Esc prompt"
-                return f"up/dn/Tab step . {action} . {back}"
-            back = "Esc to queue" if self._busy else "Esc back to prompt"
-            return f"↑↓/Tab step · {action} · {back}"
+                return f"up/dn navigate . {action} . Shift+Down prompt"
+            return f"↑↓ navigate · {action} · ⇧↓ prompt"
         return "type to queue…" if self._busy else ""
 
     @property

@@ -3470,9 +3470,49 @@ async def test_tab_walks_all_expandables_shift_tab_steps_forward_and_unfocused_t
 
 
 @pytest.mark.asyncio
-async def test_composer_prompt_dimmed_and_nav_hint_shown_when_tabbed_outside_prompt() -> None:
-    """Tabbing onto an expandable dims #composer-prompt and shows nav hint placeholder; Esc or typing restores normal state."""
+async def test_shift_arrows_browse_and_return_to_draft_during_streaming() -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    reducer.begin_turn("Check status", agent_name="dev")
+    reducer.start_tool_call("status", {}, tool_use_id="c-1", agent_name="dev")
+    reducer.finish_tool_call("c-1", result_text="clean")
+    reducer.append_prose("All clean.", agent_name="dev")
+    reducer.finalize_prose(agent_name="dev")
+    reducer.end_turn(exit_code=0)
+    reducer.begin_turn("Check again", agent_name="dev")
+
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="dev")
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        inp = app.query_one("#composer-input", TextArea)
+        app.set_buffer_with_caret("keep this draft", 4)
+        await pilot.press("shift+up")
+        assert app.focused is app.query_one(AssistantProseWidget)
+        await pilot.press("shift+up")
+        card = app.query_one(widgets.MinimalRollupWidget)
+        assert app.focused is card
+        await pilot.press("shift+up")
+        assert app.focused is card  # No wrap at the top.
+        reducer.append_prose(" Still checking.", agent_name="dev")
+        app.sync_from_store()
+        await pilot.press("shift+down")
+        assert app.focused is inp
+        assert app.get_buffer() == "keep this draft"
+        assert app.get_caret() == 4
+        assert app.is_turn_active
+        assert app._sticky_bottom
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("term", ["xterm-256color", "dumb"])
+async def test_composer_prompt_dimmed_and_nav_hint_shown_when_tabbed_outside_prompt(
+    monkeypatch: pytest.MonkeyPatch, term: str
+) -> None:
+    """Navigation dims the prompt and shows local hints until Esc or typing restores it."""
     from fast_agent.ui.live.widgets import LiveComposer
+
+    monkeypatch.setenv("TERM", term)
+    back = "Shift+Down prompt" if term == "dumb" else "⇧↓ prompt"
 
     store = SessionActivityStore()
     reducer = ActivityReducer(store)
@@ -3504,11 +3544,12 @@ async def test_composer_prompt_dimmed_and_nav_hint_shown_when_tabbed_outside_pro
         nav_prompt = composer._render_prompt()
         assert "bright_black" in str(nav_prompt.style) or "dim" in str(nav_prompt.style)
         assert "blue" not in str(nav_prompt.style)
-        assert "Tab" in inp.placeholder
-        assert "c copy" in inp.placeholder and "Enter" not in inp.placeholder
+        assert "navigate" in inp.placeholder and "c copy" in inp.placeholder
+        assert back in inp.placeholder
+        assert inp.placeholder.isascii() == (term == "dumb")
         await pilot.press("up")
-        assert "Enter" in inp.placeholder
-        assert "Esc" in inp.placeholder
+        assert "toggle" in inp.placeholder and "c copy" not in inp.placeholder
+        assert back in inp.placeholder
 
         # Esc returns to #composer-input and restores normal prompt + empty placeholder
         await pilot.press("escape")
@@ -3521,7 +3562,7 @@ async def test_composer_prompt_dimmed_and_nav_hint_shown_when_tabbed_outside_pro
         # Shift+Up out again, then type-anywhere auto-focus restores normal prompt + clears nav hint
         await pilot.press("shift+up")
         await pilot.pause()
-        assert "Esc" in inp.placeholder
+        assert back in inp.placeholder
 
         await pilot.press("x")
         await pilot.pause()
