@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import httpx
@@ -90,7 +91,13 @@ async def reconnect_endpoint(
     if not model_id or not spec:
         raise AgentConfigError("Cannot reconnect: the session is missing its model ID or alias.")
     alias = spec.partition("?")[0]
-    if request.model and request.model not in (model_id, alias, spec):
+    requested = options.requested_model if request.resume_endpoint else request.model
+    if requested and requested.partition("?")[0].strip() not in ("", model_id, alias):
+        if request.resume_endpoint is None:
+            # An explicit replacement, not a selector for endpoint discovery.
+            # Don't probe the old server or restore its settings during hydration.
+            request.resume_model_override = requested
+            return requested
         raise AgentConfigError(
             f"This session uses {model_id!r}. Omit --model to resume it without changing models."
         )
@@ -131,5 +138,8 @@ async def reconnect_endpoint(
             f"Check the server or specify the endpoint: {retry}",
         ) from exc
 
-    register_ephemeral_model_overlay(overlay)
+    # The saved alias is an internal lookup key, not a user-selected name.
+    register_ephemeral_model_overlay(
+        replace(overlay, display_name_override=model_id.rsplit("/", 1)[-1] or model_id)
+    )
     return spec

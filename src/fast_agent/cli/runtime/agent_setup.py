@@ -1081,6 +1081,8 @@ async def _select_startup_model_if_needed(request: AgentRunRequest) -> str | Non
 
     if request.resume is not None:
         request.model = await _resume_bootstrap_model(request)
+        if request.resume_model_override:
+            return None  # The CLI supplied the replacement, not the snapshot.
         # Resuming a session: the persisted session snapshot owns the model
         # (restored by session hydration during run). Showing the startup
         # picker here is both misleading and ineffective -- its selection is
@@ -1844,6 +1846,7 @@ async def run_agent_request(request: AgentRunRequest) -> None:
             with herdr_startup_hold():
                 await resolve_hc_startup_recovery(request)
         startup_model_source_override = await _select_startup_model_if_needed(request)
+        request.resume_endpoint = None  # Drop startup-only connection options, including raw auth.
     except PromptExitError as exc:
         raise SystemExit(0) from exc
     except SessionCheckpointBusyError as exc:

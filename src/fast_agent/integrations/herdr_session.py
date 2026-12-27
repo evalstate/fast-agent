@@ -117,7 +117,8 @@ def _has_persisted_event_subscriptions(session: "Session") -> bool:
 
 
 def _resumable_session_id(session: "Session | None") -> str | None:
-    if session is None:
+    # argv alone cannot tell us about implicit keys or /model switches.
+    if session is None or session.snapshot.requires_endpoint_options:
         return None
     if not session.snapshot.history_files and not _has_persisted_event_subscriptions(session):
         return None

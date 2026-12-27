@@ -45,6 +45,8 @@ fast-agent --resume --model-url https://inference.example.com/v1 --model-api-key
 
 If you started with [`fast-agent local`](llamacpp.md#resume-a-local-session)
 instead of `--model-url`, use `--base-url` to change the address.
+If the server is no longer available, use `fast-agent --resume --model my-saved-model`
+to continue with a different configured model without contacting the old endpoint.
 
 ## Select a model and its capabilities
 

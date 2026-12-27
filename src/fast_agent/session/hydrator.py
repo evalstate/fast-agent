@@ -55,6 +55,7 @@ class SessionHydrationPolicy:
     restore_usage: bool = True
     restore_prompt: bool = True
     restore_runtime_state: bool = True
+    active_model_override: str | None = None
 
     @classmethod
     def for_refresh(cls) -> "SessionHydrationPolicy":
@@ -217,7 +218,18 @@ class SessionHydrator:
                                     )
                                 )
 
+        active_name = snapshot.continuation.active_agent or fallback_agent_name
         for agent_name, agent_snapshot in agent_snapshots.items():
+            if effective_policy.active_model_override and agent_name == active_name:
+                # Restore history and tools, but not the previous provider's
+                # route or sampling defaults. Leave the checkpoint untouched.
+                agent_snapshot = agent_snapshot.model_copy(
+                    update={
+                        "model_spec": effective_policy.active_model_override,
+                        "model_overlay_refs": [],
+                        "request_settings": None,
+                    }
+                )
             await self._hydrate_agent(
                 session=session,
                 snapshot=snapshot,

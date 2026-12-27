@@ -400,6 +400,15 @@ class SessionSnapshot(BaseModel):
         return bool(self.metadata.pinned)
 
     @property
+    def requires_endpoint_options(self) -> bool:
+        """Whether reconnecting requires an explicit URL or credentials."""
+        return any(
+            ref.requires_auth or (ref.ephemeral_source == "<model-url>" and not ref.endpoint_url)
+            for agent in self.continuation.agents.values()
+            for ref in agent.model_overlay_refs
+        )
+
+    @property
     def history_files(self) -> list[str]:
         """Return deduplicated non-empty history filenames across agents in order."""
         files: list[str] = []

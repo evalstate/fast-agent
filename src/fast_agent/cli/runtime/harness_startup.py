@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from fast_agent.core.agent_app import AgentApp
     from fast_agent.core.harness import AgentHarness, HarnessSession
     from fast_agent.core.harness_app import HarnessAppSession
+    from fast_agent.session.hydrator import SessionHydrationPolicy
     from fast_agent.session.session_manager import Session, SessionManager
     from fast_agent.session.snapshot import SessionAgentSnapshot, SessionSnapshot, StoredSession
     from fast_agent.session.terminal_pointers import HcParentSessionTarget
@@ -43,6 +44,7 @@ class HarnessProvider(Protocol):
         *,
         environment: EnvironmentSelection = None,
         hc_parent: HcParentSessionTarget | None = None,
+        hydration_policy: SessionHydrationPolicy | None = None,
     ) -> AbstractAsyncContextManager[AgentHarness]: ...
 
     def _handle_error(self, e: Exception, error_type: str | None = None) -> None: ...
@@ -353,11 +355,19 @@ async def _run_harness_session(
     hc_parent = await asyncio.to_thread(resolve_hc_parent_session, request)
     disabled_resume, original_resume = _disable_core_resume_for_harness_startup(fast)
     try:
-        harness_cm = (
-            fast.harness(environment=request.environment, hc_parent=hc_parent)
-            if hc_parent is not None
-            else fast.harness(environment=request.environment)
-        )
+        if request.resume_model_override:
+            from fast_agent.session.hydrator import SessionHydrationPolicy
+
+            harness_cm = fast.harness(
+                environment=request.environment,
+                hydration_policy=SessionHydrationPolicy(
+                    active_model_override=request.resume_model_override
+                ),
+            )
+        elif hc_parent is not None:
+            harness_cm = fast.harness(environment=request.environment, hc_parent=hc_parent)
+        else:
+            harness_cm = fast.harness(environment=request.environment)
         async with harness_cm as harness:
             if prepare is not None:
                 prepare()

@@ -483,12 +483,7 @@ def _startup_session_choice(stored: StoredSession) -> StartupSession:
 
 
 def _startup_model_is_available(stored: StoredSession) -> bool:
-    # Old URL sessions and authenticated routes require explicit CLI options.
-    return not any(
-        ref.requires_auth or (ref.ephemeral_source == "<model-url>" and not ref.endpoint_url)
-        for agent in stored.snapshot.continuation.agents.values()
-        for ref in agent.model_overlay_refs
-    )
+    return not stored.snapshot.requires_endpoint_options
 
 
 def _startup_session(home: Path | None) -> StartupSession | None:

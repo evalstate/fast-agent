@@ -12,7 +12,9 @@ from typer.testing import CliRunner
 
 from fast_agent.cli.commands import go
 from fast_agent.cli.main import app
+from fast_agent.cli.runtime import agent_setup, hc_recovery
 from fast_agent.cli.runtime.agent_setup import _select_startup_model_if_needed
+from fast_agent.llm.model_display_name import resolve_resolved_model_display_name
 from fast_agent.llm.model_factory import ModelFactory
 from fast_agent.llm.model_overlays import (
     clear_ephemeral_model_overlays,
@@ -79,6 +81,7 @@ def probes(monkeypatch: pytest.MonkeyPatch):
         resolved = ModelFactory.resolve_model_spec(request.model)
         assert resolved.wire_model_name == MODEL
         assert resolved.model_config.temperature == 0.25
+        assert resolve_resolved_model_display_name(resolved) == "model:Q4"
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
     monkeypatch.setattr(go, "run_request", bootstrap)
@@ -182,3 +185,127 @@ def test_endpoint_override_cannot_redirect_a_configured_model(tmp_path, probes):
     assert result.exit_code == 1
     assert "no --local or --model-url model" in result.output
     assert not probes
+
+
+@pytest.mark.parametrize(
+    "marker, command, options",
+    [
+        ("<local>", "local", ["--base-url", "https://new.test"]),
+        ("<model-url>", "go", ["--model-url", "https://new.test", "--model-api-key-env", "KEY"]),
+    ],
+)
+def test_hc_recovery_uses_relaunch_options_not_auto_selected_model(
+    tmp_path, probes, monkeypatch, marker, command, options
+):
+    seed(
+        tmp_path,
+        SessionModelOverlayRef(
+            ref=marker,
+            endpoint_url="https://offline.test/v1",
+            requires_auth=marker == "<model-url>",
+        ),
+    )
+    monkeypatch.setenv("KEY", "test-token")
+    manager = SessionManager(home_override=tmp_path)
+    plan = hc_recovery.HcRecoveryPlan(
+        terminal_id="t1",
+        core_id=None,
+        interrupted_session=manager.read_session(SESSION),
+        children=None,
+    )
+    manager.close()
+    monkeypatch.setattr(hc_recovery, "should_check_hc_recovery", lambda _: True)
+    monkeypatch.setattr(hc_recovery, "inspect_hc_recovery", lambda _: plan)
+    bootstrap = go.run_request
+
+    def recover(request):
+        assert request.resume is None
+        assert ModelFactory.resolve_model_spec(request.model).wire_model_name == MODEL + "-other"
+        probes.clear()
+        asyncio.run(
+            hc_recovery.resolve_hc_startup_recovery(request, prompt_choice=lambda _: "resume")
+        )
+        bootstrap(request)
+
+    monkeypatch.setattr(go, "run_request", recover)
+    result = CliRunner().invoke(app, ["--home", str(tmp_path), command, *options])
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert probes and all(r.url.host == "new.test" for r in probes)
+    if marker == "<model-url>":
+        assert probes[0].headers["Authorization"] == "Bearer test-token"
+
+
+@pytest.mark.parametrize("marker", ["<local>", "<model-url>"])
+def test_explicit_replacement_restores_history_without_old_endpoint(
+    tmp_path, probes, monkeypatch, marker
+):
+    from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+    from fast_agent.mcp.prompt_serialization import save_messages
+
+    seed(
+        tmp_path,
+        SessionModelOverlayRef(
+            ref=marker,
+            endpoint_url="https://offline.test/v1",
+            requires_auth=marker == "<model-url>",
+        ),
+    )
+    save_messages(
+        [PromptMessageExtended(role="user", content=[{"type": "text", "text": "old question"}])],
+        str(tmp_path / "sessions" / SESSION / "history_agent.json"),
+    )
+    seen = []
+
+    async def inspect_flow(agent_app, request, **kwargs):
+        agent = agent_app.resolve_agent()
+        seen.append((agent.llm.model_name, [m.all_text() for m in agent.message_history]))
+        assert not agent_app.latest_session_restore_result().warnings
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(agent_setup, "_run_cli_flow", inspect_flow)
+    monkeypatch.setattr(
+        go, "run_request", lambda request: asyncio.run(agent_setup.run_agent_request(request))
+    )
+    result = resume(tmp_path, "--model", "passthrough", "--message", "next question")
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert seen == [("passthrough", ["old question"])]
+    assert not probes
+
+
+@pytest.mark.parametrize(
+    "key, url",
+    [
+        ("GENERIC_API_KEY", "https://generic.test"),
+        ("HF_TOKEN", "https://test.endpoints.huggingface.cloud"),
+    ],
+)
+def test_implicit_endpoint_credentials_withdraw_terminal_resume(
+    tmp_path, probes, monkeypatch, key, url
+):
+    from fast_agent.integrations import herdr_session
+
+    monkeypatch.setenv(key, "implicit-test-token")
+    captured = []
+    monkeypatch.setattr(go, "run_request", captured.append)
+    result = CliRunner().invoke(app, ["--home", str(tmp_path), "go", "--model-url", url])
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert probes[0].headers["Authorization"] == "Bearer implicit-test-token"
+    llm = SimpleNamespace(resolved_model=ModelFactory.resolve_model_spec(captured[0].model))
+    (ref,) = _capture_model_overlay_refs(cast("AgentProtocol", SimpleNamespace(llm=llm)))
+    assert "implicit-test-token" not in ref.model_dump_json()
+
+    published = []
+    monkeypatch.setattr(herdr_session, "program_resume_configured", lambda: True)
+    monkeypatch.setattr(herdr_session, "session_reporting_enabled", lambda: False)
+    monkeypatch.setattr(herdr_session, "report_program_resume_session", published.append)
+    seed(tmp_path, SessionModelOverlayRef(ref="<local>"))
+    manager = SessionManager(home_override=tmp_path)
+    session = manager.load_session(SESSION)
+    assert session
+    try:
+        herdr_session.report_session(session)
+        session.snapshot.continuation.agents["agent"].model_overlay_refs = [ref]
+        herdr_session.report_session(session)
+        assert published == [SESSION, None]
+    finally:
+        manager.close()

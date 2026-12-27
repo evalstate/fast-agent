@@ -1119,9 +1119,11 @@ def go(
         )
 
     resume_endpoint = None
-    if resume is not None and (local or base_url or model_url):
-        # Don't pick the first loaded model before reading the session.
+    if local or model_url or (resume is not None and base_url):
+        # hc may offer recovery after discovery. Preserve the user's selector,
+        # not the generated alias (which may refer to a different loaded model).
         resume_endpoint = ResumeEndpoint(
+            requested_model=model,
             local=local,
             base_url=base_url,
             model_url=model_url,
@@ -1129,6 +1131,8 @@ def go(
             model_auth=model_auth,
             model_api_key_env=model_api_key_env,
         )
+    if resume is not None:
+        # Wait for the saved model ID before discovering an endpoint.
         base_url = None
     elif local:
         model = _resolve_local_llamacpp_model(

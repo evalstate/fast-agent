@@ -33,8 +33,9 @@ def resolve_execution_mode(
 
 @dataclass(frozen=True, slots=True)
 class ResumeEndpoint:
-    """Explicit connection options deferred until the saved model is known."""
+    """Original connection options, including launches resumed through hc recovery."""
 
+    requested_model: str | None = None
     local: bool = False
     base_url: str | None = None
     model_url: str | None = None
@@ -105,6 +106,7 @@ class AgentRunRequest:
     image_gen_model: str | None = None
     model_base_url: str | None = None
     resume_endpoint: ResumeEndpoint | None = None
+    resume_model_override: str | None = None
     isolated: bool = False
     ptc: bool | None = None
     ptc_search: bool | None = None

@@ -414,6 +414,18 @@ For sessions started with `--model-url`, `fast-agent --resume` reconnects to
 the saved URL and checks for the exact model ID. If the endpoint moved or
 requires authentication, [supply `--model-url` again](../models/providers/custom-endpoints.md#resume-a-session).
 
+If the original server is gone, you can continue a `local` or `--model-url`
+session on a different configured model. Pass `--model` **without** an endpoint
+flag. This restores the conversation without contacting the old server or
+applying its model settings:
+
+```bash
+fast-agent --resume --model my-saved-model
+```
+
+With `--local`, `--base-url` or `--model-url`, `--model` selects a model on
+that server and must match the saved ID when resuming.
+
 - `--model-url` cannot be combined with `--local`, `--base-url` or a comma-separated list of models.
 - `--model-api`, `--model-auth` and `--model-api-key-env` require `--model-url`.
 - `--model-auth` and `--model-api-key-env` are mutually exclusive. Prefer

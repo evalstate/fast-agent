@@ -178,7 +178,8 @@ fast-agent --resume --base-url http://localhost:19931
 ```
 
 If you started with `--model-url`, [resume with that flag](custom-endpoints.md#resume-a-session)
-instead, even if the server runs llama.cpp.
+instead, even if the server runs llama.cpp. To continue without the old server,
+use `fast-agent --resume --model my-saved-model` with a different configured model.
 
 ## Persisted and remote overlays
 
