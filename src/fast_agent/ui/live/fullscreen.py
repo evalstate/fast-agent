@@ -20,6 +20,8 @@ from textual.app import App
 from fast_agent.ui.startup_screen import ENTER_SCREEN, LEAVE_SCREEN, startup_screen
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from textual.driver import Driver
     from textual.message import Message
 
@@ -40,6 +42,19 @@ def _build_hangup_safe_linux_driver_class() -> type[Driver] | None:
         from textual.geometry import Size
     except Exception:
         return None
+
+    class _FullscreenXTermParser(XTermParser):
+        def _sequence_to_key_events(
+            self, sequence: str, alt: bool = False
+        ) -> Iterable[textual_events.Key]:
+            # Textual 8.2.8 drops Alt from ESC CR/LF and misreads xterm
+            # modifyOtherKeys as Kitty text. Match complete key sequences
+            # here so Textual still handles split reads, lone ESC and paste.
+            if sequence in ("\x1b\r", "\x1b\n", "\x1b[27;3;13~"):
+                return (textual_events.Key("alt+enter", None),)
+            if sequence == "\x1b[27;2;13~":
+                return (textual_events.Key("shift+enter", None),)
+            return super()._sequence_to_key_events(sequence, alt=alt)
 
     class _HangupSafeLinuxDriver(LinuxDriver):
         """LinuxDriver subclass with PTY-hangup safety and reliable TIOCGWINSZ/SIGWINCH sync."""
@@ -261,7 +276,7 @@ def _build_hangup_safe_linux_driver_class() -> type[Driver] | None:
 
             fileno = self.fileno
             event_read = selectors.EVENT_READ
-            parser = XTermParser(self._debug)
+            parser = _FullscreenXTermParser(self._debug)
 
             def dispatch(event: Message) -> None:
                 # A late CSI 48 reply from Stream can span reads or include subparameters.

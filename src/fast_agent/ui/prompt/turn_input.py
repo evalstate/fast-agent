@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from fast_agent.core.logging.logger import get_logger
+from fast_agent.ui.prompt.newline_keys import normalize_newline_keys
 from fast_agent.ui.prompt.turn_input_dock import (
     DEFAULT_PROMPT_PREFIX,
     TurnInputCompletion,
@@ -402,7 +403,7 @@ class TurnInputReader:
         # remaining keys before fresh stdin so they cannot be overtaken.
         typeahead = get_typeahead(self._input)
         _replayed_submissions.clear()
-        for key_press in typeahead:
+        for key_press in normalize_newline_keys(typeahead):
             self._on_key(key_press)
         return True
 
@@ -628,7 +629,7 @@ class TurnInputReader:
             self._pause()
             return
         before = self.snapshot()
-        for key_press in key_presses:
+        for key_press in normalize_newline_keys(key_presses):
             self._on_key(key_press)
         if self.snapshot() != before:
             _notify_turn_input_listeners()
@@ -643,7 +644,7 @@ class TurnInputReader:
     def flush(self) -> None:
         self._escape_timer = None
         before = self.snapshot()
-        for key_press in self._input.flush_keys():
+        for key_press in normalize_newline_keys(self._input.flush_keys()):
             self._on_key(key_press)
         if self.snapshot() != before:
             _notify_turn_input_listeners()
@@ -710,11 +711,8 @@ class TurnInputReader:
 
         key = key_press.key
         if key in (Keys.ControlM, Keys.ControlJ):
-            if self._multiline:
-                self._submit_draft()
-            else:
-                self._clear_completions()
-                self._buffer.insert_text("\n")
+            self._clear_completions()
+            self._buffer.insert_text("\n")
         elif key == Keys.ControlH:
             self._delete_word_before_cursor()
         elif key == Keys.Left or key_press.data == "b":

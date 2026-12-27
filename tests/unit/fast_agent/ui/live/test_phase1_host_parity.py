@@ -395,6 +395,21 @@ async def test_ctrl_r_history_up_queue_pop_and_queue_sheet(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
+async def test_stream_composer_newline_aliases_work_in_both_modes(tmp_path: Path) -> None:
+    session = _make_stream_session(_make_sample_workspace(tmp_path))
+    parser = TerminalInputParser()
+    assert parser.feed(b"\x1b[109;5u") == [KeyEvent("ctrl_m")]
+    assert parser.feed(b"\x1b[27;5;109~") == [KeyEvent("ctrl_m")]
+
+    for multiline in (False, True):
+        session._multiline_mode = multiline
+        for alias in ("shift_enter", "alt_enter", "ctrl_m"):
+            session.set_buffer("draft")
+            await session.handle_event(KeyEvent(alias))
+            assert session.buffer == "draft\n"
+
+
+@pytest.mark.asyncio
 async def test_stream_editing_keys_highlighting_pill_and_agent_touched(tmp_path: Path) -> None:
     ws = _make_sample_workspace(tmp_path)
     session = _make_stream_session(ws)

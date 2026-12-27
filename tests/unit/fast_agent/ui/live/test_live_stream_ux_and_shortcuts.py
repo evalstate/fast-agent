@@ -252,7 +252,7 @@ async def test_model_shortcuts_shift_tab_f6_f7_f8_f9_ctrl_t_and_f10() -> None:
         mlt_rule = render_composer_rule(
             store.world, None, cols=110, multiline=True, no_color=True
         ).plain
-        assert "multiline · ctrl+j send · ctrl+t" in mlt_rule
+        assert "multiline · ctrl+j send · shift/alt+enter newline · ctrl+t" in mlt_rule
 
         await input_q.put(b"line one\rline two\n")
         await asyncio.sleep(0.04)

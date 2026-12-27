@@ -422,6 +422,7 @@ def _build_reserved_live_keys() -> frozenset[str]:
         "ctrl_j",
         "ctrl_k",
         "ctrl_l",
+        "ctrl_m",
         "ctrl_o",
         "ctrl_p",
         "ctrl_r",
@@ -622,6 +623,8 @@ def build_shortcuts_card_rows(
             [
                 ("ctrl+j" if multiline else "enter", "send", None),
                 ("enter" if multiline else "ctrl+j", "newline", None),
+                ("shift/alt+enter", "newline", None),
+                ("ctrl+m", "newline if distinct", None),
                 ("ctrl+t", "multiline", "on" if multiline else "off"),
                 ("^x e", "editor", None),
             ],

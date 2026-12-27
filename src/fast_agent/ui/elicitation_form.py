@@ -28,6 +28,7 @@ from pydantic import ValidationError as PydanticValidationError
 
 from fast_agent.human_input.form_elements import ValidatedCheckboxList
 from fast_agent.ui.elicitation_style import ELICITATION_STYLE
+from fast_agent.ui.prompt.newline_keys import bind_newline_keys
 from fast_agent.utils.count_display import format_count
 
 _FORMAT_ERROR_MESSAGES = {
@@ -341,16 +342,21 @@ class ElicitationForm:
             ]
         )
 
+    def _focused_multiline_field(self) -> bool:
+        current = self.app.current_buffer
+        return any(self.field_widgets[name] is current for name in self.multiline_fields)
+
     def _toolbar_text(self) -> FormattedText:
         if self._toolbar_hidden:
             return FormattedText([])
 
         mode_label = "TEXT MODE" if self._text_navigation_mode else "FIELD MODE"
         mode_color = "ansired" if self._text_navigation_mode else "ansigreen"
+        alias = "/Alt+Enter" if self._focused_multiline_field() else ""
         actions_line = (
-            " Esc cancel • Tab move • Enter newline • ^T fields"
+            f" Esc cancel • Tab move • Enter{alias} newline • ^T fields"
             if self._text_navigation_mode
-            else " Enter submit • Esc cancel • Tab move • ^J newline • ^T text"
+            else f" Enter submit • Esc cancel • Tab move • ^J{alias} newline • ^T text"
         )
         return FormattedText(
             [
@@ -402,25 +408,27 @@ class ElicitationForm:
             focus_previous(event)
 
     def _add_submission_key_bindings(self, kb: KeyBindings) -> None:
-        @kb.add("c-m", filter=Condition(self._field_navigation_mode))
-        def submit_enter(_event):
-            self._accept()
-
-        @kb.add("c-j", filter=Condition(self._field_navigation_mode))
-        def insert_newline_cj(event):
+        def insert_newline(event) -> None:
             event.current_buffer.insert_text("\n")
             self._track_multiline_buffer(event.current_buffer)
 
-        @kb.add("c-m", filter=Condition(lambda: self._text_navigation_mode))
-        def insert_newline_enter(event):
-            event.current_buffer.insert_text("\n")
-            self._track_multiline_buffer(event.current_buffer)
+        def insert_newline_alias(event) -> None:
+            if self._focused_multiline_field():
+                event.current_buffer.insert_text("\n")
 
-        @kb.add("c-j", filter=Condition(lambda: self._text_navigation_mode))
-        def _(event):
-            pass
+        def enter(event) -> None:
+            if self._text_navigation_mode:
+                insert_newline(event)
+            else:
+                self._accept()
 
-        @kb.add("escape", eager=True, is_global=True)
+        def ctrl_j(event) -> None:
+            if self._field_navigation_mode():
+                insert_newline(event)
+
+        bind_newline_keys(kb, enter=enter, ctrl_j=ctrl_j, newline=insert_newline_alias)
+
+        @kb.add("escape", is_global=True)
         def cancel(_event):
             self._cancel()
 
@@ -470,6 +478,9 @@ class ElicitationForm:
             style=ELICITATION_STYLE,
             include_default_pygments_style=False,
         )
+        # Escape must wait for Alt+Enter, but the VT parser already waits for
+        # a lone Escape. Avoid an extra one-second key-binding timeout.
+        self.app.timeoutlen = 0.05
         self.app.invalidate()
         self._set_initial_focus(submit_btn)
 

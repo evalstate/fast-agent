@@ -133,6 +133,7 @@ from fast_agent.ui.prompt.completion_adapter import (
     completion_frame,
 )
 from fast_agent.ui.prompt.herdr_completion import herdr_reference
+from fast_agent.ui.prompt.newline_keys import MODIFIED_NEWLINE_KEYS
 from fast_agent.ui.prompt_marks import emit_prompt_mark
 from fast_agent.ui.terminal_streams import ensure_blocking_tty_outputs, unwrap_tty_stream
 
@@ -394,8 +395,7 @@ _CSI_MAP: dict[str, str] = {
     "\x1b[1;5C": "ctrl_right",
     "\x1b[1;5D": "ctrl_left",
     "\x1b[127;3u": "alt_backspace",
-    "\x1b[13;2u": "shift_enter",
-    "\x1b[27;2;13~": "shift_enter",
+    **MODIFIED_NEWLINE_KEYS,
     "\x1b[Z": "shift_tab",
     "\x1b[1;2Z": "shift_tab",
     "\x1b[H": "home",
@@ -2804,15 +2804,15 @@ class StreamSession:
         return True
 
     def _handle_composer_key(self, name: str) -> bool:
-        if name in ("enter", "shift_enter", "ctrl_j", "alt_enter"):
-            if (name == "enter" and not self._multiline_mode) or (
-                name in ("ctrl_j", "alt_enter") and self._multiline_mode
-            ):
-                self._submit_current_buffer()
-            else:
-                self._replace(self._cursor, self._cursor, "\n")
-                self._force_path_menu = False
-                self._redraw()
+        submit_key = "ctrl_j" if self._multiline_mode else "enter"
+        if name == submit_key:
+            self._submit_current_buffer()
+            return True
+
+        if name in ("enter", "ctrl_j", "shift_enter", "alt_enter", "ctrl_m"):
+            self._replace(self._cursor, self._cursor, "\n")
+            self._force_path_menu = False
+            self._redraw()
             return True
 
         if name == "backspace":

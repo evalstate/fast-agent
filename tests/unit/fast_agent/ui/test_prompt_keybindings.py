@@ -170,6 +170,38 @@ def test_ctrl_c_binding_exits_with_prompt_input_interrupt() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("key", "expected"), [(b"\r", "hello!"), (b"\x1b[27;2;13~", "he\n!")])
+async def test_only_plain_enter_accepts_completion(monkeypatch, key: bytes, expected: str) -> None:
+    import asyncio
+
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.completion import WordCompleter
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    from fast_agent.ui.prompt import input as prompt_input
+
+    monkeypatch.setattr(prompt_input, "in_multiline_mode", False)
+    with create_pipe_input() as pipe:
+        prompt = PromptSession(
+            input=pipe,
+            output=DummyOutput(),
+            key_bindings=create_keybindings(),
+            completer=WordCompleter(["hello", "help"]),
+            complete_while_typing=False,
+        )
+
+        def on_complete(buffer: Buffer) -> None:
+            if buffer.complete_state and buffer.complete_state.completions:
+                buffer.on_completions_changed -= on_complete
+                pipe.send_bytes(key + b"!\r")
+
+        prompt.default_buffer.on_completions_changed += on_complete
+        pipe.send_bytes(b"he\x00")  # Ctrl+Space opens the completion menu.
+        assert await asyncio.wait_for(prompt.prompt_async(), timeout=2) == expected
+
+
+@pytest.mark.asyncio
 async def test_alt_v_pastes_clipboard_image_as_attachment(monkeypatch, tmp_path) -> None:
     image_path = tmp_path / "clipboard.png"
     image_path.write_bytes(b"png")
