@@ -2999,13 +2999,15 @@ class MCPAggregator(ContextDependent):
         return result
 
     def _should_retry_with_oauth(self, server_name: str, exc: Exception) -> bool:
+        # Streamable HTTP handles challenges on the exact rejected request.
+        # Reconnecting on an exception here could replay a completed tool call.
+        config = self._server_config(server_name)
+        if config is None or config.transport == "http":
+            return False
         if self.connection_persistence:
             manager = self._require_connection_manager()
             return manager.should_retry_server_with_oauth(server_name, exc)
 
-        config = self._server_config(server_name)
-        if config is None:
-            return False
         return resolve_oauth_mode(config, trigger_oauth=None) == "auto" and is_http_auth_challenge(
             exc
         )

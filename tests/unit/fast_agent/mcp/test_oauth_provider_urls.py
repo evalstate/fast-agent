@@ -22,10 +22,13 @@ from mcp.client.oauth import (
     OAuthError,
     PreRegistrationRequiredError,
 )
+from mcp_types import LATEST_PROTOCOL_VERSION
 
 from fast_agent.config import MCPServerAuthSettings, MCPServerSettings
 from fast_agent.core.exceptions import walk_exception_chain
 from fast_agent.mcp import oauth_client
+from fast_agent.mcp.client_callback_runtime import MCPClientCallbackRuntime
+from fast_agent.mcp.mcp_connection_manager import MCPConnectionManager
 from fast_agent.mcp.oauth_client import (
     OAuthCallbackRejectedError,
     OAuthEvent,
@@ -35,6 +38,7 @@ from fast_agent.mcp.oauth_client import (
     suppress_interactive_oauth,
 )
 from fast_agent.mcp.oauth_prompt import OAuthCallbackPromptRequest, use_live_oauth_callback_prompt
+from fast_agent.mcp_server_registry import ServerRegistry
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
@@ -283,6 +287,78 @@ async def test_metadata_is_looked_up_at_endpoint_then_parent_then_root(world: OA
     assert world.metadata_paths()[:2] == [f"{well_known}/api/mcp", f"{well_known}/api"]
     assert well_known not in world.metadata_paths()
     assert world.authorizations[0]["resource"] == IDENTITY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("required", [False, True])
+async def test_space_proxy_and_mcp_oauth_are_independent(
+    monkeypatch: pytest.MonkeyPatch,
+    world: OAuthWorld,
+    memory_keyring: MemoryKeyring,
+    required: bool,
+) -> None:
+    endpoint = "https://demo.hf.space/mcp"
+    url = endpoint + ("?auth=required" if required else "")
+    metadata = "https://demo.hf.space/custom-metadata"
+    world.resources[metadata] = {"resource": endpoint, "authorization_servers": [ISSUER]}
+    world.add_server()
+    challenge = f'Bearer resource_metadata="{metadata}", scope="gist"'
+    calls: list[tuple[str, str | None]] = []
+
+    def mcp(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == url
+        assert request.headers["X-HF-Authorization"] == "Bearer proxy"
+        payload = json.loads(request.content)
+        method = payload["method"]
+        auth = request.headers.get("Authorization")
+        name = payload.get("params", {}).get("name", method)
+        calls.append((name, auth))
+        if (required or name == "write") and auth != "Bearer access-1":
+            return httpx.Response(401, headers={"WWW-Authenticate": challenge})
+        result: dict[str, Any] = {"resultType": "complete"}
+        if method == "server/discover":
+            result.update(supportedVersions=[LATEST_PROTOCOL_VERSION], capabilities={"tools": {}})
+        elif method == "tools/list":
+            tools = [{"name": t, "inputSchema": {"type": "object"}} for t in ("read", "write")]
+            result.update(tools=tools, ttlMs=60000, cacheScope="private")
+        else:
+            result["content"] = []
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
+
+    monkeypatch.setattr(
+        "fast_agent.mcp.client_gateway._SafeAsyncHTTPTransport",
+        lambda **_kwargs: httpx.MockTransport(mcp),
+    )
+    config = MCPServerSettings(
+        url=url, headers={"X-HF-Authorization": "Bearer proxy"}, disallow_private_networks=True
+    )
+    async with asyncio.timeout(10), MCPConnectionManager(ServerRegistry()) as manager:
+        connection = await manager.get_server(
+            "sample",
+            server_config=config,
+            callback_runtime=MCPClientCallbackRuntime(server_name="sample", server_config=config),
+            oauth_event_handler=world.on_event,
+        )
+        assert connection.client is not None
+        client = connection.client
+        await client.list_tools()
+        await client.call_tool("read")
+        if not required:
+            assert all(auth is None for _, auth in calls)
+            assert memory_keyring.reads == 0
+            with suppress_interactive_oauth(), pytest.raises(AuthorizationRequiredError):
+                await client.call_tool("write")
+            assert not world.authorizations
+        else:
+            assert calls[-1] == ("read", "Bearer access-1")
+        calls.clear()
+        await client.call_tool("write")
+        assert calls == ([("write", None)] if not required else []) + [("write", "Bearer access-1")]
+        await client.call_tool("write")
+        assert calls[-2:] == [("write", "Bearer access-1")] * 2
+        assert not manager.should_retry_server_with_oauth("sample", RuntimeError("unrelated"))
+    assert [login["scope"] for login in world.authorizations] == ["gist"]
+    assert all("X-HF-Authorization" not in r.headers for r in world.requests)
 
 
 @pytest.mark.asyncio
@@ -892,3 +968,220 @@ async def test_oauth_callback_errors_do_not_expose_sensitive_urls(
         assert secret not in exception_text
         assert secret not in repr(errors)
         assert secret not in repr(diagnostics)
+
+
+@pytest.mark.asyncio
+async def test_device_preference_without_an_endpoint_keeps_browser_login(
+    world: OAuthWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAST_AGENT_MCP_DEVICE_CODE", "1")
+    world.publish()
+    world.add_server()
+    assert (await _call(world, _provider(world))).is_success
+    assert len(world.authorizations) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["approved", "access_denied", "expired_token", "cancelled"])
+async def test_device_login(
+    world: OAuthWorld, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    from fast_agent.mcp import oauth_device
+
+    origin = "https://resource.example"
+    world.publish(issuer=origin)
+    world.add_server(issuer=origin, device_authorization_endpoint=origin + "/device")
+    world.challenge = 'Bearer scope="gist"'
+    monkeypatch.delenv("FAST_AGENT_MCP_DEVICE_CODE", raising=False)
+    responses = iter(["authorization_pending", "slow_down", outcome])
+    sleeps: list[int] = []
+    real_sleep = asyncio.sleep
+
+    async def sleep(seconds: int) -> None:
+        sleeps.append(seconds)
+        await real_sleep(0.01)
+
+    monkeypatch.setattr(oauth_device, "sleep", sleep)
+    handle = world.handle
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/device":
+            world.requests.append(request)
+            return httpx.Response(
+                200,
+                json={
+                    "user_code": "BCDF-GHJK",
+                    "device_code": "private-device-token",
+                    "verification_uri": origin + "/verify",
+                    "verification_uri_complete": origin + "/verify/one-time",
+                    "expires_in": 300,
+                    "interval": 2,
+                },
+            )
+        if request.url.path == "/token":
+            world.requests.append(request)
+            error = next(responses)
+            if error != "approved":
+                return httpx.Response(400, json={"error": error})
+            world.valid_tokens.add("approved")
+            return httpx.Response(200, json={"access_token": "approved", "token_type": "Bearer"})
+        return handle(request)
+
+    monkeypatch.setattr(world, "handle", respond)
+    events: list[OAuthEvent] = []
+    prompts: list[OAuthCallbackPromptRequest] = []
+    dismissed = asyncio.Event()
+
+    async def on_event(event: OAuthEvent) -> None:
+        events.append(event)
+
+    async def prompt(req: OAuthCallbackPromptRequest) -> None:
+        prompts.append(req)
+        try:
+            if outcome != "cancelled":
+                await asyncio.Event().wait()
+        finally:
+            dismissed.set()
+
+    provider = _provider(world, event_handler=on_event)
+    with use_live_oauth_callback_prompt(prompt):
+        if outcome == "approved":
+            assert (await _call(world, provider)).is_success
+            assert (await _call(world, provider)).is_success
+        else:
+            expected = {
+                "cancelled": OAuthFlowCancelledError,
+                "expired_token": oauth_client.OAuthCallbackTimeoutError,
+                "access_denied": AuthorizationFailedError,
+            }
+            with pytest.raises(expected[outcome]):
+                await _call(world, provider)
+    assert dismissed.is_set()
+    assert len(prompts) == 1
+    assert prompts[0].device_user_code == "BCDF-GHJK"
+    assert prompts[0].authorization_url == origin + "/verify/one-time"
+    assert "private-device-token" not in repr((events, prompts))
+    assert [e.event_type for e in events if e.event_type.startswith("wait")] == [
+        "wait_start",
+        "wait_end",
+    ]
+    assert world.requested("/device") == [
+        {"client_id": "dynamic", "resource": SERVER, "scope": "gist"}
+    ]
+    if outcome == "cancelled":
+        assert not world.requested("/token")
+    else:
+        assert sleeps == [2, 2, 7]
+        assert all(
+            form["device_code"] == "private-device-token" for form in world.requested("/token")
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "cross_origin",
+        "client_identity",
+        "opt_out",
+        "env_override",
+        ("/register", 400, "invalid_client_metadata"),
+        ("/register", 400, "invalid_request"),
+        ("/register", 401, None),
+        ("/register", 403, None),
+        ("/register", 422, None),
+        ("/register", 503, None),
+        ("/device", 503, None),
+        ("/device", None, None),
+        "not_public",
+        "unsupported_grant",
+        "url_only",
+    ],
+)
+async def test_device_incompatibility_keeps_the_browser_flow(
+    world: OAuthWorld,
+    monkeypatch: pytest.MonkeyPatch,
+    reason: str | tuple[str, int | None, str | None],
+) -> None:
+    origin = "https://resource.example"
+    world.publish(issuer=origin)
+    metadata: dict[str, Any] = {"device_authorization_endpoint": origin + "/device"}
+    config: dict[str, Any] = {}
+    if reason == "cross_origin":
+        metadata["device_authorization_endpoint"] = "https://wrong.example/device"
+    if reason == "client_identity":
+        config["client_metadata_url"] = "https://client.example/id.json"
+    if reason == "opt_out":
+        config["device_code"] = False
+    if reason == "env_override":
+        monkeypatch.setenv("FAST_AGENT_MCP_DEVICE_CODE", "0")
+    if reason == "not_public":
+        world.registration["client_secret"] = "example"
+        metadata["token_endpoint_auth_methods_supported"] = ["client_secret_basic"]
+    if reason == "unsupported_grant":
+        metadata["grant_types_supported"] = ["authorization_code"]
+    world.add_server(issuer=origin, **metadata)
+    if isinstance(reason, tuple):
+        endpoint, status, error = reason
+        handle = world.handle
+
+        def reject_device(request: httpx.Request) -> httpx.Response:
+            if request.url.path != endpoint or (
+                endpoint == "/register" and b"device_code" not in request.content
+            ):
+                return handle(request)
+            world.requests.append(request)
+            if status is None:
+                raise httpx.ReadTimeout("Device endpoint timed out")
+            return httpx.Response(status, json={"error": error} if error else None)
+
+        monkeypatch.setattr(world, "handle", reject_device)
+
+    async def on_event(event: OAuthEvent) -> None:
+        if event.event_type == "authorization_url":
+            world.authorizations.append({"url": event.url or ""})
+
+    async def approve(req: OAuthCallbackPromptRequest) -> str:
+        assert req.device_user_code is None
+        params = dict(parse_qsl(urlsplit(req.authorization_url or "").query))
+        return f"{req.redirect_uri}?code=code&state={params['state']}"
+
+    if reason == "url_only":
+        response = await _call(world, _provider(world))
+    else:
+        with use_live_oauth_callback_prompt(approve):
+            response = await _call(world, _provider(world, event_handler=on_event, **config))
+    assert response.is_success
+    assert len(world.authorizations) == 1
+    assert len(world.requested("/register")) == (2 if isinstance(reason, tuple) else 1)
+    assert len(world.requested("/device")) == int(
+        isinstance(reason, tuple) and reason[0] == "/device"
+    )
+
+
+@pytest.mark.asyncio
+async def test_device_setup_denial_does_not_start_browser_login(
+    world: OAuthWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin = "https://resource.example"
+    world.publish(issuer=origin)
+    world.add_server(issuer=origin, device_authorization_endpoint=origin + "/device")
+    handle = world.handle
+
+    def deny(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/device":
+            return httpx.Response(403, json={"error": "access_denied"})
+        return handle(request)
+
+    async def unexpected_prompt(req: OAuthCallbackPromptRequest) -> None:
+        pytest.fail("A denied grant should not prompt again")
+
+    monkeypatch.setattr(world, "handle", deny)
+
+    async def on_event(event: OAuthEvent) -> None:
+        assert event.event_type != "authorization_url"
+
+    with use_live_oauth_callback_prompt(unexpected_prompt), pytest.raises(AuthorizationFailedError):
+        await _call(world, _provider(world, event_handler=on_event))
+    assert len(world.requested("/register")) == 1
+    assert not world.requested("/token")

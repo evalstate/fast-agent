@@ -585,6 +585,11 @@ The report includes a session title and a compact context/model and cost summary
 (or token counts when pricing is unavailable). Metadata changes retain the current
 state; exiting clears the report.
 
+For example, when the live terminal waits for [MCP sign-in](../mcp/mcp-oauth.md),
+it reports `state=blocked:app=fast-agent:kind=auth`. Herdr can show **Needs you**
+even before the first prompt or in the middle of a tool call. The status does
+not include the device code or approval URL.
+
 This is independent of OSC 133 scrollback markers and `logger.enable_prompt_marks`.
 No Herdr installation, environment detection, or capability query is required.
 Unsupported terminals normally ignore these sequences; multiplexers such as tmux

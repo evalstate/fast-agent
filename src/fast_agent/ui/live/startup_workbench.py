@@ -20,6 +20,7 @@ from fast_agent.ui.live.reducer import ActivityReducer
 from fast_agent.ui.live.runner import prepare_live_terminal, prepare_workbench_size, run_workbench
 from fast_agent.ui.live.styles import sanitize_display_text
 from fast_agent.ui.startup_screen import startup_screen
+from fast_agent.ui.terminal_streams import use_tty_control_stream
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -145,6 +146,8 @@ async def startup_workbench(
         if screen.workbench is startup and not owner.cancelling():
             exited = owner.cancel()
 
+    # Keep Herdr status visible during login, before the live runner takes over.
+    startup.capture.enter_context(use_tty_control_stream(startup.stdout))
     startup.capture.enter_context(capture_console_for_live(capture))
     screen.workbench = startup
     startup.task = asyncio.create_task(run_workbench(app, ready=ready), name="startup-workbench")

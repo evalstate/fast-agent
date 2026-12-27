@@ -35,6 +35,8 @@ class MCPServerAuthSettings(BaseModel):
     # If the auth block is omitted entirely, fast-agent starts unauthenticated
     # and escalates to OAuth on a 401 challenge.
     oauth: bool = True
+    # Prefer a device code plus approval link where supported. False forces PKCE.
+    device_code: bool = True
 
     # Forward the inbound request bearer token to matching upstream services.
     # "huggingface" applies only to hf.co, huggingface.co, and *.hf.space URLs.

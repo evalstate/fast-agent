@@ -47,6 +47,19 @@ common credential fields are redacted. If explicit bearer credentials are
 rejected, fast-agent tells you to replace them; it does not silently switch to
 OAuth.
 
+A Streamable HTTP server may allow anonymous discovery and challenge only
+protected operations. In automatic mode, fast-agent can sign in when an
+operation receives HTTP 401 with a Bearer challenge at the configured URL,
+then retry that request with the resulting credential. A tool error that
+merely mentions 401 does not trigger sign-in. Set `auth: {oauth: false}` to
+disable it. On Hugging Face Spaces, `X-HF-Authorization` authenticates to
+the Space proxy and does not replace the application's OAuth credential.
+
+When supported, fast-agent shows a device code and an approval link for
+the same request. Otherwise, it opens a browser sign-in prompt with a
+loopback callback. See [Sign in during a tool call](mcp-oauth.md#sign-in-during-a-tool-call)
+for screenshots and how to choose the callback flow.
+
 MCP Servers are configured in the `fast-agent.yaml` file. Secrets can be kept in `fast-agent.secrets.yaml`, which follows the same format (**fast-agent** merges the contents of the two files).
 
 The canonical MCP configuration is nested under `mcp`:

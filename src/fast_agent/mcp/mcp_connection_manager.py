@@ -301,7 +301,7 @@ class ServerConnection:
 
     async def capture_http_response(self, response: httpx2.Response) -> None:
         """Capture public HTTP response metadata before SDK normalization."""
-        if response.status_code == 401:
+        if response.status_code == 401 and not self.is_initialized():
             self._auth_challenge_received = True
         if session_id := response.headers.get("mcp-session-id"):
             self.session_id = session_id
