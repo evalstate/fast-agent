@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -39,6 +40,8 @@ def _workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         ["--atif2-exclude-tool-errors"],
         ["--atif2", "run.jsonl"],
         ["--atif2", "run.atif.jsonl", "--results", "run.atif-e.jsonl"],
+        ["--atif2", "run.atif.jsonl.gz", "--results", "run.atif-e.jsonl"],
+        ["--atif2", "run.atif.jsonl.gz", "--results", "run.atif-e.jsonl.gz"],
         ["--atif2", "run.atif.jsonl", "--results", "run.atif.jsonl/out.json"],
         ["--atif2", "run.atif.jsonl", "--trajectory-output", "dir/../run.atif.jsonl"],
         ["--atif2-output", "run.atif.jsonl", "--prompt-file", "run.atif.jsonl"],
@@ -149,7 +152,8 @@ async def test_live_has_one_journal_across_turns_and_normal_exit(
     assert not trace.enabled()
 
 
-def test_native_instructions_match_v1_system_step(tmp_path: Path) -> None:
+@pytest.mark.parametrize("suffix", ["", ".gz"])
+def test_native_instructions_match_v1_system_step(tmp_path: Path, suffix: str) -> None:
     (tmp_path / "role.md").write_text("Check each answer carefully.")
     result = CliRunner().invoke(
         app,
@@ -163,7 +167,7 @@ def test_native_instructions_match_v1_system_step(tmp_path: Path) -> None:
             "-m",
             "hello",
             "--atif2",
-            "run.atif.jsonl",
+            f"run.atif.jsonl{suffix}",
             "--trajectory-output",
             "v1.json",
         ],
@@ -171,7 +175,10 @@ def test_native_instructions_match_v1_system_step(tmp_path: Path) -> None:
     assert result.exit_code == 0, result.output
     first = json.loads((tmp_path / "v1.json").read_text())["steps"][0]
     assert first["source"] == "system" and "Check each answer carefully." in first["message"]
-    records = map(json.loads, (tmp_path / "run.atif.jsonl").read_text().splitlines())
+    raw = (tmp_path / f"run.atif.jsonl{suffix}").read_bytes()
+    if suffix:
+        raw = gzip.decompress(raw)
+    records = map(json.loads, raw.splitlines())
     (agent,) = [row["trajectory"]["agent"] for row in records if row["type"] == "trajectory"]
     assert agent["system_instructions"] == first["message"]
 

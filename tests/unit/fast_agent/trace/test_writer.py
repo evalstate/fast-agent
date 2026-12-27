@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import gzip
 import json
 import os
+import shutil
 import stat
 from typing import TYPE_CHECKING, Any
 
 import atif
 import pytest
 
-from fast_agent.trace.writer import Journal, journal_path
+from fast_agent.trace.propagation import new_context, read_context
+from fast_agent.trace.writer import Journal, child_output, journal_path
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -31,10 +34,86 @@ def test_only_replace_exact_terminal_suffix(tmp_path: Path) -> None:
     assert (
         journal_path(tmp_path / "a.atif.jsonl.atif.jsonl") == tmp_path / "a.atif.jsonl.atif-e.jsonl"
     )
-    for name in ("a.jsonl", "a.atif-e.jsonl", "a.ATIF.jsonl", "a.atif.jsonl.gz"):
+    for name in ("a.jsonl", "a.atif-e.jsonl", "a.ATIF.jsonl", "a.atif.jsonl.gz.gz"):
         with pytest.raises(ValueError, match=r"\.atif\.jsonl"):
             Journal(tmp_path / name)
     assert not list(tmp_path.iterdir())
+
+
+def test_gzip_preserves_live_journal_and_nested_receipts(tmp_path: Path) -> None:
+    output = tmp_path / "run.atif.jsonl.gz"
+    live = tmp_path / "run.atif-e.jsonl"
+    archive = tmp_path / "run.atif-e.jsonl.gz"
+    journal = Journal(output)
+    journal.write(_start())
+    receipt = {
+        "kind": "action.received",
+        "media_version": 1,
+        "output": [
+            {"type": "text", "text": '{ "b": 2, "a": 1 }'},
+            {"type": "data", "data": {"a": 1, "b": 2}},
+        ],
+    }
+    note = {"type": "extension", "extension": {"namespace": "ai.fast-agent", "data": receipt}}
+    journal.write(note)
+    journal.write(_event("done", trajectory={"status": "completed"}))
+    original = live.read_bytes()
+    assert set(tmp_path.iterdir()) == {live}
+    journal.finish()
+
+    assert set(tmp_path.iterdir()) == {archive, output}
+    assert journal_path(output) == archive
+    assert gzip.decompress(archive.read_bytes()) == original
+    assert not atif.validate(archive, format="v2_events")
+    assert not atif.validate(output, format="v2_trajectories")
+    assert note in list(atif.iter_raw_records(archive))
+    assert note in list(atif.iter_raw_records(output))
+    if os.name == "posix":
+        for path in (archive, output):
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_gzip_workers_inherit_archive_format(tmp_path: Path) -> None:
+    context = new_context(tmp_path / "run.atif.jsonl.gz", parent=None)
+    assert read_context(context.to_dict()) == context
+    worker = child_output(context.output)
+    assert worker.parent == tmp_path / "run.children"
+    assert worker.name.endswith(".atif.jsonl.gz")
+
+
+def test_gzip_verification_failure_preserves_raw_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = tmp_path / "run.atif.jsonl.gz"
+    live = tmp_path / "run.atif-e.jsonl"
+    journal = Journal(output)
+    journal.write(_start())
+    original = live.read_bytes()
+
+    def truncate(source: BinaryIO, dest: BinaryIO) -> None:
+        dest.write(source.read(10))
+
+    monkeypatch.setattr(shutil, "copyfileobj", truncate)
+    with pytest.raises(ValueError, match="journal"):
+        journal.finish()
+    assert list(tmp_path.iterdir()) == [live]
+    assert live.read_bytes() == original
+
+
+@pytest.mark.parametrize("name", ["run.atif.jsonl.gz", "run.atif-e.jsonl.gz"])
+def test_gzip_destination_created_during_capture_wins(tmp_path: Path, name: str) -> None:
+    output = tmp_path / "run.atif.jsonl.gz"
+    live = tmp_path / "run.atif-e.jsonl"
+    journal = Journal(output)
+    journal.write(_start())
+    original = live.read_bytes()
+    existing = tmp_path / name
+    existing.write_bytes(b"another writer")
+    with pytest.raises(FileExistsError):
+        journal.finish()
+    assert existing.read_bytes() == b"another writer"
+    assert live.read_bytes() == original
+    assert set(tmp_path.iterdir()) == {live, existing}
 
 
 def test_live_prefix_and_consolidated_output(tmp_path: Path) -> None:
@@ -134,17 +213,18 @@ def test_reject_invalid_events_or_consolidation(
     assert list(tmp_path.iterdir()) == [journal_path(output)]
 
 
-def test_recoverable_tail_is_not_publishable(tmp_path: Path) -> None:
-    output = tmp_path / "run.atif.jsonl"
+@pytest.mark.parametrize("suffix", ["", ".gz"])
+def test_recoverable_tail_is_not_publishable(tmp_path: Path, suffix: str) -> None:
+    output = tmp_path / f"run.atif.jsonl{suffix}"
     journal = Journal(output)
     journal.write(_start())
-    events = journal_path(output)
+    events = tmp_path / "run.atif-e.jsonl"
     with events.open("ab") as stream:
         stream.write(b'{"type":')
     with pytest.raises(ValueError):
         journal.finish()
     assert events.read_bytes().endswith(b'{"type":')
-    assert not output.exists()
+    assert list(tmp_path.iterdir()) == [events]
 
 
 def test_invalid_staged_bytes_never_published(

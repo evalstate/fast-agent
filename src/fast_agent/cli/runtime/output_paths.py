@@ -56,12 +56,13 @@ def preflight_atif2(
     from fast_agent.trace.writer import journal_path
 
     output = output.expanduser()
-    journal = journal_path(output)
-    for path in (output, journal):
+    destinations = [output, journal_path(output)]
+    if output.suffix == ".gz":
+        destinations.append(journal_path(output, live=True))
+    for path in destinations:
         if path.exists() or path.is_symlink():
             raise ValueError(f"Destination already exists: {path}")
 
-    destinations = [output, journal]
     if trajectory is not None:
         destinations.append(trajectory.expanduser())
     if results:

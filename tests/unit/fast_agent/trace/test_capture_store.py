@@ -38,12 +38,13 @@ async def _capture(path: Path) -> str:
         return run.context.run_id
 
 
+@pytest.mark.parametrize("suffix", ["", ".gz"])
 async def test_explicit_capture_directory_and_sdk_reopen(
-    tmp_path: Path, registry: AdapterRegistry, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, registry: AdapterRegistry, monkeypatch: pytest.MonkeyPatch, suffix: str
 ) -> None:
     root = tmp_path / "captures"
     older = root / "one.atif.jsonl"
-    newer = root / "two.atif.jsonl"
+    newer = root / f"two.atif.jsonl{suffix}"
     first, second = await _capture(older), await _capture(newer)
     os.utime(journal_path(older), (1, 1))
     await _capture(root / "two.children" / "child.atif.jsonl")
@@ -67,6 +68,18 @@ async def test_explicit_capture_directory_and_sdk_reopen(
         result = store.convert(refs[0], destination, to_format="atif-e@2.0")
     assert not result.has_errors
     assert list(atif.iter_raw_records(destination))[1:] == events
+
+
+async def test_store_skips_broken_gzip_and_mixed_pairs(
+    tmp_path: Path, registry: AdapterRegistry
+) -> None:
+    good = await _capture(tmp_path / "good.atif.jsonl")
+    output = tmp_path / "mixed.atif.jsonl.gz"
+    await _capture(output)
+    output.rename(tmp_path / "mixed.atif.jsonl")
+    (tmp_path / "bad.atif-e.jsonl.gz").write_bytes(b"\x1f\x8b")
+    [ref] = registry.discover_sessions("fast-agent", location=tmp_path)
+    assert ref.session_id == good
 
 
 async def test_ignore_incomplete_foreign_and_mismatched_pairs(
@@ -151,11 +164,12 @@ async def test_no_link_traversal(tmp_path: Path, registry: AdapterRegistry) -> N
             store.load(ref)
 
 
+@pytest.mark.parametrize("suffix", ["", ".gz"])
 async def test_installed_entry_point_and_cli(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], suffix: str
 ) -> None:
     root = tmp_path / "private"
-    run_id = await _capture(root / "sensitive.atif.jsonl")
+    run_id = await _capture(root / f"sensitive.atif.jsonl{suffix}")
     monkeypatch.setenv("FAST_AGENT_ATIF_DIR", str(root))
     assert cli.main(["agents", "fast-agent", "--json"]) == 0
     info = json.loads(capsys.readouterr().out)

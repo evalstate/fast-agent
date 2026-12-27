@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import re
 import stat
-from contextlib import closing, contextmanager
+import zlib
+from contextlib import closing, contextmanager, nullcontext
 from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -24,11 +26,12 @@ if TYPE_CHECKING:
 _JOURNAL = ".atif-e.jsonl"
 
 
-def _identity(stream: BinaryIO, kind: str) -> tuple[str, str]:
+def _identity(stream: BinaryIO, kind: str, *, compressed: bool) -> tuple[str, str]:
     # Native files start with meta and the session. Bound discovery even if
     # someone drops unrelated files into the directory.
-    header = json.loads(stream.readline(1024 * 1024))
-    row = json.loads(stream.readline(64 * 1024))
+    with gzip.GzipFile(fileobj=stream, mode="rb") if compressed else nullcontext(stream) as source:
+        header = json.loads(source.readline(1024 * 1024))
+        row = json.loads(source.readline(64 * 1024))
     events = kind == "events"
     session = (row["event"] if events else row)["session"]
     ext = session["extensions"]["ai.fast-agent"]
@@ -93,18 +96,22 @@ class _Directory:
         captures: dict[str, tuple[str, os.stat_result]] = {}
         ambiguous: set[str] = set()
         for name in os.listdir(self.fd if self.fd is not None else self.root):
-            if not name.endswith(_JOURNAL):
+            plain = name.removesuffix(".gz")
+            if not plain.endswith(_JOURNAL):
                 continue
+            compressed = plain != name
+            stem = plain.removesuffix(_JOURNAL)
+            trajectory = stem + (".atif.jsonl.gz" if compressed else ".atif.jsonl")
             # Publication of the matching trajectory is the commit marker.
             # The journal can survive a crash or a failed validation.
             try:
                 with self._file(name) as stream:
-                    identity = _identity(stream, "events")
+                    identity = _identity(stream, "events", compressed=compressed)
                     info = os.fstat(stream.fileno())
-                with self._file(name.removesuffix(_JOURNAL) + ".atif.jsonl") as stream:
-                    if _identity(stream, "trajectories") != identity:
+                with self._file(trajectory) as stream:
+                    if _identity(stream, "trajectories", compressed=compressed) != identity:
                         continue
-            except (OSError, KeyError, TypeError, ValueError, RecursionError):
+            except (OSError, EOFError, zlib.error, KeyError, TypeError, ValueError, RecursionError):
                 continue
             run_id, _ = identity
             if run_id in captures:
