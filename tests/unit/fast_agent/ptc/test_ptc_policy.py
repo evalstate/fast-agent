@@ -69,6 +69,8 @@ def test_explicit_false_overrides_preset_ptc_default() -> None:
         ("glm54", True),
         ("glm54?ptc=off", False),
         ("hf.zai-org/GLM-5.4:modal", True),
+        ("hf.mistralai/NemoChonk-Nano-95B-A7B-Preview:mistral", True),
+        ("hf.mistralai/NemoChonk-Nano-95B-A7B-Preview:mistral?ptc=off", False),
         ("astra", True),
         ("sol", True),
         ("terra", True),

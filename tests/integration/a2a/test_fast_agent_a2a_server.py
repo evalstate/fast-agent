@@ -830,7 +830,7 @@ async def test_fast_agent_a2a_server_cancel_task_cancels_running_agent(
     unused_tcp_port: int,
     wait_for_port,
 ) -> None:
-    events: list[Any] = []
+    task_ids: asyncio.Queue[str] = asyncio.Queue()
     stream_error: BaseException | None = None
 
     async with (
@@ -856,7 +856,8 @@ async def test_fast_agent_a2a_server_cancel_task_cancels_running_agent(
                         )
                     )
                 ):
-                    events.append(event)
+                    if event.HasField("task"):
+                        task_ids.put_nowait(event.task.id)
             except BaseException as exc:
                 stream_error = exc
 
@@ -867,7 +868,8 @@ async def test_fast_agent_a2a_server_cancel_task_cancels_running_agent(
                 await asyncio.sleep(0.01)
             assert created_agents
             await asyncio.wait_for(created_agents[0].started.wait(), timeout=5)
-            task_id = next(event.task.id for event in events if event.HasField("task"))
+            # The agent can start before the client receives the initial task event.
+            task_id = await asyncio.wait_for(task_ids.get(), timeout=5)
 
             cancelled = await client.cancel_task(CancelTaskRequest(id=task_id))
 
