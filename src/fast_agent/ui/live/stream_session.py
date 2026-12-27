@@ -49,6 +49,7 @@ from fast_agent.ui.live.composer_sheets import (
     QueueActionResult,
     pop_last_user_queued_input,
 )
+from fast_agent.ui.live.draft_tokens import DraftFileAliases
 from fast_agent.ui.live.find_file_sheet import FindFileResult, FindFileSheet
 from fast_agent.ui.live.frame_scheduler import FrameScheduler
 from fast_agent.ui.live.host_services import (
@@ -636,6 +637,7 @@ class StreamSession:
         self._draft_effects_ready: bool = False
         self._buffer_text: str = ""
         self._cursor: int = 0
+        self._file_aliases = DraftFileAliases()
         self._multiline_mode: bool = initial_multiline
         self.renderer.set_multiline(self._multiline_mode)
         self._menu_idx: int | None = None
@@ -648,6 +650,7 @@ class StreamSession:
         self._history: list[str] = list(initial_history)
         self._history_idx: int | None = None
         self._history_draft: str = ""
+        self._aliases_before_history: dict[str, str] = {}
         self._undo_stack: deque[tuple[str, int]] = deque(maxlen=200)
         self._redo_stack: list[tuple[str, int]] = []
         self._composer_lines_cache_key: Any = None
@@ -660,7 +663,7 @@ class StreamSession:
         self._host_services = LiveHostServices(
             self.store,
             self._completion_adapter,
-            get_current_text=lambda: self._buffer_text,
+            get_current_text=lambda: self.expanded_buffer,
             is_active=lambda: self._running,
             is_stopping=lambda: self._stopping,
             notify_toast=self.set_toast,
@@ -773,6 +776,10 @@ class StreamSession:
         return self._buffer_text
 
     @property
+    def expanded_buffer(self) -> str:
+        return self._file_aliases.expand(self._buffer_text)
+
+    @property
     def cursor(self) -> int:
         return self._cursor
 
@@ -845,15 +852,17 @@ class StreamSession:
         return self._cursor
 
     def set_buffer(self, text: str, caret: int | None = None) -> None:
-        self._buffer = text
-        self._cursor = len(text) if caret is None else max(0, min(caret, len(text)))
+        compacted, mapped = self._file_aliases.compact_text(text, cursor=caret)
+        self._buffer = compacted
+        self._cursor = len(compacted) if mapped is None else max(0, min(mapped, len(compacted)))
         if self._running:
             self._redraw()
 
     def set_buffer_with_caret(self, text: str, caret: int | None = None) -> None:
         self._record_undo()
-        self._buffer = text
-        self._cursor = len(text) if caret is None else max(0, min(caret, len(text)))
+        compacted, mapped = self._file_aliases.compact_text(text, cursor=caret)
+        self._buffer = compacted
+        self._cursor = len(compacted) if mapped is None else max(0, min(mapped, len(compacted)))
         self._menu_idx = None
         self._menu_dismissed_buf = None
         self._force_path_menu = False
@@ -1322,6 +1331,7 @@ class StreamSession:
             self._multiline_mode,
             external_wake_idle,
             self._missing_file_refs,
+            self._file_aliases.version,
             bool(candidates),
             ghost,
             self._no_color,
@@ -1357,12 +1367,18 @@ class StreamSession:
             return list(out)
 
         missing_refs = self._missing_file_refs
+        full_code_spans: Sequence[tuple[int, int]] | None = None
+        if not candidates and self._file_aliases and ("`" in buf or "~" in buf):
+            from fast_agent.ptc.mentions import markdown_code_spans
+
+            full_code_spans = markdown_code_spans(buf)
 
         def _build_styled_line(
             segment: str,
             *,
             is_first_line: bool = False,
             cursor_offset: int | None = None,
+            line_offset: int = 0,
         ) -> Text:
             dst = Text()
             pos = 0
@@ -1371,6 +1387,9 @@ class StreamSession:
                 is_first_line=is_first_line,
                 cursor_offset=cursor_offset,
                 missing_refs=missing_refs,
+                file_aliases=self._file_aliases,
+                code_spans=full_code_spans,
+                line_offset=line_offset,
             ):
                 if tok.start > pos:
                     dst.append(segment[pos : tok.start], style=text_s)
@@ -1381,8 +1400,16 @@ class StreamSession:
                 dst.append(segment[pos:], style=text_s)
             return dst
 
-        def _append_styled_draft(dst: Text, segment: str, *, is_first_line: bool = False) -> None:
-            dst.append_text(_build_styled_line(segment, is_first_line=is_first_line))
+        def _append_styled_draft(
+            dst: Text,
+            segment: str,
+            *,
+            is_first_line: bool = False,
+            line_offset: int = 0,
+        ) -> None:
+            dst.append_text(
+                _build_styled_line(segment, is_first_line=is_first_line, line_offset=line_offset)
+            )
 
         raw_lines = buf.split("\n")
         out = []
@@ -1392,6 +1419,7 @@ class StreamSession:
             ascii_mode=ascii_mode,
             cursor_offset=clamped_cursor,
             missing_refs=missing_refs,
+            file_aliases=self._file_aliases,
         )
         if draft_pill is not None:
             pill_line = Text("  ")
@@ -1432,6 +1460,7 @@ class StreamSession:
                     ln,
                     is_first_line=(i == 0),
                     cursor_offset=col_in_line,
+                    line_offset=line_start,
                 )
                 left_t = Text()
                 left_t.append_text(lead_t)
@@ -1456,7 +1485,7 @@ class StreamSession:
                 row_t = Text()
                 row_t.append_text(lead_t)
                 if ln:
-                    _append_styled_draft(row_t, ln, is_first_line=(i == 0))
+                    _append_styled_draft(row_t, ln, is_first_line=(i == 0), line_offset=line_start)
                 out.append((render_text_ansi16(row_t, no_color=self._no_color), False))
             char_offset = line_end + 1  # +1 for '\n'
 
@@ -1897,7 +1926,8 @@ class StreamSession:
         before = self._buffer[: self._cursor if replace_from is None else replace_from]
         after = self._buffer[self._cursor :]
         lead = " " if before and not before[-1].isspace() else ""
-        insert = f"{lead}{token}"
+        compact_tok = self._file_aliases.compact(token)
+        insert = f"{lead}{compact_tok}"
         self._buffer = before + insert + after
         self._cursor = len(before) + len(insert)
         self._menu_idx = None
@@ -1920,6 +1950,10 @@ class StreamSession:
         keep_dir_drill = should_keep_completion_dir_drill(cands, self._menu_idx, replacement)
         new_buf = self._buffer[:start] + replacement + self._buffer[end:]
         new_cur = start + len(replacement)
+        if not keep_dir_drill and "^file:" in new_buf.lower():
+            new_buf, mapped_cur = self._file_aliases.compact_text(new_buf, cursor=new_cur)
+            if mapped_cur is not None:
+                new_cur = mapped_cur
         if new_buf != self._buffer:
             self._record_undo()
         self._buffer = new_buf
@@ -1946,9 +1980,12 @@ class StreamSession:
 
     def _handle_clear_attachments(self) -> None:
         try:
-            from fast_agent.ui.prompt.attachment_tokens import strip_local_attachment_tokens
+            if self._file_aliases:
+                cleared = self._file_aliases.strip_tokens(self._buffer)
+            else:
+                from fast_agent.ui.prompt.attachment_tokens import strip_local_attachment_tokens
 
-            cleared = strip_local_attachment_tokens(self._buffer)
+                cleared = strip_local_attachment_tokens(self._buffer)
         except Exception:
             cleared = re.sub(r"\s*\^(?:file|url):\S+", "", self._buffer)
         if cleared != self._buffer:
@@ -1966,14 +2003,14 @@ class StreamSession:
                 self._redraw()
             return
         try:
-            from fast_agent.ui.prompt.attachment_tokens import build_local_attachment_token
             from fast_agent.ui.prompt.clipboard_image import (
                 ClipboardNoImageError,
                 paste_clipboard_image_to_temp_png,
             )
 
             pasted = await asyncio.to_thread(paste_clipboard_image_to_temp_png)
-            token = build_local_attachment_token(pasted.path)
+            token = self._file_aliases.register_path(pasted.path, avoid_in=self._buffer)
+            self._record_undo()
             before = self._buffer[: self._cursor]
             lead = " " if before and not before[-1].isspace() else ""
             insert = f"{lead}{token} "
@@ -1994,7 +2031,7 @@ class StreamSession:
 
     def _schedule_missing_file_check(self) -> None:
         self._host_services.missing_files.schedule(
-            self._buffer,
+            self.expanded_buffer,
             cwd=self._completion_adapter.path_index.cwd,
         )
 
@@ -2008,7 +2045,7 @@ class StreamSession:
 
     def _schedule_draft_attachment_check(self, *, debounce_s: float = 0.15) -> None:
         self._host_services.attachments.schedule(
-            self._buffer,
+            self.expanded_buffer,
             cwd=self._completion_adapter.path_index.cwd,
             debounce_s=debounce_s,
             clear_notify=False,
@@ -2026,8 +2063,14 @@ class StreamSession:
                 return
             if outcome.changed:
                 self._record_undo()
-                self._buffer = outcome.text
-                self._cursor = max(0, min(outcome.cursor, len(self._buffer)))
+                compacted, mapped = self._file_aliases.compact_text(
+                    outcome.text, cursor=outcome.cursor
+                )
+                self._buffer = compacted
+                self._cursor = max(
+                    0,
+                    min(len(compacted) if mapped is None else mapped, len(compacted)),
+                )
                 self._menu_idx = None
                 self._menu_dismissed_buf = None
                 self._force_path_menu = False
@@ -2037,10 +2080,11 @@ class StreamSession:
                     self._flash_toast(f"edited in {outcome.editor_label} · Ctrl+Z undo")
             return
         if isinstance(outcome, str):
-            if outcome != self._buffer:
+            compacted = self._file_aliases.compact(outcome)
+            if compacted != self._buffer:
                 self._record_undo()
-            self._buffer = outcome
-            self._cursor = len(outcome)
+            self._buffer = compacted
+            self._cursor = len(compacted)
             self._menu_idx = None
             self._menu_dismissed_buf = None
             self._force_path_menu = False
@@ -2048,8 +2092,12 @@ class StreamSession:
     async def _handle_external_editor(self) -> None:
         self._focus_composer()
         loop = self._loop or asyncio.get_running_loop()
+        expanded_buf, expanded_cur = self._file_aliases.expand_text(
+            self._buffer, cursor=self._cursor
+        )
+        eff_editor_cursor = self._cursor if expanded_cur is None else expanded_cur
         if self._editor_fn is not None:
-            result = self._editor_fn(self._buffer)
+            result = self._editor_fn(expanded_buf)
             self._apply_editor_outcome(result)
             self._redraw()
             return
@@ -2072,7 +2120,7 @@ class StreamSession:
         err_msg: str | None = None
         try:
             outcome = await asyncio.to_thread(
-                edit_text_in_editor, self._buffer, cursor=self._cursor
+                edit_text_in_editor, expanded_buf, cursor=eff_editor_cursor
             )
         except Exception as exc:
             err_msg = f"editor error: {exc}"
@@ -2442,8 +2490,8 @@ class StreamSession:
             sel = await self.run_sheet(HistorySearchSheet(history, initial_query=initial_query))
             if isinstance(sel, HistorySelection):
                 self._record_undo()
-                self._buffer = sel.text
-                self._cursor = len(sel.text)
+                self._buffer = self._file_aliases.compact(sel.text)
+                self._cursor = len(self._buffer)
                 self._menu_idx = None
                 self._menu_dismissed_buf = None
                 self._force_path_menu = False
@@ -2462,10 +2510,11 @@ class StreamSession:
             res = await self.run_sheet(create_queue_sheet(self.store, self.reducer))
             if isinstance(res, QueueActionResult) and res.action == "edit":
                 self._record_undo()
+                compacted_queued = self._file_aliases.compact(res.text)
                 if self._buffer.strip():
-                    self._buffer = f"{self._buffer}\n{res.text}"
+                    self._buffer = f"{self._buffer}\n{compacted_queued}"
                 else:
-                    self._buffer = res.text
+                    self._buffer = compacted_queued
                 self._cursor = len(self._buffer)
                 self._menu_idx = None
                 self._menu_dismissed_buf = None
@@ -2567,10 +2616,11 @@ class StreamSession:
     # ------------------------------------------------------------------
 
     def _submit_current_buffer(self) -> None:
-        submitted = self._buffer
+        submitted = self._file_aliases.expand(self._buffer)
         if not submitted.strip():
             return
         self._last_composer_input_at = 0.0
+        self._file_aliases.clear()
         self._buffer = ""
         self._cursor = 0
         self._clear_draft_attachments_state(redraw=False)
@@ -2677,19 +2727,25 @@ class StreamSession:
         if not literal_context:
             with suppress(Exception):
                 from fast_agent.ui.prompt.pasted_paths import (
-                    pasted_image_tokens,
+                    pasted_image_paths,
                     unsupported_image_paste_message,
                 )
 
                 if self._enable_clipboard_image_paste:
-                    img_tokens = pasted_image_tokens(text)
-                    if img_tokens:
+                    img_paths = pasted_image_paths(text)
+                    if img_paths:
+                        img_tokens = [
+                            self._file_aliases.register_path(p, avoid_in=self._buffer)
+                            for p in img_paths
+                        ]
                         before = self._buffer[: self._cursor]
                         lead = " " if before and not before[-1].isspace() else ""
                         text = f"{lead}{' '.join(img_tokens)} "
                         paste_toast = "attached image"
                 else:
                     paste_toast = unsupported_image_paste_message(text)
+            if paste_toast is None and "^file:" in text.lower():
+                text = self._file_aliases.compact(text, avoid_in=self._buffer)
         self._record_undo()
         self._buffer = self._buffer[: self._cursor] + text + self._buffer[self._cursor :]
         self._cursor += len(text)
@@ -2770,9 +2826,15 @@ class StreamSession:
             )
             if edit is not None:
                 start, end, replacement = edit
+                new_buf = self._buffer[:start] + replacement + self._buffer[end:]
+                new_cur = start + len(replacement)
+                if "^file:" in new_buf.lower():
+                    new_buf, mapped_cur = self._file_aliases.compact_text(new_buf, cursor=new_cur)
+                    if mapped_cur is not None:
+                        new_cur = mapped_cur
                 self._record_undo()
-                self._buffer = self._buffer[:start] + replacement + self._buffer[end:]
-                self._cursor = start + len(replacement)
+                self._buffer = new_buf
+                self._cursor = new_cur
                 self._menu_idx = None
                 self._menu_dismissed_buf = None
                 self._force_path_menu = False
@@ -2882,6 +2944,19 @@ class StreamSession:
         if name == "backspace":
             self._help_open = False
             if self._cursor > 0:
+                span = self._file_aliases.atomic_delete_span(self._buffer, self._cursor, "backward")
+                if span is not None:
+                    self._record_undo()
+                    start, end = span
+                    self._buffer = self._buffer[:start] + self._buffer[end:]
+                    self._cursor = start
+                    self._menu_idx = None
+                    self._menu_dismissed_buf = None
+                    self._warmed_completions = None
+                    if not self._buffer:
+                        self._force_path_menu = False
+                    self._redraw()
+                    return True
                 self._record_undo()
                 deleted_ch = self._buffer[self._cursor - 1]
                 self._buffer = self._buffer[: self._cursor - 1] + self._buffer[self._cursor :]
@@ -2906,8 +2981,14 @@ class StreamSession:
 
         if name == "delete":
             if self._cursor < len(self._buffer):
+                span = self._file_aliases.atomic_delete_span(self._buffer, self._cursor, "forward")
                 self._record_undo()
-                self._buffer = self._buffer[: self._cursor] + self._buffer[self._cursor + 1 :]
+                if span is not None:
+                    start, end = span
+                    self._buffer = self._buffer[:start] + self._buffer[end:]
+                    self._cursor = start
+                else:
+                    self._buffer = self._buffer[: self._cursor] + self._buffer[self._cursor + 1 :]
                 self._menu_idx = None
                 self._menu_dismissed_buf = None
                 self._redraw()
@@ -3063,17 +3144,19 @@ class StreamSession:
             if not self._buffer and self.store.queued_inputs:
                 popped_text = self._pop_last_user_queued_text()
                 if popped_text is not None:
-                    self._buffer = popped_text
+                    self._buffer = self._file_aliases.compact(popped_text)
                     self._cursor = len(self._buffer)
                     self._redraw()
                     return True
             if self._history:
                 if self._history_idx is None:
                     self._history_draft = self._buffer
+                    self._aliases_before_history = self._file_aliases.clone()
                     self._history_idx = len(self._history) - 1
                 elif self._history_idx > 0:
                     self._history_idx -= 1
-                self._buffer = self._history[self._history_idx]
+                self._file_aliases.clear()
+                self._buffer = self._file_aliases.compact(self._history[self._history_idx])
                 self._cursor = len(self._buffer)
                 self._redraw()
             return True
@@ -3094,9 +3177,11 @@ class StreamSession:
             if self._history_idx is not None:
                 if self._history_idx + 1 < len(self._history):
                     self._history_idx += 1
-                    self._buffer = self._history[self._history_idx]
+                    self._file_aliases.clear()
+                    self._buffer = self._file_aliases.compact(self._history[self._history_idx])
                 else:
                     self._history_idx = None
+                    self._file_aliases.restore(self._aliases_before_history)
                     self._buffer = self._history_draft
                 self._cursor = len(self._buffer)
                 self._redraw()

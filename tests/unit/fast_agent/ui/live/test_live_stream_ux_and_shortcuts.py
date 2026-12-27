@@ -490,14 +490,16 @@ async def test_live_image_paste_end_to_end_and_mouse_focus_quietness(
     assert len(rec.frames) == frames_before_focus
 
     await sess.handle_event(KeyEvent("ctrl_v"))
-    assert f"^file:{clip_png}" in sess.buffer
+    assert sess.buffer == "[clipboard.png] "
+    assert f"^file:{clip_png}" in sess.expanded_buffer
     sess.set_buffer("")
     await sess.handle_event(PasteEvent(""))
-    assert f"^file:{clip_png}" in sess.buffer
+    assert sess.buffer == "[clipboard.png] "
+    assert f"^file:{clip_png}" in sess.expanded_buffer
 
     # Resolve live turn input -> multimodal PromptMessageExtended containing real ImageContent + clean chip!
     payload, display_label, chips, warnings = await resolve_live_turn_input(
-        f"inspect this {sess.buffer.strip()}",
+        f"inspect this {sess.expanded_buffer.strip()}",
         prompt_provider=None,
         agent_name="fast-agent",
     )
