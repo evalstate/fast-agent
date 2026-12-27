@@ -1052,7 +1052,7 @@ def _live_help_markdown(
         "- Model shortcuts: `Shift+Tab` service tier · `F5` agent mode · `F6` reasoning · `F7` verbosity · `F8` web search · `F9` web fetch\n"
     )
     newline_aliases = (
-        "- Newline shortcuts: `Shift+Enter` and `Alt+Enter` insert a newline in either mode; `Ctrl+M` does too when the terminal reports it separately from `Enter`.\n"
+        "- Newline shortcuts: `Shift+Enter` and `Alt+Enter` (`Option+Enter` on Mac) insert a newline in either mode when reported distinctly. So does a distinct `Ctrl+M`.\n"
         "  Legacy terminal input often merges `Ctrl+M` with `Enter`, so its existing mode-dependent `Enter` behavior is preserved.\n"
     )
     plugin_line = ""
@@ -1067,7 +1067,7 @@ def _live_help_markdown(
             "Live stream commands & keys:\n"
             + common_cmds
             + newline_aliases
-            + "- Keys: `Ctrl+O` full-screen view · `Shift+Enter` / `Alt+Enter` newline · `Ctrl+Z` undo · `Alt+R` reflow · `Ctrl+L` redraw · `Esc` stop/close"
+            + "- Keys: `Ctrl+O` full-screen view · `Ctrl+Z` undo · `Alt+R` reflow · `Ctrl+L` redraw · `Esc` stop/close"
             + plugin_line
         )
     return (

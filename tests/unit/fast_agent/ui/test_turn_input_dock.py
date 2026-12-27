@@ -64,6 +64,16 @@ def test_dock_renders_placeholder_when_empty() -> None:
     assert "Type to queue" in lines[1]
 
 
+@pytest.mark.parametrize(("multiline", "submit"), [(False, "Enter"), (True, "Ctrl+J")])
+def test_narrow_dock_shows_submit_and_stop(multiline: bool, submit: str) -> None:
+    snapshot = TurnInputSnapshot(
+        prompt_prefix="❯", draft_text="", cursor_position=0, queued_messages=(), multiline=multiline
+    )
+    lines, _ = _render_dock(snapshot, width=40)
+    assert f"{submit} submit" in lines[1]
+    assert "Esc stop" in lines[1]
+
+
 def test_dock_renders_queued_messages_and_overflow() -> None:
     snap = TurnInputSnapshot(
         prompt_prefix="dev ❯",
@@ -943,7 +953,7 @@ def test_ctrl_t_redraws_dock_hint_without_editing_the_draft(pipe: PipeInput) -> 
     hints: list[str] = []
 
     def redraw() -> None:
-        lines, _ = _render_dock(reader.snapshot(), width=140)
+        lines, _ = _render_dock(reader.snapshot(), width=80)
         hints.append(lines[1])
 
     unsubscribe = add_turn_input_listener(redraw)
@@ -955,8 +965,10 @@ def test_ctrl_t_redraws_dock_hint_without_editing_the_draft(pipe: PipeInput) -> 
         unsubscribe()
 
     assert len(hints) == 2
-    assert "Alt+⏎ newline" in hints[0]
-    assert "Alt+⏎ newline" in hints[1]
+    assert "Ctrl+J submit" in hints[0]
+    assert "Enter submit" in hints[1]
+    assert all("Alt+⏎ newline" in hint for hint in hints)
+    assert all("Ctrl+T multiline" in hint for hint in hints)
 
 
 def test_progress_display_paused_keep_dock_flashes_activity_cursor_above_dock(

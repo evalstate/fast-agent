@@ -4501,7 +4501,7 @@ _COMPOSER_LINE_BREAK = re.compile(r"\r\n|[\r\v\f\x1c-\x1e\x85\u2028\u2029]")
 
 
 class _ComposerTextArea(TextArea):
-    """Multi-line TextArea where Enter submits, Shift+Enter/Ctrl+J inserts newline, and <hc> paste is intercepted."""
+    """Composer with mode-dependent Enter/Ctrl+J submission and <hc> paste interception."""
 
     class HcPasteIntercepted(Message):
         def __init__(self, raw_text: str) -> None:

@@ -30,12 +30,18 @@ Press **?** at an empty prompt for shortcut hints. Press **Esc** to return.
 
 ![Live shortcuts showing the View Mode, the current send key and navigation keys](../assets/tui/composer-shortcuts.png)
 
-**Enter** sends a message and **Ctrl+J** adds a line. On surfaces that report
-them separately, **Shift+Enter** and **Alt+Enter** add a line in either mode.
-Press **Ctrl+T** to toggle multiline mode, where **Enter** adds a line and
-**Ctrl+J** sends. **Ctrl+M** also adds a line when the input surface reports it
-separately from Enter; many terminal transports merge them, so Ctrl+M keeps
-Enter's mode-dependent behavior there.
+Press **Ctrl+T** to switch how the composer handles Enter and Ctrl+J.
+
+| Mode | Send | Add a line |
+| --- | --- | --- |
+| Normal | **Enter** | **Ctrl+J** |
+| Multiline | **Ctrl+J** | **Enter** |
+
+**Shift+Enter**, **Alt+Enter** (**Option+Enter** on Mac) and **Ctrl+M** also add
+a line in either mode if your terminal sends a distinct key sequence. Many
+terminals send the same carriage return for **Ctrl+M** and **Enter**. In that
+case **Ctrl+M** acts like **Enter**, so it can send your message in normal mode.
+If you're unsure, use the keys in the table.
 
 Type `^` to attach a file or insert a reference:
 

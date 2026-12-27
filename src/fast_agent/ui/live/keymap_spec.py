@@ -422,6 +422,7 @@ def _build_reserved_live_keys() -> frozenset[str]:
         "ctrl_j",
         "ctrl_k",
         "ctrl_l",
+        "ctrl_m",
         "ctrl_o",
         "ctrl_p",
         "ctrl_r",

@@ -87,6 +87,11 @@ When upgrading any dependency listed below:
     back to Shift+F3 in fullscreen. The xterm sequence `CSI 1;2R` is identical
     to a cursor report, which fullscreen does not request. Recheck on upgrade
     if Textual changes key parsing or starts querying the fullscreen cursor.
+  - `_FullscreenXTermParser` overrides `XTermParser._sequence_to_key_events`
+    only for ESC CR/LF and xterm `CSI 27;2;13~` / `CSI 27;3;13~`. Textual 8.2.8
+    loses Alt on ESC CR/LF and parses the xterm sequences as Kitty text rather
+    than Shift/Alt+Enter. On upgrade, recheck the hook and remove it once
+    stock `XTermParser` passes `test_fullscreen_newline_transport.py`.
   - `_HangupSafeLinuxDriver` subclasses `textual.drivers.linux_driver.LinuxDriver`
     (using `XTermParser`, `ParseError`, `parser._timeout_time`, `self.fileno`,
     `self.exit_event`, `self._writer_thread`, and `self._app._post_message`) so:

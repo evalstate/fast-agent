@@ -1,12 +1,14 @@
-from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+import asyncio
+from typing import TYPE_CHECKING
 
 import pytest
+from prompt_toolkit.application import create_app_session
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.data_structures import Size
 from prompt_toolkit.document import Document
-from prompt_toolkit.keys import Keys
+from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.layout import ScrollablePane
+from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.validation import ValidationError
 from prompt_toolkit.widgets import Checkbox, RadioList
 
@@ -113,8 +115,24 @@ def test_elicitation_form_navigation_mode_is_instance_scoped() -> None:
     assert second._field_navigation_mode() is True
     assert "TEXT MODE" in str(first._toolbar_text())
     assert "FIELD MODE" in str(second._toolbar_text())
-    assert "Enter/Alt+Enter newline" in str(first._toolbar_text())
-    assert "^J/Alt+Enter newline" in str(second._toolbar_text())
+    assert "Enter newline" in str(first._toolbar_text())
+    assert "^J newline" in str(second._toolbar_text())
+
+
+def test_alt_enter_hint_follows_multiline_field_focus() -> None:
+    schema: "ElicitRequestedSchema" = {
+        "type": "object",
+        "properties": {
+            "notes": {"type": "string", "maxLength": 200},
+            "name": {"type": "string"},
+        },
+    }
+    form = ElicitationForm(schema, "Need details", "planner", "server-a")
+    assert "^J/Alt+Enter newline" in str(form._toolbar_text())
+    form._toggle_text_navigation_mode()
+    assert "Enter/Alt+Enter newline" in str(form._toolbar_text())
+    form.app.layout.focus(form.field_widgets["name"])
+    assert "Alt+Enter" not in str(form._toolbar_text())
 
 
 def test_elicitation_form_toolbar_hidden_is_instance_state() -> None:
@@ -130,7 +148,8 @@ def test_elicitation_form_toolbar_hidden_is_instance_state() -> None:
 
 
 @pytest.mark.asyncio
-async def test_alt_enter_inserts_newline_only_in_focused_multiline_form_fields() -> None:
+@pytest.mark.parametrize("alias", [b"\x1b\r", b"\x1b[13;3u", b"\x1b[27;2;13~", b"\x1b[109;5u"])
+async def test_newline_alias_only_in_focused_multiline_form_fields(alias: bytes) -> None:
     schema: "ElicitRequestedSchema" = {
         "type": "object",
         "properties": {
@@ -138,24 +157,27 @@ async def test_alt_enter_inserts_newline_only_in_focused_multiline_form_fields()
             "name": {"type": "string"},
         },
     }
-    form = ElicitationForm(schema, "Need details", "planner", "server-a")
-    kb = form._build_key_bindings()
-    binding = next(
-        binding for binding in kb.bindings if binding.keys == (Keys.Escape, Keys.ControlM)
-    )
-    notes = form.field_widgets["notes"]
-    name = form.field_widgets["name"]
-    assert isinstance(notes, Buffer)
-    assert isinstance(name, Buffer)
-    notes.text = "first\nsecond"
-    notes.cursor_position = len(notes.text)
-    name.text = "plain"
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        form = ElicitationForm(schema, "Need details", "planner", "server-a")
+        # Insert once in field mode, once in text mode (^T), then Tab to a short field.
+        pipe.send_bytes(b"first" + alias + b"second\x14" + alias + b"third\x14\tA" + alias + b"B\r")
+        assert await asyncio.wait_for(form.run_async(), timeout=2) == (
+            "accept",
+            {"notes": "first\nsecond\nthird", "name": "AB"},
+        )
 
-    binding.handler(cast("Any", SimpleNamespace(current_buffer=notes)))
-    binding.handler(cast("Any", SimpleNamespace(current_buffer=name)))
 
-    assert notes.text == "first\nsecond\n"
-    assert name.text == "plain"
+@pytest.mark.asyncio
+async def test_lone_escape_cancels_form() -> None:
+    schema: "ElicitRequestedSchema" = {
+        "type": "object",
+        "properties": {"notes": {"type": "string", "maxLength": 200}},
+    }
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        form = ElicitationForm(schema, "Need details", "planner", "server-a")
+        pipe.send_bytes(b"draft\x1b")
+        assert await asyncio.wait_for(form.run_async(), timeout=1) == ("cancel", None)
+        assert form.field_widgets["notes"].text == "draft"
 
 
 @pytest.mark.parametrize(

@@ -133,6 +133,7 @@ from fast_agent.ui.prompt.completion_adapter import (
     completion_frame,
 )
 from fast_agent.ui.prompt.herdr_completion import herdr_reference
+from fast_agent.ui.prompt.newline_keys import MODIFIED_NEWLINE_KEYS
 from fast_agent.ui.prompt_marks import emit_prompt_mark
 from fast_agent.ui.terminal_streams import ensure_blocking_tty_outputs, unwrap_tty_stream
 
@@ -394,10 +395,7 @@ _CSI_MAP: dict[str, str] = {
     "\x1b[1;5C": "ctrl_right",
     "\x1b[1;5D": "ctrl_left",
     "\x1b[127;3u": "alt_backspace",
-    "\x1b[13;2u": "shift_enter",
-    "\x1b[27;2;13~": "shift_enter",
-    "\x1b[109;5u": "ctrl_m",
-    "\x1b[27;5;109~": "ctrl_m",
+    **MODIFIED_NEWLINE_KEYS,
     "\x1b[Z": "shift_tab",
     "\x1b[1;2Z": "shift_tab",
     "\x1b[H": "home",
