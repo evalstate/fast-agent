@@ -124,6 +124,7 @@ GO_SPECIFIC_OPTIONS = {
     "--mcp-protocol",
     "--model",
     "--local",
+    "--base-url",
     "--model-url",
     "--model-api",
     "--model-auth",
@@ -231,7 +232,6 @@ LONG_OPTIONS_WITH_OPTIONAL_VALUES = frozenset(
 
 _EXTRA_LONG_OPTIONS_WITH_VALUES = frozenset(
     {
-        "--base-url",
         "--timeout",
         "--transport",
         "--host",

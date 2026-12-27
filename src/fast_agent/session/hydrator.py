@@ -1069,7 +1069,12 @@ class SessionHydrator:
         if not agent_snapshot.model_overlay_refs:
             return None
 
-        overlay_ref = agent_snapshot.model_overlay_refs[0].ref
+        ref = agent_snapshot.model_overlay_refs[0]
+        if ref.ephemeral_source:
+            # All ephemeral overlays from a connector share the same pseudo-path.
+            # Resolve by the saved alias, never the first overlay with this marker.
+            return agent_snapshot.model_spec
+        overlay_ref = ref.ref
         overlay_path = Path(overlay_ref).expanduser().resolve()
         source_path = agent.config.source_path
         start_path = source_path.parent if source_path is not None else Path.cwd()

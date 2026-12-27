@@ -636,7 +636,6 @@ def test_invalid_model_url_options(
             base_url=base_url,
             model=None,
             force_model_picker=False,
-            resume=None,
         )
 
 
@@ -654,7 +653,6 @@ def test_go_cli_model_url_option_validation_and_routing() -> None:
             base_url=None,
             model="?reasoning=high",
             force_model_picker=False,
-            resume=None,
         )
         == "https://demo.endpoints.huggingface.cloud"
     )

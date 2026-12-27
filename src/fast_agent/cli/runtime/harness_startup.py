@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from fast_agent.core.harness import AgentHarness, HarnessSession
     from fast_agent.core.harness_app import HarnessAppSession
     from fast_agent.session.session_manager import Session, SessionManager
-    from fast_agent.session.snapshot import SessionSnapshot, StoredSession
+    from fast_agent.session.snapshot import SessionAgentSnapshot, SessionSnapshot, StoredSession
     from fast_agent.session.terminal_pointers import HcParentSessionTarget
     from fast_agent.tools.environment_registry import EnvironmentSelection
 
@@ -216,38 +216,58 @@ def _resolve_harness_resume_session(
     return stored if stored is not None and stored.session_id == session_id else None
 
 
-def resume_bootstrap_model(request: AgentRunRequest) -> str | None:
-    """Return a persisted model suitable for constructing a resumed agent instance."""
+async def resume_bootstrap_model(request: AgentRunRequest) -> str | None:
+    """Resolve the saved route before constructing a resumed agent instance."""
     from fast_agent.session.session_manager import SessionManager
 
     manager = SessionManager(home_override=request.home)
     stored = _resolve_harness_resume_session(request, manager)
     if stored is None:
-        return None
+        if request.resume_endpoint:
+            raise AgentConfigError(f"No session found to reconnect: {request.resume!r}.")
+        return request.model
 
-    return snapshot_model_spec(stored.snapshot)
+    agent = _startup_agent(stored.snapshot)
+    if agent and agent.model_overlay_refs:
+        ref = agent.model_overlay_refs[0]
+        if ref.ephemeral_source:
+            from .resume_endpoint import reconnect_endpoint
+
+            # Discovery may take time. Hydrate the same session we probed.
+            request.resume = stored.session_id
+            return await reconnect_endpoint(request, agent, ref)
+    if request.resume_endpoint:
+        raise AgentConfigError(
+            "Cannot reconnect: the requested session has no --local or --model-url model."
+        )
+    return request.model or _agent_model_spec(agent)
+
+
+def _startup_agent(snapshot: SessionSnapshot) -> SessionAgentSnapshot | None:
+    continuation = snapshot.continuation
+    snapshots = continuation.agents
+    active = snapshots.get(continuation.active_agent or "")
+    for agent in (active, *snapshots.values()):
+        if agent and (strip_to_none(agent.model_spec) or strip_to_none(agent.model)):
+            return agent
+    return None
 
 
 def snapshot_model_spec(snapshot: SessionSnapshot) -> str | None:
     """Return a runnable model spec from a persisted session snapshot."""
-    continuation = snapshot.continuation
-    snapshots = continuation.agents
-    active_snapshot = snapshots.get(continuation.active_agent or "")
-    candidates = [active_snapshot, *snapshots.values()]
-    for agent_snapshot in candidates:
-        if agent_snapshot is None:
-            continue
-        model_spec = strip_to_none(agent_snapshot.model_spec)
-        if model_spec is not None:
-            return model_spec
-        model = strip_to_none(agent_snapshot.model)
-        if model is None:
-            continue
-        provider = strip_to_none(agent_snapshot.provider)
-        if provider is not None and not model.startswith(f"{provider}."):
-            return f"{provider}.{model}"
-        return model
-    return None
+    return _agent_model_spec(_startup_agent(snapshot))
+
+
+def _agent_model_spec(agent: SessionAgentSnapshot | None) -> str | None:
+    if agent is None:
+        return None
+    if model_spec := strip_to_none(agent.model_spec):
+        return model_spec
+    model = strip_to_none(agent.model)
+    provider = strip_to_none(agent.provider)
+    if model and provider and not model.startswith(f"{provider}."):
+        return f"{provider}.{model}"
+    return model
 
 
 def _disable_core_resume_for_harness_startup(fast: HarnessProvider) -> tuple[bool, object | None]:

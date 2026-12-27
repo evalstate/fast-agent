@@ -51,6 +51,8 @@ writes only JSON to stdout. See
 - `--client-metadata-url TEXT`: OAuth Client ID Metadata Document URL for URL-based servers when dynamic client registration is not available
 - `--model`, `--models <model_string>`: Select a [model string](../models/index.md#model-string-format) for this run. Use `--model` without a value to open the [model picker](../models/index.md#selecting-a-model).
 - `--model`, `--models <model1>,<model2>,...`: Run one agent per model in parallel and [compare responses side by side](#comparison-mode-multiple-models)
+- `--local`: Connect to [llama.cpp](../models/providers/llamacpp.md#everyday-usage). `fast-agent local` is shorthand for `fast-agent go --local`.
+- `--base-url <url>`: Override the model endpoint without changing the provider. On resume, use this flag for [sessions started with `--local`](../models/providers/llamacpp.md#resume-a-local-session).
 - `--model-url <url>`: [Connect to vLLM, llama.cpp or another OpenAI-compatible model server](#connecting-directly-to-a-model-endpoint-model-url) using a bare origin or `.../v1`
 - `--model-api <chat|responses>`: Choose Chat Completions (default) or the experimental Responses API for `--model-url`
 - `--model-profile <catalog-model>`: Use a catalog model's capabilities without changing the model name sent to the server
@@ -93,7 +95,7 @@ not need to inspect Fast-Agent session files or private message channels.
 - `--home <path>`: Use `<path>` as the `.fast-agent` home itself (cards load from `<path>/agent-cards/`); relative paths resolve under the selected workspace
 - `--no-home`: Run in ephemeral mode (disable implicit home card loading, session persistence/resume, and permission-store side effects)
 - `--isolated`: Embedded one-shot mode. Config, secrets, credentials and model references are still read from the home, but nothing is written there (no sessions, no log file, no telemetry), and shell/filesystem tools, subagents, skills, AgentCards, plugins and hooks are disabled regardless of config. Only MCP servers named with `--servers` or passed via `--url`/`--stdio`/`--npx`/`--uvx` are attached. Requires `--message` or `--prompt-file`; combining it with options that would re-enable any of the above (`--shell`, `--card`, `--skills-dir`, `--resume`, `--no-home`, ...) is an error
-- `--resume <id|latest>`: Resume the latest session (or a specific session id) and restore its saved model, web-search/web-fetch state, Delegate/Orchestrate/Harness capability mode, and per-agent shell availability without opening the startup picker. Saved shell access is restored only in the same local workspace; `--no-shell` disables it and `--shell` explicitly enables it. ACP-originated sessions do not inherit shell access. Older sessions without saved shell state require `--shell`. A session already active in another process is rejected; use `fast-agent session fork <id>` to branch its latest committed checkpoint.
+- `--resume [id|latest]`: Resume the latest session (or a specific session id) and restore its saved model, web-search/web-fetch state, Delegate/Orchestrate/Harness capability mode, and per-agent shell availability without opening the startup picker. Saved shell access is restored only in the same local workspace; `--no-shell` disables it and `--shell` explicitly enables it. ACP-originated sessions do not inherit shell access. Older sessions without saved shell state require `--shell`. A session already active in another process is rejected; use `fast-agent session fork <id>` to branch its latest committed checkpoint.
 - `--subagents`: Enable the built-in `subagent` tool for the selected or generated agent
 - `--subagent-model <model_string>`: Enable built-in subagents and force every one to use this model
 - `--image-gen` / `--no-image-gen`: Enable or disable the built-in `generate_image` and `edit_image` tools. See [image model selection and defaults](config_file.md#image-generation-settings).
@@ -408,8 +410,11 @@ Chat Completions is the default. `--model-api responses` is experimental.
 Discovery reads the model list without generating a response. A failed
 request is never retried on a different API.
 
-- `--model-url` cannot be combined with `--local`, `--base-url`, `--resume`
-  or a comma-separated list of models.
+For sessions started with `--model-url`, `fast-agent --resume` reconnects to
+the saved URL and checks for the exact model ID. If the endpoint moved or
+requires authentication, [supply `--model-url` again](../models/providers/custom-endpoints.md#resume-a-session).
+
+- `--model-url` cannot be combined with `--local`, `--base-url` or a comma-separated list of models.
 - `--model-api`, `--model-auth` and `--model-api-key-env` require `--model-url`.
 - `--model-auth` and `--model-api-key-env` are mutually exclusive. Prefer
   `--model-api-key-env` to keep the model token out of the process list.
