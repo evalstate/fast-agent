@@ -982,15 +982,41 @@ async def test_device_preference_without_an_endpoint_keeps_browser_login(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["approved", "access_denied", "expired_token", "cancelled"])
+@pytest.mark.parametrize(
+    ("outcome", "registration"),
+    [
+        ("approved", "dynamic"),
+        ("approved", "cimd_only"),
+        ("approved", "explicit_cimd"),
+        ("approved", "cimd_disabled"),
+        ("access_denied", "explicit_cimd"),
+        ("access_denied", "dynamic"),
+        ("expired_token", "dynamic"),
+        ("cancelled", "dynamic"),
+    ],
+)
 async def test_device_login(
-    world: OAuthWorld, monkeypatch: pytest.MonkeyPatch, outcome: str
+    world: OAuthWorld, monkeypatch: pytest.MonkeyPatch, outcome: str, registration: str
 ) -> None:
     from fast_agent.mcp import oauth_device
 
     origin = "https://resource.example"
     world.publish(issuer=origin)
-    world.add_server(issuer=origin, device_authorization_endpoint=origin + "/device")
+    monkeypatch.delenv("FAST_AGENT_OAUTH_CLIENT_METADATA_URL", raising=False)
+    document = None
+    expected_id = "dynamic"
+    if registration == "cimd_only":
+        expected_id = "https://fast-agent.ai/oauth/client-v3.json"
+    elif registration == "explicit_cimd":
+        document = expected_id = "https://client.example/oauth/native.json"
+    elif registration == "cimd_disabled":
+        monkeypatch.setenv("FAST_AGENT_OAUTH_CLIENT_METADATA_URL", "")
+    world.add_server(
+        issuer=origin,
+        device_authorization_endpoint=origin + "/device",
+        client_id_metadata_document_supported=registration != "dynamic",
+        registration_endpoint=None if registration == "cimd_only" else origin + "/register",
+    )
     world.challenge = 'Bearer scope="gist"'
     monkeypatch.delenv("FAST_AGENT_MCP_DEVICE_CODE", raising=False)
     responses = iter(["authorization_pending", "slow_down", outcome])
@@ -1043,7 +1069,7 @@ async def test_device_login(
         finally:
             dismissed.set()
 
-    provider = _provider(world, event_handler=on_event)
+    provider = _provider(world, event_handler=on_event, client_metadata_url=document)
     with use_live_oauth_callback_prompt(prompt):
         if outcome == "approved":
             assert (await _call(world, provider)).is_success
@@ -1065,15 +1091,17 @@ async def test_device_login(
         "wait_start",
         "wait_end",
     ]
+    assert bool(world.requested("/register")) == (expected_id == "dynamic")
     assert world.requested("/device") == [
-        {"client_id": "dynamic", "resource": SERVER, "scope": "gist"}
+        {"client_id": expected_id, "resource": SERVER, "scope": "gist"}
     ]
     if outcome == "cancelled":
         assert not world.requested("/token")
     else:
         assert sleeps == [2, 2, 7]
         assert all(
-            form["device_code"] == "private-device-token" for form in world.requested("/token")
+            form["device_code"] == "private-device-token" and form["client_id"] == expected_id
+            for form in world.requested("/token")
         )
 
 
@@ -1185,3 +1213,46 @@ async def test_device_setup_denial_does_not_start_browser_login(
         await _call(world, _provider(world, event_handler=on_event))
     assert len(world.requested("/register")) == 1
     assert not world.requested("/token")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offers_registration", [False, True])
+async def test_cimd_device_rejection_falls_back_to_pkce_with_the_same_document(
+    world: OAuthWorld, monkeypatch: pytest.MonkeyPatch, offers_registration: bool
+) -> None:
+    origin = "https://resource.example"
+    document = "https://client.example/authorization-code-only.json"
+    world.publish(issuer=origin)
+    world.add_server(
+        issuer=origin,
+        client_id_metadata_document_supported=True,
+        device_authorization_endpoint=origin + "/device",
+        registration_endpoint=origin + "/register" if offers_registration else None,
+    )
+    handle = world.handle
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/device":
+            world.requests.append(request)
+            return httpx.Response(400, json={"error": "unauthorized_client"})
+        return handle(request)
+
+    async def approve(req: OAuthCallbackPromptRequest) -> str:
+        assert req.device_user_code is None
+        params = dict(parse_qsl(urlsplit(req.authorization_url or "").query))
+        assert params["client_id"] == document
+        assert params["code_challenge_method"] == "S256"
+        return f"{req.redirect_uri}?code=code&state={params['state']}"
+
+    async def on_event(event: OAuthEvent) -> None:
+        if event.event_type == "authorization_url":
+            world.authorizations.append({"url": event.url or ""})
+
+    monkeypatch.setattr(world, "handle", respond)
+    with use_live_oauth_callback_prompt(approve):
+        provider = _provider(world, client_metadata_url=document, event_handler=on_event)
+        assert (await _call(world, provider)).is_success
+    assert len(world.authorizations) == 1
+    assert [r["client_id"] for r in world.requested("/device")] == [document]
+    assert [r["client_id"] for r in world.requested("/token")] == [document]
+    assert not world.requested("/register")

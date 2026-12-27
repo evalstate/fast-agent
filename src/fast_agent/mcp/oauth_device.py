@@ -56,7 +56,6 @@ def supports_device_grant(server_url: str, discovery: Discovery) -> bool:
         for url in (
             server.issuer,
             server.token_endpoint,
-            server.registration_endpoint,
             metadata.get("device_authorization_endpoint"),
         ):
             _endpoint(origin, url)
@@ -177,11 +176,12 @@ async def start_device_grant(
     server_url: str,
     discovery: Discovery,
     scopes: tuple[str, ...],
+    client: RegisteredClient | None,
 ) -> DeviceGrant:
     # Device support is optional. Fall back to PKCE only during negotiation,
     # never on explicit denial or after a code has been presented.
     try:
-        return await _negotiate_device_grant(http, server_url, discovery, scopes)
+        return await _negotiate_device_grant(http, server_url, discovery, scopes, client)
     except AuthorizationFailedError:
         raise
     except (OAuthError, httpx.HTTPError, httpx.InvalidURL, ValueError):
@@ -193,30 +193,15 @@ async def _negotiate_device_grant(
     server_url: str,
     discovery: Discovery,
     scopes: tuple[str, ...],
+    client: RegisteredClient | None,
 ) -> DeviceGrant:
     server = discovery.authorization_server
     origin = httpx.URL(server_url)
     _endpoint(origin, server.issuer)
     _endpoint(origin, server.token_endpoint)
     device = _endpoint(origin, server.model_dump().get("device_authorization_endpoint"))
-    registration = _endpoint(origin, server.registration_endpoint)
-    info = await _post(
-        http,
-        registration,
-        registration={
-            "client_name": "fast-agent",
-            "token_endpoint_auth_method": "none",
-            "grant_types": [_DEVICE_GRANT],
-        },
-    )
-    if "error" in info or info.get("token_endpoint_auth_method", "none") != "none":
-        raise OAuthError("Device authorization requires public client registration")
-    client = RegisteredClient(
-        issuer=server.issuer,
-        client_id=_string(info, "client_id"),
-        token_endpoint_auth_method="none",
-        kind="dynamic",
-    )
+    if client is None:
+        client = await _register_device_client(http, origin, discovery)
     form = {"client_id": client.client_id, "resource": discovery.resource}
     if scopes:
         form["scope"] = " ".join(scopes)
@@ -235,4 +220,28 @@ async def _negotiate_device_grant(
         _string(data, "device_code"),
         _seconds(data.get("expires_in")),
         _seconds(data.get("interval", 5)),
+    )
+
+
+async def _register_device_client(
+    http: httpx.AsyncClient, origin: httpx.URL, discovery: Discovery
+) -> RegisteredClient:
+    server = discovery.authorization_server
+    registration = _endpoint(origin, server.registration_endpoint)
+    info = await _post(
+        http,
+        registration,
+        registration={
+            "client_name": "fast-agent",
+            "token_endpoint_auth_method": "none",
+            "grant_types": [_DEVICE_GRANT],
+        },
+    )
+    if "error" in info or info.get("token_endpoint_auth_method", "none") != "none":
+        raise OAuthError("Device authorization requires public client registration")
+    return RegisteredClient(
+        issuer=server.issuer,
+        client_id=_string(info, "client_id"),
+        token_endpoint_auth_method="none",
+        kind="dynamic",
     )
