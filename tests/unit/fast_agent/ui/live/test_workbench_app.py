@@ -3546,7 +3546,7 @@ async def test_composer_prompt_dimmed_and_nav_hint_shown_when_tabbed_outside_pro
         assert "blue" not in str(nav_prompt.style)
         assert "navigate" in inp.placeholder and "c copy" in inp.placeholder
         assert back in inp.placeholder
-        assert inp.placeholder.isascii() == (term == "dumb")
+        assert str(inp.placeholder).isascii() == (term == "dumb")
         await pilot.press("up")
         assert "toggle" in inp.placeholder and "c copy" not in inp.placeholder
         assert back in inp.placeholder
