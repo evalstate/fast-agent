@@ -141,6 +141,35 @@ async def test_paste_uses_surrounding_context(
     assert session.cursor == len(before + token)
 
 
+@pytest.mark.parametrize("prefix", ["read ", "# Review\nread ", "#helper "])
+async def test_paste_does_not_absorb_punctuation(tmp_path: Path, token: str, prefix: str) -> None:
+    session = _session(tmp_path)
+    session.set_buffer(prefix + ".", caret=len(prefix))
+    await session.handle_event(PasteEvent(token))
+    assert session.buffer == prefix + "[same.txt] ."
+    assert session.expanded_buffer == prefix + token + " ."
+    await _keys(session, "ctrl_z")
+    assert session.buffer == prefix + "."
+
+
+@pytest.mark.parametrize("prefix", ["/cmd ", "!echo "])
+async def test_command_paste_is_verbatim(tmp_path: Path, token: str, prefix: str) -> None:
+    session = _session(tmp_path)
+    session.set_buffer(prefix + ".", caret=len(prefix))
+    await session.handle_event(PasteEvent(token))
+    assert session.expanded_buffer == session.buffer == prefix + token + "."
+
+
+async def test_paste_immediately_after_a_tile_preserves_both(tmp_path: Path, token: str) -> None:
+    other = build_local_attachment_token(tmp_path / "other" / "same.txt")
+    session = _session(tmp_path)
+    session.set_buffer(token)
+    await session.handle_event(PasteEvent(other))
+    assert session.expanded_buffer == f"{token} {other}"
+    await _keys(session, "ctrl_z")
+    assert session.expanded_buffer == token
+
+
 @pytest.mark.parametrize("key", ["ctrl_d", "ctrl_w", "alt_backspace", "alt_d", "ctrl_u", "ctrl_k"])
 async def test_delete_shortcuts_remove_whole_tile(tmp_path: Path, token: str, key: str) -> None:
     session = _session(tmp_path)

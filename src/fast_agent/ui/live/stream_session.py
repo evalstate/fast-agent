@@ -1887,7 +1887,9 @@ class StreamSession:
         self._restore_draft(self._redo_stack.pop())
         return True
 
-    def _replace(self, start: int, end: int, text: str, *, compact: bool = False) -> None:
+    def _replace(
+        self, start: int, end: int, text: str, *, compact: bool | Literal["paste"] = False
+    ) -> None:
         self._record_undo()
         self._commit_draft(
             *self._file_aliases.replace(self._buffer, start, end, text, compact=compact)
@@ -2626,7 +2628,10 @@ class StreamSession:
 
     async def _handle_paste_event(self, event: PasteEvent) -> None:
         text = event.text.replace("\r\n", "\n").replace("\r", "\n")
-        literal_context = self._buffer.lstrip().startswith(("/", "!", "#"))
+        draft = self._buffer.lstrip()
+        command = draft.startswith(("/", "!"))
+        # A heading can contain explicit file tokens, but don't infer images in it.
+        literal_context = command or draft.startswith("#")
         if not text:
             if self._enable_clipboard_image_paste and not literal_context:
                 await self._handle_clipboard_image_paste(quiet_if_empty=True)
@@ -2650,7 +2655,7 @@ class StreamSession:
                         paste_toast = "attached image"
                 else:
                     paste_toast = unsupported_image_paste_message(text)
-        self._replace(self._cursor, self._cursor, text, compact=not literal_context)
+        self._replace(self._cursor, self._cursor, text, compact=False if command else "paste")
         # Suppress completion menu pop-open on paste bursts!
         self._menu_dismissed_buf = self._buffer
         self._flash_toast(paste_toast)

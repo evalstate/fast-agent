@@ -179,11 +179,29 @@ class DraftFileAliases:
         return display, mapped
 
     def replace(
-        self, text: str, start: int, end: int, replacement: str, *, compact: bool = False
+        self,
+        text: str,
+        start: int,
+        end: int,
+        replacement: str,
+        *,
+        compact: bool | Literal["paste"] = False,
     ) -> tuple[str, int]:
-        """Edit [start, end) in display coordinates, retaining only untouched tiles."""
+        """Edit [start, end) in display coordinates, retaining only untouched tiles.
+
+        With compact="paste", separate pasted tiles from adjacent tiles and suffix text.
+        """
         if start == end and not replacement:
             return text, start
+        # A bound tile, unlike literal prose such as "see:", ends a token.
+        if compact == "paste" and self:
+            first = _FILE_MENTION_TOKEN_RE.match(replacement)
+            if (
+                first
+                and _is_absolute_file_ref(first.group("val"))
+                and any(right == start for _, right, _, _ in self.iter_matches(text))
+            ):
+                replacement = " " + replacement
         display = text[:start] + replacement + text[end:]
         before = []
         after = []
@@ -198,7 +216,7 @@ class DraftFileAliases:
         if compact:
             labels = {token: alias for _, alias, token in before + after}
             display, _, inserted = self._compact_range(
-                display, start, start + len(replacement), labels
+                display, start, start + len(replacement), labels, paste=compact == "paste"
             )
         delta = len(display) - len(text)
         shifted = ((pos + delta, alias, token) for pos, alias, token in after)
@@ -264,16 +282,22 @@ class DraftFileAliases:
         *,
         cursor: int | None = None,
     ) -> tuple[str, int | None]:
-        matches = self.iter_matches(text, skip_code_spans=True)
-        if not matches:
-            return text, cursor
+        return self.expand_range(text, 0, len(text), cursor=cursor)
+
+    def expand_range(
+        self, text: str, left: int, right: int, *, cursor: int | None = None
+    ) -> tuple[str, int | None]:
+        """Expand only whole tiles in a display range, mapping a range-relative cursor."""
         replacements: list[tuple[int, int, str]] = []
-        for start, end, _alias, canonical in matches:
+        for start, end, _alias, canonical in self.iter_matches(text):
+            if start < left or end > right:
+                continue
             # Ensure a whitespace separator before trailing punctuation so
             # parse_mentions() does not absorb punctuation into the path.
-            needs_sep = end < len(text) and not text[end].isspace()
-            replacements.append((start, end, f"{canonical} " if needs_sep else canonical))
-        return _apply_span_replacements(text, replacements, cursor=cursor)
+            if end < right and not text[end].isspace():
+                canonical += " "
+            replacements.append((start - left, end - left, canonical))
+        return _apply_span_replacements(text[left:right], replacements, cursor=cursor)
 
     def expand(self, text: str) -> str:
         expanded, _ = self.expand_text(text)
@@ -287,6 +311,7 @@ class DraftFileAliases:
         labels: dict[str, str],
         *,
         cursor: int | None = None,
+        paste: bool = False,
     ) -> tuple[str, int | None, DraftAliasSnapshot]:
         """Only compact complete mentions within the range, with full draft context."""
         if "^file:" not in text[start:end].lower():
@@ -299,9 +324,11 @@ class DraftFileAliases:
         replacements: list[tuple[int, int, str]] = []
         tiles = []
         delta = 0
-        # Do not truncate the regex at end: adjacent suffix text may extend the path.
-        for m in _FILE_MENTION_TOKEN_RE.finditer(text, start):
-            if m.end() > end:
+        # Only a clipboard boundary can terminate a path before adjacent text.
+        # For ordinary edits the suffix may still be part of the path.
+        for m in _FILE_MENTION_TOKEN_RE.finditer(text, start, end):
+            touches_suffix = m.end() == end and end < len(text) and not text[end].isspace()
+            if touches_suffix and not paste:
                 break
             if code_spans and in_code_span(m.start(), code_spans):
                 continue
@@ -310,9 +337,10 @@ class DraftFileAliases:
                 continue
             token = f"^file:{raw}"
             alias = self._label(token, labels, text)
-            replacements.append((m.start(), m.end(), alias))
+            replacement = alias + " " if touches_suffix else alias
+            replacements.append((m.start(), m.end(), replacement))
             tiles.append((m.start() + delta, alias, token))
-            delta += len(alias) - len(token)
+            delta += len(replacement) - len(token)
         display, mapped = _apply_span_replacements(text, replacements, cursor=cursor)
         return display, mapped, tuple(tiles)
 

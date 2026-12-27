@@ -4495,6 +4495,11 @@ class _ComposerEdit(Edit):
         return super().undo(text_area)
 
 
+# Textual splits with str.splitlines() but only preserves a trailing CR/LF.
+# Normalize the other breaks before computing tile and caret offsets.
+_COMPOSER_LINE_BREAK = re.compile(r"\r\n|[\r\v\f\x1c-\x1e\x85\u2028\u2029]")
+
+
 class _ComposerTextArea(TextArea):
     """Multi-line TextArea where Enter submits, Shift+Enter/Ctrl+J inserts newline, and <hc> paste is intercepted."""
 
@@ -4550,11 +4555,9 @@ class _ComposerTextArea(TextArea):
         aliases = comp._file_aliases
         before = aliases.clone()
         if snapshot is None:
-            # Textual normalizes pasted line endings. Bind to the same character offsets.
-            if "\r" in text:
-                if cursor is not None:
-                    cursor -= text[:cursor].count("\r\n")
-                text = text.replace("\r\n", "\n").replace("\r", "\n")
+            if cursor is not None:
+                cursor -= text.count("\r\n", 0, cursor)
+            text = _COMPOSER_LINE_BREAK.sub("\n", text)
             text, cursor = aliases.load(text, cursor=cursor)
         else:
             aliases.restore(snapshot)
@@ -4568,8 +4571,9 @@ class _ComposerTextArea(TextArea):
         target = len(text) if cursor is None else max(0, min(cursor, len(text)))
         self.move_cursor(self.draft_document.get_location_from_index(target))
 
-    def edit(self, edit: Edit, *, compact: bool = False) -> EditResult:
+    def edit(self, edit: Edit, *, compact: bool | Literal["paste"] = False) -> EditResult:
         """Track exact edits, including keyboard, selection, cut and paste operations."""
+        edit.text = _COMPOSER_LINE_BREAK.sub("\n", edit.text)
         comp = self._composer_parent()
         if comp is None or not (comp._file_aliases or compact):
             return super().edit(edit)
@@ -4583,8 +4587,7 @@ class _ComposerTextArea(TextArea):
             start, end = atomic
 
         before = aliases.clone()
-        replacement = edit.text.replace("\r\n", "\n").replace("\r", "\n")
-        display, caret = aliases.replace(text, start, end, replacement, compact=compact)
+        display, caret = aliases.replace(text, start, end, edit.text, compact=compact)
         tracked = _ComposerEdit(
             display[start:caret],
             doc.get_location_from_index(start),
@@ -4600,6 +4603,52 @@ class _ComposerTextArea(TextArea):
         if atomic:
             self.history.checkpoint()
         return result
+
+    def _clipboard_selection(self, *, cut: bool) -> str | None:
+        comp = self._composer_parent()
+        if comp is None or not comp._file_aliases:
+            return None
+        aliases = comp._file_aliases
+        text = self.text
+        doc = self.draft_document
+        if self.selection.is_empty:
+            if not cut:
+                return None
+            # Textual cuts the cursor line, including its terminator when present.
+            row, _ = self.cursor_location
+            start = doc.get_index_from_location((row, 0))
+            end = doc.get_index_from_location(min((row + 1, 0), doc.end))
+        else:
+            start, end = sorted(map(doc.get_index_from_location, self.selection))
+            if cut:
+                # Match the atomic deletion performed by edit(), even for a partial tile.
+                start, end = aliases.atomic_edit_range(text, start, end) or (start, end)
+        selected, _ = aliases.expand_range(text, start, end)
+        return selected
+
+    def action_copy(self) -> None:
+        selected = self._clipboard_selection(cut=False)
+        if selected is None:
+            super().action_copy()
+        else:
+            self.app.copy_to_clipboard(selected)
+
+    def action_cut(self) -> None:
+        if self.read_only:
+            return
+        selected = self._clipboard_selection(cut=True)
+        if selected is None:
+            super().action_cut()
+            return
+        if self.selection.is_empty:
+            self.action_delete_line()
+        else:
+            self.delete(*self.selection, maintain_selection_offset=False)
+        self.app.copy_to_clipboard(selected)
+
+    def action_paste(self) -> None:
+        if not self.read_only and not self.handle_pasted_text(self.app.clipboard):
+            super().action_paste()
 
     def replace_draft(self, start: int, end: int, text: str, *, compact: bool = True) -> None:
         location = self.draft_document.get_location_from_index
@@ -4725,10 +4774,6 @@ class _ComposerTextArea(TextArea):
             event.prevent_default()
             event.stop()
             self.run_worker(self._paste_clipboard_image_async(), exclusive=False)
-            return
-        if event.key == "ctrl+v" and self.handle_pasted_text(self.app.clipboard):
-            event.prevent_default()
-            event.stop()
             return
         if event.key == "f10":
             event.prevent_default()
@@ -4889,16 +4934,20 @@ class _ComposerTextArea(TextArea):
 
         Returns True if the paste was fully handled and inserted.
         """
+        draft = self.text.lstrip()
+        if draft.startswith(("/", "!")):
+            return False
         comp = self._composer_parent()
-        literal_context = self.text.lstrip().startswith(("/", "!", "#"))
+        # Hash-led prompts accept explicit file tokens, but keep bare paths literal.
+        allow_image_paste = not draft.startswith("#")
         if not text:
-            if not literal_context and (comp is None or comp.image_paste_enabled):
+            if allow_image_paste and (comp is None or comp.image_paste_enabled):
                 self.run_worker(
                     self._paste_clipboard_image_async(quiet_if_empty=True), exclusive=False
                 )
                 return True
             return False
-        if not literal_context:
+        if allow_image_paste:
             with suppress(Exception):
                 from fast_agent.ui.prompt.attachment_tokens import build_local_attachment_token
                 from fast_agent.ui.prompt.pasted_paths import (
@@ -4920,10 +4969,10 @@ class _ComposerTextArea(TextArea):
                     msg = unsupported_image_paste_message(text)
                     if msg:
                         toast_fn(msg)
-            if comp is not None and "^file:" in text.lower():
-                comp.mark_paste_in_progress()
-                self.edit(Edit(text, *self.selection, False), compact=True)
-                return True
+        if comp is not None and "^file:" in text.lower():
+            comp.mark_paste_in_progress()
+            self.edit(Edit(text, *self.selection, False), compact="paste")
+            return True
         return False
 
     def _on_paste(self, event: events.Paste) -> None:  # ty: ignore[incompatible-method-override]
