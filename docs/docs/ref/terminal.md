@@ -701,9 +701,14 @@ prompt cache warm while idle or check recent keep-warm requests.
 
 While a turn is running, fast-agent holds terminal input instead of echoing it into
 the output. Submitted text is queued in arrival order, using the active prompt mode:
-Enter submits in normal mode; in multiline mode (Ctrl+T), Enter inserts a newline
-and Ctrl+J submits. Plain messages are consumed at the next tool-loop
-continuation, after the complete tool batch and before the next model call.
+Enter submits and Ctrl+J inserts a newline in normal mode. In multiline mode
+(Ctrl+T), Ctrl+J submits and Enter inserts a newline. Shift+Enter, Alt+Enter
+(Option+Enter on Mac) and Ctrl+M insert a newline in either mode when the
+terminal reports them distinctly. A plain carriage return always acts like
+Enter, even if you pressed Ctrl+M.
+
+Plain messages are consumed at the next tool-loop continuation, after the
+complete tool batch and before the next model call.
 This lets the agent read a worker report after `hc wait` returns, without first
 finishing its answer. Consumed messages remain part of the current conversation
 turn and are not replayed into the next prompt.

@@ -4501,7 +4501,7 @@ _COMPOSER_LINE_BREAK = re.compile(r"\r\n|[\r\v\f\x1c-\x1e\x85\u2028\u2029]")
 
 
 class _ComposerTextArea(TextArea):
-    """Multi-line TextArea where Enter submits, Shift+Enter/Ctrl+J inserts newline, and <hc> paste is intercepted."""
+    """Composer with mode-dependent Enter/Ctrl+J submission and <hc> paste interception."""
 
     class HcPasteIntercepted(Message):
         def __init__(self, raw_text: str) -> None:
@@ -4688,25 +4688,18 @@ class _ComposerTextArea(TextArea):
     async def _on_key(self, event: events.Key) -> None:
         multiline = bool(getattr(self.app, "multiline_mode", False))
         comp = self._composer_parent()
-        if event.key == "enter":
+        if event.key in ("enter", "ctrl+j", "shift+enter", "alt+enter", "ctrl+m"):
             event.prevent_default()
             event.stop()
-            checker = getattr(self.app, "consume_suppressed_hc_enter", None)
-            if callable(checker) and checker():
-                return
-            if comp is not None and comp.has_selected_completion():
-                comp.accept_completion()
-                return
-            if multiline:
-                self.replace("\n", *self.selection, maintain_selection_offset=False)
-                return
-            if comp is not None:
-                comp.submit()
-            return
-        if event.key in ("shift+enter", "ctrl+j", "alt+enter"):
-            event.prevent_default()
-            event.stop()
-            if multiline:
+            if event.key == "enter":
+                checker = getattr(self.app, "consume_suppressed_hc_enter", None)
+                if callable(checker) and checker():
+                    return
+                if comp is not None and comp.has_selected_completion():
+                    comp.accept_completion()
+                    return
+            submit_key = "ctrl+j" if multiline else "enter"
+            if event.key == submit_key:
                 if comp is not None:
                     comp.submit()
             else:
@@ -5273,14 +5266,16 @@ class LiveComposer(Widget):
     def _render_placeholder(self) -> str:
         if self._navigating_transcript:
             is_ascii = resolve_glyph_set().prompt == ">"
-            action = (
-                "c copy" if isinstance(self.app.focused, AssistantProseWidget) else "Enter toggle"
-            )
+            focused = self.app.focused
+            if isinstance(focused, AssistantProseWidget):
+                action = "c copy"
+            elif isinstance(focused, ExpandableCard):
+                action = "Enter toggle" if is_ascii else "←→ toggle"
+            else:
+                action = "Enter load earlier"
             if is_ascii:
-                back = "Esc to queue" if self._busy else "Esc prompt"
-                return f"up/dn/Tab step . {action} . {back}"
-            back = "Esc to queue" if self._busy else "Esc back to prompt"
-            return f"↑↓/Tab step · {action} · {back}"
+                return f"up/dn navigate . {action} . Shift+Down prompt"
+            return f"↑↓ navigate · {action} · ⇧↓ prompt"
         return "type to queue…" if self._busy else ""
 
     @property

@@ -363,7 +363,7 @@ def test_suspended_reader_does_not_consume_form_input(pipe: PipeInput) -> None:
     ("typed", "expected_inputs"),
     [
         ("/help\r\rlater\r", ["/help", "", "later"]),
-        ("\x14!echo first\x1b\r\n!!echo second\n", ["!echo first", "", "!!echo second"]),
+        ("\x14!echo first\n\n!!echo second\n", ["!echo first", "", "!!echo second"]),
     ],
 )
 async def test_replayed_count_survives_handoff_until_prompt_accepts(
