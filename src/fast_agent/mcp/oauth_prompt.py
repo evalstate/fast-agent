@@ -1,4 +1,4 @@
-"""Context-local and process-level hook for live OAuth paste-callback prompts.
+"""Context-local and process-level hook for live OAuth prompts.
 
 Mirrors ``human_input.elicitation_handler.use_live_elicitation_prompt`` with an
 additional process-level fallback stack for startup MCP connection tasks spawned
@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class OAuthCallbackPromptRequest:
-    """Metadata passed to a live UI handler when paste-URL fallback is needed."""
+    """Metadata for browser callback or device authorization in the live UI."""
 
     server_name: str
     authorization_url: str | None
@@ -30,6 +30,10 @@ class OAuthCallbackPromptRequest:
     """The local callback server is still listening; pasting is optional."""
     on_shown: Callable[[], None] | None = None
     """Handlers call this once the link is visible; the login deadline starts then."""
+    device_user_code: str | None = None
+    """Display-only device flow. The caller polls and dismisses the prompt on completion."""
+    device_verification_uri: str | None = None
+    """Short URL for manual entry; authorization_url may already include the code."""
 
 
 LiveOAuthCallbackPromptFn = Callable[
@@ -62,7 +66,7 @@ def _dedupe_owners(owners: Iterable[object]) -> tuple[object, ...]:
 def resolve_live_oauth_callback_prompt(
     owner: object | None = None,
 ) -> LiveOAuthCallbackPromptFn | None:
-    """Resolve the active live OAuth paste-callback prompt handler.
+    """Resolve the active live OAuth prompt handler.
 
     Resolution order:
     1. Current task ``ContextVar``
@@ -91,7 +95,7 @@ def use_live_oauth_callback_prompt(
     owners: Iterable[object] = (),
     push_process_global: bool = False,
 ) -> Generator[None]:
-    """Route OAuth paste-callback prompts to the owning live UI session."""
+    """Route OAuth prompts to the owning live UI session."""
     cell: _LiveOAuthPromptCell = [fn]
     token = _live_oauth_prompt_var.set(cell)
     # Keep owner references alive for the duration of the context so object ids cannot be reused.

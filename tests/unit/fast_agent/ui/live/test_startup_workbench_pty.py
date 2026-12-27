@@ -267,7 +267,8 @@ main()
         env.wait_for("waiting for browser")
         env.assert_one_screen()
         os.write(env.master, b"http://localhost:3030/callback?code=c&state=s")
-        env.wait_for("code=c&state=s")
+        env.wait_for("callback•••")
+        assert "code=c" not in env.text() and "state=s" not in env.text()
         os.write(env.master, b"\r")
         assert env.wait_exit() == 0
 
