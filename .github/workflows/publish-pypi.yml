@@ -13,6 +13,9 @@ on:
         type: boolean
         default: false
 
+permissions:
+  contents: read
+
 jobs:
   verify-checks:
     name: Verify Main Checks for commit
@@ -79,8 +82,8 @@ jobs:
     with:
       complement-main: true
 
-  publish:
-    name: Build and publish package to PyPI
+  build:
+    name: Build distributions
     runs-on: ubuntu-latest
     needs: [verify-checks, checks, compatibility]
     if: >-
@@ -91,10 +94,6 @@ jobs:
         (needs.verify-checks.outputs.already_verified == 'true' && needs.checks.result == 'skipped') ||
         needs.checks.result == 'success'
       )
-
-    # This ties the job to a protected environment.
-    environment:
-      name: production # Ensure this environment is configured in your repo settings with required reviewers
 
     steps:
       - name: Check out code
@@ -135,9 +134,31 @@ jobs:
         with:
           name: release-dists
           path: dist/
+          if-no-files-found: error
 
-      - name: Publish packages to PyPI
-        env:
-          UV_PUBLISH_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
-        run: |
-          uv publish dist/*
+  publish:
+    name: Publish packages to PyPI
+    needs: build
+    # The fallback checks job can be skipped when Main Checks already passed.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      id-token: write
+
+    # Only this job can request PyPI credentials. Don't check out or run project code here.
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dists
+          path: dist/
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.5"
+          enable-cache: false
+
+      - name: Publish via PyPI Trusted Publishing
+        run: uv publish --trusted-publishing always dist/*
