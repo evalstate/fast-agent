@@ -1223,6 +1223,7 @@ class ModelDatabase:
     NEMOCHONK_NANO = ModelParameters(
         context_window=1_048_576,
         max_output_tokens=262_144,
+        ptc_enabled=True,
         tokenizes=OPENAI_VISION,
         json_mode="schema",
         reasoning="reasoning_content",

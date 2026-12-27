@@ -397,10 +397,14 @@ async def test_vllm_nemochonk_effort_preserves_served_name_and_limits(
     assert resolved.max_output_tokens == 65_536
     assert resolved.model_params is not None
     assert "image/png" in resolved.model_params.tokenizes
+    assert resolved.resolve_ptc_enabled() is True
+    assert ModelFactory.resolve_model_spec(prefix + "ptc=off").resolve_ptc_enabled() is False
 
-    agent = LlmAgent(AgentConfig("nano"), context=Context(config=Settings()))
+    context = Context(config=Settings())
+    agent = LlmAgent(AgentConfig("nano"), context=context)
     for effort in (None, "high"):
-        llm = ModelFactory.create_factory(prefix + f"reasoning={effort}" if effort else spec)(agent)
+        factory = ModelFactory.create_factory(prefix + f"reasoning={effort}" if effort else spec)
+        llm = factory(agent, context=context)
         assert isinstance(llm, GenericLLM)
         request = llm._prepare_api_request([], None, llm.default_request_params)
         assert request["model"] == wire_id

@@ -393,6 +393,9 @@ Mamba caching; omit the [removed `--mamba-cache-mode` flag](https://github.com/v
 
 ## NemoChonk Nano on a dedicated endpoint
 
+NemoChonk Nano defaults to programmatic tool calling (PTC) on supported local POSIX
+systems. Use `--no-ptc` or `?ptc=off` to use direct tool calls instead.
+
 If vLLM lists a local path or alias, supply the catalog profile separately:
 
 ```bash
