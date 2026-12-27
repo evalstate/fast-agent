@@ -9,6 +9,7 @@ from importlib.metadata import version as get_version
 from typing import TYPE_CHECKING
 
 from fast_agent.acp.permission_store import (
+    read_permissions_text,
     reset_permissions,
     resolve_permissions_path,
 )
@@ -124,7 +125,11 @@ def handle_status_auth(handler: "SlashCommandHandler") -> str:
     auths_path = _session_permissions_path(handler)
     resolved_path = auths_path.resolve()
 
-    if not auths_path.exists():
+    if (
+        not auths_path.is_symlink()
+        and not auths_path.parent.is_symlink()
+        and not auths_path.exists()
+    ):
         summary = build_permissions_summary(
             heading=heading,
             message="No permissions set",
@@ -133,7 +138,7 @@ def handle_status_auth(handler: "SlashCommandHandler") -> str:
         return render_permissions_markdown(summary)
 
     try:
-        content = auths_path.read_text(encoding="utf-8")
+        content = read_permissions_text(auths_path)
         message = strip_to_none(content) or "No permissions set"
         summary = build_permissions_summary(
             heading=heading,
