@@ -797,7 +797,10 @@ async def test_live_connect_keeps_oauth_prompt_for_attach_and_step_up(command: s
     assert result.handled
     assert provider.last_options is not None
     assert provider.last_options.allow_oauth_paste_fallback
-    assert not any("auth.example.com" in msg.plain_text() for msg in io.emitted_messages)
+    assert provider.last_options.oauth_event_handler is None
+    assert not any(
+        "Open this link to authorize:" in msg.plain_text() for msg in io.emitted_messages
+    )
 
 
 @pytest.mark.asyncio
