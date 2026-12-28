@@ -89,7 +89,18 @@ print({i: len(rows) for i, rows in zip(ids, orders)})
 ordinary Python generators, but unpacking a generator of tool calls into
 `gather` can fail. To keep results even when one call fails, wrap each call
 in `settle(...)` and check for exceptions before using the results.
-A failed script does not undo calls that already ran.
+Save mixed results with `await store("rows", rows)` before formatting
+them. After `rows = await load("rows")`, check `isinstance(row, RuntimeError)`
+to identify failed tool calls. The store preserves the error type and
+message, not a traceback. Convert other exception types to plain data
+before storing. For display, `json.dumps(rows, default=str)` converts
+unsupported values to strings, but doesn't convert dictionary keys.
+
+When resuming on a version older than 0.11.8, stored `RuntimeError` values
+appear as `{"$runtime_error": "..."}` dictionaries instead of exceptions.
+
+A failed script does not undo calls that already ran. If formatting fails,
+load the saved results rather than repeating the calls.
 
 ## When to use Code Mode
 

@@ -14,10 +14,9 @@ from collections.abc import Mapping
 from typing import Any
 
 STORE_FUNCTION_NAMES = frozenset({"store", "load", "stored"})
-STORE_STUBS = """\
+_STORE_STUBS = """\
 async def store(key: str, value: Any) -> None:
-    \"\"\"Keep a value for later runs, replacing any value under the same key. Plain data only:
-    str, bytes, int, float, bool, None and lists, tuples, dicts and sets of them.\"\"\"
+    \"\"\"Keep a value for later runs, replacing any value under the same key. {types}\"\"\"
     ...
 
 async def load(key: str, default: Any = ...) -> Any:
@@ -29,6 +28,13 @@ async def stored() -> dict[str, int]:
     \"\"\"Return the stored keys with the size of each value in bytes.\"\"\"
     ...
 """
+STORE_STUBS = _STORE_STUBS.format(
+    types="Supports str, bytes,\n    int, float, bool, None, RuntimeError and lists, tuples, dicts and sets of them."
+)
+# ptc-vocab-v0: keep the profile comparison arm unchanged.
+PROFILE_STORE_STUBS = _STORE_STUBS.format(
+    types="Plain data only:\n    str, bytes, int, float, bool, None and lists, tuples, dicts and sets of them."
+)
 MAX_STORE_BYTES = 64 * 1024 * 1024
 AUTO_RETAINED_PREFIX = "truncated_output_"
 AUTO_RETAINED_MAX_BYTES = 2 * 1024 * 1024
@@ -45,6 +51,7 @@ _BYTES, _TUPLE, _SET, _FROZENSET, _DICT, _FLOAT = (
     "$dict",
     "$float",
 )
+_RUNTIME_ERROR = "$runtime_error"
 _MISSING = object()
 
 
@@ -234,6 +241,14 @@ def _encode(value: Any) -> Any:
             return value if math.isfinite(value) else {_FLOAT: repr(value)}
         case bytes():
             return {_BYTES: base64.b64encode(value).decode()}
+        case RuntimeError() if type(value) is RuntimeError:
+            # Settled tool failures carry a message, not a traceback or arbitrary exception state.
+            return {_RUNTIME_ERROR: str(value)}
+        case Exception():
+            raise TypeError(
+                f"store(): a {type(value).__name__} value cannot be stored; "
+                "convert it with str(exc) before storing; do not repeat completed calls"
+            )
         case list():
             return [_encode(item) for item in value]
         case tuple():
@@ -248,7 +263,7 @@ def _encode(value: Any) -> Any:
             return {_DICT: [[_encode(key), _encode(item)] for key, item in value.items()]}
     raise TypeError(
         f"store(): a {type(value).__name__} value cannot be stored; store plain data (str, bytes, "
-        "int, float, bool, None and lists, tuples, dicts and sets of them)"
+        "int, float, bool, None, RuntimeError and lists, tuples, dicts and sets of them)"
     )
 
 
@@ -264,7 +279,14 @@ def _decode(value: Any) -> Any:
     return {key: _decode(item) for key, item in value.items()}
 
 
+def _decode_runtime_error(message: Any) -> RuntimeError:
+    if not isinstance(message, str):
+        raise ValueError("invalid stored RuntimeError message")
+    return RuntimeError(message)
+
+
 _TAG_DECODERS: dict[str, Any] = {
+    _RUNTIME_ERROR: _decode_runtime_error,
     _BYTES: base64.b64decode,
     _TUPLE: lambda items: tuple(_decode(item) for item in items),
     _SET: lambda items: {_decode(item) for item in items},
