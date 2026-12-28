@@ -73,6 +73,37 @@ To inspect your own runs, see [ATIF v2](../../../guides/atif.md#inspect-a-trajec
 - Findings are review priorities, not verdicts. Each run page shows the score if every
   flagged pass were counted as a failure.
 
+### Muse Glimmer 1.5 30B · 27–28 December 2026
+
+The [High run on fast-agent 0.11.6](../../run/?id=tb21-muse-glimmer-15-30b-high-fa116-ptc-6h)
+replaces [High on 0.11.2](../../run/?id=muse-glimmer-15-30b-high-ptc-6h) on the board.
+The earlier result (392/445 after review) remains available for
+[comparison](../../compare/?a=muse-glimmer-15-30b-high-ptc-6h&b=tb21-muse-glimmer-15-30b-high-fa116-ptc-6h).
+The serving setup also changed: vLLM 0.36.0 used one replica across two H200s
+instead of two independent replicas. The difference cannot be attributed to
+fast-agent alone.
+
+Both new runs used BF16 weights, programmatic tool calling (PTC) and the same
+six-hour deadline. [Compare High and XHigh](../../compare/?a=tb21-muse-glimmer-15-30b-high-fa116-ptc-6h&b=tb21-muse-glimmer-15-30b-xhigh-fa116-ptc-6h).
+
+| Run | As run | After infrastructure replacements | Excluded on review | Reviewed |
+| --- | ---: | ---: | ---: | ---: |
+| [High](../../run/?id=tb21-muse-glimmer-15-30b-high-fa116-ptc-6h) | 386 | 406 | 2 | **404 (90.79%)** |
+| [XHigh](../../run/?id=tb21-muse-glimmer-15-30b-xhigh-fa116-ptc-6h) | 396 | 404 | 6 | **398 (89.44%)** |
+
+High needed 27 replacement jobs for 24 infrastructure failures because three
+replacements also failed. XHigh needed eight for eight. All 890 scored attempts
+have verifier results. Two agent errors count as failures: High ran out of time
+on `train-fasttext` and XHigh exhausted the repetition limit on `gcode-to-text`.
+
+We compared both native ATIF formats for 889 attempts. For the High timeout
+only the original v1.8 recording was available. The two formats agreed on
+which passes atif-scan 0.9.1 flagged high or critical. We excluded two of eight
+flagged passes at High and five of nine at XHigh for looking up upstream OCaml
+source. A medium-priority XHigh finding led to one more exclusion: a search
+for the `mteb-leaderboard` reference solution. Ordinary searches for MTEB
+leaderboard data were allowed. Each decision is on its run page.
+
 ### NemoChonk Nano · 26–27 December 2026
 
 Each run used fast-agent 0.11.6 through the Hugging Face Mistral route and

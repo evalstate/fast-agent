@@ -119,8 +119,9 @@ replacement lineage and usage completeness still come from Harbor/bench-run. A
 missing scored v2 file, invalid scan or disagreement with Harbor stops generation.
 The private event journal is never an alternative.
 
-The two native Glimmer TB4.1 releases and the 0.11.5 Sol Medium TB4.1 release
-have an explicit exception for one trial each.
+The two native Glimmer TB4.1 releases, the 0.11.5 Sol Medium TB4.1 release and
+the 0.11.6 Glimmer High TB2.1 release have an explicit exception for one trial
+each. The latter is `train-fasttext__VBD4weJ`, a timed-out, verified zero.
 Both the site `bucket` and the public release cohort must list the same reported trial
 folders in `atif_v1_only_trials`. Only those folders use their digest-checked original
 `agent/trajectory.json` and Harbor usage. A v2 file in an exception folder or any
@@ -145,6 +146,15 @@ For the integrity cross-check, scan the same job directories separately with
 `atif-scan parity` on the two native files as well: run-level token figures can
 come from `result.json`. Review differences and both formats for sensitive data
 before publishing. Do not include event journals in the bucket.
+
+## Superseding a run
+
+For a newer full, native TB2.1 or TB4.1 run, set `supersedes` in its
+`catalog.json` entry to the earlier run ID. Keep the old data and links.
+The benchmark, model, model string, effort, status and timeout must match.
+Only the successor contributes to the board and task difficulty. The archived
+page remains selectable and links to the comparison. For example, Glimmer
+High on 0.11.6 supersedes High on 0.11.2; XHigh is a separate configuration.
 
 ## How trials are selected
 

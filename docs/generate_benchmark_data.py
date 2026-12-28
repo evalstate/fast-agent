@@ -737,18 +737,18 @@ def _link_reruns(catalog: dict[str, Any], runs: list[dict[str, Any]]) -> None:
     native = {
         r["id"]: r
         for r in runs
-        if r["benchmark"] == "terminal-bench-4.1-subset"
+        if r["benchmark"] in {"terminal-bench-2.1", "terminal-bench-4.1-subset"}
         and r["tier"] == "ours"
         and not r.get("rescore")
         and not r.get("sample")
     }
-    identity = ("model", "modelString", "effort", "status", "timeout")
+    identity = ("benchmark", "model", "modelString", "effort", "status", "timeout")
     for run_id, spec in catalog["runs"].items():
         if "supersedes" not in spec:
             continue
         previous_id = spec["supersedes"]
         if run_id not in native or previous_id not in native:
-            raise ValueError(f"{run_id}: supersession requires two native TB4.1 runs")
+            raise ValueError(f"{run_id}: supersession requires two native TB2.1 or TB4.1 runs")
         current, previous = native[run_id], native[previous_id]
         if any(current[key] != previous[key] for key in identity):
             raise ValueError(f"{run_id}: configuration differs from {previous_id}")

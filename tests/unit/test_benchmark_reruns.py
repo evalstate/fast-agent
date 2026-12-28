@@ -20,6 +20,7 @@ def run(day, **changes):
         "id": f"run-{day}",
         "benchmark": "terminal-bench-4.1-subset",
         "tier": "ours",
+        "harnessVersion": "0.11.5",
         "date": f"2026-12-{day:02d}",
         "model": "Example",
         "modelString": "provider.example?reasoning=max&ptc=on",
@@ -31,12 +32,18 @@ def run(day, **changes):
     }
 
 
-def test_lower_scoring_rerun_is_current_and_old_ids_survive(generate, monkeypatch):
-    rows = [run(1), run(2), run(3, cells="10000")]
+@pytest.mark.parametrize(
+    "bench",
+    [
+        {"id": "terminal-bench-2.1", "dir": "."},
+        {"id": "terminal-bench-4.1-subset", "dir": "tb41", "subset": "subset.json"},
+    ],
+)
+def test_lower_scoring_rerun_is_current_and_old_ids_survive(generate, monkeypatch, bench):
+    rows = [run(day, benchmark=bench["id"]) for day in (1, 2, 3)]
+    rows[-1].update(cells="10000", harnessVersion="0.11.6")
     catalog = {
-        "benchmarks": [
-            {"id": rows[0]["benchmark"], "dir": "tb41", "subset": "subset.json", "attempts": 5}
-        ],
+        "benchmarks": [{**bench, "attempts": 5}],
         "runs": {
             "run-3": {"supersedes": "run-2"},
             "run-1": {},
@@ -49,7 +56,8 @@ def test_lower_scoring_rerun_is_current_and_old_ids_survive(generate, monkeypatc
         "updated": "2026-12-04",
     }
     (generate.DATA_DIR / "catalog.json").write_text(json.dumps(catalog))
-    monkeypatch.setattr(generate, "_subset_runs", lambda catalog, bench: rows)
+    loader = "_subset_runs" if "subset" in bench else "_tb21_runs"
+    monkeypatch.setattr(generate, loader, lambda catalog, bench: rows)
     data = generate.build()
 
     assert [r["id"] for r in data["runs"]] == ["run-3"]
@@ -64,11 +72,14 @@ def test_lower_scoring_rerun_is_current_and_old_ids_survive(generate, monkeypatc
 @pytest.mark.parametrize(
     "changes",
     [
+        {"model": "Another model"},
         {"effort": "high"},
         {"modelString": "another-provider.example"},
         {"status": "no PTC"},
         {"timeout": "6h"},
+        {"benchmark": "terminal-bench-2.1"},
         {"benchmark": "terminal-bench-4.0-subset"},
+        {"sample": True},
         {"rescore": {"source": "old"}},
         {"tier": "leaderboard"},
         {"date": "2026-12-01"},

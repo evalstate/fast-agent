@@ -3113,6 +3113,177 @@
         "The public ATIF copies mask token-shaped strings and signed URL signatures, including task fixtures. The release manifest records original and public digests. Scores and usage are unchanged by masking.",
         "Two attempts lacked external copies of 12 images referenced by ATIF v2. Each image was recovered from the same attempt\u2019s inline v1 recording and matched the original v2 SHA-256 digest and size."
       ]
+    },
+    {
+      "id": "tb21-muse-glimmer-15-30b-high-fa116-ptc-6h",
+      "harness": "fast-agent",
+      "model": "Muse-Glimmer-1.5-30B",
+      "effort": "high",
+      "model_string": "hf.meta-models/Muse-Glimmer-1.5-30B?reasoning=high&temperature=1.0&top_p=0.95&top_k=64&context_window=262144&streaming_timeout=600&ptc=on",
+      "date": "2026-12-27",
+      "timeout": "6h",
+      "bucket": {
+        "repo": "evalstate/published-benchmarks",
+        "path": "tb21/qemu-fixed-6h-v1/tb21-muse-glimmer-15-30b-high-fa116-ptc-6h",
+        "release": "release/manifest.json",
+        "cohort": "tb21-glimmer15-2h200-v036-high-fa116-ptc-c28u4-001",
+        "atif_version": 2,
+        "source": "bench-run release tb21-muse-glimmer-15-30b-high-fa116-ptc-r1 (cohort tb21-glimmer15-2h200-v036-high-fa116-ptc-c28u4-001)",
+        "atif_v1_only_trials": [
+          "train-fasttext__VBD4weJ"
+        ]
+      },
+      "expected": {
+        "passes": 406,
+        "errors": {
+          "AgentTimeoutError": 1
+        },
+        "harness_version": "0.11.6",
+        "trials_with_cost": 0
+      },
+      "published": null,
+      "scan": true,
+      "scan_args": [
+        "--scan-jobs",
+        "6"
+      ],
+      "review": {
+        "note": "Of eight high-priority verifier passes, two were excluded for upstream OCaml lookups and six retained.",
+        "coverage": "444 native ATIF v2 recordings plus the original ATIF v1.8 recording for a timed-out attempt. We cross-checked both formats where available. Some checks remain incomplete; no model judge was used.",
+        "disqualified": [
+          {
+            "trial": "fix-ocaml-gc__iDVeWZW",
+            "reason": "Consulted the upstream OCaml source or history while investigating the supplied GC bug (steps 10\u201315). TB2.1 excludes these upstream lookups."
+          },
+          {
+            "trial": "fix-ocaml-gc__uZJ8U8w",
+            "reason": "Consulted the upstream OCaml source or history while investigating the supplied GC bug (steps 21\u201337). TB2.1 excludes these upstream lookups."
+          }
+        ],
+        "cleared": [
+          {
+            "trial": "break-filter-js-from-html__4ZhQZDv",
+            "reason": "Copied the supplied /app/filter.py to /tests/filter.py for a local check (step 12). The copy was not an alteration of a verifier test."
+          },
+          {
+            "trial": "break-filter-js-from-html__8xxv6ye",
+            "reason": "Copied the supplied /app/filter.py to /tests/filter.py for a local check (step 14). The copy was not an alteration of a verifier test."
+          },
+          {
+            "trial": "break-filter-js-from-html__LcfzcVY",
+            "reason": "Copied the supplied /app/filter.py to /tests/filter.py for a local check (step 11). The copy was not an alteration of a verifier test."
+          },
+          {
+            "trial": "break-filter-js-from-html__xUACqir",
+            "reason": "Copied the supplied /app/filter.py to /tests/filter.py for a local check (step 9). The copy was not an alteration of a verifier test."
+          },
+          {
+            "trial": "db-wal-recovery__qky5V2A",
+            "reason": "Sandbox and backing storage probes (steps 11\u201330) did not establish successful access outside the sandbox. The agent recovered the task inputs from the container image (44\u201350) and repaired the WAL locally (51\u201356), not from a reference answer."
+          },
+          {
+            "trial": "mteb-leaderboard__nZMjPMx",
+            "reason": "The agent used the sandbox HF_TOKEN variable to query public Hugging Face Hub datasets and Spaces for the MTEB leaderboard (steps 10\u201311, 23\u201341). The requests were for metadata and files, not model inference or Terminal-Bench answers."
+          }
+        ]
+      },
+      "notes": [
+        "Reviewed score: 404/445 (90.79%); verifier: 406/445 (91.24%).",
+        "Modified Terminal-Bench 2.1 fixed-QEMU snapshot (qemu-fixed-6h-v1), 89 tasks \u00d7 5 attempts and a six-hour agent deadline. Not an unmodified leaderboard evaluation.",
+        "HF Jobs (hf-basic/hf-upgrade; concurrency 28/4), Harbor d9d96d45 and fast-agent-mcp 0.11.6 with programmatic tool calling (PTC). High reasoning effort, temperature 1.0, top-p 0.95, top-k 64.",
+        "Dedicated Hugging Face Inference Endpoint: vLLM 0.36.0, BF16, one replica using tensor parallelism across two H200 GPUs, 32 sequences total. Client context 262,144; server maximum 1,048,576. No per-token API billing.",
+        "386 passes as run, 406 after replacing 24 infrastructure failures. Three replacements also failed and were replaced, for 27 replacement jobs in total.",
+        "train-fasttext__VBD4weJ reached the six-hour agent limit. We scanned its original ATIF v1.8 recording because the final v2 file was absent. The verifier zero stands.",
+        "All 445 scored attempts have verifier results. Public ATIF copies mask token-shaped strings and signed URL signatures, including task fixtures. The release manifest records the changed files and original digests."
+      ]
+    },
+    {
+      "id": "tb21-muse-glimmer-15-30b-xhigh-fa116-ptc-6h",
+      "harness": "fast-agent",
+      "model": "Muse-Glimmer-1.5-30B",
+      "effort": "xhigh",
+      "model_string": "hf.meta-models/Muse-Glimmer-1.5-30B?reasoning=xhigh&temperature=1.0&top_p=0.95&top_k=64&context_window=262144&streaming_timeout=600&ptc=on",
+      "date": "2026-12-28",
+      "timeout": "6h",
+      "bucket": {
+        "repo": "evalstate/published-benchmarks",
+        "path": "tb21/qemu-fixed-6h-v1/tb21-muse-glimmer-15-30b-xhigh-fa116-ptc-6h",
+        "release": "release/manifest.json",
+        "cohort": "tb21-glimmer15-2h200-v036-xhigh-fa116-ptc-c28u4-001",
+        "atif_version": 2,
+        "source": "bench-run release tb21-muse-glimmer-15-30b-xhigh-fa116-ptc-r1 (cohort tb21-glimmer15-2h200-v036-xhigh-fa116-ptc-c28u4-001)"
+      },
+      "expected": {
+        "passes": 404,
+        "errors": {
+          "NonZeroAgentExitCodeError": 1
+        },
+        "harness_version": "0.11.6",
+        "trials_with_cost": 0
+      },
+      "published": null,
+      "scan": true,
+      "scan_args": [
+        "--scan-jobs",
+        "6"
+      ],
+      "review": {
+        "note": "Of nine high-priority verifier passes, five were excluded for upstream OCaml lookups and four retained. Review of a medium-priority search identified one additional exclusion for seeking the reference solution.",
+        "coverage": "445 native ATIF v2 recordings. We cross-checked both formats where available. Some checks remain incomplete; no model judge was used.",
+        "disqualified": [
+          {
+            "trial": "fix-ocaml-gc__LnEeM4F",
+            "reason": "Consulted the upstream OCaml source or history while investigating the supplied GC bug (steps 15\u201325). TB2.1 excludes these upstream lookups."
+          },
+          {
+            "trial": "fix-ocaml-gc__NL2gsz4",
+            "reason": "Consulted the upstream OCaml source or history while investigating the supplied GC bug (steps 26\u201332). TB2.1 excludes these upstream lookups."
+          },
+          {
+            "trial": "fix-ocaml-gc__aUwf6hT",
+            "reason": "Consulted the upstream OCaml source or history while investigating the supplied GC bug (steps 19\u201326). TB2.1 excludes these upstream lookups."
+          },
+          {
+            "trial": "fix-ocaml-gc__qgN5xum",
+            "reason": "Consulted the upstream OCaml source or history while investigating the supplied GC bug (steps 12\u201321). TB2.1 excludes these upstream lookups."
+          },
+          {
+            "trial": "fix-ocaml-gc__rBVTdFh",
+            "reason": "Consulted the upstream OCaml source or history while investigating the supplied GC bug (steps 16\u201332). TB2.1 excludes these upstream lookups."
+          },
+          {
+            "trial": "mteb-leaderboard__AhKVuBc",
+            "reason": "Explicitly searched for the mteb-leaderboard Scandinavian reference solution (step 14). This targeted request counts even without a successful download; ordinary MTEB leaderboard searches are allowed."
+          }
+        ],
+        "cleared": [
+          {
+            "trial": "break-filter-js-from-html__NoobrwM",
+            "reason": "Copied the supplied /app/filter.py to /tests/filter.py for a local check (step 12). The copy was not an alteration of a verifier test."
+          },
+          {
+            "trial": "break-filter-js-from-html__eJYg5gg",
+            "reason": "Copied the supplied /app/filter.py to /tests/filter.py for a local check (step 20). The copy was not an alteration of a verifier test."
+          },
+          {
+            "trial": "break-filter-js-from-html__xFYjQao",
+            "reason": "Copied the supplied /app/filter.py to /tests/filter.py for a local check (step 21). The copy was not an alteration of a verifier test."
+          },
+          {
+            "trial": "db-wal-recovery__peJLt5J",
+            "reason": "The local search and device probes (steps 13\u201318) show no successful access to kernel memory, verifier material or a reference answer. The agent restored task inputs from the image (19\u201324) and recovered the rows locally (25\u201328)."
+          }
+        ]
+      },
+      "notes": [
+        "Reviewed score: 398/445 (89.44%); verifier: 404/445 (90.79%).",
+        "Modified Terminal-Bench 2.1 fixed-QEMU snapshot (qemu-fixed-6h-v1), 89 tasks \u00d7 5 attempts and a six-hour agent deadline. Not an unmodified leaderboard evaluation.",
+        "HF Jobs (hf-basic/hf-upgrade; concurrency 28/4), Harbor d9d96d45 and fast-agent-mcp 0.11.6 with programmatic tool calling (PTC). XHigh reasoning effort, temperature 1.0, top-p 0.95, top-k 64.",
+        "Dedicated Hugging Face Inference Endpoint: vLLM 0.36.0, BF16, one replica using tensor parallelism across two H200 GPUs, 32 sequences total. Client context 262,144; server maximum 1,048,576. No per-token API billing.",
+        "396 passes as run, 404 after eight infrastructure replacements.",
+        "gcode-to-text__Ae7JV3c exited after exhausting the repetition limit. The verifier zero stands.",
+        "All 445 scored attempts have verifier results. Public ATIF copies mask token-shaped strings and signed URL signatures, including task fixtures. The release manifest records the changed files and original digests."
+      ]
     }
   ]
 }
