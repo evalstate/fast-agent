@@ -270,6 +270,48 @@ class TestACPToolProgressManager:
         assert complete.rawInput == arguments
 
     @pytest.mark.asyncio
+    async def test_on_tool_complete_forgets_by_known_tool_call_id(self) -> None:
+        """Completion cleanup uses its tool_call_id instead of a reverse-mapping scan."""
+
+        class _NoScanDict(dict[str, str]):
+            def items(self):  # type: ignore[override]
+                raise AssertionError("completion cleanup must not scan tool call ids")
+
+        connection = FakeAgentSideConnection()
+        manager = ACPToolProgressManager(connection, "test-session")
+        manager._tool_call_id_to_external_id = _NoScanDict()
+
+        tool_call_id = await manager.on_tool_start(
+            tool_name="read_file", server_name="fs", arguments={"path": "a"}
+        )
+        external_id = manager._tool_call_id_to_external_id[tool_call_id]
+
+        await manager.on_tool_complete(tool_call_id=tool_call_id, success=True)
+
+        assert dict(manager._tool_call_id_to_external_id) == {}
+        assert manager._raw_inputs == {}
+        assert manager._full_titles == {}
+        with pytest.raises(KeyError):
+            manager._tracker.view(external_id)
+
+    @pytest.mark.asyncio
+    async def test_cleanup_session_tools_forgets_tracked_calls(self) -> None:
+        connection = FakeAgentSideConnection()
+        manager = ACPToolProgressManager(connection, "test-session")
+
+        tool_call_id = await manager.on_tool_start(
+            tool_name="read_file", server_name="fs", arguments=None, tool_use_id="use-1"
+        )
+        external_id = manager._tool_call_id_to_external_id[tool_call_id]
+        manager._tracker.view(external_id)
+
+        await manager.cleanup_session_tools("test-session")
+
+        with pytest.raises(KeyError):
+            manager._tracker.view(external_id)
+        assert manager._tool_use_id_to_external_id == {}
+
+    @pytest.mark.asyncio
     async def test_permission_denied_clears_ensured_tool_call_state(self) -> None:
         """Denied non-streaming calls should not leave cached raw input behind."""
         connection = FakeAgentSideConnection()

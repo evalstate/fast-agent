@@ -29,7 +29,7 @@ from fast_agent.mcp.failures import (
     render_mcp_failure,
 )
 from fast_agent.mcp.mcp_aggregator import MCPAttachOptions, MCPAttachResult, MCPDetachResult
-from fast_agent.skills.source_resolver import mcp_registry_source
+from fast_agent.tools.tool_surface import CachedToolSurfaceProvider, ToolSurfaceProvider
 from fast_agent.utils.commandline import join_commandline
 from fast_agent.utils.count_display import format_count_parts
 from fast_agent.utils.numeric import nonnegative_int_or_none
@@ -142,13 +142,6 @@ def _mcp_server_command(action: str, server_name: str) -> str:
     return join_commandline(["/mcp", action, server_name], syntax="posix")
 
 
-def _skills_browse_command(server_name: str) -> str:
-    return join_commandline(
-        ["/skills", "available", "--registry", mcp_registry_source(server_name)],
-        syntax="posix",
-    )
-
-
 def _configured_connect_server(
     ctx: "CommandContext",
     parsed: ParsedMcpConnectRequest,
@@ -212,24 +205,47 @@ class _McpResourceCounts:
     prompts: int
 
 
-def _format_added_summary(counts: _McpAttachCounts) -> Text:
-    summary = _format_resource_change_summary("Added", counts.added, trailing_period=False)
-    _append_skills_count(summary, counts.skills_count)
-    summary.append(".", style="dim")
-    return summary
+def _format_connect_summary(
+    *,
+    server_name: str,
+    verb: str,
+    counts: _McpAttachCounts,
+    reconnected: bool = False,
+    tools_via_search: bool = False,
+    events_supported: bool = False,
+    tasks_supported: bool = False,
+) -> Text:
+    summary = Text()
+    summary.append(server_name)
+    summary.append(f" {verb}", style="dim")
 
+    tool_count = counts.tools_refreshed_count if reconnected else counts.tools_added_count
+    prompt_count = counts.prompts_refreshed_count if reconnected else counts.prompts_added_count
 
-def _format_refreshed_summary(counts: _McpAttachCounts) -> Text:
-    summary = _format_resource_change_summary(
-        "Refreshed",
-        counts.refreshed,
-        trailing_period=False,
-    )
-    summary.append(" (", style="dim")
-    summary.append(str(counts.new_count), style="bold bright_cyan")
-    summary.append(" new)", style="dim")
-    _append_skills_count(summary, counts.skills_count)
-    summary.append(".", style="dim")
+    summary.append(" · ", style="dim")
+    _append_counted_resource(summary, tool_count, "tool")
+    if tools_via_search:
+        summary.append(" via search", style="dim")
+
+    if prompt_count > 0:
+        summary.append(" · ", style="dim")
+        _append_counted_resource(summary, prompt_count, "prompt")
+
+    if reconnected and counts.new_count > 0:
+        summary.append(" · ", style="dim")
+        summary.append(str(counts.new_count), style="bold bright_cyan")
+        summary.append(" new", style="dim")
+
+    if counts.skills_count is not None and counts.skills_count > 0:
+        summary.append(" · ", style="dim")
+        _append_counted_resource(summary, counts.skills_count, "skill")
+
+    if events_supported:
+        summary.append(" · events", style="dim")
+
+    if tasks_supported:
+        summary.append(" · tasks", style="dim")
+
     return summary
 
 
@@ -257,14 +273,6 @@ def _append_resource_pair(summary: Text, counts: _McpResourceCounts) -> None:
     _append_counted_resource(summary, counts.prompts, "prompt")
 
 
-def _append_skills_count(summary: Text, skills_count: int | None) -> None:
-    if skills_count is None:
-        return
-    summary.append("; ", style="dim")
-    _append_counted_resource(summary, skills_count, "skill")
-    summary.append(" available from the server", style="dim")
-
-
 def _append_counted_resource(summary: Text, count: int, singular: str) -> None:
     count_text, label = format_count_parts(count, singular)
     summary.append(count_text, style="bold bright_cyan")
@@ -288,7 +296,58 @@ def _mcp_attach_counts(result: MCPAttachResult) -> _McpAttachCounts:
     )
 
 
-async def handle_mcp_list(*, manager: McpRuntimeManager, agent_name: str) -> CommandOutcome:
+async def _server_tools_via_search(
+    ctx: CommandContext,
+    *,
+    agent_name: str,
+    server_name: str,
+) -> bool:
+    """Return True when the attached server's functions are deferred behind PTC tool search."""
+    agent = ctx.agent_provider._agent(agent_name)
+    if isinstance(agent, CachedToolSurfaceProvider):
+        # The attachment already populated the catalog. Reporting it must not
+        # refresh unrelated servers, or turn their failures into attach failures.
+        surface = await agent.cached_tool_surface()
+    elif isinstance(agent, ToolSurfaceProvider):
+        surface = await agent.tool_surface()
+    else:
+        return False
+    if surface.programmatic is None:
+        return False
+    return any(tool.source == server_name for tool in surface.programmatic_functions(deferred=True))
+
+
+def _agent_has_tool_cache_tags(
+    ctx: "CommandContext | None",
+    manager: McpRuntimeManager,
+    agent_name: str,
+) -> bool:
+    agent: object | None = None
+    if ctx is not None:
+        with suppress(Exception):
+            agent = ctx.agent_provider._agent(agent_name)
+    if agent is None:
+        agent_lookup = getattr(manager, "_agent", None)
+        if callable(agent_lookup):
+            with suppress(Exception):
+                agent = agent_lookup(agent_name)
+    if agent is None:
+        return False
+    aggregator = getattr(agent, "aggregator", None)
+    get_states = getattr(aggregator, "get_tool_cache_states", None)
+    if not callable(get_states):
+        return False
+    with suppress(Exception):
+        return any(state.tool_tags for state in get_states())
+    return False
+
+
+async def handle_mcp_list(
+    ctx: "CommandContext | None" = None,
+    *,
+    manager: McpRuntimeManager,
+    agent_name: str,
+) -> CommandOutcome:
     outcome = CommandOutcome()
     attached = await manager.list_attached_mcp_servers(agent_name)
     try:
@@ -304,6 +363,13 @@ async def handle_mcp_list(*, manager: McpRuntimeManager, agent_name: str) -> Com
             right_info="mcp",
             agent_name=agent_name,
         )
+        if _agent_has_tool_cache_tags(ctx, manager, agent_name):
+            outcome.add_message(
+                "Use /tools cache to inspect or refresh tool list caches.",
+                channel="info",
+                right_info="mcp",
+                agent_name=agent_name,
+            )
 
     if detached:
         outcome.add_message(
@@ -317,7 +383,7 @@ async def handle_mcp_list(*, manager: McpRuntimeManager, agent_name: str) -> Com
 
 
 async def handle_mcp_attach(
-    ctx,
+    ctx: CommandContext,
     *,
     manager: McpRuntimeManager,
     agent_name: str,
@@ -360,25 +426,22 @@ async def handle_mcp_attach(
         )
         return outcome
 
-    source_suffix = f": {source}." if source else "."
+    tools_via_search = await _server_tools_via_search(
+        ctx, agent_name=agent_name, server_name=result.server_name
+    )
+    summary = _format_connect_summary(
+        server_name=server_name,
+        verb="attached",
+        counts=_mcp_attach_counts(result),
+        tools_via_search=tools_via_search,
+        events_supported=result.events_supported,
+        tasks_supported=result.tasks_supported,
+    )
     outcome.add_message(
-        f"Attached configured MCP server '{server_name}' via {result.transport}{source_suffix}",
+        summary,
         right_info="mcp",
         agent_name=agent_name,
     )
-    outcome.add_message(
-        _format_added_summary(_mcp_attach_counts(result)),
-        right_info="mcp",
-        agent_name=agent_name,
-    )
-    if result.skills_total is not None and result.skills_total > 0:
-        browse_command = _skills_browse_command(server_name)
-        outcome.add_message(
-            f"Browse this server's skills with `{browse_command}`.",
-            channel="info",
-            right_info="mcp",
-            agent_name=agent_name,
-        )
     for warning in result.warnings:
         outcome.add_message(warning, channel="warning", right_info="mcp", agent_name=agent_name)
     return outcome
@@ -440,17 +503,20 @@ def _default_connect_timeout_seconds(
 
 def _connect_server_config(
     *,
+    ctx: "CommandContext",
     parsed: ParsedMcpConnectRequest,
 ) -> tuple[str, MCPServerSettings | None]:
-    overrides = (
-        {"protocol_mode": parsed.options.protocol_mode}
-        if parsed.options.protocol_mode is not None
-        else None
-    )
+    overrides: dict[str, object] = {}
+    settings = ctx.resolve_settings()
+    if settings.mcp is not None:
+        overrides["definition_cache"] = settings.mcp.defaults.definition_cache
+        overrides["zero_ttl_policy"] = settings.mcp.defaults.zero_ttl_policy
+    if parsed.options.protocol_mode is not None:
+        overrides["protocol_mode"] = parsed.options.protocol_mode
     built_config = build_server_config_from_target(
         parsed.target,
         auth_token=parsed.options.auth_token,
-        overrides=overrides,
+        overrides=overrides or None,
     )
     return built_config.server_name, built_config.settings
 
@@ -460,8 +526,6 @@ def _build_connect_plan(
     ctx: "CommandContext",
     parsed: ParsedMcpConnectRequest,
     resolve_configured_name: bool,
-    oauth_event_handler: Callable[[OAuthEvent], Awaitable[None]] | None,
-    allow_oauth_paste_fallback: bool,
 ) -> _McpConnectPlan:
     configured_server = _configured_connect_server(
         ctx,
@@ -471,7 +535,7 @@ def _build_connect_plan(
     if configured_server is None:
         if parsed.configured_name_parse_error is not None:
             raise ValueError(parsed.configured_name_parse_error)
-        server_name, config = _connect_server_config(parsed=parsed)
+        server_name, config = _connect_server_config(ctx=ctx, parsed=parsed)
         mode = parsed.target.mode
     else:
         server_name, configured_config = configured_server
@@ -489,8 +553,6 @@ def _build_connect_plan(
         trigger_oauth=parsed.options.trigger_oauth,
         force_reconnect=parsed.options.force_reconnect,
         reconnect_on_disconnect=parsed.options.reconnect_on_disconnect,
-        oauth_event_handler=oauth_event_handler,
-        allow_oauth_paste_fallback=allow_oauth_paste_fallback,
     )
     return _McpConnectPlan(
         mode=mode,
@@ -501,32 +563,17 @@ def _build_connect_plan(
     )
 
 
-def _connect_success_message(
-    *,
-    action: str,
-    mode: _McpConnectRuntimeMode,
-    server_name: str,
-    configured: bool,
-    transport: str,
-) -> str:
-    if configured:
-        return f"{action} configured MCP server '{server_name}' via {transport}."
-    return f"{action} MCP server '{server_name}' ({mode})."
-
-
 async def _add_connect_success_messages(
     outcome: CommandOutcome,
+    ctx: CommandContext,
     *,
     result: MCPAttachResult,
-    parsed: ParsedMcpConnectRequest,
-    counts: _McpAttachCounts,
-    mode: _McpConnectRuntimeMode,
+    force_reconnect: bool,
     server_name: str,
-    configured: bool,
     agent_name: str,
     on_progress: Callable[[str], Awaitable[None]] | None,
 ) -> None:
-    if result.already_attached and not parsed.options.force_reconnect:
+    if result.already_attached and not force_reconnect:
         message_text = (
             f"MCP server '{server_name}' is already attached. "
             "Use --reconnect to force reconnect and refresh tools."
@@ -547,35 +594,30 @@ async def _add_connect_success_messages(
         )
         return
 
-    reconnected = result.already_attached and parsed.options.force_reconnect
-    action = "Reconnected" if reconnected else "Connected"
-    message_text = _connect_success_message(
-        action=action,
-        mode=mode,
+    reconnected = result.already_attached and force_reconnect
+    verb = "reconnected" if reconnected else "connected"
+    tools_via_search = await _server_tools_via_search(
+        ctx, agent_name=agent_name, server_name=result.server_name
+    )
+    summary = _format_connect_summary(
         server_name=server_name,
-        configured=configured,
-        transport=result.transport,
+        verb=verb,
+        counts=_mcp_attach_counts(result),
+        reconnected=reconnected,
+        tools_via_search=tools_via_search,
+        events_supported=result.events_supported,
+        tasks_supported=result.tasks_supported,
     )
     outcome.add_message(
-        message_text,
+        summary,
         right_info="mcp",
         agent_name=agent_name,
         metadata={
-            "mcp_connect_status": "reconnected" if reconnected else "connected",
-            "mcp_connect_details": message_text,
+            "mcp_connect_status": verb,
+            "mcp_connect_details": summary.plain,
         },
     )
-    summary = _format_refreshed_summary(counts) if reconnected else _format_added_summary(counts)
-    outcome.add_message(summary, right_info="mcp", agent_name=agent_name)
-    if result.skills_total is not None and result.skills_total > 0:
-        browse_command = _skills_browse_command(server_name)
-        outcome.add_message(
-            f"Browse this server's skills with `{browse_command}`.",
-            channel="info",
-            right_info="mcp",
-            agent_name=agent_name,
-        )
-    await _emit_connect_progress(on_progress, f"{action} MCP server '{server_name}'.")
+    await _emit_connect_progress(on_progress, summary.plain)
 
 
 async def handle_mcp_connect(
@@ -592,27 +634,12 @@ async def handle_mcp_connect(
     outcome = CommandOutcome()
     await _emit_connect_progress(on_progress, "Preparing MCP connection…")
 
-    oauth_progress_state = _OAuthProgressState(links_seen=set(), links_ordered=[])
-    oauth_paste_fallback_enabled = on_progress is None and on_oauth_event is None
-
-    async def emit_oauth_event(event: OAuthEvent) -> None:
-        await _emit_connect_oauth_event(
-            event,
-            on_progress=on_progress,
-            on_oauth_event=on_oauth_event,
-            progress_state=oauth_progress_state,
-        )
-
     try:
         parsed = _resolve_request_auth(request)
         plan = _build_connect_plan(
             ctx=ctx,
             parsed=parsed,
             resolve_configured_name=resolve_configured_name,
-            oauth_event_handler=emit_oauth_event
-            if (on_progress is not None or on_oauth_event is not None)
-            else None,
-            allow_oauth_paste_fallback=oauth_paste_fallback_enabled,
         )
     except ValueError as exc:
         failure = classify_mcp_failure(
@@ -634,6 +661,84 @@ async def handle_mcp_connect(
             metadata={"mcp_failure": failure},
         )
         return outcome
+    return await _execute_connect_plan(
+        ctx,
+        manager=manager,
+        agent_name=agent_name,
+        plan=plan,
+        parsed=parsed,
+        surface=surface,
+        on_progress=on_progress,
+        on_oauth_event=on_oauth_event,
+    )
+
+
+async def handle_mcp_connect_settings(
+    ctx: CommandContext,
+    *,
+    manager: McpRuntimeManager,
+    agent_name: str,
+    server_name: str,
+    server_config: MCPServerSettings,
+    attach_options: MCPAttachOptions | None = None,
+    surface: MCPFailureSurface = "terminal_connect",
+    on_progress: Callable[[str], Awaitable[None]] | None = None,
+    on_oauth_event: Callable[[OAuthEvent], Awaitable[None]] | None = None,
+) -> CommandOutcome:
+    """Attach prevalidated settings without reparsing an advertised URL as CLI input."""
+    await _emit_connect_progress(on_progress, "Preparing MCP connection…")
+    mode = "url" if server_config.url else "stdio"
+    plan = _McpConnectPlan(
+        mode=mode,
+        server_name=server_name,
+        config=server_config,
+        configured=False,
+        attach_options=attach_options
+        or MCPAttachOptions(
+            startup_timeout_seconds=_default_connect_timeout_seconds(mode=mode, trigger_oauth=None)
+        ),
+    )
+    return await _execute_connect_plan(
+        ctx,
+        manager=manager,
+        agent_name=agent_name,
+        plan=plan,
+        parsed=None,
+        surface=surface,
+        on_progress=on_progress,
+        on_oauth_event=on_oauth_event,
+    )
+
+
+async def _execute_connect_plan(
+    ctx: CommandContext,
+    *,
+    manager: McpRuntimeManager,
+    agent_name: str,
+    plan: _McpConnectPlan,
+    parsed: ParsedMcpConnectRequest | None,
+    surface: MCPFailureSurface,
+    on_progress: Callable[[str], Awaitable[None]] | None,
+    on_oauth_event: Callable[[OAuthEvent], Awaitable[None]] | None,
+) -> CommandOutcome:
+    outcome = CommandOutcome()
+    oauth_progress_state = _OAuthProgressState(links_seen=set(), links_ordered=[])
+
+    async def emit_oauth_event(event: OAuthEvent) -> None:
+        if plan.attach_options.oauth_event_handler:
+            await plan.attach_options.oauth_event_handler(event)
+        await _emit_connect_oauth_event(
+            event,
+            on_progress=on_progress,
+            on_oauth_event=on_oauth_event,
+            progress_state=oauth_progress_state,
+        )
+
+    options = plan.attach_options
+    if on_progress is not None or on_oauth_event is not None:
+        options = replace(
+            options, oauth_event_handler=emit_oauth_event, allow_oauth_paste_fallback=False
+        )
     progress_message = (
         f"Connecting configured MCP server '{plan.server_name}'…"
         if plan.configured
@@ -646,24 +751,31 @@ async def handle_mcp_connect(
             agent_name,
             plan.server_name,
             server_config=plan.config,
-            options=plan.attach_options,
+            options=options,
         )
     except Exception as exc:
         await _emit_connect_progress(
             on_progress, f"Failed to connect MCP server '{plan.server_name}'."
         )
+        if plan.configured:
+            input_ref = _resolve_configured_source_from_context(ctx, plan.server_name)
+        elif parsed is not None:
+            input_ref = parsed.target.input_url or render_normalized_target(parsed.target)
+        else:
+            assert plan.config is not None
+            input_ref = _describe_server_config_source(plan.config)
         failure = classify_mcp_failure(
             exc,
             server_name=plan.server_name,
             origin="central" if plan.configured else "session",
             surface=surface,
-            input_ref=(
-                _resolve_configured_source_from_context(ctx, plan.server_name) or plan.server_name
-                if plan.configured
-                else render_normalized_target(parsed.target)
-            ),
+            input_ref=input_ref or plan.server_name,
             stage="initialize",
-            explicit_auth=parsed.options.auth_token is not None,
+            explicit_auth=(
+                parsed.options.auth_token is not None
+                if parsed is not None
+                else bool(plan.config and plan.config.access_token)
+            ),
         )
         outcome.add_message(
             render_mcp_failure(
@@ -678,20 +790,18 @@ async def handle_mcp_connect(
         )
         return outcome
 
-    counts = _mcp_attach_counts(result)
     await _add_connect_success_messages(
         outcome,
+        ctx,
         result=result,
-        parsed=parsed,
-        counts=counts,
-        mode=plan.mode,
+        force_reconnect=options.force_reconnect,
         server_name=plan.server_name,
-        configured=plan.configured,
         agent_name=agent_name,
         on_progress=on_progress,
     )
     if (
-        parsed.target.mode == "url"
+        parsed is not None
+        and parsed.target.mode == "url"
         and parsed.target.input_url is not None
         and parsed.target.url != parsed.target.input_url
     ):
@@ -760,17 +870,22 @@ async def handle_mcp_disconnect(
 
 
 async def handle_mcp_reconnect(
-    ctx,
+    ctx: CommandContext,
     *,
     manager: McpRuntimeManager,
     agent_name: str,
     server_name: str,
+    attached_keys: tuple[str, ...] | None = None,
 ) -> CommandOutcome:
-    del ctx
     outcome = CommandOutcome()
 
     try:
-        attached_servers = await manager.list_attached_mcp_servers(agent_name)
+        # Inspector selections carry registry keys, not the manager's display names.
+        attached_servers = (
+            attached_keys
+            if attached_keys is not None
+            else await manager.list_attached_mcp_servers(agent_name)
+        )
     except Exception as exc:
         outcome.add_message(f"Failed to list attached MCP servers: {exc}", channel="error")
         return outcome
@@ -811,22 +926,26 @@ async def handle_mcp_reconnect(
         outcome.add_message(f"Failed to reconnect MCP server: {exc}", channel="error")
         return outcome
 
-    counts = _mcp_attach_counts(result)
-
-    message_text = f"Reconnected MCP server '{server_name}' via {result.transport}."
+    tools_via_search = await _server_tools_via_search(
+        ctx, agent_name=agent_name, server_name=result.server_name
+    )
+    summary = _format_connect_summary(
+        server_name=server_name,
+        verb="reconnected",
+        counts=_mcp_attach_counts(result),
+        reconnected=True,
+        tools_via_search=tools_via_search,
+        events_supported=result.events_supported,
+        tasks_supported=result.tasks_supported,
+    )
     outcome.add_message(
-        message_text,
+        summary,
         right_info="mcp",
         agent_name=agent_name,
         metadata={
             "mcp_connect_status": "reconnected",
-            "mcp_connect_details": message_text,
+            "mcp_connect_details": summary.plain,
         },
-    )
-    outcome.add_message(
-        _format_refreshed_summary(counts),
-        right_info="mcp",
-        agent_name=agent_name,
     )
 
     for warning in result.warnings:

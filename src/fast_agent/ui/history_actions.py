@@ -20,6 +20,7 @@ from fast_agent.ui.citation_display import (
     render_sources_pre_content,
     web_tool_badges,
 )
+from fast_agent.ui.streaming.preferences import resolve_streaming_preferences
 from fast_agent.ui.subagent_result_presentation import build_subagent_result_presentation
 from fast_agent.utils.tool_names import (
     is_read_text_file_tool_name as is_read_text_file_tool_name_shared,
@@ -94,8 +95,10 @@ class _HistoryTurnDisplayContext:
     turn_index: int | None
     total_turns: int | None
     tool_metadata_lookup: dict[str, JsonObject]
+    render_markdown: bool | None = None
     user_group: list["PromptMessageExtended"] = field(default_factory=list)
     tool_name_lookup: dict[str, str] = field(default_factory=dict)
+    turn_header_shown: bool = False
 
     def record_tool_calls(self, message: "PromptMessageExtended") -> None:
         tool_calls = message.tool_calls
@@ -117,20 +120,28 @@ class _HistoryTurnDisplayContext:
         from fast_agent.ui.message_display_helpers import (
             build_user_message_display,
             build_user_message_image_previews,
+            group_user_messages_by_sender,
         )
 
-        message_text, attachments = build_user_message_display(self.user_group)
-        image_previews = build_user_message_image_previews(self.user_group)
-        turn_range = (self.turn_index, self.turn_index) if self.turn_index else None
-        self.display.show_user_message(
-            message=message_text,
-            attachments=attachments,
-            image_previews=image_previews or None,
-            name=self.agent_name,
-            part_count=len(self.user_group),
-            turn_range=turn_range,
-            total_turns=self.total_turns,
-        )
+        for heading, group in group_user_messages_by_sender(self.user_group):
+            message_text, attachments = build_user_message_display(
+                group, unwrap_hc=heading is not None
+            )
+            image_previews = build_user_message_image_previews(group)
+            # Only the prompt that opens the turn carries the turn header; input that
+            # arrived later (herdr-core messages, typed-ahead text) is part of that turn.
+            opens_turn = not self.turn_header_shown and self.turn_index is not None
+            self.turn_header_shown = True
+            self.display.show_user_message(
+                message=message_text,
+                attachments=attachments,
+                image_previews=image_previews or None,
+                name=heading or self.agent_name,
+                part_count=len(group),
+                turn_range=(self.turn_index, self.turn_index) if opens_turn else None,
+                total_turns=self.total_turns if opens_turn else None,
+                from_hc=heading is not None,
+            )
         self.user_group.clear()
 
     async def display_message(self, message: "PromptMessageExtended") -> None:
@@ -155,6 +166,7 @@ class _HistoryTurnDisplayContext:
                 highlight_indexes=assistant_payload["highlight_indexes"],
                 additional_message=assistant_payload["additional_message"],
                 pre_content=assistant_payload["pre_content"],
+                render_markdown=self.render_markdown,
             )
 
         self._display_tool_calls(message)
@@ -327,19 +339,28 @@ async def display_history_turn(
         update={
             "logger": replay_config.logger.model_copy(
                 update={
+                    "show_chat": True,
+                    "show_tools": True,
                     "tool_display": replay_config.logger.tool_display.model_copy(
-                        update={"layout": "full"}
-                    )
+                        update={
+                            "arguments": "all",
+                            "results": "all",
+                            "show_successful_file_reads": True,
+                        }
+                    ),
                 }
             )
         }
     )
+    prefs = resolve_streaming_preferences(replay_config.logger)
+    render_markdown = (prefs.mode == "markdown") if prefs.enabled else None
     context = _HistoryTurnDisplayContext(
         display=cast("_HistoryDisplay", ConsoleDisplay(config=replay_config)),
         agent_name=agent_name,
         turn_index=turn_index,
         total_turns=total_turns,
         tool_metadata_lookup=_stored_tool_metadata_from_turn(turn),
+        render_markdown=render_markdown,
     )
     for message in turn:
         context.record_tool_calls(message)

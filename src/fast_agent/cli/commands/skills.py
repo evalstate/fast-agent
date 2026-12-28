@@ -12,16 +12,13 @@ from fast_agent.cli.command_support import (
     ensure_context_object,
     get_settings_or_exit,
     resolve_context_path_option,
-    resolve_context_string_option,
 )
 from fast_agent.cli.display import (
     DetailDisplayRow,
-    UpdateDisplayRow,
     format_display_path,
     indexed_table,
     print_detail_section,
     print_hint,
-    print_update_table,
     print_warning,
 )
 from fast_agent.cli.home_helpers import resolve_home_option
@@ -90,14 +87,13 @@ app = typer.Typer(
 
 
 def _resolve_registry_input(ctx: typer.Context, command_registry: str | None = None) -> str:
-    ctx_registry = resolve_context_string_option(
+    from fast_agent.cli.commands._marketplace_cli import resolve_marketplace_registry
+
+    return resolve_marketplace_registry(
         ctx,
-        key="registry",
-        command_value=command_registry,
+        command_registry,
+        default_url=lambda: get_marketplace_url(get_settings_or_exit()),
     )
-    if ctx_registry:
-        return ctx_registry
-    return get_marketplace_url(get_settings_or_exit())
 
 
 def _resolve_skills_dir_input(
@@ -247,35 +243,21 @@ def _print_updates(
     title: str,
     managed_directory: Path,
 ) -> None:
-    print_detail_section(
+    from fast_agent.cli.commands._marketplace_cli import print_marketplace_updates
+
+    print_marketplace_updates(
         console,
-        title.rstrip(":"),
-        [
+        updates,
+        dir_attr="skill_dir",
+        format_revision_short=format_revision_short,
+        title=title,
+        detail_rows=[
             DetailDisplayRow(
                 label="managed directory",
                 value=format_display_path(managed_directory),
             )
         ],
-    )
-
-    if not updates:
-        print_warning(console, "No managed skills found.")
-        return
-    print_update_table(
-        console,
-        [
-            UpdateDisplayRow(
-                index=update.index,
-                name=update.name,
-                source_path=update.skill_dir,
-                current_revision=update.current_revision,
-                available_revision=update.available_revision,
-                status=update.status,
-                detail=update.detail,
-            )
-            for update in updates
-        ],
-        format_revision_short=format_revision_short,
+        empty_message="No managed skills found.",
     )
 
 
@@ -459,54 +441,59 @@ def skills_update(
     selector: Annotated[
         str | None,
         typer.Argument(
-            help="Skill name, index, or 'all'. Omit to run update check.",
+            help="Skill name, index, or 'all'. Omit to update all.",
             show_default=False,
         ),
     ] = None,
     skills_dir: SkillsDirOption = None,
+    check: Annotated[
+        bool,
+        typer.Option("--check", help="Check for updates without applying."),
+    ] = False,
     force: Annotated[
         bool,
         typer.Option("--force", help="Overwrite local modifications."),
     ] = False,
     yes: Annotated[
         bool,
-        typer.Option("--yes", help="Confirm multi-skill apply."),
+        typer.Option("--yes", help="Accepted for compatibility; updates apply immediately."),
     ] = False,
 ) -> None:
     """Check and apply skill updates."""
+    del yes
     managed_directory = get_manager_directory(
         get_settings_or_exit(),
         managed_directory_override=_resolve_skills_dir_input(ctx, skills_dir),
     )
     updates = check_skill_updates(destination_root=managed_directory)
 
-    if not selector:
+    if selector is not None and selector.strip().lower() != "all":
+        selected = select_skill_updates(updates, selector)
+        if not selected:
+            typer.echo(f"Skill not found: {selector}", err=True)
+            raise typer.Exit(1)
+    else:
+        selected = updates
+
+    if check:
         _print_updates(
-            updates,
+            selected,
             title="Skill update check:",
             managed_directory=managed_directory,
         )
         print_hint(
             console,
-            "Apply with: fast-agent skills update <number|name|all> [--force] [--yes]",
+            "Apply with: fast-agent skills update [<number|name|all>] [--force]",
         )
         raise typer.Exit(0)
 
-    selected = select_skill_updates(updates, selector)
     if not selected:
-        typer.echo(f"Skill not found: {selector}", err=True)
-        raise typer.Exit(1)
-
-    if len(selected) > 1 and not yes:
         _print_updates(
-            selected,
-            title="Update plan:",
+            [],
+            title="Skill update results:",
             managed_directory=managed_directory,
         )
-        console.print(
-            "[yellow]Multiple skills selected. Re-run with --yes to apply updates.[/yellow]"
-        )
-        raise typer.Exit(1)
+        raise typer.Exit(0)
 
     applied = apply_skill_updates(selected, force=force)
     _print_updates(

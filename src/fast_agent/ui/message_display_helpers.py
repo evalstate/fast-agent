@@ -1,16 +1,33 @@
 from __future__ import annotations
 
 import json
+from itertools import groupby
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from rich.text import Text
 
 from fast_agent.constants import FAST_AGENT_SAFETY_DETAILS
+from fast_agent.integrations.hc_children import (
+    hc_message_heading,
+    unwrap_hc_message,
+)
+from fast_agent.mcp.background_wake import (
+    is_mcp_wake_message,
+    mcp_wake_heading,
+    mcp_wake_summary_text,
+)
 from fast_agent.mcp.helpers.content_helpers import (
     get_text,
     is_image_content,
     is_resource_content,
     is_resource_link,
+)
+from fast_agent.ptc.catalog import TOOL_SOURCES_FINGERPRINT_META
+from fast_agent.ptc.context_blocks import is_generated_ptc_context_block
+from fast_agent.ptc.mentions import (
+    LATE_TOOL_DEFINITIONS_META,
+    TOOL_DEFINITIONS_META,
+    TOOL_MENTION_SERVER,
 )
 from fast_agent.types import LlmStopReason
 from fast_agent.utils.tool_names import (
@@ -50,6 +67,16 @@ def _content_metadata(content: object) -> "Mapping[str, object] | None":
 def extract_user_attachments(message: PromptMessageExtended) -> list[str]:
     attachments: list[str] = []
     for content in message.content:
+        meta = content.meta or {}
+        if TOOL_SOURCES_FINGERPRINT_META in meta or LATE_TOOL_DEFINITIONS_META in meta:
+            continue
+        if TOOL_DEFINITIONS_META in meta:
+            names = meta[TOOL_DEFINITIONS_META]
+            if isinstance(names, list):
+                attachments.extend(
+                    f"{TOOL_MENTION_SERVER}:{name}" for name in names if isinstance(name, str)
+                )
+            continue
         if is_resource_link(content):
             # ResourceLink: show name or mime type
             from mcp_types import ResourceLink
@@ -105,30 +132,44 @@ def _is_local_image_content(content: "ContentBlock") -> bool:
     return source_uri is not None and source_uri.startswith("file://")
 
 
-def _message_display_text(message: PromptMessageExtended) -> str:
+def _message_display_text(message: PromptMessageExtended, *, unwrap_hc: bool = False) -> str:
+    text = _message_text(message)
+    return unwrap_hc_message(text) if unwrap_hc else text
+
+
+def _message_text(message: PromptMessageExtended) -> str:
     from mcp_types import TextContent
 
     for content in message.content:
-        if not isinstance(content, TextContent):
+        if not isinstance(content, TextContent) or is_generated_ptc_context_block(content):
             continue
-        meta = _content_metadata(content)
-        if meta is not None:
-            original_text = meta.get("fast_agent_original_text")
-            if isinstance(original_text, str):
-                return original_text
+        meta = content.meta or {}
+        original_text = meta.get("fast_agent_original_text")
+        if isinstance(original_text, str):
+            return original_text
         return content.text
-    return message.last_text() or ""
+    for content in reversed(message.content):
+        if is_generated_ptc_context_block(content):
+            continue
+        text = get_text(content)
+        if text is not None:
+            return text
+    if is_mcp_wake_message(message):
+        return mcp_wake_summary_text(message)
+    return ""
 
 
 def build_user_message_display(
     messages: Sequence[PromptMessageExtended],
+    *,
+    unwrap_hc: bool = False,
 ) -> tuple[str, list[str] | None]:
     if not messages:
         return "", None
 
     if len(messages) == 1:
         message = messages[0]
-        message_text = _message_display_text(message)
+        message_text = _message_display_text(message, unwrap_hc=unwrap_hc)
         attachments = extract_user_attachments(message)
         return message_text, attachments or None
 
@@ -137,13 +178,34 @@ def build_user_message_display(
         attachments = extract_user_attachments(message)
         if attachments:
             lines.append(f"🔗 {', '.join(attachments)}")
-        message_text = _message_display_text(message)
+        message_text = _message_display_text(message, unwrap_hc=unwrap_hc)
         if message_text:
             lines.append(message_text)
         if index < len(messages):
             lines.append("")
 
     return "\n".join(lines), None
+
+
+def _user_message_sender_heading(message: PromptMessageExtended) -> str | None:
+    wake_heading = mcp_wake_heading(message)
+    if wake_heading is not None:
+        return wake_heading
+    return hc_message_heading([message.first_text()])
+
+
+def group_user_messages_by_sender(
+    messages: Sequence[PromptMessageExtended],
+) -> list[tuple[str | None, list[PromptMessageExtended]]]:
+    """Split consecutive user messages into panels, each with its sender heading.
+
+    Input delivered by herdr-core or MCP events gets a heading; a person did not type it.
+    The heading is None for typed input.
+    """
+    return [
+        (heading, list(group))
+        for heading, group in groupby(messages, key=_user_message_sender_heading)
+    ]
 
 
 def build_tool_use_additional_message(
@@ -161,13 +223,10 @@ def build_tool_use_additional_message(
         return None
     if tool_use_requests_process_lifecycle(message):
         return None
+    del file_read
     if shell_access:
-        message_text = "The assistant requested shell access"
-    elif file_read:
-        return None
-    else:
-        message_text = "The assistant requested tool calls"
-    return Text(message_text, style="dim green italic")
+        return Text("The assistant requested shell access", style="dim green italic")
+    return None
 
 
 def _safety_details_category(message: "PromptMessageExtended") -> str | None:

@@ -4,11 +4,12 @@ Enhanced prompt functionality with advanced prompt_toolkit features.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import threading
 import time
-from contextlib import suppress
-from dataclasses import dataclass
+from contextlib import nullcontext, suppress
+from dataclasses import dataclass, replace
 from html import escape as escape_html
 from importlib.metadata import version
 from typing import TYPE_CHECKING, Any, TypeVar, cast
@@ -36,7 +37,16 @@ from fast_agent.commands.model_capabilities import (
 from fast_agent.core.agent_capabilities import cycle_agent_capability_mode
 from fast_agent.core.exceptions import AgentConfigError, format_fast_agent_error
 from fast_agent.core.logging.logger import get_logger
-from fast_agent.mcp.types import McpAgentProtocol
+from fast_agent.integrations.hc_children import (
+    HcAttachments,
+    active_background_waits,
+    current_hc_attachments,
+    format_status_summary,
+    format_turn_end_lines,
+    hc_terminal_id,
+    refresh_hc_attachments,
+)
+from fast_agent.integrations.herdr_lifecycle import report_session_attached
 from fast_agent.ui.agent_identity import is_default_agent_name
 from fast_agent.ui.console import rich_print
 from fast_agent.ui.mcp_display import render_mcp_status
@@ -52,13 +62,13 @@ from fast_agent.ui.model_shortcuts import (
 )
 from fast_agent.ui.progress_display import progress_display
 from fast_agent.ui.prompt import input_startup
-from fast_agent.ui.prompt.agent_info import collect_tool_children
 from fast_agent.ui.prompt.agent_info import (
     display_agent_info as _display_agent_info_impl,
 )
 from fast_agent.ui.prompt.agent_info import (
     display_all_agents_with_hierarchy as _display_all_agents_with_hierarchy_impl,
 )
+from fast_agent.ui.prompt.cache_warm import idle_cache_warming
 from fast_agent.ui.prompt.input_runtime import (
     build_prompt_style,
     cleanup_prompt_session,
@@ -67,19 +77,28 @@ from fast_agent.ui.prompt.input_runtime import (
     start_toolbar_switch_task,
 )
 from fast_agent.ui.prompt.keybindings import ShellPrefixLexer, create_keybindings
+from fast_agent.ui.prompt.shell_context import (
+    ResolvedShellInput as ResolvedShellInput,
+)
+from fast_agent.ui.prompt.shell_context import (
+    ShellInputContext,
+    _resolve_shell_context,
+    resolve_shell_working_dir,
+)
 from fast_agent.ui.prompt.special_commands import handle_special_commands_async
 from fast_agent.ui.prompt.status_bar import (
     ShellToolbarState,
     ToolbarRenderCache,
+    active_process_count,
     render_input_toolbar,
     resolve_active_llm,
+    resolve_cache_warmer,
 )
 from fast_agent.ui.prompt.status_bar.service_tier import cycle_service_tier
 from fast_agent.utils.env import env_flag
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
-    from pathlib import Path
+    from collections.abc import Awaitable, Callable, Iterable
 
     from fast_agent.agents.agent_types import AgentType
     from fast_agent.core.agent_app import AgentApp
@@ -118,6 +137,11 @@ ModelSettingT = TypeVar("ModelSettingT")
 
 class _LazyAgentCompleter(Completer):
     def __init__(self, **kwargs: Any) -> None:
+        if "owner_loop" not in kwargs:
+            try:
+                kwargs["owner_loop"] = asyncio.get_running_loop()
+            except RuntimeError:
+                kwargs["owner_loop"] = None
         self._kwargs = kwargs
         self._delegate: Completer | None = None
         self._lock = threading.Lock()
@@ -134,6 +158,11 @@ class _LazyAgentCompleter(Completer):
 
     def get_completions(self, document: Any, complete_event: Any):
         yield from self._get_delegate().get_completions(document, complete_event)
+
+
+def build_lazy_agent_completer(**kwargs: Any) -> Completer:
+    """Create a lazily initialized, thread-safe AgentCompleter."""
+    return _LazyAgentCompleter(**kwargs)
 
 
 def _env_float(name: str, default: float) -> float:
@@ -247,21 +276,6 @@ def parse_special_input(text: str) -> str | CommandPayload:
     from fast_agent.ui.prompt.parser import parse_special_input as _parse_special_input
 
     return _parse_special_input(text)
-
-
-@dataclass(slots=True)
-class ShellInputContext:
-    enabled: bool = False
-    access_modes: tuple[str, ...] = ()
-    name: str | None = None
-    runtime: Any | None = None
-    working_dir: Path | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class ResolvedShellInput:
-    context: ShellInputContext
-    agent: object | None = None
 
 
 @dataclass(slots=True)
@@ -493,100 +507,6 @@ def _llm_supports_clipboard_image_paste(llm: "FastAgentLLMProtocol | None") -> b
     return model_info.supports_vision
 
 
-def _shell_agent_for_input(
-    *,
-    agent_name: str,
-    agent_provider: "AgentApp | None",
-) -> object | None:
-    if agent_provider is None:
-        return None
-    try:
-        return agent_provider._agent(agent_name)
-    except Exception:
-        return None
-
-
-def _sub_agent_shells(shell_agent: McpAgentProtocol) -> list[McpAgentProtocol]:
-    return [
-        child
-        for child in collect_tool_children(shell_agent)
-        if isinstance(child, McpAgentProtocol) and child.shell_runtime_enabled
-    ]
-
-
-def _shell_access_modes(
-    shell_agent: McpAgentProtocol,
-    sub_agent_shells: list[McpAgentProtocol],
-) -> tuple[tuple[str, ...], Any | None]:
-    if not sub_agent_shells:
-        return shell_agent.shell_access_modes, None
-
-    if not shell_agent.shell_runtime_enabled:
-        shell_runtime = sub_agent_shells[0].shell_runtime if len(sub_agent_shells) == 1 else None
-        return ("sub-agent",), shell_runtime
-
-    if "sub-agent" in shell_agent.shell_access_modes:
-        return shell_agent.shell_access_modes, None
-    return (*shell_agent.shell_access_modes, "sub-agent"), None
-
-
-def _populate_shell_runtime_context(
-    shell_context: ShellInputContext,
-    shell_runtime: Any | None,
-) -> None:
-    shell_context.runtime = shell_runtime
-    if not shell_context.enabled or shell_runtime is None:
-        return
-
-    runtime_info = shell_runtime.runtime_info()
-    shell_context.name = runtime_info.name
-    try:
-        shell_context.working_dir = shell_runtime.working_directory()
-    except Exception:
-        shell_context.working_dir = None
-
-
-def _resolve_shell_context(
-    *,
-    agent_name: str,
-    agent_provider: "AgentApp | None",
-) -> ResolvedShellInput:
-    shell_context = ShellInputContext()
-    shell_agent = _shell_agent_for_input(
-        agent_name=agent_name,
-        agent_provider=agent_provider,
-    )
-    if shell_agent is None:
-        return ResolvedShellInput(context=shell_context)
-
-    if not isinstance(shell_agent, McpAgentProtocol):
-        return ResolvedShellInput(context=shell_context, agent=shell_agent)
-
-    direct_shell_enabled = shell_agent.shell_runtime_enabled
-    sub_agent_shells = _sub_agent_shells(shell_agent)
-    shell_access_modes, shell_runtime = _shell_access_modes(
-        shell_agent,
-        sub_agent_shells,
-    )
-
-    if direct_shell_enabled:
-        shell_runtime = shell_agent.shell_runtime
-
-    shell_context.enabled = direct_shell_enabled or bool(sub_agent_shells)
-    shell_context.access_modes = shell_access_modes
-    _populate_shell_runtime_context(shell_context, shell_runtime)
-    return ResolvedShellInput(context=shell_context, agent=shell_agent)
-
-
-def resolve_shell_working_dir(
-    *,
-    agent_name: str,
-    agent_provider: "AgentApp | None",
-) -> Path | None:
-    shell_input = _resolve_shell_context(agent_name=agent_name, agent_provider=agent_provider)
-    return shell_input.context.working_dir
-
-
 def _build_prompt_text_resolver(
     *,
     session_factory: "Callable[[], PromptSession]",
@@ -595,7 +515,10 @@ def _build_prompt_text_resolver(
     show_default: bool,
     default: str,
     shell_enabled: bool,
+    is_human_input: bool = False,
 ) -> "Callable[[], HTML]":
+    shows_default = bool(show_default and default and default != "STOP")
+
     def _resolve_prompt_text() -> HTML:
         buffer_text = ""
         try:
@@ -605,6 +528,14 @@ def _build_prompt_text_resolver(
 
         if buffer_text.lstrip().startswith("!"):
             arrow_segment = "<ansired>❯</ansired>"
+        elif (
+            not buffer_text
+            and not is_human_input
+            and not shows_default
+            and current_hc_attachments().resuming
+        ):
+            # Idle, and hc children will wake this session when they report.
+            arrow_segment = "<ansicyan>⧗</ansicyan>"
         else:
             arrow_segment = "<ansibrightyellow>❯</ansibrightyellow>" if shell_enabled else "❯"
 
@@ -612,7 +543,7 @@ def _build_prompt_text_resolver(
             prompt_text = f"{arrow_segment} "
         else:
             prompt_text = f"<ansibrightblue>{agent_name}</ansibrightblue> {arrow_segment} "
-        if show_default and default and default != "STOP":
+        if shows_default:
             prompt_text = f"{prompt_text} [<ansigreen>{default}</ansigreen>] "
         return HTML(prompt_text)
 
@@ -733,10 +664,60 @@ async def _show_input_startup(
         is_human_input=is_human_input,
         session_manager=session_manager,
     )
+    if not is_human_input:
+        input_startup.show_image_gen_startup(
+            agent_name=agent_name,
+            agent_provider=agent_provider,
+        )
+        _sync_startup_output()
+        input_startup.show_legacy_tui_notice()
     if agent_provider and _startup_notices:
         _render_startup_notices(agent_name=agent_name, agent_provider=agent_provider)
     rich_print()
     help_message_shown = True
+
+
+def _resolve_background_waits(
+    agent_provider: "AgentApp | None",
+    agent_name: str,
+) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
+    if agent_provider is None:
+        return (), (), False
+    try:
+        agent = agent_provider._agent(agent_name)
+    except Exception:
+        return (), (), False
+    return active_background_waits(agent)
+
+
+async def refresh_session_attachments(
+    *, agent_name: str, agent_provider: "AgentApp | None", reuse_recent: bool = False
+) -> list[str]:
+    """Update what an idle session is still attached to (hc children and/or background MCP waits).
+
+    Feeds the toolbar and the terminal status message; returns the lines to
+    print when a turn ends.
+    """
+    in_hc = hc_terminal_id() is not None
+    attachments = (
+        await refresh_hc_attachments(reuse_recent=reuse_recent) if in_hc else HcAttachments()
+    )
+    background = active_process_count(agent_provider, agent_name) if in_hc else 0
+    event_waits, task_waits, event_wake_paused = _resolve_background_waits(
+        agent_provider, agent_name
+    )
+    if event_waits or task_waits:
+        attachments = replace(
+            attachments,
+            event_waits=event_waits,
+            task_waits=task_waits,
+            event_wake_paused=event_wake_paused,
+        )
+    if not in_hc and not attachments.has_background_waits:
+        report_session_attached(None)
+        return []
+    report_session_attached(format_status_summary(attachments, background))
+    return format_turn_end_lines(attachments, background)
 
 
 def _show_a2a_prompt_status(
@@ -765,6 +746,7 @@ async def get_enhanced_input(
     no_home_mode: bool = False,
     pre_populate_buffer: str = "",
     session_manager: "SessionManager | None" = None,
+    wait_for_wake: "Callable[[], Awaitable[None]] | None" = None,
 ) -> str | CommandPayload:
     """
     Enhanced input with advanced prompt_toolkit features.
@@ -783,6 +765,7 @@ async def get_enhanced_input(
         no_home_mode: Whether session operations should be disabled for --no-home mode
         pre_populate_buffer: Text to pre-populate in the input buffer for editing (one-off)
         session_manager: Optional session manager for session completions
+        wait_for_wake: Optional awaitable that ends the prompt with an EventWakeCommand
 
     Returns:
         User input string or parsed command payload
@@ -797,6 +780,10 @@ async def get_enhanced_input(
         agent_name=agent_name,
         agent_provider=agent_provider,
     )
+    if not is_human_input:
+        await refresh_session_attachments(
+            agent_name=agent_name, agent_provider=agent_provider, reuse_recent=True
+        )
     session: PromptSession | None = None
 
     def session_factory() -> PromptSession:
@@ -881,17 +868,32 @@ async def get_enhanced_input(
         show_default=show_default,
         default=default,
         shell_enabled=shell_input.context.enabled,
+        is_human_input=is_human_input,
     )
 
-    try:
-        return await run_prompt_once(
+    event_waits, task_waits, event_wake_paused = (
+        ((), (), False) if is_human_input else _resolve_background_waits(agent_provider, agent_name)
+    )
+    warming = (
+        nullcontext()
+        if is_human_input
+        else idle_cache_warming(
             session=session,
-            agent_name=agent_name,
-            default_agent_name=default_agent_name,
-            default_buffer=buffer_default,
-            resolve_prompt_text=resolve_prompt_text,
-            parse_special_input=parse_special_input,
+            warmer=resolve_cache_warmer(agent_provider, agent_name),
+            has_event_waits=bool((event_waits or task_waits) and not event_wake_paused),
         )
+    )
+    try:
+        async with warming:
+            return await run_prompt_once(
+                session=session,
+                agent_name=agent_name,
+                default_agent_name=default_agent_name,
+                default_buffer=buffer_default,
+                resolve_prompt_text=resolve_prompt_text,
+                parse_special_input=parse_special_input,
+                wait_for_wake=wait_for_wake,
+            )
     finally:
         await cleanup_prompt_session(
             session=session,

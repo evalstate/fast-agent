@@ -16,6 +16,7 @@ from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.template_render import extract_template_variables, render_template_text
 from fast_agent.interfaces import AgentProtocol
 from fast_agent.io.source_resolver import materialized_text_source
+from fast_agent.llm.pricing import price_turn_usage
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.usage_tracking import TurnUsage, UsageAccumulator, UsageReport, UsageSchema
 from fast_agent.mcp import mime_utils, resource_utils
@@ -54,7 +55,7 @@ def create_messages_with_resources(
     """
     Create a list of messages from content sections, with resources properly handled.
 
-    This implementation produces one message for each content section's text,
+    This implementation produces one message for each content section's non-empty text,
     followed by separate messages for each resource (with the same role type
     as the section they belong to).
 
@@ -73,7 +74,8 @@ def create_messages_with_resources(
         role = cast_message_role(section.role)
 
         # Add the text message
-        messages.append(create_content_message(section.text, role))
+        if section.text:
+            messages.append(create_content_message(section.text, role))
 
         # Add resource messages with the same role type as the section
         for resource_path in section.resources:
@@ -263,29 +265,40 @@ def _restore_usage_state(agent: AgentProtocol, snapshot: UsageAccumulator | None
     usage_accumulator.set_context_window_size(snapshot.context_window_size)
 
 
-def _extract_usage_payloads(messages: list[PromptMessageExtended]) -> list[dict[str, Any]]:
-    payloads: list[dict[str, Any]] = []
-    for message in messages:
-        channels = message.channels
-        if not isinstance(channels, dict):
+def usage_reports_from_message(message: PromptMessageExtended) -> list[UsageReport]:
+    """Decode persisted usage, using the message time for undated attempts."""
+    channels = message.channels
+    if not isinstance(channels, dict):
+        return []
+    usage_blocks = channels.get(FAST_AGENT_USAGE)
+    if not isinstance(usage_blocks, list):
+        return []
+
+    reports: list[UsageReport] = []
+    for block in usage_blocks:
+        block_text = get_text(block)
+        if not block_text:
             continue
-
-        usage_blocks = channels.get(FAST_AGENT_USAGE)
-        if not isinstance(usage_blocks, list):
+        try:
+            payload = json.loads(block_text)
+        except json.JSONDecodeError:
             continue
+        if not isinstance(payload, dict):
+            continue
+        report = _usage_report_from_payload(payload)
+        if report is None:
+            continue
+        # TurnUsage defaults to the current time for live observations. Never
+        # let loading a transcript count as a fresh request to the provider.
+        for attempt in report.provider_attempts:
+            if "timestamp" not in attempt.model_fields_set or attempt.timestamp is None:
+                attempt.timestamp = message.timestamp.timestamp() if message.timestamp else None
+        reports.append(report)
+    return reports
 
-        for block in usage_blocks:
-            block_text = get_text(block)
-            if not block_text:
-                continue
-            try:
-                payload = json.loads(block_text)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(payload, dict):
-                payloads.append(payload)
 
-    return payloads
+def _extract_usage_reports(messages: list[PromptMessageExtended]) -> list[UsageReport]:
+    return [report for message in messages for report in usage_reports_from_message(message)]
 
 
 def _usage_report_from_payload(payload: dict[str, Any]) -> UsageReport | None:
@@ -350,29 +363,21 @@ def _legacy_responses_usage_report(payload: dict[str, Any]) -> UsageReport | Non
     return UsageReport(provider_attempts=[attempt])
 
 
-def _rehydrate_responses_usage(
+def _rehydrate_usage(
     agent: AgentProtocol,
     messages: list[PromptMessageExtended],
 ) -> str | None:
     llm = agent.llm
-    if llm is None or llm.provider not in _RESPONSES_USAGE_PROVIDERS:
+    if llm is None:
         return None
 
-    payloads = _extract_usage_payloads(messages)
     usage_accumulator = llm.usage_accumulator
     if usage_accumulator is None:
         return None
 
     usage_accumulator.reset()
 
-    if not payloads:
-        return None
-
-    reports = [
-        report
-        for payload in payloads
-        if (report := _usage_report_from_payload(payload)) is not None
-    ]
+    reports = _extract_usage_reports(messages)
     if not reports:
         return None
 
@@ -384,6 +389,13 @@ def _rehydrate_responses_usage(
 
     history_model = reports[-1].final_attempt.model
     current_model = llm.model_name
+    if (
+        current_provider is Provider.HUGGINGFACE
+        and current_model
+        and current_model != history_model
+    ):
+        # HF records the wire suffix separately as upstream_provider.
+        current_model = current_model.rpartition(":")[0] or current_model
     if (
         not switched_responses_provider
         and isinstance(history_model, str)
@@ -400,9 +412,23 @@ def _rehydrate_responses_usage(
 
     for report in reports:
         for attempt in report.provider_attempts:
-            usage_accumulator.add_turn(attempt)
+            usage_accumulator.add_turn(_with_catalog_cost(attempt))
 
     return None
+
+
+def _with_catalog_cost(attempt: TurnUsage) -> TurnUsage:
+    """Fill a missing cost from the pricing catalog when it is an exact list price.
+
+    Subscription-equivalent estimates stay unset so they are re-derived (and still
+    marked approximate) wherever the attempt is priced.
+    """
+    if attempt.cost_usd is not None:
+        return attempt
+    priced = price_turn_usage(attempt)
+    if priced.cost_usd is None or priced.is_approx:
+        return attempt
+    return attempt.model_copy(update={"cost_usd": priced.cost_usd})
 
 
 def load_transcript_into_agent(
@@ -430,4 +456,4 @@ def rehydrate_usage_from_history(
 ) -> str | None:
     """Rebuild usage state from saved history without mutating transcript state."""
     messages = _history_messages(history)
-    return _rehydrate_responses_usage(agent, messages)
+    return _rehydrate_usage(agent, messages)

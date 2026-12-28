@@ -7,16 +7,24 @@ according to the ACP protocol.
 
 from __future__ import annotations
 
-import asyncio
 import sys
 import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
 import pytest
-from acp.helpers import text_block
+from acp.schema import TextContentBlock
 
 from fast_agent.mcp.common import create_namespaced_name
+from tests.support.acp_helpers import (
+    get_session_id as _get_session_id,
+)
+from tests.support.acp_helpers import (
+    get_stop_reason as _get_stop_reason,
+)
+from tests.support.acp_helpers import (
+    wait_for_notifications as _wait_for_notifications,
+)
 
 TEST_DIR = Path(__file__).parent
 if str(TEST_DIR) not in sys.path:
@@ -25,34 +33,12 @@ if str(TEST_DIR) not in sys.path:
 
 if TYPE_CHECKING:
     from acp.client.connection import ClientSideConnection
-    from acp.schema import InitializeResponse, PromptResponse, StopReason
+    from acp.schema import InitializeResponse, StopReason
     from test_client import TestClient
 
 pytestmark = pytest.mark.asyncio(loop_scope="module")
 
 END_TURN: StopReason = "end_turn"
-
-
-class _SessionResponse(Protocol):
-    session_id: str
-
-
-def _get_session_id(response: _SessionResponse) -> str:
-    return response.session_id
-
-
-def _get_stop_reason(response: PromptResponse) -> StopReason:
-    return response.stop_reason
-
-
-async def _wait_for_notifications(client: TestClient, count: int = 1, timeout: float = 2.0) -> None:
-    """Wait for the ACP client to receive specified number of notifications."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
-    while loop.time() < deadline:
-        if len(client.notifications) >= count:
-            return
-        await asyncio.sleep(0.05)
 
 
 def _tool_executed_successfully(client: TestClient) -> bool:
@@ -70,10 +56,10 @@ def _tool_executed_successfully(client: TestClient) -> bool:
 
 @pytest.mark.integration
 async def test_permission_request_sent_when_tool_called(
-    acp_permissions: tuple[ClientSideConnection, TestClient, InitializeResponse],
+    acp_permissions: tuple[ClientSideConnection, TestClient, InitializeResponse, Path],
 ) -> None:
     """Test that a permission request is sent when a tool is called."""
-    connection, client, _init_response = acp_permissions
+    connection, client, _init_response, _home = acp_permissions
     # Queue a rejection so the tool doesn't actually execute
     client.queue_permission_cancelled()
 
@@ -85,7 +71,7 @@ async def test_permission_request_sent_when_tool_called(
     tool_name = create_namespaced_name("progress_test", "progress_task")
     prompt_text = f'***CALL_TOOL {tool_name} {{"steps": 1}}'
     prompt_response = await connection.prompt(
-        session_id=session_id, prompt=[text_block(prompt_text)]
+        session_id=session_id, prompt=[TextContentBlock(text=prompt_text)]
     )
 
     # The tool should have been denied (permission cancelled)
@@ -102,10 +88,10 @@ async def test_permission_request_sent_when_tool_called(
 
 @pytest.mark.integration
 async def test_allow_once_permits_execution_without_persistence(
-    acp_permissions: tuple[ClientSideConnection, TestClient, InitializeResponse],
+    acp_permissions: tuple[ClientSideConnection, TestClient, InitializeResponse, Path],
 ) -> None:
     """Test that allow_once permits execution but doesn't persist."""
-    connection, client, _init_response = acp_permissions
+    connection, client, _init_response, home = acp_permissions
     # Queue allow_once
     client.queue_permission_selected("allow_once")
 
@@ -118,7 +104,7 @@ async def test_allow_once_permits_execution_without_persistence(
         tool_name = create_namespaced_name("progress_test", "progress_task")
         prompt_text = f'***CALL_TOOL {tool_name} {{"steps": 1}}'
         prompt_response = await connection.prompt(
-            session_id=session_id, prompt=[text_block(prompt_text)]
+            session_id=session_id, prompt=[TextContentBlock(text=prompt_text)]
         )
 
         # The tool should have executed successfully
@@ -131,16 +117,16 @@ async def test_allow_once_permits_execution_without_persistence(
         assert _tool_executed_successfully(client), "Tool should have executed with allow_once"
 
         # No auths.md file should exist (allow_once doesn't persist)
-        auths_file = Path(tmpdir) / ".fast-agent" / "auths.md"
+        auths_file = home / "auths.md"
         assert not auths_file.exists()
 
 
 @pytest.mark.integration
 async def test_allow_always_persists(
-    acp_permissions: tuple[ClientSideConnection, TestClient, InitializeResponse],
+    acp_permissions: tuple[ClientSideConnection, TestClient, InitializeResponse, Path],
 ) -> None:
     """Test that allow_always permits execution and persists."""
-    connection, client, _init_response = acp_permissions
+    connection, client, _init_response, home = acp_permissions
     # Queue allow_always
     client.queue_permission_selected("allow_always")
 
@@ -153,7 +139,7 @@ async def test_allow_always_persists(
         tool_name = create_namespaced_name("progress_test", "progress_task")
         prompt_text = f'***CALL_TOOL {tool_name} {{"steps": 1}}'
         prompt_response = await connection.prompt(
-            session_id=session_id, prompt=[text_block(prompt_text)]
+            session_id=session_id, prompt=[TextContentBlock(text=prompt_text)]
         )
 
         # The tool should have executed successfully
@@ -166,19 +152,31 @@ async def test_allow_always_persists(
         assert _tool_executed_successfully(client), "Tool should have executed with allow_always"
 
         # auths.md file should exist with allow_always
-        auths_file = Path(tmpdir) / ".fast-agent" / "auths.md"
+        auths_file = home / "auths.md"
         assert auths_file.exists()
         content = auths_file.read_text()
         assert "allow_always" in content
         assert "progress_task" in content
+        assert not (Path(tmpdir) / ".fast-agent" / "auths.md").exists()
+
+        # The same live session must ask again after the configured home is reset.
+        await connection.prompt(
+            session_id=session_id, prompt=[TextContentBlock(text="/status authreset")]
+        )
+        assert not auths_file.exists()
+        client.reset()
+        client.queue_permission_selected("reject_once")
+        await connection.prompt(session_id=session_id, prompt=[TextContentBlock(text=prompt_text)])
+        assert not client.permission_outcomes
+        assert not _tool_executed_successfully(client)
 
 
 @pytest.mark.integration
 async def test_reject_once_blocks_without_persistence(
-    acp_permissions: tuple[ClientSideConnection, TestClient, InitializeResponse],
+    acp_permissions: tuple[ClientSideConnection, TestClient, InitializeResponse, Path],
 ) -> None:
     """Test that reject_once blocks execution but doesn't persist."""
-    connection, client, _init_response = acp_permissions
+    connection, client, _init_response, home = acp_permissions
     # Queue reject_once
     client.queue_permission_selected("reject_once")
 
@@ -191,7 +189,7 @@ async def test_reject_once_blocks_without_persistence(
         tool_name = create_namespaced_name("progress_test", "progress_task")
         prompt_text = f'***CALL_TOOL {tool_name} {{"steps": 1}}'
         prompt_response = await connection.prompt(
-            session_id=session_id, prompt=[text_block(prompt_text)]
+            session_id=session_id, prompt=[TextContentBlock(text=prompt_text)]
         )
 
         # The tool should have been rejected
@@ -206,16 +204,16 @@ async def test_reject_once_blocks_without_persistence(
         )
 
         # No auths.md file should exist (reject_once doesn't persist)
-        auths_file = Path(tmpdir) / ".fast-agent" / "auths.md"
+        auths_file = home / "auths.md"
         assert not auths_file.exists()
 
 
 @pytest.mark.integration
 async def test_reject_always_blocks_and_persists(
-    acp_permissions: tuple[ClientSideConnection, TestClient, InitializeResponse],
+    acp_permissions: tuple[ClientSideConnection, TestClient, InitializeResponse, Path],
 ) -> None:
     """Test that reject_always blocks execution and persists."""
-    connection, client, _init_response = acp_permissions
+    connection, client, _init_response, home = acp_permissions
     # Queue reject_always
     client.queue_permission_selected("reject_always")
 
@@ -228,7 +226,7 @@ async def test_reject_always_blocks_and_persists(
         tool_name = create_namespaced_name("progress_test", "progress_task")
         prompt_text = f'***CALL_TOOL {tool_name} {{"steps": 1}}'
         prompt_response = await connection.prompt(
-            session_id=session_id, prompt=[text_block(prompt_text)]
+            session_id=session_id, prompt=[TextContentBlock(text=prompt_text)]
         )
 
         # The tool should have been rejected
@@ -243,7 +241,7 @@ async def test_reject_always_blocks_and_persists(
         )
 
         # auths.md file should exist with reject_always
-        auths_file = Path(tmpdir) / ".fast-agent" / "auths.md"
+        auths_file = home / "auths.md"
         assert auths_file.exists()
         content = auths_file.read_text()
         assert "reject_always" in content
@@ -266,7 +264,7 @@ async def test_no_permissions_flag_disables_checks(
     tool_name = create_namespaced_name("progress_test", "progress_task")
     prompt_text = f'***CALL_TOOL {tool_name} {{"steps": 1}}'
     prompt_response = await connection.prompt(
-        session_id=session_id, prompt=[text_block(prompt_text)]
+        session_id=session_id, prompt=[TextContentBlock(text=prompt_text)]
     )
 
     # The tool should have executed without permission request

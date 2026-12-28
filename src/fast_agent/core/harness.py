@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import re
 import sys
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar
 
@@ -18,6 +18,7 @@ from fast_agent.core.agent_instance_factory import (
     CallableAgentInstanceFactory,
 )
 from fast_agent.core.exceptions import PromptExitError
+from fast_agent.core.exit_status import block_fast_exit, exit_status, mark_exit_ready
 from fast_agent.core.harness_persistence import (
     CallbackHarnessSessionPersistence,
     FileHarnessSessionPersistence,
@@ -25,7 +26,11 @@ from fast_agent.core.harness_persistence import (
 )
 from fast_agent.core.live_session_registry import InMemoryLiveSessionRegistry
 from fast_agent.core.run_lifecycle import FastAgentRunLifecycle, FastAgentRunLifecycleState
-from fast_agent.core.shutdown import TUI_SHUTDOWN_TIMEOUT_SECONDS, ShutdownBudget
+from fast_agent.core.shutdown import (
+    TUI_SHUTDOWN_TIMEOUT_SECONDS,
+    ShutdownBudget,
+    suppress_shutdown_error,
+)
 from fast_agent.tools.environment_registry import environment_name
 from fast_agent.types import (
     AgentAuth,
@@ -46,7 +51,9 @@ if TYPE_CHECKING:
     from fast_agent.core.harness_app import HarnessApp
     from fast_agent.history.compaction import CompactionResult
     from fast_agent.interfaces import AgentProtocol
+    from fast_agent.session.hydrator import SessionHydrationPolicy
     from fast_agent.session.session_manager import Session, SessionManager
+    from fast_agent.session.terminal_pointers import HcParentSessionTarget
     from fast_agent.tools.environment_registry import EnvironmentSelection
     from fast_agent.tools.execution_environment import ShellEnvironment, ShellExecutionResult
     from fast_agent.tools.local_shell_executor import LocalEnvironment
@@ -115,13 +122,8 @@ class HarnessSession:
         request_params: RequestParams | None = None,
     ) -> str:
         """Send a message and return assistant text."""
-        agent = await self._begin_operation("send", agent_name)
-        try:
-            result = await agent.send(message, request_params)
-            await self._save_persisted_history(agent)
-            return result
-        finally:
-            await self._end_operation("send")
+        async with self._persisted_operation("send", agent_name) as agent:
+            return await agent.send(message, request_params)
 
     async def generate(
         self,
@@ -131,13 +133,8 @@ class HarnessSession:
         request_params: RequestParams | None = None,
     ) -> PromptMessageExtended:
         """Generate a message and return the full assistant message."""
-        agent = await self._begin_operation("generate", agent_name)
-        try:
-            result = await agent.generate(messages, request_params)
-            await self._save_persisted_history(agent)
-            return result
-        finally:
-            await self._end_operation("generate")
+        async with self._persisted_operation("generate", agent_name) as agent:
+            return await agent.generate(messages, request_params)
 
     async def invoke(self, request: AgentRequest) -> AgentResponse:
         """Invoke the session's target agent using an AgentRequest envelope."""
@@ -158,13 +155,8 @@ class HarnessSession:
         request_params: RequestParams | None = None,
     ) -> tuple[ModelT | None, PromptMessageExtended]:
         """Generate structured output parsed as a Pydantic model."""
-        agent = await self._begin_operation("structured", agent_name)
-        try:
-            result = await agent.structured(messages, model, request_params)
-            await self._save_persisted_history(agent)
-            return result
-        finally:
-            await self._end_operation("structured")
+        async with self._persisted_operation("structured", agent_name) as agent:
+            return await agent.structured(messages, model, request_params)
 
     async def structured_schema(
         self,
@@ -175,13 +167,8 @@ class HarnessSession:
         request_params: RequestParams | None = None,
     ) -> tuple[Any | None, PromptMessageExtended]:
         """Generate structured JSON validated against a raw schema."""
-        agent = await self._begin_operation("structured_schema", agent_name)
-        try:
-            result = await agent.structured_schema(messages, schema, request_params)
-            await self._save_persisted_history(agent)
-            return result
-        finally:
-            await self._end_operation("structured_schema")
+        async with self._persisted_operation("structured_schema", agent_name) as agent:
+            return await agent.structured_schema(messages, schema, request_params)
 
     async def clear(
         self,
@@ -190,12 +177,8 @@ class HarnessSession:
         clear_prompts: bool = False,
     ) -> None:
         """Clear conversation state for the resolved target agent."""
-        agent = await self._begin_operation("clear", agent_name)
-        try:
+        async with self._persisted_operation("clear", agent_name) as agent:
             agent.clear(clear_prompts=clear_prompts)
-            await self._save_persisted_history(agent)
-        finally:
-            await self._end_operation("clear")
 
     async def compact(
         self,
@@ -221,17 +204,12 @@ class HarnessSession:
             compact_conversation,
         )
 
-        agent = await self._begin_operation("compact", agent_name)
-        try:
-            result = await compact_conversation(
+        async with self._persisted_operation("compact", agent_name) as agent:
+            return await compact_conversation(
                 cast("CompactableAgent", agent),
                 settings=self._compaction_settings(agent),
                 instructions=instructions,
             )
-            await self._save_persisted_history(agent)
-            return result
-        finally:
-            await self._end_operation("compact")
 
     async def shell(
         self,
@@ -256,6 +234,17 @@ class HarnessSession:
     async def delete(self) -> None:
         """Delete this session and dispose its owned instance."""
         await self._manager.delete(self.id)
+
+    @asynccontextmanager
+    async def _persisted_operation(
+        self, operation: str, agent_name: str | None
+    ) -> AsyncGenerator[AgentProtocol]:
+        agent = await self._begin_operation(operation, agent_name)
+        try:
+            yield agent
+            await self._save_persisted_history(agent)
+        finally:
+            await self._end_operation(operation)
 
     async def _begin_operation(
         self,
@@ -418,6 +407,13 @@ class HarnessSessions:
         if record is None:
             return
 
+    async def close(self, session_id: str | None = None) -> None:
+        """Release a live session's instance, keeping any persisted history."""
+        await self._registry.delete(
+            _normalize_session_id(session_id),
+            before_delete=self._raise_if_active,
+        )
+
     async def _delete_persisted_record(self, record: _HarnessSessionRecord) -> None:
         if self._persistence is None:
             return
@@ -503,7 +499,7 @@ class HarnessSessions:
             manager = persistence_handle.manager
             persistence_handle.delete_if_empty()
             if manager is not None:
-                manager.release_session(persistence_handle.info.name)
+                manager.release_session(persistence_handle.session_id)
 
     @staticmethod
     def _raise_if_active(record: _HarnessSessionRecord) -> None:
@@ -523,10 +519,14 @@ class AgentHarness:
         *,
         model: str | None = None,
         environment: EnvironmentSelection = None,
+        hc_parent: HcParentSessionTarget | None = None,
+        hydration_policy: SessionHydrationPolicy | None = None,
     ) -> None:
         self._fast_agent = fast_agent
         self._model = model
         self._environment_selection = environment
+        self._hc_parent = hc_parent
+        self._hydration_policy = hydration_policy
         self._sessions: HarnessSessions | None = None
         self._runtime: RunRuntime | None = None
         self._settings: RunSettings | None = None
@@ -613,6 +613,18 @@ class AgentHarness:
         exc: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
+        if exc_type is not None and not isinstance(exc, PromptExitError):
+            block_fast_exit("harness.error")
+        # __aenter__ calls us on partial initialization, too.
+        if (
+            self._sessions is None
+            or self._runtime is None
+            or self._local_environment is None
+            or self._lifecycle is None
+            or self._lifecycle_state is None
+        ):
+            block_fast_exit("harness.incomplete")
+
         shutdown_budget = (
             ShutdownBudget(TUI_SHUTDOWN_TIMEOUT_SECONDS, reason="interactive_exit")
             if isinstance(exc, PromptExitError)
@@ -636,16 +648,18 @@ class AgentHarness:
             async def close_runtime() -> None:
                 assert self._runtime is not None
                 for instance in list(self._runtime.managed_instances):
-                    with suppress(Exception):
+                    with suppress_shutdown_error("instance.shutdown"):
                         await self._dispose_instance(instance)
                 if (
                     self._shell_environment is not None
                     and environment_name(self._shell_environment) is not None
                 ):
-                    with suppress(Exception):
+                    with suppress_shutdown_error("environment"):
                         await self._shell_environment.close()
+                else:
+                    block_fast_exit("environment.unmanaged")
                 if self._local_environment is not None:
-                    with suppress(Exception):
+                    with suppress_shutdown_error("harness.local"):
                         await self._local_environment.close()
 
             if shutdown_budget is None:
@@ -673,6 +687,9 @@ class AgentHarness:
 
         if shutdown_budget is not None:
             shutdown_budget.complete()
+
+        if (status := exit_status.get()) is not None and not status.blockers:
+            mark_exit_ready("runtime")
 
     async def session(
         self,
@@ -801,7 +818,9 @@ class AgentHarness:
         settings = self._fast_agent.context.config
         if settings is None or settings._fast_agent_no_home or not settings.session_history:
             return None
-        return FileHarnessSessionPersistence(settings.home)
+        return FileHarnessSessionPersistence(
+            settings.home, hc_parent=self._hc_parent, hydration_policy=self._hydration_policy
+        )
 
     async def _create_instance(self) -> AgentInstance:
         if self._runtime is None:
@@ -854,7 +873,12 @@ class AgentHarness:
         if self._runtime is None:
             await instance.shutdown()
             return
-        await self._fast_agent._dispose_agent_instance(self._runtime, instance)
+        # The session registry suppresses disposal errors to keep closing other sessions.
+        try:
+            await self._fast_agent._dispose_agent_instance(self._runtime, instance)
+        except Exception:
+            block_fast_exit("instance.shutdown.failed")
+            raise
 
 
 def _resolve_instance_factory(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 from typing import Any
 
 import pytest
@@ -9,6 +10,7 @@ from mcp_types import (
     ElicitRequestURLParams,
     ElicitResult,
     ListRootsResult,
+    NotificationParams,
     ProgressNotification,
     ProgressNotificationParams,
     SamplingMessage,
@@ -96,6 +98,7 @@ async def test_runtime_sampling_callback_captures_fast_agent_configuration(
         agent_model: str | None,
         api_key: str | None,
         app_context: Context | None,
+        agent_target: object,
     ) -> object:
         captured.update(
             params=params,
@@ -104,6 +107,7 @@ async def test_runtime_sampling_callback_captures_fast_agent_configuration(
             agent_model=agent_model,
             api_key=api_key,
             app_context=app_context,
+            agent_target=agent_target,
         )
         return "sampled"
 
@@ -137,6 +141,7 @@ async def test_runtime_sampling_callback_captures_fast_agent_configuration(
         "agent_model": "restored-model",
         "api_key": "agent-key",
         "app_context": app_context,
+        "agent_target": None,
     }
     assert runtime.sampling_capabilities is not None
 
@@ -173,46 +178,37 @@ async def test_runtime_forms_callback_queues_url_elicitation() -> None:
 
 
 @pytest.mark.asyncio
-async def test_runtime_forwards_server_notifications_to_aggregator() -> None:
+@pytest.mark.parametrize("subscribed", [False, True], ids=["legacy", "subscription"])
+async def test_tool_list_notification_is_forwarded_but_not_refreshed_twice(
+    subscribed: bool,
+) -> None:
     received: list[tuple[str, object]] = []
+    refreshes: list[str] = []
 
     async def notify(server_name: str, notification: object) -> None:
         received.append((server_name, notification))
 
+    async def refresh(server_name: str) -> None:
+        refreshes.append(server_name)
+
     aggregator = object.__new__(MCPAggregator)
     aggregator.server_notification_callback = notify
-
     runtime = MCPClientCallbackRuntime(
-        server_name="notifier",
+        server_name="dynamic",
         server_config=None,
         aggregator=aggregator,
+        tool_list_changed_callback=refresh,
         context=_context(),
     )
     notification = ToolListChangedNotification()
+    if subscribed:
+        notification.params = NotificationParams(meta={"io.modelcontextprotocol/subscriptionId": 0})
 
     await runtime.message_handler(notification)
     await asyncio.sleep(0)
 
-    assert received == [("notifier", notification)]
-
-
-@pytest.mark.asyncio
-async def test_runtime_dispatches_legacy_tool_list_notification() -> None:
-    refreshed = asyncio.Event()
-
-    async def refresh(server_name: str) -> None:
-        assert server_name == "dynamic"
-        refreshed.set()
-
-    runtime = MCPClientCallbackRuntime(
-        server_name="dynamic",
-        server_config=None,
-        tool_list_changed_callback=refresh,
-        context=_context(),
-    )
-
-    await runtime.message_handler(ToolListChangedNotification())
-    await asyncio.wait_for(refreshed.wait(), timeout=1)
+    assert received == [("dynamic", notification)]
+    assert refreshes == ([] if subscribed else ["dynamic"])
 
 
 @pytest.mark.parametrize(
@@ -260,3 +256,55 @@ async def test_runtime_records_progress_on_bound_transport_channel(
     assert channel is not None
     assert channel.notification_count == 1
     assert channel.last_message_summary == "notify notifications/progress"
+
+
+def _queue(runtime: MCPClientCallbackRuntime, url: str) -> None:
+    runtime.queue_url_elicitation(message="Sign in", url=url, elicitation_id=url)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_requests_keep_their_own_url_elicitations() -> None:
+    runtime = MCPClientCallbackRuntime(server_name="identity", server_config=None)
+    a_queued = asyncio.Event()
+    b_failed = asyncio.Event()
+
+    async def request_a() -> list[str]:
+        with runtime.url_elicitation_scope() as scope:
+            _queue(runtime, "https://a.test")
+            a_queued.set()
+            await b_failed.wait()
+            return [item.url for item in runtime.consume_url_elicitations(scope)]
+
+    async def request_b_fails() -> None:
+        await a_queued.wait()
+        try:
+            with runtime.url_elicitation_scope():
+                _queue(runtime, "https://b.test")
+                raise RuntimeError("request failed")
+        except RuntimeError:
+            b_failed.set()
+
+    a_urls, _ = await asyncio.gather(request_a(), request_b_fails())
+
+    assert a_urls == ["https://a.test"]
+
+
+@pytest.mark.asyncio
+async def test_uncorrelated_url_elicitations_attach_to_next_completed_request() -> None:
+    runtime = MCPClientCallbackRuntime(server_name="identity", server_config=None)
+    _queue(runtime, "https://stale.test")
+
+    with runtime.url_elicitation_scope() as first:
+        with runtime.url_elicitation_scope() as second:
+            # Legacy server requests arrive on the receive loop, outside any request scope.
+            async def receive_loop() -> None:
+                _queue(runtime, "https://x.test")
+
+            await asyncio.get_running_loop().create_task(
+                receive_loop(), context=contextvars.Context()
+            )
+            first_urls = [item.url for item in runtime.consume_url_elicitations(first)]
+        second_urls = [item.url for item in runtime.consume_url_elicitations(second)]
+
+    assert first_urls == ["https://x.test"]
+    assert second_urls == []

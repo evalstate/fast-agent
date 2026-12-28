@@ -1,5 +1,5 @@
 {
-  "pmd_version": "7.27.0",
+  "pmd_version": "7.29.0",
   "minimum_tokens": 100,
   "findings": [
     {
@@ -30,40 +30,31 @@
       "rationale": "Typer requires explicit callback signatures for command introspection and help output."
     },
     {
-      "tokens": 122,
+      "tokens": 157,
       "paths": [
         "fast_agent/llm/model_factory.py",
         "fast_agent/llm/model_factory.py"
       ],
-      "code_hash": "192ecc05a818afb5f0f3ef2e0a7bbb6853e7ec76bd947dd820d93202b97e0612",
+      "code_hash": "6a323f210fda793588576a5506c944e42c81ca92444cfbe33e61308c518175fb",
       "rationale": "Model configuration and frozen query overrides intentionally expose parallel typed fields with distinct semantics."
     },
     {
-      "tokens": 116,
-      "paths": [
-        "fast_agent/llm/provider/openai/openresponses_streaming.py",
-        "fast_agent/llm/provider/openai/responses_streaming.py"
-      ],
-      "code_hash": "017aead745c6e9938427e479f01014560c16549389a9e524459e9ef800ab346d",
-      "rationale": "TYPE_CHECKING host contracts intentionally document the requirements of two independent streaming mixins."
-    },
-    {
-      "tokens": 107,
+      "tokens": 131,
       "paths": [
         "fast_agent/cli/runtime/request_builders.py",
         "fast_agent/cli/runtime/request_builders.py"
       ],
-      "code_hash": "c0307832b13397b0ddd1ffe7b812267d87adad10c63153bc774d88ccdb4e65f8",
+      "code_hash": "9c9d2f2f4c29cba17f17018400f84b94f04a3c8c4d299babd9bb949489a487a1",
       "rationale": "Public request-building boundaries intentionally retain explicit typed keyword signatures."
     },
     {
-      "tokens": 100,
+      "tokens": 121,
       "paths": [
-        "fast_agent/tools/docker_shell_environment.py",
-        "fast_agent/tools/local_shell_executor.py"
+        "fast_agent/cli/runtime/request_builders.py",
+        "fast_agent/cli/runtime/request_builders.py"
       ],
-      "code_hash": "da6b65a264e8c74eab513a7313c2df608922d85ab53a739e1b662394052476a5",
-      "rationale": "Local and Docker executors intentionally adapt separate process lifecycles to the shared output tailer contract."
+      "code_hash": "2f0a04b2fa18e089ad7f6d3da7f1027bb469462987dfe4dfa7aadc7196ce3f7d",
+      "rationale": "Public request-building boundaries intentionally retain explicit typed keyword signatures."
     }
   ]
 }

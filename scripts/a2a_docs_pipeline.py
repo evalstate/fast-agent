@@ -4,6 +4,7 @@
 This script keeps docs examples, smoke-test commands, and captured output aligned.
 It starts the deterministic fake A2A server, runs the documented CLI examples,
 and writes the snippets consumed by docs/docs/a2a/getting-started.md.
+The record command captures the Live client and a local passthrough server in a PTY.
 
 Usage:
     uv run scripts/a2a_docs_pipeline.py generate
@@ -15,6 +16,8 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
+import os
 import shlex
 import subprocess
 import sys
@@ -237,21 +240,13 @@ def check() -> None:
             missing_or_changed.append(f"{page.relative_to(ROOT)} still contains {stale_text}")
 
     page_assets = {
-        DOCS_A2A / "client.md": {
-            'data-fa-asciinema-cast="../../assets/a2a/a2a-client-input-required.cast"',
-            'data-fa-asciinema-rows="18"',
-        },
-        DOCS_A2A / "server.md": {
-            'data-fa-asciinema-cast="../../assets/a2a/a2a-server-card.cast"',
-            'data-fa-asciinema-cols="104"',
-            'data-fa-asciinema-rows="20"',
-        },
+        DOCS_A2A / "client.md": "a2a-client-input-required.cast",
+        DOCS_A2A / "server.md": "a2a-server-card.cast",
     }
-    for asset_page, required_texts in page_assets.items():
+    for asset_page, cast in page_assets.items():
         asset_page_text = asset_page.read_text(encoding="utf-8") if asset_page.exists() else ""
-        for required_text in required_texts:
-            if required_text not in asset_page_text:
-                missing_or_changed.append(f"{asset_page.relative_to(ROOT)} missing {required_text}")
+        if f'data-fa-asciinema-cast="../../assets/a2a/{cast}"' not in asset_page_text:
+            missing_or_changed.append(f"{asset_page.relative_to(ROOT)} missing embed for {cast}")
         for stale_text in [
             "AsciinemaPlayer.create",
             "a2a-terminal-demo",
@@ -271,92 +266,196 @@ def check() -> None:
         )
 
 
-def _record_input_required(driver: Path) -> None:
-    driver.write_text(
-        f"""#!/usr/bin/env bash
+_RECORDING_DRIVER = r"""#!/bin/bash
 set -euo pipefail
-printf '\\033[1;35mfast-agent ▸\\033[0m need input\\r\\n'
-printf '\\033[1;33mA2A task TASK_STATE_INPUT_REQUIRED:\\033[0m Please provide the missing value.\\r\\n'
-printf '\\033[2m/a2a status a2a_remote\\033[0m\\r\\n'
-printf '\\033[1mA2A status: a2a_remote\\033[0m\\r\\n'
-printf '  URL: \\033[4;36m{BASE_URL}\\033[0m\\r\\n'
-printf '  Transport: \\033[36mJSONRPC\\033[0m\\r\\n'
-printf '  Context: \\033[32m7b7c8d9e\\033[0m\\r\\n'
-printf '  Task: \\033[33mtask-input-001\\033[0m\\r\\n'
-printf '  Last state: \\033[33mTASK_STATE_INPUT_REQUIRED\\033[0m\\r\\n'
-printf '  Client transport: \\033[36mJsonRpcTransport\\033[0m\\r\\n'
-printf '\\033[1;35mfast-agent ▸\\033[0m blue\\r\\n'
-printf '\\033[32minput received: blue\\033[0m\\r\\n'
-printf '\\033[2mTask cleared after completion; context preserved for the next turn.\\033[0m\\r\\n'
+PORT=$1
+ROOT=$2
+CARD="http://127.0.0.1:$PORT/.well-known/agent-card.json"
+
+# Do not accidentally record against a different process on the demo port.
+python - "$PORT" <<'PYTHON'
+import socket
+import sys
+
+with socket.socket() as listener:
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", int(sys.argv[1])))
+PYTHON
+
+stop_server() {
+  kill "$SERVER_PID" 2>/dev/null || true
+  wait "$SERVER_PID" 2>/dev/null || true
+}
+
+wait_for_card() {
+  for _ in {1..80}; do
+    kill -0 "$SERVER_PID" 2>/dev/null || break
+    if curl -fsS --max-time 1 "$CARD" >/dev/null 2>&1; then
+      return
+    fi
+    sleep 0.1
+  done
+  echo "The local A2A server did not start." >&2
+  cat server.log >&2
+  return 1
+}
+"""
+
+
+def _record_a2a_cast(
+    driver: Path,
+    script: str,
+    *,
+    output: Path,
+    title: str,
+    port: int,
+    cols: int,
+    rows: int,
+    idle_time_limit: float,
+) -> None:
+    driver = driver.resolve()
+    driver.write_text(_RECORDING_DRIVER + script, encoding="utf-8")
+    with tempfile.TemporaryDirectory(prefix="capture-", dir=driver.parent) as temporary:
+        workspace = Path(temporary)
+        home = workspace / "home"
+        home.mkdir()
+        # Use the current project's installed checkout without exposing checkout config.
+        env = {
+            "HOME": str(home),
+            "PATH": os.pathsep.join((str(Path(sys.executable).parent), os.environ["PATH"])),
+            "SHELL": "/bin/bash",
+            "TERM": "xterm-256color",
+            "COLORTERM": "truecolor",
+            "LANG": "C.UTF-8",
+            "FAST_AGENT_KEYRING_NOTICE": "0",
+        }
+        cast = workspace / output.name
+        record_asciinema_cast(
+            output=cast,
+            title=title,
+            command=f"exec /bin/bash {_shell_quote(driver)} {port} {_shell_quote(ROOT)}",
+            cols=cols,
+            rows=rows,
+            idle_time_limit=idle_time_limit,
+            cwd=workspace,
+            env=env,
+        )
+        header, *lines = cast.read_text(encoding="utf-8").splitlines()
+        events = [json.loads(line) for line in lines]
+        # Trim launch latency; preserve the pauses between actual terminal events.
+        start = events[0][0]
+        for event in events:
+            event[0] = round(event[0] - start, 6)
+        _write(output, "\n".join([header, *(json.dumps(event) for event in events)]) + "\n")
+
+
+def _record_input_required(driver: Path) -> None:
+    _record_a2a_cast(
+        driver,
+        r"""
+mux() { tmux -S "$PWD/tmux.sock" -f /dev/null "$@"; }
+cleanup() {
+  mux kill-server 2>/dev/null || true
+  stop_server
+}
+wait_for_pane() {
+  for _ in {1..80}; do
+    if [[ "$(mux capture-pane -pt demo)" == *"$1"* ]]; then
+      return
+    fi
+    sleep 0.1
+  done
+  printf 'The demo did not show %s\n' "$1" >&2
+  mux capture-pane -pt demo >&2 || true
+  return 1
+}
+type_text() {
+  local text=$1
+  for ((i=0; i<${#text}; i++)); do
+    mux send-keys -lt demo "${text:i:1}"
+    sleep 0.065
+  done
+  sleep 0.22
+  mux send-keys -t demo Enter
+}
+
+python "$ROOT/tests/integration/a2a/fake_server.py" --host 127.0.0.1 --port "$PORT" >server.log 2>&1 &
+SERVER_PID=$!
+trap cleanup EXIT
+wait_for_card
+read -r rows cols < <(stty size)
+mux new-session -d -s demo -x "$cols" -y "$rows" \
+  "exec fast-agent --no-update-check go --no-home --model passthrough --no-a2a-oauth \
+  --a2a http://127.0.0.1:$PORT --a2a-transport JSONRPC"
+mux set-option -t demo status off
+wait_for_pane 'a2a_remote'
+wait_for_pane '❯'
+# Open on the first meaningful turn, after the startup splash.
+mux send-keys -lt demo 'need input'
+mux send-keys -t demo Enter
+wait_for_pane 'Please provide the missing value.'
+
+(
+  trap 'mux detach-client -s demo 2>/dev/null || true' EXIT
+  sleep 1.75
+  type_text '/a2a tasks'
+  wait_for_pane '0 finished, 1 pending'
+  sleep 2.9
+  mux send-keys -t demo Escape
+  sleep 0.22
+  mux send-keys -t demo Escape
+  wait_for_pane 'needs input'
+  type_text 'blue'
+  wait_for_pane 'input received: blue'
+  sleep 2.15
+  type_text '/a2a tasks'
+  wait_for_pane 'TASK_STATE_COMPLETED'
+  sleep 1.5
+) &
+demo_pid=$!
+mux attach-session -t demo
+wait "$demo_pid"
 """,
-        encoding="utf-8",
-    )
-    driver.chmod(0o755)
-    record_asciinema_cast(
         output=ASSETS / "a2a-client-input-required.cast",
-        title="fast-agent A2A input-required continuation",
-        command=str(driver),
-        cols=96,
-        rows=18,
-        idle_time_limit=1,
+        title="fast-agent Live: continue a pending A2A task",
+        port=PORT,
+        cols=82,
+        rows=22,
+        idle_time_limit=3.0,
     )
 
 
 def _record_server_card(driver: Path) -> None:
-    driver.write_text(
-        f"""#!/usr/bin/env bash
-set -euo pipefail
-ROOT={_shell_quote(ROOT)}
-LOG=/tmp/a2a-docs-server-card.log
-cd "$ROOT"
-rm -f "$LOG"
-uv run fast-agent serve --transport a2a --host 0.0.0.0 --port 41241 --model passthrough >"$LOG" 2>&1 &
+    _record_a2a_cast(
+        driver,
+        r"""
+serve=(fast-agent serve a2a --host 127.0.0.1 --port "$PORT" --model passthrough)
+printf ' \033[1;36m❯\033[0m %s &\n' "${serve[*]}"
+"${serve[@]}" >server.log 2>&1 &
 SERVER_PID=$!
-cleanup() {{
-  kill "$SERVER_PID" 2>/dev/null || true
-  wait "$SERVER_PID" 2>/dev/null || true
-}}
-trap cleanup EXIT
+trap stop_server EXIT
+wait_for_card
+sleep 0.8
 
-for _ in $(seq 1 80); do
-  if curl -fsS -H 'Host: a2a.example.test:41241' 'http://127.0.0.1:41241/.well-known/agent-card.json' >/dev/null 2>&1; then
-    break
-  fi
-  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-    cat "$LOG"
-    exit 1
-  fi
-  sleep 0.25
-done
-curl -fsS -H 'Host: a2a.example.test:41241' 'http://127.0.0.1:41241/.well-known/agent-card.json' >/dev/null
-
-printf '\\033[1;36m$ uv run fast-agent serve --transport a2a --host 0.0.0.0 --port 41241 --model passthrough\\033[0m\\r\\n'
-printf 'fast-agent A2A server listening on http://0.0.0.0:41241\\r\\n'
-printf '\\033[1;36m$ curl -s -H "Host: a2a.example.test:41241" http://127.0.0.1:41241/.well-known/agent-card.json | python -m json.tool\\033[0m\\r\\n'
-curl -fsS -H 'Host: a2a.example.test:41241' 'http://127.0.0.1:41241/.well-known/agent-card.json' \\
-  | python -c 'import json, sys; print(json.dumps(json.load(sys.stdin)["supportedInterfaces"], indent=2))'
-printf '\\033[1;32mThe served card uses the hostname from the incoming card request.\\033[0m\\r\\n'
+filter='{name, supportedInterfaces}'
+printf '\n \033[1;36m❯\033[0m curl -fsS %s \\\n' "$CARD"
+printf "   | jq -C '%s'\n\n" "$filter"
+sleep 0.7
+curl -fsS --max-time 1 "$CARD" | JQ_COLORS='0;90:0;31:0;32:0;33:0;32:1;39:1;39:1;36' jq -C "$filter"
+sleep 2.4
+printf '\033[0m'
 """,
-        encoding="utf-8",
-    )
-    driver.chmod(0o755)
-    record_asciinema_cast(
         output=ASSETS / "a2a-server-card.cast",
-        title="fast-agent A2A server card and transports",
-        command=str(driver),
-        cols=104,
-        rows=20,
-        idle_time_limit=1,
+        title="fast-agent A2A: inspect a local AgentCard",
+        port=41241,
+        cols=82,
+        rows=22,
+        idle_time_limit=2.5,
     )
 
 
 def record() -> None:
-    generate()
-    try:
-        require_recording_tools()
-    except RuntimeError as exc:
-        print(f"{exc}; generated text snippets only", file=sys.stderr)
-        return
+    require_recording_tools(("asciinema", "tmux", "curl", "jq"))
 
     with tempfile.TemporaryDirectory(prefix="fast-agent-a2a-docs-") as temp_dir:
         temp_path = Path(temp_dir)

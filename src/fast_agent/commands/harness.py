@@ -22,8 +22,10 @@ from fast_agent.commands.handlers import prompts as prompt_handlers
 from fast_agent.commands.handlers import skills as skills_handlers
 from fast_agent.commands.handlers import tools as tools_handlers
 from fast_agent.commands.mcp_command_intents import (
+    MCP_CACHE_USAGE,
     is_mcp_server_name_action,
     is_mcp_top_level_action,
+    parse_mcp_cache_tokens,
     parse_mcp_no_args_tokens,
     parse_mcp_server_name_tokens,
 )
@@ -232,8 +234,8 @@ async def _render_status(agent: ToolAgent) -> str:
         return "No MCP servers are attached."
 
     lines = [
-        "| Server | Connected | Transport | Calls | Error |",
-        "| --- | --- | --- | ---: | --- |",
+        "| Server | Connected | Transport | Tool calls | Ops | Error |",
+        "| --- | --- | --- | ---: | ---: | --- |",
     ]
     for name, status in sorted(statuses.items()):
         connected = (
@@ -244,7 +246,7 @@ async def _render_status(agent: ToolAgent) -> str:
         error = _markdown_table_cell(status.error_message or "")
         lines.append(
             f"| {server_name} | {connected} | "
-            f"{transport} | {sum(status.call_counts.values())} | {error} |"
+            f"{transport} | {status.tool_call_count} | {status.operation_count} | {error} |"
         )
     return "\n".join(lines)
 
@@ -255,6 +257,7 @@ def _mcp_usage_text() -> str:
             "Usage:",
             "- /mcp list",
             "- /mcp status",
+            f"- {MCP_CACHE_USAGE}",
             "- /mcp attach <server_name>",
             (
                 "- /mcp connect <target> [--name <server>] [--auth <token>] "
@@ -334,6 +337,16 @@ async def _execute_mcp_command(agent: ToolAgent, arguments: str) -> str:
         raise AgentConfigError("Unsupported /mcp command", _mcp_usage_text())
 
     context, io = _command_context(agent)
+    if subcommand == "cache":
+        try:
+            argument = parse_mcp_cache_tokens(split_commandline(args, syntax="posix"))
+        except ValueError as exc:
+            raise AgentConfigError("Invalid /mcp cache arguments", str(exc)) from exc
+        outcome = await tools_handlers.handle_mcp_cache(
+            context, agent_name=agent.name, argument=argument
+        )
+        return _render_outcome(outcome, heading="mcp cache", io=io)
+
     manager = _mcp_manager(agent)
 
     if subcommand == "connect":
@@ -346,7 +359,7 @@ async def _execute_mcp_command(agent: ToolAgent, arguments: str) -> str:
             request = parse_connect_command_text(remainder)
         except ValueError as exc:
             raise AgentConfigError("Invalid /mcp connect arguments", str(exc)) from exc
-        if request.target.mode == "stdio" and not manager.agent.shell_runtime_enabled:
+        if request.target.transport == "stdio" and not manager.agent.shell_runtime_enabled:
             raise AgentConfigError(
                 "Shell access is required for ad-hoc stdio MCP servers",
                 "Enable shell access with `shell: true` or `-xx`, attach a configured server, "
@@ -386,6 +399,7 @@ async def _execute_mcp_command(agent: ToolAgent, arguments: str) -> str:
         if intent.error:
             raise AgentConfigError("Invalid /mcp list arguments", intent.error)
         outcome = await mcp_runtime_handlers.handle_mcp_list(
+            context,
             manager=manager,
             agent_name=agent.name,
         )
@@ -465,7 +479,7 @@ def _execute_commands_command(arguments: str) -> str:
             model_facing=True,
         )
     if request.command_name is None:
-        return render_commands_index_markdown(command_names=_COMMAND_NAMES)
+        return render_commands_index_markdown(command_names=_COMMAND_NAMES, model_facing=True)
     if request.command_name not in _COMMAND_NAMES:
         available = ", ".join(f"`/{name}`" for name in _COMMAND_NAMES)
         raise AgentConfigError(
@@ -490,17 +504,19 @@ def _execute_commands_command(arguments: str) -> str:
     )
 
 
-def _parse_tools_argument(arguments: str) -> str | None:
+def _parse_tools_argument(
+    arguments: str,
+) -> tools_handlers.ToolsQuery | tools_handlers.ToolsCacheQuery:
     try:
-        tokens = split_commandline(arguments, syntax="posix")
+        query = tools_handlers.parse_tools_query(arguments)
     except ValueError as exc:
         raise AgentConfigError("Invalid /tools arguments", str(exc)) from exc
-    if len(tokens) > 1:
+    if not isinstance(query, (tools_handlers.ToolsQuery, tools_handlers.ToolsCacheQuery)):
         raise AgentConfigError(
-            "Invalid /tools arguments",
-            "Usage: /tools [summary|<tool-name>]",
+            "Unsupported /tools arguments",
+            "`/tools add` and `/tools select` edit the user's input and are not model-facing.",
         )
-    return tokens[0] if tokens else None
+    return query
 
 
 async def execute_harness_command(
@@ -536,10 +552,10 @@ async def execute_harness_command(
 
     if command_name == "tools":
         context, io = _command_context(agent)
-        outcome = await tools_handlers.handle_list_tools(
+        outcome = await tools_handlers.handle_tools_query(
             context,
             agent_name=agent.name,
-            argument=_parse_tools_argument(arguments),
+            query=_parse_tools_argument(arguments),
         )
         return _render_outcome(outcome, heading=command_name, io=io)
 

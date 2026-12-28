@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, TypedDict, cast
+from typing import TYPE_CHECKING, Any, TypedDict, TypeGuard, cast, get_args
 from weakref import WeakKeyDictionary
 
-from mcp_types import CallToolResult
+from mcp_types import CallToolResult, ContentBlock
+from pydantic_core import to_jsonable_python
 
 if TYPE_CHECKING:
-    from mcp_types import ContentBlock
-
     from fast_agent.mcp.url_elicitation_required import (
         URLElicitationRequiredDisplayPayload,
     )
@@ -21,8 +20,16 @@ _MEDIA_PREVIEW_META_KEY = "fast_agent/media_preview_content"
 _DISPLAY_META_KEY = "fast_agent/display"
 
 
+class ProcessPreviewResult(CallToolResult):
+    """In-process result of a budgeted preview, including its status and recovery notice.
+
+    Not a wire metadata flag: ordinary MCP results cannot opt out of generic budgeting.
+    """
+
+
 class ToolResultDisplayMetadata(TypedDict, total=False):
     suppress_display: bool
+    hide_output: bool
     exit_code: int
     output_line_count: int
     read_text_file_path: str
@@ -63,7 +70,7 @@ def set_url_elicitation_required_payload(
     payload: "URLElicitationRequiredDisplayPayload",
 ) -> None:
     if isinstance(target, CallToolResult):
-        _metadata(target)[_URL_ELICITATION_META_KEY] = payload
+        _metadata(target)[_URL_ELICITATION_META_KEY] = [payload]
         return
     try:
         _OBJECT_URL_ELICITATION_METADATA[target] = payload
@@ -71,14 +78,35 @@ def set_url_elicitation_required_payload(
         _STRONG_URL_ELICITATION_METADATA[id(target)] = (target, payload)
 
 
+def add_url_elicitation_required_payloads(
+    result: CallToolResult,
+    payloads: Sequence["URLElicitationRequiredDisplayPayload"],
+) -> None:
+    """Attach payloads, e.g. from nested calls, alongside any already on the result."""
+    if payloads:
+        existing = url_elicitation_required_payloads(result)
+        _metadata(result)[_URL_ELICITATION_META_KEY] = [*existing, *payloads]
+
+
+def url_elicitation_required_payloads(
+    result: CallToolResult,
+) -> list["URLElicitationRequiredDisplayPayload"]:
+    value = (result.meta or {}).get(_URL_ELICITATION_META_KEY)
+    if not isinstance(value, list):
+        return []
+    return [
+        payload
+        for payload in cast("list[object]", value)
+        if _is_url_elicitation_required_payload(payload)
+    ]
+
+
 def url_elicitation_required_payload(
     target: object,
 ) -> "URLElicitationRequiredDisplayPayload | None":
     if isinstance(target, CallToolResult):
-        metadata = target.meta or {}
-        payload = metadata.get(_URL_ELICITATION_META_KEY)
-        if _is_url_elicitation_required_payload(payload):
-            return payload
+        payloads = url_elicitation_required_payloads(target)
+        return payloads[0] if payloads else None
 
     try:
         payload = _OBJECT_URL_ELICITATION_METADATA.get(target)
@@ -94,7 +122,7 @@ def url_elicitation_required_payload(
 
 def _is_url_elicitation_required_payload(
     payload: object,
-) -> bool:
+) -> TypeGuard["URLElicitationRequiredDisplayPayload"]:
     from fast_agent.mcp.url_elicitation_required import (
         URLElicitationRequiredDisplayPayload,
     )
@@ -123,6 +151,29 @@ def get_tool_result_media_preview(
     if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
         return None
     return cast("Sequence[ContentBlock]", value)
+
+
+def tool_result_metadata_for_comparison(result: CallToolResult) -> dict[str, Any] | None:
+    """Match typed display items to saved history without serializing unrelated metadata."""
+    if not result.meta:
+        return result.meta
+
+    from fast_agent.mcp.url_elicitation_required import URLElicitationRequiredDisplayPayload
+
+    meta = result.meta.copy()
+    for key, types in (
+        (_MEDIA_PREVIEW_META_KEY, get_args(ContentBlock)),
+        (_URL_ELICITATION_META_KEY, (URLElicitationRequiredDisplayPayload,)),
+    ):
+        items = meta.get(key)
+        if isinstance(items, list):
+            meta[key] = [
+                to_jsonable_python(item, by_alias=True, exclude_none=True)
+                if type(item) in types
+                else item
+                for item in items
+            ]
+    return meta
 
 
 def update_tool_result_display_metadata(

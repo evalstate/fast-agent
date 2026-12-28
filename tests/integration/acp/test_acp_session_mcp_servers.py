@@ -3,13 +3,18 @@ from __future__ import annotations
 import asyncio
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import pytest
-from acp.helpers import text_block
-from acp.schema import McpServerStdio
+from acp.schema import McpServerStdio, TextContentBlock
 
 from fast_agent.mcp.common import create_namespaced_name
+from tests.support.acp_helpers import (
+    get_session_update_type as _get_session_update_type,
+)
+from tests.support.acp_helpers import (
+    get_stop_reason as _get_stop_reason,
+)
 
 TEST_DIR = Path(__file__).parent
 PROGRESS_SERVER_PATH = (TEST_DIR.parent / "api" / "mcp_progress_server.py").resolve()
@@ -22,18 +27,6 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.asyncio(loop_scope="module")
 
 END_TURN: StopReason = "end_turn"
-
-
-def _get_stop_reason(response: object) -> str | None:
-    return getattr(response, "stop_reason", None) or getattr(response, "stopReason", None)
-
-
-def _get_session_update_type(update: Any) -> str | None:
-    if hasattr(update, "sessionUpdate"):
-        return update.sessionUpdate
-    if isinstance(update, dict):
-        return update.get("sessionUpdate")
-    return None
 
 
 async def _wait_for_agent_message(
@@ -79,7 +72,7 @@ async def test_acp_session_new_attaches_client_supplied_mcp_servers(
     tool_name = create_namespaced_name(server_name, "progress_task")
     prompt_response = await connection.prompt(
         session_id=session_id,
-        prompt=[text_block(f'***CALL_TOOL {tool_name} {{"steps": 1}}')],
+        prompt=[TextContentBlock(text=f'***CALL_TOOL {tool_name} {{"steps": 1}}')],
     )
 
     assert _get_stop_reason(prompt_response) == END_TURN

@@ -18,6 +18,7 @@ from fast_agent.core.exceptions import (
     ServerConfigError,
     ServerInitializationError,
 )
+from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.run_lifecycle import FastAgentRunLifecycle
 from fast_agent.core.server_runtime import (
@@ -25,14 +26,19 @@ from fast_agent.core.server_runtime import (
     resolve_server_instance_scope,
     run_server_mode,
 )
-from fast_agent.core.shutdown import TUI_SHUTDOWN_TIMEOUT_SECONDS, ShutdownBudget
+from fast_agent.core.shutdown import (
+    TUI_SHUTDOWN_TIMEOUT_SECONDS,
+    ShutdownBudget,
+    suppress_shutdown_error,
+)
 from fast_agent.mcp.prompts.prompt_load import load_prompt
 from fast_agent.tools.environment_registry import UnknownEnvironmentError, environment_name
+from fast_agent.ui.one_shot import one_shot_display
 from fast_agent.ui.usage_display import finalize_usage_report
 from fast_agent.utils.transports import uses_protocol_stdio
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable
 
     from fast_agent.core.agent_app import AgentApp
     from fast_agent.core.fastagent import (
@@ -45,6 +51,7 @@ if TYPE_CHECKING:
     from fast_agent.interfaces import AgentProtocol
     from fast_agent.tools.environment_registry import EnvironmentSelection
     from fast_agent.types import PromptMessageExtended
+    from fast_agent.ui.live.one_shot import OneShotScrollback
 
 logger = get_logger(__name__)
 
@@ -52,12 +59,15 @@ logger = get_logger(__name__)
 class FastAgentRunMixin:
     name: str
     args: Any
-    context: Any
     _agent_card_watch_reload: Callable[[], Awaitable[Any]] | None
     _agent_card_watch_task: asyncio.Task[None] | None
     _server_instance_dispose: Callable[[Any], Awaitable[None]] | None
-    _server_managed_instances: list[Any] | None
+    _server_managed_instances: list[Any]
     _skills_directory_override: Any
+
+    @property
+    def context(self) -> Any:
+        raise NotImplementedError
 
     def _get_acp_server_class(self) -> type[Any]:
         raise NotImplementedError
@@ -134,6 +144,29 @@ class FastAgentRunMixin:
             raise SystemExit(1)
         return wrapper._agent(agent_name)
 
+    @asynccontextmanager
+    async def _one_shot_agent(
+        self,
+        state: ManagedRunState,
+        settings: RunSettings,
+        agent_name: str | None,
+        prompt_payload: str | list[PromptMessageExtended],
+    ) -> AsyncGenerator[tuple[AgentProtocol, OneShotScrollback | None]]:
+        try:
+            agent = self._get_selected_agent(state.wrapper, state.active_agents, agent_name)
+            async with one_shot_display(
+                state.wrapper,
+                agent,
+                prompt_payload,
+                enabled=not settings.quiet_mode and not settings.server_mode,
+            ) as view:
+                yield agent, view
+        except Exception as exc:
+            display_agent = agent_name or "<default>"
+            print(f"\n\nError sending message to agent '{display_agent}': {exc!s}")
+            raise SystemExit(1) from exc
+        raise SystemExit(0)
+
     async def _handle_message_mode(
         self,
         state: "ManagedRunState",
@@ -144,18 +177,12 @@ class FastAgentRunMixin:
             return
 
         agent_name = getattr(self.args, "agent", None)
-        try:
-            agent = self._get_selected_agent(state.wrapper, state.active_agents, agent_name)
+        async with self._one_shot_agent(state, settings, agent_name, message) as (agent, view):
             response = await agent.send(message)
-            if settings.quiet_mode:
+            if view is not None:
+                view.finish(response)
+            elif settings.quiet_mode:
                 print(f"{response}")
-            raise SystemExit(0)
-        except SystemExit:
-            raise
-        except Exception as exc:
-            display_agent = agent_name or "<default>"
-            print(f"\n\nError sending message to agent '{display_agent}': {exc!s}")
-            raise SystemExit(1) from exc
 
     async def _handle_prompt_file_mode(
         self,
@@ -168,18 +195,12 @@ class FastAgentRunMixin:
 
         agent_name = getattr(self.args, "agent", None)
         prompt: list[PromptMessageExtended] = load_prompt(prompt_file)
-        try:
-            agent = self._get_selected_agent(state.wrapper, state.active_agents, agent_name)
+        async with self._one_shot_agent(state, settings, agent_name, prompt) as (agent, view):
             prompt_result = await agent.generate(prompt)
-            if settings.quiet_mode:
+            if view is not None:
+                view.finish(prompt_result.last_text() or "")
+            elif settings.quiet_mode:
                 print(f"{prompt_result.last_text()}")
-            raise SystemExit(0)
-        except SystemExit:
-            raise
-        except Exception as exc:
-            display_agent = agent_name or "<default>"
-            print(f"\n\nError sending message to agent '{display_agent}': {exc!s}")
-            raise SystemExit(1) from exc
 
     async def _stop_watch_task(self) -> None:
         if self._agent_card_watch_task is None:
@@ -216,13 +237,13 @@ class FastAgentRunMixin:
         if self._server_managed_instances and self._server_instance_dispose is not None:
             remaining_instances = list(self._server_managed_instances)
             for instance in remaining_instances:
-                with suppress(Exception):
+                with suppress_shutdown_error("instance.shutdown"):
                     await self._server_instance_dispose(instance)
             self._server_managed_instances.clear()
             return
 
         for agent in active_agents.values():
-            with suppress(Exception):
+            with suppress_shutdown_error("agent.shutdown"):
                 await agent.shutdown()
 
     async def _finalize_run(
@@ -251,6 +272,7 @@ class FastAgentRunMixin:
                 timeout=shutdown_timeout,
             )
         except asyncio.TimeoutError:
+            block_fast_exit("agents.timed_out")
             logger.warning(
                 "Timed out while shutting down agents after exit request",
                 timeout_seconds=shutdown_timeout,
@@ -261,7 +283,7 @@ class FastAgentRunMixin:
         self,
         *,
         environment: "EnvironmentSelection" = None,
-    ) -> AsyncIterator["AgentApp"]:
+    ) -> AsyncGenerator["AgentApp"]:
         """
         Context manager for running the application.
         Initializes all registered agents.
@@ -352,7 +374,7 @@ class FastAgentRunMixin:
                     if environment_name(lifecycle_state.runtime.shell_environment) is not None:
 
                         async def close_environment() -> None:
-                            with suppress(Exception):
+                            with suppress_shutdown_error("environment"):
                                 await lifecycle_state.runtime.shell_environment.close()
 
                         if shutdown_budget is None:
@@ -371,6 +393,7 @@ class FastAgentRunMixin:
         server_description: str | None = None,
         instance_scope: str | None = None,
         permissions_enabled: bool = True,
+        use_client_tools: bool | None = None,
         managed_mcp_agent_names: list[str] | None = None,
     ) -> None:
         """
@@ -393,6 +416,7 @@ class FastAgentRunMixin:
             instance_scope=instance_scope,
         )
         self.args.permissions_enabled = permissions_enabled
+        self.args.use_client_tools = use_client_tools
         self.args.quiet = bool(getattr(original_args, "quiet", False))
         if uses_protocol_stdio(transport):
             self.args.quiet = True

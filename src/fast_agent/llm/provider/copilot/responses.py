@@ -2,21 +2,25 @@
 
 from __future__ import annotations
 
-from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any
-from uuid import uuid4
+from typing import TYPE_CHECKING, Any, Final
 
-from openai import AsyncOpenAI, DefaultAsyncHttpxClient
-
+from fast_agent.event_progress import ProgressAction
+from fast_agent.llm.fastagent_llm import FastAgentLLM
+from fast_agent.llm.prompt_cache import (
+    OPENAI_MINIMUM_CACHE_TTL_SECONDS,
+    uses_openai_minimum_cache_ttl,
+)
 from fast_agent.llm.provider.copilot import broker
-from fast_agent.llm.provider.copilot.images import CopilotImageUploads
+from fast_agent.llm.provider.copilot.images import MAX_RESPONSES_URL_IMAGES, CopilotImageUploads
 from fast_agent.llm.provider.copilot.models import get_copilot_model
+from fast_agent.llm.provider.copilot.openai_client import create_openai_client
 from fast_agent.llm.provider.copilot.policy import (
     apply_policy,
     reject_files,
     reject_overrides,
     request_headers,
 )
+from fast_agent.llm.provider.image_observations import finish_image_uploads
 from fast_agent.llm.provider.openai.responses import (
     ResponsesActiveTransport,
     ResponsesLLM,
@@ -24,6 +28,8 @@ from fast_agent.llm.provider.openai.responses import (
     _ResponsesWsAttemptState,
     _ResponsesWsContext,
 )
+from fast_agent.llm.provider.openai.responses_cache import COPILOT_UPDATE_MODELS
+from fast_agent.llm.provider.openai.responses_raw_stream import open_raw_responses_stream
 from fast_agent.llm.provider.openai.responses_websocket import (
     ManagedWebSocketConnection,
     StatelessResponsesWsPlanner,
@@ -31,40 +37,85 @@ from fast_agent.llm.provider.openai.responses_websocket import (
     merge_headers_case_insensitive,
     resolve_responses_ws_url,
 )
+from fast_agent.llm.provider.request_images import ImageBudget, ImageFitReport
 from fast_agent.llm.provider_types import Provider
 from fast_agent.mcp.mime_utils import guess_mime_type
 
 if TYPE_CHECKING:
-    from fast_agent.llm.provider.copilot.broker import CopilotEndpoint
-    from fast_agent.types import RequestParams
+    from mcp import Tool
+    from openai import AsyncOpenAI
+
+    from fast_agent.llm.provider.copilot.models import CopilotModelSpec
+    from fast_agent.types import PromptMessageExtended, RequestParams
+
+_RESPONSES_IMAGE_MAX_DIMENSION: Final = 2048
+_RESPONSES_IMAGE_REENCODE_MIN_BYTES: Final = 200_000
+_RESPONSES_MAX_IMAGE_BYTES: Final = 15 * 1024 * 1024
+_RESPONSES_MAX_REQUEST_BYTES: Final = 40 * 1024 * 1024
+_RESPONSES_LOW_WATER_REQUEST_BYTES: Final = 24 * 1024 * 1024
 
 
-class CopilotResponsesLLM(ResponsesLLM):
-    config_section = "copilot"
-
+class CopilotResponsesLLM(broker.CopilotProviderMixin, ResponsesLLM):
     def __init__(self, **kwargs: Any) -> None:
         reject_overrides(kwargs)
         if kwargs.get("web_fetch"):
             raise ValueError("Copilot provider web fetch is not supported.")
-        self._copilot_owner_id = uuid4().hex
+        self._init_copilot_endpoint("copilot_responses_endpoint")
         self._image_uploads = CopilotImageUploads()
-        self._copilot_endpoint: ContextVar[CopilotEndpoint] = ContextVar(
-            "copilot_responses_endpoint"
-        )
         kwargs.pop("provider", None)
         super().__init__(provider=Provider.COPILOT, **kwargs)
         if get_copilot_model(self.default_request_params.model or "").wire_api != "responses":
             raise ValueError("Copilot Responses requires a Responses model.")
         self.set_web_search_enabled(self._web_search_override)
 
-    def _get_provider_config(self) -> None:
-        return None
+    @staticmethod
+    def _copilot_image_budget(spec: CopilotModelSpec, overhead_bytes: int = 0) -> ImageBudget:
+        return ImageBudget(
+            max_dimension=_RESPONSES_IMAGE_MAX_DIMENSION,
+            reencode_min_bytes=_RESPONSES_IMAGE_REENCODE_MIN_BYTES,
+            max_request_bytes=max(0, _RESPONSES_MAX_REQUEST_BYTES - overhead_bytes),
+            low_water_request_bytes=max(0, _RESPONSES_LOW_WATER_REQUEST_BYTES - overhead_bytes),
+            max_images=spec.max_prompt_images,
+            max_image_bytes=_RESPONSES_MAX_IMAGE_BYTES,
+            url_image_slots=MAX_RESPONSES_URL_IMAGES,
+            max_url_images=MAX_RESPONSES_URL_IMAGES,
+        )
 
     def _provider_config_fallback_sections(self) -> tuple[str, ...]:
         return ()
 
+    @property
+    def _copilot_spec(self) -> CopilotModelSpec:
+        return get_copilot_model(self.default_request_params.model or "")
+
+    # Copilot generates despite `generate: false` and `prompt_cache_options.prewarm`.
+    # It takes every request whole and reports exact cache reads, so the generic
+    # keep-warm message works here, including while tool calls are running.
+    @property
+    def cache_retention_seconds(self) -> int | None:
+        model = self.default_request_params.model
+        if model and uses_openai_minimum_cache_ttl(model):
+            return OPENAI_MINIMUM_CACHE_TTL_SECONDS
+        return None
+
+    @property
+    def warm_cache_reports_cache_use(self) -> bool:
+        return True
+
+    @property
+    def warms_cache_mid_turn(self) -> bool:
+        return True
+
+    async def _warm_cache_request(
+        self,
+        messages: list[PromptMessageExtended],
+        request_params: RequestParams,
+        tools: list[Tool] | None,
+    ) -> None:
+        await FastAgentLLM._warm_cache_request(self, messages, request_params, tools)
+
     def _default_transport_setting(self) -> ResponsesTransport:
-        return "websocket"
+        return "websocket" if "websocket" in self._copilot_spec.transports else "sse"
 
     def _validate_transport_support(
         self, model_name: str | None, transport: ResponsesTransport
@@ -76,8 +127,18 @@ class CopilotResponsesLLM(ResponsesLLM):
     def _new_ws_request_planner(self) -> StatelessResponsesWsPlanner:
         return StatelessResponsesWsPlanner()
 
-    def validate_provider_credentials(self) -> None:
-        return None
+    def _replays_native_compaction(self) -> bool:
+        return self._copilot_spec.supports_native_compaction
+
+    def _manages_responses_cache(self, model: object) -> bool:
+        return model in COPILOT_UPDATE_MODELS
+
+    def _resends_astra_effort_after_checkpoint(self) -> bool:
+        return True
+
+    def _native_compaction_setting(self) -> bool:
+        # Verified against the gateway: compaction_trigger and its items round-trip.
+        return broker.copilot_settings(self.context).native_compaction
 
     async def _prepare_responses_client(
         self, model: str, transport: ResponsesActiveTransport
@@ -86,9 +147,7 @@ class CopilotResponsesLLM(ResponsesLLM):
             raise ValueError("Copilot Responses requires a Responses model.")
         if self.provider_managed_mcp_state.has_servers():
             raise ValueError("Copilot native MCP is not supported.")
-        endpoint = await broker.get_copilot_broker(self.context).resolve(
-            model, owner_id=self._copilot_owner_id, transport=transport
-        )
+        endpoint = await self._resolve_copilot_endpoint(self.context, model, transport)
         self._copilot_endpoint.set(endpoint)
 
     def _provider_base_url(self) -> str:
@@ -98,29 +157,25 @@ class CopilotResponsesLLM(ResponsesLLM):
         return dict(self._copilot_endpoint.get().headers)
 
     def _responses_client(self) -> AsyncOpenAI:
-        endpoint = self._copilot_endpoint.get()
-        # Match the SDK's spelling so its default User-Agent is replaced, not
-        # sent alongside the native fast-agent identity under another casing.
-        headers = {
-            "User-Agent" if name.lower() == "user-agent" else name: value
-            for name, value in endpoint.headers.items()
-        }
-        client = AsyncOpenAI(
-            api_key="",
-            base_url=endpoint.base_url,
-            default_headers=headers,
-            max_retries=0,
-            organization="",
-            project="",
-            admin_api_key="",
-            # The broker validates credentials, including header-only bearer auth.
-            _enforce_credentials=False,
-            http_client=DefaultAsyncHttpxClient(trust_env=False, follow_redirects=False),
+        return create_openai_client(
+            self._copilot_endpoint.get(), ssl_context=self._provider_ssl_context
         )
-        # The SDK merges OPENAI_CUSTOM_HEADERS during construction; only broker
-        # headers belong on this client, without changing the process environment.
-        client._custom_headers = headers
-        return client
+
+    def _response_sse_stream(
+        self,
+        *,
+        client: AsyncOpenAI,
+        arguments: dict[str, Any],
+        timeout_seconds: float | None = None,
+    ):
+        # Copilot SSE does not keep response.id constant across lifecycle events,
+        # which the SDK's responses.stream() accumulator rejects (openai>=3.34).
+        return open_raw_responses_stream(
+            client=client,
+            arguments=arguments,
+            timeout_seconds=timeout_seconds,
+            label="Copilot Responses",
+        )
 
     def _base_responses_url(self) -> str:
         return self._provider_base_url()
@@ -136,6 +191,7 @@ class CopilotResponsesLLM(ResponsesLLM):
             headers=headers,
             timeout_seconds=timeout_seconds,
             client=self._responses_client(),
+            ssl_context=self._provider_ssl_context,
         )
 
     async def _acquire_responses_ws_attempt(
@@ -155,7 +211,10 @@ class CopilotResponsesLLM(ResponsesLLM):
             context.ws_headers = merge_headers_case_insensitive(
                 extra_headers,
                 self._build_websocket_headers(),
-                request_headers(context.arguments.get("input")),
+                request_headers(
+                    context.arguments.get("input"),
+                    agent_initiated=self.verb == ProgressAction.WARMING_CACHE,
+                ),
             )
         return await super()._acquire_responses_ws_attempt(attempt=attempt, context=context)
 
@@ -178,7 +237,22 @@ class CopilotResponsesLLM(ResponsesLLM):
     async def _normalize_input_files(
         self, client: AsyncOpenAI, input_items: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
+        normalized, _ = await self._normalize_request_files(
+            client, input_items, display_model=self._copilot_endpoint.get().model_id
+        )
+        return normalized
+
+    async def _normalize_request_files(
+        self,
+        client: AsyncOpenAI,
+        input_items: list[dict[str, Any]],
+        *,
+        display_model: str,
+        request_params: RequestParams | None = None,
+        tools: list[Tool] | None = None,
+    ) -> tuple[list[dict[str, Any]], ImageFitReport]:
         reject_files(input_items)
+        overhead = self._responses_body_overhead(input_items, request_params, tools)
         # Responses accepts both shorthand strings and lists of content blocks.
         # Normalize only block lists and leave the caller's history untouched.
         normalized_items: list[dict[str, Any]] = []
@@ -191,9 +265,6 @@ class CopilotResponsesLLM(ResponsesLLM):
             normalized_items.append(updated)
         input_items = normalized_items
         endpoint = self._copilot_endpoint.get()
-        display_model = (
-            f"{endpoint.model_id} [ws]" if endpoint.transport == "websocket" else endpoint.model_id
-        )
         uploaded = False
 
         def on_progress(count: int, total: int) -> None:
@@ -201,14 +272,34 @@ class CopilotResponsesLLM(ResponsesLLM):
             uploaded = True
             self._log_upload_progress(count, total, model=display_model, noun="image")
 
+        spec = get_copilot_model(endpoint.model_id)
+        budget = self._copilot_image_budget(spec, overhead)
+        fitted_payload, report = self._image_fitter.fit({"input": input_items}, budget)
         # Copilot attachments are distinct from the unsupported OpenAI Files API.
         normalized = await self._image_uploads.normalize(
-            {"input": input_items}, endpoint, on_progress=on_progress
+            {"input": fitted_payload["input"]}, endpoint, on_progress=on_progress
         )
+        normalized, report = finish_image_uploads(
+            normalized, report, self._image_fitter, budget, "responses"
+        )
+        if report.changed:
+            self.logger.info(
+                "Fitted inline images to Copilot Responses request budget",
+                data={
+                    "model": endpoint.model_id,
+                    "images": report.images,
+                    "resized": report.resized,
+                    "reencoded": report.reencoded,
+                    "omitted": report.omitted,
+                    "request_bytes_before": report.request_bytes_before,
+                    "request_bytes_after": report.request_bytes_after,
+                    "dimensions": report.dimensions,
+                },
+            )
         if uploaded:
             # Uploads run after the Sending event here; restore it for the request.
             self._log_chat_progress(self.chat_turn(), model=display_model)
-        return normalized["input"]
+        return normalized["input"], report
 
     @property
     def web_search_supported(self) -> bool:
@@ -241,4 +332,9 @@ class CopilotResponsesLLM(ResponsesLLM):
     ) -> dict:
         arguments = super().prepare_provider_arguments(base_args, request_params, exclude_fields)
         endpoint = self._copilot_endpoint.get()
-        return apply_policy(arguments, get_copilot_model(endpoint.model_id), endpoint.headers)
+        return apply_policy(
+            arguments,
+            get_copilot_model(endpoint.model_id),
+            endpoint.headers,
+            agent_initiated=self.verb == ProgressAction.WARMING_CACHE,
+        )

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
@@ -22,6 +24,7 @@ from fast_agent.mcp.tool_result_metadata import (
 )
 from fast_agent.tools.apply_patch_tool import extract_apply_patch_input, is_apply_patch_tool_name
 from fast_agent.tools.edit_file_tool import EDIT_FILE_TOOL_NAME
+from fast_agent.tools.invocation_context import outer_tool_call_id
 from fast_agent.tools.tool_sources import FAST_AGENT_TOOL_SOURCE_META, TOOL_SOURCE_LABELS
 from fast_agent.ui import console
 from fast_agent.ui.apply_patch_preview import (
@@ -36,13 +39,20 @@ from fast_agent.ui.apply_patch_preview import (
 )
 from fast_agent.ui.edit_file_preview import build_edit_file_preview, format_edit_file_preview
 from fast_agent.ui.message_primitives import MESSAGE_CONFIGS, MessageType
+from fast_agent.ui.message_styles import build_code_rule, format_code_tool_pill_label
 from fast_agent.ui.shell_output_truncation import (
     format_shell_output_line_count,
     truncate_shell_output_lines,
 )
 from fast_agent.ui.streaming.json_prefix import format_json_prefix
-from fast_agent.ui.syntax_highlighting import shell_syntax_blocks, syntax_language_for_path
+from fast_agent.ui.syntax_highlighting import (
+    python_syntax_blocks,
+    shell_syntax_blocks,
+    shell_syntax_lexer,
+    syntax_language_for_path,
+)
 from fast_agent.ui.tool_call_ids import format_tool_call_id
+from fast_agent.ui.tool_result_preview import preview_tool_result, single_line_label
 from fast_agent.utils.count_display import format_count
 from fast_agent.utils.numeric import positive_int_or_none
 from fast_agent.utils.path_display import fit_path_for_display
@@ -63,7 +73,9 @@ if TYPE_CHECKING:
     from rich.console import RenderableType
 
     from fast_agent.mcp.app_integrations import AppServerConfig
+    from fast_agent.ptc.search import ToolSearchResult
     from fast_agent.ui.console_display import ConsoleDisplay
+    from fast_agent.ui.ptc_tool_display import PtcToolDisplay
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +129,7 @@ class PreparedToolCallDisplay:
     max_item_length: int | None
     truncate_content: bool = True
     render_markdown: bool | None = None
+    code_language: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,10 +197,51 @@ class ToolDisplay:
 
     def __init__(self, display: "ConsoleDisplay") -> None:
         self._display = display
+        self._ptc_rendered_image_digests: dict[str, set[bytes]] = {}
 
     @property
     def _markup(self) -> bool:
         return self._display._markup
+
+    def _render_tool_result_images(
+        self,
+        image_content: Sequence[object] | None,
+        tool_call_id: str | None,
+    ) -> RenderableType | None:
+        parent_id = outer_tool_call_id(tool_call_id) if tool_call_id else None
+        is_nested_ptc = bool(tool_call_id and parent_id and parent_id != tool_call_id)
+        already_rendered = (
+            self._ptc_rendered_image_digests.pop(tool_call_id, None)
+            if tool_call_id and not is_nested_ptc
+            else None
+        )
+
+        settings = self._display.terminal_image_settings
+        if not image_content or not settings.enabled or settings.backend == "none":
+            return None
+
+        from fast_agent.ui.terminal_images import extract_image_render_items, render_image_items
+
+        items = extract_image_render_items(image_content)
+        if not items:
+            return None
+
+        if is_nested_ptc and parent_id is not None:
+            digests = self._ptc_rendered_image_digests.setdefault(parent_id, set())
+            for item in items:
+                digests.add(hashlib.sha256(item.artifact.data).digest())
+            if len(self._ptc_rendered_image_digests) > 64:
+                self._ptc_rendered_image_digests.pop(next(iter(self._ptc_rendered_image_digests)))
+        elif already_rendered:
+            items = [
+                item
+                for item in items
+                if hashlib.sha256(item.artifact.data).digest() not in already_rendered
+            ]
+            if not items:
+                return None
+
+        return render_image_items(settings, items)
 
     def _read_text_file_summary(self, tool_args: Mapping[str, Any]) -> str | None:
         path_value = tool_args.get("path")
@@ -217,7 +271,7 @@ class ToolDisplay:
         self,
         tool_args: Mapping[str, Any],
         metadata: Mapping[str, Any],
-    ) -> tuple[Syntax, list[str]]:
+    ) -> tuple[RenderableType, list[str]]:
         code_arg = str(metadata.get("code_arg") or "code")
         language = str(metadata.get("language") or "text")
         raw_code = tool_args.get(code_arg)
@@ -235,6 +289,25 @@ class ToolDisplay:
                 continue
             rendered = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
             footer_items.append(f"{key}: {rendered}")
+
+        if language.lower() == "python":
+            blocks = python_syntax_blocks(code_text, language=language)
+            if len(blocks) > 1:
+                return (
+                    Group(
+                        *(
+                            Syntax(
+                                block.code,
+                                block.language,
+                                theme=self._display.code_style,
+                                line_numbers=False,
+                                word_wrap=self._display.code_word_wrap,
+                            )
+                            for block in blocks
+                        )
+                    ),
+                    footer_items,
+                )
 
         return (
             Syntax(
@@ -277,7 +350,56 @@ class ToolDisplay:
         return TOOL_SOURCE_LABELS.get(source) if source in TOOL_SOURCE_LABELS else None
 
     @staticmethod
+    def _compact_event_prefix(
+        *,
+        message_type: MessageType,
+        name: str | None,
+        is_error: bool = False,
+        show_hook_indicator: bool = False,
+    ) -> Text:
+        config = MESSAGE_CONFIGS[message_type]
+        color = "red" if is_error else config["block_color"]
+        prefix = Text()
+        prefix.append("▎", style=color)
+        prefix.append(config["arrow"], style=config["arrow_style"])
+        if show_hook_indicator:
+            prefix.append(" ◆", style=color)
+        from fast_agent.ui.progress_display import progress_display
+
+        display_name = None if progress_display.is_default_agent_name(name) else name
+        if display_name:
+            prefix.append(f" {display_name}", style=color)
+        return prefix
+
+    @classmethod
+    def _compact_code_rule_line(
+        cls,
+        *,
+        message_type: MessageType,
+        name: str | None,
+        label: str = "",
+        annotations: list[str],
+        is_error: bool = False,
+        show_hook_indicator: bool = False,
+    ) -> Text:
+        prefix = cls._compact_event_prefix(
+            message_type=message_type,
+            name=name,
+            is_error=is_error,
+            show_hook_indicator=show_hook_indicator,
+        )
+        prefix.append(" ")
+        suffix = Text(" · ".join(annotations), style="dim") if annotations else None
+        return build_code_rule(
+            label,
+            max_width=console.console.size.width,
+            prefix=prefix,
+            suffix=suffix,
+        )
+
+    @classmethod
     def _compact_event_line(
+        cls,
         *,
         message_type: MessageType,
         name: str | None,
@@ -286,15 +408,12 @@ class ToolDisplay:
         is_error: bool = False,
         show_hook_indicator: bool = False,
     ) -> Text:
-        config = MESSAGE_CONFIGS[message_type]
-        color = "red" if is_error else config["block_color"]
-        line = Text()
-        line.append("▎", style=color)
-        line.append(config["arrow"], style=config["arrow_style"])
-        if show_hook_indicator:
-            line.append(" ◆", style=color)
-        if name:
-            line.append(f" {name}", style=color)
+        line = cls._compact_event_prefix(
+            message_type=message_type,
+            name=name,
+            is_error=is_error,
+            show_hook_indicator=show_hook_indicator,
+        )
         line.append(f" {identity}")
         if annotations:
             line.append(" · ", style="dim")
@@ -353,6 +472,8 @@ class ToolDisplay:
             return "bash"
         if is_read_text_file_tool_name(tool_name):
             return "file read"
+        if is_write_text_file_tool_name(tool_name):
+            return "file write"
         if is_apply_patch_tool_name(tool_name) or normalized_name == EDIT_FILE_TOOL_NAME:
             return f"edit {ToolDisplay._base_tool_name(tool_name)}"
 
@@ -443,15 +564,15 @@ class ToolDisplay:
 
     def _compact_write_text_file_preview(
         self,
-        syntax: Syntax,
+        code_text: str,
         path_value: object,
         *,
+        language: str,
         max_lines: int | None,
     ) -> Group:
         path = strip_str_to_none(path_value)
-        language = syntax_language_for_path(path) if path else None
         preview = Syntax(
-            limit_preview_lines(syntax.code, max_lines=max_lines),
+            limit_preview_lines(code_text, max_lines=max_lines),
             language or "text",
             theme=self._display.code_style,
             line_numbers=False,
@@ -482,38 +603,58 @@ class ToolDisplay:
         request_count: int,
         show_hook_indicator: bool,
     ) -> None:
-        identity = self._compact_tool_identity(
-            tool_name=tool_name,
+        annotations = self._compact_call_annotations(
             metadata=metadata,
-            source_label=source_label,
-            server_name=server_name,
+            tool_call_id=tool_call_id,
+            request_count=request_count,
         )
-        line = self._compact_event_line(
-            message_type=MessageType.TOOL_CALL,
-            name=name,
-            identity=identity,
-            annotations=self._compact_call_annotations(
+        if prepared.code_language is not None:
+            line = self._compact_code_rule_line(
+                message_type=MessageType.TOOL_CALL,
+                name=name,
+                label=format_code_tool_pill_label(
+                    tool_name,
+                    prepared.code_language,
+                ),
+                annotations=annotations,
+                show_hook_indicator=show_hook_indicator,
+            )
+        else:
+            identity = self._compact_tool_identity(
+                tool_name=tool_name,
                 metadata=metadata,
-                tool_call_id=tool_call_id,
-                request_count=request_count,
-            ),
-            show_hook_indicator=show_hook_indicator,
-        )
+                source_label=source_label,
+                server_name=server_name,
+            )
+            line = self._compact_event_line(
+                message_type=MessageType.TOOL_CALL,
+                name=name,
+                identity=identity,
+                annotations=annotations,
+                show_hook_indicator=show_hook_indicator,
+            )
         console.ensure_blocking_console()
         console.console.print(line, markup=self._markup)
 
         arguments = self._display.tool_display_settings.arguments
         if arguments == "none":
             return
-        if is_write_text_file_tool_name(tool_name) and isinstance(prepared.content, Syntax):
+        if is_write_text_file_tool_name(tool_name) and prepared.code_language is not None:
+            raw_content = tool_args.get("content")
+            code_text = raw_content if isinstance(raw_content, str) else ""
             console.console.print(
                 self._compact_write_text_file_preview(
-                    prepared.content,
+                    code_text,
                     tool_args.get("path"),
+                    language=prepared.code_language,
                     max_lines=(
                         self._display.apply_patch_preview_max_lines if arguments == "auto" else None
                     ),
                 )
+            )
+            console.console.print(
+                build_code_rule(max_width=console.console.size.width),
+                markup=self._markup,
             )
             return
         if (
@@ -538,9 +679,16 @@ class ToolDisplay:
             check_markdown_markers=False,
             render_markdown=prepared.render_markdown,
         )
+        if metadata.get("variant") == "code":
+            console.console.print(
+                build_code_rule(max_width=console.console.size.width),
+                markup=self._markup,
+            )
 
     @staticmethod
-    def _parallel_call_identity(request: ToolCallDisplayRequest) -> tuple[str | None, ...]:
+    def _parallel_request_identity(
+        request: ToolCallDisplayRequest | ToolResultDisplayRequest,
+    ) -> tuple[str | None, ...]:
         return (
             request.name,
             request.source_label,
@@ -548,14 +696,33 @@ class ToolDisplay:
             request.tool_name,
         )
 
-    @staticmethod
-    def _parallel_result_identity(request: ToolResultDisplayRequest) -> tuple[str | None, ...]:
-        return (
-            request.name,
-            request.source_label,
-            request.server_name,
-            request.tool_name,
-        )
+    @classmethod
+    def _render_parallel_batch(
+        cls,
+        requests: "Sequence[Any]",
+        *,
+        can_aggregate: Any,
+        render_group: Any,
+        render_single: Any,
+    ) -> None:
+        groups: dict[tuple[str | None, ...], list[Any]] = {}
+        for request in requests:
+            if can_aggregate(request):
+                groups.setdefault(cls._parallel_request_identity(request), []).append(request)
+
+        aggregated_ids = {
+            id(request) for group in groups.values() if len(group) > 1 for request in group
+        }
+        rendered_groups: set[tuple[str | None, ...]] = set()
+        for request in requests:
+            identity = cls._parallel_request_identity(request)
+            if id(request) in aggregated_ids:
+                if identity in rendered_groups:
+                    continue
+                rendered_groups.add(identity)
+                render_group(groups.get(identity) or [])
+                continue
+            render_single(request)
 
     @staticmethod
     def _is_generic_tool(tool_name: str | None, metadata: Mapping[str, Any] | None = None) -> bool:
@@ -579,52 +746,39 @@ class ToolDisplay:
             and self._is_generic_tool(request.tool_name, request.metadata)
         )
 
+    def _show_tool_call_request(
+        self,
+        request: ToolCallDisplayRequest,
+        *,
+        request_count: int = 1,
+        aggregated: bool = False,
+    ) -> None:
+        self.show_tool_call(
+            request.tool_name,
+            request.tool_args,
+            bottom_items=request.bottom_items,
+            highlight_indexes=request.highlight_indexes,
+            max_item_length=request.max_item_length,
+            name=request.name,
+            metadata=request.metadata,
+            tool_call_id=None if aggregated else request.tool_call_id,
+            type_label=request.type_label,
+            source_label=request.source_label,
+            server_name=request.server_name,
+            request_count=request_count,
+            show_hook_indicator=False if aggregated else request.show_hook_indicator,
+        )
+
     def show_parallel_tool_calls(self, requests: "Sequence[ToolCallDisplayRequest]") -> None:
         """Render a parallel call batch, compacting identical safe requests."""
-        groups: dict[tuple[str | None, ...], list[ToolCallDisplayRequest]] = {}
-        for request in requests:
-            if self._can_aggregate_parallel_call(request):
-                groups.setdefault(self._parallel_call_identity(request), []).append(request)
-
-        aggregated_ids = {
-            id(request) for group in groups.values() if len(group) > 1 for request in group
-        }
-        rendered_groups: set[tuple[str | None, ...]] = set()
-        for request in requests:
-            identity = self._parallel_call_identity(request)
-            group = groups.get(identity)
-            if id(request) in aggregated_ids:
-                if identity in rendered_groups:
-                    continue
-                rendered_groups.add(identity)
-                self.show_tool_call(
-                    request.tool_name,
-                    request.tool_args,
-                    bottom_items=request.bottom_items,
-                    highlight_indexes=request.highlight_indexes,
-                    max_item_length=request.max_item_length,
-                    name=request.name,
-                    metadata=request.metadata,
-                    type_label=request.type_label,
-                    source_label=request.source_label,
-                    server_name=request.server_name,
-                    request_count=len(group or []),
-                )
-                continue
-            self.show_tool_call(
-                request.tool_name,
-                request.tool_args,
-                bottom_items=request.bottom_items,
-                highlight_indexes=request.highlight_indexes,
-                max_item_length=request.max_item_length,
-                name=request.name,
-                metadata=request.metadata,
-                tool_call_id=request.tool_call_id,
-                type_label=request.type_label,
-                source_label=request.source_label,
-                server_name=request.server_name,
-                show_hook_indicator=request.show_hook_indicator,
-            )
+        self._render_parallel_batch(
+            requests,
+            can_aggregate=self._can_aggregate_parallel_call,
+            render_group=lambda group: self._show_tool_call_request(
+                group[0], request_count=len(group), aggregated=True
+            ),
+            render_single=self._show_tool_call_request,
+        )
 
     @staticmethod
     def _generic_text_result_char_count(result: "CallToolResult") -> int | None:
@@ -682,25 +836,11 @@ class ToolDisplay:
 
     def show_parallel_tool_results(self, requests: "Sequence[ToolResultDisplayRequest]") -> None:
         """Render a parallel result batch, compacting safe generic text results."""
-        groups: dict[tuple[str | None, ...], list[ToolResultDisplayRequest]] = {}
-        for request in requests:
-            if self._can_aggregate_parallel_result(request):
-                groups.setdefault(self._parallel_result_identity(request), []).append(request)
-
-        aggregated_ids = {
-            id(request) for group in groups.values() if len(group) > 1 for request in group
-        }
-        rendered_groups: set[tuple[str | None, ...]] = set()
-        for request in requests:
-            identity = self._parallel_result_identity(request)
-            group = groups.get(identity)
-            if id(request) in aggregated_ids:
-                if identity in rendered_groups:
-                    continue
-                rendered_groups.add(identity)
-                self._show_compact_parallel_result(group or [])
-                continue
-            self.show_tool_result(
+        self._render_parallel_batch(
+            requests,
+            can_aggregate=self._can_aggregate_parallel_result,
+            render_group=self._show_compact_parallel_result,
+            render_single=lambda request: self.show_tool_result(
                 request.result,
                 name=request.name,
                 tool_name=request.tool_name,
@@ -712,7 +852,118 @@ class ToolDisplay:
                 source_label=request.source_label,
                 server_name=request.server_name,
                 show_hook_indicator=request.show_hook_indicator,
+            ),
+        )
+
+    def ptc_tool_display(self, name: str | None) -> PtcToolDisplay | None:
+        settings = self._display.tool_display_settings
+        if (
+            not self._display.show_tools_enabled
+            or self._display.tool_display_layout != "compact"
+            or "all" in (settings.arguments, settings.results)
+        ):
+            return None
+        from fast_agent.ui.ptc_tool_display import PtcToolDisplay
+
+        return PtcToolDisplay(
+            settings,
+            lambda pending, error: self._compact_event_prefix(
+                message_type=MessageType.TOOL_CALL if pending else MessageType.TOOL_RESULT,
+                name=name,
+                is_error=error,
+            ),
+            self._is_sensitive_tool_argument_key,
+            self._display._format_elapsed,
+            show_bash=self._shell_show_bash("bash"),
+        )
+
+    def show_tool_search(
+        self,
+        arguments: dict[str, Any],
+        result: "ToolSearchResult",
+        *,
+        name: str | None,
+        tool_call_id: str | None,
+    ) -> None:
+        if not self._display.show_tools_enabled:
+            return
+
+        settings = self._display.tool_display_settings
+        if settings.layout == "full" or "all" in (settings.arguments, settings.results):
+            from mcp_types import CallToolResult, TextContent
+
+            from fast_agent.ptc.search import SEARCH_FUNCTION_NAME
+
+            self.show_tool_call(
+                SEARCH_FUNCTION_NAME,
+                arguments,
+                name=name,
+                tool_call_id=tool_call_id,
+                source_label="PTC",
             )
+            self.show_tool_result(
+                CallToolResult(content=[TextContent(type="text", text=result.text)]),
+                name=name,
+                tool_name=SEARCH_FUNCTION_NAME,
+                tool_call_id=tool_call_id,
+                source_label="PTC",
+            )
+            return
+
+        from fast_agent.ui.ptc_tool_display import compact_ptc_width, print_compact_ptc_rows
+
+        width = compact_ptc_width()
+        header = self._compact_event_line(
+            message_type=MessageType.TOOL_RESULT, name=name, identity="tool search", annotations=[]
+        )
+        if settings.arguments != "none":
+            query = strip_str_to_none(arguments.get("query"))
+            server = strip_str_to_none(arguments.get("server"))
+            query_label = Text(f"“{single_line_label(query)}”", "yellow") if query else Text()
+            scope_label = Text(f"@{single_line_label(server)}", "dim") if server else Text()
+            if query_label and scope_label:
+                scope_label.truncate(width // 3, overflow="ellipsis")
+                query_label.truncate(
+                    max(0, width - header.cell_len - scope_label.cell_len - 4),
+                    overflow="ellipsis",
+                )
+            detail = Text("  ").join(label for label in (query_label, scope_label) if label)
+            header.append("  ")
+            header.append_text(detail or Text("browse sources", "dim"))
+
+        outcomes: list[Text] = []
+        if settings.results != "none":
+            repeated = f" · {result.already_shown} already shown" if result.already_shown else ""
+            summary = Text(result.status + repeated, "dim")
+            sources = result.sources
+            if not sources:
+                if result.top_match:
+                    summary.append(f" → {result.top_match}", "cyan")
+                outcomes.append(summary)
+            else:
+                show_total = len(sources) > 1 or sources[0].status != result.status
+                if show_total:
+                    outcomes.append(summary)
+                for source in sources[:4]:
+                    top_match = source.top_match.removeprefix(f"{source.source}__")
+                    row = Text.assemble(
+                        single_line_label(source.source),
+                        (f" · {source.status}", "dim"),
+                        (f" → {top_match}", "cyan"),
+                    )
+                    if not show_total:
+                        row.append(repeated, "dim")
+                    outcomes.append(row)
+                if len(sources) > 4:
+                    outcomes.append(Text(format_count(len(sources) - 4, "more source"), "dim"))
+
+        rows = [header]
+        for index, outcome in enumerate(outcomes):
+            branch = "╰─" if index == len(outcomes) - 1 else "├─"
+            rows.append(Text.assemble((f"   {branch} ", "dim magenta"), outcome))
+        for row in rows:
+            row.truncate(width, overflow="ellipsis")
+        print_compact_ptc_rows(*rows)
 
     def _compact_result_body_visible(
         self,
@@ -757,6 +1008,7 @@ class ToolDisplay:
         is_app_integration_tool: bool,
         structured_content: object,
         app_resource_uri: str | None,
+        show_structured_content: bool = False,
     ) -> None:
         result_policy = self._display.tool_display_settings.results
         collapse_shell_exit = (
@@ -773,26 +1025,48 @@ class ToolDisplay:
                 console.console.print(post_content, markup=self._markup)
             return
 
-        identity = self._compact_tool_identity(
-            tool_name=tool_name or "tool",
-            metadata={},
-            source_label=source_label,
-            server_name=server_name,
+        preview = (
+            preview_tool_result(result)
+            if result_policy == "auto"
+            and not show_structured_content
+            and not is_app_integration_tool
+            and post_content is None
+            and self._is_generic_tool(tool_name)
+            and normalize_tool_name(tool_name) != "exec_sandbox"
+            else None
         )
-        annotations = [status, *(bottom_metadata or [])]
+        annotations = [preview.status if preview else status, *(bottom_metadata or [])]
         if short_id := format_tool_call_id(tool_call_id):
             annotations.append(f"id: {short_id}")
-        line = self._compact_event_line(
-            message_type=MessageType.TOOL_RESULT,
-            name=name,
-            identity=identity,
-            annotations=annotations,
-            is_error=result.is_error,
-            show_hook_indicator=show_hook_indicator,
-        )
+        if tool_name and normalize_tool_name(tool_name) == "exec_sandbox":
+            line = self._compact_code_rule_line(
+                message_type=MessageType.TOOL_RESULT,
+                name=name,
+                label="python (sandbox) result",
+                annotations=annotations,
+                is_error=result.is_error,
+                show_hook_indicator=show_hook_indicator,
+            )
+        else:
+            identity = self._compact_tool_identity(
+                tool_name=tool_name or "tool",
+                metadata={},
+                source_label=source_label,
+                server_name=server_name,
+            )
+            line = self._compact_event_line(
+                message_type=MessageType.TOOL_RESULT,
+                name=name,
+                identity=identity,
+                annotations=annotations,
+                is_error=result.is_error,
+                show_hook_indicator=show_hook_indicator,
+            )
         console.console.print(line, markup=self._markup)
 
         show_body = self._compact_result_body_visible(result=result, tool_name=tool_name)
+        if preview is not None and (body := preview.body(console.console.size.width)) is not None:
+            console.console.print(body)
         if show_body:
             self._display._display_content(
                 display_content,
@@ -810,6 +1084,11 @@ class ToolDisplay:
             self._render_app_integration_structured_content(
                 structured_content=structured_content,
                 resource_uri=app_resource_uri,
+            )
+        elif show_structured_content and structured_content is not None:
+            self._render_structured_content(
+                structured_content=structured_content,
+                label="■ structured content",
             )
 
     @classmethod
@@ -896,12 +1175,15 @@ class ToolDisplay:
         no_output: bool,
         tool_call_id: str | None,
         output_line_count: int | None,
+        timing_ms: float | None = None,
     ) -> str | None:
         detail_parts: list[str] = []
         if output_line_count is not None and output_line_count > 0:
             detail_parts.append(format_shell_output_line_count(output_line_count))
         if no_output:
             detail_parts.append("(no output)")
+        if timing_ms is not None:
+            detail_parts.append(self._display._format_elapsed(timing_ms / 1000.0))
 
         formatted_id = format_tool_call_id(tool_call_id)
         if formatted_id:
@@ -909,7 +1191,7 @@ class ToolDisplay:
 
         if not detail_parts:
             return None
-        return f" {' '.join(detail_parts)}"
+        return f" {' · '.join(detail_parts)}"
 
     @staticmethod
     def _shell_output_line_count_from_content(content) -> int | None:
@@ -931,6 +1213,7 @@ class ToolDisplay:
         tool_name: str | None,
         tool_call_id: str | None,
         output_line_count: int | None = None,
+        timing_ms: float | None = None,
     ):
         from mcp_types import TextContent
 
@@ -963,6 +1246,7 @@ class ToolDisplay:
             no_output=no_output,
             tool_call_id=tool_call_id,
             output_line_count=line_count,
+            timing_ms=timing_ms,
         )
         additional_message = self._display.style.shell_exit_line(
             exit_code,
@@ -994,18 +1278,22 @@ class ToolDisplay:
             output_lines.append(extraction.exit_code_line)
         return "\n".join(output_lines)
 
-    def _limit_shell_output_content(self, content, line_limit: int):
-        from mcp_types import TextContent
-
+    @staticmethod
+    def _single_text_block(content) -> str | None:
         from fast_agent.mcp.helpers.content_helpers import get_text, is_text_content
 
         if not content or len(content) != 1 or not is_text_content(content[0]):
+            return None
+        return get_text(content[0]) or ""
+
+    def _limit_shell_output_content(self, content, line_limit: int):
+        from mcp_types import TextContent
+
+        text = self._single_text_block(content)
+        if text is None:
             return content
-        text = get_text(content[0]) or ""
         limited = self._limit_shell_output_text(text, line_limit)
-        if limited == text:
-            return content
-        return [TextContent(type="text", text=limited)]
+        return content if limited == text else [TextContent(type="text", text=limited)]
 
     def _limit_read_text_output_text(self, text: str, line_limit: int) -> LimitedReadTextOutput:
         if line_limit < 0:
@@ -1036,11 +1324,9 @@ class ToolDisplay:
     def _limit_read_text_output_content(self, content, line_limit: int):
         from mcp_types import TextContent
 
-        from fast_agent.mcp.helpers.content_helpers import get_text, is_text_content
-
-        if not content or len(content) != 1 or not is_text_content(content[0]):
+        text = self._single_text_block(content)
+        if text is None:
             return content, 0
-        text = get_text(content[0]) or ""
         limited = self._limit_read_text_output_text(text, line_limit)
         if limited.text == text and limited.omitted_line_count == 0:
             return content, 0
@@ -1392,7 +1678,7 @@ class ToolDisplay:
         if len(content) == 1 and is_text_content(content[0]):
             text_content = get_text(content[0])
             char_count = len(text_content) if text_content else 0
-            return f"text only {format_count(char_count, 'char')}"
+            return f"text ({format_count(char_count, 'char')})"
 
         text_count = sum(1 for item in content if is_text_content(item))
         if text_count == len(content):
@@ -1767,6 +2053,7 @@ class ToolDisplay:
                     tool_name=tool_name,
                     tool_call_id=tool_call_id,
                     output_line_count=metadata.output_line_count,
+                    timing_ms=timing_ms,
                 )
             )
 
@@ -1783,15 +2070,8 @@ class ToolDisplay:
                 shell_exit_additional_message,
                 read_text_display.additional_message,
             )
-            post_content: RenderableType | None = None
             image_content = get_tool_result_media_preview(result) or result.content
-            if image_content:
-                from fast_agent.ui.terminal_images import render_tool_result_images_for_settings
-
-                post_content = render_tool_result_images_for_settings(
-                    self._display.terminal_image_settings,
-                    image_content,
-                )
+            post_content = self._render_tool_result_images(image_content, tool_call_id)
 
             if self._display.tool_display_layout == "compact":
                 successful_read = is_read_text_file_tool_name(tool_name) and not result.is_error
@@ -1819,6 +2099,7 @@ class ToolDisplay:
                     is_app_integration_tool=(app_integration_details.is_app_integration_tool),
                     structured_content=structured_content,
                     app_resource_uri=app_integration_details.resource_uri,
+                    show_structured_content=show_structured_content,
                 )
                 return
 
@@ -1904,7 +2185,7 @@ class ToolDisplay:
     def _shell_syntax(self, code: str, language: str) -> Syntax:
         return Syntax(
             code,
-            language,
+            shell_syntax_lexer(language),
             theme=self._display.code_style,
             line_numbers=False,
             word_wrap=self._display.code_word_wrap,
@@ -2124,6 +2405,7 @@ class ToolDisplay:
             }
 
         if metadata.get("variant") == "code":
+            resolved_language = str(metadata.get("language") or "text")
             content, footer_items = self._build_code_tool_call_syntax(tool_args, metadata)
             return PreparedToolCallDisplay(
                 content=content,
@@ -2133,6 +2415,7 @@ class ToolDisplay:
                 max_item_length=max(max_item_length or 0, 50) or None,
                 truncate_content=False,
                 render_markdown=False,
+                code_language=resolved_language,
             )
 
         if is_apply_patch_tool_name(tool_name):
@@ -2331,6 +2614,8 @@ class ToolDisplay:
             return
 
         try:
+            if "prompt_toolkit.application.current" not in sys.modules:
+                raise RuntimeError("prompt_toolkit not active")
             from prompt_toolkit.application.current import get_app
 
             app = get_app()

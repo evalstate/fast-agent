@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from fast_agent.mcp.mime_utils import guess_mime_type, is_image_mime_type
+from fast_agent.trace.runtime import current_staging
 from fast_agent.utils.text import casefold_text
 
 if TYPE_CHECKING:
@@ -21,6 +22,10 @@ if TYPE_CHECKING:
 
 class ClipboardImagePasteError(RuntimeError):
     """Raised when an image cannot be read from the clipboard."""
+
+
+class ClipboardNoImageError(ClipboardImagePasteError):
+    """Raised when the clipboard is accessible but does not contain an image."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,14 +67,14 @@ def _paste_clipboard_image_with_pillow() -> PastedClipboardImage:
     if isinstance(clipboard_data, list):
         image_path = _first_image_path(clipboard_data)
         if image_path is None:
-            raise ClipboardImagePasteError("clipboard contains files, but none are images")
+            raise ClipboardNoImageError("clipboard contains files, but none are images")
         try:
             with Image.open(image_path) as image:
                 return _save_image_as_png(image)
         except Exception as exc:
             raise ClipboardImagePasteError(f"failed to open clipboard image file: {exc}") from exc
 
-    raise ClipboardImagePasteError("no image on clipboard")
+    raise ClipboardNoImageError("no image on clipboard")
 
 
 def _save_image_as_png(image: "Image") -> PastedClipboardImage:
@@ -84,6 +89,8 @@ def _save_image_as_png(image: "Image") -> PastedClipboardImage:
             target_path.unlink()
         raise
     target_path.chmod(0o600)
+    if (staging := current_staging()) is not None:
+        staging.record_clipboard_png(target_path.stem)
     return PastedClipboardImage(path=target_path, width=normalized.width, height=normalized.height)
 
 
@@ -95,9 +102,24 @@ def _first_image_path(paths: list[str]) -> Path | None:
     return None
 
 
-def _new_clipboard_image_path() -> Path:
+def _clipboard_image_directory() -> Path:
     user_id: int | str = "user" if platform.system() == "Windows" else os.getuid()
-    image_dir = Path(tempfile.gettempdir()) / f"fast-agent-clipboard-{user_id}"
+    return Path(tempfile.gettempdir()) / f"fast-agent-clipboard-{user_id}"
+
+
+def is_captured_clipboard_png(path: Path) -> bool:
+    """Recognize a PNG produced by the clipboard path in this trace, not by name alone."""
+    staging = current_staging()
+    return (
+        staging is not None
+        and path.suffix == ".png"
+        and staging.is_clipboard_png(path.stem)
+        and path.parent == _clipboard_image_directory()
+    )
+
+
+def _new_clipboard_image_path() -> Path:
+    image_dir = _clipboard_image_directory()
     image_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     image_dir.chmod(0o700)
     return image_dir / f"fast-agent-clipboard-{uuid.uuid4().hex}.png"
@@ -153,6 +175,8 @@ def _wslpath_to_linux(windows_path: str) -> Path:
             check=True,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
     except Exception as exc:
         raise ClipboardImagePasteError(f"failed to convert Windows path: {exc}") from exc
@@ -169,6 +193,8 @@ def _run_powershell_clipboard_script(script: str) -> subprocess.CompletedProcess
                 check=True,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=10,
             )
         except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:

@@ -47,7 +47,10 @@ class _StartupProcessRuntime:
         self._snapshots = snapshots
         self._cwd = cwd
 
-    async def discover_durable_processes(self) -> tuple[_ProcessSnapshot, ...]:
+    async def discover_durable_processes(
+        self, *, active_only: bool = False
+    ) -> tuple[_ProcessSnapshot, ...]:
+        assert active_only
         return self._snapshots
 
     async def process_snapshots(self) -> tuple[_ManagedProcessSnapshot, ...]:
@@ -75,6 +78,69 @@ def test_input_help_banner_has_balanced_markup(
         is_human_input=False,
         supports_clipboard_image_paste=supports_clipboard_image_paste,
     )
+
+
+def test_show_legacy_tui_notice_has_balanced_markup_and_explains_migration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rendered: list[Text] = []
+    monkeypatch.setattr(
+        input_startup,
+        "rich_print",
+        lambda markup: rendered.append(render(markup)),
+    )
+
+    input_startup.show_legacy_tui_notice()
+
+    assert len(rendered) == 1
+    plain = rendered[0].plain
+    assert plain.startswith("Legacy TUI: ")
+    assert "0.12.0" in plain
+    assert "Live is now the default" in plain
+
+
+@pytest.mark.asyncio
+async def test_input_startup_shows_legacy_notice_only_for_interactive_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    printed: list[str] = []
+
+    def capture_print(*args: object, **kwargs: object) -> None:
+        del kwargs
+        for arg in args:
+            printed.append(render(str(arg)).plain if isinstance(arg, str) else str(arg))
+
+    monkeypatch.setattr(prompt_input, "rich_print", capture_print)
+    monkeypatch.setattr(input_startup, "rich_print", capture_print)
+    monkeypatch.setattr(prompt_input, "_show_model_shortcut_hints", lambda **kwargs: None)
+    monkeypatch.setattr(prompt_input, "_show_fast_agent_home_summary", lambda *args: None)
+
+    monkeypatch.setattr(prompt_input, "help_message_shown", False)
+    await prompt_input._show_input_startup(
+        agent_name="agent",
+        default="",
+        show_stop_hint=False,
+        is_human_input=True,
+        shell_context=prompt_input.ShellInputContext(enabled=False),
+        shell_agent=None,
+        agent_provider=None,
+        supports_clipboard_image_paste=False,
+    )
+    assert not any("Legacy TUI:" in line for line in printed)
+
+    printed.clear()
+    monkeypatch.setattr(prompt_input, "help_message_shown", False)
+    await prompt_input._show_input_startup(
+        agent_name="agent",
+        default="",
+        show_stop_hint=False,
+        is_human_input=False,
+        shell_context=prompt_input.ShellInputContext(enabled=False),
+        shell_agent=None,
+        agent_provider=None,
+        supports_clipboard_image_paste=False,
+    )
+    assert any("Legacy TUI:" in line for line in printed)
 
 
 @pytest.mark.asyncio
@@ -156,8 +222,8 @@ async def test_shell_startup_shows_available_process_session_reference(
         (
             _ProcessSnapshot(
                 _ProcessStatus("running"),
-                _ProcessSpec("process-running", session.info.name),
-                (session.info.name, linked_session.info.name),
+                _ProcessSpec("process-running", session.session_id),
+                (session.session_id, linked_session.session_id),
             ),
         ),
         tmp_path,
@@ -188,9 +254,9 @@ async def test_shell_startup_shows_available_process_session_reference(
 
     output = "\n".join(item.plain for item in printed)
     assert "Resume an associated session to inherit its processes" in output
-    assert display_session_name(session.info.name) in output
+    assert display_session_name(session.session_id) in output
     assert "Process work" in output
-    assert display_session_name(linked_session.info.name) in output
+    assert display_session_name(linked_session.session_id) in output
     assert "Linked work" in output
 
 
@@ -227,3 +293,38 @@ async def test_input_startup_renders_queued_resume_preview_after_help_banner(
 
     assert "last assistant response" in printed
     assert prompt_input._startup_notices == []
+
+
+def test_input_startup_config_and_mapping_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import MappingProxyType, SimpleNamespace
+
+    agent_with_none_cfg = SimpleNamespace(
+        config=None,
+        context=SimpleNamespace(config=SimpleNamespace(commands={"extra": object()})),
+    )
+    assert input_startup.agent_config(agent_with_none_cfg) is None
+
+    assert input_startup.show_chat_enabled(SimpleNamespace()) is True
+    assert input_startup.show_chat_enabled(SimpleNamespace(show_chat=None)) is False
+    assert input_startup.show_chat_enabled(SimpleNamespace(show_chat=False)) is False
+
+    printed: list[str] = []
+    monkeypatch.setattr(input_startup, "rich_print", lambda value: printed.append(str(value)))
+
+    home_cfg = SimpleNamespace(
+        _fast_agent_home="/tmp/fa-home",
+        _fast_agent_home_source="env",
+        model_references=MappingProxyType(
+            {"system": MappingProxyType({"fast": "haiku", "plan": "sonnet"})}
+        ),
+    )
+    agent = SimpleNamespace(config=None, context=SimpleNamespace(config=home_cfg))
+    provider = SimpleNamespace(
+        registered_agents=lambda: {"main": agent},
+        registered_agent_names=lambda: ["main"],
+        plugin_commands=None,
+    )
+    input_startup.show_fast_agent_home_summary(cast("AgentApp", provider))
+    assert len(printed) == 1
+    assert "2 modelrefs" in printed[0]
+    assert "0 extensions" in printed[0]

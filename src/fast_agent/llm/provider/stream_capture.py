@@ -7,18 +7,14 @@ import os
 import warnings
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any
 
 from fast_agent.core.logging.logger import get_logger
+from fast_agent.interfaces import ModelDumpable as ModelDumpable
 
 STREAM_CAPTURE_ENABLED = bool(os.environ.get("FAST_AGENT_LLM_TRACE"))
 STREAM_CAPTURE_DIR = Path("stream-debug")
 _REQUEST_CONTENT_FIELDS = ("messages", "input")
-
-
-@runtime_checkable
-class ModelDumpable(Protocol):
-    def model_dump(self, *args: Any, **kwargs: Any) -> Any: ...
 
 
 def stream_capture_filename(turn: int, *, label: str) -> Path | None:

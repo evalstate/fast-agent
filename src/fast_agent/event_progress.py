@@ -16,7 +16,10 @@ class ProgressAction(str, Enum):
     SENDING = "Sending"
     STREAMING = "Streaming"  # Special action for real-time streaming updates
     THINKING = "Thinking"  # Special action for real-time thinking updates
-    COMPACTING = "Compacting"
+    COMPACTING = "Compacting (summary)"  # Harness-generated text summary.
+    COMPACTING_IN_REQUEST = "Compacting (provider automatic)"  # Inside a normal provider request.
+    COMPACTING_CHECKPOINT = "Compacting (provider checkpoint)"  # Explicit provider checkpoint call.
+    WARMING_CACHE = "Warming cache"  # Harness keep-warm request; the reply is discarded.
     ROUTING = "Routing"
     PLANNING = "Planning"
     MONITORING = "Monitoring"
@@ -64,6 +67,7 @@ class ProgressEvent(BaseModel):
     process_elapsed_seconds: float | None = None
     process_command: str | None = None
     process_id: str | None = None
+    process_status: str | None = None
     process_wait_seconds: int | None = None
     process_yield_reason: str | None = None
     process_has_observed_output: bool | None = None

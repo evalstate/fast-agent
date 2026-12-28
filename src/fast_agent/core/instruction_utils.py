@@ -10,10 +10,13 @@ from fast_agent.core.instruction_refresh import (
     McpInstructionCapable,
     RenderedInstructionProcessor,
     build_instruction,
+    lists_server_tools,
+    ptc_instructions_for,
     resolve_instruction_skill_manifests,
 )
+from fast_agent.core.prompt_templates import herdr_instructions
 from fast_agent.llm.model_database import ModelDatabase
-from fast_agent.tools.skill_reader import READ_SKILL_TOOL_NAME
+from fast_agent.tools.file_read_access import SKILL_READER_FILE_READS, FileReadAccess
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -27,7 +30,23 @@ INTERNAL_AGENT_CARD_SENTINEL = "(internal)"
 
 @runtime_checkable
 class InstructionTemplateCapable(Protocol):
-    instruction_template: str
+    """Authoritative refresh source, before shared context rendering.
+
+    Agents that compose workflow instructions must include that generated content
+    here. Neither the raw config nor the last rendered instruction can reconstruct
+    it reliably during context refresh.
+    """
+
+    @property
+    def instruction_template(self) -> str: ...
+
+
+@runtime_checkable
+class InstructionContextCapable(Protocol):
+    @property
+    def instruction_context(self) -> dict[str, str]: ...
+
+    def set_instruction_context(self, context: dict[str, str]) -> None: ...
 
 
 class InstructionContextAgent(Protocol):
@@ -44,6 +63,12 @@ class InstructionContextAgent(Protocol):
     def config(self) -> "AgentConfig": ...
 
     def set_instruction(self, instruction: str) -> None: ...
+
+
+@runtime_checkable
+class HerdrInstructionAgent(Protocol):
+    @property
+    def herdr_role(self) -> str: ...
 
 
 @runtime_checkable
@@ -78,14 +103,27 @@ def _resolve_agent_card_paths(agent: InstructionContextAgent) -> tuple[str, str]
 
 def _resolve_model_specific(agent: InstructionContextAgent) -> str:
     if isinstance(agent, LlmInstructionContextAgent) and agent.llm is not None:
-        model_params = agent.llm.resolved_model.model_params
-        # An explicit empty override (e.g. overlay metadata.model_specific: "") suppresses
-        # the catalog text; only an unset value falls through to the database.
-        if model_params is not None and model_params.model_specific is not None:
-            return model_params.model_specific
+        resolved_model = agent.llm.resolved_model
+        model_params = resolved_model.model_params
+        if model_params is not None:
+            return model_params.model_specific or ""
+        if resolved_model.profile_name is not None:
+            return ""
 
     config_model = agent.config.model
     if config_model is None:
+        return ""
+
+    from fast_agent.core.exceptions import ModelConfigError
+    from fast_agent.llm.model_factory import ModelFactory
+
+    try:
+        resolved = ModelFactory.resolve_model_spec(config_model)
+    except ModelConfigError:
+        return ModelDatabase.get_model_specific(config_model)
+    if resolved.model_params is not None:
+        return resolved.model_params.model_specific or ""
+    if resolved.profile_name is not None:
         return ""
     return ModelDatabase.get_model_specific(config_model)
 
@@ -110,12 +148,24 @@ def build_agent_instruction_context(
     context["agentType"] = agent_type
     context["agentCardPath"] = card_path
     context["agentCardDir"] = card_dir
+    context["modelName"] = ""
+    context["modelProvider"] = ""
+    if isinstance(agent, LlmInstructionContextAgent) and agent.llm is not None:
+        context["modelName"] = agent.llm.model_name or ""
+        context["modelProvider"] = agent.llm.provider.config_name
     context["model_specific"] = _resolve_model_specific(agent)
+    context["ptcInstructions"] = ptc_instructions_for(agent)
+    # Never reuse a coordinator's instructions for another agent or a detached clone.
+    context["herdrInstructions"] = ""
+    if context.get("executionEnvironmentKind") == "local" and isinstance(
+        agent, HerdrInstructionAgent
+    ):
+        context["herdrInstructions"] = herdr_instructions(agent.herdr_role)
     return context
 
 
 def get_instruction_template(agent: InstructionContextAgent) -> str | None:
-    if isinstance(agent, InstructionTemplateCapable) and agent.instruction_template:
+    if isinstance(agent, InstructionTemplateCapable):
         return agent.instruction_template
 
     instruction = agent.config.instruction
@@ -134,33 +184,38 @@ async def apply_instruction_context(
 ) -> None:
     for agent in agents:
         template = get_instruction_template(agent)
-        if not template:
+        if template is None:
             continue
         resolved_context = build_agent_instruction_context(agent, context_vars)
         aggregator = None
+        tool_filters = None
         skill_manifests = None
-        skill_read_tool_name = READ_SKILL_TOOL_NAME
+        skill_read_access: FileReadAccess = SKILL_READER_FILE_READS
+        if isinstance(agent, InstructionContextCapable):
+            agent.set_instruction_context(dict(resolved_context))
         if isinstance(agent, McpInstructionCapable):
             configured_agent = cast("ConfiguredMcpInstructionCapable", agent)
-            agent.set_instruction_context(dict(resolved_context))
             aggregator = agent.aggregator
+            tool_filters = configured_agent.config.tools
             skill_manifests = resolve_instruction_skill_manifests(
                 configured_agent,
                 configured_agent.skill_manifests,
             )
-            skill_read_tool_name = configured_agent.skill_read_tool_name
+            skill_read_access = configured_agent.skill_read_access
 
         resolved = await build_instruction(
             template,
             aggregator=aggregator,
+            tool_filters=tool_filters,
             skill_manifests=skill_manifests,
-            skill_read_tool_name=skill_read_tool_name,
+            skill_read_access=skill_read_access,
             context=dict(resolved_context),
             source=agent.name,
+            include_tool_names=lists_server_tools(agent),
         )
         if isinstance(agent, RenderedInstructionProcessor):
             resolved = agent.process_rendered_instruction(resolved)
-        if resolved is None or resolved == template:
+        if resolved is None or resolved == agent.instruction:
             continue
 
         agent.set_instruction(resolved)

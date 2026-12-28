@@ -5,6 +5,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
+from fast_agent.agents.agent_types import AgentConfig
+from fast_agent.agents.llm_agent import LlmAgent
 from fast_agent.core.instruction_refresh import (
     McpInstructionCapable,
     build_instruction,
@@ -13,10 +15,10 @@ from fast_agent.core.instruction_refresh import (
     resolve_instruction_skill_manifests,
 )
 from fast_agent.core.instruction_utils import (
-    InstructionContextAgent,
     build_agent_instruction_context,
 )
 from fast_agent.skills import SKILLS_DEFAULT
+from fast_agent.tools.file_read_access import SKILL_READER_FILE_READS, FileReadAccess
 
 if TYPE_CHECKING:
     from fast_agent.core.instruction_refresh import ConfiguredMcpInstructionCapable
@@ -46,10 +48,10 @@ class StubAgent:
         self._instruction_template = template
         self._instruction_context: dict[str, str] = {}
         self._skill_manifests: list = []
-        self.config = SimpleNamespace(skills=SKILLS_DEFAULT)
+        self.config = SimpleNamespace(skills=SKILLS_DEFAULT, tools={})
         self._skill_registry = None
         self._aggregator = aggregator or StubAggregator()
-        self._skill_read_tool_name = "read_skill"
+        self._skill_read_access: FileReadAccess = SKILL_READER_FILE_READS
 
     @property
     def instruction(self) -> str:
@@ -89,8 +91,8 @@ class StubAgent:
         self._instruction_context.update(context)
 
     @property
-    def skill_read_tool_name(self) -> str:
-        return self._skill_read_tool_name
+    def skill_read_access(self) -> FileReadAccess:
+        return self._skill_read_access
 
 
 # Ensure StubAgent is recognized as McpInstructionCapable
@@ -222,18 +224,8 @@ def test_build_instruction_falls_back_for_agent_directory_in_cwd(
 
 
 def test_build_instruction_with_model_specific_context() -> None:
-    agent = SimpleNamespace(
-        name="gpt-agent",
-        instruction="",
-        agent_type="basic",
-        config=SimpleNamespace(
-            name="gpt-agent",
-            agent_type="basic",
-            source_path=None,
-            model="gpt-5.4",
-        ),
-    )
-    context = build_agent_instruction_context(cast("InstructionContextAgent", agent))
+    agent = LlmAgent(AgentConfig(name="gpt-agent", model="gpt-5.4"))
+    context = build_agent_instruction_context(agent)
 
     result = asyncio.run(build_instruction("Base\n{{model_specific}}", context=context))
 

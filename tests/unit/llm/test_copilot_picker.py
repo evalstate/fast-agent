@@ -6,20 +6,62 @@ import pytest
 from fast_agent.cli.runtime import copilot_activation as activation
 from fast_agent.config import CopilotSettings
 from fast_agent.core.exceptions import ProviderKeyError
-from fast_agent.llm.provider.copilot.models import COPILOT_MODELS
 from fast_agent.llm.provider_types import Provider
 from fast_agent.ui.model_picker_common import (
     build_snapshot,
+    model_capabilities,
     model_options_for_provider,
     provider_credential_summary,
 )
+
+
+def test_astra_picker_uses_gateway_capabilities() -> None:
+    astra = model_capabilities("copilot.astra")
+    assert astra.default_reasoning == "effort=medium"
+    assert astra.context_window == 272_000
+    assert not astra.supports_long_context
+    assert astra.web_search_supported
+
+
+def test_copilot_picker_offers_search_only_on_verified_routes() -> None:
+    assert model_capabilities("copilot.gpt-6.2-astra").web_search_supported
+    assert model_capabilities("copilot.sol").web_search_supported
+    assert not model_capabilities("copilot.sonnet").web_search_supported
+    assert not model_capabilities("copilot.gemini-4-neon").web_search_supported
 
 
 @pytest.mark.parametrize("source", ["curated", "all"])
 def test_picker_contract(source):
     snapshot = build_snapshot(config_payload={})
     options = model_options_for_provider(snapshot, Provider.COPILOT, source=source)
-    assert [option.spec for option in options] == [f"copilot.{key}" for key in COPILOT_MODELS]
+    specs = [option.spec for option in options]
+    assert "copilot.gpt-6.3-astra" in specs
+    for family in ("opus", "sonnet"):
+        assert specs.index(f"copilot.claude-{family}-5.6") < specs.index(
+            f"copilot.claude-{family}-5.5"
+        )
+    assert {
+        "copilot.claude-fable-5.1",
+        "copilot.claude-opus-4-8",
+        "copilot.claude-opus-5",
+        "copilot.claude-sonnet-5",
+        "copilot.claude-haiku-4.5",
+        "copilot.claude-fable-5",
+        "copilot.gpt-6-sol",
+        "copilot.gpt-5.6-sol",
+        "copilot.gpt-5.6-terra",
+        "copilot.gpt-5.6-luna",
+        "copilot.gemini-4-hydrogen",
+    }.isdisjoint(specs)
+    last_claude_or_gpt = max(
+        i for i, spec in enumerate(specs) if spec.startswith(("copilot.claude-", "copilot.gpt-"))
+    )
+    assert specs[last_claude_or_gpt + 1 : last_claude_or_gpt + 5] == [
+        "copilot.gemini-4-carbon",
+        "copilot.gemini-4-neon",
+        "copilot.gemini-helium",
+        "copilot.gemini-4-argon",
+    ]
     assert all(option.activation_action is not None for option in options)
     summary = provider_credential_summary(Provider.COPILOT, {})
     assert not summary.active

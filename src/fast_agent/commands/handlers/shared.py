@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from fast_agent.commands.protocols import HistoryEditableAgent
 from fast_agent.commands.results import CommandMessage
@@ -80,6 +80,15 @@ def unique_selection_options(options: "Iterable[str]") -> list[str]:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class SelectionOption:
+    """Structured row for live selection sheets (``value`` returned on accept)."""
+
+    value: str
+    label: str | None = None
+    meta: str = ""
+
+
 async def prompt_selection_after_message(
     ctx: "CommandContext",
     *,
@@ -90,7 +99,26 @@ async def prompt_selection_after_message(
     options: "Sequence[str]",
     allow_cancel: bool = True,
     default: str | None = None,
+    sheet_title: str | None = None,
+    sheet_options: "Sequence[SelectionOption] | None" = None,
 ) -> str | None:
+    sheet_fn = getattr(ctx.io, "prompt_selection_sheet", None)
+    if (
+        callable(sheet_fn)
+        and getattr(ctx.io, "has_sheet_host", False)
+        and (sheet_title is not None or sheet_options is not None)
+    ):
+        resolved_items = (
+            sheet_options
+            if sheet_options is not None
+            else [SelectionOption(value=str(opt)) for opt in options]
+        )
+        return await sheet_fn(
+            sheet_title or prompt,
+            items=resolved_items,
+            allow_cancel=allow_cancel,
+            default=default,
+        )
     await ctx.io.emit(CommandMessage(text=content, right_info=right_info, agent_name=agent_name))
     return await ctx.io.prompt_selection(
         prompt,
@@ -100,12 +128,37 @@ async def prompt_selection_after_message(
     )
 
 
-def clear_agent_histories(
+@runtime_checkable
+class EventResettableAgent(Protocol):
+    """Agent supporting reset of session-scoped MCP event subscriptions and tracked MCP tasks."""
+
+    async def reset_events(self) -> None: ...
+
+
+async def reset_agent_events(
+    agents: "Mapping[str, object]",
+    logger: Logger | None = None,
+) -> None:
+    """Reset session-scoped MCP event subscriptions and tracked MCP tasks across agents."""
+    for name, agent in agents.items():
+        if not isinstance(agent, EventResettableAgent):
+            continue
+        try:
+            await agent.reset_events()
+        except Exception as exc:
+            if logger:
+                logger.warning(
+                    "Failed to reset agent event subscriptions",
+                    data={"agent": name, "error": str(exc)},
+                )
+
+
+async def clear_agent_histories(
     agents: "Mapping[str, object]",
     logger: Logger | None = None,
 ) -> list[str]:
     """
-    Clear in-memory histories for all agents.
+    Clear agent histories and the previous session's PTC, MCP event subscriptions, and tracked MCP tasks for a new session.
 
     Args:
         agents: Dictionary mapping agent names to agent instances
@@ -114,12 +167,18 @@ def clear_agent_histories(
     Returns:
         List of agent names that were successfully cleared
     """
+    from fast_agent.session.snapshot import PtcSessionAgent
+
     cleared: list[str] = []
     for name, agent in agents.items():
         if not isinstance(agent, HistoryEditableAgent):
             continue
         try:
             agent.clear()
+            if isinstance(agent, PtcSessionAgent):
+                await agent.clear_session_ptc(refresh_instruction=True)
+            if isinstance(agent, EventResettableAgent):
+                await agent.reset_events()
             cleared.append(name)
         except Exception as exc:
             if logger:

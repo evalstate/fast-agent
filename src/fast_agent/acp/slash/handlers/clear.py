@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
+from fast_agent.acp.slash.command_runner import run_current_agent_command
 from fast_agent.commands.handlers import history as history_handlers
 from fast_agent.utils.action_normalization import normalize_action_token
 
 if TYPE_CHECKING:
-    from fast_agent.acp.command_io import ACPCommandIO
     from fast_agent.acp.slash_commands import SlashCommandHandler
 
 
@@ -22,36 +22,12 @@ async def handle_clear(handler: "SlashCommandHandler", arguments: str | None = N
 
 
 async def handle_clear_all(handler: "SlashCommandHandler") -> str:
-    heading = "# clear conversation"
-    _, error = handler._get_current_agent_or_error(
-        heading,
-        missing_template=f"Unable to locate agent '{handler.current_agent_name}' for this session.",
+    return await run_current_agent_command(
+        handler, "clear conversation", history_handlers.handle_history_clear_all
     )
-    if error:
-        return error
-
-    ctx = handler._build_command_context()
-    io = cast("ACPCommandIO", ctx.io)
-    outcome = await history_handlers.handle_history_clear_all(
-        ctx,
-        agent_name=handler.current_agent_name,
-    )
-    return handler._format_outcome_as_markdown(outcome, "clear conversation", io=io)
 
 
 async def handle_clear_last(handler: "SlashCommandHandler") -> str:
-    heading = "# clear last conversation turn"
-    _, error = handler._get_current_agent_or_error(
-        heading,
-        missing_template=f"Unable to locate agent '{handler.current_agent_name}' for this session.",
+    return await run_current_agent_command(
+        handler, "clear last conversation turn", history_handlers.handle_history_clear_last
     )
-    if error:
-        return error
-
-    ctx = handler._build_command_context()
-    io = cast("ACPCommandIO", ctx.io)
-    outcome = await history_handlers.handle_history_clear_last(
-        ctx,
-        agent_name=handler.current_agent_name,
-    )
-    return handler._format_outcome_as_markdown(outcome, "clear last conversation turn", io=io)

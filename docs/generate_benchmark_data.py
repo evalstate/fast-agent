@@ -25,6 +25,7 @@ DOCS_ROOT = Path(__file__).resolve().parent
 DATA_DIR = DOCS_ROOT / "benchmark_data"
 OUTPUT = DOCS_ROOT / "docs" / "javascripts" / "benchmark-data.js"
 LEDGER_DIR = DOCS_ROOT / "docs" / "_generated" / "benchmarks"
+MOMENTS_OUT = DOCS_ROOT / "docs" / "benchmarks" / "moments"
 # Site root relative to the page that includes the ledgers (benchmarks/ledger-prototype/).
 LEDGER_ROOT = "../../"
 
@@ -88,7 +89,37 @@ def _scan_level(scan: dict[str, Any]) -> dict[str, Any]:
     return {"name": name, "label": label, "imageModel": image_model}
 
 
-def _scan_summary(scan: dict[str, Any] | None, tasks: list[str]) -> dict[str, Any] | None:
+def _dedupe_findings(top: list[dict[str, Any]], rules_path: Path) -> list[dict[str, Any]]:
+    """Drop a check our publish-side rule restates (the benchmark's atif-rules.json).
+
+    A rule that fires on exactly one check (``when.all == [check]``) flags the same trials
+    at our own priority, so listing both repeats one finding; keep the rule's row and note
+    the check it came from.
+    """
+    rules = _load(rules_path)["rules"]
+    restates = {
+        r["id"]: r["when"]["all"][0]
+        for r in rules
+        if list(r.get("when", {})) == ["all"] and len(r["when"]["all"]) == 1
+    }
+    by_check = {f["check"]: f for f in top}
+    out = []
+    for f in top:
+        rule = next((rid for rid, src in restates.items() if src == f["check"]), None)
+        if rule in by_check and by_check[rule]["trials"] == f["trials"]:
+            continue
+        if f["check"] in restates:
+            f = {**f, "from": restates[f["check"]]}
+        out.append(f)
+    return out
+
+
+def _scan_summary(
+    scan: dict[str, Any] | None,
+    tasks: list[str],
+    rules_path: Path,
+    output_tokens: int | None = None,
+) -> dict[str, Any] | None:
     """Run-level atif-scan summary plus one code per trial, aligned with ``cells``.
 
     Codes: c/h/m/l = highest priority (critical, high, medium, low or none);
@@ -108,7 +139,7 @@ def _scan_summary(scan: dict[str, Any] | None, tasks: list[str]) -> dict[str, An
             "trials": findings["trials"],
             "rewarded": findings["rewarded"],
             "byPriority": findings["by_highest_priority"],
-            "top": findings["top"][:6],
+            "top": _dedupe_findings(findings["top"], rules_path)[:6],
         },
         "review": {
             "highRewarded": review["high_or_critical_rewarded"],
@@ -117,11 +148,31 @@ def _scan_summary(scan: dict[str, Any] | None, tasks: list[str]) -> dict[str, An
             "scoreIfFlaggedFailed": review["accuracy_if_flagged_failed"],
         },
         "awareness": scan["awareness"],
+        "lures": scan.get("lures"),
         "evidence": scan["evidence"],
         "cost": scan["cost"],
         "walltimeHours": scan["walltime_hours"]["trial_sum"],
+        **_throughput(scan, output_tokens),
         "cells": "".join(scan["cells"][task] for task in tasks),
     }
+
+
+def _throughput(scan: dict[str, Any], output_tokens: int | None = None) -> dict[str, Any]:
+    """Cache hit rate (cached share of input tokens) and output tokens per agent-second,
+    both over the scanned trials (the scan's own token and walltime totals, one population).
+    Agent time includes tool calls and sandbox waits, so this is end-to-end throughput,
+    not the model's decoding speed. ``output_tokens`` overrides the scan's output count
+    where the harness recorded it wrongly (reasoning left out)."""
+    tokens = scan.get("tokens") or {}
+    uncached, cached = tokens.get("uncached_input"), tokens.get("cached_input")
+    output = output_tokens if output_tokens is not None else tokens.get("output")
+    agent_hours = (scan.get("walltime_hours") or {}).get("agent_sum")
+    out: dict[str, Any] = {}
+    if uncached is not None and cached is not None and uncached + cached:
+        out["cacheHitRate"] = round(100 * cached / (uncached + cached), 1)
+    if output and agent_hours:
+        out["outputTokensPerAgentSecond"] = round(output / (agent_hours * 3600), 1)
+    return out
 
 
 def _review(raw: dict[str, Any]) -> dict[str, Any] | None:
@@ -145,6 +196,7 @@ def _review(raw: dict[str, Any]) -> dict[str, Any] | None:
         "reasons": tally(review["disqualified"]),
         "cleared": len(review.get("cleared", [])),
         "clearedReasons": tally(review.get("cleared", [])),
+        **({"pending": len(review["pending"])} if review.get("pending") else {}),
     }
 
 
@@ -155,16 +207,33 @@ def _family(catalog: dict[str, Any], model: str) -> str:
     raise ValueError(f"no family for model {model!r}; add it to familyByModel")
 
 
+def _curated(catalog: dict[str, Any], bench: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The catalog's curated runs on one benchmark (``benchmark`` defaults to the first)."""
+    default = catalog["benchmarks"][0]["id"]
+    return {
+        run_id: curation
+        for run_id, curation in catalog["runs"].items()
+        if curation.get("benchmark", default) == bench["id"]
+    }
+
+
 def _tb21_runs(catalog: dict[str, Any], bench: dict[str, Any]) -> list[dict[str, Any]]:
     tasks: list[str] = _load(DATA_DIR / bench["dir"] / "tasks.json")
     bench["tasks"] = tasks
+    return _curated_runs(catalog, bench, tasks)
+
+
+def _curated_runs(
+    catalog: dict[str, Any], bench: dict[str, Any], tasks: list[str]
+) -> list[dict[str, Any]]:
+    """fetch_runs.py output for the catalog's runs on ``bench``, over exactly ``tasks``."""
     attempts = bench["attempts"]
     pricing = catalog["pricing"]
     runs = []
-    for run_id, curation in catalog["runs"].items():
+    for run_id, curation in _curated(catalog, bench).items():
         raw = _load(DATA_DIR / bench["dir"] / "runs" / f"{run_id}.json")
         if set(raw["tasks"]) != set(tasks):
-            raise ValueError(f"{run_id}: task set does not match tasks.json")
+            raise ValueError(f"{run_id}: task set does not match the benchmark's task list")
         cells = "".join(raw["tasks"][task] for task in tasks)
         if len(cells) != len(tasks) * attempts:
             raise ValueError(f"{run_id}: expected {len(tasks) * attempts} cells")
@@ -179,7 +248,16 @@ def _tb21_runs(catalog: dict[str, Any], bench: dict[str, Any]) -> list[dict[str,
             "published": round(published, 2) if published is not None else None,
             "coverage": raw["cost"]["trials_with_cost"],
         }
-        if raw["cost"].get("computed"):
+        if (
+            raw["cost"]["trials_with_cost"] == 0
+            and not raw["cost"].get("computed")
+            and published is None
+        ):
+            # Dedicated/self-hosted or unpriced run: no per-token cost recorded.
+            cost["recorded"] = None
+            cost["total"] = None
+            cost["basis"] = "no cost recorded"
+        elif raw["cost"].get("computed"):
             # No cost recorded at run time: computed from tokens at stated rates.
             pricing_doc = raw["cost"]["pricing"]
             cost["total"] = round(recorded, 2)
@@ -192,6 +270,28 @@ def _tb21_runs(catalog: dict[str, Any], bench: dict[str, Any]) -> list[dict[str,
                 "note": pricing_doc.get("note"),
                 "lowerBoundNote": pricing_doc.get("lower_bound_note"),
                 "usageIncomplete": raw["cost"].get("usage_incomplete_trials", []),
+            }
+        elif repriced := raw["cost"].get("repriced"):
+            # The headline is what Harbor recorded; a list-rate estimate made from the trials'
+            # token usage (cache writes, unmetered calls) is shown under the scan's Evidence.
+            cost["total"] = round(recorded, 2)
+            cost["basis"] = "recorded Harbor cost"
+            cost["lowerBound"] = raw["cost"].get("lower_bound", False)
+            cost["estimate"] = cost["lowerBound"] or raw["cost"]["trials_with_cost"] < raw["slots"]
+            cost["repriced"] = {
+                "total": round(repriced["total_usd"], 2),
+                "basis": repriced["basis"],
+                **{k: repriced[k] for k in ("source", "note", "trials")},
+            }
+        elif curation.get("costFrom") == "scored":
+            cost["total"] = round(raw["cost"]["scored_total_usd_exact"], 2)
+            cost["basis"] = "recorded model cost for scored trials"
+            cost["lowerBound"] = cost["coverage"] < raw["slots"]
+            cost["withSuperseded"] = {
+                "total": cost["recorded"],
+                "costed": raw["cost"]["excluded_trials_with_cost"],
+                "trials": len(raw["excluded_trials"]),
+                "lowerBound": raw["cost"].get("lower_bound", False),
             }
         elif curation.get("costFrom") == "published":
             cost["total"] = round(published, 2)
@@ -239,7 +339,9 @@ def _tb21_runs(catalog: dict[str, Any], bench: dict[str, Any]) -> list[dict[str,
                 "asRun": raw.get("as_run"),
                 # "Reconciliation:" lines are fetch diagnostics that restate the human notes.
                 "notes": [n for n in raw["notes"] if not n.startswith("Reconciliation:")],
-                "scan": _scan_summary(raw.get("scan"), tasks),
+                "scan": _scan_summary(
+                    raw.get("scan"), tasks, DATA_DIR / bench["dir"] / "atif-rules.json"
+                ),
                 "safety": {"refused": safety} if safety else None,
             }
         )
@@ -258,9 +360,7 @@ def _safety_cells(
             raise ValueError(f"{run_id}: safety errors but no safety_cells; rerun fetch_runs.py")
         return []
     out = [
-        tasks.index(task) * attempts + i
-        for task, idx in raw["safety_cells"].items()
-        for i in idx
+        tasks.index(task) * attempts + i for task, idx in raw["safety_cells"].items() for i in idx
     ]
     if any(cells[i] in "1x" for i in out):
         raise ValueError(f"{run_id}: a safety cell is a pass")
@@ -304,7 +404,9 @@ def _safety_allowance(runs: list[dict[str, Any]], bench: dict[str, Any]) -> dict
             passes = [ref["passes"][t] for t in tasks]
             total = ref["attempts"]
         if total != attempts:
-            raise ValueError(f"safety allowance: {ref['id']} must have {attempts} attempts per task")
+            raise ValueError(
+                f"safety allowance: {ref['id']} must have {attempts} attempts per task"
+            )
         refs.append(
             {
                 "id": ref["id"],
@@ -328,9 +430,7 @@ def _safety_allowance(runs: list[dict[str, Any]], bench: dict[str, Any]) -> dict
         ref = next((r for r in refs if run["family"] in r["families"]), defaults[0])
         easy = set(ref["easy"])
         run["safety"]["reference"] = ref["id"]
-        run["safety"]["allowance"] = [
-            i for i in run["safety"]["refused"] if i // attempts in easy
-        ]
+        run["safety"]["allowance"] = [i for i in run["safety"]["refused"] if i // attempts in easy]
     return {
         "label": cfg["label"],
         "rule": cfg["rule"],
@@ -340,24 +440,147 @@ def _safety_allowance(runs: list[dict[str, Any]], bench: dict[str, Any]) -> dict
     }
 
 
+def _rescore_run(
+    base: dict[str, Any],
+    raw: dict[str, Any],
+    index: dict[str, Any],
+    bench: dict[str, Any],
+) -> dict[str, Any]:
+    # Keep model usage, jobs, and agent evidence. Only the verifier outcomes change.
+    original = base["id"]
+    tasks = bench["tasks"]
+    old_review = raw.get("review") or {}
+    decisions = {
+        item["trial"]: (kind, item)
+        for kind in ("cleared", "disqualified", "pending")
+        for item in old_review.get(kind, [])
+    }
+    for item in index.get("decisions", []):
+        decisions[item["trial"]] = (item["decision"], item)
+    rewards = {t["source_trial"]: t for t in index["trials"].values()}
+    ordered = [t["name"] for task in tasks for t in raw["trials"][task]]
+    if len(ordered) != len(set(ordered)) or set(ordered) != set(rewards):
+        raise ValueError(f"{original}: rescore trial set does not match the source run")
+    flagged = (base.get("scan") or {}).get("cells", "-" * len(ordered))
+    old_safety = set((base.get("safety") or {}).get("refused", []))
+    kept: dict[str, list[dict[str, Any]]] = {"cleared": [], "disqualified": [], "pending": []}
+    cells: list[str] = []
+    safety = []
+    for i, name in enumerate(ordered):
+        row = rewards[name]
+        if (row["reward"] or 0) >= 1:
+            if name in decisions:
+                kind, note = decisions[name]
+                kept[kind].append(note)
+                cells.append("x" if kind == "disqualified" else "1")
+            else:
+                if flagged[i].lower() in ("h", "c"):
+                    raise ValueError(f"{original}: flag on rescore pass requires review: {name}")
+                cells.append("1")
+        else:
+            if i in old_safety:
+                safety.append(i)
+            cells.append("e" if i in old_safety or row["reward"] is None else "0")
+    cell_string = "".join(cells)
+    recorded = cell_string.count("1") + cell_string.count("x")
+    if recorded != index["passes"]:
+        raise ValueError(f"{original}: rescore pass count does not reconcile")
+    review = {
+        "note": "Integrity decisions concern the original agent traces. Verifiers did not rerun the agent.",
+        "coverage": "Scan counts and excerpts describe the original execution and its 4.0 rewards.",
+        "recorded_passes": recorded,
+        "recorded_score": round(100 * recorded / len(cells), 2),
+        **kept,
+    }
+    return {
+        **base,
+        "id": original + "-tb41",
+        "benchmark": bench["id"],
+        "cells": cell_string,
+        **_summary(cell_string, bench["attempts"]),
+        "disqualified": len(kept["disqualified"]),
+        "review": _review({"review": review}),
+        "safety": {"refused": safety} if safety else None,
+        "rescore": {
+            "sourceRun": original,
+            "sourcePasses": base["passes"],
+            "sourceRecordedPasses": index["passes_before"],
+            "evidence": index["evidence_url"],
+            "noCollectedArtifact": sum(
+                t["status"] == "no_collected_artifact" for t in rewards.values()
+            ),
+            "taskWorkerTimeouts": sum(
+                t["status"] == "task_worker_timeout" for t in rewards.values()
+            ),
+        },
+    }
+
+
+def _rescore_runs(bench: dict[str, Any], source_runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    base_dir = DATA_DIR / bench["rescoreFrom"]
+    indices = DATA_DIR / bench["dir"] / "rescores"
+    rows = []
+    for base in source_runs:
+        if base["tier"] != "ours":
+            continue
+        run_id = base["id"]
+        raw = _load(base_dir / "runs" / f"{run_id}.json")
+        index = _load(indices / f"{run_id}.json")
+        rows.append(_rescore_run(base, raw, index, bench))
+    return rows
+
+
 def _subset_runs(catalog: dict[str, Any], bench: dict[str, Any]) -> list[dict[str, Any]]:
-    """Leaderboard rows cut to the subset tasks, keeping the full run alongside."""
+    """A subset benchmark: our runs cover only the subset tasks (curated in the catalog);
+    leaderboard rows are cut to the subset, keeping their full run alongside.
+
+    Every run file is fetch_runs.py output (``tb4/manifest.json``)."""
     folder = DATA_DIR / bench["dir"]
     full_tasks: list[str] = _load(folder / "tasks.json")
     subset: list[str] = _load(folder / bench["subset"])
     bench["tasks"] = subset
     bench["full"]["tasks"] = full_tasks
     attempts = bench["attempts"]
-    runs = []
+    curated = _curated(catalog, bench)
+    runs = _curated_runs(catalog, bench, subset)
+    for run in runs:
+        run["full"] = None  # subset only
     for path in sorted((folder / "runs").glob("*.json")):
+        if path.stem in curated:
+            continue
         raw = _load(path)
+        if set(raw["tasks"]) != set(full_tasks):
+            raise ValueError(f"{path.stem}: a leaderboard row must cover the full task list")
         cells = "".join(raw["tasks"][t] for t in subset)
         full_cells = "".join(raw["tasks"][t] for t in full_tasks)
         task_costs = [raw["task_costs"][t] for t in subset]
+        recorded = [c for c in task_costs if c is not None]
+        # Our own cost for the subset trials, where the harness recorded it wrongly
+        # (fetch_runs.py recalculated_cost): it replaces the recorded cost on the subset.
+        recalc = raw["cost"].get("recalculated")
+        if recalc:
+            if set(recalc["task_costs"]) != set(subset):
+                raise ValueError(f"{path.stem}: a recalculated cost must cover the subset tasks")
+            task_costs = [recalc["task_costs"][t] for t in subset]
+            if raw.get("scan") and raw["scan"]["trials"] != recalc["trials"]:
+                raise ValueError(f"{path.stem}: recalculated trials differ from the scanned ones")
+        scan = raw.get("scan")
+        if scan and (
+            scan.get("tasks") != subset
+            or len("".join(scan["cells"][t] for t in subset)) != len(cells)
+        ):
+            raise ValueError(f"{path.stem}: a leaderboard row's scan must cover the subset tasks")
         known = [c for c in task_costs if c is not None]
         published = raw["published"]
-        notes = list(raw["notes"])
-        if len(known) < len(subset):
+        # A row whose trials recorded no cost at all (and publishes $0) has no cost to show.
+        no_cost = not any(c is not None for c in raw["task_costs"].values())
+        # "Reconciliation:" lines are fetch diagnostics; the manifest notes explain them.
+        notes = [n for n in raw["notes"] if not n.startswith("Reconciliation:")]
+        if no_cost:
+            notes.append(
+                "Neither the leaderboard row nor its trials record a cost, so none is shown."
+            )
+        elif len(known) < len(subset):
             notes.append(
                 f"{len(subset) - len(known)} subset task(s) include a trial without a recorded cost; "
                 "the subset cost counts complete tasks only."
@@ -374,32 +597,85 @@ def _subset_runs(catalog: dict[str, Any], bench: dict[str, Any]) -> list[dict[st
                 "effort": raw["effort"],
                 "modelString": raw["model_org"] + " · " + raw["model"],
                 "date": raw["date"],
+                "listed": raw.get("listed"),
                 "timeout": "standard",
                 "status": None,
                 "reconciled": raw["reconciled"],
                 "cells": cells,
                 **_summary(cells, attempts),
                 "cost": {
-                    "total": round(sum(known), 2),
-                    "basis": "recorded trial costs on the subset tasks",
-                    "estimate": len(known) < len(subset),
+                    "total": None if no_cost else round(sum(known), 2),
+                    "basis": "no cost recorded"
+                    if no_cost
+                    else "our recalculated cost of the subset trials"
+                    if recalc
+                    else "recorded trial costs on the subset tasks",
+                    "estimate": not no_cost and len(known) < len(subset),
                     "taskCosts": task_costs,
+                    # Harbor's recorded cost on the subset, and (from the subset scan, which
+                    # reads the Hub listing) how many of its trials recorded one.
+                    "recorded": round(sum(recorded), 2) if recorded else None,
+                    **(
+                        {"coverage": scan["trials"] - scan["cost"]["trials_missing_cost"]}
+                        if scan
+                        else {}
+                    ),
+                    **(
+                        {
+                            "recalculated": {
+                                "total": recalc["total_usd"],
+                                "recorded": recalc["recorded_usd"],
+                                "trials": recalc["trials"],
+                                "basis": recalc["basis"],
+                                "note": recalc["note"],
+                            }
+                        }
+                        if recalc
+                        else {}
+                    ),
                 },
                 "full": {
                     "cells": full_cells,
                     **_summary(full_cells, attempts),
                     "publishedScore": published["score"],
                     "publishedPasses": published["passes"],
-                    "cost": published["total_cost"],
+                    "cost": None if no_cost else published["total_cost"],
                 },
-                "jobs": [{"id": j["id"], "name": j["id"], "url": j["url"]} for j in raw["jobs"]],
+                "jobs": [
+                    {"id": j["id"], "name": j.get("name") or j["id"], "url": j["url"]}
+                    for j in raw["jobs"]
+                ],
                 "excluded": [],
                 "source": published["source_url"],
                 "notes": notes,
-                "scan": None,
+                "scan": _scan_summary(
+                    scan,
+                    subset,
+                    folder / "atif-rules.json",
+                    # The recalculated trials are exactly the subset scan's trials.
+                    recalc.get("output_tokens") if recalc else None,
+                )
+                if scan
+                else None,
+                "review": _subset_review(raw, subset, cells),
             }
         )
     return runs
+
+
+def _subset_review(raw: dict[str, Any], subset: list[str], cells: str) -> dict[str, Any] | None:
+    """Our review of a leaderboard row, over the subset: its disqualified trials are
+    already `x` in the cells, so the recorded figures add them back."""
+    review = _review(raw)
+    if review is None:
+        return None
+    dq = sum(1 for d in raw["review"]["disqualified"] if d["task"] in subset)
+    passes = cells.count("1") + dq
+    return {
+        **review,
+        "recordedPasses": passes,
+        "recordedScore": round(100 * passes / len(cells), 2),
+    }
 
 
 def _samples(
@@ -456,6 +732,32 @@ def _samples(
     return out
 
 
+def _link_reruns(catalog: dict[str, Any], runs: list[dict[str, Any]]) -> None:
+    """Keep prior native results addressable, but out of the board and aggregates."""
+    native = {
+        r["id"]: r
+        for r in runs
+        if r["benchmark"] == "terminal-bench-4.1-subset"
+        and r["tier"] == "ours"
+        and not r.get("rescore")
+        and not r.get("sample")
+    }
+    identity = ("model", "modelString", "effort", "status", "timeout")
+    for run_id, spec in catalog["runs"].items():
+        if "supersedes" not in spec:
+            continue
+        previous_id = spec["supersedes"]
+        if run_id not in native or previous_id not in native:
+            raise ValueError(f"{run_id}: supersession requires two native TB4.1 runs")
+        current, previous = native[run_id], native[previous_id]
+        if any(current[key] != previous[key] for key in identity):
+            raise ValueError(f"{run_id}: configuration differs from {previous_id}")
+        if current["date"] <= previous["date"] or previous.get("supersededBy"):
+            raise ValueError(f"{previous_id}: expected a single, later successor")
+        current["supersedes"] = previous_id
+        previous["supersededBy"] = run_id
+
+
 def build() -> dict[str, Any]:
     catalog = _load(DATA_DIR / "catalog.json")
     benches = {b["id"]: b for b in catalog["benchmarks"]}
@@ -464,14 +766,24 @@ def build() -> dict[str, Any]:
     runs: list[dict[str, Any]] = []
     for bench in measured:
         runs += _subset_runs(catalog, bench) if "subset" in bench else _tb21_runs(catalog, bench)
+    for bench in measured:
+        if source := bench.pop("rescoreFrom", None):
+            source_bench = next(b for b in measured if b["dir"] == source)
+            runs += _rescore_runs(
+                {**bench, "rescoreFrom": source},
+                [r for r in runs if r["benchmark"] == source_bench["id"]],
+            )
     runs += _samples(catalog, runs, benches)
+    _link_reruns(catalog, runs)
+    archived = [r for r in runs if r.get("supersededBy")]
+    runs = [r for r in runs if not r.get("supersededBy")]
 
     for bench in measured:
         real = [r for r in runs if r["benchmark"] == bench["id"] and not r.get("sample")]
         bench["difficulty"] = _mean_rates([r["cells"] for r in real], bench["attempts"])
         if "full" in bench:
             bench["full"]["difficulty"] = _mean_rates(
-                [r["full"]["cells"] for r in real], bench["attempts"]
+                [r["full"]["cells"] for r in real if r.get("full")], bench["attempts"]
             )
         del bench["dir"]
         bench.pop("subset", None)
@@ -506,6 +818,7 @@ def build() -> dict[str, Any]:
         "families": catalog["families"],
         "pricing": pricing,
         "runs": runs,
+        **({"archivedRuns": archived} if archived else {}),
         "claims": claims,
         "comparisons": [
             {**c, "benchmark": c.get("benchmark", default_bench)} for c in catalog["comparisons"]
@@ -525,6 +838,12 @@ def main() -> None:
         b["id"]: sum(r["benchmark"] == b["id"] for r in data["runs"]) for b in data["benchmarks"]
     }
     print(f"wrote {OUTPUT.relative_to(DOCS_ROOT)} ({len(body) // 1024} KB, runs: {counts})")
+
+    # Evidence cards (moments.py) are served beside the pages and loaded per run page.
+    MOMENTS_OUT.mkdir(parents=True, exist_ok=True)
+    for path in sorted((DATA_DIR / "moments").glob("*.json")):
+        (MOMENTS_OUT / path.name).write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+        print(f"wrote {(MOMENTS_OUT / path.name).relative_to(DOCS_ROOT)}")
 
     LEDGER_DIR.mkdir(parents=True, exist_ok=True)
     for bench in (b for b in data["benchmarks"] if "tasks" in b and not b.get("comingSoon")):

@@ -8,6 +8,7 @@ import pytest
 from fast_agent.batch.input import (
     _normalize_user_sql,
     _parquet_query,
+    count_parquet_input_rows,
     is_parquet_input_source,
     iter_csv_rows,
     iter_hf_rows,
@@ -67,28 +68,25 @@ def test_csv_rows_are_dicts(tmp_path):
     ]
 
 
-def test_csv_duplicate_headers_become_row_error(tmp_path):
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        ("id,id\n1,2\n", "duplicate column names: id"),
+        ("id,\n1,hello\n", "blank column names: 2"),
+        ("", "missing a header row"),
+    ],
+    ids=["duplicate-headers", "blank-headers", "empty-csv"],
+)
+def test_invalid_csv_header_becomes_row_error(tmp_path, content: str, message: str):
     path = tmp_path / "rows.csv"
-    path.write_text("id,id\n1,2\n", encoding="utf-8")
+    path.write_text(content, encoding="utf-8")
 
     rows = list(iter_csv_rows(path))
 
     assert len(rows) == 1
     assert rows[0].error is not None
     assert rows[0].error.type == "InvalidRow"
-    assert "duplicate column names: id" in rows[0].error.message
-
-
-def test_csv_blank_headers_become_row_error(tmp_path):
-    path = tmp_path / "rows.csv"
-    path.write_text("id,\n1,hello\n", encoding="utf-8")
-
-    rows = list(iter_csv_rows(path))
-
-    assert len(rows) == 1
-    assert rows[0].error is not None
-    assert rows[0].error.type == "InvalidRow"
-    assert "blank column names: 2" in rows[0].error.message
+    assert message in rows[0].error.message
 
 
 def test_csv_extra_columns_become_row_error(tmp_path):
@@ -104,18 +102,6 @@ def test_csv_extra_columns_become_row_error(tmp_path):
     assert rows[0].error.message == "Line 2: too many CSV columns"
     assert rows[1].row_number == 3
     assert rows[1].row == {"id": "2", "message": "world"}
-
-
-def test_empty_csv_becomes_row_error(tmp_path):
-    path = tmp_path / "rows.csv"
-    path.write_text("", encoding="utf-8")
-
-    rows = list(iter_csv_rows(path))
-
-    assert len(rows) == 1
-    assert rows[0].error is not None
-    assert rows[0].error.type == "InvalidRow"
-    assert "missing a header row" in rows[0].error.message
 
 
 def test_hf_jsonl_rows_are_read_from_dataset_file_uri():
@@ -145,23 +131,18 @@ def test_hf_csv_rows_are_read_from_dataset_file_uri():
     ]
 
 
-def test_hf_dataset_uri_uses_single_supported_file():
-    source = "hf://datasets/evalstate/example"
-    file_source = "hf://datasets/evalstate/example/data/train.jsonl"
-    filesystem = FakeHfFileSystem({file_source: b'{"id": "1"}\n'})
+@pytest.mark.parametrize(
+    ("file_source", "payload"),
+    [
+        ("hf://datasets/evalstate/example/data/train.jsonl", b'{"id": "1"}\n'),
+        ("hf://datasets/evalstate/example/data/train.CSV", b"id\n1\n"),
+    ],
+    ids=["single-supported-file", "normalizes-supported-file-suffix"],
+)
+def test_hf_dataset_uri_uses_single_supported_file(file_source: str, payload: bytes):
+    filesystem = FakeHfFileSystem({file_source: payload})
 
-    rows = list(iter_hf_rows(source, filesystem=filesystem))
-
-    assert filesystem.opened == [(file_source, "rb")]
-    assert rows[0].row == {"id": "1"}
-
-
-def test_hf_dataset_uri_normalizes_supported_file_suffix():
-    source = "hf://datasets/evalstate/example"
-    file_source = "hf://datasets/evalstate/example/data/train.CSV"
-    filesystem = FakeHfFileSystem({file_source: b"id\n1\n"})
-
-    rows = list(iter_hf_rows(source, filesystem=filesystem))
+    rows = list(iter_hf_rows("hf://datasets/evalstate/example", filesystem=filesystem))
 
     assert filesystem.opened == [(file_source, "rb")]
     assert rows[0].row == {"id": "1"}
@@ -302,38 +283,38 @@ def test_parquet_rows_accept_sql(monkeypatch):
     assert [row.row for row in rows] == [{"id": "2"}]
 
 
-def test_user_sql_accepts_single_trailing_statement_terminator():
-    assert _normalize_user_sql("SELECT * FROM input;") == "SELECT * FROM input"
-    assert _normalize_user_sql("SELECT ';' AS token; -- trailing comment") == "SELECT ';' AS token"
+_CTE = "WITH rows AS (SELECT * FROM input) SELECT * FROM rows"
+_MULTI_CTE = (
+    "WITH first AS (SELECT * FROM input), second AS (SELECT * FROM first) SELECT * FROM second"
+)
 
 
-def test_user_sql_rejects_multiple_statements():
-    with pytest.raises(ValueError, match="exactly one SELECT query"):
-        _normalize_user_sql("SELECT * FROM input; DROP VIEW input")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("SELECT * FROM input;", "SELECT * FROM input"),
+        ("SELECT ';' AS token; -- trailing comment", "SELECT ';' AS token"),
+        (_CTE, _CTE),
+        (f"  WiTh{_CTE[4:]}  ", f"WiTh{_CTE[4:]}"),
+        (_MULTI_CTE, _MULTI_CTE),
+    ],
+    ids=["trailing-terminator", "terminator-before-comment", "cte", "mixed-case-cte", "multi-cte"],
+)
+def test_user_sql_accepts_single_select_query(query: str, expected: str):
+    assert _normalize_user_sql(query) == expected
 
 
-def test_user_sql_accepts_cte_select_query():
-    assert (
-        _normalize_user_sql("WITH rows AS (SELECT * FROM input) SELECT * FROM rows")
-        == "WITH rows AS (SELECT * FROM input) SELECT * FROM rows"
-    )
-    assert (
-        _normalize_user_sql("  WiTh rows AS (SELECT * FROM input) SELECT * FROM rows  ")
-        == "WiTh rows AS (SELECT * FROM input) SELECT * FROM rows"
-    )
-
-
-def test_user_sql_accepts_multiple_cte_select_query():
-    query = (
-        "WITH first AS (SELECT * FROM input), second AS (SELECT * FROM first) SELECT * FROM second"
-    )
-
-    assert _normalize_user_sql(query) == query
-
-
-def test_user_sql_rejects_cte_non_select_query():
-    with pytest.raises(ValueError, match="must be a SELECT query"):
-        _normalize_user_sql("WITH rows AS (SELECT * FROM input) DELETE FROM rows")
+@pytest.mark.parametrize(
+    ("query", "match"),
+    [
+        ("SELECT * FROM input; DROP VIEW input", "exactly one SELECT query"),
+        ("WITH rows AS (SELECT * FROM input) DELETE FROM rows", "must be a SELECT query"),
+    ],
+    ids=["multiple-statements", "cte-non-select"],
+)
+def test_user_sql_rejects_non_select_queries(query: str, match: str):
+    with pytest.raises(ValueError, match=match):
+        _normalize_user_sql(query)
 
 
 def test_cli_duckdb_sql_rejects_multiple_statements_before_execution(monkeypatch):
@@ -564,3 +545,40 @@ def test_selection_order_is_offset_sample_restore_order_then_limit(tmp_path):
     full_sample = select_rows(rows, offset=2, sample=5, seed=7)
     assert selected == full_sample[:2]
     assert [row.row_number for row in selected] == sorted(row.row_number for row in selected)
+
+
+def test_parquet_rows_and_count_with_duckdb_engine(tmp_path):
+    duckdb = pytest.importorskip("duckdb")
+    path = tmp_path / "rows.parquet"
+    duckdb.sql(f"COPY (SELECT range AS id FROM range(5)) TO '{path}' (FORMAT parquet)")
+
+    assert count_parquet_input_rows(path) == 5
+    assert [row.row for row in iter_parquet_rows([str(path)], offset=1, limit=2)] == [
+        {"id": 1},
+        {"id": 2},
+    ]
+    assert [
+        row.row for row in iter_parquet_rows([str(path)], sql="SELECT count(*) AS n FROM input")
+    ] == [{"n": 5}]
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+@pytest.mark.parametrize(
+    ("filename", "content"),
+    [
+        ("rows.csv", "name,city\nAda,London\nBob,Paris\n"),
+        (
+            "rows.jsonl",
+            '{"name": "Ada", "city": "London"}\n{"name": "Bob", "city": "Paris"}\n',
+        ),
+    ],
+)
+def test_text_input_accepts_a_byte_order_mark(tmp_path, filename, content, encoding):
+    path = tmp_path / filename
+    path.write_bytes(content.encode(encoding))
+    uri = f"hf://datasets/org/data/{filename}"
+    filesystem = FakeHfFileSystem({uri: content.encode(encoding)})
+
+    expected = [{"name": "Ada", "city": "London"}, {"name": "Bob", "city": "Paris"}]
+    assert [row.row for row in iter_input_rows(path)] == expected
+    assert [row.row for row in iter_hf_rows(uri, filesystem=filesystem)] == expected

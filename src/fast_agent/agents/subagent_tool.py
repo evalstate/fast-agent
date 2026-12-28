@@ -14,6 +14,7 @@ from fastmcp.tools import ToolResult
 from mcp_types import TextContent
 from pydantic import Field
 
+import fast_agent.trace as trace
 from fast_agent.agents.current_user_message import (
     CurrentUserMessage,
     get_current_user_message,
@@ -34,6 +35,7 @@ from fast_agent.agents.tool_agent import ToolAgent
 from fast_agent.agents.tool_runner import ToolRunnerHooks
 from fast_agent.constants import (
     BUILTIN_SUBAGENT_TOOL_NAME,
+    FAST_AGENT_PTC_VALUE,
     FAST_AGENT_SUBAGENT_RESULT_METADATA,
 )
 from fast_agent.core.exceptions import AgentConfigError
@@ -53,11 +55,14 @@ from fast_agent.session import (
 from fast_agent.session.history_agent import HistoryAgent
 from fast_agent.session.subagent_runs import SUBAGENT_ALIAS_KEY, SUBAGENT_ORDINAL_KEY
 from fast_agent.tools.function_tool_loader import build_default_function_tool
-from fast_agent.tools.invocation_context import get_local_tool_invocation_context
+from fast_agent.tools.invocation_context import (
+    get_local_tool_invocation_context,
+    is_programmatic_tool_call,
+)
 from fast_agent.ui.display_suppression import suppress_interactive_display
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Generator
 
     from fast_agent.agents.tool_runner import ToolRunner
     from fast_agent.interfaces import AgentProtocol
@@ -67,7 +72,25 @@ if TYPE_CHECKING:
     from fast_agent.types import PromptMessageExtended
 
 SUBAGENT_TOOL_NAME = BUILTIN_SUBAGENT_TOOL_NAME
-SUBAGENT_TOOL_METADATA = {"fast_agent": {"builtin": SUBAGENT_TOOL_NAME}}
+# Value programmatic tool calling code receives: the answer and transcript path as fields,
+# rather than the model-facing text with the transcript notice appended.
+_PROGRAM_VALUE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "response": {"type": "string", "description": "The subagent's final answer."},
+        "label": {"type": "string"},
+        "transcript_path": {
+            "type": ["string", "null"],
+            "description": "Temporary file with the complete transcript.",
+        },
+        "session_id": {"type": ["string", "null"]},
+        "model": {"type": ["string", "null"]},
+    },
+    "required": ["response", "label", "transcript_path", "session_id", "model"],
+}
+SUBAGENT_TOOL_METADATA = {
+    "fast_agent": {"builtin": SUBAGENT_TOOL_NAME, "ptc": {"returns": _PROGRAM_VALUE_SCHEMA}}
+}
 logger = get_logger(__name__)
 _SHUTDOWN_TIMEOUT_SECONDS = 10.0
 _FINALIZATION_TIMEOUT_SECONDS = 15.0
@@ -431,7 +454,8 @@ def install_subagent_tool(
     if existing is not None:
         if existing.meta == SUBAGENT_TOOL_METADATA:
             return True
-        raise AgentConfigError(f"Tool name '{SUBAGENT_TOOL_NAME}' is reserved by fast-agent")
+        if not (isinstance(agent, McpAgent) and agent.reserve_ptc_builtin_name(SUBAGENT_TOOL_NAME)):
+            raise AgentConfigError(f"Tool name '{SUBAGENT_TOOL_NAME}' is reserved by fast-agent")
 
     logger.info(
         "Enabled built-in subagent tool",
@@ -524,23 +548,24 @@ def install_subagent_tool(
             parent_tool_call_id=parent_tool_call_id,
         )
         try:
-            clone = await agent.spawn_isolated_instance(
-                name=child_name,
-                model=model,
-                for_subagent=True,
-            )
-            clone.set_session_history_persistence_enabled(False)
-            clone.remove_tool(SUBAGENT_TOOL_NAME)
-            clone.load_message_history([])
-            progress.attach(clone)
-            clone.tool_runner_hooks = ToolAgent._merge_tool_runner_hooks(
-                clone.tool_runner_hooks,
-                _subagent_progress_hooks(progress),
-            )
-            with _child_chat_suppressed(clone):
-                response = await clone.generate([child_input])
-            status = "completed"
-            response_text = response.last_text() or ""
+            with trace.child(child_name, call_id=parent_tool_call_id, prompt=message):
+                clone = await agent.spawn_isolated_instance(
+                    name=child_name,
+                    model=model,
+                    for_subagent=True,
+                )
+                clone.set_session_history_persistence_enabled(False)
+                clone.remove_tool(SUBAGENT_TOOL_NAME)
+                clone.load_message_history([])
+                progress.attach(clone)
+                clone.tool_runner_hooks = ToolAgent._merge_tool_runner_hooks(
+                    clone.tool_runner_hooks,
+                    _subagent_progress_hooks(progress),
+                )
+                with _child_chat_suppressed(clone):
+                    response = await clone.generate([child_input])
+                status = "completed"
+                response_text = response.last_text() or ""
         except asyncio.CancelledError as exc:
             status = "cancelled"
             cancellation = exc
@@ -595,24 +620,32 @@ def install_subagent_tool(
             raise cancellation
 
         transcript = finalization_result.transcript
+        result_metadata = _subagent_result_metadata(
+            child_session=child_session,
+            child_name=child_name,
+            child_alias=child_alias,
+            requested_label=label,
+            label=resolved_label,
+            clone=clone,
+            status=status,
+            parent_tool_call_id=parent_tool_call_id,
+            model_source=model_source,
+            transcript=transcript,
+        )
+        meta: dict[str, object] = {FAST_AGENT_SUBAGENT_RESULT_METADATA: result_metadata}
+        if is_programmatic_tool_call(parent_tool_call_id) and not is_error:
+            meta[FAST_AGENT_PTC_VALUE] = {
+                "response": response_text,
+                "label": resolved_label,
+                "transcript_path": result_metadata.get("transcript_path"),
+                "session_id": result_metadata.get("child_session_id"),
+                "model": result_metadata.get("model_spec"),
+            }
         if transcript is not None:
             response_text = f"{response_text}\n\n{transcript.notice}"
         return ToolResult(
             content=[text_content(response_text)],
-            meta={
-                FAST_AGENT_SUBAGENT_RESULT_METADATA: _subagent_result_metadata(
-                    child_session=child_session,
-                    child_name=child_name,
-                    child_alias=child_alias,
-                    requested_label=label,
-                    label=resolved_label,
-                    clone=clone,
-                    status=status,
-                    parent_tool_call_id=parent_tool_call_id,
-                    model_source=model_source,
-                    transcript=transcript,
-                )
-            },
+            meta=meta,
             is_error=is_error,
         )
 
@@ -805,20 +838,43 @@ def _create_child_session(
     task_preview: str,
 ) -> Session | None:
     """Create a child persistence target when this invocation has an active parent."""
+    parent_context = agent.context
     manager: SessionManager | None = (
-        agent.context.session_manager if agent.context is not None else None
+        parent_context.session_manager if parent_context is not None else None
     )
-    if manager is None or manager.current_session is None:
+    acp = getattr(parent_context, "acp", None) if parent_context is not None else None
+    acp_session_id = getattr(acp, "session_id", None)
+    explicit_acp_id = acp_session_id if isinstance(acp_session_id, str) and acp_session_id else None
+
+    if manager is None or (explicit_acp_id is None and manager.current_session is None):
         try:
             active_manager = get_active_session_manager()
         except RuntimeError:
             active_manager = None
-        if active_manager is not None and active_manager.current_session is not None:
+        if active_manager is not None and (
+            explicit_acp_id is not None or active_manager.current_session is not None
+        ):
             manager = active_manager
 
     if manager is None:
         return None
-    parent = manager.current_session
+    parent: Session | None = None
+    if explicit_acp_id is not None:
+        parent = manager.get_owned_session(explicit_acp_id)
+        if parent is None:
+            try:
+                parent, _created = manager.acquire_session_for_id(
+                    explicit_acp_id,
+                    activate=False,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to acquire ACP parent session for subagent child",
+                    data={"acp_session_id": explicit_acp_id, "error": str(exc)},
+                )
+                return None
+    else:
+        parent = manager.current_session
     if parent is None:
         return None
 
@@ -827,7 +883,7 @@ def _create_child_session(
         return manager.create_child_session(
             parent,
             SessionChildLinkSnapshot(
-                parent_session_id=parent.info.name,
+                parent_session_id=parent.session_id,
                 parent_agent_name=agent.name,
                 parent_tool_call_id=context.tool_use_id if context is not None else None,
             ),
@@ -838,7 +894,7 @@ def _create_child_session(
     except Exception as exc:
         logger.warning(
             "Failed to create subagent child session",
-            data={"parent_session": parent.info.name, "error": str(exc)},
+            data={"parent_session": parent.session_id, "error": str(exc)},
         )
         return None
 
@@ -846,12 +902,12 @@ def _create_child_session(
 def _child_subagent_alias(child_session: Session | None) -> str | None:
     if child_session is None:
         return None
-    alias = child_session.info.metadata.get(SUBAGENT_ALIAS_KEY)
+    alias = child_session.snapshot.metadata.extras.get(SUBAGENT_ALIAS_KEY)
     return alias if isinstance(alias, str) else None
 
 
 @contextmanager
-def _child_chat_suppressed(agent: ToolAgent) -> Iterator[None]:
+def _child_chat_suppressed(agent: ToolAgent) -> Generator[None]:
     """Hide nested panels while retaining tool execution and progress events."""
     settings = agent.display.logger_settings
     agent.display.update_logger_settings(
@@ -945,7 +1001,7 @@ async def _finalize_subagent_run(
                 child_name=child_name,
             )
             if child_session is not None and child_session.manager is not None:
-                child_session.manager.release_session(child_session.info.name)
+                child_session.manager.release_session(child_session)
     finally:
         progress.finish(effective_status)
     return result
@@ -1041,7 +1097,7 @@ async def _persist_subagent_run(
             logger.warning(
                 "Failed to update subagent child session status",
                 data={
-                    "session": child_session.info.name,
+                    "session": child_session.session_id,
                     "status": status,
                     "error": str(exc),
                 },
@@ -1053,7 +1109,7 @@ async def _persist_subagent_run(
         except Exception as exc:
             logger.warning(
                 "Failed to persist subagent child session",
-                data={"session": child_session.info.name, "error": str(exc)},
+                data={"session": child_session.session_id, "error": str(exc)},
             )
     elif clone is not None and child_messages and parent.subagent_trajectory_capture_enabled:
         from fast_agent.session.trajectory import TrajectoryRecord, new_trajectory_id
@@ -1149,11 +1205,11 @@ def _subagent_result_metadata(
             turn_count = len(accumulator.turns)
 
     metadata: dict[str, object] = {
-        "child_session_id": child_session.info.name if child_session is not None else None,
+        "child_session_id": child_session.session_id if child_session is not None else None,
         "child_agent_name": child_name,
         "alias": child_alias,
         "ordinal": (
-            child_session.info.metadata.get(SUBAGENT_ORDINAL_KEY)
+            child_session.snapshot.metadata.extras.get(SUBAGENT_ORDINAL_KEY)
             if child_session is not None
             else None
         ),

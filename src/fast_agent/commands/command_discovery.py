@@ -10,10 +10,12 @@ from fast_agent.commands.command_catalog import (
     COMMAND_SPECS,
     SKILLS_ADD_SELECTOR,
     CommandActionSpec,
-    get_command_action_spec,
     get_command_spec,
 )
-from fast_agent.commands.mcp_command_intents import MCP_TOP_LEVEL_ACTION_DESCRIPTIONS
+from fast_agent.commands.mcp_command_intents import (
+    MCP_CACHE_USAGE,
+    MCP_TOP_LEVEL_ACTION_DESCRIPTIONS,
+)
 from fast_agent.commands.metadata_labels import (
     metadata_argument_label,
     metadata_option_label,
@@ -39,6 +41,9 @@ if TYPE_CHECKING:
 
 SCHEMA_VERSION = "1"
 _DISCOVERY_USAGE = "Usage: /commands [<command> [<action>]] [--json]"
+_INDEX_STRUCTURED_ACTION_COMMANDS: frozenset[str] = frozenset(
+    {"compact", "warm", "process", "events", "tasks", "tools", "prompt"}
+)
 
 
 class ActionArgumentPayload(TypedDict):
@@ -186,6 +191,18 @@ def _action_payload_from_catalog(action: CommandActionSpec) -> ActionPayload:
     return payload
 
 
+def _index_action_payload_from_catalog(action: CommandActionSpec) -> ActionPayload:
+    payload: ActionPayload = {
+        "name": action.action,
+        "summary": action.help,
+    }
+    if action.aliases:
+        payload["aliases"] = list(action.aliases)
+    if action.usage:
+        payload["usage"] = action.usage
+    return payload
+
+
 def _session_export_action_payload() -> ActionPayload:
     detail = build_session_export_action_detail()
     return {
@@ -223,7 +240,7 @@ def _session_action_payload(
 def _session_detail_entry() -> CommandIndexEntry:
     return {
         "name": "session",
-        "summary": "List, manage, or export sessions",
+        "summary": "Manage or export sessions; browse with /session [query] when session-finder is enabled",
         "usage": _usage_without_label(FULL_SESSION_USAGE),
         "actions": [
             _session_action_payload("list", usage="/session list"),
@@ -265,8 +282,20 @@ def _simple_command_entry(
     }
 
 
+_MCP_CONNECT_OPTION_SPECS: tuple[tuple[str, str, str | None, tuple[str, ...]], ...] = (
+    ("--name", "Set the attached server name.", "server", ("-n",)),
+    ("--auth", "Set a bearer token for a URL server.", "token", ()),
+    ("--timeout", "Set the startup timeout.", "seconds", ()),
+    ("--protocol", "Select MCP protocol negotiation mode.", "auto|modern|legacy", ()),
+    ("--oauth", "Enable the interactive OAuth flow.", None, ()),
+    ("--no-oauth", "Disable the interactive OAuth flow.", None, ()),
+    ("--reconnect", "Force reconnect and refresh capabilities.", None, ()),
+    ("--no-reconnect", "Disable reconnect-on-disconnect.", None, ()),
+)
+
+
 def _mcp_action_payloads() -> list[CommandIndexAction]:
-    server_name_argument: ActionArgumentPayload = {
+    server_arg: ActionArgumentPayload = {
         "name": "server_name",
         "summary": "Configured or attached MCP server name.",
         "value_name": "server-name",
@@ -287,11 +316,26 @@ def _mcp_action_payloads() -> list[CommandIndexAction]:
             "examples": ["/mcp status"],
         },
         {
+            "name": "cache",
+            "summary": MCP_TOP_LEVEL_ACTION_DESCRIPTIONS["cache"],
+            "usage": MCP_CACHE_USAGE,
+            "examples": [
+                "/mcp cache",
+                "/mcp cache refresh docs",
+                "/mcp cache clear docs",
+                "/mcp cache mode ttl docs",
+            ],
+            "notes": [
+                "Without arguments, the local view does not contact servers.",
+                "These controls alias /tools cache. Omit the server to target all attached servers.",
+            ],
+        },
+        {
             "name": "attach",
             "summary": MCP_TOP_LEVEL_ACTION_DESCRIPTIONS["attach"],
             "usage": "/mcp attach <server-name>",
             "examples": ["/mcp attach docs"],
-            "arguments": [server_name_argument],
+            "arguments": [server_arg],
             "notes": ["Run /mcp list to discover configured server names."],
         },
         {
@@ -316,70 +360,65 @@ def _mcp_action_payloads() -> list[CommandIndexAction]:
             ],
             "options": [
                 {
-                    "name": "--name",
-                    "summary": "Set the attached server name.",
-                    "value_name": "server",
-                    "aliases": ["-n"],
-                },
-                {
-                    "name": "--auth",
-                    "summary": "Set a bearer token for a URL server.",
-                    "value_name": "token",
-                    "aliases": [],
-                },
-                {
-                    "name": "--timeout",
-                    "summary": "Set the startup timeout.",
-                    "value_name": "seconds",
-                    "aliases": [],
-                },
-                {
-                    "name": "--protocol",
-                    "summary": "Select MCP protocol negotiation mode.",
-                    "value_name": "auto|modern|legacy",
-                    "aliases": [],
-                },
-                {
-                    "name": "--oauth",
-                    "summary": "Enable the interactive OAuth flow.",
-                    "value_name": None,
-                    "aliases": [],
-                },
-                {
-                    "name": "--no-oauth",
-                    "summary": "Disable the interactive OAuth flow.",
-                    "value_name": None,
-                    "aliases": [],
-                },
-                {
-                    "name": "--reconnect",
-                    "summary": "Force reconnect and refresh capabilities.",
-                    "value_name": None,
-                    "aliases": [],
-                },
-                {
-                    "name": "--no-reconnect",
-                    "summary": "Disable reconnect-on-disconnect.",
-                    "value_name": None,
-                    "aliases": [],
-                },
+                    "name": name,
+                    "summary": summary,
+                    "value_name": value_name,
+                    "aliases": list(aliases),
+                }
+                for name, summary, value_name, aliases in _MCP_CONNECT_OPTION_SPECS
             ],
         },
-        {
-            "name": "disconnect",
-            "summary": MCP_TOP_LEVEL_ACTION_DESCRIPTIONS["disconnect"],
-            "usage": "/mcp disconnect <server-name>",
-            "examples": ["/mcp disconnect docs"],
-            "arguments": [server_name_argument],
-        },
-        {
-            "name": "reconnect",
-            "summary": MCP_TOP_LEVEL_ACTION_DESCRIPTIONS["reconnect"],
-            "usage": "/mcp reconnect <server-name>",
-            "examples": ["/mcp reconnect docs"],
-            "arguments": [server_name_argument],
-        },
+        *[
+            ActionPayload(
+                name=action,
+                summary=MCP_TOP_LEVEL_ACTION_DESCRIPTIONS[action],
+                usage=f"/mcp {action} <server-name>",
+                examples=[f"/mcp {action} docs"],
+                arguments=[server_arg],
+            )
+            for action in ("disconnect", "reconnect")
+        ],
     ]
+
+
+_SIMPLE_DISCOVERY_COMMANDS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
+    (
+        "commands",
+        "Command map + help",
+        "/commands [<command> [<action>]] [--json]",
+        ("/commands", "/commands skills", "/commands skills add", "/commands --json"),
+    ),
+    (
+        "attach",
+        "Stage file or URL attachments for the next prompt",
+        "/attach [clear|path|url ...]",
+        ("/attach README.md", "/attach clear"),
+    ),
+    (
+        "connect",
+        "Attach a configured MCP server or connect an ad-hoc target",
+        "/connect <name|target> [--name <server>] [--protocol auto|modern|legacy] [options]",
+        (
+            "/connect docs",
+            "/connect npx @modelcontextprotocol/server-everything",
+            "/connect --protocol modern https://example.com/mcp",
+        ),
+    ),
+    (
+        "fast",
+        "Set the active model service tier (shortcut for /model fast)",
+        "/fast [on|ultrafast|off|flex|status]",
+        ("/fast flex",),
+    ),
+    ("prompts", "List prompt templates", "/prompts", ("/prompts",)),
+    ("status", "Show runtime status", "/status", ("/status",)),
+    ("reload", "Reload agent definitions", "/reload", ("/reload",)),
+    ("rename", "Shortcut for /session title", "/rename <text>", ("/rename Sprint Notes",)),
+    ("resume", "Shortcut for /session resume", "/resume [session-id|number]", ("/resume 1",)),
+    ("usage", "Token/cost summary", "/usage", ("/usage",)),
+    ("system", "Show resolved instruction", "/system", ("/system",)),
+    ("markdown", "Show markdown buffer", "/markdown", ("/markdown",)),
+)
 
 
 def _discovery_top_level_catalog() -> tuple[CommandIndexEntry, ...]:
@@ -388,57 +427,20 @@ def _discovery_top_level_catalog() -> tuple[CommandIndexEntry, ...]:
             "name": spec.command,
             "summary": spec.summary,
             "usage": spec.usage,
-            "actions": [action.action for action in spec.actions],
+            "actions": (
+                [_index_action_payload_from_catalog(action) for action in spec.actions]
+                if spec.command in _INDEX_STRUCTURED_ACTION_COMMANDS
+                else [action.action for action in spec.actions]
+            ),
             "examples": list(spec.examples),
         }
         for spec in COMMAND_SPECS
     ]
 
     extras: tuple[CommandIndexEntry, ...] = (
-        _simple_command_entry(
-            "commands",
-            summary="Command map + help",
-            usage="/commands [<command> [<action>]] [--json]",
-            examples=[
-                "/commands",
-                "/commands skills",
-                "/commands skills add",
-                "/commands --json",
-            ],
-        ),
-        _simple_command_entry(
-            "attach",
-            summary="Stage file or URL attachments for the next prompt",
-            usage="/attach [clear|path|url ...]",
-            examples=["/attach README.md", "/attach clear"],
-        ),
-        {
-            "name": "compact",
-            "summary": "Compact history into a checkpoint summary",
-            "usage": "/compact [preview|prompt|<instructions>]",
-            "actions": [
-                {"name": "preview", "summary": "show what compaction would keep (no model call)"},
-                {"name": "prompt", "summary": "show the active compaction prompt"},
-            ],
-            "examples": ["/compact", "/compact preview", "/compact focus on the DB migration"],
-        },
-        _simple_command_entry(
-            "connect",
-            summary="Attach a configured MCP server or connect an ad-hoc target",
-            usage=(
-                "/connect <name|target> [--name <server>] [--protocol auto|modern|legacy] [options]"
-            ),
-            examples=[
-                "/connect docs",
-                "/connect npx @modelcontextprotocol/server-everything",
-                "/connect --protocol modern https://example.com/mcp",
-            ],
-        ),
-        _simple_command_entry(
-            "fast",
-            summary="Set the active model service tier (shortcut for /model fast)",
-            usage="/fast [on|off|flex|status]",
-            examples=["/fast flex"],
+        *(
+            _simple_command_entry(name, summary=summary, usage=usage, examples=list(examples))
+            for name, summary, usage, examples in _SIMPLE_DISCOVERY_COMMANDS
         ),
         {
             "name": "history",
@@ -455,124 +457,21 @@ def _discovery_top_level_catalog() -> tuple[CommandIndexEntry, ...]:
                 "/history save history.json",
             ],
         },
-        _simple_command_entry(
-            "load",
-            summary="Shortcut for /history load",
-            usage="/load <file>",
-            examples=["/load history.json"],
-        ),
-        {
-            "name": "process",
-            "summary": "Show, attach, or terminate managed shell processes",
-            "usage": "/process [--history|attach <process-id>|terminate <process-id>]",
-            "actions": [
-                {
-                    "name": "history",
-                    "summary": "show retained finished processes",
-                    "aliases": ["--history"],
-                    "usage": "/process --history",
-                },
-                {
-                    "name": "attach",
-                    "summary": "adopt durable process management and observation",
-                    "usage": "/process attach <process-id>",
-                },
-                {
-                    "name": "terminate",
-                    "summary": "terminate a managed or discoverable durable process",
-                    "usage": "/process terminate <process-id>",
-                },
-            ],
-            "examples": [
-                "/process",
-                "/process --history",
-                "/process attach process-k7m2q",
-                "/process terminate process-k7m2q",
-            ],
-        },
         {
             "name": "mcp",
             "summary": "Runtime MCP control",
-            "usage": "/mcp [list|status|attach|connect|disconnect|reconnect] [args]",
+            "usage": "/mcp [list|status|cache|attach|connect|disconnect|reconnect] [args]",
             "actions": _mcp_action_payloads(),
             "examples": [
                 "/mcp list",
                 "/mcp status",
+                "/mcp cache",
                 "/mcp attach docs",
                 "/mcp connect <target>",
                 "/mcp disconnect <server>",
             ],
         },
         _session_detail_entry(),
-        _simple_command_entry(
-            "tool",
-            summary="Show one tool's input and structured output JSON schemas",
-            usage="/tool <tool-name>",
-            examples=["/tool <tool-name>"],
-        ),
-        _simple_command_entry(
-            "tools",
-            summary="List callable tools or show one tool's JSON schemas",
-            usage="/tools [summary|<tool-name>]",
-            examples=["/tools", "/tools <tool-name>"],
-        ),
-        _simple_command_entry(
-            "prompts",
-            summary="List prompt templates",
-            usage="/prompts",
-            examples=["/prompts"],
-        ),
-        _simple_command_entry(
-            "status",
-            summary="Show runtime status",
-            usage="/status",
-            examples=["/status"],
-        ),
-        {
-            "name": "prompt",
-            "summary": "Load or select prompt templates",
-            "usage": "/prompt [load|<number|name>]",
-            "actions": [
-                {"name": "load", "summary": "load prompt template by file"},
-            ],
-            "examples": ["/prompts", "/prompt load prompt.md"],
-        },
-        _simple_command_entry(
-            "reload",
-            summary="Reload agent definitions",
-            usage="/reload",
-            examples=["/reload"],
-        ),
-        _simple_command_entry(
-            "resume",
-            summary="Shortcut for /session resume",
-            usage="/resume [session-id|number]",
-            examples=["/resume 1"],
-        ),
-        _simple_command_entry(
-            "save",
-            summary="Shortcut for /history save",
-            usage="/save [file]",
-            examples=["/save history.json"],
-        ),
-        _simple_command_entry(
-            "usage",
-            summary="Token/cost summary",
-            usage="/usage",
-            examples=["/usage"],
-        ),
-        _simple_command_entry(
-            "system",
-            summary="Show resolved instruction",
-            usage="/system",
-            examples=["/system"],
-        ),
-        _simple_command_entry(
-            "markdown",
-            summary="Show markdown buffer",
-            usage="/markdown",
-            examples=["/markdown"],
-        ),
     )
 
     families.extend(extras)
@@ -617,6 +516,18 @@ def _command_index_payload(
 
 
 def _model_facing_command_detail(detail: CommandDetailEntry) -> CommandDetailEntry:
+    if detail["name"] == "tools":
+        # `/tools select` edits the user's input draft.
+        return {
+            **detail,
+            "usage": "/tools [list [--all]|view <tool-name>|cache [status|refresh|clear|mode]|ptc]",
+            "actions": [action for action in detail["actions"] if action["name"] != "select"],
+            "examples": [
+                example
+                for example in detail["examples"]
+                if " add" not in example and " select" not in example
+            ],
+        }
     actions: list[ActionPayload] = []
     for action in detail["actions"]:
         transformed = action.copy()
@@ -714,10 +625,7 @@ def _find_action_detail(detail: CommandDetailEntry, action_name: str) -> ActionP
         if _action_payload_matches(action_map, normalized_action):
             return action_map
 
-    action_spec = get_command_action_spec(detail["name"], normalized_action)
-    if action_spec is None:
-        return None
-    return _action_payload_from_catalog(action_spec)
+    return None
 
 
 def _action_payload_matches(action: ActionPayload, normalized_action: str) -> bool:
@@ -881,7 +789,11 @@ def _render_action_list_item(action_map: ActionPayload) -> str | None:
     return f"- {label}{alias_text}"
 
 
-def render_commands_index_markdown(*, command_names: Collection[str] | None = None) -> str:
+def render_commands_index_markdown(
+    *,
+    command_names: Collection[str] | None = None,
+    model_facing: bool = False,
+) -> str:
     """Render markdown for /commands index."""
 
     allowed = _normalized_command_name_filter(command_names)
@@ -894,18 +806,8 @@ def render_commands_index_markdown(*, command_names: Collection[str] | None = No
         lines.append(
             f"- {markdown_code_span(f'/{name}')} — {escape_markdown_text(entry['summary'])}"
         )
-        actions = entry["actions"]
-        if not actions:
-            continue
-
-        action_names: list[str] = []
-        for action in actions:
-            if isinstance(action, str):
-                action_names.append(action)
-                continue
-            action_name = action.get("name")
-            if action_name:
-                action_names.append(action_name)
+        payload = _command_index_payload(entry, model_facing=model_facing)
+        action_names = [action["name"] for action in payload["actions"]]
         if action_names:
             lines.append(f"  - {', '.join(action_names)}")
 

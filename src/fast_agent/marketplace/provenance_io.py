@@ -5,59 +5,20 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Callable, Mapping  # noqa: TC003 - runtime type hints
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, Protocol, TypeVar
+from typing import Any, TypeVar
 
 from fast_agent.marketplace.source_models import (
+    InstalledSourcePayloadFields,
     InstalledSourceReadResult,
     ParsedInstalledSourceFields,
 )
 from fast_agent.marketplace.source_urls import path_name_matches
 from fast_agent.utils.text import strip_str_to_none
 
-if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
-
 SourceT = TypeVar("SourceT")
 _SHA256_FINGERPRINT_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-
-
-class InstalledSourcePayloadFields(Protocol):
-    @property
-    def schema_version(self) -> int: ...
-
-    @property
-    def installed_via(self) -> str: ...
-
-    @property
-    def source_origin(self) -> str: ...
-
-    @property
-    def repo_url(self) -> str: ...
-
-    @property
-    def repo_ref(self) -> str | None: ...
-
-    @property
-    def repo_path(self) -> str: ...
-
-    @property
-    def source_url(self) -> str | None: ...
-
-    @property
-    def installed_commit(self) -> str | None: ...
-
-    @property
-    def installed_path_oid(self) -> str | None: ...
-
-    @property
-    def installed_revision(self) -> str: ...
-
-    @property
-    def installed_at(self) -> str: ...
-
-    @property
-    def content_fingerprint(self) -> str: ...
 
 
 def read_installed_source_file(
@@ -164,8 +125,8 @@ def parse_installed_source_fields(
     if source_origin_raw not in {"remote", "local"}:
         raise ValueError("source_origin must be 'remote' or 'local'")
 
-    repo_url = _required_installed_source_string(payload, "repo_url")
-    repo_ref = _optional_installed_source_string(payload, "repo_ref")
+    repo_url = required_installed_source_string(payload, "repo_url")
+    repo_ref = optional_installed_source_string(payload, "repo_ref")
 
     repo_path_raw = payload.get("repo_path")
     if not isinstance(repo_path_raw, str):
@@ -174,19 +135,19 @@ def parse_installed_source_fields(
     if not repo_path:
         raise ValueError("repo_path is invalid")
 
-    source_url = _optional_installed_source_string(payload, "source_url")
-    installed_commit = _optional_installed_source_string(
+    source_url = optional_installed_source_string(payload, "source_url")
+    installed_commit = optional_installed_source_string(
         payload,
         "installed_commit",
         allow_blank=False,
     )
-    installed_path_oid = _optional_installed_source_string(
+    installed_path_oid = optional_installed_source_string(
         payload,
         "installed_path_oid",
         allow_blank=False,
     )
-    installed_revision = _required_installed_source_string(payload, "installed_revision")
-    installed_at = _required_installed_source_string(payload, "installed_at")
+    installed_revision = required_installed_source_string(payload, "installed_revision")
+    installed_at = required_installed_source_string(payload, "installed_at")
 
     content_fingerprint = _required_sha256_fingerprint(payload, "content_fingerprint")
 
@@ -204,7 +165,7 @@ def parse_installed_source_fields(
     )
 
 
-def _required_installed_source_string(payload: "Mapping[str, Any]", field_name: str) -> str:
+def required_installed_source_string(payload: "Mapping[str, Any]", field_name: str) -> str:
     value = payload.get(field_name)
     normalized = strip_str_to_none(value)
     if normalized is None:
@@ -212,7 +173,7 @@ def _required_installed_source_string(payload: "Mapping[str, Any]", field_name: 
     return normalized
 
 
-def _optional_installed_source_string(
+def optional_installed_source_string(
     payload: "Mapping[str, Any]",
     field_name: str,
     *,
@@ -283,6 +244,22 @@ def repo_subdir_for_manifest_path(repo_path: str, manifest_filename: str) -> str
     if path_name_matches(path, manifest_filename):
         return str(path.parent)
     return str(path)
+
+
+def normalize_repo_path(path: str) -> str | None:
+    return normalize_relative_repo_path(path)
+
+
+def install_dir_name_for_manifest_path(
+    repo_path: str,
+    manifest_filename: str,
+    *,
+    fallback_name: str,
+) -> str:
+    path = PurePosixPath(repo_path)
+    if path_name_matches(path, manifest_filename):
+        return path.parent.name or fallback_name
+    return path.name or fallback_name
 
 
 def repo_name_for_manifest_path(

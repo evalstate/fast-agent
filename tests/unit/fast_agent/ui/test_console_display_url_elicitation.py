@@ -15,7 +15,7 @@ def test_show_url_elicitation_renders_ordered_output(capsys) -> None:
     assert output.startswith("\n")
 
     lines = [line for line in output.splitlines() if line.strip()]
-    assert lines[0] == "● URL elicitation required"
+    assert "URL elicitation required" in lines[0] and "waiting for browser action" in lines[0]
     assert lines[1] == "  [localhost] Please open this link"
     assert lines[2] == "  elicitationId: abc-123"
     assert lines[3] == "  example.com → https://example.com"

@@ -8,18 +8,23 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol, cast
 
 from anthropic import (
     APIError,
     AsyncAnthropic,
     AuthenticationError,
+    DefaultAsyncHttpxClient,
+    RequestTooLargeError,
     Timeout,
     transform_schema,
 )
 from anthropic.lib.streaming import BetaMessageStreamEvent
 from anthropic.types.beta import (
+    BetaCompact20260112EditParam,
+    BetaCompactionBlock,
     BetaContentBlockParam,
+    BetaContextManagementConfigParam,
     BetaInputJSONDelta,
     BetaMCPToolResultBlock,
     BetaMCPToolUseBlock,
@@ -29,6 +34,7 @@ from anthropic.types.beta import (
     BetaRawContentBlockStartEvent,
     BetaRawContentBlockStopEvent,
     BetaRawMessageDeltaEvent,
+    BetaRawMessageStartEvent,
     BetaRedactedThinkingBlock,
     BetaServerToolUseBlock,
     BetaSignatureDelta,
@@ -41,7 +47,6 @@ from anthropic.types.beta import (
     BetaToolUseBlock,
     BetaToolUseBlockParam,
 )
-from mcp import Tool
 from mcp_types import (
     BlobResourceContents,
     CallToolRequest,
@@ -50,6 +55,7 @@ from mcp_types import (
     ContentBlock,
     EmbeddedResource,
     TextContent,
+    Tool,
 )
 from pydantic import BaseModel
 
@@ -60,17 +66,25 @@ from fast_agent.constants import (
     ANTHROPIC_CONTAINER_CHANNEL,
     ANTHROPIC_SERVER_TOOLS_CHANNEL,
     ANTHROPIC_THINKING_BLOCKS,
+    FAST_AGENT_ERROR_CHANNEL,
+    FAST_AGENT_PROVIDER_CHECKPOINT,
     FAST_AGENT_SAFETY_DETAILS,
     REASONING,
 )
 from fast_agent.core.exceptions import ProviderKeyError
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.event_progress import ProgressAction
-from fast_agent.interfaces import ModelT
+from fast_agent.interfaces import ModelDumpable, ModelT
+from fast_agent.llm.compaction_support import (
+    in_request_compaction_trigger,
+    provider_checkpoint_marker,
+)
 from fast_agent.llm.fastagent_llm import (
     FastAgentLLM,
     RequestParams,
 )
+from fast_agent.llm.model_aliases import BUILTIN_MODEL_ALIASES
+from fast_agent.llm.prompt_cache import PromptCacheWarmError
 from fast_agent.llm.provider.anthropic.cache_planner import AnthropicCachePlanner
 from fast_agent.llm.provider.anthropic.multipart_converter_anthropic import (
     ANTHROPIC_FILE_ID_META_KEY,
@@ -86,12 +100,19 @@ from fast_agent.llm.provider.anthropic.web_tools import (
     web_tool_progress_label,
 )
 from fast_agent.llm.provider.error_utils import build_stream_failure_response
+from fast_agent.llm.provider.request_images import (
+    ImageBudget,
+    ImageFitReport,
+    MessagesRequestImageFitter,
+    request_bytes,
+)
 from fast_agent.llm.provider.streaming_timeouts import (
     _IdleTimeoutAsyncStream,
     await_stream_start,
     enter_stream_with_timeout,
     with_stream_idle_timeout,
 )
+from fast_agent.llm.provider.tls_errors import ProviderTLSError, is_tls_verification_error
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import (
     AUTO_REASONING,
@@ -126,12 +147,23 @@ from fast_agent.utils.type_narrowing import is_str_object_dict
 if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
 
-DEFAULT_ANTHROPIC_MODEL = "sonnet"
+DEFAULT_ANTHROPIC_MODEL = BUILTIN_MODEL_ALIASES["sonnet"]
+_ADAPTIVE_ONLY_MODELS = {
+    "claude-opus-5-5",
+    "claude-opus-5.5",
+    "claude-opus-5-6",
+    "claude-opus-5.6",
+    "claude-sonnet-5-6",
+    "claude-sonnet-5.6",
+}
 STRUCTURED_OUTPUT_TOOL_NAME = "return_structured_output"
 STRUCTURED_OUTPUT_BETA = "structured-outputs-2025-11-13"
+_SCHEMA_ENFORCEMENT_FAILED = "schema_enforcement_failed"
 INTERLEAVED_THINKING_BETA = "interleaved-thinking-2025-05-14"
 TASK_BUDGETS_BETA = "task-budgets-2026-03-13"
+THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
 CACHE_DIAGNOSIS_BETA = "cache-diagnosis-2026-04-07"
+COMPACTION_THRESHOLD_BETA = "compact-2026-01-12"
 TEST_REFUSAL_TRIGGER_ENV = "FAST_AGENT_TEST_REFUSAL_TRIGGERS"
 ANTHROPIC_CACHE_DIAGNOSTICS_CHANNEL = "fast-agent-provider-diagnostics"
 
@@ -156,10 +188,15 @@ logger = get_logger(__name__)
 
 _UNSET_TASK_BUDGET = object()
 
-
-@runtime_checkable
-class _ModelDumpable(Protocol):
-    def model_dump(self, *args: Any, **kwargs: Any) -> Any: ...
+# Anthropic bills images at ~1,600 tokens after downscaling to <=1,568 px, so
+# screenshot-heavy sessions can cross the 32 MiB HTTP body limit well before
+# token compaction triggers. Normalize inline images deterministically and
+# batch-evict down to a 16 MiB low-water mark when approaching 28 MiB.
+ANTHROPIC_IMAGE_MAX_DIMENSION: Final = 1568
+ANTHROPIC_IMAGE_REENCODE_MIN_BYTES: Final = 200_000
+ANTHROPIC_MAX_IMAGE_BYTES: Final = 3_750_000
+ANTHROPIC_MAX_REQUEST_BYTES: Final = 28 * 1024 * 1024
+ANTHROPIC_LOW_WATER_REQUEST_BYTES: Final = 16 * 1024 * 1024
 
 
 @dataclass(slots=True)
@@ -190,6 +227,20 @@ class _AnthropicStructuredMode:
 
 
 @dataclass(slots=True)
+class _AnthropicWireRequest:
+    """A fully assembled Messages API request and what is needed to read its reply."""
+
+    client: Any
+    arguments: dict[str, Any]
+    model: str
+    messages: list[BetaMessageParam]
+    params: RequestParams
+    structured: _AnthropicStructuredMode
+    cache_diagnostics_enabled: bool
+    image_report: ImageFitReport
+
+
+@dataclass(slots=True)
 class _AnthropicStopResult:
     stop_reason: LlmStopReason
     tool_calls: dict[str, CallToolRequest] | None = None
@@ -201,6 +252,7 @@ class _AnthropicProviderPayloads:
     raw_assistant: list[TextContent] = field(default_factory=list)
     server_tools: list[TextContent] = field(default_factory=list)
     citations: list[TextContent] = field(default_factory=list)
+    has_compaction: bool = False
 
 
 @dataclass(slots=True)
@@ -214,19 +266,7 @@ class _AnthropicStreamState:
     thinking_indices: set[int] = field(default_factory=set)
 
 
-def _server_tool_preview_chunk(tool_input: object) -> str:
-    if not tool_input:
-        return "…"
-    try:
-        preview_chunk = json.dumps(tool_input)
-    except Exception:
-        return "…"
-    if len(preview_chunk) > 120:
-        return f"{preview_chunk[:117]}..."
-    return preview_chunk
-
-
-def _mcp_tool_preview_chunk(tool_input: object) -> str:
+def _tool_input_preview(tool_input: object) -> str:
     if tool_input is None:
         return "…"
     try:
@@ -305,7 +345,7 @@ def _stream_capture_filename(turn: int) -> Path | None:
 
 def _serialize_for_trace(value: Any) -> Any:
     """Serialize request payloads safely for stream tracing."""
-    if isinstance(value, _ModelDumpable):
+    if isinstance(value, ModelDumpable):
         try:
             serialized = value.model_dump(warnings="none")
         except TypeError:
@@ -338,7 +378,7 @@ def _save_stream_request(filename_base: Path | None, arguments: dict[str, Any]) 
             "captured_at": datetime.now().isoformat(),
             "arguments": payload,
         }
-        with request_file.open("w") as f:
+        with request_file.open("w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2, sort_keys=True)
     except Exception as e:
         logger.debug(f"Failed to save stream request: {e}")
@@ -356,7 +396,7 @@ def _save_stream_chunk(filename_base: Path | None, chunk: Any) -> None:
             payload = chunk.model_dump()
         except Exception:
             payload = {"type": type(chunk).__name__, "str": str(chunk)}
-        with chunk_file.open("a") as f:
+        with chunk_file.open("a", encoding="utf-8") as f:
             f.write(json.dumps(payload) + "\n")
     except Exception as e:
         logger.debug(f"Failed to save stream chunk: {e}")
@@ -416,6 +456,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         )
         self._file_id_cache: dict[str, str] = {}
         self._cache_diagnostics_previous_message_id: str | None = None
+        self._image_fitter = MessagesRequestImageFitter()
 
         raw_setting = kwargs.get("reasoning_effort")
         config = self._anthropic_settings()
@@ -437,6 +478,63 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
 
         # Explicit long-context (1M) opt-in setup for pre-4.6 models.
         self._configure_anthropic_long_context(long_context_requested, model_name)
+
+    def clear(self, *, clear_prompts: bool = False) -> None:
+        super().clear(clear_prompts=clear_prompts)
+        self._image_fitter.reset_watermark()
+
+    def _anthropic_image_budget(self) -> ImageBudget:
+        return ImageBudget(
+            max_dimension=ANTHROPIC_IMAGE_MAX_DIMENSION,
+            reencode_min_bytes=ANTHROPIC_IMAGE_REENCODE_MIN_BYTES,
+            max_request_bytes=ANTHROPIC_MAX_REQUEST_BYTES,
+            low_water_request_bytes=ANTHROPIC_LOW_WATER_REQUEST_BYTES,
+            max_image_bytes=ANTHROPIC_MAX_IMAGE_BYTES,
+        )
+
+    async def _fit_anthropic_request_images(
+        self,
+        base_args: dict[str, Any],
+        *,
+        model: str,
+    ) -> tuple[dict[str, Any], ImageFitReport]:
+        budget = self._anthropic_image_budget()
+        fitted, report = self._image_fitter.fit(base_args, budget)
+        if report.changed:
+            logger.info(
+                "Fitted inline images to Messages request budget",
+                data={
+                    "model": model,
+                    "images": report.images,
+                    "resized": report.resized,
+                    "reencoded": report.reencoded,
+                    "omitted": report.omitted,
+                    "request_bytes_before": report.request_bytes_before,
+                    "request_bytes_after": report.request_bytes_after,
+                    "dimensions": report.dimensions,
+                },
+            )
+        return fitted, report
+
+    def _anthropic_413_retry_budget(self, sent_bytes: int) -> ImageBudget:
+        # Wire images are already normalized; omit older slots without re-encoding
+        # surviving JPEGs so the resend prefix stays byte-identical on canonical replay.
+        return ImageBudget(
+            max_dimension=None,
+            reencode_min_bytes=None,
+            max_request_bytes=sent_bytes // 2,
+            low_water_request_bytes=sent_bytes // 4,
+            soft_request_limit=True,
+        )
+
+    async def _prepare_anthropic_413_retry_arguments(
+        self,
+        arguments: dict[str, Any],
+        retry_budget: ImageBudget,
+        report: ImageFitReport,
+    ) -> tuple[dict[str, Any], ImageFitReport]:
+        del retry_budget
+        return arguments, report
 
     def _configure_anthropic_reasoning(
         self,
@@ -651,15 +749,25 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         )
         return api_key if api_key else None
 
+    @property
+    def _classify_provider_tls_errors(self) -> bool:
+        return True
+
+    def _anthropic_http_client(self, base_url: str | None) -> DefaultAsyncHttpxClient:
+        return DefaultAsyncHttpxClient(**self._provider_http_options(base_url))
+
     def _initialize_anthropic_client(self) -> Any:
         base_url = self._base_url()
         default_headers = self._default_headers()
 
-        if base_url and base_url.endswith("/v1"):
-            base_url = base_url.rstrip("/v1")
+        if base_url:
+            base_url = base_url.removesuffix("/v1")
         client_args: dict[str, Any] = {
             "base_url": base_url,
             "default_headers": default_headers,
+            "http_client": self._anthropic_http_client(base_url or os.getenv("ANTHROPIC_BASE_URL")),
+            # Fast-agent owns retries, including terminal certificate failures.
+            "max_retries": 0,
         }
         api_key = self._configured_api_key()
         if api_key is not None:
@@ -859,6 +967,13 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         """Return True when summarized thinking should be requested explicitly."""
         return self._get_model_anthropic_thinking_display_supported(model)
 
+    def _drops_mismatched_thinking(self, model: str) -> bool:
+        # Stopgap until tools are frozen per conversation and changes are appended
+        # (tool_addition); drop_block costs the stale reasoning, not the session.
+        return self._get_model_anthropic_thinking_prefix_binding(
+            model
+        ) and self.supports_direct_anthropic_beta("thinking_binding")
+
     def _requires_explicit_thinking_field(self, model: str) -> bool:
         return self._get_model_anthropic_thinking_field_required(model)
 
@@ -946,10 +1061,17 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
 
         if adaptive_supported:
             summarized_display = self._uses_summarized_thinking_display(model)
-            if self._requires_explicit_thinking_field(model) or summarized_display:
-                thinking: dict[str, str] = {"type": "adaptive"}
+            drop_mismatched = self._drops_mismatched_thinking(model)
+            if (
+                self._requires_explicit_thinking_field(model)
+                or summarized_display
+                or drop_mismatched
+            ):
+                thinking: dict[str, Any] = {"type": "adaptive"}
                 if summarized_display:
                     thinking["display"] = "summarized"
+                if drop_mismatched:
+                    thinking["block_binding"] = {"prefix_mismatch_behavior": "drop_block"}
                 args["thinking"] = thinking
             effort = self._resolve_adaptive_effort(model)
             if effort:
@@ -968,6 +1090,15 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         else:
             args["max_tokens"] = current_max
         return args, True
+
+    def _supports_forced_tool_use(self, model: str | None) -> bool:
+        return self._normalize_model_name(model) not in {
+            "claude-fable-5-1",
+            "claude-fable-5-2",
+            *_ADAPTIVE_ONLY_MODELS,
+            "claude-sonnet-5-5",
+            "claude-sonnet-5.5",
+        }
 
     def _supports_native_json_schema(self, model: str) -> bool:
         return self.supports_direct_anthropic_beta("structured_output")
@@ -1061,7 +1192,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             )
             for tool in tools or []
         ]
-        if self._eager_tool_input_streaming():
+        if self._eager_tool_input_streaming(model):
             for tool_param in regular_tools:
                 tool_param["eager_input_streaming"] = True
         if (structured_model or structured_schema) and structured_mode == "tool_use":
@@ -1083,19 +1214,20 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                 )
             else:
                 schema = cast("dict[str, object]", _transform_anthropic_schema({"type": "object"}))
-            return [
-                BetaToolParam(
-                    name=STRUCTURED_OUTPUT_TOOL_NAME,
-                    description="Return the response in the required JSON format",
-                    input_schema=schema,
-                    strict=True,
-                )
-            ]
+            tool = BetaToolParam(
+                name=STRUCTURED_OUTPUT_TOOL_NAME,
+                description="Return the response in the required JSON format",
+                input_schema=schema,
+            )
+            # Vertex gates strict tools behind the same org policy as native JSON.
+            if self.provider_identity() != Provider.ANTHROPIC_VERTEX:
+                tool["strict"] = True
+            return [tool]
         if structured_model or structured_schema:
             return regular_tools
         return regular_tools
 
-    def _eager_tool_input_streaming(self) -> bool:
+    def _eager_tool_input_streaming(self, model: str) -> bool:
         """Stream client tool inputs as generated via the per-tool ``eager_input_streaming``.
 
         Routes that cannot accept the field fall back to the fine-grained streaming beta.
@@ -1346,91 +1478,54 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             },
         )
 
-    def _start_server_tool_stream(
+    def _start_provider_tool_stream(
         self,
-        content_block: BetaServerToolUseBlock,
+        content_block: BetaServerToolUseBlock | BetaMCPToolUseBlock,
         event: BetaRawContentBlockStartEvent,
         model: str,
         state: _AnthropicStreamState,
     ) -> None:
-        tool_state = state.tool_tracker.register(
-            tool_use_id=content_block.id,
-            name=content_block.name,
-            index=event.index,
-            kind="server_tool",
-        )
-        presentation = build_tool_activity_presentation(
-            tool_name=tool_state.name,
-            phase="call",
-        )
-        progress_label = _provider_tool_display_name(tool_name=tool_state.name)
-        self._notify_tool_stream_listeners(
-            "start",
-            {
-                "tool_name": tool_state.name,
-                "presentation_family": presentation.family,
-                "preserve_details": False,
-                "tool_display_name": progress_label,
-                "chunk": _server_tool_preview_chunk(content_block.input),
-                "tool_use_id": tool_state.tool_use_id,
-                "index": event.index,
-            },
-        )
-        self.logger.info(
-            "Anthropic server tool started",
-            data={
-                "progress_action": ProgressAction.CALLING_TOOL,
-                "agent_name": self.name,
-                "model": model,
-                "tool_name": tool_state.name,
-                "tool_use_id": tool_state.tool_use_id,
-                "tool_event": "start",
-                "details": progress_label,
-            },
-        )
+        is_mcp = isinstance(content_block, BetaMCPToolUseBlock)
+        name = content_block.name
+        server_name = content_block.server_name if is_mcp else None
+        if is_mcp:
+            state.provider_tool_names[content_block.id] = (name, server_name)
+            name = f"{server_name}/{name}"
 
-    def _start_mcp_tool_stream(
-        self,
-        content_block: BetaMCPToolUseBlock,
-        event: BetaRawContentBlockStartEvent,
-        model: str,
-        state: _AnthropicStreamState,
-    ) -> None:
-        combined_name = f"{content_block.server_name}/{content_block.name}"
-        state.provider_tool_names[content_block.id] = (
-            content_block.name,
-            content_block.server_name,
-        )
         tool_state = state.tool_tracker.register(
-            tool_use_id=content_block.id,
-            name=combined_name,
-            index=event.index,
-            kind="server_tool",
+            tool_use_id=content_block.id, name=name, index=event.index, kind="server_tool"
         )
-        progress_label = _provider_tool_display_name(
-            tool_name=content_block.name,
-            server_name=content_block.server_name,
-        )
+        if is_mcp:
+            family = "remote_tool"
+            progress_label = _provider_tool_display_name(
+                tool_name=content_block.name, server_name=server_name
+            )
+        else:
+            name = tool_state.name
+            family = build_tool_activity_presentation(tool_name=name, phase="call").family
+            progress_label = _provider_tool_display_name(tool_name=name)
         self._notify_tool_stream_listeners(
             "start",
             {
-                "tool_name": combined_name,
-                "server_name": content_block.server_name,
-                "presentation_family": "remote_tool",
-                "preserve_details": True,
+                "tool_name": name,
+                **({"server_name": server_name} if is_mcp else {}),
+                "presentation_family": family,
+                "preserve_details": is_mcp,
                 "tool_display_name": progress_label,
-                "chunk": _mcp_tool_preview_chunk(content_block.input),
+                "chunk": _tool_input_preview(
+                    content_block.input if is_mcp else content_block.input or None
+                ),
                 "tool_use_id": tool_state.tool_use_id,
                 "index": event.index,
             },
         )
         self.logger.info(
-            "Anthropic MCP tool started",
+            "Anthropic MCP tool started" if is_mcp else "Anthropic server tool started",
             data={
                 "progress_action": ProgressAction.CALLING_TOOL,
                 "agent_name": self.name,
                 "model": model,
-                "tool_name": combined_name,
+                "tool_name": name,
                 "tool_use_id": tool_state.tool_use_id,
                 "tool_event": "start",
                 "details": progress_label,
@@ -1489,12 +1584,21 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         content_block = event.content_block
         if isinstance(content_block, (BetaThinkingBlock, BetaRedactedThinkingBlock)):
             state.thinking_indices.add(event.index)
+        elif isinstance(content_block, BetaCompactionBlock):
+            # The summary arrives as one late delta; show progress instead of a stall.
+            logger.info(
+                "Server-side compaction in progress",
+                data={
+                    "progress_action": ProgressAction.COMPACTING_IN_REQUEST,
+                    "model": model,
+                    "agent_name": self.name,
+                    "chat_turn": self.chat_turn(),
+                },
+            )
         elif isinstance(content_block, BetaToolUseBlock):
             self._start_client_tool_stream(content_block, event, model, state)
-        elif isinstance(content_block, BetaServerToolUseBlock):
-            self._start_server_tool_stream(content_block, event, model, state)
-        elif isinstance(content_block, BetaMCPToolUseBlock):
-            self._start_mcp_tool_stream(content_block, event, model, state)
+        elif isinstance(content_block, (BetaServerToolUseBlock, BetaMCPToolUseBlock)):
+            self._start_provider_tool_stream(content_block, event, model, state)
         elif isinstance(content_block, BetaMCPToolResultBlock):
             self._handle_mcp_tool_result_start(content_block, event, state)
 
@@ -1683,7 +1787,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                     "preserve_details": True,
                     "tool_use_id": tool_state.tool_use_id,
                     "index": event.index,
-                    "chunk": _mcp_tool_preview_chunk(raw_input),
+                    "chunk": _tool_input_preview(raw_input),
                 },
             )
 
@@ -1775,6 +1879,35 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         )
         raise RuntimeError(format_incomplete_tool_call_error(tool_labels))
 
+    @staticmethod
+    def _raise_for_incomplete_anthropic_thinking(
+        model: str,
+        state: _AnthropicStreamState,
+    ) -> None:
+        """A thinking block only gets its signature just before it closes.
+
+        A stream that ends with a thinking block still open was cut short; keeping the
+        unsigned block would make every later request fail signature verification.
+        """
+        if not state.thinking_indices:
+            return
+        logger.error(
+            "Anthropic stream ended inside a thinking block",
+            data={"model": model, "open_thinking_blocks": sorted(state.thinking_indices)},
+        )
+        raise RuntimeError("Streaming ended before a thinking block finished (no signature)")
+
+    @staticmethod
+    def _raise_for_unfinished_anthropic_message(model: str, message: BetaMessage) -> None:
+        """A complete Messages stream always reports a stop_reason in message_delta."""
+        if message.stop_reason is not None:
+            return
+        logger.error(
+            "Anthropic stream ended without a stop_reason",
+            data={"model": model, "message_id": message.id},
+        )
+        raise RuntimeError("Streaming ended before the message finished (no stop_reason)")
+
     async def _final_anthropic_stream_message(
         self,
         stream: _AnthropicMessageStream,
@@ -1821,6 +1954,8 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         """Process the streaming response and display real-time token usage."""
         # Track estimated output tokens by counting text chunks
         state = _AnthropicStreamState()
+        message_started = False
+        snapshot: BetaMessage | None = None
 
         try:
             # Process the raw event stream to get token counts.
@@ -1834,11 +1969,28 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                     self._handle_anthropic_content_block_delta(event, model, state)
                 elif isinstance(event, BetaRawContentBlockStopEvent):
                     self._handle_anthropic_content_block_stop(event, model, state)
-                elif isinstance(event, BetaRawMessageDeltaEvent) and event.usage.output_tokens:
+                elif isinstance(event, BetaRawMessageStartEvent):
+                    message_started = True
+                    self._track_anthropic_usage(event.message, model, observe=True)
+                elif isinstance(event, BetaRawMessageDeltaEvent):
+                    # The public SDK snapshot already incorporates the cumulative delta.
+                    snapshot = (
+                        getattr(stream, "current_message_snapshot", None)
+                        if message_started
+                        else None
+                    )
+                    if snapshot is not None:
+                        self._track_anthropic_usage(snapshot, model, observe=True)
                     self._handle_anthropic_message_delta(event, model)
 
+            # A failed strict call can intentionally have no content_block_stop.
+            # Don't retry it as a truncated stream or recover partial text.
+            if snapshot is not None and snapshot.stop_reason == _SCHEMA_ENFORCEMENT_FAILED:
+                return snapshot, [], []
             self._raise_for_incomplete_anthropic_tools(model, state)
+            self._raise_for_incomplete_anthropic_thinking(model, state)
             message = await self._final_anthropic_stream_message(stream, model, state)
+            self._raise_for_unfinished_anthropic_message(model, message)
             if message.usage:
                 logger.info(
                     f"Streaming complete - Model: {model}, Input tokens: {message.usage.input_tokens}, Output tokens: {message.usage.output_tokens}"
@@ -1846,7 +1998,8 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
 
             return message, state.thinking_segments.parts(), state.streamed_text_segments
         except APIError as error:
-            logger.error("Streaming APIError during Anthropic completion", exc_info=error)
+            if not is_tls_verification_error(error):
+                logger.error("Streaming APIError during Anthropic completion", exc_info=error)
             raise
         except Exception as error:
             logger.error("Unexpected error during Anthropic stream processing", exc_info=error)
@@ -1854,7 +2007,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
 
     def _handle_retry_failure(self, error: Exception) -> PromptMessageExtended | None:
         """Return the legacy error-channel response when retries are exhausted."""
-        if isinstance(error, APIError):
+        if isinstance(error, (APIError, ProviderTLSError)):
             model_name = self.default_request_params.model or DEFAULT_ANTHROPIC_MODEL
             return build_stream_failure_response(self.provider, error, model_name)
         return None
@@ -2037,13 +2190,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
     ) -> dict:
         arguments = super().prepare_provider_arguments(base_args, request_params, exclude_fields)
         model = self._normalize_model_name(str(arguments.get("model", "")))
-        if model in {
-            "claude-fable-5-1",
-            "claude-opus-5-5",
-            "claude-opus-5.5",
-            "claude-sonnet-5-5",
-            "claude-sonnet-5.5",
-        }:
+        if not self._supports_forced_tool_use(model):
             extra_body = arguments.get("extra_body") or {}
             tool_choice = extra_body.get("tool_choice", arguments.get("tool_choice"))
             if isinstance(tool_choice, dict) and tool_choice.get("type") in {"any", "tool"}:
@@ -2051,7 +2198,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                     f"{model} does not support forced tool use; use auto or none, "
                     "and JSON mode for structured output."
                 )
-        if model in {"claude-opus-5-5", "claude-opus-5.5"}:
+        if model in _ADAPTIVE_ONLY_MODELS:
             extra_body = arguments.get("extra_body") or {}
             thinking = extra_body.get("thinking", arguments.get("thinking"))
             if thinking is not None and (
@@ -2059,7 +2206,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                 or thinking.get("type") != "adaptive"
                 or "budget_tokens" in thinking
             ):
-                raise ValueError("Opus 5.5 requires always-on adaptive thinking.")
+                raise ValueError(f"{model} requires always-on adaptive thinking.")
         if model in {"claude-sonnet-5-5", "claude-sonnet-5.5"}:
             extra_body = arguments.get("extra_body") or {}
             thinking = extra_body.get("thinking", arguments.get("thinking"))
@@ -2090,14 +2237,14 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         extra_body_raw = arguments.get("extra_body")
         extra_body = dict(cast("Mapping[str, Any]", extra_body_raw or {}))
 
-        if self._normalize_model_name(str(arguments.get("model", ""))) in {
+        if model in {
             "claude-opus-4-7",
             "claude-opus-4-8",
             "claude-opus-5",
-            "claude-opus-5-5",
-            "claude-opus-5.5",
+            *_ADAPTIVE_ONLY_MODELS,
             "claude-fable-5",
             "claude-fable-5-1",
+            "claude-fable-5-2",
             "claude-sonnet-5",
             "claude-sonnet-5-5",
             "claude-sonnet-5.5",
@@ -2126,6 +2273,24 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             arguments["extra_body"] = sampling
         return arguments
 
+    def _in_request_compaction_edit(self) -> BetaCompact20260112EditParam | None:
+        """Threshold compaction edit when this LLM compacts within normal requests."""
+        config = self.context.config
+        if config is None:
+            return None
+        trigger = in_request_compaction_trigger(self, config.compaction)
+        if trigger is None:
+            return None
+        # No custom instructions: the server's default summarizer reads earlier
+        # thinking, which custom instructions would exclude on 5.1+ models.
+        return {
+            "type": "compact_20260112",
+            "trigger": {
+                "type": "input_tokens",
+                "value": trigger,
+            },
+        }
+
     def _resolve_anthropic_beta_flags(
         self,
         *,
@@ -2151,8 +2316,8 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         if self._long_context and self.supports_direct_anthropic_beta("long_context"):
             beta_flags.append(LONG_CONTEXT_BETA)
         if (
-            request_tools
-            and not self._eager_tool_input_streaming()
+            any("input_schema" in tool for tool in request_tools)
+            and not self._eager_tool_input_streaming(model)
             and self.supports_direct_anthropic_beta("fine_grained_tool_streaming")
         ):
             beta_flags.append(FINE_GRAINED_TOOL_STREAMING_BETA)
@@ -2164,6 +2329,8 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             beta_flags.append(TASK_BUDGETS_BETA)
         if cache_diagnostics_enabled:
             beta_flags.append(CACHE_DIAGNOSIS_BETA)
+        if thinking_enabled and adaptive_thinking and self._drops_mismatched_thinking(model):
+            beta_flags.append(THINKING_BINDING_BETA)
         return dedupe_preserve_order(beta_flags)
 
     def _apply_anthropic_cache_plan(
@@ -2296,7 +2463,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                     streamed_text_segments,
                 ) = await self._process_stream(stream, model, capture_filename)
         except Exception as error:
-            if isinstance(error, APIError):
+            if isinstance(error, APIError) and not is_tls_verification_error(error):
                 logger.error("Streaming APIError during Anthropic completion", exc_info=error)
             self._record_stream_outcome(
                 timed_stream.timing if timed_stream is not None else None,
@@ -2372,14 +2539,19 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         messages: list[BetaMessageParam],
     ) -> _AnthropicStopResult:
         match response.stop_reason:
+            case "schema_enforcement_failed":
+                return _AnthropicStopResult(LlmStopReason.ERROR)
             case "stop_sequence":
                 return _AnthropicStopResult(LlmStopReason.STOP_SEQUENCE)
-            case "max_tokens":
+            case "max_tokens" | "model_context_window_exceeded":
                 return _AnthropicStopResult(LlmStopReason.MAX_TOKENS)
             case "refusal":
                 return _AnthropicStopResult(LlmStopReason.SAFETY)
             case "pause" | "pause_turn":
                 return _AnthropicStopResult(LlmStopReason.PAUSE)
+            case "compaction":
+                # Paused after server-side compaction; the turn continues from the block.
+                return _AnthropicStopResult(LlmStopReason.CONTINUE)
             case "tool_use":
                 return await self._anthropic_tool_stop_result(
                     response,
@@ -2483,7 +2655,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         stop_details = response.stop_details
         if stop_details is None:
             return []
-        if isinstance(stop_details, _ModelDumpable):
+        if isinstance(stop_details, ModelDumpable):
             stop_payload = stop_details.model_dump(mode="json", exclude_none=True)
         else:
             stop_payload = stop_details
@@ -2543,6 +2715,12 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
     def _anthropic_provider_payloads(response: BetaMessage) -> _AnthropicProviderPayloads:
         payloads = _AnthropicProviderPayloads()
         for block in response.content or []:
+            if isinstance(block, BetaCompactionBlock):
+                payloads.has_compaction = True
+                if block.content is None:
+                    # Documented failure mode when tools are defined; the server treats
+                    # the block as a no-op and compaction is retried on a later request.
+                    logger.warning("Server-side compaction returned no summary")
             payload = serialize_anthropic_block_payload(block)
             if payload is not None:
                 try:
@@ -2601,10 +2779,17 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                 channels, ANTHROPIC_SERVER_TOOLS_CHANNEL, payloads.server_tools
             )
         if payloads.raw_assistant and (
-            raw_thinking_blocks or payloads.server_tools or tool_calls is not None
+            raw_thinking_blocks
+            or payloads.server_tools
+            or payloads.has_compaction
+            or tool_calls is not None
         ):
             channels = self._add_anthropic_channel(
                 channels, ANTHROPIC_ASSISTANT_RAW_CONTENT, payloads.raw_assistant
+            )
+        if payloads.has_compaction:
+            channels = self._add_anthropic_channel(
+                channels, FAST_AGENT_PROVIDER_CHECKPOINT, provider_checkpoint_marker("anthropic")
             )
         if payloads.citations:
             channels = self._add_anthropic_channel(
@@ -2661,6 +2846,23 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         structured_schema: dict[str, Any] | None = None,
         cache_diagnostics_enabled: bool = False,
     ) -> PromptMessageExtended:
+        if response.stop_reason == _SCHEMA_ENFORCEMENT_FAILED:
+            # Earlier tool calls can still be in the response. Discard everything before
+            # conversion, dispatch or history recording. Server tools may have already
+            # run, so leave retrying to the caller.
+            return PromptMessageExtended(
+                role="assistant",
+                content=[
+                    TextContent(type="text", text="Claude's output did not match the schema.")
+                ],
+                channels={
+                    FAST_AGENT_ERROR_CHANNEL: [
+                        TextContent(type="text", text=_SCHEMA_ENFORCEMENT_FAILED)
+                    ]
+                },
+                stop_reason=LlmStopReason.ERROR,
+            )
+
         response_as_message = self.convert_message_to_message_param(response)
         messages.append(response_as_message)
         response_content_blocks = self._anthropic_response_text_blocks(response, model)
@@ -2776,22 +2978,22 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             structured_mode=structured.mode,
             auto_tool_use_fallback=structured.auto_tool_use_fallback,
         )
-        if include_provider_tools:
-            web_tools, web_tool_betas = self._prepare_web_tools(model)
-            provider_mcp_payload = build_anthropic_provider_managed_mcp_payload(
-                self.provider_managed_mcp_state
-            )
-        else:
-            web_tools, web_tool_betas = [], []
-            provider_mcp_payload = build_anthropic_provider_managed_mcp_payload(
-                ProviderManagedToolState()
-            )
+        web_tools, web_tool_betas = (
+            self._prepare_web_tools(model) if include_provider_tools else ([], [])
+        )
+        provider_mcp_payload = build_anthropic_provider_managed_mcp_payload(
+            self.provider_managed_mcp_state
+            if include_provider_tools
+            else ProviderManagedToolState()
+        )
         request_tools = [*available_tools, *web_tools]
         if provider_mcp_payload.tools:
             request_tools.extend(cast("list[BetaToolParam]", provider_mcp_payload.tools))
         return request_tools, list(web_tool_betas), provider_mcp_payload
 
-    def _track_anthropic_usage(self, response: BetaMessage, model: str) -> None:
+    def _track_anthropic_usage(
+        self, response: BetaMessage, model: str, *, observe: bool = False
+    ) -> None:
         if not response.usage:
             return
         try:
@@ -2800,11 +3002,14 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                 provider=self.provider,
                 model=model or DEFAULT_ANTHROPIC_MODEL,
             )
-            self._finalize_turn_usage(turn_usage)
+            if observe:
+                self._observe_stream_usage(turn_usage, partial=response.stop_reason is None)
+            else:
+                self._finalize_turn_usage(turn_usage)
         except Exception as exc:
             logger.warning(f"Failed to track usage: {exc}")
 
-    async def _anthropic_completion(
+    async def _build_anthropic_wire_request(
         self,
         message_param,
         request_params: RequestParams | None = None,
@@ -2814,12 +3019,17 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         pre_messages: list[BetaMessageParam] | None = None,
         history: list[PromptMessageExtended] | None = None,
         current_extended: PromptMessageExtended | None = None,
-    ) -> PromptMessageExtended:
-        """
-        Process a query using an LLM and available tools.
-        Override this method to use a different LLM.
-        """
-
+    ) -> _AnthropicWireRequest:
+        """Assemble the request exactly as a completion sends it, cache plan included."""
+        if history:
+            # The local history can keep our error notice for display, but it must
+            # not be replayed as an Anthropic assistant message.
+            schema_failure = TextContent(type="text", text=_SCHEMA_ENFORCEMENT_FAILED)
+            history = [
+                msg
+                for msg in history
+                if schema_failure not in (msg.channels or {}).get(FAST_AGENT_ERROR_CHANNEL, ())
+            ]
         try:
             await self._prepare_anthropic_client(
                 self.default_request_params.model or DEFAULT_ANTHROPIC_MODEL
@@ -2882,6 +3092,11 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             provider_mcp_enabled=bool(provider_mcp_payload.servers),
             cache_diagnostics_enabled=cache_diagnostics_enabled,
         )
+        compaction_edit = self._in_request_compaction_edit()
+        if compaction_edit is not None:
+            beta_flags.append(COMPACTION_THRESHOLD_BETA)
+            context_management: BetaContextManagementConfigParam = {"edits": [compaction_edit]}
+            base_args["context_management"] = context_management
         if beta_flags:
             base_args["betas"] = beta_flags
         if cache_diagnostics_enabled:
@@ -2894,7 +3109,9 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         if provider_mcp_payload.servers:
             base_args["mcp_servers"] = provider_mcp_payload.servers
 
-        self._log_chat_progress(self.chat_turn(), model=model)
+        base_args, image_report = await self._fit_anthropic_request_images(base_args, model=model)
+        request.messages = cast("list[BetaMessageParam]", base_args["messages"])
+
         # Use the base class method to prepare all arguments with Anthropic-specific exclusions
         # Do this BEFORE applying cache control so metadata doesn't override cached fields
         arguments = self.prepare_provider_arguments(
@@ -2913,12 +3130,101 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         )
 
         logger.debug(f"{arguments}")
+        return _AnthropicWireRequest(
+            client=request.client,
+            arguments=arguments,
+            model=model,
+            messages=request.messages,
+            params=request.params,
+            structured=structured,
+            cache_diagnostics_enabled=cache_diagnostics_enabled,
+            image_report=image_report,
+        )
+
+    async def _anthropic_completion(
+        self,
+        message_param,
+        request_params: RequestParams | None = None,
+        structured_model: type[ModelT] | None = None,
+        structured_schema: dict[str, Any] | None = None,
+        tools: list[Tool] | None = None,
+        pre_messages: list[BetaMessageParam] | None = None,
+        history: list[PromptMessageExtended] | None = None,
+        current_extended: PromptMessageExtended | None = None,
+    ) -> PromptMessageExtended:
+        """
+        Process a query using an LLM and available tools.
+        Override this method to use a different LLM.
+        """
+        request = await self._build_anthropic_wire_request(
+            message_param,
+            request_params,
+            structured_model=structured_model,
+            structured_schema=structured_schema,
+            tools=tools,
+            pre_messages=pre_messages,
+            history=history,
+            current_extended=current_extended,
+        )
+        arguments = request.arguments
+        model = request.model
+        structured = request.structured
+        cache_diagnostics_enabled = request.cache_diagnostics_enabled
+        self._log_chat_progress(self.chat_turn(), model=model)
 
         # Generate stream capture filename once (before streaming starts)
         capture_filename = _stream_capture_filename(self.chat_turn())
         _save_stream_request(capture_filename, arguments)
+        self._record_image_fit(request.image_report, wire_format="messages")
 
         try:
+            (
+                response,
+                thinking_segments,
+                streamed_text_segments,
+            ) = await self._execute_anthropic_stream(
+                anthropic=request.client,
+                arguments=arguments,
+                model=model,
+                capture_filename=capture_filename,
+                timeout_seconds=request.params.streaming_timeout,
+            )
+        except RequestTooLargeError as error:
+            if not request.image_report.images:
+                raise
+            sent = request_bytes(arguments)
+            retry_budget = self._anthropic_413_retry_budget(sent)
+            retry_args, retry_report = self._image_fitter.fit(
+                arguments,
+                retry_budget,
+                update_watermark=False,
+            )
+            # An upload can shrink the request even if the projected fit omitted nothing.
+            arguments, retry_report = await self._prepare_anthropic_413_retry_arguments(
+                retry_args, retry_budget, retry_report
+            )
+            if request_bytes(arguments) >= sent:
+                raise
+            if not request.image_report.upload_fallback and not retry_report.upload_fallback:
+                self._image_fitter.record_retry(retry_report)
+            request.messages = cast("list[BetaMessageParam]", arguments["messages"])
+            logger.warning(
+                "Provider rejected the Messages request as too large (413); resending with fewer images",
+                data={
+                    "model": model,
+                    "request_bytes": sent,
+                    "retry_request_bytes": request_bytes(arguments),
+                    "omitted": retry_report.omitted,
+                },
+            )
+            self._record_provider_retry(error)
+            self._record_image_fit(
+                retry_report,
+                wire_format="messages",
+                trigger="http_413",
+                previous=request.image_report,
+            )
+            _save_stream_request(capture_filename, arguments)
             (
                 response,
                 thinking_segments,
@@ -2955,10 +3261,16 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         if cache_diagnostics_enabled:
             self._cache_diagnostics_previous_message_id = response.id
 
-        logger.debug(
-            f"{model} response:",
-            data=response,
-        )
+        if response.stop_reason == _SCHEMA_ENFORCEMENT_FAILED:
+            logger.warning(
+                "Discarding Anthropic response after schema enforcement failed",
+                data={"model": model, "message_id": response.id},
+            )
+        else:
+            logger.debug(
+                f"{model} response:",
+                data=response,
+            )
 
         result = await self._finalize_anthropic_response(
             response=response,
@@ -2978,6 +3290,48 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
 
         self._log_chat_finished(model=model)
         return result
+
+    @property
+    def cache_retention_seconds(self) -> int | None:
+        if self._get_cache_mode() == "off":
+            return None
+        return 3600 if self._get_cache_ttl() == "1h" else 300
+
+    async def _warm_cache_request(
+        self,
+        messages: list[PromptMessageExtended],
+        request_params: RequestParams,
+        tools: list[Tool] | None,
+    ) -> None:
+        """Replay the last request with ``max_tokens: 0``: a cache read, no generation."""
+        messages = list(messages)
+        while messages and messages[-1].role == "assistant":
+            messages.pop()
+        if not messages:
+            raise PromptCacheWarmError("Nothing to keep warm: no request has been sent yet.")
+        last_message = messages[-1]
+        request = await self._build_anthropic_wire_request(
+            AnthropicConverter.convert_to_anthropic(last_message),
+            request_params,
+            tools=tools,
+            history=messages,
+            current_extended=last_message,
+        )
+        thinking = request.arguments.get("thinking")
+        if isinstance(thinking, dict) and thinking.get("type") == "enabled":
+            raise PromptCacheWarmError(
+                "Anthropic rejects max_tokens: 0 with budgeted extended thinking; "
+                "use anthropic.cache_ttl: 1h for this model instead."
+            )
+        self._log_chat_progress(self.chat_turn(), model=request.model)
+        try:
+            self._record_image_fit(request.image_report, wire_format="messages")
+            response = await request.client.beta.messages.create(
+                **{**request.arguments, "max_tokens": 0}
+            )
+        finally:
+            self._log_chat_finished(model=request.model)
+        self._track_anthropic_usage(response, request.model)
 
     def _prepare_structured_request(
         self,
@@ -3003,8 +3357,8 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         # Check the last message role
         last_message = multipart_messages[-1]
 
-        if last_message.role == "user":
-            logger.debug("Last message in prompt is from user, generating assistant response")
+        if last_message.role == "user" or last_message.stop_reason == LlmStopReason.CONTINUE:
+            logger.debug("Generating assistant response")
             message_param = AnthropicConverter.convert_to_anthropic(last_message)
             # No need to pass pre_messages - conversion happens in _anthropic_completion
             # via _convert_to_provider_format()
@@ -3120,7 +3474,10 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                 )
             else:
                 payload = serialize_anthropic_block_payload(content_block)
-                if payload is not None and is_server_tool_trace_payload(payload):
+                if payload is not None and (
+                    isinstance(content_block, BetaCompactionBlock)
+                    or is_server_tool_trace_payload(payload)
+                ):
                     content.append(cast("BetaContentBlockParam", payload))
 
         return BetaMessageParam(role="assistant", content=content, **kwargs)

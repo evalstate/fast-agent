@@ -1,15 +1,33 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
-from mcp_types import CallToolRequest, ContentBlock, EmbeddedResource
+from mcp_types import (
+    AudioContent,
+    BlobResourceContents,
+    CallToolRequest,
+    ContentBlock,
+    EmbeddedResource,
+)
 
 from fast_agent.constants import (
     ANTHROPIC_SERVER_TOOLS_CHANNEL,
+    FAST_AGENT_COMPACTION_CHANNEL,
     OPENAI_ASSISTANT_MESSAGE_ITEMS,
+    OPENAI_COMPACTION_ITEMS,
+    OPENAI_COMPACTION_TRIGGER,
     OPENAI_MCP_LIST_TOOLS_ITEMS,
     OPENAI_REASONING_ENCRYPTED,
+    OPENAI_TOOL_CALL_METADATA,
+)
+from fast_agent.core.exceptions import ModelConfigError, ProviderCheckpointError
+from fast_agent.llm.compaction_support import CompactionStrategy, read_compaction_metadata
+from fast_agent.llm.model_mime_support import RESPONSES_AUDIO_MIME_TYPES
+from fast_agent.llm.provider.converter_media import record_converter_media
+from fast_agent.llm.provider.openai.compaction_replay import (
+    compaction_replay_origin,
+    parse_compaction_replay,
 )
 from fast_agent.llm.provider.openai.reasoning_replay import parse_reasoning_replay
 from fast_agent.llm.provider.openai.tool_event_helpers import first_nonempty_string
@@ -23,18 +41,50 @@ from fast_agent.mcp.helpers.content_helpers import (
     is_resource_link,
     is_text_content,
 )
-from fast_agent.mcp.mime_utils import is_image_mime_type, is_text_mime_type
-from fast_agent.tools.apply_patch_tool import (
-    extract_apply_patch_input,
-)
+from fast_agent.mcp.mime_utils import is_image_mime_type, is_text_mime_type, normalize_mime_type
+from fast_agent.tools.apply_patch_tool import APPLY_PATCH_INPUT_FIELD
 from fast_agent.types.assistant_message_phase import coerce_assistant_message_phase
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
+    from openai.types.responses import ResponseInputAudioURLParam
+
     from fast_agent.core.logging.logger import Logger
     from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
     from fast_agent.types.assistant_message_phase import AssistantMessagePhase
+
+
+class _ToolCallProvenance(TypedDict):
+    type: Literal["function_call", "custom_tool_call"]
+    call_id: str
+    id: NotRequired[str]
+
+
+def _inline_audio_part(content: ContentBlock, mime_type: str) -> ResponseInputAudioURLParam:
+    if mime_type not in RESPONSES_AUDIO_MIME_TYPES:
+        raise ModelConfigError(f"Unsupported Responses audio format: {mime_type}")
+    if isinstance(content, AudioContent):
+        data = content.data
+    elif isinstance(content, EmbeddedResource) and isinstance(
+        content.resource, BlobResourceContents
+    ):
+        data = content.resource.blob
+    else:
+        raise ModelConfigError("Responses audio requires embedded audio data, not a resource link.")
+    prefix = f"data:{mime_type};base64,"
+    if len(prefix) + len(data) > 50 * 1024 * 1024:
+        raise ModelConfigError("Inline Responses audio exceeds the 50 MiB data URL limit.")
+    return {"type": "input_audio", "audio_url": prefix + data}
+
+
+def developer_message_item(text: str) -> dict[str, Any]:
+    """A ``developer`` input message, the stable home for the system prompt."""
+    return {
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": text}],
+    }
 
 
 class ResponsesContentMixin:
@@ -86,8 +136,9 @@ class ResponsesContentMixin:
         self, messages: list[PromptMessageExtended]
     ) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
+        native_audio = self._supports_native_audio()
         for msg in messages:
-            items.extend(self._convert_message_to_items(msg))
+            items.extend(self._convert_message_to_items(msg, native_audio=native_audio))
         return self._dedupe_input_items(items)
 
     def _dedupe_input_items(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -110,8 +161,31 @@ class ResponsesContentMixin:
         item_id = item.get("id")
         return (str(item_id),) if item_id else None
 
-    def _convert_message_to_items(self, msg: PromptMessageExtended) -> list[dict[str, Any]]:
+    def _supports_native_audio(self, model: object = None) -> bool:
+        return False
+
+    def _convert_message_to_items(
+        self, msg: PromptMessageExtended, *, native_audio: bool = False
+    ) -> list[dict[str, Any]]:
+        channels = msg.channels or {}
+        # Other Responses-family providers cannot read OpenAI checkpoints: they get
+        # the checkpoint's visible text through ordinary conversion instead.
+        if OPENAI_COMPACTION_TRIGGER in channels and self._replays_native_compaction():
+            return [{"type": "compaction_trigger"}]
         items: list[dict[str, Any]] = []
+        has_compaction = OPENAI_COMPACTION_ITEMS in channels
+        if FAST_AGENT_COMPACTION_CHANNEL in channels and not has_compaction:
+            # A damaged native checkpoint may have lost its replay channel entirely.
+            metadata = read_compaction_metadata(msg)
+            has_compaction = (
+                metadata is not None and metadata.strategy == CompactionStrategy.OPENAI_COMPACTION
+            )
+        if has_compaction and self._replays_native_compaction():
+            items.extend(self._compaction_input_items(channels))
+            if FAST_AGENT_COMPACTION_CHANNEL in channels:
+                # Only harness checkpoints replace their visible stand-in wholesale.
+                return items
+            # Restore compacted context first, then replay the response's new content.
         items.extend(self._extract_encrypted_reasoning_items(msg.channels))
         items.extend(self._extract_mcp_list_tools_items(msg))
         items.extend(self._extract_tool_search_items(msg))
@@ -120,23 +194,24 @@ class ResponsesContentMixin:
 
         if msg.tool_results:
             items.extend(self._convert_tool_results(msg.tool_results))
-            if raw_assistant_items:
-                items.extend(raw_assistant_items)
-            else:
-                message_item = self._build_message_item(msg.role, msg.content, phase=msg.phase)
-                if message_item:
-                    items.append(message_item)
-            return items
-
         if raw_assistant_items:
             items.extend(raw_assistant_items)
         else:
-            message_item = self._build_message_item(msg.role, msg.content, phase=msg.phase)
+            message_item = self._build_message_item(
+                msg.role,
+                msg.content,
+                phase=msg.phase,
+                native_audio=native_audio,
+            )
             if message_item:
                 items.append(message_item)
 
-        if msg.tool_calls:
-            items.extend(self._convert_tool_calls(msg.tool_calls))
+        if msg.tool_calls and not msg.tool_results:
+            items.extend(
+                self._convert_tool_calls(
+                    msg.tool_calls, replay_metadata=channels.get(OPENAI_TOOL_CALL_METADATA, ())
+                )
+            )
 
         return items
 
@@ -257,6 +332,45 @@ class ResponsesContentMixin:
             if item is None:
                 continue
             items.append(dict(item))
+        return items
+
+    def _replays_native_compaction(self) -> bool:
+        """Whether this route accepts OpenAI compaction items (opaque checkpoints)."""
+        return False
+
+    def _accepts_checkpoint_origin(self, origin: str | None) -> bool:
+        """Whether this route can read a checkpoint produced on ``origin``."""
+        del origin
+        return True
+
+    def _compaction_input_items(
+        self, channels: Mapping[str, Iterable[ContentBlock]]
+    ) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        error = (
+            "The provider checkpoint is unreadable. "
+            "Restore the full history with `/history load <archive>`."
+        )
+        for block in channels.get(OPENAI_COMPACTION_ITEMS, ()):
+            try:
+                payload = json.loads(get_text(block) or "")
+            except json.JSONDecodeError as exc:
+                raise ProviderCheckpointError(error) from exc
+            item = parse_compaction_replay(payload) if isinstance(payload, dict) else None
+            if item is None:
+                raise ProviderCheckpointError(error)
+            origin = compaction_replay_origin(payload)
+            if not self._accepts_checkpoint_origin(origin):
+                # Envelopes without an origin predate xAI support: OpenAI produced them.
+                route = f"'{origin}'" if origin else "OpenAI"
+                raise ProviderCheckpointError(
+                    f"This conversation was compacted on {route}, and that checkpoint can "
+                    f"only be read there. Switch back to a model on {route}, or restore the "
+                    "full history with `/history load <archive>`."
+                )
+            items.append(dict(item))
+        if not items:
+            raise ProviderCheckpointError(error)
         return items
 
     def _json_channel_payloads(
@@ -411,10 +525,11 @@ class ResponsesContentMixin:
         content: list[ContentBlock],
         *,
         phase: AssistantMessagePhase | None = None,
+        native_audio: bool = False,
     ) -> dict[str, Any] | None:
         if not content:
             return None
-        parts = self._convert_content_parts(content, role)
+        parts = self._convert_content_parts(content, role, native_audio=native_audio)
         if not parts:
             return None
         item: dict[str, Any] = {
@@ -427,16 +542,22 @@ class ResponsesContentMixin:
         return item
 
     def _convert_content_parts(
-        self, content: list[ContentBlock], role: str
-    ) -> list[dict[str, Any]]:
-        parts: list[dict[str, Any]] = []
+        self, content: list[ContentBlock], role: str, *, native_audio: bool = False
+    ) -> list[Mapping[str, Any]]:
+        parts: list[Mapping[str, Any]] = []
         text_type = "output_text" if role == "assistant" else "input_text"
 
-        for item in content:
+        for slot, item in enumerate(content):
             if is_text_content(item):
                 text = get_text(item) or ""
                 parts.append({"type": text_type, "text": text})
                 continue
+
+            if native_audio and role == "user":
+                mime = normalize_mime_type(self._content_mime_type(item))
+                if mime and mime.startswith("audio/"):
+                    parts.append(_inline_audio_part(item, mime))
+                    continue
 
             if is_resource_content(item):
                 text_part = self._content_to_input_text_part(item)
@@ -462,20 +583,58 @@ class ResponsesContentMixin:
                 parts.append({"type": text_type, "text": f"[Resource]({resource_uri})"})
                 continue
 
+            record_converter_media(
+                item,
+                converter="openai.responses",
+                action="placeholder",
+                reason="unsupported_audio" if isinstance(item, AudioContent) else "media_to_text",
+                slot=slot,
+                placeholder_slot=len(parts),
+            )
             parts.append(
                 {"type": text_type, "text": f"[Unsupported content: {type(item).__name__}]"}
             )
 
         return parts
 
-    def _convert_tool_calls(self, tool_calls: dict[str, CallToolRequest]) -> list[dict[str, Any]]:
+    def _tool_call_provenance(
+        self, blocks: Iterable[ContentBlock]
+    ) -> dict[str, _ToolCallProvenance]:
+        provenance: dict[str, _ToolCallProvenance] = {}
+        for payload in self._json_channel_payloads(
+            blocks, malformed_log_message="Skipping malformed OpenAI tool call metadata"
+        ):
+            tool_use_id = first_nonempty_string(payload.get("tool_use_id"))
+            call_id = first_nonempty_string(payload.get("call_id"))
+            item_type = payload.get("type")
+            if not tool_use_id or not call_id:
+                continue
+            if item_type not in ("function_call", "custom_tool_call"):
+                continue
+            item: _ToolCallProvenance = {"type": item_type, "call_id": call_id}
+            item_id = first_nonempty_string(payload.get("id"))
+            if item_id is not None:
+                item["id"] = item_id
+            provenance[tool_use_id] = item
+        return provenance
+
+    def _convert_tool_calls(
+        self,
+        tool_calls: dict[str, CallToolRequest],
+        *,
+        replay_metadata: Iterable[ContentBlock] = (),
+    ) -> list[dict[str, Any]]:
+        provenance = self._tool_call_provenance(replay_metadata)
         items: list[dict[str, Any]] = []
         for index, (tool_use_id, request) in enumerate(tool_calls.items()):
             resolved_tool_use_id = tool_use_id or f"tool_{index}"
-            params = getattr(request, "params", None)
-            name = getattr(params, "name", None) or "tool"
-            arguments = getattr(params, "arguments", None) or {}
+            name = request.params.name
+            arguments = request.params.arguments or {}
             fc_id, call_id = self._normalize_tool_ids(resolved_tool_use_id)
+            metadata = provenance.get(resolved_tool_use_id)
+            if metadata is not None:
+                fc_id = metadata.get("id", fc_id)
+                call_id = metadata["call_id"]
             self._tool_call_id_map[resolved_tool_use_id] = call_id
             self._tool_name_map[resolved_tool_use_id] = name
             tool_kind = self._resolve_tool_call_kind(
@@ -483,6 +642,8 @@ class ResponsesContentMixin:
                 fc_id=fc_id,
                 call_id=call_id,
             )
+            if metadata is not None:
+                tool_kind = "custom" if metadata["type"] == "custom_tool_call" else "function"
             self._record_tool_call_kind(
                 tool_use_id=resolved_tool_use_id,
                 fc_id=fc_id,
@@ -490,15 +651,18 @@ class ResponsesContentMixin:
                 kind=tool_kind,
             )
             if tool_kind == "custom":
-                patch_input = extract_apply_patch_input(arguments)
-                items.append(
-                    {
-                        "type": "custom_tool_call",
-                        "call_id": call_id,
-                        "name": name,
-                        "input": patch_input or "",
-                    }
-                )
+                # Custom inputs are opaque text, not necessarily apply_patch syntax.
+                # Preserve whitespace and indentation exactly as received.
+                custom_input = arguments.get(APPLY_PATCH_INPUT_FIELD)
+                item: dict[str, Any] = {
+                    "type": "custom_tool_call",
+                    "call_id": call_id,
+                    "name": name,
+                    "input": custom_input if isinstance(custom_input, str) else "",
+                }
+                if metadata is not None and "id" in metadata:
+                    item["id"] = metadata["id"]
+                items.append(item)
                 continue
 
             items.append(
@@ -554,8 +718,18 @@ class ResponsesContentMixin:
     ) -> str | list[dict[str, Any]]:
         parts: list[dict[str, Any]] = []
         has_attachment = False
-        for item in contents:
+        for slot, item in enumerate(contents):
             part, is_attachment = self._tool_result_item_to_part(item)
+            if not is_attachment:
+                record_converter_media(
+                    item,
+                    converter="openai.responses",
+                    action="placeholder",
+                    reason="unsupported_audio"
+                    if isinstance(item, AudioContent)
+                    else "media_to_text",
+                    slot=slot,
+                )
             parts.append(part)
             has_attachment = has_attachment or is_attachment
 

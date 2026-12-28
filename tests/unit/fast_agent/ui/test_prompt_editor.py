@@ -13,15 +13,22 @@ def test_get_text_from_editor_runs_configured_editor_and_cleans_temp_file(
     monkeypatch.setenv("EDITOR", "fake-editor --wait")
     temp_paths: list[Path] = []
 
-    def fake_run(command: list[str], check: bool) -> None:
-        assert check is True
+    class _FakeProc:
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+        def poll(self) -> int:
+            return 0
+
+    def fake_popen(command: list[str], **kwargs: object) -> _FakeProc:
         assert command[:2] == ["fake-editor", "--wait"]
         temp_path = Path(command[-1])
         temp_paths.append(temp_path)
         assert temp_path.read_text(encoding="utf-8") == "original"
         temp_path.write_text("edited\n", encoding="utf-8")
+        return _FakeProc()
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
 
     result = editor.get_text_from_editor("original")
 

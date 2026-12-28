@@ -66,6 +66,58 @@ def test_anthropic_translates_disjoint_prompt_partitions_and_thinking_subset() -
     assert turn.raw_usage == usage.model_dump(mode="json")
 
 
+def _anthropic_iteration(kind: str, input_tokens: int, output_tokens: int) -> dict[str, object]:
+    return {
+        "type": kind,
+        "input_tokens": input_tokens,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+        "output_tokens": output_tokens,
+    }
+
+
+def test_anthropic_server_compaction_is_billed_but_not_counted_as_context() -> None:
+    # Top-level fields exclude the compaction iteration; the summary pass is still billed.
+    usage = BetaUsage.model_validate(
+        {
+            "input_tokens": 20_000,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "output_tokens": 500,
+            "iterations": [
+                _anthropic_iteration("compaction", 3_000, 1_200),
+                _anthropic_iteration("message", 20_000, 500),
+            ],
+        }
+    )
+
+    turn = usage_from_anthropic(usage, provider=Provider.ANTHROPIC, model="claude-sonnet-5")
+    accumulator = UsageAccumulator()
+    accumulator.add_turn(turn)
+
+    assert turn.prompt.total == 23_000
+    assert turn.completion.total == 1_700
+    assert accumulator.summary.total == 24_700
+    assert accumulator.current_context_tokens == 20_500
+
+
+def test_anthropic_on_demand_compaction_observes_no_context() -> None:
+    usage = BetaUsage.model_validate(
+        {
+            "input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "output_tokens": 0,
+            "iterations": [_anthropic_iteration("compaction", 150_000, 2_000)],
+        }
+    )
+
+    turn = usage_from_anthropic(usage, provider=Provider.ANTHROPIC, model="claude-sonnet-5")
+
+    assert turn.total == 152_000
+    assert turn.context_tokens == 0
+
+
 def test_anthropic_preserves_optional_cache_and_thinking_details_as_unknown() -> None:
     usage = BetaUsage.model_validate({"input_tokens": 10, "output_tokens": 3})
 
@@ -115,6 +167,28 @@ def test_openai_chat_cache_and_reasoning_are_subsets() -> None:
     )
     assert turn.completion == CompletionTokenUsage(total=300, reasoning=120)
     assert turn.total == 3_300
+
+
+def test_hf_invalid_reasoning_subset_keeps_totals_cost_and_raw_usage() -> None:
+    usage = CompletionUsage.model_validate(
+        {
+            "prompt_tokens": 100,
+            "completion_tokens": 426,
+            "total_tokens": 526,
+            "completion_tokens_details": {"reasoning_tokens": 449},
+        }
+    )
+    turn = usage_from_openai_chat(
+        usage,
+        provider=Provider.HUGGINGFACE,
+        upstream_provider="deepinfra",
+        model="meta-models/Muse-Glimmer-30B",
+        cost_usd=0.001,
+    )
+    assert turn.total == 526
+    assert turn.completion == CompletionTokenUsage(total=426, reasoning=None)
+    assert turn.cost_usd == 0.001
+    assert turn.raw_usage == usage.model_dump(mode="json")
 
 
 def test_openai_chat_preserves_absent_details_and_explicit_zero() -> None:
@@ -177,6 +251,62 @@ def test_openai_responses_uses_its_required_typed_details() -> None:
         cache_write=512,
     )
     assert turn.completion == CompletionTokenUsage(total=300, reasoning=120)
+
+
+@pytest.mark.parametrize("provider", [Provider.RESPONSES, Provider.CODEX_RESPONSES])
+def test_responses_cache_write_lifetimes_survive_usage_serialization(provider: Provider) -> None:
+    usage = ResponseUsage.model_validate(
+        {
+            "input_tokens": 12_000,
+            "input_tokens_details": {
+                "cached_tokens": 4_000,
+                "cache_write_tokens": 7_000,
+                "cache_write_tokens_details": {
+                    "ttl_30m_tokens": 3_000,
+                    "ttl_12h_tokens": 4_000,
+                },
+            },
+            "output_tokens": 100,
+            "output_tokens_details": {"reasoning_tokens": 20},
+            "total_tokens": 12_100,
+        }
+    )
+    turn = usage_from_openai_responses(usage, provider=provider, model="gpt-6.2-astra")
+    restored = UsageReport.model_validate_json(
+        UsageReport(provider_attempts=[turn]).model_dump_json(by_alias=True)
+    ).final_attempt
+
+    assert restored.prompt.total == 12_000
+    assert restored.prompt.cache_read == 4_000
+    assert restored.prompt.cache_write == 7_000
+    assert restored.raw_usage == usage.model_dump(mode="json")
+    assert isinstance(restored.raw_usage, dict)
+    details = restored.raw_usage["input_tokens_details"]
+    assert isinstance(details, dict)
+    assert details["cache_write_tokens_details"] == {
+        "ttl_30m_tokens": 3_000,
+        "ttl_12h_tokens": 4_000,
+    }
+
+
+def test_usage_report_accepts_retired_googleoai_provider_record() -> None:
+    payload = {
+        "schema": "fast-agent.usage/v2",
+        "provider_attempts": [
+            {
+                "provider": "googleoai",
+                "usage_schema": "openai-chat",
+                "model": "gemini-2.5-flash",
+                "prompt": {"total": 120, "uncached": 100, "cache_read": 20},
+                "completion": {"total": 45},
+            }
+        ],
+    }
+
+    report = UsageReport.model_validate(payload)
+    assert report.final_attempt.provider is Provider.GOOGLE
+    assert report.final_attempt.prompt.total == 120
+    assert report.final_attempt.completion.total == 45
 
 
 def test_openai_chat_accepts_top_level_cached_tokens() -> None:
@@ -374,6 +504,7 @@ def test_versioned_usage_payload_has_no_legacy_fields() -> None:
                 "timestamp": turn.timestamp,
                 "timing": {"duration_ms": 1500.0, "ttft_ms": 400.0, "time_to_response_ms": None},
                 "raw_usage": {"prompt_tokens": 10},
+                "context_tokens": None,
                 "total": 12,
             },
         ],
@@ -446,6 +577,24 @@ def test_synthetic_usage_is_character_telemetry_not_turn_usage() -> None:
     assert usage.input_characters == 10
     with pytest.raises(ValidationError):
         TurnUsage.model_validate(usage.model_dump())
+
+
+@pytest.mark.parametrize(
+    ("tier", "traffic", "expected"),
+    [
+        ("flex", None, "flex"),
+        ("flex", "ON_DEMAND", "flex"),
+        ("unspecified", "ON_DEMAND_PRIORITY", "priority"),
+        ("unspecified", None, None),
+    ],
+)
+def test_google_reported_service_tier_precedes_traffic_type(
+    tier: str, traffic: str | None, expected: str | None
+) -> None:
+    usage = GenerateContentResponseUsageMetadata.model_validate(
+        {"serviceTier": tier, "trafficType": traffic}
+    )
+    assert usage_from_google_generate_content(usage, model="gemini-helium").service_tier == expected
 
 
 def test_google_generate_content_usage_tracks_flex_traffic_type() -> None:

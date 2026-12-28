@@ -1,6 +1,6 @@
 [project]
 name = "fast-agent-mcp"
-version = "0.10.43"
+version = "0.11.7"
 description = "Code, Build and Evaluate agents - excellent Model and Skills/MCP/ACP/A2A Support"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -12,103 +12,114 @@ classifiers = [
     "License :: OSI Approved :: Apache Software License",
     "Operating System :: OS Independent"
 ]
-requires-python = ">=3.12,<3.15"
+requires-python = ">=3.12,<3.16"
 dependencies = [
-    "fastmcp-slim[server]==4.0.11",
-    "mcp==2.3.0",
-    "mcp-types==2.3.0",
-    "pydantic-settings==2.15.0",
-    "pydantic==2.13.5",
-    "pyyaml==6.0.3",
+    "fastmcp-slim[server]==4.2.7",
+    "mcp[skills]==2.4.1",
+    "mcp-types==2.4.1",
+    "pydantic-settings==2.16.4",
+    "pydantic==2.14.4",
+    "atif[pydantic]==2.0.0",
+    "pydantic-monty==1.8.0b4",
+    "pyyaml==6.0.4",
     "rich==15.0.0",
-    "typer==0.27.2",
-    "anthropic[vertex]==1.11.0",
-    "openai[aiohttp,realtime]==3.24.0",
+    "typer==0.29.3",
+    # SDK 2.x changes sampling/auth/Vertex contracts; see docs/dependency-review-2026-11-17.md.
+    "anthropic[vertex]==1.17.0",
+    "openai[aiohttp,realtime]==3.67.0",
     "prompt-toolkit==3.0.53",
-    "aiohttp==3.14.4",
-    "opentelemetry-exporter-otlp-proto-http==1.45.0",
-    "opentelemetry-instrumentation-openai==0.62.4; python_version >= '3.10' and python_version < '4.0'",
-    "opentelemetry-instrumentation-anthropic==0.62.4; python_version >= '3.10' and python_version < '4.0'",
-    "opentelemetry-instrumentation-google-genai==1.2b0",
-    "google-genai==2.28.0",
-    "a2a-sdk==1.2.2",
-    "email-validator==2.3.0",
+    "aiohttp==3.14.5",
+    "httpx2==2.18.0",
+    "certifi>=2026.11.20",
+    "opentelemetry-exporter-otlp-proto-http==1.46.0",
+    "opentelemetry-instrumentation-openai==0.63.1; python_version >= '3.10' and python_version < '4.0'",
+    "opentelemetry-instrumentation-google-genai==1.3b0",
+    # SDK 3 is required for current Gemini models; Google OTel support is pending.
+    "google-genai==3.12.0",
+    "a2a-sdk==1.4.0",
+    "email-validator==2.4.0",
     "pyperclip==1.11.0",
     "keyring==25.7.0",
-    "pillow>=12.1.1",
-    "textual-image>=0.14.1",
+    "pillow>=13.0.0",
+    "textual==8.2.8",
+    "textual-image>=0.14.4",
     "python-frontmatter==1.3.0",
     "watchfiles==1.3.0",
-    "agent-client-protocol==0.12.1",
+    "agent-client-protocol==1.1.0",
     "jsonschema==4.26.0",
     "tiktoken==0.14.0",
-    "uvloop==0.23.0; platform_system != 'Windows'",
+    # uvloop 0.23 forwards eager_start to task factories that reject it on Python 3.13.
+    "uvloop==0.22.1; platform_system != 'Windows' and python_version == '3.13'",
+    "uvloop==0.23.0; platform_system != 'Windows' and python_version != '3.13'",
     "ruamel.yaml==0.19.1",
-    "huggingface_hub==1.33.0",
+    "huggingface_hub==2.8.0",
     "mslex==1.3.0",
-    "starlette==1.7.0",
+    "starlette==1.10.0",
     "uritemplate==4.2.0",
-    "filelock==4.0.12",
+    "filelock==4.3.3",
 ]
 
 [project.optional-dependencies]
 # For Azure OpenAI with DefaultAzureCredential support, install with: uv pip install fast-agent-mcp[azure]
 azure = [
-    "azure-identity>=1.25.3"
+    "azure-identity>=1.27.0"
 ]
 # For AWS Bedrock support, install with: uv pip install fast-agent-mcp[bedrock]
 bedrock = [
-    "boto3>=1.43.98"
+    "boto3>=1.44.4"
 ]
 # For TensorZero gateway support, install with: uv pip install fast-agent-mcp[tensorzero]
 tensorzero = [
     "tensorzero>=2026.6.0"
 ]
 textual = [
-    "textual>=6.2.1",
+    "textual==8.2.8",
 ]
 batch-parquet = [
     "duckdb>=1.4",
 ]
 gepa = [
     "gepa>=0.1.1",
-    "trackio>=0.27.0",
+    "fast-agent-mcp[trackio]",
 ]
 trackio = [
-    "trackio>=0.27.0",
+    "trackio>=0.45.1",
 ]
 privacy = [
-    "onnxruntime>=1.25",
+    "onnxruntime>=1.32.0",
     "tokenizers>=0.22",
-    "numpy>=2",
+    "numpy>=2.5.5",
 ]
 privacy-gpu = [
-    "onnxruntime-gpu>=1.25",
-    "nvidia-cudnn-cu12>=9; platform_system == 'Linux' and platform_machine == 'x86_64'",
+    # onnxruntime-gpu>=1.27 targets CUDA 13; its extras install the matching runtime and cuDNN.
+    "onnxruntime-gpu[cuda,cudnn]>=1.32.0",
     "tokenizers>=0.22",
-    "numpy>=2",
+    "numpy>=2.5.5",
 ]
 # For all provider support, install with: uv pip install fast-agent-mcp[all-providers]
 all-providers = [
-    "azure-identity>=1.25.3",
-    "boto3>=1.43.98",
+    "azure-identity>=1.27.0",
+    "boto3>=1.44.4",
     "tensorzero>=2026.6.0"
 ]
+# Compatibility alias: PTC is included in the core install as of 0.10.53.
+ptc = []
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.hooks.custom]
+path = "scripts/hatch_build.py"
 
 [tool.hatch.metadata]
 allow-direct-references = true
 
 [tool.hatch.build]
 include = [
+    "scripts/hatch_build.py",
     "src/fast_agent/**/*.py",
     "src/fast_agent/resources/**/*",
-    "resources/shared/**/*",
     "src/fast_agent/py.typed",
     "examples/**/*",
 ]
@@ -140,35 +151,39 @@ filterwarnings = [
 testpaths = ["tests"]
 
 [dependency-groups]
+optional-tests = ["duckdb-cli>=2.0.1"]
 dev = [
-    "boto3>=1.43.98",
+    "boto3>=1.44.4",
+    "cryptography>=45",
     "pre-commit>=4.0.1",
     "pydantic>=2.10.4",
     "ruamel.yaml>=0.18.0",
     "pyyaml>=6.0.2",
-    "ruff==0.16.10",
-    "ty==0.0.84",
+    "ruff==0.17.6",
+    "ty==1.1.0",
+    "vulture==2.16",
     "pytest>=7.4.0",
     "pytest-asyncio>=0.21.1",
     "pytest-cov>=6.1.1",
     "ipdb>=0.13.13",
-    "zensical==0.0.68",
+    "zensical==0.1.5",
     "pytest-xdist>=3.8",
 ]
 
 [project.scripts]
-fast-agent = "fast_agent.cli.__main__:main"
+fast-agent = "fast_agent.cli.__main__:standalone_main"
 apply_patch = "fast_agent.patch.cli:main"
-fast-agent-mcp = "fast_agent.cli.__main__:main"
+fast-agent-mcp = "fast_agent.cli.__main__:standalone_main"
 fast-agent-acp = "fast_agent.cli.commands.acp:main"
 
+[project.entry-points."atif.adapters"]
+fast-agent = "fast_agent.atif_store:FastAgentStore"
 
 [tool.ruff]
 line-length = 100
 target-version = "py312"
 extend-exclude = [
     "docs/docs/assets/gepa-monty-runs/**/candidate-*/*.monty.py",
-    "skills-repo/**",
 ]
 
 [tool.ruff.lint]
@@ -176,7 +191,7 @@ select = [
     "E",   # pycodestyle errors
     "F",   # pyflakes
     "I",   # isort
-    "TCH"  # type checking
+    "TC"   # type checking
 ]
 extend-select = [
     "RUF100",  # stale noqa directives
@@ -189,12 +204,17 @@ extend-select = [
     "SIM115",  # file context management
     "ASYNC230", # blocking file access in async functions
     "PLW1510", # explicit subprocess error policy
+    "UP006",   # builtin generics (list[str], dict[str, int])
+    "UP007",   # PEP 604 union syntax (X | None)
+    "UP035",   # collections.abc imports instead of deprecated typing aliases
 ]
 ignore=["E501"]
 
 # More lenient settings for existing code
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["ANN"]  # Don't require type annotations in tests
+# Intentionally exercises legacy typing.List / typing.Dict stub generation
+"tests/unit/fast_agent/ptc/test_ptc_function_values.py" = ["UP006", "UP035"]
 
 [tool.uv.workspace]
 members = [

@@ -95,7 +95,9 @@ class _Agent:
             use_history=self.config.use_history,
             system_prompt=instruction,
         )
+        self.usage_accumulator = _UsageAccumulator()
         self.llm = SimpleNamespace(
+            usage_accumulator=self.usage_accumulator,
             default_request_params=self.config.default_request_params.model_copy(deep=True),
             model_name=self.config.model,
             provider=_ProviderStub(),
@@ -107,7 +109,6 @@ class _Agent:
             x_search_supported=False,
             x_search_enabled=False,
         )
-        self.usage_accumulator = _UsageAccumulator()
         self.message_history = list(history or [])
         self.model_updates: list[str | None] = []
         self.attached_servers = list(attached_servers or [])
@@ -223,7 +224,7 @@ async def test_session_shell_restoration_respects_runtime_and_workspace(
         cast("AgentProtocol", HistoryAgent(agent=source, message_history=[_message("user", "hi")]))
     )
     assert session.load_snapshot().continuation.agents["worker"].shell_enabled is saved_shell
-    manager.release_session(session.info.name)
+    manager.release_session(session.session_id)
 
     current_workspace = tmp_path / "elsewhere" if other_workspace else tmp_path
     current_workspace.mkdir(exist_ok=True)
@@ -232,7 +233,7 @@ async def test_session_shell_restoration_respects_runtime_and_workspace(
         home_override=tmp_path / ".fast-agent",
         respect_env_override=False,
     )
-    resumed_session = resumed_manager.load_session(session.info.name)
+    resumed_session = resumed_manager.load_session(session.session_id)
     assert resumed_session is not None
     runtime = McpAgent(
         AgentConfig("worker"), context=Context(no_shell=no_shell, shell_runtime=explicit_shell)
@@ -252,6 +253,59 @@ async def test_session_shell_restoration_respects_runtime_and_workspace(
 
 
 @pytest.mark.asyncio
+async def test_older_ptc_session_warns_about_missing_bindings(tmp_path: Path) -> None:
+    from fast_agent.config import Settings
+
+    manager = SessionManager(cwd=tmp_path, home_override=tmp_path / ".fast-agent")
+    session = manager.create_session()
+    snapshot = session.load_snapshot()
+    snapshot.continuation.agents["worker"] = SessionAgentSnapshot(
+        ptc_enabled=True, model_spec="passthrough"
+    )
+    _write_snapshot(session, snapshot)
+    agent = McpAgent(AgentConfig("worker", skills=[]), context=Context(config=Settings()))
+    try:
+        result = await SessionHydrator().hydrate_session(
+            session=session, agents={"worker": agent}, fallback_agent_name="worker"
+        )
+        assert any(warning.code == "ptc-bindings-missing" for warning in result.warnings)
+    finally:
+        await agent.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_resume_legacy_snapshot_after_ptc_fallback(tmp_path: Path) -> None:
+    from unittest.mock import Mock
+
+    from acp import AgentSideConnection
+
+    from fast_agent.acp.terminal_runtime import ACPTerminalRuntime
+    from fast_agent.config import Settings
+    from fast_agent.ptc import PTC_TOOL_NAME
+
+    manager = SessionManager(cwd=tmp_path, home_override=tmp_path / ".fast-agent")
+    session = manager.create_session()
+    snapshot = session.load_snapshot()
+    snapshot.continuation.agents["worker"] = SessionAgentSnapshot(model_spec="passthrough?ptc=off")
+    _write_snapshot(session, snapshot)
+    agent = McpAgent(AgentConfig("worker", skills=[]), context=Context(config=Settings()))
+    try:
+        agent.restore_ptc(True)
+        await agent.attach_llm(ModelFactory.create_factory("passthrough?ptc=on"))
+        agent.set_external_runtime(ACPTerminalRuntime(Mock(spec=AgentSideConnection), "s", "t"))
+
+        result = await SessionHydrator().hydrate_session(
+            session=session, agents={"worker": agent}, fallback_agent_name="worker"
+        )
+        assert not result.warnings
+        assert agent.config.model == "passthrough?ptc=off"
+        agent.set_external_runtime(None)
+        assert PTC_TOOL_NAME not in {tool.name for tool in (await agent.list_tools()).tools}
+    finally:
+        await agent.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_hydrator_rejects_non_resumable_execution_session(tmp_path: Path) -> None:
     manager = SessionManager(
         cwd=tmp_path,
@@ -262,7 +316,7 @@ async def test_hydrator_rejects_non_resumable_execution_session(tmp_path: Path) 
     child = manager.create_child_session(
         parent,
         SessionChildLinkSnapshot(
-            parent_session_id=parent.info.name,
+            parent_session_id=parent.session_id,
             parent_agent_name="parent",
         ),
     )
@@ -335,7 +389,7 @@ async def test_hydrate_session_restores_transcript_prompt_and_active_agent(
         },
     )
 
-    persisted_session = manager.load_session(session.info.name)
+    persisted_session = manager.load_session(session.session_id)
     assert persisted_session is not None
 
     runtime_foo = _Agent(name="foo", instruction="Changed foo prompt")
@@ -372,9 +426,9 @@ async def test_hydrate_session_warns_for_missing_agent_and_history_file(tmp_path
     )
     session = manager.create_session()
     snapshot = SessionSnapshot(
-        session_id=session.info.name,
-        created_at=session.info.created_at,
-        last_activity=session.info.last_activity,
+        session_id=session.session_id,
+        created_at=session.snapshot.created_at,
+        last_activity=session.snapshot.last_activity,
         continuation=SessionContinuationSnapshot(
             active_agent="bar",
             agents={
@@ -385,7 +439,7 @@ async def test_hydrate_session_warns_for_missing_agent_and_history_file(tmp_path
     )
     _write_snapshot(session, snapshot)
 
-    persisted_session = manager.load_session(session.info.name)
+    persisted_session = manager.load_session(session.session_id)
     assert persisted_session is not None
 
     runtime_foo = _Agent(name="foo", instruction="runtime foo")
@@ -419,9 +473,9 @@ async def test_hydrate_session_warns_when_git_commit_or_branch_changed(
     )
     session = manager.create_session()
     snapshot = SessionSnapshot(
-        session_id=session.info.name,
-        created_at=session.info.created_at,
-        last_activity=session.info.last_activity,
+        session_id=session.session_id,
+        created_at=session.snapshot.created_at,
+        last_activity=session.snapshot.last_activity,
         continuation=SessionContinuationSnapshot(
             active_agent="foo",
             git=SessionGitStateSnapshot(
@@ -467,9 +521,9 @@ async def test_hydrate_session_warns_when_git_dirty_state_changed(
     )
     session = manager.create_session()
     snapshot = SessionSnapshot(
-        session_id=session.info.name,
-        created_at=session.info.created_at,
-        last_activity=session.info.last_activity,
+        session_id=session.session_id,
+        created_at=session.snapshot.created_at,
+        last_activity=session.snapshot.last_activity,
         continuation=SessionContinuationSnapshot(
             active_agent="foo",
             git=SessionGitStateSnapshot(
@@ -508,16 +562,16 @@ async def test_hydrate_session_does_not_report_prompt_when_restore_fails(tmp_pat
     )
     session = manager.create_session()
     snapshot = SessionSnapshot(
-        session_id=session.info.name,
-        created_at=session.info.created_at,
-        last_activity=session.info.last_activity,
+        session_id=session.session_id,
+        created_at=session.snapshot.created_at,
+        last_activity=session.snapshot.last_activity,
         continuation=SessionContinuationSnapshot(
             agents={"foo": SessionAgentSnapshot(resolved_prompt="Stored foo prompt")},
         ),
     )
     _write_snapshot(session, snapshot)
 
-    persisted_session = manager.load_session(session.info.name)
+    persisted_session = manager.load_session(session.session_id)
     assert persisted_session is not None
 
     runtime_foo = _FailingPromptAgent(name="foo", instruction="Runtime foo prompt")
@@ -550,14 +604,14 @@ async def test_hydrate_session_falls_back_to_latest_history_for_thin_snapshot(
     await session.save_history(cast("AgentProtocol", saved))
 
     thin_snapshot = SessionSnapshot(
-        session_id=session.info.name,
-        created_at=session.info.created_at,
-        last_activity=session.info.last_activity,
+        session_id=session.session_id,
+        created_at=session.snapshot.created_at,
+        last_activity=session.snapshot.last_activity,
         continuation=SessionContinuationSnapshot(),
     )
     _write_snapshot(session, thin_snapshot)
 
-    persisted_session = manager.load_session(session.info.name)
+    persisted_session = manager.load_session(session.session_id)
     assert persisted_session is not None
 
     runtime_foo = _Agent(name="foo", instruction="Changed foo prompt")
@@ -593,9 +647,9 @@ async def test_hydrate_session_restores_runtime_state_and_replaces_usage(
     assert history_path is not None
 
     snapshot = SessionSnapshot(
-        session_id=session.info.name,
-        created_at=session.info.created_at,
-        last_activity=session.info.last_activity,
+        session_id=session.session_id,
+        created_at=session.snapshot.created_at,
+        last_activity=session.snapshot.last_activity,
         continuation=SessionContinuationSnapshot(
             active_agent="foo",
             agents={
@@ -618,7 +672,7 @@ async def test_hydrate_session_restores_runtime_state_and_replaces_usage(
     )
     _write_snapshot(session, snapshot)
 
-    persisted_session = manager.load_session(session.info.name)
+    persisted_session = manager.load_session(session.session_id)
     assert persisted_session is not None
 
     runtime_foo = _Agent(
@@ -680,6 +734,60 @@ async def test_hydrate_session_restores_runtime_state_and_replaces_usage(
 
 
 @pytest.mark.asyncio
+async def test_hydrate_session_rebinds_codex_without_current_copilot_limit(tmp_path: Path) -> None:
+    manager = SessionManager(
+        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
+    )
+    session = manager.create_session()
+    source = "copilot.gemini-4-carbon"
+    target = "codexresponses.gpt-6.2-astra"
+    snapshot = SessionSnapshot(
+        session_id=session.session_id,
+        created_at=session.snapshot.created_at,
+        last_activity=session.snapshot.last_activity,
+        continuation=SessionContinuationSnapshot(
+            active_agent="foo",
+            agents={
+                "foo": SessionAgentSnapshot(
+                    model_spec=target,
+                    request_settings=SessionRequestSettingsSnapshot(max_iterations=7),
+                )
+            },
+        ),
+    )
+    _write_snapshot(session, snapshot)
+    persisted_session = manager.load_session(session.session_id)
+    assert persisted_session is not None
+
+    agent = LlmAgent(
+        AgentConfig("foo", model=source, default_request_params=RequestParams(max_tokens=64_000))
+    )
+    await agent.attach_llm(
+        ModelFactory.create_factory(source), request_params=RequestParams(max_iterations=99)
+    )
+    try:
+        result = await SessionHydrator().hydrate_session(
+            session=persisted_session, agents={"foo": agent}, fallback_agent_name="foo"
+        )
+        assert not any(warning.code == "model-restore-failed" for warning in result.warnings)
+        assert agent.provider is Provider.CODEX_RESPONSES
+        assert agent.llm is not None
+        assert agent.llm.default_request_params.max_tokens is None
+        assert agent.llm.default_request_params.max_iterations == 7
+        await agent.set_model("passthrough")
+        child = await agent.spawn_isolated_instance(model="playback", for_subagent=True)
+        try:
+            assert agent.llm is not None
+            assert agent.llm.get_request_params().max_iterations == 7
+            assert child.llm is not None
+            assert child.llm.get_request_params().max_iterations == 7
+        finally:
+            await child.shutdown()
+    finally:
+        await agent.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_hydrate_session_discards_persisted_codex_max_tokens(tmp_path: Path) -> None:
     manager = SessionManager(
         cwd=tmp_path,
@@ -688,9 +796,9 @@ async def test_hydrate_session_discards_persisted_codex_max_tokens(tmp_path: Pat
     )
     session = manager.create_session()
     snapshot = SessionSnapshot(
-        session_id=session.info.name,
-        created_at=session.info.created_at,
-        last_activity=session.info.last_activity,
+        session_id=session.session_id,
+        created_at=session.snapshot.created_at,
+        last_activity=session.snapshot.last_activity,
         continuation=SessionContinuationSnapshot(
             active_agent="foo",
             agents={
@@ -707,7 +815,7 @@ async def test_hydrate_session_discards_persisted_codex_max_tokens(tmp_path: Pat
 
     runtime_foo = _Agent(name="foo", instruction="Runtime prompt")
     runtime_foo.llm.provider = Provider.CODEX_RESPONSES
-    persisted_session = manager.load_session(session.info.name)
+    persisted_session = manager.load_session(session.session_id)
     assert persisted_session is not None
 
     result = await SessionHydrator().hydrate_session(
@@ -752,9 +860,9 @@ async def test_hydrate_session_restores_capability_mode_or_warns_for_config_conf
     )
     session = manager.create_session()
     snapshot = SessionSnapshot(
-        session_id=session.info.name,
-        created_at=session.info.created_at,
-        last_activity=session.info.last_activity,
+        session_id=session.session_id,
+        created_at=session.snapshot.created_at,
+        last_activity=session.snapshot.last_activity,
         continuation=SessionContinuationSnapshot(
             active_agent="foo",
             agents={
@@ -765,7 +873,7 @@ async def test_hydrate_session_restores_capability_mode_or_warns_for_config_conf
         ),
     )
     _write_snapshot(session, snapshot)
-    persisted_session = manager.load_session(session.info.name)
+    persisted_session = manager.load_session(session.session_id)
     assert persisted_session is not None
 
     agent = ToolAgent(runtime_config)
@@ -802,7 +910,7 @@ async def test_hydrate_session_restores_supported_web_tool_states_via_model_spec
     await target.attach_llm(
         ModelFactory.create_factory("anthropic.claude-opus-4-6?web_search=off&web_fetch=on")
     )
-    persisted_session = manager.load_session(session.info.name)
+    persisted_session = manager.load_session(session.session_id)
     assert persisted_session is not None
 
     result = await SessionHydrator().hydrate_session(
@@ -837,9 +945,9 @@ async def test_hydrate_session_refresh_policy_skips_prompt_and_runtime_state(
     assert history_path is not None
 
     snapshot = SessionSnapshot(
-        session_id=session.info.name,
-        created_at=session.info.created_at,
-        last_activity=session.info.last_activity,
+        session_id=session.session_id,
+        created_at=session.snapshot.created_at,
+        last_activity=session.snapshot.last_activity,
         continuation=SessionContinuationSnapshot(
             active_agent="foo",
             agents={
@@ -860,7 +968,7 @@ async def test_hydrate_session_refresh_policy_skips_prompt_and_runtime_state(
     )
     _write_snapshot(session, snapshot)
 
-    persisted_session = manager.load_session(session.info.name)
+    persisted_session = manager.load_session(session.session_id)
     assert persisted_session is not None
 
     runtime_foo = _Agent(
@@ -911,9 +1019,9 @@ async def test_hydrate_session_restores_persisted_agent_tools(
     assert history_path is not None
 
     snapshot = SessionSnapshot(
-        session_id=session.info.name,
-        created_at=session.info.created_at,
-        last_activity=session.info.last_activity,
+        session_id=session.session_id,
+        created_at=session.snapshot.created_at,
+        last_activity=session.snapshot.last_activity,
         continuation=SessionContinuationSnapshot(
             active_agent="parent",
             agents={
@@ -928,7 +1036,7 @@ async def test_hydrate_session_restores_persisted_agent_tools(
     )
     _write_snapshot(session, snapshot)
 
-    persisted_session = manager.load_session(session.info.name)
+    persisted_session = manager.load_session(session.session_id)
     assert persisted_session is not None
 
     runtime_parent = _Agent(name="parent", instruction="Runtime parent prompt")
@@ -945,3 +1053,44 @@ async def test_hydrate_session_restores_persisted_agent_tools(
 
     assert result.warnings == []
     assert runtime_parent.agent_backed_tools == {"agent__child": runtime_child}
+
+
+@pytest.mark.asyncio
+async def test_hydrate_session_restores_receipt_watermark(tmp_path: Path) -> None:
+    from fast_agent.session import SessionAnalysisSnapshot
+    from fast_agent.session.snapshot import session_receipt_watermark
+
+    manager = SessionManager(
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
+    )
+    session = manager.create_session()
+    saved = _Agent(
+        name="foo",
+        instruction="Stored foo prompt",
+        history=[_message("user", "hello"), _message("assistant", "done")],
+    )
+    await session.save_history(cast("AgentProtocol", saved))
+    snapshot = session.load_snapshot_unlocked()
+    snapshot.analysis = SessionAnalysisSnapshot(receipt_watermark={"child-a": 3, "child-b": 0})
+    _write_snapshot(session, snapshot)
+    persisted_session = manager.load_session(session.session_id)
+    assert persisted_session is not None
+    assert session_receipt_watermark(persisted_session) is None
+
+    runtime = _Agent(name="foo", instruction="Runtime foo prompt")
+    await SessionHydrator().hydrate_session(
+        session=persisted_session,
+        agents={"foo": cast("AgentProtocol", runtime)},
+        fallback_agent_name="foo",
+    )
+
+    assert session_receipt_watermark(persisted_session) == {"child-a": 3, "child-b": 0}
+
+    # The restored watermark survives the next save.
+    await persisted_session.save_history(cast("AgentProtocol", runtime))
+    assert persisted_session.load_snapshot_unlocked().analysis.receipt_watermark == {
+        "child-a": 3,
+        "child-b": 0,
+    }

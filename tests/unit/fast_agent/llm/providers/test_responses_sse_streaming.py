@@ -5,6 +5,7 @@ import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 from openai.types.responses import (
@@ -17,13 +18,18 @@ from openai.types.responses import (
     ResponseTextDeltaEvent,
 )
 
+from fast_agent import trace
 from fast_agent.llm.provider.openai.codex_responses import CodexResponsesLLM
+from fast_agent.llm.provider.openai.openresponses import OpenResponsesLLM
 from fast_agent.llm.provider.openai.responses import ResponsesLLM
+from fast_agent.llm.provider.streaming_timeouts import StreamIdleTimeoutError
 from fast_agent.llm.request_params import RequestParams
+from fast_agent.mcp.prompt import Prompt
 from fast_agent.types import LlmStopReason
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncGenerator
+    from pathlib import Path
 
     from mcp import Tool
     from openai import AsyncOpenAI
@@ -164,7 +170,7 @@ class _SimulatedSseMixin:
         client: Any,
         arguments: dict[str, Any],
         timeout_seconds: float | None = None,
-    ) -> AsyncIterator[_DelayedResponsesSseStream]:
+    ) -> AsyncGenerator[_DelayedResponsesSseStream]:
         del client, arguments, timeout_seconds
         self.sse_calls += 1
         yield self.sse_stream
@@ -174,6 +180,40 @@ class _ResponsesSseHarness(_SimulatedSseMixin, ResponsesLLM):
     def __init__(self, *, safety_buffering: bool = False) -> None:
         ResponsesLLM.__init__(self, model="gpt-test", transport="sse")
         self.sse_stream = _DelayedResponsesSseStream(safety_buffering=safety_buffering)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after_output, explicit", [(False, None), (True, None), (False, 45)])
+async def test_local_responses_startup_includes_prefill_after_lifecycle_events(
+    after_output: bool, explicit: int | None
+) -> None:
+    class PrefillStream(_DelayedResponsesSseStream):
+        async def __anext__(self) -> Any:
+            if self._index < 2:
+                event = ("response.created", "response.in_progress")[self._index]
+                self._index += 1
+                return SimpleNamespace(type=event, response=self.final_response)
+            if after_output and self._index == 2:
+                self._index += 1
+                return SimpleNamespace(type="response.output_text.delta", delta="hello")
+            # Surface the active deadline without waiting minutes for it to expire.
+            raise TimeoutError
+
+    class LocalSse(_SimulatedSseMixin, OpenResponsesLLM):
+        pass
+
+    llm = LocalSse(model="local")
+    llm.sse_stream = PrefillStream()
+    params = llm.get_request_params(RequestParams(streaming_timeout=explicit) if explicit else None)
+    with pytest.raises(StreamIdleTimeoutError) as exc:
+        await llm._responses_completion_sse(
+            input_items=[], request_params=params, tools=None, model_name="local"
+        )
+    assert exc.value.events_received == (3 if after_output else 2)
+    if after_output or explicit:
+        assert exc.value.timeout_seconds == (explicit or 300)
+    else:
+        assert 590 < exc.value.timeout_seconds <= 600
 
 
 class _CodexResponsesSseHarness(_SimulatedSseMixin, CodexResponsesLLM):
@@ -297,7 +337,7 @@ async def test_explicit_end_turn_false_continues_without_synthetic_input(
     requests: list[list[dict[str, Any]]] = []
 
     @asynccontextmanager
-    async def stream_response(**kwargs: Any) -> AsyncIterator[_DelayedResponsesSseStream]:
+    async def stream_response(**kwargs: Any) -> AsyncGenerator[_DelayedResponsesSseStream]:
         requests.append(kwargs["arguments"]["input"])
         stream = _DelayedResponsesSseStream()
         stream.completed_message.content = [
@@ -465,3 +505,55 @@ async def test_empty_content_with_explicit_continuation_is_not_retried_as_empty_
     assert result.stop_reason == LlmStopReason.CONTINUE
     assert not result.content
     assert harness.sse_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_file_image_upload_count_matches_responses_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openai import AsyncOpenAI
+
+    path = tmp_path / "private.png"
+    path.write_bytes(b"image payload")
+    llm = ResponsesLLM(model="gpt-test", transport="sse")
+    client = AsyncOpenAI(api_key="offline")
+    upload = AsyncMock(return_value=SimpleNamespace(id="file-private"))
+    monkeypatch.setattr(client.files, "create", upload)
+    monkeypatch.setattr(llm, "_responses_client", lambda: client)
+
+    @asynccontextmanager
+    async def stream(**kwargs: Any) -> AsyncGenerator[_DelayedResponsesSseStream]:
+        [item] = kwargs["arguments"]["input"]
+        assert item["content"][0]["file_id"] == "file-private"
+        simulated = _DelayedResponsesSseStream()
+        simulated.release_terminal.set()
+        yield simulated
+
+    monkeypatch.setattr(llm, "_response_sse_stream", stream)
+    output = tmp_path / "files.atif.jsonl"
+    async with trace.capture_run(output):
+        with llm.usage_accumulator.capture_request("gpt-test") as usage:
+            usage.begin_attempt()
+            await llm._responses_completion_sse(
+                input_items=[
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {"type": "input_image", "image_url": path.as_uri()},
+                            {"type": "input_image", "file_id": "existing-file"},
+                        ],
+                    }
+                ],
+                request_params=RequestParams(model="gpt-test"),
+                tools=None,
+                model_name="gpt-test",
+            )
+            llm._record_inference(usage, Prompt.assistant("hello world"))
+
+    upload.assert_awaited_once()
+    data = output.read_text()
+    assert "private.png" not in data and "file-private" not in data
+    [step] = [row["step"] for row in map(json.loads, data.splitlines()) if row["type"] == "step"]
+    summary = step["extensions"]["ai.fast-agent"]["input_images"]
+    assert summary["after"] == 2 and summary["uploaded"] == 1

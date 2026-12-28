@@ -71,7 +71,7 @@ def fork_session(
         if forked is None:
             typer.echo(f"Session not found: {session_id}", err=True)
             raise typer.Exit(1)
-        typer.echo(f"Forked session {session_id} as {forked.info.name}.")
+        typer.echo(f"Forked session {session_id} as {forked.session_id}.")
     except SessionCheckpointBusyError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc

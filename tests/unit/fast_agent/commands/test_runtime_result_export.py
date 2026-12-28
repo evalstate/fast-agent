@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -36,15 +36,18 @@ from fast_agent.cli.runtime.harness_startup import (
     should_use_harness_startup,
 )
 from fast_agent.cli.runtime.run_request import AgentRunRequest
-from fast_agent.cli.runtime.runner import _should_convert_keyboard_interrupt_to_task_cancel
+from fast_agent.cli.runtime.runner import (
+    _should_convert_keyboard_interrupt_to_task_cancel,
+)
 from fast_agent.cli.runtime.session_resume import resume_session_id
 from fast_agent.config import Settings, ShellSettings
 from fast_agent.core.exceptions import AgentConfigError, EnvironmentStartupError, PromptExitError
 from fast_agent.core.harness_app import DefaultHarnessApp
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.mcp.prompt_serialization import load_messages
-from fast_agent.session import ResumeSessionAgentsResult, SessionBusyError
+from fast_agent.session import ResumeSessionAgentsResult, SessionBusyError, SessionManager
 from fast_agent.session.hydrator import SessionHydrationWarning
+from fast_agent.session.snapshot import SessionSnapshot
 from fast_agent.tools.environment_registry import UnknownEnvironmentError
 from fast_agent.types.llm_stop_reason import LlmStopReason
 
@@ -114,10 +117,18 @@ class _FailingMessageAgent(_DummyAgent):
 
 
 class _DummyAgentApp:
-    def __init__(self, agent_names: list[str], *, default_agent: str | None = None) -> None:
+    def __init__(
+        self,
+        agent_names: list[str],
+        *,
+        default_agent: str | None = None,
+        interactive_outcomes: list[BaseException | None] | None = None,
+    ) -> None:
         self._agents = {name: _DummyAgent(name) for name in agent_names}
         self._default_agent = default_agent or agent_names[0]
         self._session_restore_result = None
+        self._interactive_outcomes = list(interactive_outcomes or [])
+        self.interactive_calls = 0
 
     def _agent(self, agent_name: str | None):
         if agent_name is None:
@@ -146,6 +157,11 @@ class _DummyAgentApp:
         harness_session: object | None = None,
     ) -> None:
         del agent_name, session_manager, harness_session
+        self.interactive_calls += 1
+        if self._interactive_outcomes:
+            outcome = self._interactive_outcomes.pop(0)
+            if outcome is not None:
+                raise outcome
 
     async def send(self, message: str, agent_name: str | None = None) -> str:
         del agent_name
@@ -153,23 +169,46 @@ class _DummyAgentApp:
 
 
 class _AsyncContext:
-    def __init__(self, value: object) -> None:
+    def __init__(self, value: object, *, error: Exception | None = None) -> None:
         self.value = value
+        self.error = error
 
     async def __aenter__(self) -> object:
+        if self.error is not None:
+            raise self.error
         return self.value
 
     async def __aexit__(self, *args: object) -> None:
         del args
 
 
-class _FailingAsyncContext(_AsyncContext):
-    def __init__(self, exc: Exception) -> None:
-        super().__init__(object())
-        self.exc = exc
+class _RecordingFlow:
+    def __init__(self, on_call: Any = None) -> None:
+        self.calls: list[tuple[object, object | None, object | None]] = []
+        self._on_call = on_call
 
-    async def __aenter__(self) -> object:
-        raise self.exc
+    async def __call__(
+        self,
+        agent_app: object,
+        request: AgentRunRequest,
+        *,
+        session_manager: object | None = None,
+        harness_session: object | None = None,
+    ) -> None:
+        del request
+        self.calls.append((agent_app, session_manager, harness_session))
+        if self._on_call is not None:
+            self._on_call()
+
+
+async def _noop_flow(
+    agent_app: object,
+    request: AgentRunRequest,
+    *,
+    session_manager: object | None = None,
+    harness_session: object | None = None,
+) -> None:
+    del agent_app, request, session_manager, harness_session
 
 
 class _DummyHarness:
@@ -211,7 +250,7 @@ class _DummyHarness:
 
 
 class _DummyFastRuntime:
-    def __init__(self) -> None:
+    def __init__(self, *, harness_error: Exception | None = None) -> None:
         self.direct_app = _DummyAgentApp(["agent"])
         self.harness_app = _DummyAgentApp(["agent"])
         self.session_manager = object()
@@ -221,6 +260,8 @@ class _DummyFastRuntime:
         self.harness_calls = 0
         self.run_environments: list[str | None] = []
         self.harness_environments: list[str | None] = []
+        self.harness_error = harness_error
+        self.handled_errors: list[Exception] = []
 
     def run(self, *, environment: str | None = None) -> _AsyncContext:
         self.run_calls += 1
@@ -230,23 +271,19 @@ class _DummyFastRuntime:
     def harness(self, *, environment: str | None = None) -> _AsyncContext:
         self.harness_calls += 1
         self.harness_environments.append(environment)
-        return _AsyncContext(self.harness_session)
-
-
-class _FailingHarnessRuntime(_DummyFastRuntime):
-    def __init__(self, exc: Exception) -> None:
-        super().__init__()
-        self.exc = exc
-        self.handled_errors: list[Exception] = []
-
-    def harness(self, *, environment: str | None = None) -> _FailingAsyncContext:
-        self.harness_calls += 1
-        self.harness_environments.append(environment)
-        return _FailingAsyncContext(self.exc)
+        return _AsyncContext(self.harness_session, error=self.harness_error)
 
     def _handle_error(self, exc: Exception, error_type: str | None = None) -> None:
         del error_type
         self.handled_errors.append(exc)
+
+
+def _fake_session(session_id: str) -> SimpleNamespace:
+    ts = datetime(2026, 2, 26, 12, 0, 0, tzinfo=timezone.utc)
+    return SimpleNamespace(
+        session_id=session_id,
+        snapshot=SessionSnapshot(session_id=session_id, created_at=ts, last_activity=ts),
+    )
 
 
 def _make_request(
@@ -380,76 +417,71 @@ def test_apply_fast_args_rejects_no_home_resume_before_enabling_restore() -> Non
     assert "resume_requested" not in vars(fast.args)
 
 
-@pytest.mark.asyncio
-async def test_run_cli_flow_uses_harness_for_local_repl() -> None:
-    request = _make_request(result_file=None, message=None)
-    fast = _DummyFastRuntime()
-    calls: list[tuple[object, object | None, object | None]] = []
+def _seed_resume_session(home: Path, session_id: str) -> None:
+    manager = SessionManager(home_override=home)
+    session = manager.create_session_with_id(session_id)
 
-    async def flow(
-        agent_app: object,
-        request: AgentRunRequest,
-        *,
-        session_manager: object | None = None,
-        harness_session: object | None = None,
-    ) -> None:
-        del request
-        calls.append((agent_app, session_manager, harness_session))
+    def set_acp_id(snapshot: SessionSnapshot) -> None:
+        snapshot.continuation.lineage.acp_session_id = "acp:abc"
+
+    session.patch_snapshot(set_acp_id)
+    (session.directory / "history_agent.json").write_text("[]", encoding="utf-8")
+    manager.close()
+
+
+@pytest.fixture
+def resume_home(tmp_path: Path) -> Path:
+    _seed_resume_session(tmp_path, "2607032031-AiS7lt")
+    return tmp_path
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("overrides", "execution_mode"),
+    [
+        pytest.param({}, None, id="local-repl"),
+        pytest.param({"resume": "2607032031-AiS7lt"}, None, id="resumed-local-repl"),
+        pytest.param({"message": "hello"}, "one_shot_message", id="one-shot-message"),
+        pytest.param(
+            {"prompt_file": "prompt.json"}, "one_shot_prompt_file", id="one-shot-prompt-file"
+        ),
+    ],
+)
+async def test_run_cli_flow_uses_harness_for_supported_modes(
+    overrides: dict[str, object],
+    execution_mode: str | None,
+    resume_home: Path,
+) -> None:
+    request = _make_request(result_file=None, message=None)
+    request.home = resume_home
+    for field, value in overrides.items():
+        setattr(request, field, value)
+    if execution_mode is not None:
+        request.execution_mode = cast("Any", execution_mode)
+    fast = _DummyFastRuntime()
+    flow = _RecordingFlow()
 
     assert should_use_harness_startup(request)
-
     await run_cli_flow(cast("Any", fast), request, flow=flow)
 
     assert fast.harness_calls == 1
     assert fast.harness_environments == [None]
     assert fast.run_calls == 0
-    assert calls == [(fast.harness_app, fast.session_manager, fast.harness_session)]
+    assert flow.calls == [(fast.harness_app, fast.session_manager, fast.harness_session)]
 
 
 @pytest.mark.asyncio
-async def test_run_cli_flow_uses_harness_for_resumed_local_repl() -> None:
+async def test_run_cli_flow_harness_resume_disables_core_double_restore(resume_home: Path) -> None:
     request = _make_request(result_file=None, message=None)
-    request.resume = "2607032031-AiS7lt"
-    fast = _DummyFastRuntime()
-    calls: list[tuple[object, object | None, object | None]] = []
-
-    async def flow(
-        agent_app: object,
-        request: AgentRunRequest,
-        *,
-        session_manager: object | None = None,
-        harness_session: object | None = None,
-    ) -> None:
-        del request
-        calls.append((agent_app, session_manager, harness_session))
-
-    assert should_use_harness_startup(request)
-
-    await run_cli_flow(cast("Any", fast), request, flow=flow)
-
-    assert fast.harness_calls == 1
-    assert fast.run_calls == 0
-    assert calls == [(fast.harness_app, fast.session_manager, fast.harness_session)]
-
-
-@pytest.mark.asyncio
-async def test_run_cli_flow_harness_resume_disables_core_double_restore() -> None:
-    request = _make_request(result_file=None, message=None)
+    request.home = resume_home
     request.resume = "2607032031-AiS7lt"
     fast = _DummyFastRuntime()
     fast.args.resume_requested = True
 
-    async def flow(
-        agent_app: object,
-        request: AgentRunRequest,
-        *,
-        session_manager: object | None = None,
-        harness_session: object | None = None,
-    ) -> None:
-        del agent_app, request, session_manager, harness_session
+    def _assert_restore_disabled() -> None:
         assert fast.args.resume_requested is False
 
-    await run_cli_flow(cast("Any", fast), request, flow=flow)
+    await run_cli_flow(cast("Any", fast), request, flow=_RecordingFlow(_assert_restore_disabled))
 
     assert fast.args.resume_requested is True
 
@@ -457,8 +489,10 @@ async def test_run_cli_flow_harness_resume_disables_core_double_restore() -> Non
 @pytest.mark.asyncio
 async def test_run_cli_flow_harness_resume_queues_assistant_preview(
     monkeypatch: pytest.MonkeyPatch,
+    resume_home: Path,
 ) -> None:
     request = _make_request(result_file=None, message=None)
+    request.home = resume_home
     request.resume = "2607032031-AiS7lt"
     fast = _DummyFastRuntime()
     agent = fast.harness_app._agent("agent")
@@ -468,13 +502,7 @@ async def test_run_cli_flow_harness_resume_queues_assistant_preview(
             content=[TextContent(type="text", text="welcome back")],
         )
     ]
-    session = SimpleNamespace(
-        info=SimpleNamespace(
-            name="2607032031-AiS7lt",
-            last_activity=datetime(2026, 2, 26, 12, 0, 0),
-            metadata={},
-        )
-    )
+    session = _fake_session("2607032031-AiS7lt")
     fast.harness_app._session_restore_result = ResumeSessionAgentsResult(
         session=cast("Any", session),
         loaded={"agent": Path("history_agent.json")},
@@ -489,16 +517,7 @@ async def test_run_cli_flow_harness_resume_queues_assistant_preview(
         lambda text, **kwargs: markdown_notices.append((text, kwargs)),
     )
 
-    async def flow(
-        agent_app: object,
-        request: AgentRunRequest,
-        *,
-        session_manager: object | None = None,
-        harness_session: object | None = None,
-    ) -> None:
-        del agent_app, request, session_manager, harness_session
-
-    await run_cli_flow(cast("Any", fast), request, flow=flow)
+    await run_cli_flow(cast("Any", fast), request, flow=_noop_flow)
 
     assert markdown_notices == [
         (
@@ -513,27 +532,35 @@ async def test_run_cli_flow_harness_resume_queues_assistant_preview(
 
 
 @pytest.mark.asyncio
-async def test_run_cli_flow_prepare_runs_after_harness_startup() -> None:
+@pytest.mark.parametrize(
+    ("no_home", "expected_calls", "expected_run_calls"),
+    [
+        pytest.param(False, ["prepare:1:0", "flow"], 0, id="after-harness-startup"),
+        pytest.param(True, ["prepare:0:0", "flow"], 1, id="before-direct-startup"),
+    ],
+)
+async def test_run_cli_flow_prepare_ordering(
+    no_home: bool,
+    expected_calls: list[str],
+    expected_run_calls: int,
+) -> None:
     request = _make_request(result_file=None, message=None)
+    request.no_home = no_home
     fast = _DummyFastRuntime()
     calls: list[str] = []
-
-    async def flow(
-        agent_app: object,
-        request: AgentRunRequest,
-        *,
-        session_manager: object | None = None,
-        harness_session: object | None = None,
-    ) -> None:
-        del agent_app, request, session_manager, harness_session
-        calls.append("flow")
 
     def prepare() -> None:
         calls.append(f"prepare:{fast.harness_calls}:{fast.run_calls}")
 
-    await run_cli_flow(cast("Any", fast), request, flow=flow, prepare=prepare)
+    await run_cli_flow(
+        cast("Any", fast),
+        request,
+        flow=_RecordingFlow(lambda: calls.append("flow")),
+        prepare=prepare,
+    )
 
-    assert calls == ["prepare:1:0", "flow"]
+    assert calls == expected_calls
+    assert fast.run_calls == expected_run_calls
 
 
 @pytest.mark.asyncio
@@ -541,70 +568,39 @@ async def test_run_cli_flow_passes_environment_to_harness_startup() -> None:
     request = _make_request(result_file=None, message=None, environment="ubuntu")
     fast = _DummyFastRuntime()
 
-    async def flow(
-        agent_app: object,
-        request: AgentRunRequest,
-        *,
-        session_manager: object | None = None,
-        harness_session: object | None = None,
-    ) -> None:
-        del agent_app, request, session_manager, harness_session
-
-    await run_cli_flow(cast("Any", fast), request, flow=flow)
+    await run_cli_flow(cast("Any", fast), request, flow=_noop_flow)
 
     assert fast.harness_environments == ["ubuntu"]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("no_home", True),
-    ],
-)
-async def test_run_cli_flow_uses_direct_run_for_no_home(
-    field: str,
-    value: object,
-) -> None:
+async def test_run_cli_flow_uses_direct_run_for_no_home() -> None:
     request = _make_request(result_file=None, message=None)
-    setattr(request, field, value)
+    request.no_home = True
     fast = _DummyFastRuntime()
-    calls: list[tuple[object, object | None, object | None]] = []
-
-    async def flow(
-        agent_app: object,
-        request: AgentRunRequest,
-        *,
-        session_manager: object | None = None,
-        harness_session: object | None = None,
-    ) -> None:
-        del request
-        calls.append((agent_app, session_manager, harness_session))
+    flow = _RecordingFlow()
 
     assert not should_use_harness_startup(request)
-
     await run_cli_flow(cast("Any", fast), request, flow=flow)
 
     assert fast.harness_calls == 0
     assert fast.run_calls == 1
     assert fast.run_environments == [None]
-    assert calls == [(fast.direct_app, None, None)]
+    assert flow.calls == [(fast.direct_app, None, None)]
 
 
-def test_initial_harness_session_id_uses_explicit_resume_session(tmp_path: Path) -> None:
-    from fast_agent.session import SessionManager
-
-    SessionManager(home_override=tmp_path).create_session_with_id("2607032031-AiS7lt")
+@pytest.mark.parametrize("resume", ["2607032031-AiS7lt", "AiS7lt", "1", "acp:abc"])
+def test_initial_harness_session_id_uses_explicit_resume_session(
+    resume_home: Path, resume: str
+) -> None:
     request = _make_request(result_file=None, message=None)
-    request.home = tmp_path
-    request.resume = "2607032031-AiS7lt"
+    request.home = resume_home
+    request.resume = resume
 
     assert initial_harness_session_id(request) == "2607032031-AiS7lt"
 
 
 def test_initial_harness_session_id_preserves_concurrent_empty_session(tmp_path: Path) -> None:
-    from fast_agent.session import SessionManager
-
     manager = SessionManager(home_override=tmp_path)
     concurrent = manager.create_session_with_id("2607032031-Empty1")
     request = _make_request(result_file=None, message=None)
@@ -612,7 +608,7 @@ def test_initial_harness_session_id_preserves_concurrent_empty_session(tmp_path:
 
     session_id = initial_harness_session_id(request)
 
-    assert session_id != concurrent.info.name
+    assert session_id != concurrent.session_id
     assert concurrent.directory.exists()
     assert not (tmp_path / "sessions" / session_id).exists()
 
@@ -622,8 +618,6 @@ def test_initial_harness_session_id_uses_latest_resume_alias(
     tmp_path: Path,
     resume: str,
 ) -> None:
-    from fast_agent.session import SessionManager
-
     manager = SessionManager(home_override=tmp_path)
     session = manager.create_session_with_id("2607032031-AiS7lt")
     (session.directory / "history_agent.json").write_text("[]", encoding="utf-8")
@@ -639,7 +633,6 @@ def test_initial_harness_session_id_skips_latest_without_assistant_preview(
     tmp_path: Path,
 ) -> None:
     from fast_agent.mcp.prompt_serialization import save_messages
-    from fast_agent.session import SessionManager
 
     manager = SessionManager(home_override=tmp_path)
     assistant_session = manager.create_session_with_id("2607032031-AiS7lt")
@@ -674,182 +667,70 @@ def test_resume_session_id_treats_latest_aliases_as_unspecified(resume: str) -> 
 
 
 @pytest.mark.asyncio
-async def test_run_cli_flow_prepare_runs_before_direct_startup() -> None:
-    request = _make_request(result_file=None, message=None)
-    request.no_home = True
-    fast = _DummyFastRuntime()
-    calls: list[str] = []
-
-    async def flow(
-        agent_app: object,
-        request: AgentRunRequest,
-        *,
-        session_manager: object | None = None,
-        harness_session: object | None = None,
-    ) -> None:
-        del agent_app, request, session_manager, harness_session
-        calls.append("flow")
-
-    def prepare() -> None:
-        calls.append(f"prepare:{fast.harness_calls}:{fast.run_calls}")
-
-    await run_cli_flow(cast("Any", fast), request, flow=flow, prepare=prepare)
-
-    assert calls == ["prepare:0:0", "flow"]
-    assert fast.run_calls == 1
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("field", "value", "execution_mode"),
+    ("error", "request_kwargs", "resume", "expected_code", "expect_handled", "error_substr"),
     [
-        ("message", "hello", "one_shot_message"),
-        ("prompt_file", "prompt.json", "one_shot_prompt_file"),
+        pytest.param(
+            AgentConfigError("bad agent"), {}, None, 1, True, None, id="agent-config-error"
+        ),
+        pytest.param(
+            SessionBusyError("busy-session", None),
+            {},
+            "busy-session",
+            1,
+            True,
+            "fast-agent session fork busy-session",
+            id="busy-resume",
+        ),
+        pytest.param(
+            PromptExitError("exit"), {}, None, 0, False, None, id="prompt-exit-clean-success"
+        ),
+        pytest.param(
+            UnknownEnvironmentError("missing", ["local"]),
+            {"environment": "missing"},
+            None,
+            1,
+            True,
+            None,
+            id="unknown-environment",
+        ),
+        pytest.param(
+            EnvironmentStartupError(
+                "Could not start docker shell environment.",
+                "Container CLI not found: docker.",
+            ),
+            {"environment": "ubuntu"},
+            None,
+            1,
+            True,
+            None,
+            id="environment-startup-error",
+        ),
     ],
 )
-async def test_run_cli_flow_uses_harness_for_one_shot_modes(
-    field: str,
-    value: object,
-    execution_mode: str,
+async def test_run_cli_flow_handles_harness_startup_errors(
+    error: Exception,
+    request_kwargs: dict[str, Any],
+    resume: str | None,
+    expected_code: int,
+    expect_handled: bool,
+    error_substr: str | None,
+    tmp_path: Path,
 ) -> None:
-    request = _make_request(result_file=None, message=None)
-    setattr(request, field, value)
-    request.execution_mode = cast("Any", execution_mode)
-    fast = _DummyFastRuntime()
-    calls: list[tuple[object, object | None, object | None]] = []
-
-    async def flow(
-        agent_app: object,
-        request: AgentRunRequest,
-        *,
-        session_manager: object | None = None,
-        harness_session: object | None = None,
-    ) -> None:
-        del request
-        calls.append((agent_app, session_manager, harness_session))
-
-    assert should_use_harness_startup(request)
-
-    await run_cli_flow(cast("Any", fast), request, flow=flow)
-
-    assert fast.harness_calls == 1
-    assert fast.run_calls == 0
-    assert calls == [(fast.harness_app, fast.session_manager, fast.harness_session)]
-
-
-@pytest.mark.asyncio
-async def test_run_cli_flow_handles_harness_startup_errors_like_cli_run() -> None:
-    request = _make_request(result_file=None, message=None)
-    error = AgentConfigError("bad agent")
-    fast = _FailingHarnessRuntime(error)
-
-    async def flow(
-        agent_app: object,
-        request: AgentRunRequest,
-        *,
-        session_manager: object | None = None,
-        harness_session: object | None = None,
-    ) -> None:
-        del agent_app, request, session_manager, harness_session
+    request = _make_request(result_file=None, message=None, **request_kwargs)
+    request.home = tmp_path
+    if resume is not None:
+        _seed_resume_session(tmp_path, resume)
+        request.resume = resume
+    fast = _DummyFastRuntime(harness_error=error)
 
     with pytest.raises(SystemExit) as exc_info:
-        await run_cli_flow(cast("Any", fast), request, flow=flow)
+        await run_cli_flow(cast("Any", fast), request, flow=_noop_flow)
 
-    assert exc_info.value.code == 1
-    assert fast.handled_errors == [error]
-
-
-@pytest.mark.asyncio
-async def test_run_cli_flow_exits_nonzero_for_busy_resume() -> None:
-    request = _make_request(result_file=None, message=None)
-    request.resume = "busy-session"
-    error = SessionBusyError("busy-session", None)
-    fast = _FailingHarnessRuntime(error)
-
-    async def flow(
-        agent_app: object,
-        request: AgentRunRequest,
-        *,
-        session_manager: object | None = None,
-        harness_session: object | None = None,
-    ) -> None:
-        del agent_app, request, session_manager, harness_session
-
-    with pytest.raises(SystemExit) as exc_info:
-        await run_cli_flow(cast("Any", fast), request, flow=flow)
-
-    assert exc_info.value.code == 1
-    assert fast.handled_errors == [error]
-    assert "fast-agent session fork busy-session" in str(error)
-
-
-@pytest.mark.asyncio
-async def test_run_cli_flow_treats_prompt_exit_as_clean_success() -> None:
-    request = _make_request(result_file=None, message=None)
-    error = PromptExitError("exit")
-    fast = _FailingHarnessRuntime(error)
-
-    async def flow(
-        agent_app: object,
-        request: AgentRunRequest,
-        *,
-        session_manager: object | None = None,
-        harness_session: object | None = None,
-    ) -> None:
-        del agent_app, request, session_manager, harness_session
-
-    with pytest.raises(SystemExit) as exc_info:
-        await run_cli_flow(cast("Any", fast), request, flow=flow)
-
-    assert exc_info.value.code == 0
-    assert fast.handled_errors == []
-
-
-@pytest.mark.asyncio
-async def test_run_cli_flow_handles_unknown_environment_like_cli_error() -> None:
-    request = _make_request(result_file=None, message=None, environment="missing")
-    error = UnknownEnvironmentError("missing", ["local"])
-    fast = _FailingHarnessRuntime(error)
-
-    async def flow(
-        agent_app: object,
-        request: AgentRunRequest,
-        *,
-        session_manager: object | None = None,
-        harness_session: object | None = None,
-    ) -> None:
-        del agent_app, request, session_manager, harness_session
-
-    with pytest.raises(SystemExit) as exc_info:
-        await run_cli_flow(cast("Any", fast), request, flow=flow)
-
-    assert exc_info.value.code == 1
-    assert fast.handled_errors == [error]
-
-
-@pytest.mark.asyncio
-async def test_run_cli_flow_handles_environment_startup_error_like_cli_error() -> None:
-    request = _make_request(result_file=None, message=None, environment="ubuntu")
-    error = EnvironmentStartupError(
-        "Could not start docker shell environment.",
-        "Container CLI not found: docker.",
-    )
-    fast = _FailingHarnessRuntime(error)
-
-    async def flow(
-        agent_app: object,
-        request: AgentRunRequest,
-        *,
-        session_manager: object | None = None,
-        harness_session: object | None = None,
-    ) -> None:
-        del agent_app, request, session_manager, harness_session
-
-    with pytest.raises(SystemExit) as exc_info:
-        await run_cli_flow(cast("Any", fast), request, flow=flow)
-
-    assert exc_info.value.code == 1
-    assert fast.handled_errors == [error]
+    assert exc_info.value.code == expected_code
+    assert fast.handled_errors == ([error] if expect_handled else [])
+    if error_substr is not None:
+        assert error_substr in str(error)
 
 
 def test_build_fan_out_result_paths_disambiguates_collisions() -> None:
@@ -864,84 +745,82 @@ def test_build_fan_out_result_paths_disambiguates_collisions() -> None:
     ]
 
 
-def test_find_last_assistant_text_prefers_latest_assistant_message() -> None:
-    history = [
-        PromptMessageExtended(role="user", content=[TextContent(type="text", text="hello")]),
-        PromptMessageExtended(
-            role="assistant",
-            content=[TextContent(type="text", text="first")],
-        ),
-        PromptMessageExtended(role="user", content=[TextContent(type="text", text="again")]),
-        PromptMessageExtended(
-            role="assistant",
-            content=[TextContent(type="text", text="second")],
-        ),
-    ]
-
-    assert _find_last_assistant_text(history) == "second"
+def _tool_call(name: str) -> CallToolRequest:
+    return CallToolRequest(
+        method="tools/call",
+        params=CallToolRequestParams(name=name, arguments={}),
+    )
 
 
-def test_find_last_assistant_text_returns_none_without_assistant_messages() -> None:
-    history = [PromptMessageExtended(role="user", content=[TextContent(type="text", text="hello")])]
-
-    assert _find_last_assistant_text(history) is None
-
-
-def test_find_last_assistant_text_falls_back_to_pending_tool_summary() -> None:
-    history = [
-        PromptMessageExtended(role="user", content=[TextContent(type="text", text="hello")]),
-        PromptMessageExtended(
-            role="assistant",
-            tool_calls={
-                "call-1": CallToolRequest(
-                    method="tools/call",
-                    params=CallToolRequestParams(name="read_text_file", arguments={}),
-                )
-            },
-            stop_reason=LlmStopReason.TOOL_USE,
-        ),
-    ]
-
-    assert _find_last_assistant_text(history) == "Pending tool call: read_text_file"
-
-
-def test_find_last_assistant_text_counts_unnamed_pending_tools() -> None:
-    history = [
-        PromptMessageExtended(
-            role="assistant",
-            tool_calls={
-                "call-1": CallToolRequest(
-                    method="tools/call",
-                    params=CallToolRequestParams(name="", arguments={}),
+@pytest.mark.parametrize(
+    ("history", "expected"),
+    [
+        pytest.param(
+            [
+                PromptMessageExtended(
+                    role="user", content=[TextContent(type="text", text="hello")]
                 ),
-                "call-2": CallToolRequest(
-                    method="tools/call",
-                    params=CallToolRequestParams(name="", arguments={}),
+                PromptMessageExtended(
+                    role="assistant", content=[TextContent(type="text", text="first")]
                 ),
-            },
-            stop_reason=LlmStopReason.TOOL_USE,
+                PromptMessageExtended(
+                    role="user", content=[TextContent(type="text", text="again")]
+                ),
+                PromptMessageExtended(
+                    role="assistant", content=[TextContent(type="text", text="second")]
+                ),
+            ],
+            "second",
+            id="prefers-latest-assistant-message",
         ),
-    ]
-
-    assert _find_last_assistant_text(history) == "Pending 2 tool calls"
-
-
-def test_find_last_assistant_text_prefers_text_over_pending_tool_summary() -> None:
-    history = [
-        PromptMessageExtended(
-            role="assistant",
-            content=[TextContent(type="text", text="partial answer")],
-            tool_calls={
-                "call-1": CallToolRequest(
-                    method="tools/call",
-                    params=CallToolRequestParams(name="read_text_file", arguments={}),
+        pytest.param(
+            [PromptMessageExtended(role="user", content=[TextContent(type="text", text="hello")])],
+            None,
+            id="none-without-assistant-messages",
+        ),
+        pytest.param(
+            [
+                PromptMessageExtended(
+                    role="user", content=[TextContent(type="text", text="hello")]
+                ),
+                PromptMessageExtended(
+                    role="assistant",
+                    tool_calls={"call-1": _tool_call("read_text_file")},
+                    stop_reason=LlmStopReason.TOOL_USE,
+                ),
+            ],
+            "Pending tool call: read_text_file",
+            id="falls-back-to-pending-tool-summary",
+        ),
+        pytest.param(
+            [
+                PromptMessageExtended(
+                    role="assistant",
+                    tool_calls={"call-1": _tool_call(""), "call-2": _tool_call("")},
+                    stop_reason=LlmStopReason.TOOL_USE,
                 )
-            },
-            stop_reason=LlmStopReason.TOOL_USE,
-        )
-    ]
-
-    assert _find_last_assistant_text(history) == "partial answer"
+            ],
+            "Pending 2 tool calls",
+            id="counts-unnamed-pending-tools",
+        ),
+        pytest.param(
+            [
+                PromptMessageExtended(
+                    role="assistant",
+                    content=[TextContent(type="text", text="partial answer")],
+                    tool_calls={"call-1": _tool_call("read_text_file")},
+                    stop_reason=LlmStopReason.TOOL_USE,
+                )
+            ],
+            "partial answer",
+            id="prefers-text-over-pending-tool-summary",
+        ),
+    ],
+)
+def test_find_last_assistant_text(
+    history: list[PromptMessageExtended], expected: str | None
+) -> None:
+    assert _find_last_assistant_text(history) == expected
 
 
 @pytest.mark.asyncio
@@ -984,7 +863,7 @@ async def test_run_cli_flow_writes_direct_atif_trajectory_when_history_disabled(
     )
 
     payload = json.loads(output.read_text(encoding="utf-8"))
-    assert payload["schema_version"] == "ATIF-v1.7"
+    assert payload["schema_version"] == "ATIF-v1.8"
     assert payload["agent"]["extra"]["target_agent"] == "agent"
     assert [step["source"] for step in payload["steps"]] == ["system", "user", "agent"]
     assert payload["steps"][2]["message"] == "done"
@@ -1050,7 +929,7 @@ async def test_run_cli_flow_writes_atif_when_result_export_fails(
         )
 
     payload = json.loads(trajectory_output.read_text(encoding="utf-8"))
-    assert payload["schema_version"] == "ATIF-v1.7"
+    assert payload["schema_version"] == "ATIF-v1.8"
     assert payload["steps"][2]["message"] == "done"
 
 
@@ -1513,46 +1392,55 @@ async def test_run_cli_flow_json_schema_invalid_output_exits_nonzero(
 
 
 @pytest.mark.asyncio
-async def test_export_result_histories_single_agent_exact_filename(tmp_path: Path) -> None:
-    app = _DummyAgentApp(["agent"])
-    output = tmp_path / "out.json"
-
-    await _export_result_histories(app, _make_request(result_file=str(output)))
-
-    assert output.exists()
-
-
-@pytest.mark.asyncio
-async def test_export_result_histories_multi_model_writes_suffixed_files(tmp_path: Path) -> None:
-    app = _DummyAgentApp(["glm4.7", "haiku35"], default_agent="glm4.7")
-    output = tmp_path / "out.json"
-
-    await _export_result_histories(
-        app,
-        _make_request(result_file=str(output)),
-        fan_out_agent_names=["glm4.7", "haiku35"],
-    )
-
-    assert (tmp_path / "out-glm4.7.json").exists()
-    assert (tmp_path / "out-haiku35.json").exists()
-
-
-@pytest.mark.asyncio
-async def test_export_result_histories_multi_model_with_target_exports_exact_filename(
+@pytest.mark.parametrize(
+    (
+        "agent_names",
+        "target_agent_name",
+        "fan_out_agent_names",
+        "expected_present",
+        "expected_absent",
+    ),
+    [
+        pytest.param(["agent"], None, None, ["out.json"], [], id="single-agent-exact-filename"),
+        pytest.param(
+            ["glm4.7", "haiku35"],
+            None,
+            ["glm4.7", "haiku35"],
+            ["out-glm4.7.json", "out-haiku35.json"],
+            [],
+            id="multi-model-suffixed-files",
+        ),
+        pytest.param(
+            ["glm4.7", "haiku35"],
+            "haiku35",
+            ["glm4.7", "haiku35"],
+            ["out.json"],
+            ["out-glm4.7.json", "out-haiku35.json"],
+            id="multi-model-with-target-exact-filename",
+        ),
+    ],
+)
+async def test_export_result_histories_paths(
     tmp_path: Path,
+    agent_names: list[str],
+    target_agent_name: str | None,
+    fan_out_agent_names: list[str] | None,
+    expected_present: list[str],
+    expected_absent: list[str],
 ) -> None:
-    app = _DummyAgentApp(["glm4.7", "haiku35"], default_agent="glm4.7")
+    app = _DummyAgentApp(agent_names, default_agent=agent_names[0])
     output = tmp_path / "out.json"
 
     await _export_result_histories(
         app,
-        _make_request(result_file=str(output), target_agent_name="haiku35"),
-        fan_out_agent_names=["glm4.7", "haiku35"],
+        _make_request(result_file=str(output), target_agent_name=target_agent_name),
+        fan_out_agent_names=fan_out_agent_names,
     )
 
-    assert output.exists()
-    assert not (tmp_path / "out-glm4.7.json").exists()
-    assert not (tmp_path / "out-haiku35.json").exists()
+    for name in expected_present:
+        assert (tmp_path / name).exists()
+    for name in expected_absent:
+        assert not (tmp_path / name).exists()
 
 
 @pytest.mark.asyncio
@@ -1593,13 +1481,7 @@ async def test_resume_session_interactive_queues_markdown_preview(
     app._agents["alpha"] = alpha
     app._agents["beta"] = beta
 
-    session = SimpleNamespace(
-        info=SimpleNamespace(
-            name="session-1",
-            last_activity=datetime(2026, 2, 26, 12, 0, 0),
-            metadata={},
-        )
-    )
+    session = _fake_session("session-1")
 
     app._session_restore_result = ResumeSessionAgentsResult(
         session=cast("Any", session),
@@ -1644,13 +1526,7 @@ async def test_resume_session_interactive_queues_git_warning_after_preview(
     app = _DummyAgentApp(["agent"], default_agent="agent")
     app._agents["agent"] = agent
 
-    session = SimpleNamespace(
-        info=SimpleNamespace(
-            name="session-1",
-            last_activity=datetime(2026, 2, 26, 12, 0, 0),
-            metadata={},
-        )
-    )
+    session = _fake_session("session-1")
     app._session_restore_result = ResumeSessionAgentsResult(
         session=cast("Any", session),
         loaded={"agent": Path("history_agent.json")},
@@ -1706,13 +1582,7 @@ async def test_resume_session_preview_fallback_preserves_loaded_order(
     app._agents["alpha"] = alpha
     app._agents["beta"] = beta
 
-    session = SimpleNamespace(
-        info=SimpleNamespace(
-            name="session-ordered",
-            last_activity=datetime(2026, 2, 26, 12, 0, 0),
-            metadata={},
-        )
-    )
+    session = _fake_session("session-ordered")
 
     app._session_restore_result = ResumeSessionAgentsResult(
         session=cast("Any", session),
@@ -1755,13 +1625,7 @@ async def test_resume_session_interactive_handles_usage_notices_from_result(
     app = _DummyAgentApp(["agent"], default_agent="agent")
     app._agents["agent"] = agent
 
-    session = SimpleNamespace(
-        info=SimpleNamespace(
-            name="session-2",
-            last_activity=datetime(2026, 2, 26, 12, 0, 0),
-            metadata={},
-        )
-    )
+    session = _fake_session("session-2")
 
     app._session_restore_result = ResumeSessionAgentsResult(
         session=cast("Any", session),
@@ -1807,13 +1671,7 @@ async def test_resume_session_applies_hydrated_active_agent_to_request(
     app._agents["alpha"] = alpha
     app._agents["beta"] = beta
 
-    session = SimpleNamespace(
-        info=SimpleNamespace(
-            name="session-2b",
-            last_activity=datetime(2026, 2, 26, 12, 0, 0),
-            metadata={},
-        )
-    )
+    session = _fake_session("session-2b")
 
     app._session_restore_result = ResumeSessionAgentsResult(
         session=cast("Any", session),
@@ -1856,13 +1714,7 @@ async def test_resume_session_prefers_explicit_target_agent_for_fallback_history
     request.resume = "latest"
 
     app = _DummyAgentApp(["alpha", "beta"], default_agent="alpha")
-    session = SimpleNamespace(
-        info=SimpleNamespace(
-            name="session-3",
-            last_activity=datetime(2026, 2, 26, 12, 0, 0),
-            metadata={},
-        )
-    )
+    session = _fake_session("session-3")
     app._session_restore_result = ResumeSessionAgentsResult(
         session=cast("Any", session),
         loaded={"beta": Path("history_beta.json")},
@@ -1880,26 +1732,30 @@ async def test_resume_session_prefers_explicit_target_agent_for_fallback_history
 
 
 @pytest.mark.asyncio
-async def test_run_cli_flow_retries_interactive_after_keyboard_interrupt(
+@pytest.mark.parametrize(
+    ("outcomes", "expected_stderr", "absent_stderr"),
+    [
+        pytest.param(
+            [KeyboardInterrupt(), None],
+            "Interrupted operation; returning to fast-agent prompt.",
+            None,
+            id="single-keyboard-interrupt-retries",
+        ),
+        pytest.param(
+            [KeyboardInterrupt(), KeyboardInterrupt()],
+            "Second Ctrl+C received; exiting fast-agent.",
+            None,
+            id="double-keyboard-interrupt-exits",
+        ),
+    ],
+)
+async def test_run_cli_flow_interactive_interrupt_handling(
     capsys: pytest.CaptureFixture[str],
+    outcomes: list[BaseException | None],
+    expected_stderr: str | None,
+    absent_stderr: str | None,
 ) -> None:
-    class _InterruptingAgentApp(_DummyAgentApp):
-        def __init__(self) -> None:
-            super().__init__(["agent"])
-            self.interactive_calls = 0
-
-        async def interactive(
-            self,
-            agent_name: str | None = None,
-            session_manager: object | None = None,
-            harness_session: object | None = None,
-        ) -> None:
-            del agent_name, session_manager, harness_session
-            self.interactive_calls += 1
-            if self.interactive_calls == 1:
-                raise KeyboardInterrupt()
-
-    app = _InterruptingAgentApp()
+    app = _DummyAgentApp(["agent"], interactive_outcomes=outcomes)
     request = _make_request(result_file=None, message=None)
 
     with pytest.raises(PromptExitError):
@@ -1907,18 +1763,22 @@ async def test_run_cli_flow_retries_interactive_after_keyboard_interrupt(
 
     captured = capsys.readouterr()
     assert app.interactive_calls == 2
-    assert "Interrupted operation; returning to fast-agent prompt." in captured.err
+    if expected_stderr is not None:
+        assert expected_stderr in captured.err
+    if absent_stderr is not None:
+        assert absent_stderr not in captured.err
 
 
 @pytest.mark.asyncio
-async def test_run_cli_flow_exits_after_double_keyboard_interrupt(
+async def test_run_cli_flow_interactive_runner_ctrl_c_retries_silently(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    class _InterruptingAgentApp(_DummyAgentApp):
-        def __init__(self) -> None:
-            super().__init__(["agent"])
-            self.interactive_calls = 0
+    from fast_agent.cli.runtime.runner import request_runner_ctrl_c_cancel
 
+    entered = asyncio.Event()
+    calls = 0
+
+    class _CancelThenReturnApp(_DummyAgentApp):
         async def interactive(
             self,
             agent_name: str | None = None,
@@ -1926,57 +1786,30 @@ async def test_run_cli_flow_exits_after_double_keyboard_interrupt(
             harness_session: object | None = None,
         ) -> None:
             del agent_name, session_manager, harness_session
-            self.interactive_calls += 1
-            raise KeyboardInterrupt()
+            nonlocal calls
+            calls += 1
+            self.interactive_calls = calls
+            if calls == 1:
+                entered.set()
+                await asyncio.Event().wait()
 
-    app = _InterruptingAgentApp()
+    app = _CancelThenReturnApp(["agent"])
     request = _make_request(result_file=None, message=None)
 
-    with pytest.raises(PromptExitError):
-        await _run_cli_flow(app, request)
-
-    captured = capsys.readouterr()
-    assert app.interactive_calls == 2
-    assert "Second Ctrl+C received; exiting fast-agent." in captured.err
-
-
-@pytest.mark.asyncio
-async def test_run_cli_flow_retries_interactive_after_cancelled_error(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    class _CancelledAgentApp(_DummyAgentApp):
-        def __init__(self) -> None:
-            super().__init__(["agent"])
-            self.interactive_calls = 0
-
-        async def interactive(
-            self,
-            agent_name: str | None = None,
-            session_manager: object | None = None,
-            harness_session: object | None = None,
-        ) -> None:
-            del agent_name, session_manager, harness_session
-            self.interactive_calls += 1
-            if self.interactive_calls == 1:
-                raise asyncio.CancelledError()
-
-    app = _CancelledAgentApp()
-    request = _make_request(result_file=None, message=None)
+    task = asyncio.create_task(_run_cli_flow(app, request))
+    await entered.wait()
+    request_runner_ctrl_c_cancel(task)
 
     with pytest.raises(PromptExitError):
-        await _run_cli_flow(app, request)
+        await task
 
     captured = capsys.readouterr()
-    assert app.interactive_calls == 2
+    assert calls == 2
     assert "Interrupted operation; returning to fast-agent prompt." not in captured.err
 
 
-def test_apply_shell_cwd_policy_preflight_interactive_honors_error_policy(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    fast = SimpleNamespace(
+def _make_shell_preflight_fast(policy: str, cwd: str) -> SimpleNamespace:
+    return SimpleNamespace(
         agents={
             "agent": {
                 "config": AgentConfig(
@@ -1984,125 +1817,161 @@ def test_apply_shell_cwd_policy_preflight_interactive_honors_error_policy(
                     instruction="x",
                     servers=[],
                     shell=True,
-                    cwd=Path("missing-shell-cwd"),
+                    cwd=Path(cwd),
                 )
             }
         },
         app=SimpleNamespace(
             context=SimpleNamespace(
-                config=Settings(shell_execution=ShellSettings(missing_cwd_policy="error"))
+                config=Settings(
+                    shell_execution=ShellSettings(missing_cwd_policy=cast("Any", policy))
+                )
             )
         ),
     )
-    request = _make_request(result_file=None, message=None)
-    monkeypatch.chdir(tmp_path)
-
-    with pytest.raises(typer.Exit) as exc_info:
-        _apply_shell_cwd_policy_preflight(fast, request)
-
-    assert exc_info.value.exit_code == 1
-    assert "Shell cwd policy (error):" in capsys.readouterr().err
 
 
-def test_apply_shell_cwd_policy_preflight_interactive_honors_warn_policy(
+@pytest.mark.parametrize(
+    ("policy", "cwd", "create_blocking_file", "expect_exit", "expected_notice"),
+    [
+        pytest.param("error", "missing-shell-cwd", False, True, None, id="error-policy"),
+        pytest.param(
+            "warn", "missing-shell-cwd", False, False, "Shell cwd policy (warn):", id="warn-policy"
+        ),
+        pytest.param("create", "missing-shell-cwd", False, False, None, id="create-policy"),
+        pytest.param(
+            "create", "not-a-dir", True, True, None, id="create-policy-errors-on-blocking-file"
+        ),
+    ],
+)
+def test_apply_shell_cwd_policy_preflight_interactive(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    policy: str,
+    cwd: str,
+    create_blocking_file: bool,
+    expect_exit: bool,
+    expected_notice: str | None,
 ) -> None:
     notices: list[str] = []
-    monkeypatch.setattr(
-        "fast_agent.ui.enhanced_prompt.queue_startup_notice",
-        notices.append,
-    )
-    fast = SimpleNamespace(
-        agents={
-            "agent": {
-                "config": AgentConfig(
-                    name="agent",
-                    instruction="x",
-                    servers=[],
-                    shell=True,
-                    cwd=Path("missing-shell-cwd"),
-                )
-            }
-        },
-        app=SimpleNamespace(
-            context=SimpleNamespace(
-                config=Settings(shell_execution=ShellSettings(missing_cwd_policy="warn"))
-            )
-        ),
-    )
+    monkeypatch.setattr("fast_agent.ui.enhanced_prompt.queue_startup_notice", notices.append)
+    if create_blocking_file:
+        (tmp_path / cwd).write_text("content", encoding="utf-8")
+    fast = _make_shell_preflight_fast(policy, cwd)
     request = _make_request(result_file=None, message=None)
     monkeypatch.chdir(tmp_path)
 
-    _apply_shell_cwd_policy_preflight(fast, request)
-
-    assert notices
-    assert "Shell cwd policy (warn):" in notices[0]
-
-
-def test_apply_shell_cwd_policy_preflight_interactive_honors_create_policy(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fast = SimpleNamespace(
-        agents={
-            "agent": {
-                "config": AgentConfig(
-                    name="agent",
-                    instruction="x",
-                    servers=[],
-                    shell=True,
-                    cwd=Path("missing-shell-cwd"),
-                )
-            }
-        },
-        app=SimpleNamespace(
-            context=SimpleNamespace(
-                config=Settings(shell_execution=ShellSettings(missing_cwd_policy="create"))
-            )
-        ),
-    )
-    request = _make_request(result_file=None, message=None)
-    monkeypatch.chdir(tmp_path)
-
-    _apply_shell_cwd_policy_preflight(fast, request)
-
-    assert (tmp_path / "missing-shell-cwd").is_dir()
-
-
-def test_apply_shell_cwd_policy_preflight_interactive_create_errors_on_remaining_issue(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    not_a_dir = tmp_path / "not-a-dir"
-    not_a_dir.write_text("content", encoding="utf-8")
-    fast = SimpleNamespace(
-        agents={
-            "agent": {
-                "config": AgentConfig(
-                    name="agent",
-                    instruction="x",
-                    servers=[],
-                    shell=True,
-                    cwd=Path("not-a-dir"),
-                )
-            }
-        },
-        app=SimpleNamespace(
-            context=SimpleNamespace(
-                config=Settings(shell_execution=ShellSettings(missing_cwd_policy="create"))
-            )
-        ),
-    )
-    request = _make_request(result_file=None, message=None)
-    monkeypatch.chdir(tmp_path)
-
-    with pytest.raises(typer.Exit) as exc_info:
+    if expect_exit:
+        with pytest.raises(typer.Exit) as exc_info:
+            _apply_shell_cwd_policy_preflight(fast, request)
+        assert exc_info.value.exit_code == 1
+        assert "Shell cwd policy (error):" in capsys.readouterr().err
+    else:
         _apply_shell_cwd_policy_preflight(fast, request)
+        if expected_notice is not None:
+            assert notices and expected_notice in notices[0]
+        else:
+            assert (tmp_path / cwd).is_dir()
 
-    assert exc_info.value.exit_code == 1
-    assert "Shell cwd policy (error):" in capsys.readouterr().err
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True], ids=["mcp-agent", "agents-as-tools"])
+async def test_live_atif_exports_cached_mcp_and_local_tools_after_server_loss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wrapped: bool
+) -> None:
+    from mcp_types import ServerCapabilities, Tool
+
+    from fast_agent.agents.mcp_agent import McpAgent
+    from fast_agent.agents.workflow.agents_as_tools_agent import AgentsAsToolsAgent
+    from fast_agent.cli.runtime.agent_setup import _export_live_atif_trajectory
+    from fast_agent.config import MCPServerSettings
+    from fast_agent.context import Context
+    from fast_agent.mcp.mcp_aggregator import MCPAggregator
+    from fast_agent.mcp_server_registry import ServerRegistry
+
+    offline = False
+    requests: list[str] = []
+    remote_tool = Tool(
+        name="lookup",
+        description="Look up a record",
+        input_schema={"type": "object", "properties": {"key": {"type": "string"}}},
+    )
+
+    async def run_on_server(_aggregator, server_name, _call, *, detail_label, **_kwargs):
+        requests.append(server_name)
+        if offline:
+            raise ConnectionError("server disconnected")
+        assert detail_label == "list_tools"
+        return ListToolsResult(tools=[remote_tool])
+
+    async def get_capabilities(_aggregator, _server_name):
+        return ServerCapabilities.model_validate({"tools": {}})
+
+    def local_echo(text: str) -> str:
+        return text
+
+    monkeypatch.setattr(MCPAggregator, "run_on_server", run_on_server)
+    monkeypatch.setattr(MCPAggregator, "get_capabilities", get_capabilities)
+
+    settings = Settings()
+    context = Context(config=settings, server_registry=ServerRegistry(settings))
+    config = AgentConfig("agent", skills=[])
+    if wrapped:
+        agent = AgentsAsToolsAgent(
+            config,
+            [ToolAgent(AgentConfig("child"))],
+            context=context,
+            connection_persistence=False,
+            tools=[local_echo],
+        )
+    else:
+        agent = McpAgent(config, context=context, connection_persistence=False, tools=[local_echo])
+    output = tmp_path / "trajectory.json"
+    try:
+        await agent.initialize()
+        # Dynamically attached, not in the startup configuration. A live listing
+        # would recontact this server even immediately after the previous listing.
+        added = await agent.attach_mcp_server(
+            server_name="runtime",
+            server_config=MCPServerSettings(
+                url="https://mcp.example.invalid/mcp", transport="http", definition_cache=False
+            ),
+        )
+        listed = (await agent.list_tools()).tools
+        assert len(added.tools_added) == 1
+        assert {tool.name for tool in listed} >= set(added.tools_added) | {"local_echo"}
+        if wrapped:
+            assert "agent__child" in {tool.name for tool in listed}
+
+        offline = True
+        request_count = len(requests)
+        agent.load_message_history(
+            [PromptMessageExtended(role="user", content=[TextContent(type="text", text="hello")])]
+        )
+        await _export_live_atif_trajectory(
+            SimpleNamespace(_agent=lambda _: agent),
+            _make_request(result_file=None, trajectory_output=output),
+            transient_messages_by_agent=None,
+            session_manager=None,
+            harness_session=None,
+        )
+        assert len(requests) == request_count
+    finally:
+        await agent.shutdown()
+
+    definitions = json.loads(output.read_text())["agent"]["tool_definitions"]
+    assert definitions == [
+        {
+            "type": "function",
+            "function": {
+                "name": tool.name,
+                "description": tool.description or "",
+                "parameters": tool.input_schema,
+            },
+        }
+        for tool in listed
+    ]
 
 
 @pytest.mark.asyncio

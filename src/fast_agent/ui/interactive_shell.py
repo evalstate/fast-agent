@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
@@ -13,7 +14,12 @@ from typing import Any
 from fast_agent.config import get_settings
 from fast_agent.constants import FAST_AGENT_SHELL_CHILD_ENV
 from fast_agent.tools.execution_environment import ShellExecutionResult
-from fast_agent.ui.console import rich_print
+from fast_agent.ui.console import rich_print, suspend_live_console_capture
+from fast_agent.utils.text import UTF8_LOCALE_FALLBACK_ERRORS
+
+# After the shell exits, how long to keep reading output it left in the pipe. Only a
+# background job that inherited the pipe and keeps it open makes the drain wait this long.
+_PIPE_DRAIN_TIMEOUT_SECONDS = 1.0
 
 
 @dataclass(slots=True)
@@ -47,8 +53,16 @@ class _PtyCleanupState:
     old_tty: list[int] | None = None
     termios_module: Any | None = None
     needs_scroll_reset: bool = False
+    saw_alt_screen: bool = False
     scan_tail: bytes = b""
     alt_screen_modes: set[str] = field(default_factory=set)
+
+
+@dataclass(frozen=True, slots=True)
+class InteractiveShellOutcome:
+    result: ShellExecutionResult
+    used_pty: bool = False
+    saw_alt_screen: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,10 +84,22 @@ def _interactive_shell_prefers_pty() -> bool:
     return get_settings().shell_execution.interactive_use_pty
 
 
-def _resolve_interactive_tty_targets() -> _ResolvedInteractiveTtyTargets:
+def _resolve_interactive_tty_targets(
+    *,
+    tty_in_fd: int | None = None,
+    tty_out_fd: int | None = None,
+) -> _ResolvedInteractiveTtyTargets:
     targets = _TerminalTargets()
     if not _interactive_shell_prefers_pty():
         return _ResolvedInteractiveTtyTargets(use_pty=False, targets=targets)
+
+    if tty_in_fd is not None and os.isatty(tty_in_fd):
+        resolved_out = (
+            tty_out_fd if (tty_out_fd is not None and os.isatty(tty_out_fd)) else tty_in_fd
+        )
+        targets.tty_in_fd = tty_in_fd
+        targets.tty_out_fd = resolved_out
+        return _ResolvedInteractiveTtyTargets(use_pty=True, targets=targets)
 
     try:
         targets.tty_fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
@@ -198,12 +224,15 @@ def _update_alt_screen_state(cleanup_state: _PtyCleanupState, data: bytes) -> No
     if b"\x1b[?1049h" in scan_data:
         cleanup_state.alt_screen_modes.add("1049")
         cleanup_state.needs_scroll_reset = True
+        cleanup_state.saw_alt_screen = True
     if b"\x1b[?1047h" in scan_data:
         cleanup_state.alt_screen_modes.add("1047")
         cleanup_state.needs_scroll_reset = True
+        cleanup_state.saw_alt_screen = True
     if b"\x1b[?47h" in scan_data:
         cleanup_state.alt_screen_modes.add("47")
         cleanup_state.needs_scroll_reset = True
+        cleanup_state.saw_alt_screen = True
     if b"\x1b[?1049l" in scan_data:
         cleanup_state.alt_screen_modes.discard("1049")
         cleanup_state.needs_scroll_reset = True
@@ -260,7 +289,7 @@ def _handle_pty_output_ready(
         show_output=show_output,
         tty_out_fd=targets.tty_out_fd,
     )
-    output_capture.append(data.decode(errors="replace"))
+    output_capture.append(data.decode("utf-8", errors=UTF8_LOCALE_FALLBACK_ERRORS))
     return True
 
 
@@ -277,6 +306,33 @@ def _forward_tty_input_to_pty(*, master_fd: int | None, tty_in_fd: int | None) -
         os.write(master_fd, input_data)
 
 
+def _sync_pty_window_size(
+    *,
+    tty_in_fd: int | None,
+    master_fd: int,
+    last_packed: bytes | None,
+    fcntl_module: Any,
+    struct_module: Any,
+    termios_module: Any,
+) -> bytes | None:
+    if tty_in_fd is None or not os.isatty(tty_in_fd):
+        return last_packed
+    try:
+        packed = fcntl_module.ioctl(
+            tty_in_fd,
+            termios_module.TIOCGWINSZ,
+            struct_module.pack("HHHH", 0, 0, 0, 0),
+        )
+        if packed != last_packed:
+            rows, cols, _, _ = struct_module.unpack("HHHH", packed)
+            if rows and cols:
+                fcntl_module.ioctl(master_fd, termios_module.TIOCSWINSZ, packed)
+                return packed
+    except OSError:
+        pass
+    return last_packed
+
+
 def _run_pty_shell_loop(
     proc: subprocess.Popen[bytes],
     *,
@@ -285,13 +341,25 @@ def _run_pty_shell_loop(
     show_output: bool,
     output_capture: _CapturedShellOutput,
 ) -> int:
+    import fcntl
     import select
+    import struct
+    import termios
 
     master_fd = cleanup_state.master_fd
     if master_fd is None:
         return proc.wait()
 
+    last_winsz: bytes | None = None
     while True:
+        last_winsz = _sync_pty_window_size(
+            tty_in_fd=targets.tty_in_fd,
+            master_fd=master_fd,
+            last_packed=last_winsz,
+            fcntl_module=fcntl,
+            struct_module=struct,
+            termios_module=termios,
+        )
         read_fds = [master_fd]
         if targets.tty_in_fd is not None and os.isatty(targets.tty_in_fd):
             read_fds.append(targets.tty_in_fd)
@@ -326,8 +394,9 @@ def _start_pipe_shell_process(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        encoding="utf-8",
         bufsize=1,
-        errors="replace",
+        errors=UTF8_LOCALE_FALLBACK_ERRORS,
         env=shell_env,
     )
 
@@ -405,15 +474,24 @@ def _run_pipe_shell_loop(
     show_output: bool,
     output_capture: _CapturedShellOutput,
 ) -> int:
-    if proc.stdout is not None:
-        for line in iter(proc.stdout.readline, ""):
+    stdout = proc.stdout
+    if stdout is None:
+        return proc.wait()
+
+    def read_output() -> None:
+        for line in iter(stdout.readline, ""):
             if show_output:
                 sys.stdout.write(line)
                 sys.stdout.flush()
             output_capture.append(line)
-            if proc.poll() is not None:
-                break
-    return proc.wait()
+
+    # Read until EOF, but return once the shell exits: a background job may hold the
+    # pipe open. Output the shell wrote before exiting is drained, not dropped.
+    reader = threading.Thread(target=read_output, name="interactive-shell-output", daemon=True)
+    reader.start()
+    return_code = proc.wait()
+    reader.join(_PIPE_DRAIN_TIMEOUT_SECONDS)
+    return return_code
 
 
 def _interrupt_shell_process(proc: subprocess.Popen[Any]) -> int:
@@ -481,8 +559,10 @@ def _reset_tty_scroll_region(targets: _TerminalTargets, cleanup_state: _PtyClean
     if targets.tty_out_fd is None or not os.isatty(targets.tty_out_fd):
         return
 
+    # DECSTBM (CSI r) homes the cursor to (1, 1); wrap in DECSC/DECRC so the
+    # prompt resumes where the shell exited instead of wiping the viewport.
     with suppress(OSError):
-        os.write(targets.tty_out_fd, b"\x1b[r")
+        os.write(targets.tty_out_fd, b"\x1b7\x1b[r\x1b8")
 
 
 def _close_interactive_shell_fds(
@@ -505,6 +585,78 @@ def _cleanup_interactive_shell(targets: _TerminalTargets, cleanup_state: _PtyCle
     _close_interactive_shell_fds(targets, cleanup_state)
 
 
+def run_interactive_shell_with_meta(
+    command: str,
+    *,
+    max_output_chars: int = 50000,
+    show_output: bool = True,
+    echo_command: bool = True,
+    restore_scroll_region: bool = False,
+    tty_in_fd: int | None = None,
+    tty_out_fd: int | None = None,
+) -> InteractiveShellOutcome:
+    with suspend_live_console_capture():
+        output_capture = _CapturedShellOutput(max_output_chars=max_output_chars)
+        return_code = 0
+        proc: subprocess.Popen[str] | subprocess.Popen[bytes] | None = None
+        cleanup_state = _PtyCleanupState()
+
+        shell_env = _build_interactive_shell_env()
+        resolved_targets = _resolve_interactive_tty_targets(
+            tty_in_fd=tty_in_fd,
+            tty_out_fd=tty_out_fd,
+        )
+        targets = resolved_targets.targets
+
+        if echo_command:
+            if tty_out_fd is not None and os.isatty(tty_out_fd):
+                with suppress(OSError):
+                    os.write(tty_out_fd, f"$ {command}\n".encode("utf-8", errors="replace"))
+            else:
+                print(f"$ {command}", flush=True)
+
+        try:
+            if resolved_targets.use_pty:
+                launched_process = _launch_pty_shell_process(
+                    command,
+                    shell_env=shell_env,
+                    targets=targets,
+                )
+                proc = launched_process.proc
+                cleanup_state = launched_process.cleanup_state
+                cleanup_state.needs_scroll_reset = restore_scroll_region
+                return_code = _run_pty_shell_loop(
+                    proc,
+                    cleanup_state=cleanup_state,
+                    targets=targets,
+                    show_output=show_output,
+                    output_capture=output_capture,
+                )
+            else:
+                if _is_windows_interactive_shell_command(command):
+                    proc = _start_attached_shell_process(command, shell_env=shell_env)
+                    return_code = _run_attached_shell_loop(proc)
+                else:
+                    proc = _start_pipe_shell_process(command, shell_env=shell_env)
+                    return_code = _run_pipe_shell_loop(
+                        proc,
+                        show_output=show_output,
+                        output_capture=output_capture,
+                    )
+        except KeyboardInterrupt:
+            return_code = _interrupt_shell_process(proc) if proc is not None else 1
+        finally:
+            _cleanup_interactive_shell(targets, cleanup_state)
+
+        return InteractiveShellOutcome(
+            result=ShellExecutionResult(
+                stdout=output_capture.output, stderr="", exit_code=return_code
+            ),
+            used_pty=resolved_targets.use_pty,
+            saw_alt_screen=cleanup_state.saw_alt_screen,
+        )
+
+
 def run_interactive_shell_command(
     command: str,
     *,
@@ -513,49 +665,10 @@ def run_interactive_shell_command(
     echo_command: bool = True,
     restore_scroll_region: bool = False,
 ) -> ShellExecutionResult:
-    output_capture = _CapturedShellOutput(max_output_chars=max_output_chars)
-    return_code = 0
-    proc: subprocess.Popen[str] | subprocess.Popen[bytes] | None = None
-    cleanup_state = _PtyCleanupState()
-
-    if echo_command:
-        print(f"$ {command}", flush=True)
-
-    shell_env = _build_interactive_shell_env()
-    resolved_targets = _resolve_interactive_tty_targets()
-    targets = resolved_targets.targets
-
-    try:
-        if resolved_targets.use_pty:
-            launched_process = _launch_pty_shell_process(
-                command,
-                shell_env=shell_env,
-                targets=targets,
-            )
-            proc = launched_process.proc
-            cleanup_state = launched_process.cleanup_state
-            cleanup_state.needs_scroll_reset = restore_scroll_region
-            return_code = _run_pty_shell_loop(
-                proc,
-                cleanup_state=cleanup_state,
-                targets=targets,
-                show_output=show_output,
-                output_capture=output_capture,
-            )
-        else:
-            if _is_windows_interactive_shell_command(command):
-                proc = _start_attached_shell_process(command, shell_env=shell_env)
-                return_code = _run_attached_shell_loop(proc)
-            else:
-                proc = _start_pipe_shell_process(command, shell_env=shell_env)
-                return_code = _run_pipe_shell_loop(
-                    proc,
-                    show_output=show_output,
-                    output_capture=output_capture,
-                )
-    except KeyboardInterrupt:
-        return_code = _interrupt_shell_process(proc) if proc is not None else 1
-    finally:
-        _cleanup_interactive_shell(targets, cleanup_state)
-
-    return ShellExecutionResult(stdout=output_capture.output, stderr="", exit_code=return_code)
+    return run_interactive_shell_with_meta(
+        command,
+        max_output_chars=max_output_chars,
+        show_output=show_output,
+        echo_command=echo_command,
+        restore_scroll_region=restore_scroll_region,
+    ).result

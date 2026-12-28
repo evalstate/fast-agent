@@ -2,24 +2,28 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence  # noqa: TC003 - runtime type hints
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import Any, TypeVar
 from urllib.parse import urlparse
 
 import httpx
+from pydantic import ValidationError, ValidationInfo
 
 from fast_agent.io.path_uri import file_uri_to_path
+from fast_agent.marketplace import source_urls as marketplace_source_urls
+from fast_agent.marketplace.models import MarketplacePayloadBaseModel  # noqa: TC001
 from fast_agent.marketplace.provenance_io import read_json_file
 from fast_agent.marketplace.source_models import MarketplaceSourceContext
-from fast_agent.marketplace.source_urls import is_git_source_url, parse_github_url
-
-if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
-
-    from pydantic import ValidationInfo
+from fast_agent.marketplace.source_urls import (
+    is_git_source_url,
+    parse_github_url,
+)
+from fast_agent.utils.async_utils import run_coroutine
 
 EntryT = TypeVar("EntryT")
+EntryModelT = TypeVar("EntryModelT")
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +130,8 @@ def extract_dict_entries(
     keys: "Sequence[str]",
     *,
     allow_mapping_values: bool = False,
+    error_message: str = "Unsupported marketplace payload format.",
+    default: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     if isinstance(payload, list):
         return _dict_entries_from_sequence(payload)
@@ -139,23 +145,58 @@ def extract_dict_entries(
         if allow_mapping_values and all(isinstance(value, dict) for value in payload.values()):
             return _dict_entries_from_sequence(list(payload.values()))
 
-    raise ValueError("Unsupported marketplace payload format.")
+    if default is not None:
+        return list(default)
+    raise ValueError(error_message)
+
+
+def parse_marketplace_entries(
+    payload: Any,
+    *,
+    payload_model: "type[MarketplacePayloadBaseModel[EntryModelT]]",
+    source_url: str | None,
+    convert_entry: "Callable[[EntryModelT], EntryT | None]",
+    warning_logger: Any | None = None,
+    warning_message: str = "Failed to parse marketplace payload",
+) -> list[EntryT]:
+    source_context = marketplace_source_context(source_url)
+    try:
+        model = payload_model.model_validate(
+            payload,
+            context=source_context.as_validation_context(),
+        )
+    except ValidationError as exc:
+        if warning_logger is None:
+            raise
+        warning_logger.warning(warning_message, data={"error": str(exc)})
+        return []
+
+    entries: list[EntryT] = []
+    for entry in model.entries:
+        parsed_entry = convert_entry(entry)
+        if parsed_entry is not None:
+            entries.append(parsed_entry)
+    return entries
 
 
 async def fetch_marketplace_entries_with_source(
     url: str,
     *,
-    candidate_urls: "Callable[[str], Sequence[str]]",
-    normalize_url: "Callable[[str], str]",
-    load_local_payload: "Callable[[str], Any | None]",
-    parse_payload: "Callable[[Any, str | None], list[EntryT]]",
+    parse_payload: Callable[[Any, str | None], list[EntryT]],
+    candidate_urls: Callable[[str], Sequence[str]] | None = None,
+    normalize_url: Callable[[str], str] | None = None,
+    load_local_payload: Callable[[str], Any | None] | None = None,
 ) -> tuple[list[EntryT], str]:
-    candidates = candidate_urls(url)
+    candidate_urls_fn = candidate_urls or marketplace_source_urls.candidate_marketplace_urls
+    normalize_url_fn = normalize_url or marketplace_source_urls.normalize_marketplace_url
+    load_local_fn = load_local_payload or load_local_marketplace_payload
+
+    candidates = candidate_urls_fn(url)
     last_error: Exception | None = None
     for candidate in candidates:
-        normalized = normalize_url(candidate)
+        normalized = normalize_url_fn(candidate)
         try:
-            local_payload = load_local_payload(normalized)
+            local_payload = load_local_fn(normalized)
             if local_payload is not None:
                 return parse_payload(local_payload, normalized), normalized
             async with httpx.AsyncClient(timeout=10) as client:
@@ -170,4 +211,23 @@ async def fetch_marketplace_entries_with_source(
     if last_error is not None:
         raise last_error
 
-    return [], normalize_url(url)
+    return [], normalize_url_fn(url)
+
+
+def fetch_marketplace_entries_with_source_sync(
+    url: str,
+    *,
+    parse_payload: Callable[[Any, str | None], list[EntryT]],
+    candidate_urls: Callable[[str], Sequence[str]] | None = None,
+    normalize_url: Callable[[str], str] | None = None,
+    load_local_payload: Callable[[str], Any | None] | None = None,
+) -> tuple[list[EntryT], str]:
+    return run_coroutine(
+        fetch_marketplace_entries_with_source(
+            url,
+            parse_payload=parse_payload,
+            candidate_urls=candidate_urls,
+            normalize_url=normalize_url,
+            load_local_payload=load_local_payload,
+        )
+    )

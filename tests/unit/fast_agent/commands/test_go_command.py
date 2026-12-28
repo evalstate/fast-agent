@@ -1,5 +1,4 @@
 import json
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -9,27 +8,12 @@ from typer.testing import CliRunner
 from fast_agent.cli.commands import go as go_command
 from fast_agent.cli.main import app as root_app
 from fast_agent.paths import resolve_home_paths
-
-
-def _git(repo: Path, *args: str) -> str:
-    result = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return result.stdout.strip()
-
-
-def _init_repo(repo: Path) -> None:
-    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True, text=True)
-    _git(repo, "config", "user.email", "tests@example.com")
-    _git(repo, "config", "user.name", "Test User")
-
-
-def _commit_all(repo: Path, message: str) -> None:
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", message)
+from tests.support.git_fixtures import (
+    commit_all as _commit_all,
+)
+from tests.support.git_fixtures import (
+    init_git_repo as _init_repo,
+)
 
 
 def _build_pack_repo(
@@ -269,6 +253,19 @@ def test_go_accepts_timeout_flag(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(
+    ("flags", "expected"), [([], None), (["--ptc"], True), (["--no-ptc"], False)]
+)
+def test_go_ptc_flag_requests_programmatic_tool_calling(monkeypatch, flags, expected) -> None:
+    captured_requests = []
+    monkeypatch.setattr(go_command, "run_request", captured_requests.append)
+
+    result = CliRunner().invoke(go_command.app, ["--message", "hi", *flags])
+
+    assert result.exit_code == 0, result.output
+    assert [request.ptc for request in captured_requests] == [expected]
+
+
+@pytest.mark.parametrize(
     ("arguments", "message"),
     (
         (
@@ -283,17 +280,6 @@ def test_go_accepts_timeout_flag(monkeypatch) -> None:
         (
             ["--model", "generic.one", "--base-url", "   "],
             "Cannot be empty",
-        ),
-        (
-            [
-                "--model",
-                "generic.one",
-                "--base-url",
-                "https://gateway.example/v1",
-                "--resume",
-                "last",
-            ],
-            "Cannot be combined with --resume",
         ),
     ),
 )
@@ -806,6 +792,7 @@ def test_go_pack_skips_readme_notice_for_noninteractive_runs(
     )
 
     assert result.exit_code == 0, result.output
+    assert result.stdout == ""
 
 
 def test_go_quiet_skips_update_notice(monkeypatch: pytest.MonkeyPatch) -> None:

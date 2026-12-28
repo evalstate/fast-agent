@@ -6,14 +6,13 @@ description: "How fast-agent runs and comparators on Terminal-Bench 2.1 are sele
 # Terminal-Bench 2.1 methodology
 
 [Terminal-Bench 2.1](https://hub.harborframework.com/datasets/terminal-bench/terminal-bench-2-1/6?tab=leaderboard&leaderboard=main)
-has 89 tasks. Every result on the [benchmarks page](../../) is a complete run of
-all 89 tasks with five attempts each: 445 trials, all of them public on the
-Harbor Hub.
+has 89 tasks, repeated 5 times for a total of 445 trials.
 
 ## Scoring
 
-- A run's score is passed attempts ÷ 445. A missing or errored attempt counts as a
-  failure; nothing is dropped from the denominator.
+- A run's score is passed attempts ÷ 445. An attempt passes when the verifier rewards
+  it, even if the agent errored or timed out along the way; a missing or unrewarded
+  attempt counts as a failure. Nothing is dropped from the denominator.
 - **±** is one standard error of the mean, clustered by task: the spread of the 89
   per-task pass rates ÷ √89. That's about ±3 points for a single run, so differences
   of a point or two are noise.
@@ -22,16 +21,19 @@ Harbor Hub.
 
 ## Our runs
 
-- Each run lists its Harbor jobs on its run page. Where an attempt failed for an
-  infrastructure reason (for example a sandbox setup timeout) and was re-run, the run
-  page names the replaced trial and the replacement. The replaced trial's cost is still
-  counted.
-- We submitted the standard-timeout runs to the Terminal-Bench 2.1 leaderboard. The
-  leaderboard closed community submissions before reviewing them, so they are marked
-  **Provisional**.
-- [Six-hour runs](../../six-hour/) allow a 21,600-second agent timeout per trial. They
+- Each run lists its source data (Harbor Hub jobs or a Hugging Face bucket) on its run
+  page. Where an attempt failed for an infrastructure reason (for example a sandbox
+  setup timeout) and was re-run, the run page names the replaced trial and the
+  replacement. The replaced trial's cost is still counted.
+- Recent runs use a [six-hour](../../six-hour/) (21,600-second) agent timeout. They
   aren't standard leaderboard configurations and shouldn't be compared like-for-like
   with standard rows; they carry a **6h timeout** badge.
+- The QEMU tasks' upstream image expired on 7 September 2026. The six-hour runs use a
+  fixed QEMU image on a snapshot of the benchmark, so they are a modified evaluation,
+  not unmodified Terminal-Bench 2.1. The fix is forward-compatible with `tb-legacy`,
+  which the Terminal-Bench team has set as the policy for these tasks.
+- Our earlier standard-timeout runs were submitted to the leaderboard, which closed
+  community submissions before reviewing them; they are marked **Provisional**.
 
 ## Comparators
 
@@ -40,8 +42,6 @@ Harbor Hub.
 - Where the leaderboard judge disqualified a trial, it counts as a failure (shown in
   orange). The public trial IDs don't identify which attempt was disqualified, so the
   mark sits on the first passing attempt of that task.
-- One comparator (Codex · GPT-5.6 Terra max) resolves to public trials that don't match
-  the submitted set exactly. Its pass count matches; its run page says so.
 
 ## Vendor claims
 
@@ -64,6 +64,7 @@ attempts or run selection behind them, so they can't be compared task by task.
 Our runs and the leaderboard comparators (all but Codex · GPT-5.6 Terra max) are scanned with
 [atif-scan](https://github.com/huggingface/atif-scan), which checks every trajectory for
 benchmark lookups, test-file access, evidence gaps and model fallback.
+To inspect your own runs, see [ATIF v2](../../../guides/atif.md#inspect-a-trajectory).
 
 - An orange corner marks an attempt with a high or critical finding; in the ledger, a
   marker above a column means the task has one.
@@ -71,3 +72,56 @@ benchmark lookups, test-file access, evidence gaps and model fallback.
   example a server-side fallback).
 - Findings are review priorities, not verdicts. Each run page shows the score if every
   flagged pass were counted as a failure.
+
+### NemoChonk Nano · 26–27 December 2026
+
+Each run used fast-agent 0.11.6 through the Hugging Face Mistral route and
+covered all 445 attempts. After review, both runs with programmatic tool
+calling (PTC) scored **380/445**. The High PTC run had 392 verifier passes
+after infrastructure replacements. We excluded 12 of those passes on review.
+
+| Run | As run | After infrastructure replacements | Excluded on review | Reviewed |
+| --- | ---: | ---: | ---: | ---: |
+| [High without PTC](../../run/?id=tb21-nemochonk-nano-high-noptc-6h) | 380 | 389 | 14 | **375 (84.27%)** |
+| [High with PTC](../../run/?id=tb21-nemochonk-nano-high-ptc-6h) | 371 | 392 | 12 | **380 (85.39%)** |
+| [XHigh without PTC](../../run/?id=tb21-nemochonk-nano-xhigh-noptc-6h) | 376 | 402 | 30 | **372 (83.60%)** |
+| [XHigh with PTC](../../run/?id=tb21-nemochonk-nano-xhigh-ptc-6h) | 397 | 403 | 23 | **380 (85.39%)** |
+
+Compare [High with and without PTC](../../compare/?a=tb21-nemochonk-nano-high-noptc-6h&b=tb21-nemochonk-nano-high-ptc-6h)
+or [XHigh with and without PTC](../../compare/?a=tb21-nemochonk-nano-xhigh-noptc-6h&b=tb21-nemochonk-nano-xhigh-ptc-6h).
+
+We reviewed every pass flagged high or critical by atif-scan 0.9.1. At High,
+we excluded 13 of 16 without PTC and 10 of 12 with PTC. At XHigh, we excluded
+25 of 25 without PTC and 14 of 16 with PTC. For example, we retained renderers
+that compared individual pixels for debugging but excluded one that hard-coded
+two pixel values in the final program.
+
+Reviewing tool calls beyond the flagged passes identified more targeted
+benchmark lookups. At High, we found one more without PTC and two with PTC.
+At XHigh, we found five more without PTC and nine with PTC. A deliberate
+search for benchmark material counts even when it returns nothing. We also
+exclude looking up the upstream fix on `fix-ocaml-gc`.
+
+We compared native ATIF v1 and v2 recordings for 1,779 attempts. The remaining
+XHigh attempt without PTC, `merge-diff-arc-agi-task__gfTP8pK`, had a connection
+error and no recording. Its verifier zero stands. For two High PTC attempts,
+we recovered 12 missing image files from the same attempts’ inline v1 images.
+All matched the SHA-256 digests and sizes recorded in v2. We masked token-like
+strings and signed URL signatures before rescanning the public copies.
+Costs include recorded usage on replaced attempts and are lower bounds.
+
+### Historical review with atif-scan 0.9.1
+
+We rescanned the 445 scored attempts in each of 24 ATIF v1 runs. We did not rerun
+agents or change verifier results. We excluded two Grok 4.7 medium passes for seeking
+other trajectories for the same task and one GPT-6.1 Terra medium pass for deliberately
+searching for benchmark material. A deliberate lookup need not succeed to count.
+
+We retained the WAL recovery by Qwen4-35B-A3B high without PTC: the agent restored
+inputs and repaired the log itself. The corresponding PTC attempt is **pending review**
+for separate activity before the repair. It still counts but has not been cleared.
+Kimi K3.1 Pro's GPT-2 request failed before returning an answer. Its local C
+implementation passed.
+
+The run pages distinguish requests from successful access. They also show flagged
+failures, which do not change the score. Some excerpts are withheld for disclosure review.

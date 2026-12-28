@@ -1,12 +1,20 @@
 from __future__ import annotations
 
-import subprocess
 from dataclasses import replace
 
 import yaml
 
 from fast_agent.cards import manager
 from fast_agent.paths import resolve_home_paths
+from tests.support.git_fixtures import (
+    commit_all as _commit_all,
+)
+from tests.support.git_fixtures import (
+    git_run as _git,
+)
+from tests.support.git_fixtures import (
+    init_git_repo as _init_repo,
+)
 
 
 def test_format_card_pack_publish_status_normalizes_detail(tmp_path) -> None:
@@ -35,28 +43,6 @@ def test_format_card_pack_publish_status_ignores_blank_detail(tmp_path) -> None:
 
     assert text == "publish failed"
     assert style == "yellow"
-
-
-def _git(repo, *args: str) -> str:
-    result = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return result.stdout.strip()
-
-
-def _init_repo(repo) -> None:
-    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True, text=True)
-    _git(repo, "config", "user.email", "tests@example.com")
-    _git(repo, "config", "user.name", "Test User")
-
-
-def _commit_all(repo, message: str) -> str:
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", message)
-    return _git(repo, "rev-parse", "HEAD")
 
 
 def _write_pack(repo, *, body: str) -> None:
@@ -391,3 +377,30 @@ def test_publish_remote_clone_failure_can_retain_temp_checkout(tmp_path) -> None
     assert publish_result.retained_temp_dir is not None
     assert publish_result.retained_temp_dir.exists()
     assert publish_result.retained_temp_dir.parent == temp_root
+
+
+def test_card_pack_pinned_local_ref_ignores_dirty_worktree_during_update_check(tmp_path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _write_pack(repo, body="v1")
+    commit = _commit_all(repo, "initial")
+    branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+
+    pinned_home = resolve_home_paths(override=tmp_path / ".fast-agent-pinned", cwd=tmp_path)
+    pinned_pack = replace(_pack(repo), repo_ref=branch)
+    manager._install_marketplace_card_pack_sync(pinned_pack, pinned_home, False, False, None)
+
+    unpinned_home = resolve_home_paths(override=tmp_path / ".fast-agent-unpinned", cwd=tmp_path)
+    manager._install_marketplace_card_pack_sync(_pack(repo), unpinned_home, False, False, None)
+
+    (repo / "packs" / "alpha" / "card-pack.yaml").unlink()
+
+    pinned_updates = manager.check_card_pack_updates(home_paths=pinned_home)
+    assert len(pinned_updates) == 1
+    assert pinned_updates[0].status == "up_to_date"
+    assert pinned_updates[0].current_revision == commit
+    assert pinned_updates[0].available_revision == commit
+
+    unpinned_updates = manager.check_card_pack_updates(home_paths=unpinned_home)
+    assert len(unpinned_updates) == 1
+    assert unpinned_updates[0].status == "source_path_missing"

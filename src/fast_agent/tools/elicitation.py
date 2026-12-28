@@ -11,7 +11,7 @@ from mcp_types import Tool as McpTool
 from pydantic import BaseModel, Field
 
 from fast_agent.constants import HUMAN_INPUT_TOOL_NAME
-from fast_agent.tools.function_tool_loader import build_default_function_tool
+from fast_agent.utils.text import split_lines
 
 if TYPE_CHECKING:
     from fastmcp.tools import FunctionTool
@@ -131,6 +131,10 @@ def _sanitized_elicitation_schema() -> dict[str, Any]:
     return sanitized
 
 
+ELICITATION_TOOL_METADATA: dict[str, Any] = {"fast_agent": {"builtin": "elicitation"}}
+"""Marks the human input tool as runtime-owned (a PTC built-in, never behind tool search)."""
+
+
 def get_elicitation_tool() -> McpTool:
     """Build the MCP Tool schema for the elicitation-backed human input tool.
 
@@ -146,6 +150,7 @@ def get_elicitation_tool() -> McpTool:
             "You may also add an optional message shown above the form."
         ),
         input_schema=_sanitized_elicitation_schema(),
+        meta=ELICITATION_TOOL_METADATA,
     )
 
 
@@ -181,7 +186,7 @@ def get_elicitation_input_callback() -> ElicitationCallback | None:
 def _parse_schema_json_string(value: str) -> dict[str, Any] | None:
     stripped = value.strip()
     if stripped.startswith("```"):
-        lines = stripped.splitlines()
+        lines = split_lines(stripped)
         if lines:
             lines = lines[1:]
         if lines and lines[-1].strip().startswith("```"):
@@ -447,6 +452,8 @@ async def run_elicitation_form(arguments: dict | str, agent_name: str | None = N
 
 
 def get_elicitation_fastmcp_tool() -> FunctionTool:
+    from fast_agent.tools.function_tool_loader import build_default_function_tool
+
     async def elicit(
         title: str | None = None,
         description: str | None = None,
@@ -462,7 +469,7 @@ def get_elicitation_fastmcp_tool() -> FunctionTool:
         }
         return await run_elicitation_form(args)
 
-    tool = build_default_function_tool(elicit)
+    tool = build_default_function_tool(elicit, metadata=ELICITATION_TOOL_METADATA)
     tool.name = HUMAN_INPUT_TOOL_NAME
     tool.description = (
         "Collect structured input from a human via a simple form. Provide up to 7 fields "

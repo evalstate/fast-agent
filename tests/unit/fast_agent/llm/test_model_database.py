@@ -27,7 +27,7 @@ from fast_agent.llm.provider.openai.llm_huggingface import HuggingFaceLLM
 from fast_agent.llm.provider.openai.llm_openai import OpenAILLM
 from fast_agent.llm.provider.openai.responses import ResponsesLLM
 from fast_agent.llm.provider_types import Provider
-from fast_agent.llm.reasoning_effort import ReasoningEffortSetting
+from fast_agent.llm.reasoning_effort import ReasoningEffortSetting, ReasoningEffortSpec
 from fast_agent.mcp.mime_utils import DOCUMENT_MIME_TYPES
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.types import RequestParams
@@ -69,25 +69,18 @@ def test_gpt_6_astra_matches_codex_catalog_capabilities() -> None:
         Provider.RESPONSES,
         Provider.CODEX_RESPONSES,
     )
-    assert params.response_service_tiers == ("fast", "flex")
-    assert params.reasoning_effort_spec == ModelDatabase.OPENAI_GPT_6_ASTRA_REASONING
-    assert params.reasoning_effort_spec.default == ReasoningEffortSetting(
+    assert params.response_service_tiers == ("fast", "ultrafast", "flex")
+    assert params.reasoning_effort_spec == ReasoningEffortSpec(
         kind="effort",
-        value="medium",
+        default=ReasoningEffortSetting(kind="effort", value="medium"),
+        allowed_efforts=["low", "medium", "high", "xhigh", "max"],
     )
-    assert params.reasoning_effort_spec.allowed_efforts == [
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max",
-    ]
     assert params.text_verbosity_spec is not None
     assert params.text_verbosity_spec.default == "low"
     assert ModelDatabase.get_default_provider("gpt-6-astra") == Provider.RESPONSES
 
 
-@pytest.mark.parametrize("model", ["gpt-6-sol", "gpt-6-luna"])
+@pytest.mark.parametrize("model", ["gpt-6-sol", "gpt-6-luna", "gpt-6.1-terra"])
 def test_gpt_6_sol_luna_match_astra_contract_with_none_effort(model: str) -> None:
     params = ModelDatabase.get_model_params(model)
     astra = ModelDatabase.get_model_params("gpt-6-astra")
@@ -109,21 +102,57 @@ def test_gpt_6_sol_luna_match_astra_contract_with_none_effort(model: str) -> Non
         "context_window",
         "max_output_tokens",
         "codex_responses_lite",
-        "response_service_tiers",
         "shell_edit_tool",
         "shell_tool_name",
         "text_verbosity_spec",
         "tokenizes",
     }
     assert params.model_dump(include=shared) == astra.model_dump(include=shared)
+    assert params.response_service_tiers == ("fast", "flex")
     assert params.shell_tool_profile == "freeform_shell"
     assert astra.shell_tool_profile == "freeform_shell"
-    assert params.fast is (model == "gpt-6-luna")
+    assert params.fast is (model in {"gpt-6-luna", "gpt-6.1-terra"})
     for provider, window in ((Provider.RESPONSES, 1_050_000), (Provider.CODEX_RESPONSES, 872_000)):
         routed = ModelDatabase.get_model_params(model, provider=provider)
         assert routed is not None
         assert routed.long_context_window == window
         assert routed.shell_tool_profile == params.shell_tool_profile
+
+
+@pytest.mark.parametrize(
+    ("model", "predecessor"),
+    [("gpt-6.2-astra", "gpt-6-astra"), ("gpt-6.2-sol", "gpt-6.1-sol")],
+)
+@pytest.mark.parametrize("provider", [Provider.RESPONSES, Provider.CODEX_RESPONSES])
+def test_gpt_62_inherits_tools_with_conservative_cache_and_tier_policy(
+    model: str, predecessor: str, provider: Provider
+) -> None:
+    params = ModelDatabase.get_model_params(model, provider=provider)
+    previous = ModelDatabase.get_model_params(predecessor, provider=provider)
+
+    assert params is not None and previous is not None
+    # Includes shell/freeform PTC, structured output, modalities, transport, reasoning
+    # and route-specific windows. Onboarding must not alter older defaults.
+    changed = {
+        "response_service_tiers",
+        "managed_process_poll_folding",
+        "responses_turn_scoped_instructions",
+    }
+    assert params.model_dump(exclude=changed) == previous.model_dump(exclude=changed)
+    assert params.responses_turn_scoped_instructions is True
+    assert previous.responses_turn_scoped_instructions is False
+    assert params.managed_process_poll_folding is False
+    assert previous.managed_process_poll_folding is True
+    if provider == Provider.CODEX_RESPONSES:
+        assert params.response_service_tiers == (
+            ("fast", "ultrafast") if model == "gpt-6.2-sol" else ("fast",)
+        )
+        assert previous.response_service_tiers == ("fast",)
+    else:
+        assert params.response_service_tiers == ("fast", "ultrafast")
+        assert previous.response_service_tiers == ("fast", "ultrafast", "flex")
+    assert params.max_output_tokens == 128_000
+    assert params.ptc_enabled is True
 
 
 def test_gpt_61_sol_uses_sol_layout_without_none_effort() -> None:
@@ -142,7 +171,6 @@ def test_gpt_61_sol_uses_sol_layout_without_none_effort() -> None:
         "json_mode",
         "codex_responses_lite",
         "response_transports",
-        "response_service_tiers",
         "shell_tool_name",
         "shell_tool_profile",
         "shell_edit_tool",
@@ -151,11 +179,27 @@ def test_gpt_61_sol_uses_sol_layout_without_none_effort() -> None:
         "managed_process_poll_folding",
     }
     assert params.model_dump(include=layout) == sol.model_dump(include=layout)
+    assert params.response_service_tiers == ("fast", "ultrafast", "flex")
     assert params.fast is False
     for provider, window in ((Provider.RESPONSES, 1_050_000), (Provider.CODEX_RESPONSES, 872_000)):
         routed = ModelDatabase.get_model_params("gpt-6.1-sol", provider=provider)
         assert routed is not None
         assert routed.long_context_window == window
+
+
+@pytest.mark.parametrize(
+    "provider", [Provider.RESPONSES, Provider.CODEX_RESPONSES, Provider.COPILOT]
+)
+def test_gpt_63_astra_audio_requires_inline_content(provider: Provider) -> None:
+    model = "gpt-6.3-astra"
+    assert ModelDatabase.supports_mime(
+        model, "audio/wav", provider=provider, resource_source="embedded"
+    )
+    assert not ModelDatabase.supports_mime(
+        model, "audio/wav", provider=provider, resource_source="link"
+    )
+    assert not ModelDatabase.supports_mime(model, "video/mp4", provider=provider)
+    assert not ModelDatabase.supports_mime(model, "audio/wav", provider=Provider.OPENAI)
 
 
 @pytest.mark.parametrize("provider", [Provider.RESPONSES, Provider.CODEX_RESPONSES])
@@ -199,16 +243,25 @@ def test_managed_process_poll_folding_is_enabled_for_validated_models() -> None:
         assert params.managed_process_poll_folding is True
         assert params.process_poll_default_wait_seconds == 250
 
-    gpt5_models = ("gpt-5.5", "gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna")
+    # GPT-5.6 and later hold a prompt cache for at least 30 minutes; GPT-5.5 may not.
+    expected_waits = {
+        "gpt-5.5": 240,
+        "gpt-5.6": 300,
+        "gpt-5.6-sol": 300,
+        "gpt-5.6-terra": 300,
+        "gpt-5.6-luna": 300,
+        "gpt-6-astra": 300,
+        "gpt-6.1-terra": 300,
+    }
     for provider in (Provider.RESPONSES, Provider.CODEX_RESPONSES):
-        for model in gpt5_models:
+        for model, expected_wait in expected_waits.items():
             params = ModelDatabase.get_model_params(
                 model,
                 provider=provider,
             )
             assert params is not None
             assert params.managed_process_poll_folding is True
-            assert params.process_poll_default_wait_seconds == 240
+            assert params.process_poll_default_wait_seconds == expected_wait
 
 
 @pytest.mark.parametrize("provider", [Provider.ANTHROPIC, Provider.ANTHROPIC_VERTEX])
@@ -216,11 +269,14 @@ def test_anthropic_file_creation_guidance_is_limited_to_older_models(provider: P
     unguided = {
         "claude-opus-5",
         "claude-opus-5-5",
+        "claude-opus-5-6",
         "claude-sonnet-5",
         "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
         "claude-fable-5",
         "claude-haiku-5-5",
         "claude-fable-5-1",
+        "claude-fable-5-2",
     }
     anthropic_models = {model for model in ModelDatabase.MODELS if model.startswith("claude-")}
     assert unguided <= anthropic_models
@@ -329,6 +385,42 @@ def test_google_native_schema_tool_policy_matches_catalog_entries() -> None:
 def test_gemini38_supports_documented_inputs_and_structured_output(mime: str) -> None:
     assert ModelDatabase.supports_mime("gemini-3.8-flash", mime)
     assert ModelDatabase.get_json_mode("gemini-3.8-flash") == "schema"
+
+
+def test_vertex_helium_has_native_gemini_capabilities() -> None:
+    params = ModelDatabase.get_model_params("google-vertex.helium")
+
+    assert params is not None
+    assert params.default_provider == Provider.GOOGLE_VERTEX
+    assert params.context_window == 1_048_576
+    assert params.max_output_tokens == 65_536
+    assert params.reasoning == "google_thinking"
+    assert params.reasoning_effort_spec is not None
+    assert params.reasoning_effort_spec.allowed_efforts == [
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+    ]
+    assert params.ptc_enabled
+    assert params.google_search_supported
+
+
+def test_google_flex_eligibility_depends_on_the_route() -> None:
+    for model in ("gemini-3.7-flash", "gemini-3.8-flash"):
+        assert ModelDatabase.get_google_service_tiers(model, vertex=True) == ("flex",)
+
+    for model in ("helium", "hydrogen", "argon", "carbon", "neon"):
+        assert ModelDatabase.get_google_service_tiers(model) == ("flex",)
+        assert ModelDatabase.get_google_service_tiers(model, vertex=True) == ()
+
+    assert ModelDatabase.get_google_service_tiers("google-vertex.gemini35flash") == ("flex",)
+    assert ModelDatabase.get_google_service_tiers("gemini-3.5-flash") == ()
+    assert (
+        ModelDatabase.get_google_service_tiers("gemini-3.1-flash-lite-preview", vertex=True) == ()
+    )
+    assert ModelDatabase.get_google_service_tiers("unknown-model", vertex=True) == ()
 
 
 def test_huggingface_qwen35_structured_output_uses_prompted_json_object_mode() -> None:
@@ -450,25 +542,16 @@ def test_model_database_anthropic_task_budget_support() -> None:
     assert ModelDatabase.supports_anthropic_task_budget("claude-opus-4-6") is False
 
 
+@pytest.mark.parametrize("alias", ["sonnet", "opus", "haiku", "fable", "sonnet46", "haiku45"])
+def test_anthropic_vertex_search_is_basic_only(alias: str) -> None:
+    model = ModelDatabase.get_model_params(f"anthropic-vertex.{alias}")
+    assert model is not None
+    assert model.anthropic_web_search_version == "web_search_20250305"
+    assert model.anthropic_web_fetch_version is None
+    assert model.anthropic_required_betas is None
+
+
 def test_model_database_anthropic_vertex_caps_are_provider_aware() -> None:
-    assert (
-        ModelDatabase.get_anthropic_web_search_version(
-            "claude-sonnet-4-6",
-            provider=Provider.ANTHROPIC_VERTEX,
-        )
-        == "web_search_20260209"
-    )
-    assert (
-        ModelDatabase.get_anthropic_web_fetch_version(
-            "claude-sonnet-4-6",
-            provider=Provider.ANTHROPIC_VERTEX,
-        )
-        is None
-    )
-    assert ModelDatabase.get_anthropic_required_betas(
-        "claude-sonnet-4-6",
-        provider=Provider.ANTHROPIC_VERTEX,
-    ) == ("code-execution-web-tools-2026-02-09",)
     assert (
         ModelDatabase.get_long_context_window(
             "claude-sonnet-4-5",
@@ -579,18 +662,28 @@ def test_deepseek_v4_flash_uses_learned_shell_contract() -> None:
     for model_name in (
         "deepseek-flash",
         "deepseek-v4-flash",
-        "deepseek-v4-pro",
         "deepseek-ai/DeepSeek-V4-Flash-0731",
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214",
     ):
         params = ModelDatabase.get_model_params(model_name)
 
         assert params is not None
+        assert params.ptc_enabled is True
         assert params.managed_process_poll_folding is True
         assert params.shell_tool_name == "Shell"
         assert params.shell_tool_requires_description is False
         assert params.shell_edit_tool == "write_text_file"
-        assert params.model_specific == ModelDatabase.MODEL_PREFERS_WRITER_EDITOR
+        assert params.model_specific == ModelDatabase.PYTHON_SANDBOX_REMINDER
+        assert "When using `exec_sandbox`" in params.model_specific
+        assert "Python, not JavaScript" in params.model_specific
+        assert "write_text_file" not in params.model_specific
         assert "heredoc" not in params.model_specific.casefold()
+
+    pro = ModelDatabase.get_model_params("deepseek-v4-pro")
+    assert pro is not None
+    assert pro.ptc_enabled is False
+    assert pro.model_specific == ModelDatabase.MODEL_PREFERS_WRITER_EDITOR
+    assert "write_text_file" in pro.model_specific
 
 
 def test_gemini_37_flash_uses_validated_shell_contract() -> None:
@@ -851,15 +944,13 @@ def test_huggingface_glm_disable_reasoning_toggle():
     assert extra_body["disable_reasoning"] is True
 
 
-def test_huggingface_glm52_default_preserves_thinking():
-    llm = _make_hf_llm("zai-org/glm-5.2:zai-org")
-
-    args = _hf_request_args(llm)
-    extra_body = args.get("extra_body")
-    assert isinstance(extra_body, dict)
-    assert args["model"] == "zai-org/glm-5.2:zai-org"
-    assert args["reasoning_effort"] == "max"
-    assert extra_body["thinking"] == {"type": "enabled", "clear_thinking": False}
+@pytest.mark.parametrize("provider, effort", [("zai-org", "max"), ("deepinfra", "xhigh")])
+def test_huggingface_glm52_default_reasoning(provider: str, effort: str):
+    model = f"zai-org/glm-5.2:{provider}"
+    args = _hf_request_args(_make_hf_llm(model))
+    assert args["model"] == model
+    assert args["reasoning_effort"] == effort
+    assert "extra_body" not in args
 
 
 def test_huggingface_glm52_default_ignores_openai_reasoning_default():
@@ -874,184 +965,65 @@ def test_huggingface_glm52_default_ignores_openai_reasoning_default():
     assert args["reasoning_effort"] == "max"
 
 
-def test_huggingface_deepseek_v4_flash_routes_use_reasoning_effort():
-    for provider in ("baseten", "deepinfra"):
-        llm = _make_hf_llm(f"deepseek-ai/DeepSeek-V4-Flash-0731:{provider}")
-
-        args = _hf_request_args(llm)
-        assert args["reasoning_effort"] == "max"
+@pytest.mark.parametrize("provider", ["baseten", "deepinfra"])
+def test_huggingface_deepseek_v4_flash_routes_use_reasoning_effort(provider: str):
+    llm = _make_hf_llm(f"deepseek-ai/DeepSeek-V4-Flash-0731:{provider}")
+    assert _hf_request_args(llm)["reasoning_effort"] == "max"
 
 
-def test_huggingface_deepseek_v4_flash_routes_disable_reasoning():
-    for provider in ("baseten", "deepinfra"):
-        llm = _make_hf_llm_with_reasoning(
-            f"deepseek-ai/DeepSeek-V4-Flash-0731:{provider}",
-            reasoning=False,
-        )
-
-        args = _hf_request_args(llm)
-        assert args["reasoning_effort"] == "none"
+@pytest.mark.parametrize("provider", ["baseten", "deepinfra"])
+def test_huggingface_deepseek_v4_flash_routes_disable_reasoning(provider: str):
+    llm = _make_hf_llm_with_reasoning(
+        f"deepseek-ai/DeepSeek-V4-Flash-0731:{provider}", reasoning=False
+    )
+    assert _hf_request_args(llm)["reasoning_effort"] == "none"
 
 
-def test_huggingface_glm52_routes_use_json_object_structured_mode():
-    for provider in ("zai-org", "together", "deepinfra", "novita", "fireworks-ai"):
-        llm = _make_hf_llm(f"zai-org/glm-5.2:{provider}")
+@pytest.mark.parametrize("provider", ["zai-org", "together", "deepinfra", "novita"])
+def test_huggingface_glm52_routes_use_json_object_structured_mode(provider: str):
+    llm = _make_hf_llm(f"zai-org/glm-5.2:{provider}")
+    assert llm._structured_json_mode(llm.default_request_params) == "object"
 
-        assert llm._structured_json_mode(llm.default_request_params) == "object"
 
-
-def test_huggingface_glm52_deepinfra_default_uses_xhigh_reasoning_effort():
-    llm = _make_hf_llm("zai-org/glm-5.2:deepinfra")
-
-    args = _hf_request_args(llm)
-    assert args["model"] == "zai-org/glm-5.2:deepinfra"
-    assert args["reasoning_effort"] == "xhigh"
+@pytest.mark.parametrize(
+    "model, reasoning, effort",
+    [
+        ("zai-org/glm-5.2:deepinfra", "xhigh", "xhigh"),
+        ("zai-org/glm-5.2:deepinfra", False, "none"),
+        ("zai-org/glm-5.2:zai-org", "high", "high"),
+        ("zai-org/glm-5.2:zai-org", False, "none"),
+        ("moonshotai/kimi-k2.5", False, "none"),
+        ("moonshotai/kimi-k2.6", False, "none"),
+        ("Qwen/Qwen3.5-397B-A17B", False, "none"),
+    ],
+)
+def test_huggingface_explicit_reasoning_maps_to_top_level_effort(model, reasoning, effort):
+    args = _hf_request_args(_make_hf_llm_with_reasoning(model, reasoning=reasoning))
+    assert args["reasoning_effort"] == effort
     assert "extra_body" not in args
 
 
-def test_huggingface_glm52_deepinfra_xhigh_reasoning_effort():
-    llm = _make_hf_llm_with_reasoning("zai-org/glm-5.2:deepinfra", reasoning="xhigh")
-
-    args = _hf_request_args(llm)
-    assert args["reasoning_effort"] == "xhigh"
-    assert "extra_body" not in args
-
-
-def test_huggingface_glm52_deepinfra_disable_reasoning_uses_none_effort():
-    llm = _make_hf_llm_with_reasoning("zai-org/glm-5.2:deepinfra", reasoning=False)
-
-    args = _hf_request_args(llm)
-    assert args["reasoning_effort"] == "none"
-    assert "extra_body" not in args
-
-
-def test_huggingface_glm52_fireworks_default_uses_reasoning_effort_only():
-    llm = _make_hf_llm("zai-org/glm-5.2:fireworks-ai")
-
-    args = _hf_request_args(llm)
-    assert args["model"] == "zai-org/glm-5.2:fireworks-ai"
-    assert args["reasoning_effort"] == "max"
-    assert "extra_body" not in args
-
-
-def test_huggingface_glm52_fireworks_passes_requested_reasoning_effort():
-    llm = _make_hf_llm_with_reasoning("zai-org/glm-5.2:fireworks-ai", reasoning="low")
-
-    args = _hf_request_args(llm)
-    assert args["reasoning_effort"] == "low"
-    assert "extra_body" not in args
-
-
-def test_huggingface_glm52_fireworks_disable_reasoning_uses_none_effort():
-    llm = _make_hf_llm_with_reasoning("zai-org/glm-5.2:fireworks-ai", reasoning=False)
-
-    args = _hf_request_args(llm)
-    assert args["reasoning_effort"] == "none"
-    assert "extra_body" not in args
-
-
-def test_huggingface_glm52_reasoning_effort():
-    llm = _make_hf_llm_with_reasoning("zai-org/glm-5.2:zai-org", reasoning="high")
-
-    args = _hf_request_args(llm)
-    extra_body = args.get("extra_body")
-    assert isinstance(extra_body, dict)
-    assert args["reasoning_effort"] == "high"
-    assert extra_body["thinking"] == {"type": "enabled", "clear_thinking": False}
-
-
-def test_huggingface_glm52_disable_reasoning():
-    llm = _make_hf_llm_with_reasoning("zai-org/glm-5.2:zai-org", reasoning=False)
-
-    args = _hf_request_args(llm)
-    extra_body = args.get("extra_body")
-    assert isinstance(extra_body, dict)
-    assert "reasoning_effort" not in args
-    assert extra_body["thinking"] == {"type": "disabled"}
-
-
-def test_huggingface_kimi25_disable_reasoning_toggle():
-    llm = _make_hf_llm_with_reasoning("moonshotai/kimi-k2.5", reasoning=False)
-
-    args = _hf_request_args(llm)
-    extra_body = args.get("extra_body")
-    assert isinstance(extra_body, dict)
-    assert extra_body["thinking"] == {"type": "disabled"}
-
-
-def test_huggingface_kimi25_default_reasoning_toggle_enabled():
-    llm = _make_hf_llm("moonshotai/kimi-k2.5")
-
-    args = _hf_request_args(llm)
-    extra_body = args.get("extra_body")
+@pytest.mark.parametrize(
+    "model, omitted_key",
+    [("moonshotai/kimi-k2.5", "thinking"), ("moonshotai/kimi-k2.6", "chat_template_kwargs")],
+)
+def test_huggingface_kimi_default_reasoning_omits_toggle(model, omitted_key):
+    extra_body = _hf_request_args(_make_hf_llm(model)).get("extra_body")
     if isinstance(extra_body, dict):
-        assert "thinking" not in extra_body
+        assert omitted_key not in extra_body
     else:
         assert extra_body is None
 
 
-def test_huggingface_kimi26_disable_reasoning_toggle():
-    llm = _make_hf_llm_with_reasoning("moonshotai/kimi-k2.6", reasoning=False)
-
-    args = _hf_request_args(llm)
-    extra_body = args.get("extra_body")
-    assert isinstance(extra_body, dict)
-    assert extra_body["chat_template_kwargs"] == {"thinking": False}
-
-
-def test_huggingface_kimi26_default_reasoning_toggle_enabled():
-    llm = _make_hf_llm("moonshotai/kimi-k2.6")
-
-    args = _hf_request_args(llm)
-    extra_body = args.get("extra_body")
-    if isinstance(extra_body, dict):
-        assert "chat_template_kwargs" not in extra_body
-    else:
-        assert extra_body is None
-
-
-def test_huggingface_qwen35_reasoning_toggle_uses_chat_template_kwargs_disabled():
-    llm = _make_hf_llm_with_reasoning("Qwen/Qwen3.5-397B-A17B", reasoning=False)
-
-    args = _hf_request_args(llm)
-    extra_body = args.get("extra_body")
-    assert isinstance(extra_body, dict)
-    assert extra_body["chat_template_kwargs"] == {"enable_thinking": False}
-
-
-def test_huggingface_qwen35_reasoning_toggle_uses_chat_template_kwargs_enabled():
+def test_huggingface_qwen35_reasoning_toggle_uses_provider_default():
     llm = _make_hf_llm_with_reasoning("Qwen/Qwen3.5-397B-A17B", reasoning=True)
 
     args = _hf_request_args(llm)
-    extra_body = args.get("extra_body")
-    assert isinstance(extra_body, dict)
-    assert extra_body["chat_template_kwargs"] == {"enable_thinking": True}
-
-
-def test_huggingface_gemma4_cerebras_reasoning_effort_enabled():
-    llm = _make_hf_llm_with_reasoning("google/gemma-4-31B-it:cerebras", reasoning="medium")
-
-    args = _hf_request_args(llm)
-    assert args["reasoning_effort"] == "medium"
-    assert args["model"] == "google/gemma-4-31B-it:cerebras"
     assert "extra_body" not in args
+    assert "reasoning_effort" not in args
 
 
-def test_huggingface_gemma4_cerebras_reasoning_effort_disabled():
-    llm = _make_hf_llm_with_reasoning("google/gemma-4-31B-it:cerebras", reasoning="none")
-
-    args = _hf_request_args(llm)
-    assert args["reasoning_effort"] == "none"
-
-
-def test_huggingface_gemma4_cerebras_default_reasoning_is_disabled():
-    llm = _make_hf_llm("google/gemma-4-31B-it:cerebras")
-
-    args = _hf_request_args(llm)
-    assert args["reasoning_effort"] == "none"
-
-
-def test_huggingface_chat_template_reasoning_preserves_existing_values() -> None:
+def test_huggingface_routed_reasoning_removes_legacy_chat_template() -> None:
     llm = _make_hf_llm_with_reasoning("Qwen/Qwen3.5-397B-A17B", reasoning=False)
     request_params = llm.default_request_params.model_copy(
         update={
@@ -1068,22 +1040,16 @@ def test_huggingface_chat_template_reasoning_preserves_existing_values() -> None
         None,
         request_params,
     )
-    extra_body = args.get("extra_body")
-
-    assert isinstance(extra_body, dict)
-    assert extra_body["chat_template_kwargs"] == {
-        "temperature": 0.2,
-        "enable_thinking": False,
-    }
+    assert args["reasoning_effort"] == "none"
+    assert "extra_body" not in args
 
 
-def test_huggingface_qwen35_default_reasoning_emits_chat_template_kwargs_enabled():
+def test_huggingface_qwen35_default_reasoning_uses_provider_default():
     llm = _make_hf_llm("Qwen/Qwen3.5-397B-A17B")
 
     args = _hf_request_args(llm)
-    extra_body = args.get("extra_body")
-    assert isinstance(extra_body, dict)
-    assert extra_body["chat_template_kwargs"] == {"enable_thinking": True}
+    assert "extra_body" not in args
+    assert "reasoning_effort" not in args
 
 
 def test_huggingface_deepseek_v4_pro_uses_reasoning_content_streaming_metadata():
@@ -1214,16 +1180,17 @@ def test_catalog_entries_are_internally_consistent() -> None:
     assert problems == []
 
 
-def test_runaway_tool_input_limit_applies_only_to_gpt_6_luna() -> None:
-    limits: dict[str, int | None] = {}
-    for model in ("gpt-6-luna", "gpt-6-sol", "gpt-6-astra", "gpt-5.6-luna", "grok-4.3"):
-        params = ModelDatabase.get_model_params(model)
-        assert params is not None
-        limits[model] = params.tool_input_stream_delta_limit
-    assert limits == {
-        "gpt-6-luna": 64_000,
-        "gpt-6-sol": None,
-        "gpt-6-astra": None,
-        "gpt-5.6-luna": None,
-        "grok-4.3": None,
-    }
+@pytest.mark.parametrize(
+    "model, limit",
+    [
+        ("gpt-6-luna", 64_000),
+        ("gpt-6-sol", None),
+        ("gpt-6-astra", None),
+        ("gpt-5.6-luna", None),
+        ("grok-4.3", None),
+    ],
+)
+def test_runaway_tool_input_limit_applies_only_to_gpt_6_luna(model: str, limit: int | None) -> None:
+    params = ModelDatabase.get_model_params(model)
+    assert params is not None
+    assert params.tool_input_stream_delta_limit == limit

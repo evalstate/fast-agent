@@ -3,14 +3,17 @@ from __future__ import annotations
 import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, create_autospec
 
 import pytest
 from mcp_types import CallToolResult
 
-from fast_agent.agents.agent_types import AgentConfig
+from fast_agent.agents.agent_types import AgentConfig, AgentType
 from fast_agent.agents.workflow.parallel_agent import ParallelAgent
 from fast_agent.core.agent_app import AgentApp
+from fast_agent.core.harness import HarnessSession
 from fast_agent.integrations import herdr_lifecycle
+from fast_agent.llm.prompt_cache import uses_openai_minimum_cache_ttl
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.usage_tracking import (
     CompletionTokenUsage,
@@ -22,6 +25,7 @@ from fast_agent.llm.usage_tracking import (
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.plugins.models import PluginPostUserTurnSpec
+from fast_agent.session import SessionManager
 from fast_agent.ui.turn_usage_display import (
     TurnUsageDisplay,
     format_regular_turn_usage,
@@ -73,9 +77,7 @@ def test_regular_agent_usage_displays_last_turn_when_no_turn_start_index() -> No
 
     assert display is not None
     output = format_regular_turn_usage(display)
-    assert "Last:[/dim] [blue]▶ 100[/blue] input" in output
-    assert "[green]◀ 20[/green] output" in output
-    assert "· 1 tool call" in output
+    assert output == "[dim] ─ [/dim]1[dim] tool · [/dim]100[dim] in · [/dim]20[dim] out[/dim]"
 
 
 def test_regular_agent_usage_displays_turn_delta_with_context_percentage() -> None:
@@ -89,9 +91,9 @@ def test_regular_agent_usage_displays_turn_delta_with_context_percentage() -> No
 
     assert display is not None
     output = format_regular_turn_usage(display)
-    assert "[blue]▶ 50[/blue] input" in output
-    assert "[green]◀ 10[/green] output" in output
-    assert "· 2 tool calls · context 30.0%" in output
+    assert output == (
+        "[dim] ─ [/dim]2[dim] tools · [/dim]50[dim] in · [/dim]10[dim] out · ctx [/dim]30%"
+    )
 
 
 def test_regular_agent_usage_breaks_out_subagents_used_during_turn() -> None:
@@ -124,10 +126,10 @@ def test_regular_agent_usage_breaks_out_subagents_used_during_turn() -> None:
     assert delegated.input_tokens == 300
     assert delegated.context_percentage is None
     lines = format_regular_turn_usage_with_subagents(total, delegated)
-    assert lines[0].startswith("[dim]Last:[/dim]")
-    assert "▶ 400" in lines[0]
-    assert "└─ subagents:" in lines[1]
-    assert "▶ 300" in lines[1]
+    assert lines[0].startswith("[dim] ─ [/dim]")
+    assert "400[dim] in" in lines[0]
+    assert lines[1].startswith("[dim]   ⑂ subagents [/dim]")
+    assert "300[dim] in" in lines[1]
 
 
 def test_plugin_usage_uses_parent_total_without_double_counting_subagents() -> None:
@@ -247,6 +249,180 @@ async def test_interactive_send_runs_post_user_turn_plugin_once_and_quiet_send_s
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("use_harness", [False, True], ids=["direct", "harness"])
+async def test_interactive_post_user_turn_plugin_receives_active_session_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_harness: bool,
+) -> None:
+    hook = tmp_path / "hook.py"
+    hook.write_text(
+        "def display(ctx):\n    return ctx.session_id or 'no session'\n",
+        encoding="utf-8",
+    )
+    agent = _agent(UsageAccumulator())
+    agent.agent_type = AgentType.BASIC
+    agent.send = AsyncMock(return_value="done")
+    app = AgentApp(
+        {"assistant": agent},
+        plugin_post_user_turn=[PluginPostUserTurnSpec("session", f"{hook}:display")],
+    )
+    harness = create_autospec(HarnessSession, instance=True) if use_harness else None
+    if harness is not None:
+        harness.send.return_value = "done"
+        harness.session_manager = None
+        harness.id = ""
+
+    displayed: list[str] = []
+    monkeypatch.setattr(
+        "fast_agent.ui.turn_usage_display.display_plugin_post_user_turn", displayed.append
+    )
+    monkeypatch.setattr(
+        "fast_agent.integrations.herdr_session.report_session", lambda *a, **kw: None
+    )
+    session_manager = SessionManager(cwd=tmp_path, home_override=tmp_path / ".fast-agent")
+
+    class _InteractivePrompt:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        async def prompt_loop(self, *, send_func, **_kwargs) -> str:
+            await send_func("before session", "assistant")
+            session_manager.create_session()
+            return await send_func("in session", "assistant")
+
+    monkeypatch.setattr("fast_agent.ui.interactive_prompt.InteractivePrompt", _InteractivePrompt)
+
+    try:
+        result = await app.interactive(
+            agent_name="assistant", session_manager=session_manager, harness_session=harness
+        )
+        session = session_manager.current_session
+        assert session is not None
+        assert result == "done"
+        assert displayed == ["no session", session.session_id]
+    finally:
+        session_manager.close()
+
+
+@pytest.mark.asyncio
+async def test_interactive_post_user_turn_plugin_falls_back_to_harness_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hook = tmp_path / "hook.py"
+    hook.write_text(
+        "def display(ctx):\n    return ctx.session_id or 'no session'\n",
+        encoding="utf-8",
+    )
+    agent = _agent(UsageAccumulator())
+    agent.agent_type = AgentType.BASIC
+    agent.send = AsyncMock(return_value="done")
+    app = AgentApp(
+        {"assistant": agent},
+        plugin_post_user_turn=[PluginPostUserTurnSpec("session", f"{hook}:display")],
+    )
+    session_manager = SessionManager(cwd=tmp_path, home_override=tmp_path / ".fast-agent")
+    harness = create_autospec(HarnessSession, instance=True)
+    harness.send.return_value = "done"
+    harness.id = "harness-transient-id"
+    harness.session_manager = session_manager
+
+    displayed: list[str] = []
+    monkeypatch.setattr(
+        "fast_agent.ui.turn_usage_display.display_plugin_post_user_turn", displayed.append
+    )
+    monkeypatch.setattr(
+        "fast_agent.integrations.herdr_session.report_session", lambda *a, **kw: None
+    )
+
+    class _InteractivePrompt:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        async def prompt_loop(self, *, send_func, **_kwargs) -> str:
+            await send_func("before persisted session", "assistant")
+            session_manager.create_session()
+            return await send_func("after persisted session", "assistant")
+
+    monkeypatch.setattr("fast_agent.ui.interactive_prompt.InteractivePrompt", _InteractivePrompt)
+
+    try:
+        result = await app.interactive(agent_name="assistant", harness_session=harness)
+        session = session_manager.current_session
+        assert session is not None
+        assert result == "done"
+        assert displayed == ["harness-transient-id", session.session_id]
+    finally:
+        session_manager.close()
+
+
+@pytest.mark.asyncio
+async def test_interactive_send_renders_post_user_turn_plugin_images(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fast_agent.command_actions import PluginCommandActionImage
+    from fast_agent.config import Settings, TerminalImageSettings
+    from fast_agent.ui import turn_usage_display
+
+    image_path = tmp_path / "diagram.png"
+    image_path.write_bytes(b"fake-png")
+    hook = tmp_path / "hook.py"
+    hook.write_text(
+        "from fast_agent.command_actions import PluginCommandActionImage\n"
+        "from fast_agent.plugins import PluginPostUserTurnOutput\n"
+        "\n"
+        "def display(ctx):\n"
+        "    return PluginPostUserTurnOutput(\n"
+        f"        images=(PluginCommandActionImage(source={image_path.as_posix()!r}, label='Diagram'),),\n"
+        "    )\n",
+        encoding="utf-8",
+    )
+    captured: list[tuple[list[PluginCommandActionImage], TerminalImageSettings | None]] = []
+
+    def fake_display_images(images, *, settings):
+        captured.append((list(images), settings))
+
+    monkeypatch.setattr(
+        turn_usage_display,
+        "display_plugin_post_user_turn_images",
+        fake_display_images,
+    )
+
+    settings = Settings()
+    settings.logger.terminal_images = TerminalImageSettings(backend="kitty")
+    usage = UsageAccumulator()
+    usage_agent = _agent(usage)
+    usage_agent.context = SimpleNamespace(config=settings)
+
+    app = AgentApp(
+        {"assistant": usage_agent},
+        plugin_post_user_turn=[
+            PluginPostUserTurnSpec("mermaid", f"{hook}:display"),
+        ],
+    )
+
+    async def send(_message, _request_params) -> str:
+        usage.add_turn(_turn(prompt_tokens=10, completion_tokens=1))
+        return "done"
+
+    usage_agent.send = send
+
+    await app._send_interactive_message(
+        "draw",
+        "assistant",
+        request_params=None,
+        show_usage=True,
+    )
+
+    assert len(captured) == 1
+    images, passed_settings = captured[0]
+    assert images == [PluginCommandActionImage(source=image_path.as_posix(), label="Diagram")]
+    assert passed_settings is not None and passed_settings.backend == "kitty"
+
+
+@pytest.mark.asyncio
 async def test_post_user_turn_plugin_receives_only_the_completed_turn_messages(
     tmp_path: Path,
 ) -> None:
@@ -308,8 +484,8 @@ def test_regular_agent_usage_displays_cache_percentage_and_ttl() -> None:
 
     assert display is not None
     output = format_regular_turn_usage(display)
-    assert "(cache 5%, wrote 10)" in output
-    assert "· cache TTL " in output
+    assert "100[dim] in, [/dim]5%[dim] cached, [/dim]10[dim] cache write" in output
+    assert "· cache ttl [/dim]" in output
     assert "^" not in output
     assert "*" not in output
 
@@ -343,8 +519,7 @@ def test_usage_display_compacts_counts_at_one_million() -> None:
         )
     )
 
-    assert "▶ 1.23M" in display
-    assert "◀ 1.00M" in display
+    assert display == "1.2M[dim] in · [/dim]1.0M[dim] out[/dim]"
 
 
 def test_openai_responses_usage_displays_documented_minimum_cache_ttl() -> None:
@@ -364,7 +539,7 @@ def test_openai_responses_usage_displays_documented_minimum_cache_ttl() -> None:
     display = app._collect_agent_turn_usage(app["assistant"], None)
 
     assert display is not None
-    assert "cache TTL 30m+" in format_regular_turn_usage(display)
+    assert "cache ttl [/dim]30m+" in format_regular_turn_usage(display)
 
 
 @pytest.mark.parametrize(
@@ -379,7 +554,7 @@ def test_openai_minimum_cache_ttl_model_range(
     model: str,
     uses_minimum_ttl: bool,
 ) -> None:
-    assert AgentApp._uses_openai_minimum_cache_ttl(model) is uses_minimum_ttl
+    assert uses_openai_minimum_cache_ttl(model) is uses_minimum_ttl
 
 
 def test_older_openai_responses_usage_omits_org_dependent_cache_ttl() -> None:
@@ -399,4 +574,4 @@ def test_older_openai_responses_usage_omits_org_dependent_cache_ttl() -> None:
     display = app._collect_agent_turn_usage(app["assistant"], None)
 
     assert display is not None
-    assert "cache TTL" not in format_regular_turn_usage(display)
+    assert "cache ttl" not in format_regular_turn_usage(display)

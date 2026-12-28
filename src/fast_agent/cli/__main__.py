@@ -6,40 +6,15 @@ from fast_agent.cli.constants import (
     GO_SPECIFIC_OPTIONS,
     KNOWN_SUBCOMMANDS,
     normalize_convenience_flag_args,
+    normalize_model_flag_args,
     normalize_resume_flag_args,
+    option_value_step,
 )
 from fast_agent.cli.main import LAZY_SUBCOMMANDS, app
 from fast_agent.constants import FAST_AGENT_SHELL_CHILD_ENV
 from fast_agent.utils.async_utils import configure_uvloop, ensure_event_loop
 
 # if the arguments would work with "go" we'll just route to it
-
-_OPTIONS_WITHOUT_VALUES = {
-    "--no-home",
-    "--shell",
-    "--no-shell",
-    "--subagents",
-    "--no-subagents",
-    "--watch",
-    "--reload",
-    "--a2a-oauth",
-    "--no-a2a-oauth",
-    "-x",
-}
-
-_LONG_OPTIONS_WITH_VALUES = {
-    option
-    for option in GO_SPECIFIC_OPTIONS
-    if option.startswith("--") and option not in _OPTIONS_WITHOUT_VALUES
-}
-
-_SHORT_OPTIONS_WITH_VALUES = {
-    option
-    for option in GO_SPECIFIC_OPTIONS
-    if option.startswith("-")
-    and not option.startswith("--")
-    and option not in _OPTIONS_WITHOUT_VALUES
-}
 
 
 def _normalize_root_serve_args(args: list[str]) -> None:
@@ -65,7 +40,7 @@ def _normalize_root_serve_args(args: list[str]) -> None:
             args.insert(index, "serve")
             _apply_root_serve_transport(args, index + 1, transport)
             return
-        index += 1
+        index += option_value_step(args, index)
 
 
 def _apply_root_serve_transport(
@@ -91,26 +66,8 @@ def _first_positional_argument(arguments: list[str]) -> str | None:
         if arg == "--":
             return arguments[index + 1] if index + 1 < len(arguments) else None
 
-        if arg.startswith("--"):
-            if "=" in arg:
-                index += 1
-                continue
-            if arg in _LONG_OPTIONS_WITH_VALUES:
-                index += 2
-                continue
-            index += 1
-            continue
-
         if arg.startswith("-") and arg != "-":
-            option = arg[:2]
-            if option in _SHORT_OPTIONS_WITH_VALUES:
-                # Short options with attached value (e.g., ``-mhello``) consume one token.
-                if len(arg) > 2:
-                    index += 1
-                else:
-                    index += 2
-                continue
-            index += 1
+            index += option_value_step(arguments, index)
             continue
 
         return arg
@@ -118,8 +75,28 @@ def _first_positional_argument(arguments: list[str]) -> str | None:
     return None
 
 
+def _find_first_go_option_index(args: list[str], *, start_index: int = 1) -> int | None:
+    """Return the index of the first go-specific option token, skipping option values."""
+    index = start_index
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            return None
+        if (arg in GO_SPECIFIC_OPTIONS) or any(
+            arg.startswith(opt + "=") for opt in GO_SPECIFIC_OPTIONS
+        ):
+            return index
+        index += option_value_step(args, index)
+    return None
+
+
 def main():
     """Main entry point that handles auto-routing to 'go' command."""
+    from fast_agent.cli.runtime.program_resume import capture_cli_invocation
+    from fast_agent.integrations.program_resume import capture_program_resume_token
+
+    capture_program_resume_token()
+    capture_cli_invocation(sys.argv)
     if os.getenv(FAST_AGENT_SHELL_CHILD_ENV):
         print(
             "fast-agent is already running inside a fast-agent shell command. "
@@ -150,26 +127,14 @@ def main():
         explicit_subcommand = _first_positional_argument(sys.argv[1:])
 
         # Only auto-route if any known go-specific options are present
-        has_go_options = any(
-            (arg in GO_SPECIFIC_OPTIONS)
-            or any(arg.startswith(opt + "=") for opt in GO_SPECIFIC_OPTIONS)
-            for arg in sys.argv[1:]
-        )
-
-        if (explicit_subcommand not in known_commands) and has_go_options:
-            # Find where to insert 'go' - before the first go-specific option
-            insert_pos = 1
-            for i, arg in enumerate(sys.argv[1:], 1):
-                if (arg in GO_SPECIFIC_OPTIONS) or any(
-                    arg.startswith(opt + "=") for opt in GO_SPECIFIC_OPTIONS
-                ):
-                    insert_pos = i
-                    break
-            # Auto-route to go command
+        insert_pos = _find_first_go_option_index(sys.argv, start_index=1)
+        if (explicit_subcommand not in known_commands) and insert_pos is not None:
+            # Auto-route to go command before the first go-specific option
             sys.argv.insert(insert_pos, "go")
 
         if _first_positional_argument(sys.argv[1:]) == "go":
             normalize_resume_flag_args(sys.argv, start_index=1)
+            normalize_model_flag_args(sys.argv, start_index=1)
 
     try:
         app()
@@ -177,5 +142,16 @@ def main():
         raise SystemExit(130) from None
 
 
+def standalone_main() -> None:
+    """Process entry point; embedded callers of main() never opt into GC changes."""
+    policy = os.getenv("FAST_AGENT_SHUTDOWN", "auto")
+    if sys.implementation.name == "cpython" and policy in ("auto", "fast"):
+        from fast_agent.cli.fast_exit import run_standalone
+
+        run_standalone(main, policy)
+    else:
+        main()
+
+
 if __name__ == "__main__":
-    main()
+    standalone_main()

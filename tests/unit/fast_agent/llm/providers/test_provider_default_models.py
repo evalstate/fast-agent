@@ -30,7 +30,6 @@ from fast_agent.llm.provider.google.llm_google_native import GoogleNativeLLM
 from fast_agent.llm.provider.openai.llm_azure import AzureOpenAILLM
 from fast_agent.llm.provider.openai.llm_deepseek import DeepSeekResponsesLLM
 from fast_agent.llm.provider.openai.llm_generic import GenericLLM
-from fast_agent.llm.provider.openai.llm_google_oai import GoogleOaiLLM
 from fast_agent.llm.provider.openai.llm_huggingface import HuggingFaceLLM
 from fast_agent.llm.provider.openai.llm_openai import OpenAILLM
 from fast_agent.llm.provider.openai.llm_openrouter import OpenRouterLLM
@@ -69,10 +68,6 @@ def test_provider_defaults_use_global_max_iterations() -> None:
 
     assert (
         GenericLLM(context=context).default_request_params.max_iterations == DEFAULT_MAX_ITERATIONS
-    )
-    assert (
-        GoogleOaiLLM(context=context).default_request_params.max_iterations
-        == DEFAULT_MAX_ITERATIONS
     )
     assert (
         GoogleNativeLLM(context=context).default_request_params.max_iterations

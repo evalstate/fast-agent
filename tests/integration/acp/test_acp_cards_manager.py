@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import json
-import subprocess
 from dataclasses import dataclass, field
-from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from fast_agent.acp.slash_commands import SlashCommandHandler
-from fast_agent.commands.context import StaticAgentProvider
-from fast_agent.config import get_settings
 from fast_agent.utils.markdown import escape_markdown_text
+from tests.support.acp_slash import make_provider_slash_handler, settings_from
+from tests.support.git_fixtures import commit_all as _commit_all
+from tests.support.git_fixtures import init_git_repo as _init_repo
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from fast_agent.acp.slash_commands import SlashCommandHandler
 
 
 @dataclass
@@ -33,49 +36,8 @@ class StubAgent:
         self.message_history = list(messages)
 
 
-class _StubAppProvider(StaticAgentProvider):
-    def __init__(self, agents: dict[str, object]) -> None:
-        super().__init__(agents)
-        self.card_collision_warnings: list[str] = []
-
-
-@dataclass
-class StubAgentInstance:
-    agents: dict[str, Any] = field(default_factory=dict)
-    app: Any = None
-
-    def __post_init__(self) -> None:
-        if self.app is None:
-            self.app = _StubAppProvider(self.agents)
-
-
-def _handler(instance: StubAgentInstance, agent_name: str) -> SlashCommandHandler:
-    return SlashCommandHandler(
-        "test-session",
-        cast("Any", instance),
-        agent_name,
-    )
-
-
-def _git(repo: Path, *args: str) -> str:
-    result = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return result.stdout.strip()
-
-
-def _init_repo(repo: Path) -> None:
-    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True, text=True)
-    _git(repo, "config", "user.email", "tests@example.com")
-    _git(repo, "config", "user.name", "Test User")
-
-
-def _commit_all(repo: Path, message: str) -> None:
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", message)
+def _handler() -> SlashCommandHandler:
+    return make_provider_slash_handler({"test-agent": StubAgent(name="test-agent")}, "test-agent")
 
 
 @pytest.mark.integration
@@ -133,11 +95,8 @@ async def test_cards_add_and_remove(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    get_settings(config_path=str(config_path))
-    try:
-        agent = StubAgent(name="test-agent")
-        instance = StubAgentInstance(agents={"test-agent": agent})
-        handler = _handler(instance, "test-agent")
+    with settings_from(config_path):
+        handler = _handler()
 
         add_response = await handler.execute_command("packs", "add alpha")
         assert "Installed card pack: alpha" in add_response
@@ -149,8 +108,6 @@ async def test_cards_add_and_remove(tmp_path: Path) -> None:
         remove_response = await handler.execute_command("packs", "remove")
         assert "Removed card pack: alpha" in remove_response
         assert not (home_root / "agent-cards" / "alpha.md").exists()
-    finally:
-        get_settings(config_path=str(Path(__file__).parent / "fastagent.config.yaml"))
 
 
 @pytest.mark.integration
@@ -171,11 +128,8 @@ async def test_cards_registry_numbered_selection(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    get_settings(config_path=str(config_path))
-    try:
-        agent = StubAgent(name="test-agent")
-        instance = StubAgentInstance(agents={"test-agent": agent})
-        handler = _handler(instance, "test-agent")
+    with settings_from(config_path):
+        handler = _handler()
 
         registry_list = await handler.execute_command("packs", "registry")
         assert "\\[ 1\\]" in registry_list
@@ -187,5 +141,3 @@ async def test_cards_registry_numbered_selection(tmp_path: Path) -> None:
 
         invalid = await handler.execute_command("packs", "registry 99")
         assert "Invalid registry number" in invalid
-    finally:
-        get_settings(config_path=str(Path(__file__).parent / "fastagent.config.yaml"))

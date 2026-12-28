@@ -5,7 +5,7 @@ Decorator for LlmAgent, normalizes PromptMessageExtended, allows easy extension 
 import inspect
 import json
 from collections import Counter, defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Any,
+    Literal,
     Self,
     TypeVar,
 )
@@ -27,32 +28,38 @@ if TYPE_CHECKING:
     from fast_agent.hooks.lifecycle_hook_types import LifecycleHookType
     from fast_agent.session.trajectory import TrajectoryRecord
 
-from mcp import ListToolsResult, Tool
 from mcp_types import (
+    AudioContent,
     CallToolResult,
     ContentBlock,
     EmbeddedResource,
     GetPromptResult,
     ImageContent,
+    ListToolsResult,
     Prompt,
     PromptMessage,
     ReadResourceResult,
     ResourceLink,
     TextContent,
     TextResourceContents,
+    Tool,
 )
 from opentelemetry import trace
 from pydantic import BaseModel
 
+import fast_agent.trace as run_trace
 from fast_agent.agents.agent_types import AgentConfig, AgentType
 from fast_agent.constants import (
     CONTROL_MESSAGE_SAVE_HISTORY,
     FAST_AGENT_ALERT_CHANNEL,
     FAST_AGENT_ERROR_CHANNEL,
     FAST_AGENT_REMOVED_METADATA_CHANNEL,
+    FAST_AGENT_TOOL_MEDIA_MESSAGE,
 )
 from fast_agent.context import Context
+from fast_agent.core.cache_warmer import CacheWarmer
 from fast_agent.core.exceptions import AgentConfigError
+from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.model_resolution import get_context_model_references, resolve_model_reference
 from fast_agent.hooks.hook_messages import show_hook_failure
@@ -63,23 +70,45 @@ from fast_agent.interfaces import (
     StreamingAgentProtocol,
     ToolRunnerHookCapable,
 )
+from fast_agent.llm.prompt_cache import PromptCacheWarmError
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.stream_types import StreamChunk
 from fast_agent.llm.structured_schema import validate_json_schema_definition
-from fast_agent.llm.usage_tracking import UsageAccumulator
+from fast_agent.llm.usage_tracking import TurnUsage, UsageAccumulator
+from fast_agent.mcp.common import AgentSamplingTarget
 from fast_agent.mcp.helpers.content_helpers import normalize_to_extended_list, text_content
-from fast_agent.mcp.mime_utils import is_text_mime_type
+from fast_agent.mcp.mime_utils import is_text_mime_type, normalize_mime_type
 from fast_agent.mcp.prompt_metadata import prompt_display_name
+from fast_agent.trace.capability import CapabilityRemoval, record_capability_removals
+from fast_agent.trace.runtime import copy_for_inference
 from fast_agent.types import PromptMessageExtended, RequestParams
+from fast_agent.types.llm_stop_reason import LlmStopReason
 from fast_agent.utils.count_display import plural_label
 
 # Define a TypeVar for models
 ModelT = TypeVar("ModelT", bound=BaseModel)
 
 LLM = TypeVar("LLM", bound=FastAgentLLMProtocol)
+_ReactiveResultT = TypeVar("_ReactiveResultT")
 
 
 logger = get_logger(__name__)
+
+
+def _trace_outcome(response: PromptMessageExtended) -> None:
+    """A turn can stop unsuccessfully without raising, including after a tool call."""
+    if not run_trace.enabled():
+        return
+    if response.stop_reason == LlmStopReason.CANCELLED:
+        run_trace.outcome("cancelled")
+    elif response.stop_reason == LlmStopReason.MAX_ITERATIONS:
+        run_trace.outcome("max_steps")
+    elif response.stop_reason in (
+        LlmStopReason.ERROR,
+        LlmStopReason.TIMEOUT,
+        LlmStopReason.SAFETY,
+    ):
+        run_trace.outcome("error")
 
 
 class StreamingAgentMixin(StreamingAgentProtocol):
@@ -141,6 +170,8 @@ class _RemovedBlock:
     source: str
     tool_id: str | None
     block: ContentBlock
+    ordinal: int
+    placeholder: bool = False
 
 
 @dataclass(frozen=True)
@@ -165,6 +196,24 @@ class _CallContext:
     summary: RemovedContentSummary | None
 
 
+_AttachmentScope = Literal["same_model", "same_connection", "new_connection"]
+_PORTABLE_ATTACHMENT_KWARGS = frozenset({"verb"})
+_CONNECTION_ATTACHMENT_KWARGS = frozenset({"api_key", "base_url", "default_headers"})
+_PROVIDER_CONNECTION_KWARGS = {Provider.BEDROCK: frozenset({"profile", "region"})}
+
+
+def _handoff_attachment_kwargs(
+    kwargs: Mapping[str, Any], scope: _AttachmentScope, provider: Provider
+) -> dict[str, Any]:
+    if scope == "same_model":
+        return dict(kwargs)
+    allowed = _PORTABLE_ATTACHMENT_KWARGS
+    if scope == "same_connection":
+        allowed |= _CONNECTION_ATTACHMENT_KWARGS
+        allowed |= _PROVIDER_CONNECTION_KWARGS.get(provider, frozenset())
+    return {key: value for key, value in kwargs.items() if key in allowed}
+
+
 class LlmDecorator(StreamingAgentMixin, AgentProtocol):
     """
     A pure delegation wrapper around LlmAgent instances.
@@ -187,9 +236,12 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         self._name = self.config.name
         self._tracer = trace.get_tracer(__name__)
         self._instruction = self.config.instruction
+        self._instruction_context: dict[str, str] = {}
 
         # Agent-owned conversation state (PromptMessageExtended only)
         self._message_history: list[PromptMessageExtended] = []
+        # Advances at the synchronous commit boundary, before response rendering can await.
+        self._history_commit_count = 0
 
         # Optional registry for cross-agent lookups (populated by AgentApp)
         self._agent_registry: Mapping[str, AgentProtocol] | None = None
@@ -206,6 +258,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         self._lifecycle_hooks: "AgentLifecycleHooks | None" = None
         self._session_history_persistence_enabled = True
         self._subagent_usage_accumulator = UsageAccumulator()
+        self.cache_warmer = CacheWarmer(self)
         self._capture_subagent_trajectories = False
         self._subagent_trajectory_records: list["TrajectoryRecord"] = []
 
@@ -266,6 +319,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
             if inspect.isawaitable(close_result):
                 await close_result
         except Exception as exc:
+            block_fast_exit("llm.close.failed")
             logger.debug(
                 "Failed to close LLM resources during agent shutdown",
                 name=self._name,
@@ -322,12 +376,22 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
             if hook_descriptor.raises_on_failure:
                 logger.exception("Lifecycle hook failed", hook_type=hook_type)
                 raise AgentConfigError(f"Lifecycle hook '{hook_type}' failed", str(exc)) from exc
+            block_fast_exit("agent.shutdown_hook.failed")
             logger.exception("Lifecycle hook failed during shutdown", hook_type=hook_type)
 
     @property
     def instruction(self) -> str:
         """Return the agent's instruction/system prompt."""
         return self._instruction
+
+    @property
+    def instruction_context(self) -> dict[str, str]:
+        """Context values retained for instruction template refreshes."""
+        return self._instruction_context
+
+    def set_instruction_context(self, context: dict[str, str]) -> None:
+        """Retain shared template values across model changes and cloning."""
+        self._instruction_context.update(context)
 
     def set_instruction(self, instruction: str) -> None:
         """Set the agent's instruction/system prompt."""
@@ -338,6 +402,22 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
             self._llm.instruction = instruction
             self._llm.default_request_params.system_prompt = instruction
 
+    def restore_request_params(self, params: RequestParams) -> None:
+        """Restore session settings as the source for later switches and clones."""
+        self.config.use_history = params.use_history
+        self._default_request_params = self.config.default_request_params = params.model_copy(
+            deep=True
+        )
+        if self._llm is not None:
+            self._llm.default_request_params = params.model_copy(deep=True)
+        if self._llm_attach_kwargs is not None:
+            overrides = self._llm_attach_kwargs.get("request_params")
+            if isinstance(overrides, RequestParams):
+                overrides.model_fields_set.difference_update(
+                    params.for_model_handoff().model_fields_set
+                )
+                overrides.model_fields_set.discard("streaming_timeout")
+
     async def set_model(self, model: str | None) -> None:
         """Set the default model for this agent and reattach the LLM if needed."""
         if model is None:
@@ -346,41 +426,78 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
                 self._default_request_params.model = None
             return
 
-        from fast_agent.llm.model_factory import ModelFactory, with_run_model_endpoint
+        await self._reattach_llm(self, model)
 
-        model_with_aliases = resolve_model_reference(
-            model,
-            get_context_model_references(self._context),
-        )
-        resolved_model = ModelFactory.resolve_model_spec(model_with_aliases)
-        wire_model = resolved_model.wire_model_name
+    async def set_model_for_new_session(
+        self, model: str, *, start_session: Callable[[], Awaitable[None]]
+    ) -> None:
+        """Validate the candidate for a fresh session before starting that session."""
+        await self._reattach_llm(self, model, start_session=start_session)
 
-        if self._llm_attach_kwargs is None:
+    async def _reattach_llm(
+        self,
+        target: "LlmDecorator",
+        model: str | None,
+        *,
+        start_session: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        """Attach a clone or a new model using the same inheritance rules."""
+        factory = self._llm_factory_ref
+        if factory is None or self._llm_attach_kwargs is None:
             raise RuntimeError("LLM attachment parameters missing despite factory being available")
 
         attach_kwargs = dict(self._llm_attach_kwargs)
-        request_params = attach_kwargs.pop("request_params", None)
-        if request_params is not None:
-            request_params = deepcopy(request_params)
-            request_params.model = wire_model
+        request_params: RequestParams | None = attach_kwargs.pop("request_params", None)
+        source_llm = self._require_llm()
+        source = source_llm.resolved_model
+        run_url = source_llm.run_model_base_url
+        leaves_run_endpoint = run_url is not None and target.name != self.name
+        if model is None:
+            if leaves_run_endpoint:
+                await target.attach_llm(
+                    factory,
+                    request_params=request_params,
+                    _attachment_scope="new_connection",
+                    **_handoff_attachment_kwargs(attach_kwargs, "new_connection", source.provider),
+                )
+            else:
+                await target.attach_llm(
+                    factory, request_params=deepcopy(request_params), **attach_kwargs
+                )
+            return
 
-        llm_factory = ModelFactory.create_factory(model_with_aliases)
-        if self._llm is not None and self._llm.run_model_base_url is not None:
-            llm_factory = with_run_model_endpoint(
-                llm_factory,
-                agent_name=self.name,
-                base_url=self._llm.run_model_base_url,
-            )
+        from fast_agent.llm.model_factory import ModelFactory, with_run_model_endpoint
 
-        await self.attach_llm(
-            llm_factory,
-            model=wire_model,
-            request_params=request_params,
-            **attach_kwargs,
+        resolved = ModelFactory.resolve_model_spec(
+            resolve_model_reference(model, get_context_model_references(self._context))
         )
-        self.config.model = model
-        if self._default_request_params:
-            self._default_request_params.model = wire_model
+        if (
+            leaves_run_endpoint
+            or source.provider != resolved.provider
+            or source.overlay != resolved.overlay
+        ):
+            scope: _AttachmentScope = "new_connection"
+        elif source.wire_model_name == resolved.wire_model_name or (
+            not source.model_config.model_name and not resolved.model_config.model_name
+        ):
+            # Provider-only selections fill in the wire name at construction.
+            scope = "same_model"
+        else:
+            scope = "same_connection"
+
+        factory = ModelFactory.create_factory_for_resolved_model(resolved)
+        if scope != "new_connection" and run_url is not None:
+            factory = with_run_model_endpoint(factory, agent_name=self.name, base_url=run_url)
+
+        await target.attach_llm(
+            factory,
+            model=resolved.wire_model_name or None,
+            request_params=request_params,
+            _attachment_scope=scope,
+            _selected_model=model,
+            _start_session=start_session,
+            **_handoff_attachment_kwargs(attach_kwargs, scope, resolved.provider),
+        )
 
     @property
     def agent_type(self) -> AgentType:
@@ -416,6 +533,10 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         llm_factory: LLMFactoryProtocol,
         model: str | None = None,
         request_params: RequestParams | None = None,
+        *,
+        _attachment_scope: _AttachmentScope | None = None,
+        _selected_model: str | None = None,
+        _start_session: Callable[[], Awaitable[None]] | None = None,
         **additional_kwargs,
     ) -> FastAgentLLMProtocol:
         """
@@ -435,36 +556,71 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         Returns:
             The created LLM instance
         """
-        # Merge parameters with proper precedence
-        effective_params = self._merge_request_params(
-            self._default_request_params, request_params, model
-        )
+        default_params = self._default_request_params
+        new_model = _attachment_scope in ("same_connection", "new_connection")
+        if new_model:
+            if default_params is not None:
+                default_params = default_params.for_model_handoff()
+            if request_params is not None:
+                request_params = request_params.for_model_handoff()
+        if _attachment_scope is not None and request_params is not None:
+            request_params = request_params.model_copy(update={"model": model}, deep=True)
+        effective_params = self._merge_request_params(default_params, request_params, model)
 
         # Create and validate the LLM before replacing the active attachment.
         llm = llm_factory(
             agent=self, request_params=effective_params, context=self._context, **additional_kwargs
         )
-        self._validate_llm_attachment(llm)
-        self._llm = llm
+        self._validate_llm_attachment(llm, for_new_session=_start_session is not None)
 
-        # Store attachment details for future cloning
-        self._llm_factory_ref = llm_factory
+        # Keep only caller-provided overrides so reattachment can recompute model defaults.
         attach_kwargs: dict[str, Any] = dict(additional_kwargs)
-        # Keep only caller-provided overrides so reattachment can recompute
-        # model-specific defaults (e.g. overlay maxTokens) for the new model.
-        attach_kwargs["request_params"] = (
-            deepcopy(request_params) if request_params is not None else None
-        )
+        attach_kwargs["request_params"] = deepcopy(request_params)
+        if _start_session is not None:
+            await _start_session()
+
+        self._llm = llm
+        if new_model:
+            self._default_request_params = self.config.default_request_params = default_params
+        if _selected_model is not None:
+            self.config.model = _selected_model
+            if self._default_request_params is not None:
+                self._default_request_params.model = llm.model_name
+        self._llm_factory_ref = llm_factory
         self._llm_attach_kwargs = attach_kwargs
         self._on_llm_attached(self._llm)
 
+        from fast_agent.core.instruction_utils import apply_instruction_context
+
+        # Explicit request-level prompts take precedence over the agent template.
+        if request_params is None or request_params.system_prompt is None:
+            await apply_instruction_context([self], self.instruction_context)
+
         return self._llm
 
-    def _validate_llm_attachment(self, llm: FastAgentLLMProtocol) -> None:
+    def _validate_llm_attachment(
+        self, llm: FastAgentLLMProtocol, *, for_new_session: bool = False
+    ) -> None:
         """Hook for subclasses to reject an LLM before it becomes active."""
 
     def _on_llm_attached(self, llm: FastAgentLLMProtocol) -> None:
         """Hook for subclasses that need to react when an LLM is attached."""
+
+    def _active_attachment_api_key(self) -> str | None:
+        """Return the override paired with the committed model, not the card itself."""
+        if self._llm is None or self._llm_attach_kwargs is None:
+            return None
+        # Sampling constructs a separate client, without attachment-specific URLs.
+        if self._llm.run_model_base_url is not None or self._llm_attach_kwargs.get("base_url"):
+            return None
+        key = self._llm_attach_kwargs.get("api_key")
+        return key if isinstance(key, str) else None
+
+    def _active_sampling_target(self) -> AgentSamplingTarget | None:
+        """The committed model selection with its override, for automatic MCP sampling."""
+        if self._llm is None:
+            return None
+        return AgentSamplingTarget(self._llm.resolved_model, self._active_attachment_api_key())
 
     def _clone_constructor_kwargs(self) -> dict[str, Any]:
         """Hook for subclasses/mixins to supply constructor kwargs when cloning."""
@@ -523,6 +679,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
 
         constructor_kwargs = self._clone_constructor_kwargs()
         clone = type(self)(config=new_config, context=self.context, **constructor_kwargs)
+        clone.set_instruction_context(dict(self.instruction_context))
         try:
             await clone.initialize()
             await self._configure_cloned_instance(clone)
@@ -538,37 +695,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
                     clone.tool_runner_hooks = hooks
 
             if self._llm_factory_ref is not None:
-                if self._llm_attach_kwargs is None:
-                    raise RuntimeError(
-                        "LLM attachment parameters missing despite factory being available"
-                    )
-
-                attach_kwargs = dict(self._llm_attach_kwargs)
-                request_params = attach_kwargs.pop("request_params", None)
-                if request_params is not None:
-                    request_params = deepcopy(request_params)
-
-                llm_factory = self._llm_factory_ref
-                wire_model = None
-                if model is not None:
-                    from fast_agent.llm.model_factory import ModelFactory
-
-                    model_with_aliases = resolve_model_reference(
-                        model,
-                        get_context_model_references(self._context),
-                    )
-                    resolved_model = ModelFactory.resolve_model_spec(model_with_aliases)
-                    llm_factory = ModelFactory.create_factory(model_with_aliases)
-                    wire_model = resolved_model.wire_model_name
-                    if request_params is not None:
-                        request_params.model = wire_model
-
-                await clone.attach_llm(
-                    llm_factory,
-                    model=wire_model,
-                    request_params=request_params,
-                    **attach_kwargs,
-                )
+                await self._reattach_llm(clone, model)
 
             from fast_agent.core.instruction_refresh import McpInstructionCapable
             from fast_agent.core.instruction_utils import apply_instruction_context
@@ -581,6 +708,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
             try:
                 await clone.shutdown()
             except BaseException as shutdown_exc:
+                block_fast_exit("agent.detached_shutdown.failed")
                 logger.warning(
                     "Failed to shut down incomplete detached agent",
                     data={"agent_name": clone.name, "error": str(shutdown_exc)},
@@ -672,6 +800,19 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         response = await self.generate(message, request_params)
         return response.last_text() or ""
 
+    def _normalize_request(
+        self,
+        messages: str
+        | PromptMessage
+        | PromptMessageExtended
+        | Sequence[str | PromptMessage | PromptMessageExtended],
+        request_params: RequestParams | None,
+    ) -> tuple[list[PromptMessageExtended], RequestParams | None]:
+        normalized = normalize_to_extended_list(messages)
+        return normalized, self.llm.get_request_params(
+            request_params
+        ) if self.llm else request_params
+
     async def generate(
         self,
         messages: str
@@ -699,14 +840,15 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         Returns:
             The LLM's response as a PromptMessageExtended
         """
-        # Normalize all input types to a list of PromptMessageExtended
-        multipart_messages = normalize_to_extended_list(messages)
-        final_request_params = (
-            self.llm.get_request_params(request_params) if self.llm else request_params
-        )
+        multipart_messages, final_request_params = self._normalize_request(messages, request_params)
 
-        with self._tracer.start_as_current_span(f"Agent: '{self._name}' generate"):
-            return await self.generate_impl(multipart_messages, final_request_params, tools)
+        with (
+            self._tracer.start_as_current_span(f"Agent: '{self._name}' generate"),
+            run_trace.invocation(self.name, multipart_messages),
+        ):
+            result = await self.generate_impl(multipart_messages, final_request_params, tools)
+            _trace_outcome(result)
+            return result
 
     async def generate_impl(
         self,
@@ -729,7 +871,11 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         Returns:
             The LLM's response as a PromptMessageExtended
         """
-        response, _ = await self._generate_with_summary(messages, request_params, tools)
+        response, _ = await self._with_reactive_compaction(
+            messages,
+            request_params,
+            lambda: self._generate_with_summary(messages, request_params, tools),
+        )
         return response
 
     async def apply_prompt_template(
@@ -756,7 +902,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         for msg in multipart_messages:
             msg.is_template = True
 
-        self._message_history = [msg.model_copy(deep=True) for msg in multipart_messages]
+        self._message_history = [copy_for_inference(msg) for msg in multipart_messages]
 
         return await llm.apply_prompt_template(prompt_result, prompt_name)
 
@@ -782,8 +928,10 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
                 return await self.apply_prompt_template(prompt, namespaced_name)
 
             messages = PromptMessageExtended.from_get_prompt_result(prompt)
-            response = await self.generate_impl(messages, None)
-            return response.first_text()
+            with run_trace.invocation(self.name, messages):
+                response = await self.generate_impl(messages, None)
+                _trace_outcome(response)
+                return response.first_text()
 
         # Otherwise treat the string as plain content (ignore arguments here)
         return await self.send(prompt)
@@ -796,11 +944,12 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         self._llm.clear(clear_prompts=clear_prompts)
         self._subagent_usage_accumulator.reset()
         self._subagent_trajectory_records.clear()
+        self.cache_warmer.disarm()
         if clear_prompts:
             self._message_history = []
         else:
             template_prefix = self._template_prefix_messages()
-            self._message_history = [msg.model_copy(deep=True) for msg in template_prefix]
+            self._message_history = [copy_for_inference(msg) for msg in template_prefix]
 
     async def structured(
         self,
@@ -829,14 +978,15 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         Returns:
             A tuple of (parsed model instance or None, assistant response message)
         """
-        # Normalize all input types to a list of PromptMessageExtended
-        multipart_messages = normalize_to_extended_list(messages)
-        final_request_params = (
-            self.llm.get_request_params(request_params) if self.llm else request_params
-        )
+        multipart_messages, final_request_params = self._normalize_request(messages, request_params)
 
-        with self._tracer.start_as_current_span(f"Agent: '{self._name}' structured"):
-            return await self.structured_impl(multipart_messages, model, final_request_params)
+        with (
+            self._tracer.start_as_current_span(f"Agent: '{self._name}' structured"),
+            run_trace.invocation(self.name, multipart_messages),
+        ):
+            result = await self.structured_impl(multipart_messages, model, final_request_params)
+            _trace_outcome(result[1])
+            return result
 
     async def structured_schema(
         self,
@@ -850,17 +1000,19 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         """
         Apply the prompt and return structured JSON validated against a raw schema.
         """
-        multipart_messages = normalize_to_extended_list(messages)
-        final_request_params = (
-            self.llm.get_request_params(request_params) if self.llm else request_params
-        )
+        multipart_messages, final_request_params = self._normalize_request(messages, request_params)
 
-        with self._tracer.start_as_current_span(f"Agent: '{self._name}' structured_schema"):
-            return await self.structured_schema_impl(
+        with (
+            self._tracer.start_as_current_span(f"Agent: '{self._name}' structured_schema"),
+            run_trace.invocation(self.name, multipart_messages),
+        ):
+            result = await self.structured_schema_impl(
                 multipart_messages,
                 schema,
                 final_request_params,
             )
+            _trace_outcome(result[1])
+            return result
 
     async def structured_impl(
         self,
@@ -883,7 +1035,11 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         Returns:
             A tuple of (parsed model instance or None, assistant response message)
         """
-        result, _ = await self._structured_with_summary(messages, model, request_params)
+        result, _ = await self._with_reactive_compaction(
+            messages,
+            request_params,
+            lambda: self._structured_with_summary(messages, model, request_params),
+        )
         return result
 
     async def structured_schema_impl(
@@ -895,10 +1051,158 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         """
         Implementation method for structured_schema.
         """
-        result, _ = await self._structured_schema_via_generate_with_summary(
-            messages, schema, request_params
+        result, _ = await self._with_reactive_compaction(
+            messages,
+            request_params,
+            lambda: self._structured_schema_via_generate_with_summary(
+                messages, schema, request_params
+            ),
         )
         return result
+
+    async def _with_reactive_compaction(
+        self,
+        messages: list[PromptMessageExtended],
+        request_params: RequestParams | None,
+        op: Callable[[], Awaitable[_ReactiveResultT]],
+    ) -> _ReactiveResultT:
+        """Run an LLM operation with one-shot reactive compaction recovery on overflow."""
+        try:
+            return await op()
+        except Exception as exc:
+            if not await self._try_reactive_compaction(exc, messages, request_params):
+                raise
+            return await op()
+
+    async def _try_reactive_compaction(
+        self,
+        error: Exception,
+        messages: list[PromptMessageExtended],
+        request_params: RequestParams | None = None,
+    ) -> bool:
+        """Attempt a single reactive compaction pass after an HTTP 400 context overflow.
+
+        Returns True when compaction succeeded and the caller should retry once;
+        returns False to let the original HTTP 400 propagate unchanged.
+        """
+        from fast_agent.config import CompactionSettings
+        from fast_agent.context import get_current_context
+        from fast_agent.history.compaction import (
+            MID_TURN_RECENT_TOOL_EXCHANGES,
+            CompactionError,
+            CompactionSkipped,
+            compact_conversation,
+            estimate_tokens,
+            persist_compacted_session,
+        )
+        from fast_agent.llm.compaction_support import (
+            COMPACT_AT_MIN_TOKENS,
+            CompactionSupport,
+            extract_context_limit_from_error,
+            is_context_length_overflow_error,
+            resolve_compaction_support,
+        )
+
+        if not is_context_length_overflow_error(error):
+            return False
+        if self.config.tool_only:
+            return False
+
+        llm = self.llm
+        if llm is None:
+            return False
+
+        final_request_params = llm.get_request_params(request_params)
+        use_history = (
+            final_request_params.use_history
+            if final_request_params is not None
+            else self.config.use_history
+        )
+        if not use_history:
+            return False
+
+        config = self.context.config if self.context else None
+        if config is None:
+            current = get_current_context()
+            config = current.config if current else None
+        settings = config.compaction if config is not None else None
+
+        explicit_client = getattr(llm, "_compaction_mode", None) == "client"
+        explicit_compact_at = llm.compact_at_override is not None
+        if settings is None:
+            if not (explicit_client or explicit_compact_at):
+                return False
+            settings = CompactionSettings()
+        elif not (settings.auto or explicit_client or explicit_compact_at):
+            return False
+
+        sanitized_messages, _ = self._sanitize_messages_for_llm(messages)
+        is_mid_turn = any(bool(msg.tool_results) for msg in sanitized_messages)
+        pending_context_tokens = estimate_tokens(sanitized_messages)
+
+        # Adaptive window ratchet: if the provider overflowed below our known
+        # window (or reported a smaller max_model_len), ratchet down so this
+        # compaction and future turns stay below the real ceiling.
+        usage = self.usage_accumulator
+        current_window = (
+            usage.context_window_size
+            if usage is not None
+            else getattr(llm, "_context_window_override", None)
+        )
+        observed_prompt_tokens = (
+            max(
+                (usage.current_context_tokens or 0) if usage else 0,
+                estimate_tokens(self._message_history),
+            )
+            + pending_context_tokens
+        )
+        reported_limit = extract_context_limit_from_error(error)
+        ratcheted_window: int | None = None
+        if reported_limit is not None:
+            if current_window is None or reported_limit < current_window:
+                ratcheted_window = reported_limit
+        elif observed_prompt_tokens >= COMPACT_AT_MIN_TOKENS and (
+            current_window is None or observed_prompt_tokens < current_window
+        ):
+            ratcheted_window = observed_prompt_tokens
+
+        if ratcheted_window is not None:
+            if hasattr(llm, "_context_window_override"):
+                llm_any: Any = llm
+                llm_any._context_window_override = ratcheted_window
+            if usage is not None:
+                usage.set_context_window_size(ratcheted_window)
+
+        reactive_settings = (
+            settings.model_copy(update={"strategy": "client"})
+            if resolve_compaction_support(llm, settings) is CompactionSupport.IN_REQUEST
+            else settings
+        )
+
+        try:
+            await compact_conversation(
+                self,
+                settings=reactive_settings,
+                recent_tool_exchanges=MID_TURN_RECENT_TOOL_EXCHANGES if is_mid_turn else None,
+                pending_context_tokens=pending_context_tokens,
+                trigger="reactive_overflow",
+            )
+        except (CompactionSkipped, CompactionError) as exc:
+            logger.warning(
+                "Reactive compaction could not recover from context overflow",
+                data={"agent": self.name, "reason": str(exc)},
+            )
+            return False
+        except Exception:
+            logger.exception("Reactive compaction failed; surfacing original overflow error")
+            return False
+
+        try:
+            await persist_compacted_session(self)
+        except Exception:
+            logger.debug("Failed to persist session after reactive compaction", exc_info=True)
+
+        return True
 
     async def _generate_with_summary(
         self,
@@ -965,11 +1269,36 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
                 pass
         return structured_result, call_ctx.summary
 
+    async def _list_cached_tools(self) -> ListToolsResult:
+        return await self.list_tools()
+
+    async def warm_prompt_cache(
+        self,
+        request_params: RequestParams | None = None,
+        tools: list[Tool] | None = None,
+    ) -> TurnUsage:
+        """Re-send the conversation to refresh the provider prompt cache.
+
+        History is unchanged. Callers hold a ``cache_warmer.keep_warm`` scope so
+        this never overlaps a request of the agent's own.
+        """
+        call_ctx = self._prepare_llm_call([], request_params)
+        if not any(message.role == "assistant" for message in call_ctx.full_history):
+            raise PromptCacheWarmError("Nothing to keep warm: the conversation is empty.")
+        if tools is None:
+            tools = (await self._list_cached_tools()).tools
+        return await self._require_llm().warm_cache(
+            call_ctx.full_history, call_ctx.call_params, tools
+        )
+
     def _prepare_llm_call(
         self, messages: list[PromptMessageExtended], request_params: RequestParams | None = None
     ) -> _CallContext:
         """Normalize template/history handling for both generate and structured."""
-        sanitized_messages, summary = self._sanitize_messages_for_llm(messages)
+        capability_removals: list[CapabilityRemoval] | None = [] if run_trace.enabled() else None
+        sanitized_messages, summary = self._sanitize_messages_for_llm(
+            messages, capability_removals=capability_removals
+        )
         self._timestamp_messages(sanitized_messages)
         final_request_params = self._require_llm().get_request_params(request_params)
 
@@ -979,9 +1308,12 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
             call_params.use_history = True
 
         base_history = self._message_history if use_history else self._template_prefix_messages()
-        full_history = [msg.model_copy(deep=True) for msg in base_history]
+        full_history = [copy_for_inference(msg) for msg in base_history]
         full_history.extend(sanitized_messages)
         full_history = self._merge_trailing_tool_result_turn(full_history)
+
+        if capability_removals:
+            record_capability_removals(capability_removals)
 
         return _CallContext(
             full_history=full_history,
@@ -999,7 +1331,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         if len(messages) < 2:
             return messages
 
-        merged_messages = [msg.model_copy(deep=True) for msg in messages]
+        merged_messages = [copy_for_inference(msg) for msg in messages]
         previous = merged_messages[-2]
         current = merged_messages[-1]
         if (
@@ -1045,6 +1377,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         assistant_message.ensure_timestamp()
         self._message_history.extend(history_messages)
         self._message_history.append(assistant_message)
+        self._history_commit_count += 1
 
     @staticmethod
     def _timestamp_messages(messages: list[PromptMessageExtended]) -> None:
@@ -1056,7 +1389,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
     @staticmethod
     def _strip_removed_metadata(message: PromptMessageExtended) -> PromptMessageExtended:
         """Remove per-turn removed-content metadata before persisting to history."""
-        msg_copy = message.model_copy(deep=True)
+        msg_copy = copy_for_inference(message)
         if msg_copy.channels and FAST_AGENT_REMOVED_METADATA_CHANNEL in msg_copy.channels:
             channels = dict(msg_copy.channels)
             channels.pop(FAST_AGENT_REMOVED_METADATA_CHANNEL, None)
@@ -1064,7 +1397,10 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         return msg_copy
 
     def _sanitize_messages_for_llm(
-        self, messages: list[PromptMessageExtended]
+        self,
+        messages: list[PromptMessageExtended],
+        *,
+        capability_removals: list[CapabilityRemoval] | None = None,
     ) -> tuple[list[PromptMessageExtended], RemovedContentSummary | None]:
         """Filter out content blocks that the current model cannot tokenize."""
         if not messages:
@@ -1073,10 +1409,39 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         removed_blocks: list[_RemovedBlock] = []
         sanitized_messages: list[PromptMessageExtended] = []
 
-        for message in messages:
+        for message_index, message in enumerate(messages):
             sanitized, removed = self._sanitize_message_for_llm(message)
             sanitized_messages.append(sanitized)
             removed_blocks.extend(removed)
+            if capability_removals is not None and removed:
+                tool_results = message.tool_results or {}
+                # Synthetic attachment continuations are separate messages;
+                # mirror the staging batch's conservative exclusion policy.
+                staged_error = FAST_AGENT_TOOL_MEDIA_MESSAGE in (message.channels or {}) and any(
+                    result.is_error
+                    for source in messages
+                    for result in (source.tool_results or {}).values()
+                )
+                tool_indices = {tool_id: index for index, tool_id in enumerate(tool_results)}
+                for item in removed:
+                    tool_id = item.tool_id
+                    result = tool_results[tool_id] if tool_id is not None else None
+                    blocks = result.content if result is not None else message.content
+                    capability_removals.append(
+                        CapabilityRemoval(
+                            # Lookup by occurrence on the original, not the sanitized copy.
+                            block=blocks[item.ordinal],
+                            ordinal=item.ordinal,
+                            message_index=message_index,
+                            source="tool" if result is not None else "user",
+                            category=item.category,
+                            tool_result_index=tool_indices[tool_id]
+                            if tool_id is not None
+                            else None,
+                            tool_error=staged_error or bool(result is not None and result.is_error),
+                            placeholder=item.placeholder,
+                        )
+                    )
 
         summary = self._build_removed_summary(removed_blocks)
         if summary:
@@ -1101,12 +1466,14 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         self, message: PromptMessageExtended
     ) -> tuple[PromptMessageExtended, list[_RemovedBlock]]:
         """Return a sanitized copy of a message and any removed content blocks."""
-        msg_copy = message.model_copy(deep=True)
+        msg_copy = copy_for_inference(message)
         removed: list[_RemovedBlock] = []
 
-        msg_copy.content = self._filter_block_list(
-            list(msg_copy.content or []), removed, source="message"
-        )
+        content = self._filter_block_list(msg_copy.content, removed, source="message")
+        if removed:
+            # Position bindings belong to the original layout. A new owner
+            # keeps only unambiguous block identities after slots shift.
+            msg_copy = msg_copy.model_copy(update={"content": content})
 
         if msg_copy.tool_results:
             new_tool_results: dict[str, CallToolResult] = {}
@@ -1156,7 +1523,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         model_name = self.llm.model_name if self.llm else None
         model_display = model_name or "current model"
 
-        for block in blocks or []:
+        for ordinal, block in enumerate(blocks):
             mime_type, category = self._extract_block_metadata(block)
             if self._block_supported(block, mime_type, category):
                 kept.append(block)
@@ -1167,6 +1534,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
                     source=source,
                     tool_id=tool_id,
                     block=block,
+                    ordinal=ordinal,
                 )
                 removed.append(removed_block)
                 removed_in_this_call.append(removed_block)
@@ -1175,7 +1543,12 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         # This prevents ACP client hangs when content would be empty
         if not kept and removed_in_this_call:
             # Summarize what was removed
-            categories = {r.category for r in removed_in_this_call}
+            removed_in_this_call[0].placeholder = True
+            # Keep the provider-facing fallback text for embedded audio and video stable.
+            categories = {
+                "document" if r.category in ("audio", "video") else r.category
+                for r in removed_in_this_call
+            }
             category_label = ", ".join(self._category_label(c) for c in sorted(categories))
             placeholder = text_content(
                 f"[{category_label} content was removed - "
@@ -1241,6 +1614,12 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
             mime = getattr(block, "mime_type", None) or "image/*"
             return mime, "vision"
 
+        if isinstance(block, AudioContent):
+            mime = normalize_mime_type(block.mime_type)
+            if mime and mime.startswith("audio/") and mime != "audio/*":
+                return block.mime_type, "audio"
+            return None, "audio"
+
         return None
 
     def _embedded_resource_metadata(
@@ -1259,6 +1638,9 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
             return "vision"
         if mime and is_text_mime_type(mime):
             return "text"
+        media_type = normalize_mime_type(mime)
+        if media_type and media_type.startswith(("audio/", "video/")):
+            return media_type.split("/", 1)[0]
         return "document"
 
     def _build_error_channel_entries(self, removed: list[_RemovedBlock]) -> list[ContentBlock]:
@@ -1337,7 +1719,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         model_name = self.llm.model_name if self.llm else None
         model_display = model_name or "current model"
 
-        category_order = ("vision", "document", "other", "text")
+        category_order = ("vision", "document", "audio", "video", "other", "text")
         ordered_categories = [category for category in category_order if category in counts]
         ordered_categories.extend(category for category in counts if category not in category_order)
         segments = [
@@ -1351,20 +1733,11 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
 
         detail = "; ".join(segments) if segments else "unknown content"
 
-        capability_labels = []
-        for flag in alert_flags:
-            match flag:
-                case "V":
-                    capability_labels.append("vision")
-                case "D":
-                    capability_labels.append("document")
-                case "T":
-                    capability_labels.append("text")
-
         capability_note = ""
-        if capability_labels:
-            unique_caps = ", ".join(sorted(set(capability_labels)))
-            capability_note = f" Missing capability: {unique_caps}."
+        if capabilities := sorted(
+            category for category in counts if self._category_to_flag(category)
+        ):
+            capability_note = f" Missing capability: {', '.join(capabilities)}."
 
         message = (
             f"Removed unsupported content before sending to {model_display}: {detail}."
@@ -1381,7 +1754,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
 
     @staticmethod
     def _category_to_flag(category: str) -> str | None:
-        mapping = {"text": "T", "document": "D", "vision": "V"}
+        mapping = {"text": "T", "document": "D", "vision": "V", "audio": "D", "video": "D"}
         return mapping.get(category)
 
     @staticmethod
@@ -1392,6 +1765,8 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
             return "document"
         if category == "text":
             return "text"
+        if category in ("audio", "video"):
+            return category
         return "content"
 
     @staticmethod
@@ -1427,7 +1802,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         Templates are identified via the is_template flag and are expected to
         appear as a contiguous prefix of the history.
         """
-        return [msg.model_copy(deep=True) for msg in self._template_prefix_messages()]
+        return [copy_for_inference(msg) for msg in self._template_prefix_messages()]
 
     def _template_prefix_messages(self) -> list[PromptMessageExtended]:
         """Return the leading messages marked as templates (non-copy)."""
@@ -1448,7 +1823,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         if clear_state:
             self.clear(clear_prompts=True)
         msgs = messages or []
-        self._message_history = [msg.model_copy(deep=True) for msg in msgs]
+        self._message_history = [copy_for_inference(msg) for msg in msgs]
         for message in self._message_history:
             normalize_compaction_notice(message)
 
@@ -1459,7 +1834,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         from fast_agent.history.compaction import normalize_compaction_notice
 
         for msg in messages:
-            copied = msg.model_copy(deep=True)
+            copied = copy_for_inference(msg)
             normalize_compaction_notice(copied)
             self._message_history.append(copied)
 
@@ -1564,7 +1939,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
             if override_params:
                 # Merge only the explicitly set values from override_params
                 for k, v in override_params.model_dump(exclude_unset=True).items():
-                    if v is not None:
+                    if v is not None or k == "streaming_timeout":
                         setattr(result, k, v)
 
         # Apply model override if specified

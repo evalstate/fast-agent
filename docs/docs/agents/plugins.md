@@ -20,10 +20,12 @@ plugins:
     - edit-assistant
 ```
 
-Install a plugin from the configured plugin registry:
+Install a plugin from the configured plugin registry (installs globally by
+default; pass `--project` to install only in the active project):
 
 ```bash
 fast-agent plugins add agent-finder
+fast-agent plugins add agent-finder --project
 ```
 
 From an interactive fast-agent session, `/plugins add` makes the scope
@@ -41,9 +43,11 @@ Plugin listings use one combined project-then-global index. Update commands use
 the same indices and can be filtered without renumbering:
 
 ```text
-/plugins update all --global --yes
+/plugins update
+/plugins update --check
+/plugins update --global
 /plugins update 4 --global
-/plugins update all --project --yes
+/plugins update --project
 ```
 
 Manage installed plugins:
@@ -51,7 +55,7 @@ Manage installed plugins:
 ```bash
 fast-agent plugins list
 fast-agent plugins update
-fast-agent plugins update all --yes
+fast-agent plugins update --check
 fast-agent plugins remove agent-finder
 ```
 
@@ -74,7 +78,7 @@ Marketplaces can group plugins into `plugin_bundles`. Install a whole bundle in
 one step; plugins that are already installed are just enabled:
 
 ```bash
-fast-agent plugins add --bundle recommended --global
+fast-agent plugins add --bundle recommended
 ```
 
 The first time `fast-agent go` starts interactively with no plugins installed,
@@ -94,7 +98,7 @@ they use `~/.fast-agent`. The plugin is enabled in that directory's
 `fast-agent.yaml`:
 
 ```bash
-FAST_AGENT_HOME=~/.fast-agent fast-agent plugins add agent-finder --global
+FAST_AGENT_HOME=~/.fast-agent fast-agent plugins add agent-finder
 ```
 
 When `FAST_AGENT_HOME` is set, plugin names from
@@ -110,8 +114,14 @@ environment's `plugins/` directory. This allows a central set of slash commands
 to be available across projects while still letting each project enable
 additional plugins.
 
-Project plugin commands override global commands with the same name. Inline
-`commands:` entries in the active config override both.
+If the same plugin is enabled globally and in the project, only the project
+copy supplies commands, tools, and `post_user_turn`. Removing or renaming a
+command in the project copy does not bring back the old global command.
+`tool_call_review` is different: the global reviewer stays active unless the
+project copy declares its own reviewer.
+
+When different plugins register the same command, the project command wins.
+Inline `commands:` entries in the active config override both.
 
 Plugin-specific configuration can be stored under `plugins.config`:
 
@@ -150,6 +160,11 @@ commands:
 Handlers use the same async command-action API as inline `commands:` entries.
 Relative handler paths resolve from the plugin directory, so published plugins
 can be moved between environments without editing command paths.
+
+A plugin tool accepting `ctx: PluginToolContext` can check `ctx.local_shell_enabled`
+before launching local commands. It is false without shell access or when execution
+is delegated to a remote or client runtime. This is a capability signal for trusted
+plugins, not a sandbox for plugin code.
 
 ### Post-user-turn display hooks
 
@@ -228,6 +243,7 @@ The context contains:
   usage recorded by earlier fast-agent versions leave it `None`.
 - `session_usage` — cumulative canonical provider attempts for the selected
   agent or parallel workflow.
+- `session_id` — the active session's ID, or `None` if no session is active.
 - `config` — the plugin's mapping from `plugins.config.<plugin-name>`.
 - `turn_messages` — the completed turn from the selected agent's message history,
   starting at the user message. Managed-process polling may be folded; use
@@ -238,6 +254,62 @@ Handlers run in enabled-plugin order. A load or execution failure is logged and
 does not fail the completed agent turn or prevent later display plugins from
 running. Hooks require `schema_version: 2`; schema v1 remains supported for
 command-only plugins.
+
+### Tool-call review hooks
+
+Manifest schema v3 adds a `tool_call_review` hook. It runs before an
+assistant message's tool calls execute (MCP, shell, filesystem, function and
+agent tools alike) and can deny any of them:
+
+```yaml
+schema_version: 3
+name: tool-guard
+version: 0.1.0
+requires_fast_agent: ">=0.10.50"
+description: Deny shell commands that delete files.
+hooks:
+  tool_call_review: ./guard.py:review
+```
+
+```python
+from fast_agent.plugins import PluginToolCallReviewContext
+
+
+def review(ctx: PluginToolCallReviewContext) -> dict[str, str] | None:
+    return {
+        call.id: "Deleting files needs the user's approval."
+        for call in ctx.tool_calls
+        if "rm " in str(call.arguments.get("command", ""))
+    }
+```
+
+Return the denied call ids mapped to the error text the model receives as each
+call's result, or `None` to let every call run. Denied calls never execute; the
+others run as usual. The handler may be synchronous or asynchronous.
+
+The context contains:
+
+- `plugin_name`, `agent_name`, and `model` — the reviewing plugin and the agent
+  and model making the calls.
+- `instruction` — the agent's system prompt.
+- `tools` — the tools offered to the model.
+- `history` — the conversation before the request, as stored.
+- `request` — the assistant message making the calls.
+- `tool_calls` — `PluginToolCall(id, name, arguments)` for each call, named by
+  the tool that will run: an unprefixed alias of an MCP tool (`delete_file`)
+  is reported by its advertised name (`docs__delete_file`). Calls to
+  unavailable tools are rejected before review.
+- `config` — the plugin's mapping from `plugins.config.<plugin-name>`.
+
+Reviewers run for every agent and subagent, in every mode (TUI, `--message`,
+ACP, serve), in enabled-plugin order; each sees only the calls earlier
+reviewers let through. Review fails closed: a reviewer that cannot be loaded,
+raises, or returns anything other than a mapping or `None` denies every call it
+was given. An enabled plugin whose manifest fails to load and mentions
+`tool_call_review` counts as a reviewer that cannot be loaded, as does every
+enabled plugin when its plugins directory cannot be read at all. With programmatic tool calling (`--ptc`), reviewers see the code
+tool's call, not the tool calls made from inside the code. Reviewers are loaded
+at the first tool call; restart fast-agent after enabling or updating one.
 
 ### Price calculator
 
@@ -344,6 +416,45 @@ fast-agent plugins --registry ./marketplace.json add my-plugin
 
 For publication, add the plugin directory under the card-packs repository's
 `plugins/` directory and add a `command_plugins` entry to its `marketplace.json`.
+
+## Interactive pickers
+
+When `ctx.run_sheet` is available, prefer a native Live sheet. Both scrollback and
+fullscreen own input, layout, and redraws for the lifetime of the sheet. Implement
+`frame()` and `handle(event)` from `fast_agent.ui.live.sheet_host.InteractiveSheet`.
+Return a `SheetStep(done=True, result=...)` to finish. Cancellation returns `None`;
+do not open another picker in that case. Import Live modules only on this path
+if your plugin supports older hosts:
+
+```python
+run_sheet = getattr(ctx, "run_sheet", None)
+if run_sheet is not None:
+    from fast_agent.ui.live.sheet_host import ListItem, ListSheet
+
+    choice = await run_sheet(
+        ListSheet(title="Choose", items=[ListItem(key="one", label="One", value=1)])
+    )
+```
+
+For a standalone terminal picker instead, use `with ctx.terminal_interaction():` around both the
+**construction** and the **run** of each terminal picker. The live display owns
+stdin and screen updates outside this block. Keep searches, network calls, and
+result formatting outside it so the host stays responsive.
+
+```python
+from fast_agent.command_actions import PluginCommandActionResult, TerminalInteractionUnavailable
+
+try:
+    with ctx.terminal_interaction():
+        choice = await MyPicker(items).run_async()
+except TerminalInteractionUnavailable:
+    return PluginCommandActionResult(markdown=summary)
+```
+
+The classic TUI already yields the terminal. Live handoff requires an interactive
+POSIX TTY: a Windows or headless live session can have `ctx.is_tui` set without
+being able to open a picker. The same fallback works on ACP. Catch the specific
+exception so errors in the picker itself are not mistaken for a missing terminal.
 
 ## Handler API
 

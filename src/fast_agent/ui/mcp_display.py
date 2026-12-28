@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -17,7 +18,9 @@ from fast_agent.utils.text import strip_casefold
 from fast_agent.utils.time import format_compact_duration, format_two_unit_duration
 
 if TYPE_CHECKING:
+    from fast_agent.mcp.events_subscriptions import EventServerSnapshot
     from fast_agent.mcp.mcp_aggregator import ServerStatus
+    from fast_agent.mcp.tasks_manager import TaskServerSnapshot
 
 
 @runtime_checkable
@@ -60,6 +63,16 @@ class _ChannelSummaryEntry:
     arrow: str
     channel: ChannelSnapshot | None
     availability: str | None = None
+    tracks_responses: bool = False
+
+    @property
+    def response_count(self) -> int | None:
+        # The HTTP hooks observe decoded POST JSON replies, not SSE stream bodies.
+        if self.channel is None:
+            return None
+        if self.tracks_responses or self.channel.response_count:
+            return self.channel.response_count
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,6 +205,13 @@ _format_compact_duration = format_compact_duration
 _format_timeline_label = format_two_unit_duration
 
 
+def format_mcp_activity(tool_call_count: int, operation_count: int) -> str:
+    """Keep tool invocations distinct from all aggregator operations."""
+    calls = tool_call_count
+    ops = operation_count
+    return f"{calls} tool call{'s' if calls != 1 else ''} · {ops} op{'s' if ops != 1 else ''}"
+
+
 def _summarise_call_counts(call_counts: dict[str, int]) -> str | None:
     if not call_counts:
         return None
@@ -303,6 +323,30 @@ def _format_capability_shorthand(
         ("Ex", bool(experimental_caps), False),
         ("In", _instruction_capability_state(status, template_expected=template_expected), False),
         ("Sk", bool(status.mcp_skills_enabled), False),
+        (
+            "Ev",
+            bool(
+                status.mcp_events_enabled
+                or (
+                    status.mcp_events_subscriptions is not None
+                    and status.mcp_events_subscriptions.has_subscriptions
+                )
+            ),
+            bool(
+                status.mcp_events_subscriptions is not None
+                and status.mcp_events_subscriptions.active_count > 0
+            ),
+        ),
+        (
+            "Tk",
+            bool(
+                status.mcp_tasks_enabled
+                or (status.mcp_tasks_summary is not None and status.mcp_tasks_summary.has_tasks)
+            ),
+            bool(
+                status.mcp_tasks_summary is not None and status.mcp_tasks_summary.active_count > 0
+            ),
+        ),
         ("Ui", _app_integration_capability_state(status), False),
         ("Ro", bool(status.roots_configured), False),
         ("El", _elicitation_capability_state(status.elicitation_mode), False),
@@ -584,6 +628,7 @@ def _build_channel_entries(status: ServerStatus) -> list[_ChannelSummaryEntry]:
                 "▶",
                 post_json_channel,
                 "not observed" if post_json_channel is None else None,
+                tracks_responses=True,
             )
         )
     elif post_sse_channel is not None:
@@ -759,11 +804,12 @@ def _append_channel_timeline(
 
 def _append_channel_metrics(
     line: Text,
-    channel: ChannelSnapshot | None,
+    entry: _ChannelSummaryEntry,
     *,
     is_stdio: bool,
     show_ping: bool,
 ) -> None:
+    channel = entry.channel
     if is_stdio:
         if channel is not None and channel.message_count > 0:
             activity = str(channel.message_count).rjust(8)
@@ -785,7 +831,8 @@ def _append_channel_metrics(
             metrics_style = Colours.TEXT_DIM
         else:
             req = str(channel.request_count).rjust(5)
-            resp = str(channel.response_count).rjust(5)
+            replies = entry.response_count
+            resp = (str(replies) if replies is not None else "-").rjust(5)
             notif = str(channel.notification_count).rjust(5)
             ping = str(channel.ping_count).rjust(5) if channel.ping_count else "-".rjust(5)
             metrics_style = Colours.TEXT_DEFAULT
@@ -830,7 +877,7 @@ def _render_single_channel_row(
     _append_channel_timeline(line, entry.channel, layout=layout)
     _append_channel_metrics(
         line,
-        entry.channel,
+        entry,
         is_stdio=layout.is_stdio,
         show_ping=layout.show_ping,
     )
@@ -1119,7 +1166,8 @@ def _render_server_calls(status: ServerStatus, *, indent: str) -> None:
     calls = _summarise_call_counts(status.call_counts)
     if calls:
         calls_line = Text(indent + "  ")
-        calls_line.append("mcp calls: ", style=Colours.TEXT_DIM)
+        summary = format_mcp_activity(status.tool_call_count, status.operation_count)
+        calls_line.append(f"mcp calls: {summary} · ", style=Colours.TEXT_DIM)
         calls_line.append(calls, style=Colours.TEXT_DEFAULT)
         if status.reconnect_count > 0:
             calls_line.append("  |  ", style="dim")
@@ -1141,10 +1189,202 @@ def _render_mcp_skills_hint(server: str, status: ServerStatus, *, indent: str) -
 
     skills_line = Text(indent + "  ")
     skills_line.append(
-        f"Skills over MCP are available: use `/skills registry {server}` to select them",
+        "Skills over MCP are available live at runtime ",
         style=Colours.TEXT_SUCCESS,
     )
+    skills_line.append(
+        f"(advanced: local copy via `/skills add --registry mcp:{server}`, not recommended)",
+        style=Colours.TEXT_DIM,
+    )
     _status_console().print(skills_line)
+
+
+def _build_mcp_events_push_segment(events_subs: EventServerSnapshot) -> Text:
+    label = "push stream: " if events_subs.active_push_count == 1 else "push streams: "
+    segment = Text(label, style=Colours.TEXT_DIM)
+    if events_subs.open_push_streams == events_subs.active_push_count:
+        value = (
+            "open"
+            if events_subs.active_push_count == 1
+            else f"{events_subs.open_push_streams} open"
+        )
+        segment.append(value, style=Colours.TEXT_SUCCESS)
+    elif events_subs.open_push_streams == 0:
+        value = (
+            "reconnecting"
+            if events_subs.active_push_count == 1
+            else f"{events_subs.active_push_count} reconnecting"
+        )
+        segment.append(value, style=Colours.TEXT_WARNING)
+    else:
+        segment.append(
+            f"{events_subs.open_push_streams}/{events_subs.active_push_count} open",
+            style=Colours.TEXT_SUCCESS,
+        )
+        segment.append(
+            f" ({events_subs.reconnecting_push_count} reconnecting)",
+            style=Colours.TEXT_WARNING,
+        )
+    return segment
+
+
+def _build_mcp_events_status_line(events_subs: EventServerSnapshot, *, indent: str) -> Text:
+    segments: list[Text] = []
+
+    active_segment = Text()
+    if events_subs.active_count > 0:
+        active_segment.append(f"{events_subs.active_count} active", style=Colours.TEXT_SUCCESS)
+        mode_parts: list[str] = []
+        if events_subs.active_push_count:
+            mode_parts.append(f"{events_subs.active_push_count} push")
+        if events_subs.active_poll_count:
+            mode_parts.append(f"{events_subs.active_poll_count} poll")
+        active_segment.append(f" ({', '.join(mode_parts)})", style=Colours.TEXT_DEFAULT)
+    else:
+        active_segment.append("0 active", style=Colours.TEXT_DIM)
+    segments.append(active_segment)
+
+    if events_subs.active_push_count > 0:
+        segments.append(_build_mcp_events_push_segment(events_subs))
+
+    if events_subs.completed_count > 0:
+        completed_seg = Text("completed: ", style=Colours.TEXT_DIM)
+        completed_seg.append(str(events_subs.completed_count), style=Colours.TEXT_DEFAULT)
+        segments.append(completed_seg)
+
+    if events_subs.terminated_count > 0:
+        terminated_seg = Text("terminated: ", style=Colours.TEXT_DIM)
+        terminated_seg.append(str(events_subs.terminated_count), style=Colours.TEXT_ERROR)
+        segments.append(terminated_seg)
+
+    delivered_seg = Text("delivered: ", style=Colours.TEXT_DIM)
+    delivered_seg.append(
+        str(events_subs.delivered_count),
+        style=Colours.TEXT_DEFAULT if events_subs.delivered_count > 0 else Colours.TEXT_DIM,
+    )
+    segments.append(delivered_seg)
+
+    queued_seg = Text("queued: ", style=Colours.TEXT_DIM)
+    queued_seg.append(
+        str(events_subs.queued_count),
+        style=Colours.TEXT_WARNING if events_subs.queued_count > 0 else Colours.TEXT_DIM,
+    )
+    segments.append(queued_seg)
+
+    events_line = Text(indent + "  ")
+    events_line.append("mcp events: ", style=Colours.TEXT_DIM)
+    for index, segment in enumerate(segments):
+        if index:
+            events_line.append("  |  ", style="dim")
+        events_line.append_text(segment)
+    return events_line
+
+
+def _render_mcp_events_hint(server: str, status: ServerStatus, *, indent: str) -> None:
+    events_subs = status.mcp_events_subscriptions
+    if events_subs is not None and events_subs.has_subscriptions:
+        _status_console().print(_build_mcp_events_status_line(events_subs, indent=indent))
+        if events_subs.last_error:
+            error_line = Text(indent + "  ")
+            error_line.append("mcp events error: ", style=Colours.TEXT_DIM)
+            error_line.append(
+                _truncate_detail(events_subs.last_error, max_len=60),
+                style=Colours.TEXT_ERROR,
+            )
+            _status_console().print(error_line)
+        return
+
+    if not status.mcp_events_enabled:
+        return
+
+    events_line = Text(indent + "  ")
+    events_line.append(
+        f"Events are available: use `/events list {shlex.quote(server)}` to inspect them",
+        style=Colours.TEXT_SUCCESS,
+    )
+    _status_console().print(events_line)
+
+
+def _build_mcp_tasks_status_line(tasks_summary: TaskServerSnapshot, *, indent: str) -> Text:
+    segments: list[Text] = []
+
+    active_segment = Text()
+    if tasks_summary.active_count > 0:
+        active_segment.append(
+            f"{tasks_summary.active_count} active",
+            style=Colours.TEXT_WARNING
+            if tasks_summary.input_required_count > 0
+            else Colours.TEXT_SUCCESS,
+        )
+        mode_parts: list[str] = []
+        if tasks_summary.working_count:
+            mode_parts.append(f"{tasks_summary.working_count} working")
+        if tasks_summary.input_required_count:
+            mode_parts.append(f"{tasks_summary.input_required_count} input_required")
+        active_segment.append(f" ({', '.join(mode_parts)})", style=Colours.TEXT_DEFAULT)
+    else:
+        active_segment.append("0 active", style=Colours.TEXT_DIM)
+    segments.append(active_segment)
+
+    if tasks_summary.completed_count > 0:
+        completed_seg = Text("completed: ", style=Colours.TEXT_DIM)
+        completed_seg.append(str(tasks_summary.completed_count), style=Colours.TEXT_DEFAULT)
+        segments.append(completed_seg)
+
+    if tasks_summary.failed_count > 0:
+        failed_seg = Text("failed: ", style=Colours.TEXT_DIM)
+        failed_seg.append(str(tasks_summary.failed_count), style=Colours.TEXT_ERROR)
+        segments.append(failed_seg)
+
+    if tasks_summary.cancelled_count > 0:
+        cancelled_seg = Text("cancelled: ", style=Colours.TEXT_DIM)
+        cancelled_seg.append(str(tasks_summary.cancelled_count), style=Colours.TEXT_WARNING)
+        segments.append(cancelled_seg)
+
+    if tasks_summary.expired_count > 0:
+        expired_seg = Text("expired: ", style=Colours.TEXT_DIM)
+        expired_seg.append(str(tasks_summary.expired_count), style=Colours.TEXT_ERROR)
+        segments.append(expired_seg)
+
+    queued_seg = Text("queued: ", style=Colours.TEXT_DIM)
+    queued_seg.append(
+        str(tasks_summary.queued_count),
+        style=Colours.TEXT_WARNING if tasks_summary.queued_count > 0 else Colours.TEXT_DIM,
+    )
+    segments.append(queued_seg)
+
+    tasks_line = Text(indent + "  ")
+    tasks_line.append("mcp tasks: ", style=Colours.TEXT_DIM)
+    for index, segment in enumerate(segments):
+        if index:
+            tasks_line.append("  |  ", style="dim")
+        tasks_line.append_text(segment)
+    return tasks_line
+
+
+def _render_mcp_tasks_hint(status: ServerStatus, *, indent: str) -> None:
+    tasks_summary = status.mcp_tasks_summary
+    if tasks_summary is not None and tasks_summary.has_tasks:
+        _status_console().print(_build_mcp_tasks_status_line(tasks_summary, indent=indent))
+        if tasks_summary.last_error:
+            error_line = Text(indent + "  ")
+            error_line.append("mcp tasks error: ", style=Colours.TEXT_DIM)
+            error_line.append(
+                _truncate_detail(tasks_summary.last_error, max_len=60),
+                style=Colours.TEXT_ERROR,
+            )
+            _status_console().print(error_line)
+        return
+
+    if not status.mcp_tasks_enabled:
+        return
+
+    tasks_line = Text(indent + "  ")
+    tasks_line.append(
+        "Tasks are available: use `/tasks` to inspect background tasks",
+        style=Colours.TEXT_SUCCESS,
+    )
+    _status_console().print(tasks_line)
 
 
 def _render_capability_banner(
@@ -1191,6 +1431,8 @@ def _render_server_status_block(
     _render_server_calls(status, indent=indent)
     _render_channel_summary(status, indent, total_width)
     _render_mcp_skills_hint(server, status, indent=indent)
+    _render_mcp_events_hint(server, status, indent=indent)
+    _render_mcp_tasks_hint(status, indent=indent)
     _render_capability_banner(
         primary_caps + secondary_caps,
         indent=indent,

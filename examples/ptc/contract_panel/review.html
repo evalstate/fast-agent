@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Sandbox comprehension • fast-agent model panel</title>
+<style>
+:root{--ink:#142d39;--muted:#536878;--line:#d5e0e5;--paper:white;--teal:#006b5c;--lime:#a3e8c9;--green:#e2f5eb;--mono:ui-monospace,'Cascadia Code',Consolas,'Liberation Mono',monospace}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:#f3f6f7;font:15px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+[hidden]{display:none!important}button,input,select{font:inherit;border:1px solid var(--line);background:white;border-radius:7px;color:var(--ink);padding:8px 12px;font-size:14px;min-width:0}button,select{cursor:pointer}button{font-weight:590}button:hover,select:hover{background:#f2f9f6}button:disabled{opacity:.4;cursor:default}button[aria-pressed=true],button.dark{background:var(--teal);color:white;border-color:var(--teal)}:focus-visible{outline:3px solid #207aca;outline-offset:2px}
+code,pre,.mono{font-family:var(--mono)}code{color:#235477;overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;font-size:14px;line-height:1.62}
+header{background:#102a36;color:#f6ffff}.bar,.hero,.flex,.tools,.item,.metric,.pager,.modes,nav{display:flex;align-items:center;gap:9px}
+.wrap{width:min(1420px,94vw);margin:0 auto}.bar{min-height:62px;gap:18px}.brand{font-size:17px;font-weight:690;letter-spacing:-.4px}.brand b{display:inline-flex;margin-right:10px;align-items:center;justify-content:center;vertical-align:middle;color:#123741;background:var(--lime);font:800 18px var(--mono);width:29px;height:29px;border-radius:7px}
+nav{margin-left:auto;gap:4px}nav button{background:transparent;border:none;color:#c6d7df;padding:8px 14px}nav button[aria-pressed=true],nav button:hover{background:#294553;color:white}
+.tag,.eyebrow,.cap{font-size:11px;text-transform:uppercase;font-weight:740;letter-spacing:1.1px}
+.tag{display:inline-block;background:var(--green);color:#056049;border-radius:5px;padding:4px 8px;letter-spacing:.6px}.eyebrow{color:var(--teal)}.cap{color:var(--muted)}
+.hero{justify-content:space-between;margin:28px auto 23px;gap:25px}h1{margin:4px 0 6px;font-size:clamp(27px,2.6vw,38px);line-height:1.18;letter-spacing:-1.25px}p{margin:6px 0 14px}.hero p{font-size:14px;color:var(--muted);margin:0}.metric{gap:0;flex-shrink:0}.metric div{padding:0 20px;border-left:1px solid #cbd8de;font-size:12px;color:var(--muted)}.metric b{display:block;color:var(--ink);font-size:28px;letter-spacing:-.8px;line-height:1.25}
+.grid{display:grid;grid-template-columns:324px minmax(0,1fr);gap:20px;align-items:start}article,aside,.paper{background:var(--paper);box-shadow:0 2px 5px #122f3a06;border:1px solid var(--line);border-radius:12px;min-width:0}
+aside{position:sticky;top:14px;overflow:hidden}.tools{flex-wrap:wrap;padding:15px 15px 11px;gap:8px}.tools input{width:100%}.tools select{flex:1}.tools button{font-size:13px;padding:9px}.count{display:flex;justify-content:space-between;padding:0 16px 11px;font-size:12px;color:var(--muted)}#list{overflow:auto;max-height:clamp(310px,calc(100vh - 390px),730px);border-top:1px solid var(--line)}.item{width:100%;border:none;border-radius:0;border-bottom:1px solid #eaf0f3;text-align:left;font-size:14px;padding:12px 14px;gap:11px;line-height:1.4}.item[aria-current=true]{background:#e3f4ef;box-shadow:inset 4px 0 #067768;color:#065748}.item small{display:block;color:var(--muted);font-weight:500;font-size:12px;margin-top:2px}.item span:first-child{font:12px var(--mono);color:#657988}.item em{margin-left:auto;color:var(--teal);font-size:16px;font-style:normal}
+.panel{padding:23px 28px}.flex{justify-content:space-between;flex-wrap:wrap}.pager button{padding:5px 11px;font-size:16px}.pager{font-size:13px;color:var(--muted)}h2{font-size:24px;letter-spacing:-.65px;margin:12px 0;line-height:1.28}h3{margin:0;font-size:16px}.subtitle{font-size:13px;color:var(--muted);margin:6px 0 17px}.modes{gap:5px;flex-wrap:wrap}.modes button{font-size:13px;padding:6px 11px}.question{background:#f7f9fb;border-radius:8px;border:1px solid var(--line);padding:17px 20px;margin:9px 0 17px;color:#223d50}.question pre{font-size:14px;line-height:1.65}
+details{border-top:1px solid var(--line);padding:16px 0 0}summary{cursor:pointer;color:var(--teal);font-weight:650;font-size:15px}.answer{background:#10333b;color:#ddffec;border-radius:8px;padding:16px 18px;margin:15px 0}.explain{padding:12px 0;border-top:1px solid var(--line)}.explain p{margin:7px 0;color:#324b59;font-size:14px}.quote{display:block;padding:7px 12px;background:#f4f9f7;border-left:3px solid #77bea7;font:13px/1.55 var(--mono);overflow-wrap:anywhere}.faint{font-size:13px;color:var(--muted)}
+.paper{padding:26px 32px;max-width:1100px;margin:0 auto}.paper h2:not(:first-child){margin-top:28px}.paper p{max-width:95ch}.paper pre{background:#f4f7f9;padding:16px;border-radius:7px;margin:14px 0}.evidence p{color:#395362}table{border-collapse:collapse;margin:16px 0;width:100%;font-size:14px}td,th{border:1px solid var(--line);text-align:left;vertical-align:top;padding:11px 13px}table tr:first-child{background:#edf3f6;font-weight:650}.evidence td:first-child{width:21%}
+.notice{background:#fff6df;border-left:3px solid #d1a231;padding:13px 17px;border-radius:6px;margin-top:16px}.notice p{margin:0}
+footer{padding:24px 0 32px;font-size:12px;display:flex;justify-content:space-between;color:var(--muted);gap:12px;flex-wrap:wrap}
+@media(max-width:1040px){.grid{grid-template-columns:265px minmax(0,1fr);gap:14px}.metric div{padding:0 10px}.panel,.paper{padding:17px}.tools{padding:12px}.question{padding:14px}.tools button{padding-inline:6px}}
+@media(max-width:800px){.hero,.bar{flex-wrap:wrap;gap:14px}.metric{width:100%;justify-content:space-between}.metric div{flex:1}.bar{padding:12px 0}.hero{margin:18px auto}.metric b{font-size:21px}nav{margin:0;justify-content:space-between;width:100%}nav button{font-size:12px;padding:5px}.grid{display:block}aside{position:static;margin-bottom:12px}#list{max-height:160px}.item{padding:7px 12px}.item small{display:inline;margin-left:6px}.question pre,pre{font-size:13px}.paper{overflow:auto}.tools input{flex:2}.tools input,.tools select{min-width:115px}.metric div:first-child{padding-left:0;border:none}.item span:first-child{font-size:11px}td,th{padding:7px}.panel{padding:15px}}
+</style></head>
+<body><header><div class="wrap bar"><div class="brand"><b>›_</b>fast-agent</div><span class="tag">Preflight · offline</span>
+<nav aria-label="Sections"><button data-tab="browse" aria-pressed="true">Scenarios</button><button data-tab="reference">Contracts</button><button data-tab="evidence">Sources</button><button data-tab="run">Panel plan</button></nav></div></header>
+<div class="wrap">
+<div class="hero"><div><div class="eyebrow">Panel v2 · v0.11.0 &nbsp; / &nbsp; Instruction comprehension</div><h1>Does the shorter prompt still work?</h1>
+<p>Predict outcomes, propose short scripts and test changed rules. No live tools or script execution.</p></div>
+<div class="metric"><div><b id="topics"></b>Topics</div><div><b id="cases"></b>Cases</div><div><b id="checks"></b>Checks</div><div><b id="pilotn"></b>Pilot cases</div></div></div>
+<main>
+<div id="browse" class="grid tab">
+<aside><div class="tools"><input id="search" type="search" placeholder="Find a scenario…" aria-label="Find scenario">
+<select id="filter" aria-label="Topic"><option value="">All topics</option></select><button id="pilot" aria-pressed="false">Pilot only</button></div>
+<div class="count"><span id="found"></span><span>◆ Pilot</span></div><div id="list"></div></aside>
+<article class="panel">
+<div id="empty" hidden>No matches. Try another topic or clear the search.</div>
+<div id="detail"><div class="flex"><div class="eyebrow" id="category"></div><div class="pager"><button id="prev" aria-label="Previous">←</button><span id="position"></span><button id="next" aria-label="Next">→</button></div></div>
+<h2 id="title"></h2><div class="subtitle" id="identity"></div>
+<div class="flex"><div class="modes"><button id="s1">Sample 1</button><button id="s2">Sample 2</button></div>
+<div class="modes"><button id="system">View reference</button><button id="copy">Copy prompt</button></div></div>
+<div class="question"><pre id="prompt"></pre></div>
+<details id="answer"><summary>Answer key &amp; grading evidence</summary><p class="faint">Reviewer only. Object order is ignored. Every requested value and type must match. <span id="anchor"></span></p>
+<pre id="json" class="answer"></pre><div id="explanations"></div></details>
+</div></article></div>
+<section id="reference" class="paper tab" hidden>
+<h2>System messages</h2><p>These are frozen reference descriptions, not registered tools. The two Bash arms share identical user questions. PowerShell is a separate, simulated environment; it is not a third Bash arm.</p>
+<div class="flex"><div class="modes"><button data-arm="baseline">Original · Bash</button><button data-arm="compact">Compact · Bash</button><button data-arm="pwsh">Compact · pwsh</button><button data-arm="variant" hidden>Fictional rule</button><button data-arm="no_reference" hidden>No reference</button></div><button id="syscopy">Copy system</button></div>
+<pre id="contract"></pre><button id="back">Back to scenario</button></section>
+<section id="evidence" class="paper evidence tab" hidden>@@SOURCES@@</section>
+<section id="run" class="paper tab" hidden><h2>Plan the panel</h2>
+<p>Compare matched model routes, one independent conversation per row, with tool access disabled. This is a test of understanding, not a live terminal benchmark. No provider is connected to this report.</p>
+<div class="modes"><label>Profiles <input type="number" min="1" max="1000" value="1" id="profiles"></label>
+<label>Samples per case <input type="number" min="1" max="100" value="2" id="samples"></label></div>
+<table><thead><tr><th>Suite</th><th>Cases</th><th>Conditions</th><th>Requests</th></tr></thead><tbody id="budget"></tbody></table>
+<p>The compact suite covers every case with its real compact reference only. The all suite covers the core questions only. Scripts and controls are separate diagnostics. Scripts compare ordered operations, data flow and final expressions without running code. Controls ask the same question with the compact reference, one changed rule, and no reference. Count both rules correct together; the reference-free answer is scored against the real compact rule. The pilot is a subset of the paired suite; do not pool it as additional evidence. Repetitions rotate answer positions where there are choices, with the same permutation across both Bash arms. Other questions repeat verbatim.</p>
+<h2>Prepare locally</h2><pre>uv run --no-sync python examples/ptc/contract_panel/panel.py check
+uv run --no-sync python examples/ptc/contract_panel/panel.py plan /tmp/sandbox-pilot --profile route-A --suite pilot --samples 2</pre>
+<p>Use a fresh directory and a distinct non-secret label per model, provider and reasoning configuration. Only the system and prompt fields go to the model. No IDs, titles, evidence, keys, tools or previous messages. The model returns one JSON object.</p>
+<h2>Grade later</h2><pre>uv run --no-sync python examples/ptc/contract_panel/panel.py grade /tmp/sandbox-pilot responses.jsonl --out scores.json</pre>
+<p>One response per request ID: <code>{"id":"…","text":"{…}"}</code> with the original answer text or <code>{"id":"…","error":"timeout"}</code>. Preserve malformed answers. No repairs. Missing, duplicate or unknown IDs invalidate coverage. A structurally valid answer can still be wrong.</p>
+<p>Read passes per planned row first, then the format-valid breakdown, both-sample passes, and paired differences for comparable responses. Compare within each route. Use <code>shared_guidance</code> to inspect the Bash comparison without the four guidance-difference probes. Inspect failures before deciding on an executable gate.</p>
+<div class="notice"><p><b>Review point.</b> The file-edit description mentions match locations. A sandbox exception can retain only the error message and code. This panel tests ambiguity and no write, not the presence of coordinates. Resolve the wording before freezing a production treatment.</p></div></section>
+</main>
+<footer><span>Exploratory · reviewer copy contains answers · do not send to models</span><span id="revision" class="mono"></span></footer></div>
+<script type="application/json" id="data">@@DATA@@</script>
+<script>
+const $=id=>document.getElementById(id),{rows,systems,revision,no_reference}=JSON.parse($("data").textContent);
+const groups={script:"Proposed scripts",control:"Rule controls",field:"Trace scenarios",contrast:"Guidance probes",jobs:"Job lifecycle",poll:"Polling & logs",files:"Files & edits",media:"Media",cells:"Sandbox cells",search:"Tool discovery",pwsh:"PowerShell"};
+const topic=r=>r.id.split("-")[0],count=fn=>rows.filter(fn).length;
+const put=(id,v)=>$(id).textContent=v,pressed=(el,on)=>el.setAttribute("aria-pressed",String(on));
+const make=(tag,txt)=>{const e=document.createElement(tag);e.textContent=txt;return e};
+const pilotCount=count(r=>r.pilot),pwshCount=count(r=>topic(r)==="pwsh"),scripts=count(r=>topic(r)==="script"),controls=count(r=>topic(r)==="control"),core=rows.length-scripts-controls,paired=core-pwshCount;
+put("topics",Object.keys(groups).length);put("cases",rows.length);put("checks",rows.reduce((n,r)=>n+r.checks.length,0));put("pilotn",pilotCount);put("revision","Pack · "+revision.slice(0,14));
+for(const [k,v] of Object.entries(groups))$("filter").add(new Option(`${v} (${count(r=>topic(r)===k)})`,k));
+let current=rows.find(r=>r.id===location.hash.slice(1))||rows.find(r=>topic(r)==="script"),sample=0,visible=[],pilotOnly=false;
+function arm(name){
+ const control=current?.replace;
+ const text=name==="no_reference"?no_reference:name==="variant"?systems.compact.replace(current.checks[0].evidence,control):systems[name];
+ put("contract",text);
+ document.querySelectorAll("[data-arm]").forEach(b=>{b.hidden=!control&&["variant","no_reference"].includes(b.dataset.arm);pressed(b,b.dataset.arm===name)})
+}
+function tab(id){document.querySelectorAll(".tab").forEach(el=>el.hidden=el.id!==id);document.querySelectorAll("[data-tab]").forEach(b=>pressed(b,b.dataset.tab===id));window.scrollTo(0,0)}
+document.querySelectorAll("[data-tab]").forEach(b=>b.onclick=()=>tab(b.dataset.tab));
+document.querySelectorAll("[data-arm]").forEach(b=>b.onclick=()=>arm(b.dataset.arm));
+function detail(){
+ $("detail").hidden=!current;$("empty").hidden=!!current;if(!current)return;
+ const i=visible.indexOf(current),[prompt,key]=current.samples[sample];
+ arm(topic(current)==="pwsh"?"pwsh":"compact");
+ put("anchor",current.anchor?`Evidence: ${current.anchor} Bash. Historical contrast probe. See Sources for rules restored in the compact retest.`:`Evidence: compact ${topic(current)==="pwsh"?"PowerShell":"Bash"}.`);
+ if(current.script)put("anchor","One possible script is shown. Local names and keyword order may vary. Ordered operations, inputs and the final value must agree.");
+ if(current.replace)put("anchor","Compare the compact rule with its fictional replacement. The no-reference arm uses the compact key.");
+ put("position",`${i+1} / ${visible.length}`);$("prev").disabled=i<=0;$("next").disabled=i>=visible.length-1;
+ put("title",current.title);put("category",groups[topic(current)]+(current.pilot?"   /   Pilot":""));
+ put("identity",`${current.id}  ·  ${current.checks.length} check${current.checks.length===1?"":"s"}  ·  `+(current.replace?"Compact / fictional / no reference":topic(current)==="pwsh"?"PowerShell diagnostic":"Bash · original vs compact"));
+ pressed($("s1"),!sample);pressed($("s2"),!!sample);
+ put("prompt",prompt);put("json",current.replace?"Compact: "+JSON.stringify(key)+"\nFictional: "+JSON.stringify({...key,[current.checks[0].key]:current.alternate})+"\nNew rule: "+current.replace:JSON.stringify(key,null,2));$("explanations").replaceChildren();
+ for(const q of current.checks){const d=document.createElement("div");d.className="explain";
+ const ev=make("span",q.evidence);ev.className="quote";
+ d.append(current.script?make("pre",current.script):make("code",q.key+" = "+JSON.stringify(key[q.key])),make("p",(q.choices?q.answer+" — ":"")+q.why),ev);$("explanations").append(d)}
+ Array.from($("list").children).forEach((b,j)=>b.setAttribute("aria-current",String(i===j)));
+ const active=$("list").children[i];if(active){const l=$("list");if(active.offsetTop-l.offsetTop<l.scrollTop||active.offsetTop-l.offsetTop+active.offsetHeight>l.scrollTop+l.clientHeight)l.scrollTop=active.offsetTop-l.offsetTop-l.clientHeight/3}
+}
+function select(row){current=row;$("answer").open=false;history.replaceState(null,"","#"+row.id);detail()}
+function filter(){
+ const t=$("filter").value,q=$("search").value.toLowerCase().trim();
+ visible=rows.filter(r=>(!t||topic(r)===t)&&(!pilotOnly||r.pilot)&&[r.title,r.case,r.id,...r.checks.map(c=>c.ask)].join(" ").toLowerCase().includes(q)).sort((a,b)=>Object.keys(groups).indexOf(topic(a))-Object.keys(groups).indexOf(topic(b)));
+ if(!visible.includes(current))current=visible[0];$("list").replaceChildren();$("answer").open=false;
+ visible.forEach((r,i)=>{const b=document.createElement("button");b.className="item";b.onclick=()=>select(r);
+ const label=make("span",r.title);label.append(make("small",groups[topic(r)]));
+ b.append(make("span",String(i+1).padStart(2,"0")),label);if(r.pilot)b.append(make("em","◆"));$("list").append(b)});
+ put("found",`${visible.length} of ${rows.length} scenarios`);detail();
+}
+$("filter").onchange=filter;$("search").oninput=filter;$("pilot").onclick=()=>{pilotOnly=!pilotOnly;pressed($("pilot"),pilotOnly);filter()};
+$("prev").onclick=()=>select(visible[visible.indexOf(current)-1]);$("next").onclick=()=>select(visible[visible.indexOf(current)+1]);
+$("s1").onclick=()=>{sample=0;detail()};$("s2").onclick=()=>{sample=1;detail()};
+$("system").onclick=()=>{arm(topic(current)==="pwsh"?"pwsh":"compact");tab("reference")};$("back").onclick=()=>tab("browse");
+function copy(button,source){const b=$(button),label=b.textContent;b.onclick=async()=>{try{await navigator.clipboard.writeText($(source).textContent);b.textContent="Copied"}catch{const range=document.createRange();range.selectNodeContents($(source));getSelection().removeAllRanges();getSelection().addRange(range);b.textContent="Press Ctrl/Cmd+C"}setTimeout(()=>b.textContent=label,1800)}}
+copy("copy","prompt");copy("syscopy","contract");
+function budget(){const n=Number($("profiles").value)*Number($("samples").value);$("budget").replaceChildren();
+for(const [suite,c,arms,calls] of [["pilot",pilotCount,"Bash pair",pilotCount*2],["paired",paired,"Bash pair",paired*2],["pwsh",pwshCount,"Compact only",pwshCount],["all",core,"All core questions",paired*2+pwshCount],["scripts",scripts,"Bash pair",scripts*2],["controls",controls,"Three conditions",controls*3],["compact",rows.length,"Real references only",rows.length]]){
+const tr=document.createElement("tr");for(const s of [suite,c,arms,Number.isInteger(n)&&n>0?(n*calls).toLocaleString("en-US"):"—"])tr.append(make("td",s));$("budget").append(tr)}}
+$("profiles").oninput=budget;$("samples").oninput=budget;
+filter();budget();
+</script></body></html>

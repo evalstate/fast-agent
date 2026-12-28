@@ -3,14 +3,21 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from openai import AsyncOpenAI
 
+from fast_agent.io.path_uri import local_file_url_path
 from fast_agent.llm.upload_progress import plan_upload
 from fast_agent.mcp.mime_utils import guess_mime_type
+
+
+def read_local_response_image(url: object) -> tuple[bytes, str, str] | None:
+    path = local_file_url_path(url) if isinstance(url, str) else None
+    if path is None:
+        return None
+    return path.read_bytes(), path.name, guess_mime_type(path.name)
 
 
 class ResponsesFileMixin:
@@ -97,18 +104,10 @@ class ResponsesFileMixin:
         file_id = part.get("file_id")
         if file_id:
             return self._input_image_file_id_part(file_id, detail), bool(image_url)
-        if not isinstance(image_url, str) or not image_url.startswith("file://"):
+        local_image = read_local_response_image(image_url)
+        if local_image is None:
             return part, False
-
-        local_path = Path(image_url[len("file://") :])
-        if not local_path.exists():
-            return part, False
-
-        data_bytes = local_path.read_bytes()
-        mime_type = guess_mime_type(local_path.name)
-        uploaded_file_id = await self._upload_file_bytes(
-            client, data_bytes, local_path.name, mime_type
-        )
+        uploaded_file_id = await self._upload_file_bytes(client, *local_image)
         return self._input_image_file_id_part(uploaded_file_id, detail), True
 
     async def _file_id_part_from_data(
@@ -133,11 +132,8 @@ class ResponsesFileMixin:
         if file_url.startswith("data:"):
             data_bytes, mime_type = self._decode_file_data(file_url)
             return data_bytes, filename, mime_type
-        if not file_url.startswith("file://"):
-            return None, filename, None
-
-        local_path = Path(file_url[len("file://") :])
-        if not local_path.exists():
+        local_path = local_file_url_path(file_url)
+        if local_path is None:
             return None, filename, None
 
         resolved_filename = filename or local_path.name

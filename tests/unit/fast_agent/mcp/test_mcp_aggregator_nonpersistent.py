@@ -48,22 +48,13 @@ def _make_stub_aggregator(
     execute_result: object | None = None,
     execute_error: Exception | None = None,
 ) -> MCPAggregator:
-    """Create a stub aggregator with configurable _execute_on_server behavior."""
+    """Create a stub aggregator with configurable operation results."""
 
     class _Stub(MCPAggregator):
         async def server_supports_feature(self, server_name, feature):
             return supports_tools
 
-        async def _execute_on_server(
-            self,
-            server_name,
-            operation_type,
-            operation_name,
-            method_name,
-            method_args=None,
-            error_factory=None,
-            progress_callback=None,
-        ):
+        async def run_on_server(self, server_name, call, *, detail_label=None, **kwargs):
             if execute_error is not None:
                 raise execute_error
             return execute_result
@@ -222,11 +213,13 @@ async def test_connection_error_replays_list_operation_once() -> None:
 
 
 @pytest.mark.asyncio
-async def test_execute_on_server_nonpersistent_retries_with_oauth_after_401(
+@pytest.mark.parametrize("transport", ["http", "sse"])
+async def test_only_sse_uses_legacy_oauth_reconnect_after_401(
     monkeypatch,
+    transport,
 ) -> None:
     context = _build_context(
-        {"alpha": MCPServerSettings(name="alpha", transport="http", url="https://example.com")}
+        {"alpha": MCPServerSettings(name="alpha", transport=transport, url="https://example.com")}
     )
     aggregator = MCPAggregator(
         server_names=["alpha"],
@@ -268,8 +261,13 @@ async def test_execute_on_server_nonpersistent_retries_with_oauth_after_401(
     )
 
     assert isinstance(result, ListToolsResult)
-    assert [tool.name for tool in result.tools] == ["echo"]
-    assert trigger_history == [None, True]
+    if transport == "http":
+        # A message containing "401" is not a challenge to replay an operation.
+        assert result.tools == []
+        assert trigger_history == [None]
+    else:
+        assert [tool.name for tool in result.tools] == ["echo"]
+        assert trigger_history == [None, True]
 
 
 @pytest.mark.asyncio
@@ -670,19 +668,9 @@ async def test_attach_server_force_reconnect_refreshes_capabilities_cache(
     )
 
     class _ReconnectAwareAggregator(MCPAggregator):
-        async def _execute_on_server(
-            self,
-            server_name,
-            operation_type,
-            operation_name,
-            method_name,
-            method_args=None,
-            error_factory=None,
-            progress_callback=None,
-        ):
-            del operation_type, operation_name, method_args, error_factory, progress_callback
+        async def run_on_server(self, server_name, call, *, detail_label=None, **kwargs):
             capabilities = self._require_server_registry().get_server_capabilities(server_name)
-            if method_name == "list_tools":
+            if detail_label == "list_tools":
                 if capabilities and capabilities.tools:
                     return ListToolsResult(
                         tools=[Tool(name="echo", input_schema={"type": "object"})]
@@ -690,14 +678,14 @@ async def test_attach_server_force_reconnect_refreshes_capabilities_cache(
                 raise McpError.from_error_data(
                     ErrorData(code=METHOD_NOT_FOUND_ERROR_CODE, message="Method not found")
                 )
-            if method_name == "list_prompts":
+            if detail_label == "list_prompts":
                 prompts = (
                     [SimpleNamespace(name="new-prompt")]
                     if capabilities and capabilities.prompts
                     else []
                 )
                 return SimpleNamespace(prompts=prompts)
-            raise AssertionError(f"Unexpected MCP method: {method_name}")
+            raise AssertionError(f"Unexpected MCP method: {detail_label}")
 
         async def _evaluate_app_integrations_for_server(
             self,
@@ -750,6 +738,7 @@ async def test_list_prompts_does_not_cache_transient_list_failure() -> None:
             method_args=None,
             error_factory=None,
             progress_callback=None,
+            prepared_tags=None,
         ):
             del operation_type, operation_name, method_args, progress_callback
             assert server_name == "alpha"

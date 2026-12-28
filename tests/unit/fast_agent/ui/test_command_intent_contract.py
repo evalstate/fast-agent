@@ -13,14 +13,12 @@ from fast_agent.ui.command_payloads import (
     CreateSessionCommand,
     ForkSessionCommand,
     HashAgentCommand,
-    HistoryReviewCommand,
     HistoryViewCommand,
     ListPromptsCommand,
     ListToolsCommand,
     LoadHistoryCommand,
     LoadPromptCommand,
     McpConnectCommand,
-    McpListCommand,
     PacksCommand,
     ResumeSessionCommand,
     SaveHistoryCommand,
@@ -68,11 +66,6 @@ type ExpectedParseResult = str | CommandPayload | dict[str, object]
             id="history-show-target",
         ),
         pytest.param(
-            "/history 3",
-            HistoryReviewCommand(turn_index=3, error=None),
-            id="history-bare-turn-detail",
-        ),
-        pytest.param(
             "/history load",
             LoadHistoryCommand(
                 filename=None,
@@ -94,11 +87,6 @@ type ExpectedParseResult = str | CommandPayload | dict[str, object]
             '/prompt load "unterminated',
             CommandError(message="Invalid /prompt arguments: No closing quotation"),
             id="prompt-load-unterminated-quote",
-        ),
-        pytest.param(
-            "/mcp list",
-            McpListCommand(),
-            id="mcp-list",
         ),
         pytest.param(
             '/card load "card.yml" --as-tool',
@@ -151,6 +139,31 @@ type ExpectedParseResult = str | CommandPayload | dict[str, object]
             id="session-title",
         ),
         pytest.param(
+            "/rename Sprint Notes",
+            TitleSessionCommand(title="Sprint Notes"),
+            id="rename-alias",
+        ),
+        pytest.param(
+            '/rename "Sprint Notes"',
+            TitleSessionCommand(title="Sprint Notes"),
+            id="rename-alias-quoted",
+        ),
+        pytest.param(
+            "/rename User's dashboard",
+            TitleSessionCommand(title="User's dashboard"),
+            id="rename-alias-apostrophe",
+        ),
+        pytest.param(
+            "/RENAME Sprint Notes",
+            TitleSessionCommand(title="Sprint Notes"),
+            id="rename-alias-uppercase",
+        ),
+        pytest.param(
+            "/rename",
+            TitleSessionCommand(title=""),
+            id="rename-alias-empty",
+        ),
+        pytest.param(
             '/session title "unterminated',
             CommandError(message="Invalid /session arguments: No closing quotation"),
             id="session-title-unterminated",
@@ -191,14 +204,9 @@ type ExpectedParseResult = str | CommandPayload | dict[str, object]
             id="tools-selects-named-schema",
         ),
         pytest.param(
-            "/tool extra",
-            ListToolsCommand(argument="extra"),
-            id="tool-selects-named-schema",
-        ),
-        pytest.param(
-            "/tool",
-            CommandError(message="Tool name required: /tool <tool-name>"),
-            id="tool-requires-name",
+            "/tools -- extra",
+            ListToolsCommand(argument="-- extra"),
+            id="tools-double-dash-selects-named-schema",
         ),
         pytest.param(
             "/tools summary",
@@ -390,7 +398,7 @@ def test_parse_special_input_process_rejects_unknown_option() -> None:
 
     assert isinstance(actual, CommandError)
     assert actual.message == (
-        "Usage: /process [--history|attach <process-id>|terminate <process-id>]"
+        "Usage: /process [list|history|attach <process-id>|terminate <process-id>]"
     )
 
 

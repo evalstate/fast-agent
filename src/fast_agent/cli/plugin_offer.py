@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 OFFER_MARKER_FILENAME = ".plugin_bundle_offer"
-INSTALL_LATER_HINT = f"fast-agent plugins add --bundle {RECOMMENDED_BUNDLE} --global"
+INSTALL_LATER_HINT = f"fast-agent plugins add --bundle {RECOMMENDED_BUNDLE}"
 _ANSWERED = "answered"
 _RETRY = "retry"
 
@@ -52,7 +52,8 @@ def offer_recommended_plugins(
     except CHECK_ERRORS:
         _write_marker(marker, _RETRY)
         return
-    members = bundle_members(plugins, RECOMMENDED_BUNDLE)
+    eligible_plugins = [p for p in plugins if p.name != "discover"]
+    members = [p for p in bundle_members(plugins, RECOMMENDED_BUNDLE) if p.name != "discover"]
     if not members:
         _write_marker(marker, _RETRY)
         return
@@ -70,7 +71,7 @@ def offer_recommended_plugins(
     config_path = find_config_in_directory(global_home) or global_home / PREFERRED_CONFIG_FILENAME
     try:
         results = install_plugin_bundle(
-            plugins,
+            eligible_plugins,
             RECOMMENDED_BUNDLE,
             destination_root=global_home / "plugins",
             config_path=config_path,

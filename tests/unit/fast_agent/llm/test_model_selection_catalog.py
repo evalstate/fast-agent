@@ -22,7 +22,7 @@ from fast_agent.llm.model_aliases import BUILTIN_MODEL_ALIASES
 from fast_agent.llm.model_database import ModelDatabase
 from fast_agent.llm.model_factory import ModelFactory
 from fast_agent.llm.model_overlays import load_model_overlay_registry
-from fast_agent.llm.model_selection import ModelSelectionCatalog
+from fast_agent.llm.model_selection import CatalogModelEntry, ModelSelectionCatalog
 from fast_agent.llm.provider.anthropic.vertex_config import GoogleAdcStatus
 from fast_agent.llm.provider_types import Provider
 from fast_agent.utils.collections import unique_preserve_order
@@ -44,22 +44,6 @@ def _write_overlay(home: "Path", name: str, *, provider: str, model: str) -> Non
         ),
         encoding="utf-8",
     )
-
-
-def _static_current_entries(provider: Provider) -> list:
-    return [
-        entry
-        for entry in ModelSelectionCatalog.CATALOG_ENTRIES_BY_PROVIDER[provider]
-        if entry.current
-    ]
-
-
-def test_list_current_models_for_provider() -> None:
-    models = ModelSelectionCatalog.list_current_models(Provider.ANTHROPIC)
-    expected = unique_preserve_order(
-        entry.model for entry in _static_current_entries(Provider.ANTHROPIC)
-    )
-    assert models == expected
 
 
 def test_list_current_aliases_for_provider() -> None:
@@ -114,20 +98,21 @@ def test_metaai_muse_aliases_select_the_current_and_contributor_tiers() -> None:
     }
 
 
-def test_codex_picker_aliases_resolve_through_the_canonical_runtime_presets() -> None:
+def test_codex_catalog_aliases_resolve_through_the_canonical_runtime_presets() -> None:
     expected = {
-        "astra": "codexresponses.gpt-6-astra?reasoning=medium",
-        "sol": "codexresponses.gpt-6.1-sol?reasoning=medium",
+        "astra": "codexresponses.gpt-6.3-astra?reasoning=high",
+        "sol": "codexresponses.gpt-6.2-sol?reasoning=high",
         "sol6": "codexresponses.gpt-6-sol?reasoning=medium",
-        "luna": "codexresponses.gpt-6-luna?reasoning=medium",
+        "luna": "codexresponses.gpt-6-luna?reasoning=high",
         "sol56": "codexresponses.gpt-5.6-sol?reasoning=high",
         "luna56": "codexresponses.gpt-5.6-luna?reasoning=medium",
-        "terra": "codexresponses.gpt-5.6-terra?reasoning=high",
-        "codexplan": "codexresponses.gpt-6-astra?reasoning=medium",
+        "terra": "codexresponses.gpt-6.1-terra?reasoning=high",
+        "terra56": "codexresponses.gpt-5.6-terra?reasoning=high",
+        "codexplan": "codexresponses.gpt-6.3-astra?reasoning=high",
     }
     entries = {
         entry.alias: entry.model
-        for entry in ModelSelectionCatalog.list_current_entries(Provider.CODEX_RESPONSES)
+        for entry in ModelSelectionCatalog.list_entries(Provider.CODEX_RESPONSES)
         if entry.alias in expected
     }
 
@@ -141,24 +126,68 @@ def test_codex_picker_aliases_resolve_through_the_canonical_runtime_presets() ->
 
 
 @pytest.mark.parametrize(
-    ("name", "model"),
+    ("name", "model", "codex_effort"),
     [
-        ("astra", "gpt-6-astra"),
-        ("sol", "gpt-6.1-sol"),
-        ("sol6", "gpt-6-sol"),
-        ("luna", "gpt-6-luna"),
+        ("astra", "gpt-6.3-astra", "high"),
+        ("sol", "gpt-6.2-sol", "high"),
+        ("terra", "gpt-6.1-terra", "high"),
+        ("sol6", "gpt-6-sol", "medium"),
+        ("luna", "gpt-6-luna", "high"),
     ],
 )
-def test_gpt_6_models_are_available_through_codex_and_api_routes(name: str, model: str) -> None:
-    assert BUILTIN_MODEL_ALIASES[name] == f"codexresponses.{model}?reasoning=medium"
+def test_gpt_6_models_are_available_through_codex_and_api_routes(
+    name: str, model: str, codex_effort: str
+) -> None:
+    assert BUILTIN_MODEL_ALIASES[name] == f"codexresponses.{model}?reasoning={codex_effort}"
     assert BUILTIN_MODEL_ALIASES[model] == f"responses.{model}?reasoning=medium"
-    assert name in ModelSelectionCatalog.list_current_aliases(Provider.CODEX_RESPONSES)
-    assert model in ModelSelectionCatalog.list_current_aliases(Provider.RESPONSES)
+    current = name != "sol6"
+    assert (name in ModelSelectionCatalog.list_current_aliases(Provider.CODEX_RESPONSES)) == current
+    assert (model in ModelSelectionCatalog.list_current_aliases(Provider.RESPONSES)) == current
+
+
+@pytest.mark.parametrize(
+    ("provider", "promoted", "previous"),
+    [
+        (Provider.RESPONSES, "gpt-6.3-astra", "gpt-6.2-astra"),
+        (Provider.RESPONSES, "gpt-6.2-sol", "gpt-6.1-sol"),
+        (Provider.CODEX_RESPONSES, "astra", "astra62"),
+        (Provider.CODEX_RESPONSES, "sol", "sol61"),
+    ],
+)
+def test_gpt_6_picker_promotes_successors_without_removing_predecessors(
+    provider: Provider, promoted: str, previous: str
+) -> None:
+    current = ModelSelectionCatalog.list_current_aliases(provider)
+    assert promoted in current
+    assert previous not in current
+    assert any(
+        entry.alias == previous and entry.model == BUILTIN_MODEL_ALIASES[previous]
+        for entry in ModelSelectionCatalog.list_non_current_entries(provider)
+    )
 
 
 def test_deepseek_catalog_exposes_native_responses_models() -> None:
     aliases = ModelSelectionCatalog.list_current_aliases(Provider.DEEPSEEK)
     assert aliases == ["DeepSeek V4.1 Flash", "DeepSeek V4 Pro"]
+
+
+def test_glm54_routes_remain_distinct_in_hf_picker() -> None:
+    entries = ModelSelectionCatalog.list_current_entries(Provider.HUGGINGFACE)
+    default, alternative = [entry for entry in entries if entry.alias.startswith("GLM 5.4 (")]
+    assert default.model == BUILTIN_MODEL_ALIASES["glm"]
+    assert alternative.model == "hf.zai-org/GLM-5.4:modal"
+
+
+def test_deepseek_flash_routes_are_distinct_in_hf_picker() -> None:
+    entries = ModelSelectionCatalog.list_current_entries(Provider.HUGGINGFACE)
+    default, alternative = [entry for entry in entries if entry.alias.startswith("deepseek-hf")]
+    assert default.alias == "deepseek-hf"
+    assert alternative.alias == "deepseek-hf-coreweave"
+    assert default.display_label != alternative.display_label
+    for entry, backend in ((default, "fireworks-ai"), (alternative, "coreweave")):
+        model = ModelFactory.resolve_model_spec(entry.alias)
+        assert model.provider == Provider.HUGGINGFACE
+        assert model.wire_model_name == f"deepseek-ai/DeepSeek-V4.1-Flash-1214:{backend}"
 
 
 def test_non_current_aliases_are_listed_but_not_current() -> None:
@@ -167,23 +196,34 @@ def test_non_current_aliases_are_listed_but_not_current() -> None:
         non_current_aliases = ModelSelectionCatalog.list_non_current_aliases(provider)
 
         assert set(current_aliases).isdisjoint(non_current_aliases)
-        assert non_current_aliases == [
-            entry.alias
-            for entry in ModelSelectionCatalog.CATALOG_ENTRIES_BY_PROVIDER.get(provider, ())
-            if not entry.current
-        ]
 
 
-def test_list_fast_models_uses_explicit_curated_designation() -> None:
-    for provider in (
-        Provider.ANTHROPIC,
-        Provider.CODEX_RESPONSES,
-        Provider.HUGGINGFACE,
-        Provider.GROQ,
-    ):
-        assert ModelSelectionCatalog.list_fast_models(provider) == unique_preserve_order(
-            entry.model for entry in _static_current_entries(provider) if entry.fast
-        )
+def test_catalog_filters_and_deduplicates_without_reordering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        ModelSelectionCatalog,
+        "CATALOG_ENTRIES_BY_PROVIDER",
+        {
+            Provider.ANTHROPIC: (
+                CatalogModelEntry(alias="primary", model="model-a"),
+                CatalogModelEntry(alias="retired", model="model-old", current=False, fast=True),
+                CatalogModelEntry(alias="quick", model="model-b", fast=True),
+                CatalogModelEntry(alias="alternate", model="model-a"),
+                CatalogModelEntry(alias="quick", model="model-b", fast=True),
+            ),
+            Provider.GOOGLE: (CatalogModelEntry(alias="other-provider", model="model-c"),),
+        },
+    )
+
+    assert ModelSelectionCatalog.list_current_models(Provider.ANTHROPIC) == ["model-a", "model-b"]
+    assert ModelSelectionCatalog.list_current_aliases(Provider.ANTHROPIC) == [
+        "primary",
+        "quick",
+        "alternate",
+    ]
+    assert ModelSelectionCatalog.list_non_current_aliases(Provider.ANTHROPIC) == ["retired"]
+    assert ModelSelectionCatalog.list_fast_models(Provider.ANTHROPIC) == ["model-b"]
 
 
 def test_groq_current_aliases_drop_deprecated_kimi_entry() -> None:
@@ -191,29 +231,6 @@ def test_groq_current_aliases_drop_deprecated_kimi_entry() -> None:
 
     assert "kimigroq" not in aliases
     assert "qwen3-32b" in aliases
-
-
-@pytest.mark.parametrize(
-    "provider",
-    (
-        Provider.ANTHROPIC,
-        Provider.GOOGLE,
-        Provider.HUGGINGFACE,
-        Provider.CODEX_RESPONSES,
-    ),
-)
-def test_current_catalog_helpers_project_current_entries(provider: Provider) -> None:
-    current_entries = _static_current_entries(provider)
-
-    assert ModelSelectionCatalog.list_current_aliases(provider) == [
-        entry.alias for entry in current_entries
-    ]
-    assert ModelSelectionCatalog.list_current_models(provider) == unique_preserve_order(
-        entry.model for entry in current_entries
-    )
-    assert ModelSelectionCatalog.list_fast_models(provider) == unique_preserve_order(
-        entry.model for entry in current_entries if entry.fast
-    )
 
 
 def test_is_fast_model_normalizes_provider_prefix() -> None:
@@ -271,6 +288,23 @@ def test_configured_providers_reads_anthropic_vertex_env_only_setup(
     providers = ModelSelectionCatalog.configured_providers({})
 
     assert Provider.ANTHROPIC_VERTEX in providers
+
+
+def test_configured_providers_distinguishes_google_key_from_vertex_adc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "fast_agent.llm.provider.google.vertex_config.google_vertex_ready",
+        lambda _: (True, None),
+    )
+    config = {"google": {"api_key": "test-google-key"}}
+
+    assert {Provider.GOOGLE, Provider.GOOGLE_VERTEX} <= set(
+        ModelSelectionCatalog.configured_providers(config)
+    )
+    assert Provider.GOOGLE_VERTEX not in ModelSelectionCatalog.configured_providers(
+        config, defer_adc=True
+    )
 
 
 def test_configured_providers_reads_environment_keys() -> None:
@@ -347,27 +381,57 @@ def test_google_catalog_exposes_curated_and_fast_models() -> None:
     assert ModelSelectionCatalog.list_all_models(Provider.GOOGLE)
 
 
-def test_google_picker_lists_gemini38_flash_first() -> None:
+def test_anthropic_vertex_catalog_recommends_sonnet_first() -> None:
+    entries = ModelSelectionCatalog.list_current_entries(Provider.ANTHROPIC_VERTEX)
+
+    assert entries[0].alias == "anthropic-vertex.sonnet"
+    assert entries[0].display_label == "Claude Sonnet 5.6 · Vertex"
+    assert entries[0].model == "anthropic-vertex.claude-sonnet-5-6"
+    assert [entry.alias for entry in entries if entry.fast] == ["anthropic-vertex.haiku"]
+    for entry in entries:
+        resolved = ModelFactory.resolve_model_spec(entry.alias)
+        assert resolved.provider is Provider.ANTHROPIC_VERTEX
+        assert f"anthropic-vertex.{resolved.wire_model_name}" == entry.model
+
+
+def test_anthropic_vertex_catalog_lists_publisher_ids_not_direct_snapshots() -> None:
+    models = ModelSelectionCatalog.list_all_models(Provider.ANTHROPIC_VERTEX)
+    assert "anthropic-vertex.claude-haiku-4-5@20251001" in models
+    assert "anthropic-vertex.claude-haiku-4-5-20251001" not in models
+    for entry in ModelSelectionCatalog.list_current_entries(Provider.ANTHROPIC_VERTEX):
+        assert entry.model in models
+
+
+def test_vertex_default_is_neon_without_changing_developer_api() -> None:
+    first = ModelSelectionCatalog.list_entries(Provider.GOOGLE_VERTEX)[0]
+    assert first.alias == "google-vertex.neon"
+    assert first.model == "google-vertex.gemini-4-neon"
+    for alias in ("google-vertex.gemini", "google-vertex/gemini", first.alias):
+        resolved = ModelFactory.resolve_model_spec(alias)
+        assert resolved.provider is Provider.GOOGLE_VERTEX
+        assert resolved.wire_model_name == "gemini-4-neon"
+    assert ModelFactory.resolve_model_spec("gemini").wire_model_name == "gemini-helium"
+
+
+def test_google_picker_leads_with_the_gemini_short_aliases() -> None:
     entries = ModelSelectionCatalog.list_entries(Provider.GOOGLE)
     current_entries = [entry for entry in entries if entry.current]
 
-    assert current_entries
-    first = current_entries[0]
-    assert first.alias == "gemini38flash"
-    assert first.model == "google.gemini-3.8-flash"
-    assert first.fast is True
-    assert "$0.75/M input" in (first.description or "")
-    assert "$0.375/M input" in (first.description or "")
+    assert [entry.alias for entry in current_entries[:4]] == ["carbon", "neon", "helium", "argon"]
+    assert all(entry.alias != "hydrogen" for entry in entries)
+    legacy_flash = next(entry for entry in entries if entry.alias == "gemini38flash")
+    assert legacy_flash.model == "google.gemini-3.8-flash"
+    assert "$0.75/M input" in (legacy_flash.description or "")
+    assert "$0.375/M input" in (legacy_flash.description or "")
 
 
 def test_catalog_lists_legacy_aliases_when_configured() -> None:
     current_aliases = ModelSelectionCatalog.list_current_aliases(Provider.HUGGINGFACE)
     non_current_aliases = ModelSelectionCatalog.list_non_current_aliases(Provider.HUGGINGFACE)
 
-    assert "glm51" in current_aliases
-    assert "glm5" in non_current_aliases
-    assert "glm47" in non_current_aliases
-    assert "glm47" not in current_aliases
+    assert "kimi26" in current_aliases
+    assert "Kimi K3 (fireworks-ai)" in non_current_aliases
+    assert "Kimi K3 (fireworks-ai)" not in current_aliases
 
 
 def test_list_all_models_for_provider() -> None:
@@ -406,11 +470,13 @@ def test_cross_provider_overlay_alias_does_not_hide_curated_model(tmp_path: Path
             os.environ["FAST_AGENT_HOME"] = previous_home
 
 
-def test_codexresponses_current_entries_use_explicit_transports() -> None:
-    current = ModelSelectionCatalog.list_current_models(Provider.CODEX_RESPONSES)
-    assert "codexresponses.gpt-5.4?reasoning=high" in current
-    assert "codexresponses.gpt-5.5?reasoning=medium" in current
-    assert "codexresponses.gpt-5.3-codex-spark" in current
+@pytest.mark.parametrize(
+    "alias", ["codexplan54", "codexplan55", "codexspark", "sol56", "terra56", "luna56"]
+)
+def test_demoted_codex_aliases_remain_selectable_by_name(alias: str) -> None:
+    assert alias in ModelSelectionCatalog.list_non_current_aliases(Provider.CODEX_RESPONSES)
+    resolved = ModelFactory.resolve_model_spec(alias)
+    assert resolved.model_config == ModelFactory.parse_model_string(BUILTIN_MODEL_ALIASES[alias])
 
 
 def test_openrouter_list_all_models_uses_discovery(monkeypatch) -> None:
@@ -496,12 +562,13 @@ def test_overlay_catalog_uses_explicit_environment_context(
     assert "ambientoverlay" not in current_aliases
 
 
-def test_opus_55_picker_defaults_and_limits() -> None:
+def test_current_opus_picker_defaults_and_limits() -> None:
     anthropic = ModelSelectionCatalog.list_current_models(Provider.ANTHROPIC)
     copilot = ModelSelectionCatalog.list_current_models(Provider.COPILOT)
-    assert "claude-opus-5-5" in anthropic
-    assert copilot.index("copilot.claude-opus-5.5") < copilot.index("copilot.claude-opus-5")
-    for model in ("claude-opus-5-5", "copilot.claude-opus-5.5"):
+    assert "claude-opus-5-6" in anthropic
+    assert "copilot.claude-opus-5.5" in copilot
+    assert "copilot.claude-opus-5.6" in copilot
+    for model in ("claude-opus-5-6", "copilot.claude-opus-5.5", "copilot.claude-opus-5.6"):
         params = ModelDatabase.get_model_params(model)
         assert params is not None
         assert params.context_window == 1_000_000
@@ -521,11 +588,12 @@ def test_catalog_entries_resolve_to_known_models() -> None:
     assert unresolved == []
 
 
-def test_sonnet_55_picker_defaults_and_limits() -> None:
-    assert "claude-sonnet-5-5" in ModelSelectionCatalog.list_current_models(Provider.ANTHROPIC)
+def test_current_sonnet_picker_defaults_and_limits() -> None:
+    assert "claude-sonnet-5-6" in ModelSelectionCatalog.list_current_models(Provider.ANTHROPIC)
     copilot = ModelSelectionCatalog.list_current_models(Provider.COPILOT)
-    assert copilot.index("copilot.claude-sonnet-5.5") < copilot.index("copilot.claude-sonnet-5")
-    for model in ("claude-sonnet-5-5", "copilot.claude-sonnet-5.5"):
+    assert "copilot.claude-sonnet-5.5" in copilot
+    assert "copilot.claude-sonnet-5.6" in copilot
+    for model in ("claude-sonnet-5-6", "copilot.claude-sonnet-5.6"):
         params = ModelDatabase.get_model_params(model)
         assert params is not None
         assert params.context_window == 1_000_000

@@ -5,9 +5,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
+from fast_agent.command_actions.config import normalize_plugin_command_name
 from fast_agent.commands.mcp_command_intents import (
     MCP_TOP_LEVEL_ACTIONS,
     is_mcp_server_name_action,
+    parse_mcp_cache_tokens,
     parse_mcp_no_args_tokens,
     parse_mcp_server_name_tokens,
 )
@@ -39,7 +41,9 @@ from fast_agent.ui.command_payloads import (
     CommandsCommand,
     CompactCommand,
     CreateSessionCommand,
+    DiscoverCommand,
     EnvironmentCommand,
+    EventsCommand,
     ExportSessionCommand,
     ForkSessionCommand,
     HashAgentCommand,
@@ -48,12 +52,14 @@ from fast_agent.ui.command_payloads import (
     HistoryRewindCommand,
     HistoryViewCommand,
     HistoryWebClearCommand,
+    ImageGenCommand,
     ListPromptsCommand,
     ListSessionsCommand,
     ListToolsCommand,
     LoadHistoryCommand,
     LoadPromptCommand,
     McpAttachCommand,
+    McpCacheCommand,
     McpConnectCommand,
     McpDisconnectCommand,
     McpListCommand,
@@ -84,9 +90,11 @@ from fast_agent.ui.command_payloads import (
     SkillsCommand,
     SubagentsCommand,
     SwitchAgentCommand,
+    TasksCommand,
     TitleSessionCommand,
     UnknownCommand,
     UnpinSessionCommand,
+    WarmCommand,
 )
 from fast_agent.utils.commandline import split_commandline
 from fast_agent.utils.shell_detection import default_shell_command
@@ -156,13 +164,22 @@ def _parse_mcp_status_command(tokens: list[str], _remainder: str) -> CommandPayl
     return ShowMcpStatusCommand()
 
 
+def _parse_mcp_cache_command(tokens: list[str], _remainder: str) -> CommandPayload:
+    try:
+        argument = parse_mcp_cache_tokens(tokens)
+    except ValueError as exc:
+        return CommandError(str(exc))
+    return McpCacheCommand(argument=argument)
+
+
 _MCP_TOKEN_PARSERS: dict[str, _McpTokenParser] = {
+    "cache": _parse_mcp_cache_command,
     "list": _parse_mcp_list_command,
     "status": _parse_mcp_status_command,
     **dict.fromkeys(_MCP_SERVER_COMMAND_TYPES, _parse_mcp_server_name_command),
 }
 
-if set(_MCP_TOKEN_PARSERS) | {"connect"} != set(MCP_TOP_LEVEL_ACTIONS):
+if set(_MCP_TOKEN_PARSERS) | {"connect", "discover"} != set(MCP_TOP_LEVEL_ACTIONS):
     raise RuntimeError("TUI MCP parser table does not match shared MCP actions")
 
 _SLASH_ACTION_FACTORIES: dict[str, _ActionArgumentCommandFactory] = {
@@ -292,6 +309,17 @@ def _parse_attach_command(remainder: str) -> AttachCommand:
     return AttachCommand(paths=tuple(tokens))
 
 
+def _parse_warm_command(remainder: str) -> CommandPayload:
+    argument = strip_casefold(remainder)
+    if not argument:
+        return WarmCommand()
+    if argument in ("off", "status", "ping"):
+        return WarmCommand(action=argument)
+    if argument.isdecimal() and 1 <= int(argument) <= 24 * 60:
+        return WarmCommand(minutes=int(argument))
+    return WarmCommand(error="Usage: /warm [minutes|off|status|ping] (minutes: 1-1440)")
+
+
 def _parse_compact_command(remainder: str) -> CommandPayload:
     stripped = remainder.strip()
     if not stripped:
@@ -309,6 +337,8 @@ def _parse_process_command(remainder: str) -> CommandPayload:
     if not stripped:
         return ProcessCommand()
     option = strip_casefold(stripped)
+    if option == "list":
+        return ProcessCommand()
     if option in {"history", "--history"}:
         return ProcessCommand(show_history=True)
     try:
@@ -322,7 +352,7 @@ def _parse_process_command(remainder: str) -> CommandPayload:
         if action == "terminate":
             return ProcessCommand(terminate_process_id=tokens[1])
     return CommandError(
-        message="Usage: /process [--history|attach <process-id>|terminate <process-id>]",
+        message="Usage: /process [list|history|attach <process-id>|terminate <process-id>]",
     )
 
 
@@ -441,8 +471,8 @@ def _parse_session_command(remainder: str) -> CommandPayload:
         return CommandError(
             message=f"Invalid /session arguments: {intent.argument or 'parse error'}"
         )
-    if intent.action in {"help", "unknown"}:
-        return ListSessionsCommand(show_help=True)
+    if intent.allows_browser:
+        return ListSessionsCommand(show_help=True, browser_arguments=remainder)
 
     simple_payload = _simple_session_payload_from_intent(intent)
     if simple_payload is not None:
@@ -513,6 +543,11 @@ def _parse_mcp_command(remainder: str) -> CommandPayload:
                 "[--oauth|--no-oauth] [--reconnect|--no-reconnect]"
             ),
         )
+    if subcmd == "discover":
+        return DiscoverCommand(
+            argument=strip_to_none(sub_remainder),
+            preset_kind="mcp",
+        )
 
     try:
         tokens = split_commandline(remainder, syntax="posix")
@@ -568,7 +603,14 @@ def _prompt_load_payload(argument: str) -> LoadPromptCommand:
     return LoadPromptCommand(filename=argument, error=None)
 
 
+def _prompt_list_payload(argument: str | None) -> CommandPayload:
+    if argument:
+        return _prompt_selection_payload(argument)
+    return SelectPromptCommand(prompt_index=None, prompt_name=None)
+
+
 _PROMPT_SUBCOMMAND_PARSERS: dict[str, _PromptSubcommandParser] = {
+    "list": _prompt_list_payload,
     "load": _prompt_load_payload,
 }
 
@@ -649,6 +691,30 @@ def _parse_a2a_command(remainder: str) -> CommandPayload:
     return A2ACommand(action=action, argument=argument, error=f"Unknown /a2a action: {action}")
 
 
+_IMAGE_GEN_USAGE = "Usage: /image-gen [status|off|auto|<model>]"
+
+
+def _parse_image_gen_command(remainder: str) -> CommandPayload:
+    stripped = remainder.strip()
+    if not stripped:
+        return ImageGenCommand(action="sheet")
+    tokens = stripped.split()
+    head = tokens[0].lower()
+    if head in {"help", "-h", "--help", "?"} and len(tokens) == 1:
+        return ImageGenCommand(action="help")
+    if head == "status":
+        if len(tokens) > 1:
+            return ImageGenCommand(action="status", error=_IMAGE_GEN_USAGE)
+        return ImageGenCommand(action="status")
+    if head == "off":
+        if len(tokens) > 1:
+            return ImageGenCommand(action="off", error=_IMAGE_GEN_USAGE)
+        return ImageGenCommand(action="off")
+    if len(tokens) > 1:
+        return ImageGenCommand(action="set", spec=stripped, error=_IMAGE_GEN_USAGE)
+    return ImageGenCommand(action="set", spec=stripped)
+
+
 def _parse_action_argument_command(
     command_name: str,
     remainder: str,
@@ -657,6 +723,13 @@ def _parse_action_argument_command(
     stripped = remainder.strip()
     if not stripped:
         return factory("list", None)
+    if command_name == "skills":
+        subcmd, sub_remainder = split_subcommand_and_remainder(stripped)
+        if strip_casefold(subcmd) == "discover":
+            return DiscoverCommand(
+                argument=strip_to_none(sub_remainder),
+                preset_kind="skill",
+            )
     try:
         tokens = split_commandline(stripped, syntax="posix")
     except ValueError as exc:
@@ -706,8 +779,32 @@ def _parse_resume_alias(remainder: str) -> ResumeSessionCommand:
     return ResumeSessionCommand(session_id=_parse_single_alias_value(remainder))
 
 
+def _parse_rename_alias(remainder: str) -> TitleSessionCommand:
+    return TitleSessionCommand(title=_parse_single_alias_value(remainder) or "")
+
+
 def _parse_fast_alias(remainder: str) -> ModelFastCommand:
     return ModelFastCommand(value=_parse_single_alias_value(remainder))
+
+
+# Scheduled for removal in 0.11.0 — see docs/update-exceptions.md ("Scheduled removals").
+_DEPRECATED_HISTORY_ALIAS_REPLACEMENTS: dict[str, str] = {
+    "save": "/history save",
+    "save_history": "/history save",
+    "load": "/history load",
+    "load_history": "/history load",
+}
+
+
+def deprecated_history_alias_notice(command: str) -> str | None:
+    """Return a one-line deprecation notice for legacy ``/save``/``/load`` aliases."""
+    normalized = command.strip().lstrip("/").lower()
+    replacement = _DEPRECATED_HISTORY_ALIAS_REPLACEMENTS.get(normalized)
+    if replacement is None:
+        return None
+    return (
+        f"/{normalized} is deprecated and will be removed in 0.11.0 — use {replacement} or sessions"
+    )
 
 
 _SLASH_ALIAS_PARSERS: dict[str, _SlashAliasParser] = {
@@ -716,6 +813,7 @@ _SLASH_ALIAS_PARSERS: dict[str, _SlashAliasParser] = {
     "load_history": _parse_load_history_alias,
     "load": _parse_load_history_alias,
     "resume": _parse_resume_alias,
+    "rename": _parse_rename_alias,
     "fast": _parse_fast_alias,
 }
 
@@ -733,18 +831,14 @@ def _parse_slash_alias_command(
     return None
 
 
-def _parse_tool_command(remainder: str) -> CommandPayload:
-    tool_name = strip_to_none(remainder)
-    if tool_name is None:
-        return CommandError(message="Tool name required: /tool <tool-name>")
-    return ListToolsCommand(argument=tool_name)
-
-
 _COMMAND_PARSERS: dict[str, _RemainderCommandParser] = {
     "help": _parse_help_command,
     "a2a": _parse_a2a_command,
-    "tasks": lambda remainder: A2ACommand(action="tasks", argument=remainder or None),
+    "image-gen": _parse_image_gen_command,
+    "imagegen": _parse_image_gen_command,
+    "discover": lambda remainder: DiscoverCommand(argument=strip_to_none(remainder)),
     "compact": _parse_compact_command,
+    "warm": _parse_warm_command,
     "history": _parse_history_command,
     "session": _parse_session_command,
     "card": _parse_card_command,
@@ -757,10 +851,11 @@ _COMMAND_PARSERS: dict[str, _RemainderCommandParser] = {
     "attach": _parse_attach_command,
     "check": lambda remainder: CheckCommand(argument=remainder or None),
     "commands": lambda remainder: CommandsCommand(argument=remainder or None),
-    "tool": _parse_tool_command,
     "tools": lambda remainder: ListToolsCommand(argument=strip_to_none(remainder)),
     "process": _parse_process_command,
     "processes": _parse_process_command,
+    "events": lambda remainder: EventsCommand(argument=strip_to_none(remainder)),
+    "tasks": lambda remainder: TasksCommand(argument=strip_to_none(remainder)),
 }
 
 
@@ -813,6 +908,19 @@ def _parse_shell_input(cmd_line: str) -> ShellCommand:
         )
     command = cmd_line[1:].strip()
     return ShellCommand(command=command or default_shell_command(), interactive=not command)
+
+
+def plugin_command_parts(payload: CommandPayload) -> tuple[str, str] | None:
+    if isinstance(payload, ListSessionsCommand) and payload.browser_arguments is not None:
+        return "session", payload.browser_arguments
+    if not isinstance(payload, UnknownCommand):
+        return None
+    parsed = parse_slash_command_line(payload.command)
+    if parsed is None:
+        return None
+    name, arguments = parsed
+    name = normalize_plugin_command_name(name)
+    return (name, arguments) if name else None
 
 
 def parse_special_input(text: str) -> str | CommandPayload:

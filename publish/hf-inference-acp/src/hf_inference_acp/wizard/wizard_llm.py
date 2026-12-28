@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
 
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.llm.internal.passthrough import PassthroughLLM
@@ -19,6 +19,8 @@ from hf_inference_acp.wizard.model_catalog import CURATED_MODELS
 from hf_inference_acp.wizard.stages import WizardStage, WizardState
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from mcp import Tool
 
     from fast_agent.llm.fastagent_llm import RequestParams

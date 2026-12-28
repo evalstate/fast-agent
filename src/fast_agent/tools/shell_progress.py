@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import math
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -105,12 +104,10 @@ class ShellProgressReporter:
             process_elapsed_seconds=max(now - process.started_at, 0.0),
             process_command=summarize_command(process.command),
             process_id=process.process_id,
+            process_status="running" if process.run_mode == "background" else "foreground",
             # Keep the original poll budget stable so the UI countdown track can
             # drain against task elapsed time instead of a shrinking remainder.
-            process_wait_seconds=max(
-                math.ceil(active_poll.deadline_at - active_poll.started_at),
-                0,
-            ),
+            process_wait_seconds=active_poll.wait_seconds,
             process_has_observed_output=(
                 True if has_fresh_output else process.output_state.had_stream_output
             ),
@@ -160,6 +157,7 @@ class ShellProgressReporter:
         process_elapsed_seconds: float | None = None,
         process_command: str | None = None,
         process_id: str | None = None,
+        process_status: str | None = None,
         process_wait_seconds: int | None = None,
         process_yield_reason: str | None = None,
         process_has_observed_output: bool | None = None,
@@ -195,6 +193,7 @@ class ShellProgressReporter:
                     "process_elapsed_seconds": process_elapsed_seconds,
                     "process_command": process_command,
                     "process_id": process_id,
+                    "process_status": process_status,
                     "process_wait_seconds": process_wait_seconds,
                     "process_yield_reason": process_yield_reason,
                     "process_has_observed_output": process_has_observed_output,

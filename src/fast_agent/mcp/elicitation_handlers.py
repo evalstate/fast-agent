@@ -5,6 +5,8 @@ Predefined elicitation handlers for different use cases.
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -15,12 +17,13 @@ from mcp_types import (
     ElicitResult,
     ErrorData,
 )
+from pydantic import ValidationError
 
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.utils.text import strip_casefold
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator
 
     from mcp.client.session import ClientRequestContext, ElicitationFnT
 
@@ -42,6 +45,26 @@ class URLElicitationQueue(Protocol):
 
 
 logger = get_logger(__name__)
+
+_display_url_elicitations_now: ContextVar[bool] = ContextVar(
+    "fast_agent_display_url_elicitations_now", default=False
+)
+
+
+@contextmanager
+def display_url_elicitations_now() -> Generator[None]:
+    """Show URL elicitations immediately instead of deferring them to the request result.
+
+    Used while a long-running request (e.g. an MCP task waiting to terminal) is still in
+    flight, where the server may block on the user visiting the URL before it can finish.
+    """
+    token = _display_url_elicitations_now.set(True)
+    try:
+        yield
+    finally:
+        _display_url_elicitations_now.reset(token)
+
+
 _BOOLEAN_RESPONSE_VALUES = {
     "yes": True,
     "y": True,
@@ -60,6 +83,7 @@ class _ElicitationContextInfo:
     server_name: str
     server_info: dict[str, str] | None
     queue_url_elicitation: URLElicitationQueue | None
+    owner: object | None = None
 
 
 def _required_schema_fields(requested_schema: dict[str, Any]) -> list[str]:
@@ -169,7 +193,10 @@ async def auto_cancel_elicitation_handler(
     capability but automatically decline all requests.
     """
     del context
-    logger.info(f"Auto-cancelling elicitation request: {params.message}")
+    if isinstance(params, ElicitRequestURLParams):
+        logger.info("Auto-cancelling URL elicitation request")
+    else:
+        logger.info(f"Auto-cancelling elicitation request: {params.message}")
     return ElicitResult(action="cancel")
 
 
@@ -179,27 +206,67 @@ def _elicitation_context_info(
     server_name: str,
     server_info: dict[str, str] | None = None,
     queue_url_elicitation: URLElicitationQueue | None = None,
+    owner: object | None = None,
 ) -> _ElicitationContextInfo:
     return _ElicitationContextInfo(
         agent_name=agent_name,
         server_name=server_name,
         server_info=server_info,
         queue_url_elicitation=queue_url_elicitation,
+        owner=owner,
     )
 
 
-def _handle_url_elicitation(
+async def _handle_url_elicitation(
     params: ElicitRequestURLParams,
     context_info: _ElicitationContextInfo,
 ) -> ElicitResult:
+    from fast_agent.human_input.elicitation_handler import (
+        elicitation_input_callback,
+        has_live_elicitation_prompt,
+    )
+    from fast_agent.human_input.elicitation_state import elicitation_state
+
+    if elicitation_state.is_disabled(context_info.server_name):
+        logger.info(
+            f"Auto-cancelling URL elicitation for disabled server: {context_info.server_name}"
+        )
+        return ElicitResult(action="cancel")
+
     url = str(params.url)
     elicitation_id = str(params.elicitation_id) if params.elicitation_id is not None else None
-    logger.info(
-        f"URL elicitation from {context_info.server_name}: {url} (elicitationId={elicitation_id})"
-    )
+    logger.info(f"URL elicitation from {context_info.server_name}")
+
+    if has_live_elicitation_prompt(context_info.owner):
+        from fast_agent.human_input.types import HumanInputRequest
+
+        request = HumanInputRequest(
+            prompt=params.message,
+            description=url,
+            request_id=elicitation_id or f"elicit_url_{id(params)}",
+            metadata={
+                "agent_name": context_info.agent_name,
+                "server_name": context_info.server_name,
+                "elicitation": True,
+                "mode": "url",
+                "url": url,
+                "requested_schema": {"mode": "url", "url": url},
+            },
+        )
+        response = await elicitation_input_callback(
+            request=request,
+            agent_name=context_info.agent_name,
+            server_name=context_info.server_name,
+            server_info=context_info.server_info,
+            owner=context_info.owner,
+        )
+        response_data = response.response.strip()
+        if special_result := _special_elicitation_action(response_data, context_info.server_name):
+            return special_result
+        return ElicitResult(action="accept")
 
     queued = False
-    if context_info.queue_url_elicitation is not None:
+    if context_info.queue_url_elicitation is not None and not _display_url_elicitations_now.get():
         queued = context_info.queue_url_elicitation(
             message=params.message,
             url=url,
@@ -276,6 +343,7 @@ async def _handle_form_elicitation(
         agent_name=context_info.agent_name,
         server_name=context_info.server_name,
         server_info=context_info.server_info,
+        owner=context_info.owner,
     )
 
     response_data = response.response.strip()
@@ -285,7 +353,13 @@ async def _handle_form_elicitation(
     content = _parse_elicitation_content(response, params.requested_schema)
     if content is None:
         return ElicitResult(action="decline")
-    return ElicitResult(action="accept", content=content)
+    try:
+        return ElicitResult(action="accept", content=content)
+    except ValidationError:
+        # SDK wire limits can be stricter than the form schema. Never truncate
+        # selections or log the validation error, which includes submitted data.
+        logger.warning("Declining elicitation response that failed MCP result validation")
+        return ElicitResult(action="decline")
 
 
 def make_forms_elicitation_handler(
@@ -294,6 +368,7 @@ def make_forms_elicitation_handler(
     server_name: str,
     server_info: dict[str, str] | None = None,
     queue_url_elicitation: URLElicitationQueue | None = None,
+    owner: object | None = None,
 ) -> "ElicitationFnT":
     """Build a forms handler without relying on SDK session-attached state."""
     context_info = _elicitation_context_info(
@@ -301,6 +376,7 @@ def make_forms_elicitation_handler(
         server_name=server_name,
         server_info=server_info,
         queue_url_elicitation=queue_url_elicitation,
+        owner=owner,
     )
 
     async def handler(
@@ -308,10 +384,13 @@ def make_forms_elicitation_handler(
         params: ElicitRequestParams,
     ) -> ElicitResult | ErrorData:
         del context
-        logger.info(f"Eliciting response for params: {params}")
         if isinstance(params, ElicitRequestURLParams):
-            return _handle_url_elicitation(params, context_info)
+            try:
+                return await _handle_url_elicitation(params, context_info)
+            except (KeyboardInterrupt, EOFError, TimeoutError):
+                return ElicitResult(action="cancel")
 
+        logger.info(f"Eliciting response for params: {params}")
         try:
             return await _handle_form_elicitation(params, context_info)
         except (KeyboardInterrupt, EOFError, TimeoutError):

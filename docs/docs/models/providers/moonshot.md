@@ -2,13 +2,13 @@
 title: Moonshot
 social:
   title: Moonshot
-  tagline: Run Kimi K3 with native reasoning, streaming, tools, structured output, and vision.
-  description: Configure Moonshot's native Kimi K3 Chat Completions provider in fast-agent.
+  tagline: Run Kimi K3.1 Pro and K3 with native reasoning, streaming, tools, structured output, and vision.
+  description: Configure Moonshot's native Kimi K3-series Chat Completions provider in fast-agent.
 ---
 
 # Moonshot
 
-fast-agent provides a native Moonshot Chat Completions route for Kimi K3.
+fast-agent provides a native Moonshot Chat Completions route for Kimi K3.1 Pro and K3.
 
 ## Setup
 
@@ -21,30 +21,38 @@ export MOONSHOT_API_KEY="..."
 Run the native alias:
 
 ```bash
-fast-agent go --model kimik3 \
+fast-agent go --model kimik31 \
   --message "Explain why 37 × 41 equals 1517."
 ```
 
 Equivalent model strings are:
 
 ```text
-kimik3
-kimi-k3
-moonshot.kimi-k3
+kimik31
+kimi-k3.1-pro
+moonshot.kimi-k3.1-pro
 ```
 
-The existing `kimi`, `kimi27code`, `kimi26`, and other Kimi aliases continue
-to use their Hugging Face Inference Providers routes. Existing
-`moonshotai/Kimi-K2.*` repository identifiers also remain Hugging Face routes.
+The previous `kimik3` alias and `moonshot.kimi-k3` route remain unchanged.
+K3.1 Pro access requires a successful Moonshot top-up (minimum $1).
+
+The unversioned `kimi` and `kimithink` aliases now select K3.1 Pro through
+HF/Fireworks. Versioned aliases (`kimik3`, `kimi26`, etc.) retain
+their original models; K3 is marked legacy in the picker.
 
 ### Hugging Face Inference Providers
 
-Kimi K3 is also available through Hugging Face Inference Providers:
+Kimi K3.1 Pro is available through Fireworks on Hugging Face Inference Providers.
+Set `HF_TOKEN` and use:
 
-```text
-hf.moonshotai/Kimi-K3:fireworks-ai
-hf.moonshotai/Kimi-K3:together
+```bash
+fast-agent go --model "hf.moonshotai/Kimi-K3.1-Pro:fireworks-ai"
 ```
+
+The model picker also includes **Kimi K3.1 Pro (fireworks-ai)**.
+This route supports image input, but fast-agent does not advertise video input through HF.
+
+The previous Kimi K3 model remains available as `hf.moonshotai/Kimi-K3:fireworks-ai`.
 
 Both routes accept K3's top-level `reasoning_effort` values (`low`, `high`, and
 `max`), return reasoning separately in `reasoning_content`, and support image
@@ -58,7 +66,7 @@ The built-in endpoint and model are:
 moonshot:
   api_key: "${MOONSHOT_API_KEY}"
   base_url: "https://api.moonshot.ai/v1"
-  default_model: "kimi-k3"
+  default_model: "kimi-k3.1-pro"
 ```
 
 Only `api_key` is required. `base_url`, `default_model`, and `default_headers`
@@ -66,8 +74,8 @@ can be overridden for a compatible gateway.
 
 ## Model limits and parameters
 
-Kimi K3 has a 1,048,576-token context window shared by input and output. The API
-defaults `max_completion_tokens` to 131,072 when the field is omitted and
+Kimi K3.1 Pro and K3 have a 1,048,576-token context window shared by input and
+output. The API defaults `max_completion_tokens` to 131,072 when omitted and
 allows it up to 1,048,576, provided the prompt plus requested completion still
 fits the context window.
 
@@ -79,7 +87,7 @@ sampling fields, the Moonshot adapter warns and omits them.
 
 ## Reasoning
 
-Kimi K3 always reasons. The supported reasoning efforts are:
+Kimi K3.1 Pro and K3 always reason. The supported reasoning efforts are:
 
 ```text
 low
@@ -96,8 +104,8 @@ fast-agent go --model "kimik3?reasoning=max" --message "Solve this problem."
 ```
 
 Moonshot returns hidden reasoning separately in `reasoning_content`; fast-agent
-keeps it in the reasoning channel rather than merging it into visible assistant
-content.
+keeps it verbatim in the reasoning channel rather than merging it into visible
+assistant content, and replays it with assistant tool calls on subsequent turns.
 
 During onboarding on July 29, 2026, two identical modular-arithmetic probes per
 effort returned these reasoning-token counts:
@@ -147,9 +155,29 @@ Moonshot automatically caches reusable prompt prefixes. Usage can report
 The integration relies on provider-reported usage and does not configure or
 claim a fixed cache TTL.
 
+## K3.1 Pro PTC and structured output
+
+See the [generated PTC model defaults](../../ref/config_file.md#ptc-model-defaults)
+for both K3.1 Pro routes. Disable PTC with `?ptc=off`, `--no-ptc`, or `ptc.enabled: false`.
+The default reasoning effort remains `max`; the default output budget is
+131,072 tokens. Structured turns suppress tools. The HF/Fireworks route
+uses standard `json_schema` with local validation.
+
+## K3.1 Pro pricing
+
+The [HF router catalog](https://router.huggingface.co/v1/models) listed
+Fireworks at $1.00 input, $0.10 cached input and $5.00 output per million
+tokens on December 23, 2026.
+
+As verified on November 5, 2026, [Moonshot direct](https://platform.kimi.ai/docs/pricing/chat)
+listed $2.00 input, $0.20 cached input, and $10.00 output per million tokens.
+Moonshot cache writes cost $2.00 (5m TTL) or $4.00 (1h TTL) per million tokens;
+the price-calculator plugin assumes 5m when usage does not identify the TTL.
+
 ## Official documentation
 
 - [Kimi API overview](https://platform.kimi.ai/docs/overview.md)
+- [Kimi K3.1 Pro](https://platform.kimi.ai/docs/guide/kimi-k3-1-pro-quickstart.md)
 - [Kimi K3](https://platform.kimi.ai/docs/guide/kimi-k3-quickstart.md)
 - [Models](https://platform.kimi.ai/docs/models.md)
 - [Model parameter reference](https://platform.kimi.ai/docs/api/models-overview.md)

@@ -5,8 +5,13 @@ These tests directly test the _convert_extended_messages_to_provider method
 to verify cache_control markers are applied correctly based on cache_mode settings.
 """
 
+import base64
+import copy
+import hashlib
 import json
+from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal
 
 import httpx2
@@ -23,10 +28,13 @@ from mcp_types import (
     CallToolRequest,
     CallToolRequestParams,
     CallToolResult,
+    ImageContent,
     TextContent,
     Tool,
 )
+from PIL import Image
 
+from fast_agent import trace
 from fast_agent.config import AnthropicSettings, Settings
 from fast_agent.constants import FAST_AGENT_SHELL_PROCESS_METADATA
 from fast_agent.context import Context
@@ -48,9 +56,23 @@ class RecordingCacheDiagnosticsLLM(AnthropicLLM):
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
         self.requests: list[dict[str, Any]] = []
+        self.keep_warm_requests: list[dict[str, Any]] = []
 
     def _initialize_anthropic_client(self) -> object:
-        return object()
+        return SimpleNamespace(beta=SimpleNamespace(messages=SimpleNamespace(create=self._create)))
+
+    async def _create(self, **arguments: Any) -> BetaMessage:
+        self.keep_warm_requests.append(arguments)
+        return BetaMessage(
+            id="msg_keep_warm",
+            type="message",
+            role="assistant",
+            content=[],
+            model=arguments["model"],
+            stop_reason="max_tokens",
+            stop_sequence=None,
+            usage=BetaUsage(input_tokens=1, output_tokens=0, cache_read_input_tokens=500),
+        )
 
     async def _execute_anthropic_stream(
         self,
@@ -62,7 +84,8 @@ class RecordingCacheDiagnosticsLLM(AnthropicLLM):
         timeout_seconds: float | None,
     ) -> tuple[BetaMessage, list[str], list[str]]:
         del anthropic, capture_filename, timeout_seconds
-        self.requests.append(arguments)
+        # Snapshot: the provider appends the reply to this message list afterwards.
+        self.requests.append(copy.deepcopy(arguments))
         response_id = f"msg_{len(self.requests)}"
         return (
             BetaMessage(
@@ -566,6 +589,72 @@ class TestAnthropicCaching:
         assert second == first
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("pending_tool_call", [False, True])
+    async def test_keep_warm_replays_the_last_request_without_generating(
+        self, pending_tool_call: bool
+    ):
+        llm = RecordingCacheDiagnosticsLLM(
+            context=self._create_context_with_cache_mode("auto"), model="claude-sonnet-5"
+        )
+        user = PromptMessageExtended(role="user", content=[TextContent(type="text", text="hi")])
+        assistant = await llm._anthropic_completion(
+            AnthropicConverter.convert_to_anthropic(user), history=[user], current_extended=user
+        )
+        if pending_tool_call:
+            assistant.tool_calls = {
+                "call_1": CallToolRequest(
+                    method="tools/call",
+                    params=CallToolRequestParams(name="slow", arguments={}),
+                )
+            }
+
+        usage = await llm.warm_cache([user, assistant])
+
+        assert llm.keep_warm_requests == [{**llm.requests[0], "max_tokens": 0}]
+        assert usage.prompt.cache_read == 500
+        assert usage.completion.total == 0
+        assert len(llm.requests) == 1
+
+    @pytest.mark.asyncio
+    async def test_keep_warm_records_image_fit_for_the_billed_attempt(self, tmp_path: Path):
+        llm = RecordingCacheDiagnosticsLLM(
+            context=self._create_context_with_cache_mode("auto"), model="claude-sonnet-5"
+        )
+        buf = BytesIO()
+        Image.new("RGB", (2200, 20)).save(buf, format="PNG")
+        image = ImageContent(data=base64.b64encode(buf.getvalue()).decode(), mime_type="image/png")
+        user = PromptMessageExtended(role="user", content=[image])
+        output = tmp_path / "cache.atif.jsonl"
+        async with trace.capture_run(output):
+            usage = await llm.warm_cache([user])
+
+        assert usage.prompt.cache_read == 500
+        [request] = llm.keep_warm_requests
+        sent = base64.b64decode(request["messages"][-1]["content"][0]["source"]["data"])
+        assert sent != buf.getvalue()
+        rows = [json.loads(line) for line in output.read_text().splitlines()]
+        [note] = [
+            row["extension"]["data"]
+            for row in rows
+            if row["type"] == "extension"
+            and row["extension"]["data"]["kind"] == "model.input_transform"
+        ]
+        [decision] = note["decisions"]
+        assert decision["output_sha256"] == hashlib.sha256(sent).hexdigest()
+        [step] = [
+            row["step"]
+            for row in rows
+            if row["type"] == "step"
+            and row["step"].get("metrics", {}).get("response_id") == note["response_id"]
+        ]
+        assert step["extensions"]["ai.fast-agent"]["input_images"]["resized"] == 1
+
+    def test_cache_retention_follows_the_configured_ttl(self):
+        assert self._create_llm("auto", "5m").cache_retention_seconds == 300
+        assert self._create_llm("auto", "1h").cache_retention_seconds == 3600
+        assert self._create_llm("off").cache_retention_seconds is None
+
+    @pytest.mark.asyncio
     async def test_cache_diagnostics_links_consecutive_requests(self):
         ctx = self._create_context_with_cache_mode("auto")
         assert ctx.config is not None
@@ -887,3 +976,14 @@ class TestAnthropicCaching:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_anthropic_client_strips_only_trailing_v1_segment() -> None:
+    ctx = Context()
+    ctx.config = Settings(
+        anthropic=AnthropicSettings(api_key="test_key", base_url="https://gateway.example/api1/v1")
+    )
+
+    client = AnthropicLLM(context=ctx)._initialize_anthropic_client()
+
+    assert str(client.base_url) == "https://gateway.example/api1/"

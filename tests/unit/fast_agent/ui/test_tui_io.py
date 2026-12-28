@@ -7,7 +7,7 @@ import pytest
 
 from fast_agent.command_actions import MarkdownTextStyle
 from fast_agent.commands.results import CommandChannel, CommandMessage
-from fast_agent.config import Settings
+from fast_agent.config import LoggerSettings, Settings
 from fast_agent.core.exceptions import ProviderKeyError
 from fast_agent.llm.model_reference_diagnostics import ModelReferenceSetupItem
 from fast_agent.llm.provider_types import Provider
@@ -429,3 +429,45 @@ async def test_display_system_prompt_uses_display_protocol() -> None:
             "server_count": 2,
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_status_only_display_and_duck_context_config_preserve_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    status_messages: list[Text] = []
+    fallback_system_calls: list[str] = []
+
+    class _StatusOnlyDisplay:
+        markup_enabled = True
+
+        def show_status_message(self, content: Text) -> None:
+            status_messages.append(content)
+
+    status_agent = SimpleNamespace(display=_StatusOnlyDisplay())
+    duck_cfg_agent = SimpleNamespace(
+        context=SimpleNamespace(config=SimpleNamespace(logger=LoggerSettings(enable_markup=False)))
+    )
+    agents = {"status": status_agent, "duck": duck_cfg_agent}
+
+    class _MultiProvider(_FakeProvider):
+        def _agent(self, agent_name: str) -> object:
+            return agents[agent_name]
+
+    io = TuiCommandIO(
+        prompt_provider=cast("AgentProvider", _MultiProvider(_FakeDisplay())),
+        agent_name="status",
+    )
+
+    await io.emit(CommandMessage(text="## Markdown body", title="Heading", render_markdown=True))
+    assert [msg.plain for msg in status_messages] == ["Heading", "## Markdown body"]
+
+    monkeypatch.setattr(
+        "fast_agent.ui.console_display.ConsoleDisplay.show_system_message",
+        lambda _self, system_prompt, **_kwargs: fallback_system_calls.append(system_prompt),
+    )
+    await io.display_system_prompt("status", "System prompt")
+    assert fallback_system_calls == ["System prompt"]
+
+    resolved_duck = io._resolve_display("duck")
+    assert getattr(resolved_duck, "markup_enabled", None) is False

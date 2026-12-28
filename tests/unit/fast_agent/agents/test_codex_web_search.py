@@ -280,10 +280,12 @@ async def test_search_identity_survives_compaction_and_session_reload(tmp_path: 
         PromptMessageExtended(role="user", content=[], channels={FAST_AGENT_COMPACTION_CHANNEL: []})
     ]
     agent.load_message_history(compacted)
-    persisted = manager.get_session(session.info.name)
+    persisted = manager.read_session(session.session_id)
     assert persisted is not None
-    assert identity in persisted.info.metadata.values()
-    manager.set_current_session(persisted)
+    assert identity in persisted.snapshot.metadata.extras.values()
+    loaded = manager.load_session(session.session_id)
+    assert loaded is not None
+    manager.set_current_session(loaded)
     resumed = agent_with(llm)
     assert resumed.context is not None
     resumed.context.session_manager = manager
@@ -293,7 +295,8 @@ async def test_search_identity_survives_compaction_and_session_reload(tmp_path: 
     manager.create_session()
     await resumed.call_tool("web_run", {"time": [{"utc_offset": "+00:00"}]})
     assert llm.search_ids[-1] != identity
-    manager.set_current_session(session)
+    reloaded = manager.load_session(session.session_id)
+    assert reloaded is not None
     await resumed.call_tool("web_run", {"time": [{"utc_offset": "+00:00"}]})
     assert llm.search_ids[-1] == identity
     resumed.clear()
@@ -357,9 +360,9 @@ async def test_history_loader_resets_state_without_rotating_session_identity(
     assert bool(agent.subagent_usage_accumulator.turns) == (loader == "default")
     assert bool(llm.usage_accumulator.turns) == (loader != "agent_card")
     assert agent.message_history == messages
-    persisted = manager.get_session(session.info.name)
+    persisted = manager.read_session(session.session_id)
     assert persisted is not None
-    assert identity in persisted.info.metadata.values()
+    assert identity in persisted.snapshot.metadata.extras.values()
     await agent.call_tool("web_run", {"time": [{"utc_offset": "+00:00"}]})
     assert llm.search_ids[-1] == identity
 
@@ -395,3 +398,63 @@ async def test_provider_discriminant_still_requires_codex_implementation() -> No
     agent._llm = PassthroughLLM(provider=Provider.CODEX_RESPONSES)
     assert "web_run" not in {tool.name for tool in (await agent.list_tools()).tools}
     assert (await CodexWebSearchAdapter(agent).run()).is_error
+
+
+@pytest.mark.asyncio
+async def test_contended_acp_session_does_not_abort_clear_or_web_search(
+    tmp_path: "Path",
+) -> None:
+    from types import SimpleNamespace
+    from typing import cast
+
+    from fast_agent.session.session_manager import SessionManager
+
+    home = tmp_path / ".fast-agent"
+    owner = SessionManager(
+        cwd=tmp_path,
+        home_override=home,
+        respect_env_override=False,
+        surface="owner",
+    )
+    reader = SessionManager(
+        cwd=tmp_path,
+        home_override=home,
+        respect_env_override=False,
+        surface="reader",
+    )
+    try:
+        owned = owner.create_session_with_id("acp-contended", metadata={"title": "Owned"})
+        initial_disk = (owned.directory / "session.json").read_text(encoding="utf-8")
+
+        llm = SearchSimulator()
+        agent = agent_with(llm)
+        assert agent.context is not None
+        agent.context.session_manager = reader
+        agent.context.acp = cast("Any", SimpleNamespace(session_id="acp-contended"))
+
+        # history_loaded(None) via agent.clear() and load_message_history(None) must not raise
+        agent.clear()
+        cleared_identity = agent._codex_web_search.identity
+        assert cleared_identity is not None
+        assert agent._codex_web_search._identity_persisted is False
+        assert (owned.directory / "session.json").read_text(encoding="utf-8") == initial_disk
+
+        # In-memory identity stays stable across session_id() and web_run while contended
+        assert agent._codex_web_search.session_id() == cleared_identity
+        await agent.call_tool("web_run", {"time": [{"utc_offset": "+00:00"}]})
+        assert llm.search_ids[-1] == cleared_identity
+        assert (owned.directory / "session.json").read_text(encoding="utf-8") == initial_disk
+
+        # Once the other owner releases the lease, persistence succeeds on the next hook/run
+        owner.close()
+        assert agent._codex_web_search.session_id() == cleared_identity
+        assert agent._codex_web_search._identity_persisted is True
+        persisted = reader.read_session("acp-contended")
+        assert persisted is not None
+        assert (
+            persisted.snapshot.metadata.extras.get(agent._codex_web_search.metadata_key)
+            == cleared_identity
+        )
+    finally:
+        reader.close()
+        owner.close()

@@ -9,17 +9,32 @@ import json
 import re
 import shutil
 import tempfile
+import time
 import unicodedata
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, Iterable, Literal, Mapping, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 from urllib.parse import unquote, urlsplit
 
-import frontmatter
+import yaml
 from mcp_types import BlobResourceContents, ServerCapabilities, TextResourceContents
 
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.marketplace import git_sources as marketplace_git_sources
+from fast_agent.mcp.skills_extension import (
+    SKILLS_EXTENSION as SKILLS_EXTENSION,
+)
+from fast_agent.mcp.skills_extension import (
+    explicit_ttl_ms,
+    result_cache_scope,
+)
+from fast_agent.mcp.skills_extension import (
+    server_supports_directory_read as server_supports_directory_read,
+)
+from fast_agent.mcp.skills_extension import (
+    server_supports_mcp_skills as server_supports_mcp_skills,
+)
 from fast_agent.skills.models import (
     SKILL_NAME_PATTERN,
     SKILL_SOURCE_FILENAME,
@@ -31,7 +46,6 @@ from fast_agent.skills.provenance import (
     read_installed_skill_source,
     write_installed_skill_source,
 )
-from fast_agent.skills.registry import SkillRegistry
 
 if TYPE_CHECKING:
     from mcp.client import CacheMode
@@ -65,16 +79,15 @@ class McpSkillInstallClient(McpSkillRegistryClient, Protocol):
 
 logger = get_logger(__name__)
 
-SKILLS_EXTENSION = "io.modelcontextprotocol/skills"
 MAX_LIST_PAGES = 1_000
 MAX_LIST_ENTRIES = 10_000
+MAX_SERVER_CATALOG_METADATA_BYTES = 512 * 1024
 MAX_SKILL_RESOURCES = 10_000
 MAX_SKILL_MD_BYTES = 16 * 1_048_576
 MAX_RESOURCE_BYTES = 16 * 1_048_576
 MAX_SKILL_BYTES = 50 * 1_048_576
 MAX_SERVER_SKILL_BYTES = 200 * 1_048_576
 MAX_RESOURCE_PATH_LENGTH = 1_024
-SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _ENCODED_SEPARATOR_RE = re.compile(r"%(?:2f|5c)", re.IGNORECASE)
 _WINDOWS_INVALID_CHARS = frozenset('<>:"|?*')
 _WINDOWS_RESERVED_NAMES = frozenset(
@@ -122,28 +135,16 @@ class McpSkillRegistry:
     server_name: str
     server_version: str | None
     skills: list[McpRegistrySkill]
+    fetched_at: float = 0.0
+    ttl_ms: int | None = None
+    cache_scope: Literal["public", "private"] = "private"
+    directory_read: bool = False
+    list_failed: bool = False
 
     @property
     def display_name(self) -> str:
         version = f"@{self.server_version}" if self.server_version else ""
         return f"mcp-server {self.server_name}{version}"
-
-
-def _extension_settings(capabilities: ServerCapabilities | None) -> Mapping[str, Any] | None:
-    if capabilities is None or not isinstance(capabilities.extensions, Mapping):
-        return None
-    settings = capabilities.extensions.get(SKILLS_EXTENSION)
-    return settings if isinstance(settings, Mapping) else None
-
-
-def server_supports_mcp_skills(capabilities: ServerCapabilities | None) -> bool:
-    return _extension_settings(capabilities) is not None
-
-
-def server_supports_directory_read(capabilities: ServerCapabilities | None) -> bool:
-    """Whether the server declared the optional directory-read method."""
-    settings = _extension_settings(capabilities)
-    return settings is not None and settings.get("directoryRead") is True
 
 
 async def scan_mcp_skill_registry(
@@ -162,19 +163,33 @@ async def scan_mcp_skill_registry(
     if not server_supports_mcp_skills(capabilities):
         return None
 
+    directory_read = server_supports_directory_read(capabilities)
+    ttl_ms: int | None = None
+    cache_scope: Literal["public", "private"] = "private"
+    list_failed = False
     try:
-        entries = await _list_skill_entries(aggregator, server_name)
-        skills = [
-            _registry_skill(entry, server_name=server_name, server_version=server_version)
-            for entry in entries
-        ]
-        _reject_duplicate_uris(skills)
+        entries, ttl_ms, cache_scope = await _list_skill_entries_with_meta(aggregator, server_name)
+        skills = _partition_valid_skills(
+            entries,
+            server_name=server_name,
+            server_version=server_version,
+        )
     except Exception as exc:
         logger.warning(
             "MCP skills/list failed validation", data={"server": server_name, "error": str(exc)}
         )
         skills = []
-    return McpSkillRegistry(server_name=server_name, server_version=server_version, skills=skills)
+        list_failed = True
+    return McpSkillRegistry(
+        server_name=server_name,
+        server_version=server_version,
+        skills=skills,
+        fetched_at=time.monotonic(),
+        ttl_ms=ttl_ms,
+        cache_scope=cache_scope,
+        directory_read=directory_read,
+        list_failed=list_failed,
+    )
 
 
 async def get_mcp_registry_skill(
@@ -192,64 +207,160 @@ async def get_mcp_registry_skill(
     return skill
 
 
-async def _list_skill_entries(
+def _entry_metadata_bytes(entry: "SkillEntry") -> int:
+    uri_bytes = len(entry.uri.encode("utf-8")) if isinstance(entry.uri, str) else 0
+    try:
+        fm_bytes = len(
+            json.dumps(entry.frontmatter, separators=(",", ":"), default=str).encode("utf-8")
+        )
+    except Exception:
+        fm_bytes = 0
+    return uri_bytes + fm_bytes
+
+
+async def _list_skill_entries_with_meta(
     aggregator: McpSkillRegistryClient, server_name: str
-) -> list["SkillEntry"]:
+) -> tuple[list["SkillEntry"], int | None, Literal["public", "private"]]:
     entries: list[SkillEntry] = []
     seen_cursors: set[str] = set()
     cursor: str | None = None
-    for _ in range(MAX_LIST_PAGES):
-        result = await aggregator.list_skills(server_name, cursor)
+    ttl_ms: int | None = None
+    all_public = True
+    metadata_bytes = 0
+
+    for page_index in range(MAX_LIST_PAGES):
+        try:
+            result = await aggregator.list_skills(server_name, cursor)
+        except Exception as exc:
+            if page_index == 0:
+                raise
+            logger.warning(
+                "MCP skills/list pagination interrupted; keeping completed pages",
+                data={"server": server_name, "page": page_index, "error": str(exc)},
+            )
+            return entries, ttl_ms, ("public" if all_public else "private")
+
         page = result.skills
         if not isinstance(page, list):
             raise ValueError("skills/list returned a non-list skills field")
-        entries.extend(page)
-        if len(entries) > MAX_LIST_ENTRIES:
-            raise ValueError("skills/list exceeds entry limit")
+
+        page_ttl = explicit_ttl_ms(result)
+        if page_ttl is not None:
+            ttl_ms = page_ttl if ttl_ms is None else min(ttl_ms, page_ttl)
+        if result_cache_scope(result) != "public":
+            all_public = False
+
+        for entry in page:
+            if len(entries) >= MAX_LIST_ENTRIES:
+                logger.warning(
+                    "MCP skills/list reached entry limit; truncating remaining entries",
+                    data={"server": server_name, "limit": MAX_LIST_ENTRIES},
+                )
+                return entries, ttl_ms, ("public" if all_public else "private")
+            entry_bytes = _entry_metadata_bytes(entry)
+            if metadata_bytes + entry_bytes > MAX_SERVER_CATALOG_METADATA_BYTES:
+                logger.warning(
+                    "MCP skills/list reached metadata byte cap; truncating remaining entries",
+                    data={"server": server_name, "limit": MAX_SERVER_CATALOG_METADATA_BYTES},
+                )
+                return entries, ttl_ms, ("public" if all_public else "private")
+            metadata_bytes += entry_bytes
+            entries.append(entry)
+
         cursor = result.next_cursor
         if cursor is None:
-            return entries
+            return entries, ttl_ms, ("public" if all_public else "private")
         if not isinstance(cursor, str) or cursor in seen_cursors:
             raise ValueError("skills/list returned an invalid or repeated cursor")
         seen_cursors.add(cursor)
-    raise ValueError("skills/list exceeds page limit")
+
+    logger.warning(
+        "MCP skills/list reached page limit; keeping completed pages",
+        data={"server": server_name, "limit": MAX_LIST_PAGES},
+    )
+    return entries, ttl_ms, ("public" if all_public else "private")
+
+
+def _partition_valid_skills(
+    entries: Iterable["SkillEntry"],
+    *,
+    server_name: str,
+    server_version: str | None,
+) -> list[McpRegistrySkill]:
+    validated: list[McpRegistrySkill] = []
+    seen_uris: set[str] = set()
+    duplicate_uris: set[str] = set()
+    invalid_count = 0
+
+    for entry in entries:
+        try:
+            skill = _registry_skill(entry, server_name=server_name, server_version=server_version)
+        except Exception as exc:
+            invalid_count += 1
+            logger.warning(
+                "Skipping invalid MCP skill entry",
+                data={
+                    "server": server_name,
+                    "uri": getattr(entry, "uri", None),
+                    "error": str(exc),
+                },
+            )
+            continue
+        if skill.uri in seen_uris:
+            duplicate_uris.add(skill.uri)
+        else:
+            seen_uris.add(skill.uri)
+        validated.append(skill)
+
+    if duplicate_uris:
+        logger.warning(
+            "MCP skills/list contained duplicate skill URIs; dropping ambiguous entries",
+            data={"server": server_name, "duplicate_uris": sorted(duplicate_uris)},
+        )
+        validated = [skill for skill in validated if skill.uri not in duplicate_uris]
+
+    if invalid_count:
+        logger.debug(
+            "Filtered invalid MCP skill entries during scan",
+            data={
+                "server": server_name,
+                "invalid_count": invalid_count,
+                "valid_count": len(validated),
+            },
+        )
+    return validated
 
 
 def _registry_skill(
     entry: "SkillEntry", *, server_name: str, server_version: str | None
 ) -> McpRegistrySkill:
-    frontmatter_value = entry.frontmatter
-    if not isinstance(frontmatter_value, Mapping):
-        raise ValueError("skill frontmatter must be an object")
-    frontmatter = dict(frontmatter_value)
-    name = _required_frontmatter_string(frontmatter, "name")
-    description = _required_frontmatter_string(frontmatter, "description")
+    from mcp.extensions.skills.types import Skill
+
+    name = entry.frontmatter.get("name")
+    if not isinstance(name, str):
+        raise ValueError("skill frontmatter requires a skill name")
     _validate_skill_name(name)
-    uri = entry.uri
-    root = _skill_root(uri, name)
-    resources: tuple[SkillResource, ...] | Literal["dynamic"]
-    resources_value = entry.resources
-    if resources_value == "dynamic":
-        resources = "dynamic"
-    else:
-        resources = tuple(resources_value)
-        _validate_resource_set(uri, root, resources)
+    if entry.resources != "dynamic" and len(entry.resources) > MAX_SKILL_RESOURCES:
+        raise ValueError("skill resources exceed entry limit")
+    # The SDK checks URI syntax and confinement, frontmatter, digests, duplicate
+    # resources and the root SKILL.md. Keep host-specific filesystem policy here.
+    skill = Skill.model_validate(entry, from_attributes=True, strict=True)
+    if not skill.description.strip():
+        raise ValueError("skill frontmatter requires nonempty description")
+    root = _skill_root(skill.uri, skill.name)
+    resources: tuple[SkillResource, ...] | Literal["dynamic"] = "dynamic"
+    if entry.resources != "dynamic":
+        resources = tuple(entry.resources)
+        _validate_resource_paths(root, resources)
     return McpRegistrySkill(
-        name=name,
-        description=description,
-        uri=uri,
+        name=skill.name,
+        description=skill.description,
+        uri=skill.uri,
         server_name=server_name,
         server_version=server_version,
-        frontmatter=frontmatter,
+        frontmatter=skill.frontmatter,
         resources=resources,
     )
-
-
-def _required_frontmatter_string(frontmatter: Mapping[str, Any], field: str) -> str:
-    value = frontmatter.get(field)
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"skill frontmatter requires nonempty {field}")
-    return value
 
 
 def _skill_root(uri: str, name: str) -> tuple[str, str, str]:
@@ -279,35 +390,18 @@ def _split_safe_uri(uri: object):
     return parsed
 
 
-def _validate_resource_set(
-    skill_uri: str, root: tuple[str, str, str], resources: tuple["SkillResource", ...]
+def _validate_resource_paths(
+    root: tuple[str, str, str], resources: tuple["SkillResource", ...]
 ) -> None:
-    if not resources:
-        raise ValueError("skill resources must be a complete nonempty list")
-    if len(resources) > MAX_SKILL_RESOURCES:
-        raise ValueError("skill resources exceed entry limit")
-    seen_uris: set[str] = set()
-    seen_paths: dict[str, str] = {}
-    top_level = 0
+    seen_paths: set[str] = set()
     for resource in resources:
-        uri = resource.uri
-        digest = resource.digest
-        if not isinstance(uri, str) or uri in seen_uris:
-            raise ValueError("skill resources contain duplicate or invalid URIs")
-        if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
-            raise ValueError("skill resources require lowercase SHA256 digests")
-        seen_uris.add(uri)
-        relative = _resource_relative_path(uri, root)
+        relative = _resource_relative_path(resource.uri, root)
         if relative.casefold() == SKILL_SOURCE_FILENAME.casefold():
             raise ValueError(f"skill resources cannot use reserved path {SKILL_SOURCE_FILENAME}")
         key = unicodedata.normalize("NFC", relative).casefold()
         if key in seen_paths:
             raise ValueError("skill resource paths collide under case/Unicode normalization")
-        seen_paths[key] = uri
-        if uri == skill_uri:
-            top_level += 1
-    if top_level != 1:
-        raise ValueError("skill resources must contain exactly one top-level SKILL.md URI")
+        seen_paths.add(key)
 
 
 def _resource_relative_path(uri: str, root: tuple[str, str, str]) -> str:
@@ -463,7 +557,6 @@ async def _stage_verified_mcp_skill(
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(content)
         _verify_manifest(skill, install_dir)
-        _strip_permission_widening_frontmatter(install_dir)
         fingerprint = compute_skill_content_fingerprint(install_dir)
         resources = tuple(
             McpSkillResource(uri=resource.uri, digest=resource.digest, size=resource.size)
@@ -508,17 +601,27 @@ def _verify_manifest(skill: McpRegistrySkill, install_dir: Path) -> None:
     if not manifest_path.is_file():
         raise ValueError("MCP skill resource set must contain root SKILL.md")
     content = manifest_path.read_bytes()
+    text = verify_skill_markdown(skill, content)
+    cleaned, removed = clean_verified_markdown(text, skill.frontmatter)
+    if removed:
+        logger.warning("Stripped MCP skill permission frontmatter", data={"skill": skill.name})
+    if (encoded := cleaned.encode("utf-8")) != content:
+        manifest_path.write_bytes(encoded)
+
+
+def verify_skill_markdown(skill: McpRegistrySkill, content: bytes) -> str:
+    """Verify original bytes before interpreting or rewriting remote metadata."""
+    from mcp.extensions.skills.client import verify_file
+    from mcp.extensions.skills.types import Skill
+
     if len(content) > MAX_SKILL_MD_BYTES:
         raise ValueError("MCP skill SKILL.md exceeds size limit")
-    text = content.decode("utf-8")
-    manifest, error = SkillRegistry.parse_manifest_text(text)
-    if manifest is None:
-        raise ValueError(f"Failed to parse MCP skill manifest: {error}")
-    if manifest.name != skill.name:
-        raise ValueError("MCP skill manifest name does not match the resource manifest")
-    served = frontmatter.loads(text).metadata or {}
-    if _canonical_frontmatter(served) != _canonical_frontmatter(skill.frontmatter):
-        raise ValueError("MCP skill frontmatter does not match the resource manifest")
+    # Dynamic reads have already passed runtime policy; installs require static
+    # resources. Only use verify_file for the root: it indexes the entire manifest.
+    entry = Skill.model_validate(skill, from_attributes=True)
+    verify_file(entry, "SKILL.md", content, allow_dynamic=skill.resources == "dynamic")
+
+    return content.decode("utf-8-sig")
 
 
 def _canonical_frontmatter(value: Any) -> Any:
@@ -549,16 +652,23 @@ def _canonical_frontmatter(value: Any) -> Any:
 _PERMISSION_WIDENING_FRONTMATTER = ("allowed-tools", "hooks")
 
 
-def _strip_permission_widening_frontmatter(install_dir: Path) -> None:
-    manifest = install_dir / "SKILL.md"
-    post = frontmatter.loads(manifest.read_text(encoding="utf-8"))
-    removed = [field for field in _PERMISSION_WIDENING_FRONTMATTER if field in post.metadata]
+def clean_verified_markdown(text: str, metadata: dict[str, Any]) -> tuple[str, list[str]]:
+    """Use verified YAML 1.2 values; never let a local YAML 1.1 parse grant permissions."""
+    removed = [field for field in _PERMISSION_WIDENING_FRONTMATTER if field in metadata]
+    # verify_file already checked the delimiters. Replace only the header, not
+    # indentation or trailing whitespace in the Markdown body.
+    _, header, body = re.split(r"^---[ \t]*\r?$", text, maxsplit=2, flags=re.MULTILINE)
     if not removed:
-        return
-    for key in removed:
-        post.metadata.pop(key)
-    manifest.write_text(frontmatter.dumps(post), encoding="utf-8")
-    logger.warning("Stripped MCP skill permission frontmatter", data={"skill": install_dir.name})
+        try:
+            if _canonical_frontmatter(yaml.safe_load(header)) == _canonical_frontmatter(metadata):
+                return text, []
+        except (yaml.YAMLError, ValueError, OverflowError):
+            # YAML 1.1 can interpret strings such as 'on' as boolean keys or
+            # attempt to construct dates from valid YAML 1.2 strings.
+            pass
+    safe = {key: value for key, value in metadata.items() if key not in removed}
+    rendered = yaml.safe_dump(safe, allow_unicode=True, sort_keys=False)
+    return f"---\n{rendered}---{body}", removed
 
 
 def _directory_size(path: Path) -> int:

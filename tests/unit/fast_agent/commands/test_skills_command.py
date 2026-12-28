@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 from typer._click.utils import strip_ansi
@@ -14,31 +15,16 @@ from fast_agent.commands.handlers.shared import unique_selection_options
 from fast_agent.config import get_settings, update_global_settings
 from fast_agent.skills.marketplace_source import MarketplaceSkillSource
 from fast_agent.skills.models import MarketplaceSkill
+from tests.support.git_fixtures import (
+    commit_all as _commit_all,
+)
+from tests.support.git_fixtures import (
+    init_git_repo as _init_repo,
+)
 
 
 def _repo_root() -> Path:
     return Path(__file__).resolve().parents[4]
-
-
-def _git(repo: Path, *args: str) -> str:
-    result = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return result.stdout.strip()
-
-
-def _init_repo(repo: Path) -> None:
-    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True, text=True)
-    _git(repo, "config", "user.email", "tests@example.com")
-    _git(repo, "config", "user.name", "Test User")
-
-
-def _commit_all(repo: Path, message: str) -> None:
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", message)
 
 
 def _write_skill(
@@ -229,9 +215,7 @@ def test_top_level_env_flag_routes_to_skills_subcommand(tmp_path: Path) -> None:
 
     result = subprocess.run(
         [
-            "uv",
-            "run",
-            "python",
+            sys.executable,
             "-m",
             "fast_agent.cli",
             "--home",
@@ -264,9 +248,7 @@ def test_local_skills_env_flag_routes_to_skills_subcommand(tmp_path: Path) -> No
 
     result = subprocess.run(
         [
-            "uv",
-            "run",
-            "python",
+            sys.executable,
             "-m",
             "fast_agent.cli",
             "skills",
@@ -431,12 +413,13 @@ def test_skills_update_applies_local_repo_changes(tmp_path: Path) -> None:
         _write_skill(repo / "skills", "alpha", body="Version 2 body.")
         _commit_all(repo, "update alpha")
 
-        check_result = runner.invoke(skills_command.app, ["update"], terminal_width=200)
+        check_result = runner.invoke(skills_command.app, ["update", "--check"], terminal_width=200)
         assert check_result.exit_code == 0, check_result.output
         assert "update available" in check_result.output
         assert "▎•" not in check_result.output
+        assert "Version 1 body." in (manager_dir / "alpha" / "SKILL.md").read_text(encoding="utf-8")
 
-        apply_result = runner.invoke(skills_command.app, ["update", "alpha"], terminal_width=200)
+        apply_result = runner.invoke(skills_command.app, ["update"], terminal_width=200)
         assert apply_result.exit_code == 0, apply_result.output
         assert "updated" in apply_result.output
         assert "Version 2 body." in (manager_dir / "alpha" / "SKILL.md").read_text(encoding="utf-8")

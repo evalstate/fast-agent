@@ -11,6 +11,7 @@ from typing import Any, Final, NoReturn, Protocol, cast, runtime_checkable
 from pydantic import BaseModel
 
 from fast_agent.core.exceptions import ProviderKeyError
+from fast_agent.mcp.auth.serve_oauth import normalize_serve_oauth_provider
 from fast_agent.utils.text import strip_casefold
 
 PROVIDER_ENVIRONMENT_MAP: dict[str, str] = {
@@ -21,6 +22,10 @@ PROVIDER_ENVIRONMENT_MAP: dict[str, str] = {
     "openresponses": "OPENRESPONSES_API_KEY",
     "codexresponses": "CODEX_API_KEY",
     "metaai": "META_AI_API_KEY",
+    "tencent-eval": "TENCENT_EVAL_API_KEY",
+}
+PROVIDER_ENVIRONMENT_FALLBACK_MAP: dict[str, tuple[str, ...]] = {
+    "tencent-eval": ("HY4_API_KEY",),
 }
 PROVIDER_CONFIG_KEY_ALIASES: dict[str, tuple[str, ...]] = {
     # HuggingFace historically used "huggingface" (full name) in config files,
@@ -30,9 +35,10 @@ PROVIDER_CONFIG_KEY_ALIASES: dict[str, tuple[str, ...]] = {
     # Responses shares OpenAI credentials; allow reading openai.api_key when
     # responses.api_key is omitted.
     "responses": ("openai",),
+    "tencent-eval": ("tencent-eval", "tencent_eval"),
 }
 API_KEY_HINT_TEXT = "<your-api-key-here>"
-API_KEYLESS_PROVIDERS: frozenset[str] = frozenset({"anthropic-vertex"})
+API_KEYLESS_PROVIDERS: frozenset[str] = frozenset({"anthropic-vertex", "google-vertex"})
 
 
 @dataclass(frozen=True)
@@ -76,10 +82,11 @@ class ProviderKeyManager:
 
     @staticmethod
     def get_env_var(provider_name: str) -> str | None:
-        env_key_name = ProviderKeyManager.get_env_key_name(provider_name)
-        if not env_key_name:
-            return None
-        return os.getenv(env_key_name)
+        for env_key_name in ProviderKeyManager.get_env_key_names(provider_name):
+            value = os.getenv(env_key_name)
+            if value:
+                return value
+        return None
 
     @staticmethod
     def get_env_key_name(provider_name: str) -> str | None:
@@ -90,6 +97,18 @@ class ProviderKeyManager:
             normalized_provider,
             f"{normalized_provider.upper()}_API_KEY",
         )
+
+    @staticmethod
+    def get_env_key_names(provider_name: str) -> tuple[str, ...]:
+        normalized_provider = strip_casefold(provider_name)
+        primary = ProviderKeyManager.get_env_key_name(normalized_provider)
+        if not primary:
+            return ()
+        names = [primary]
+        for fallback in PROVIDER_ENVIRONMENT_FALLBACK_MAP.get(normalized_provider, ()):
+            if fallback not in names:
+                names.append(fallback)
+        return tuple(names)
 
     @staticmethod
     def get_config_file_key(provider_name: str, config: object) -> str | None:
@@ -121,17 +140,9 @@ class ProviderKeyManager:
             return True
         if provider_name != "google":
             return False
-        return ProviderKeyManager._google_vertex_enabled(config)
+        from fast_agent.llm.provider.google.vertex_config import google_vertex_legacy_enabled
 
-    @staticmethod
-    def _google_vertex_enabled(config: Any) -> bool:
-        try:
-            cfg = config.model_dump() if isinstance(config, BaseModel) else config
-            return isinstance(cfg, dict) and bool(
-                (cfg.get("google") or {}).get("vertex_ai", {}).get("enabled")
-            )
-        except Exception:
-            return False
+        return google_vertex_legacy_enabled(config)
 
     @staticmethod
     def _request_scoped_api_key(provider_name: str) -> str | None:
@@ -166,8 +177,6 @@ class ProviderKeyManager:
             return None
 
         oauth_provider, _ = resolved
-        from fast_agent.mcp.server.common import normalize_serve_oauth_provider
-
         configured_provider = normalize_serve_oauth_provider(os.getenv("FAST_AGENT_SERVE_OAUTH"))
         return resolved if configured_provider == oauth_provider else None
 

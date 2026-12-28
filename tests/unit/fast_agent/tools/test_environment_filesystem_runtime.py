@@ -28,6 +28,7 @@ from fast_agent.tools.execution_environment import (
     ShellExecutionResult,
     ShellRuntimeInfo,
 )
+from fast_agent.tools.file_read_access import TOOL_FILE_READS
 from fast_agent.tools.local_filesystem_runtime import LocalFilesystemRuntime
 from fast_agent.tools.local_shell_executor import LocalEnvironment
 from fast_agent.tools.skill_reader import READ_SKILL_TOOL_NAME
@@ -216,22 +217,26 @@ async def test_environment_filesystem_runtime_preserves_full_file_content() -> N
 
 @pytest.mark.asyncio
 async def test_environment_filesystem_runtime_attaches_environment_media() -> None:
+    from fast_agent.ui.terminal_images import extract_image_artifacts
+
     env = FakeEnvironment()
-    env.binary_files["/workspace/image.png"] = _PNG_BYTES
+    env.binary_files["/workspace/image #1.png"] = _PNG_BYTES
     runtime = EnvironmentFilesystemRuntime(env, enable_attach_media="on")
 
     tool_names = {tool.name for tool in runtime.tools}
     result = await runtime.call_tool(
         "attach_media",
-        {"source": "image.png", "mime_type": "image/png"},
+        {"source": "image #1.png", "mime_type": "image/png"},
     )
     pending = runtime.consume_pending_media_attachments()
 
     assert "attach_media" in tool_names
     assert result.is_error is False
-    assert "Staged image.png as embedded image/png media input" in _text(result)
+    assert "Staged image #1.png as embedded image/png media input" in _text(result)
     assert len(pending) == 1
     assert isinstance(pending[0], ImageContent)
+    [artifact] = extract_image_artifacts(pending)
+    assert artifact.uri == "file:///workspace/image%20%231.png"
 
 
 @pytest.mark.asyncio
@@ -833,10 +838,75 @@ async def test_mcp_agent_reads_environment_skills_with_environment_read_tool() -
     # read_text_file tool, so no host-side read_skill fallback is advertised.
     assert "read_text_file" in tool_names
     assert READ_SKILL_TOOL_NAME not in tool_names
-    assert agent.skill_read_tool_name == "read_text_file"
+    assert agent.skill_read_access == TOOL_FILE_READS
 
     read = await agent.call_tool("read_text_file", {"path": str(manifest.path)})
     assert read.is_error is False
     assert "Use alpha." in _text(read)
 
     await agent._aggregator.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", ["first\nsecond\n", "first\r\nsecond\r\n", "first\rsecond\r"])
+async def test_local_environment_write_text_preserves_newlines(
+    tmp_path: Path, content: str
+) -> None:
+    env = LocalEnvironment(logger=logging.getLogger("test-local-env"), working_directory=tmp_path)
+    target = tmp_path / "line-endings.txt"
+
+    await env.write_text(str(target), content)
+
+    assert target.read_bytes() == content.encode("utf-8")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+async def test_environment_filesystem_runtime_edit_file_preserves_newlines(
+    newline: str,
+) -> None:
+    env = FakeEnvironment()
+    path = "/workspace/sample.txt"
+    env.files[path] = f"first{newline}second{newline}third{newline}"
+    runtime = EnvironmentFilesystemRuntime(env, enable_edit_file=True)
+
+    result = await runtime.edit_file(
+        {
+            "path": path,
+            "old_string": "second",
+            "new_string": "SECOND",
+        }
+    )
+
+    assert result.is_error is False
+    assert env.files[path] == f"first{newline}SECOND{newline}third{newline}"
+
+
+@pytest.mark.asyncio
+async def test_local_environment_edit_file_and_apply_patch_preserve_crlf_bytes(
+    tmp_path: Path,
+) -> None:
+    env = LocalEnvironment(logger=logging.getLogger("test-local-crlf"), working_directory=tmp_path)
+    target = tmp_path / "crlf.txt"
+    target.write_bytes(b"first\r\nsecond\r\nthird\r\n")
+    runtime = EnvironmentFilesystemRuntime(
+        env,
+        enable_edit_file=True,
+        enable_apply_patch=True,
+    )
+
+    edit_res = await runtime.edit_file(
+        {
+            "path": "crlf.txt",
+            "old_string": "second",
+            "new_string": "SECOND",
+        }
+    )
+    assert edit_res.is_error is False
+    assert target.read_bytes() == b"first\r\nSECOND\r\nthird\r\n"
+
+    patch = "*** Begin Patch\n*** Update File: crlf.txt\n@@\n-SECOND\n+PATCHED\n*** End Patch\n"
+    patch_res = await runtime.apply_patch({"input": patch})
+    assert patch_res.is_error is False
+    # Untouched CRLF lines survive both LocalEnvironment.read_text and _sync_patch_outputs.
+    assert target.read_bytes() == b"first\r\nPATCHED\nthird\r\n"

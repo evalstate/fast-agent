@@ -7,7 +7,11 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeGuard
 from mcp_types import CreateMessageRequestParams, SamplingMessage
 from pydantic import AliasChoices, BaseModel, Field, field_validator
 
-from fast_agent.constants import DEFAULT_MAX_ITERATIONS, DEFAULT_STREAMING_TIMEOUT
+from fast_agent.constants import (
+    DEFAULT_HIGH_REASONING_STREAMING_TIMEOUT,
+    DEFAULT_MAX_ITERATIONS,
+    DEFAULT_STREAMING_TIMEOUT,
+)
 
 if TYPE_CHECKING:
     from fast_agent.mcp.tool_execution_handler import ToolExecutionHandler
@@ -19,6 +23,17 @@ ResponseMode: TypeAlias = Literal["inherit", "postprocess", "passthrough"]
 ToolResultMode: TypeAlias = Literal["postprocess", "passthrough", "selectable"]
 StructuredToolPolicy: TypeAlias = Literal["auto", "always", "defer", "no_tools"]
 SamplingToolChoicePolicy: TypeAlias = Literal["auto", "required", "none"]
+_PORTABLE_REQUEST_FIELDS = frozenset(
+    {
+        "system_prompt",
+        "use_history",
+        "max_iterations",
+        "parallel_tool_calls",
+        "tool_result_mode",
+        "repetition_guard",
+        "streaming_timeout",
+    }
+)
 _RESPONSE_MODE_TOOL_RESULT_MODES: dict[ResponseMode, ToolResultMode | None] = {
     "inherit": None,
     "postprocess": "postprocess",
@@ -71,7 +86,7 @@ class RequestParams(CreateMessageRequestParams):
     to avoid confusion with the 'message' parameter on 'generate' method.
     """
 
-    max_tokens: int | None = None
+    max_tokens: int | None = None  # ty: ignore[incompatible-attribute-override] -- MCP SDK base requires int; fast-agent treats None as "use model default"
     """The maximum number of tokens to sample, as requested by the server."""
 
     model: str | None = None
@@ -165,11 +180,21 @@ class RequestParams(CreateMessageRequestParams):
     Internal batch row context. Excluded from provider payloads and tool calls.
     """
 
-    streaming_timeout: float | None = DEFAULT_STREAMING_TIMEOUT
-    """
-    Maximum idle time in seconds to wait between streaming events. Set to None
-    to disable idle timeout enforcement.
-    """
+    repetition_guard: bool | None = None
+    """False opts out of repetition detection; True and None respect the global policy."""
+
+    streaming_timeout: float | None = Field(
+        default=DEFAULT_STREAMING_TIMEOUT,
+        description=(
+            "Maximum idle time between provider stream events. Without an explicit override, "
+            f"the default is {DEFAULT_STREAMING_TIMEOUT:g} seconds, or "
+            f"{DEFAULT_HIGH_REASONING_STREAMING_TIMEOUT:g} seconds for effective named reasoning "
+            "effort `high`, `xhigh`, or `max` (including model defaults and runtime changes). "
+            "Numeric budgets and on/off reasoning retain the base default. "
+            "Explicit values always win; `None` disables idle timeout enforcement. "
+            "Provider-specific service tiers may have longer automatic defaults."
+        ),
+    )
 
     top_p: float | None = Field(
         default=None,
@@ -207,8 +232,14 @@ class RequestParams(CreateMessageRequestParams):
     )
     """Optional repetition penalty (provider support varies)."""
 
-    service_tier: Literal["fast", "flex"] | None = None
-    """Provider service tier override: fast/priority or flex where supported."""
+    service_tier: Literal["fast", "flex", "ultrafast"] | None = None
+    """Provider service tier override: fast/priority, ultrafast, or flex where supported."""
+
+    def for_model_handoff(self) -> "RequestParams":
+        """Keep explicitly set harness controls, not options for the old model."""
+        return RequestParams.model_validate(
+            self.model_dump(include=set(_PORTABLE_REQUEST_FIELDS), exclude_unset=True)
+        )
 
     @field_validator(
         "max_tokens",

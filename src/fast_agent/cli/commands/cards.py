@@ -6,24 +6,20 @@ from pathlib import Path  # noqa: TC003 - typer resolves Path annotations at run
 from typing import Annotated
 
 import typer
-from rich.markdown import Markdown
 
 from fast_agent.cards import manager as card_manager
 from fast_agent.cards import service as card_service
 from fast_agent.cli.command_support import (
     ensure_context_object,
     get_settings_or_exit,
-    resolve_context_string_option,
 )
 from fast_agent.cli.display import (
     DetailDisplayRow,
-    UpdateDisplayRow,
     format_display_path,
     indexed_table,
     print_detail_section,
     print_hint,
     print_section_header,
-    print_update_table,
     print_warning,
 )
 from fast_agent.marketplace.formatting import (
@@ -54,14 +50,13 @@ app = typer.Typer(help="Manage card packs (list/add/remove/update/publish).", ad
 
 
 def _resolve_registry_input(ctx: typer.Context, command_registry: str | None = None) -> str:
-    registry = resolve_context_string_option(
+    from fast_agent.cli.commands._marketplace_cli import resolve_marketplace_registry
+
+    return resolve_marketplace_registry(
         ctx,
-        key="registry",
-        command_value=command_registry,
+        command_registry,
+        default_url=lambda: card_manager.get_marketplace_url(get_settings_or_exit()),
     )
-    if registry:
-        return registry
-    return card_manager.get_marketplace_url(get_settings_or_exit())
 
 
 def _home_paths():
@@ -131,25 +126,15 @@ def _print_marketplace_packs(packs: list[card_manager.MarketplaceCardPack]) -> N
 
 
 def _print_updates(updates: list[card_manager.CardPackUpdateInfo], *, title: str) -> None:
-    print_section_header(console, title.rstrip(":"), color="blue")
-    if not updates:
-        print_warning(console, "No managed card packs found.")
-        return
-    print_update_table(
+    from fast_agent.cli.commands._marketplace_cli import print_marketplace_updates
+
+    print_marketplace_updates(
         console,
-        [
-            UpdateDisplayRow(
-                index=update.index,
-                name=update.name,
-                source_path=update.pack_dir,
-                current_revision=update.current_revision,
-                available_revision=update.available_revision,
-                status=update.status,
-                detail=update.detail,
-            )
-            for update in updates
-        ],
+        updates,
+        dir_attr="pack_dir",
         format_revision_short=card_manager.format_revision_short,
+        title=title,
+        empty_message="No managed card packs found.",
     )
 
 
@@ -187,8 +172,10 @@ def _print_publish_result(result: card_manager.CardPackPublishResult) -> None:
 
 
 def _print_card_pack_readme(pack_name: str, readme: str) -> None:
+    from fast_agent.ui.markdown import build_rich_markdown
+
     print_section_header(console, f"{pack_name} README", color="cyan")
-    console.print(Markdown(readme))
+    console.print(build_rich_markdown(readme, code_theme="ansi_light"))
 
 
 @app.callback(invoke_without_command=True)
@@ -381,44 +368,50 @@ def cards_update(
     selector: Annotated[
         str | None,
         typer.Argument(
-            help="Card pack name, index, or 'all'. Omit to run update check.",
+            help="Card pack name, index, or 'all'. Omit to update all.",
             show_default=False,
         ),
     ] = None,
+    check: Annotated[
+        bool,
+        typer.Option("--check", help="Check for updates without applying."),
+    ] = False,
     force: Annotated[
         bool,
         typer.Option("--force", help="Overwrite local modifications."),
     ] = False,
     yes: Annotated[
         bool,
-        typer.Option("--yes", help="Confirm multi-pack apply."),
+        typer.Option("--yes", help="Accepted for compatibility; updates apply immediately."),
     ] = False,
 ) -> None:
     """Check and apply card pack updates."""
+    del yes
     home_paths = _home_paths()
-    updates = card_service.check_updates(home_paths=home_paths)
+    if selector is not None and selector.strip().lower() != "all":
+        try:
+            plan = card_service.plan_updates(home_paths=home_paths, selector=selector)
+        except card_service.CardPackLookupError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(1) from exc
+        selected = plan.selected
+    else:
+        selected = card_service.check_updates(home_paths=home_paths)
 
-    if not selector:
-        _print_updates(updates, title="Card pack update check:")
+    if check:
+        _print_updates(selected, title="Card pack update check:")
         print_hint(
             console,
-            "Apply with: fast-agent cards update <number|name|all> [--force] [--yes]",
+            "Apply with: fast-agent cards update [<number|name|all>] [--force]",
         )
         raise typer.Exit(0)
 
-    try:
-        plan = card_service.plan_updates(home_paths=home_paths, selector=selector)
-    except card_service.CardPackLookupError as exc:
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(1) from exc
-
-    if len(plan.selected) > 1 and not yes:
-        _print_updates(plan.selected, title="Update plan:")
-        print_warning(console, "Multiple card packs selected. Re-run with --yes to apply updates.")
-        raise typer.Exit(1)
+    if not selected:
+        _print_updates([], title="Card pack update results:")
+        raise typer.Exit(0)
 
     applied = card_service.apply_update_plan(
-        plan.selected,
+        selected,
         home_paths=home_paths,
         force=force,
     )

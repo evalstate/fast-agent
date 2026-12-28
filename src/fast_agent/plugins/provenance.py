@@ -6,6 +6,11 @@ from typing import TYPE_CHECKING, Any
 
 from fast_agent.marketplace import formatting as marketplace_formatting
 from fast_agent.marketplace import provenance_io as marketplace_provenance_io
+from fast_agent.marketplace.formatting import (
+    format_installed_at_display,
+    format_revision_short,
+)
+from fast_agent.marketplace.provenance_io import normalize_repo_path
 from fast_agent.plugins.models import (
     LOCAL_REVISION,
     PLUGIN_SOURCE_FILENAME,
@@ -103,13 +108,14 @@ def build_installed_plugin_source(
     )
 
 
-def normalize_repo_path(path: str) -> str | None:
-    return marketplace_provenance_io.normalize_relative_repo_path(path)
-
-
-def format_revision_short(revision: str | None) -> str:
-    return marketplace_formatting.format_revision_short(revision)
-
-
-def format_installed_at_display(installed_at: str | None) -> str:
-    return marketplace_formatting.format_installed_at_display(installed_at)
+__all__ = [
+    "build_installed_plugin_source",
+    "compute_plugin_content_fingerprint",
+    "format_installed_at_display",
+    "format_revision_short",
+    "get_plugin_source_sidecar_path",
+    "normalize_repo_path",
+    "parse_installed_plugin_source_payload",
+    "read_installed_plugin_source",
+    "write_installed_plugin_source",
+]

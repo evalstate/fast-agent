@@ -27,10 +27,11 @@ class Provider(Enum):
     DEEPSEEK = ("deepseek", "DeepSeek")
     ZAI = ("zai", "Z.ai")
     MOONSHOT = ("moonshot", "Moonshot")
+    TENCENT_EVAL = ("tencent-eval", "Tencent Eval")
     FAST_AGENT = ("fast-agent", "fast-agent-internal")
     GENERIC = ("generic", "Generic")
-    GOOGLE_OAI = ("googleoai", "GoogleOAI")  # For Google through OpenAI libraries
     GOOGLE = ("google", "Google")  # For Google GenAI native library
+    GOOGLE_VERTEX = ("google-vertex", "Google (Vertex)")
     OPENAI = ("openai", "OpenAI")
     OPENROUTER = ("openrouter", "OpenRouter")
     TENSORZERO = ("tensorzero", "TensorZero")  # For TensorZero Gateway

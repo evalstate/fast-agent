@@ -1,6 +1,7 @@
 import math
+import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from importlib import import_module
 from typing import Any, ClassVar, Literal, Protocol, Self
 from urllib.parse import parse_qsl
@@ -13,14 +14,19 @@ from fast_agent.constants import (
 )
 from fast_agent.core.exceptions import ModelConfigError
 from fast_agent.interfaces import AgentProtocol, FastAgentLLMProtocol, LLMFactoryProtocol
-from fast_agent.llm.model_aliases import BUILTIN_MODEL_ALIASES
+from fast_agent.llm.compaction_support import CompactAt, CompactionMode
+from fast_agent.llm.model_aliases import BUILTIN_MODEL_ALIASES, RETIRED_HF_PICKER_NAMES
 from fast_agent.llm.model_database import ModelDatabase
-from fast_agent.llm.model_overlays import load_model_overlay_registry
+from fast_agent.llm.model_overlays import (
+    load_model_overlay_registry,
+    resolve_profile_model_params,
+)
 from fast_agent.llm.provider.copilot.models import get_copilot_model
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import (
     ReasoningEffortSetting,
     parse_reasoning_setting,
+    validate_reasoning_setting,
 )
 from fast_agent.llm.request_params import is_structured_tool_policy
 from fast_agent.llm.resolved_model import ResolvedModelSpec, resolve_base_model_params
@@ -30,6 +36,7 @@ from fast_agent.llm.structured_output_mode import (
 )
 from fast_agent.llm.task_budget import parse_task_budget_tokens, validate_task_budget_tokens
 from fast_agent.llm.text_verbosity import TextVerbosityLevel, parse_text_verbosity
+from fast_agent.ptc.vocabulary import PtcFunctionNames
 from fast_agent.types import RequestParams, StructuredToolPolicy
 from fast_agent.utils.action_normalization import parse_boolean_alias
 from fast_agent.utils.count_display import plural_label
@@ -72,7 +79,7 @@ def with_run_model_endpoint(
 
 
 TransportSetting = Literal["sse", "websocket", "auto"]
-ServiceTierSetting = Literal["fast", "flex"]
+ServiceTierSetting = Literal["fast", "flex", "ultrafast"]
 ModelQueryPairs = Sequence[tuple[str, str]]
 _TRANSPORT_QUERY_VALUES: dict[str, TransportSetting] = {
     "ws": "websocket",
@@ -83,18 +90,21 @@ _TRANSPORT_QUERY_VALUES: dict[str, TransportSetting] = {
 _SERVICE_TIER_QUERY_VALUES: dict[str, ServiceTierSetting] = {
     "fast": "fast",
     "flex": "flex",
+    "ultrafast": "ultrafast",
 }
 _WEBSOCKET_TRANSPORT_PROVIDERS = (
     Provider.CODEX_RESPONSES,
     Provider.RESPONSES,
     Provider.XAI,
 )
-_FLEX_SERVICE_TIER_MODEL_CHECK_PROVIDERS = (
+_RESPONSES_SERVICE_TIER_MODEL_CHECK_PROVIDERS = (
     Provider.RESPONSES,
     Provider.OPENRESPONSES,
 )
 _SINGLE_VALUE_MODEL_QUERY_KEYS = (
+    "profile",
     "reasoning",
+    "replay_reasoning",
     "verbosity",
     "structured",
     "instant",
@@ -104,6 +114,11 @@ _SINGLE_VALUE_MODEL_QUERY_KEYS = (
     "service_tier",
     "streaming_timeout",
     "lite",
+    "ptc",
+    "ptc_names",
+    "compaction",
+    "compact_at",
+    "context_window",
 )
 _STRUCTURED_TOOL_QUERY_KEYS = (
     "structured_tools",
@@ -147,9 +162,13 @@ _PROVIDER_CLASS_PATHS: dict[Provider, tuple[str, str]] = {
     ),
     Provider.ZAI: ("fast_agent.llm.provider.openai.llm_zai", "ZaiLLM"),
     Provider.MOONSHOT: ("fast_agent.llm.provider.openai.llm_moonshot", "MoonshotLLM"),
+    Provider.TENCENT_EVAL: (
+        "fast_agent.llm.provider.openai.llm_tencent_eval",
+        "TencentEvalLLM",
+    ),
     Provider.GENERIC: ("fast_agent.llm.provider.openai.llm_generic", "GenericLLM"),
-    Provider.GOOGLE_OAI: ("fast_agent.llm.provider.openai.llm_google_oai", "GoogleOaiLLM"),
     Provider.GOOGLE: ("fast_agent.llm.provider.google.llm_google_native", "GoogleNativeLLM"),
+    Provider.GOOGLE_VERTEX: ("fast_agent.llm.provider.google.llm_google_native", "GoogleVertexLLM"),
     Provider.HUGGINGFACE: (
         "fast_agent.llm.provider.openai.llm_huggingface",
         "HuggingFaceLLM",
@@ -190,12 +209,20 @@ class ModelConfig(BaseModel):
 
     provider: Provider
     model_name: str
+    profile: str | None = None
     reasoning_effort: ReasoningEffortSetting | None = None
+    replay_reasoning: bool | None = None
     text_verbosity: TextVerbosityLevel | None = None
     structured_output_mode: StructuredOutputMode | None = None
     structured_tool_policy: StructuredToolPolicy | None = None
     long_context: bool = False
     lite: bool | None = None
+    ptc: bool | None = None
+    # ptc-vocab-v0: temporary route-level matched comparison override.
+    ptc_names: PtcFunctionNames | None = None
+    compaction: CompactionMode | None = None
+    compact_at: CompactAt | None = None
+    context_window: int | None = None
     transport: TransportSetting | None = None
     service_tier: ServiceTierSetting | None = None
     web_search: bool | None = None
@@ -219,13 +246,21 @@ class ModelConfig(BaseModel):
 class ModelQueryOverrides:
     """Typed query overrides parsed from a model spec query string."""
 
+    profile: str | None = None
     reasoning_effort: ReasoningEffortSetting | None = None
+    replay_reasoning: bool | None = None
     instant: bool | None = None
     text_verbosity: TextVerbosityLevel | None = None
     structured_output_mode: StructuredOutputMode | None = None
     structured_tool_policy: StructuredToolPolicy | None = None
     long_context: bool | None = None
     lite: bool | None = None
+    ptc: bool | None = None
+    # ptc-vocab-v0: temporary route-level matched comparison override.
+    ptc_names: PtcFunctionNames | None = None
+    compaction: CompactionMode | None = None
+    compact_at: CompactAt | None = None
+    context_window: int | None = None
     transport: TransportSetting | None = None
     service_tier: ServiceTierSetting | None = None
     web_search: bool | None = None
@@ -247,52 +282,21 @@ class ModelQueryOverrides:
     def with_defaults(self, defaults: Self) -> "ModelQueryOverrides":
         """Return a copy with unset values filled from defaults."""
 
-        def coalesce[T](value: T | None, default: T | None) -> T | None:
-            return value if value is not None else default
-
-        return ModelQueryOverrides(
-            reasoning_effort=coalesce(self.reasoning_effort, defaults.reasoning_effort),
-            instant=coalesce(self.instant, defaults.instant),
-            text_verbosity=coalesce(self.text_verbosity, defaults.text_verbosity),
-            structured_output_mode=coalesce(
-                self.structured_output_mode, defaults.structured_output_mode
-            ),
-            structured_tool_policy=coalesce(
-                self.structured_tool_policy, defaults.structured_tool_policy
-            ),
-            long_context=coalesce(self.long_context, defaults.long_context),
-            lite=coalesce(self.lite, defaults.lite),
-            transport=coalesce(self.transport, defaults.transport),
-            service_tier=coalesce(self.service_tier, defaults.service_tier),
-            web_search=coalesce(self.web_search, defaults.web_search),
-            x_search=coalesce(self.x_search, defaults.x_search),
-            web_fetch=coalesce(self.web_fetch, defaults.web_fetch),
-            task_budget_tokens=(
-                self.task_budget_tokens
-                if self.task_budget_configured
-                else defaults.task_budget_tokens
-            ),
-            task_budget_configured=self.task_budget_configured or defaults.task_budget_configured,
-            max_tokens=coalesce(self.max_tokens, defaults.max_tokens),
-            temperature=coalesce(self.temperature, defaults.temperature),
-            top_p=coalesce(self.top_p, defaults.top_p),
-            top_k=coalesce(self.top_k, defaults.top_k),
-            min_p=coalesce(self.min_p, defaults.min_p),
-            presence_penalty=coalesce(self.presence_penalty, defaults.presence_penalty),
-            repetition_penalty=coalesce(self.repetition_penalty, defaults.repetition_penalty),
-            process_poll_default_wait_seconds=coalesce(
-                self.process_poll_default_wait_seconds,
-                defaults.process_poll_default_wait_seconds,
-            ),
-            streaming_timeout=(
-                self.streaming_timeout
-                if self.streaming_timeout_configured
-                else defaults.streaming_timeout
-            ),
-            streaming_timeout_configured=(
-                self.streaming_timeout_configured or defaults.streaming_timeout_configured
-            ),
-        )
+        values = {
+            field.name: getattr(defaults, field.name)
+            if (value := getattr(self, field.name)) is None
+            else value
+            for field in fields(ModelQueryOverrides)
+        }
+        # These settings can be explicitly cleared, so None alone is not a sentinel.
+        for name, flag in (
+            ("task_budget_tokens", "task_budget_configured"),
+            ("streaming_timeout", "streaming_timeout_configured"),
+        ):
+            configured = getattr(self, flag)
+            values[name] = getattr(self if configured else defaults, name)
+            values[flag] = configured or getattr(defaults, flag)
+        return ModelQueryOverrides(**values)
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,34 +312,19 @@ class ParsedModelSpec:
 
     def to_model_config(self) -> ModelConfig:
         """Convert the parsed spec into the public ModelConfig object."""
+        overrides = self.query_overrides
+        # instant is query syntax; its effect is already in the resolved reasoning setting.
+        values = {
+            field.name: getattr(overrides, field.name)
+            for field in fields(ModelQueryOverrides)
+            if field.name not in {"instant", "reasoning_effort", "long_context"}
+        }
         return ModelConfig(
             provider=self.provider,
             model_name=self.model_name,
             reasoning_effort=self.reasoning_effort,
-            text_verbosity=self.query_overrides.text_verbosity,
-            structured_output_mode=self.query_overrides.structured_output_mode,
-            structured_tool_policy=self.query_overrides.structured_tool_policy,
-            long_context=self.query_overrides.long_context or False,
-            lite=self.query_overrides.lite,
-            transport=self.query_overrides.transport,
-            service_tier=self.query_overrides.service_tier,
-            web_search=self.query_overrides.web_search,
-            x_search=self.query_overrides.x_search,
-            web_fetch=self.query_overrides.web_fetch,
-            task_budget_tokens=self.query_overrides.task_budget_tokens,
-            task_budget_configured=self.query_overrides.task_budget_configured,
-            max_tokens=self.query_overrides.max_tokens,
-            temperature=self.query_overrides.temperature,
-            top_p=self.query_overrides.top_p,
-            top_k=self.query_overrides.top_k,
-            min_p=self.query_overrides.min_p,
-            presence_penalty=self.query_overrides.presence_penalty,
-            repetition_penalty=self.query_overrides.repetition_penalty,
-            process_poll_default_wait_seconds=(
-                self.query_overrides.process_poll_default_wait_seconds
-            ),
-            streaming_timeout=self.query_overrides.streaming_timeout,
-            streaming_timeout_configured=self.query_overrides.streaming_timeout_configured,
+            long_context=overrides.long_context or False,
+            **values,
         )
 
 
@@ -491,6 +480,16 @@ def _raise_for_unsupported_query_keys(
         )
 
 
+def _parse_profile_query(query_params: ModelQueryPairs, model_spec: str) -> str | None:
+    if not _has_query_key(query_params, "profile"):
+        return None
+    raw_value = _collect_query_values(query_params, ("profile",))[-1]
+    stripped = raw_value.strip()
+    if not stripped or "?" in stripped:
+        raise ModelConfigError(f"Invalid profile query value: '{raw_value}' in '{model_spec}'.")
+    return stripped
+
+
 def _parse_reasoning_query(
     query_params: ModelQueryPairs, model_spec: str
 ) -> ReasoningEffortSetting | None:
@@ -546,6 +545,13 @@ def _parse_structured_tool_query(
     return raw_value
 
 
+def _parse_replay_reasoning_query(query_params: ModelQueryPairs, model_spec: str) -> bool | None:
+    if _has_query_key(query_params, "replay_reasoning"):
+        raw_value = _collect_query_values(query_params, ("replay_reasoning",))[-1]
+        return _parse_bool_query(raw_value, "replay_reasoning", model_spec)
+    return None
+
+
 def _parse_instant_query(query_params: ModelQueryPairs, model_spec: str) -> bool | None:
     if _has_query_key(query_params, "instant"):
         raw_value = _collect_query_values(query_params, ("instant",))[-1]
@@ -584,6 +590,27 @@ def _parse_context_query(query_params: ModelQueryPairs, model_spec: str) -> bool
         raise ModelConfigError(
             f"Invalid context query value: '{normalized_value}' — only '1m' is supported"
         )
+    return None
+
+
+# ptc-vocab-v0: remove the temporary route selector after matched rollout.
+def _parse_ptc_names_query(
+    query_params: ModelQueryPairs, model_spec: str
+) -> PtcFunctionNames | None:
+    if not _has_query_key(query_params, "ptc_names"):
+        return None
+    value = strip_casefold(_collect_query_values(query_params, ("ptc_names",))[-1])
+    if value in {"canonical", "profile"}:
+        return value
+    raise ModelConfigError(
+        f"Invalid ptc_names query value: '{value}' in '{model_spec}'. Use 'canonical' or 'profile'."
+    )
+
+
+def _parse_ptc_query(query_params: ModelQueryPairs, model_spec: str) -> bool | None:
+    if _has_query_key(query_params, "ptc"):
+        raw_value = _collect_query_values(query_params, ("ptc",))[-1]
+        return _parse_bool_query(raw_value, "ptc", model_spec)
     return None
 
 
@@ -675,14 +702,26 @@ def _parse_query_overrides(
     )
     web_tool_overrides = _parse_web_tool_queries(query_params, model_spec)
 
+    def floating(name: str) -> float | None:
+        return _parse_float_query(
+            query_params, model_spec, keys=_SAMPLING_QUERY_KEYS[name], label=name
+        )
+
     return ModelQueryOverrides(
+        profile=_parse_profile_query(query_params, model_spec),
         reasoning_effort=_parse_reasoning_query(query_params, model_spec),
+        replay_reasoning=_parse_replay_reasoning_query(query_params, model_spec),
         instant=_parse_instant_query(query_params, model_spec),
         text_verbosity=_parse_verbosity_query(query_params, model_spec),
         structured_output_mode=_parse_structured_query(query_params, model_spec),
         structured_tool_policy=_parse_structured_tool_query(query_params, model_spec),
         long_context=_parse_context_query(query_params, model_spec),
         lite=_parse_lite_query(query_params, model_spec),
+        ptc=_parse_ptc_query(query_params, model_spec),
+        ptc_names=_parse_ptc_names_query(query_params, model_spec),
+        compaction=_parse_compaction_query(query_params, model_spec),
+        compact_at=_parse_compact_at_query(query_params, model_spec),
+        context_window=_parse_context_window_query(query_params, model_spec),
         transport=_parse_transport_query(query_params, model_spec),
         service_tier=_parse_service_tier_query(query_params, model_spec),
         web_search=web_tool_overrides["web_search"],
@@ -696,42 +735,14 @@ def _parse_query_overrides(
             keys=_MAX_TOKENS_QUERY_KEYS,
             label="max_tokens",
         ),
-        temperature=_parse_float_query(
-            query_params,
-            model_spec,
-            keys=_SAMPLING_QUERY_KEYS["temperature"],
-            label="temperature",
-        ),
-        top_p=_parse_float_query(
-            query_params,
-            model_spec,
-            keys=_SAMPLING_QUERY_KEYS["top_p"],
-            label="top_p",
-        ),
+        temperature=floating("temperature"),
+        top_p=floating("top_p"),
         top_k=_parse_int_query(
-            query_params,
-            model_spec,
-            keys=_SAMPLING_QUERY_KEYS["top_k"],
-            label="top_k",
+            query_params, model_spec, keys=_SAMPLING_QUERY_KEYS["top_k"], label="top_k"
         ),
-        min_p=_parse_float_query(
-            query_params,
-            model_spec,
-            keys=_SAMPLING_QUERY_KEYS["min_p"],
-            label="min_p",
-        ),
-        presence_penalty=_parse_float_query(
-            query_params,
-            model_spec,
-            keys=_SAMPLING_QUERY_KEYS["presence_penalty"],
-            label="presence_penalty",
-        ),
-        repetition_penalty=_parse_float_query(
-            query_params,
-            model_spec,
-            keys=_SAMPLING_QUERY_KEYS["repetition_penalty"],
-            label="repetition_penalty",
-        ),
+        min_p=floating("min_p"),
+        presence_penalty=floating("presence_penalty"),
+        repetition_penalty=floating("repetition_penalty"),
         process_poll_default_wait_seconds=_parse_poll_period_query(
             query_params,
             model_spec,
@@ -778,6 +789,14 @@ def _expand_model_preset(
             expanded_spec,
         ),
     )
+
+
+def resolve_model_query_overrides(model_string: str) -> ModelQueryOverrides:
+    """Read harness query policy before provider binding, including preset defaults."""
+    model_spec, explicit = _split_model_spec_and_query(model_string)
+    model_spec, _ = _split_model_suffix(model_spec)
+    preset = _expand_model_preset(model_spec, ModelFactory.get_runtime_presets())
+    return explicit.with_defaults(preset.query_defaults)
 
 
 def _reject_deprecated_reasoning_suffix(model_spec: str) -> None:
@@ -853,6 +872,11 @@ def _resolve_provider_and_model_name(
             bedrock_pattern_matches=bedrock_pattern_matches,
         )
     if provider is None:
+        if replacement := RETIRED_HF_PICKER_NAMES.get(model_spec):
+            raise ModelConfigError(
+                f"The Hugging Face picker name '{model_spec}' was retired. "
+                f"Use '{replacement}' for the current route or specify an explicit hf.model:provider."
+            )
         raise ModelConfigError(
             f"Unknown model or provider for: {model_spec}. Model name parsed as '{model_name}'"
         )
@@ -865,6 +889,12 @@ def _resolve_provider_and_model_name(
 
     if provider == Provider.COPILOT:
         get_copilot_model(model_name)
+    elif provider in {Provider.ANTHROPIC_VERTEX, Provider.GOOGLE_VERTEX}:
+        # Also resolve aliases in slash-prefixed routes and expanded user presets.
+        prefix = f"{provider.config_name}."
+        alias = BUILTIN_MODEL_ALIASES.get(f"{prefix}{strip_casefold(model_name)}")
+        if alias is not None:
+            model_name = alias.removeprefix(prefix)
 
     return provider, model_name
 
@@ -916,14 +946,20 @@ def _validate_service_tier_constraints(
             raise ModelConfigError("Copilot does not support service_tier selection; omit it.")
         return
 
-    if provider == Provider.GOOGLE and service_tier is not None:
+    if provider in {Provider.GOOGLE, Provider.GOOGLE_VERTEX}:
+        if service_tier is None:
+            return
         if service_tier != "flex":
             raise ModelConfigError(
-                "Provider 'google' supports only service_tier=flex or unset (standard)."
+                f"Provider '{provider.config_name}' supports only service_tier=flex "
+                "or unset (standard)."
             )
-        if not ModelDatabase.supports_google_service_tier(model_name, "flex"):
+        if not ModelDatabase.supports_google_service_tier(
+            model_name, "flex", vertex=provider == Provider.GOOGLE_VERTEX
+        ):
             raise ModelConfigError(
-                f"Model '{model_name}' does not support service_tier=flex with provider 'google'."
+                f"Model '{model_name}' does not support service_tier=flex "
+                f"with provider '{provider.config_name}'."
             )
         return
 
@@ -931,29 +967,43 @@ def _validate_service_tier_constraints(
         if service_tier == "flex":
             raise ModelConfigError(
                 "Provider 'codexresponses' does not support service_tier=flex. "
-                "Allowed values are fast or unset (standard)."
+                "Allowed values are fast, ultrafast, or unset (standard)."
             )
-        if service_tier == "fast" and (
-            ModelDatabase.supports_response_service_tier(model_name, "fast") is not True
+        if service_tier in ("fast", "ultrafast") and (
+            ModelDatabase.supports_response_service_tier(
+                model_name, service_tier, provider=provider
+            )
+            is not True
         ):
             raise ModelConfigError(
-                f"Model '{model_name}' does not support service_tier=fast "
+                f"Model '{model_name}' does not support service_tier={service_tier} "
                 "with provider 'codexresponses'."
             )
         return
 
-    if service_tier != "flex":
+    if service_tier is None:
         return
 
-    if provider not in _FLEX_SERVICE_TIER_MODEL_CHECK_PROVIDERS:
+    if provider not in _RESPONSES_SERVICE_TIER_MODEL_CHECK_PROVIDERS:
+        if service_tier == "ultrafast":
+            raise ModelConfigError(
+                f"Provider '{provider.config_name}' does not support service_tier=ultrafast."
+            )
         return
 
-    supports_flex = ModelDatabase.supports_response_service_tier(model_name, "flex")
-    if supports_flex is False:
+    supports_tier = ModelDatabase.supports_response_service_tier(
+        model_name, service_tier, provider=provider
+    )
+    if supports_tier is False or (service_tier == "ultrafast" and supports_tier is not True):
+        allowed_tiers = ModelDatabase.get_response_service_tiers(model_name, provider=provider)
+        if allowed_tiers is None:
+            allowed_tiers = ("fast", "flex")
+        allowed_text = ", ".join(allowed_tiers) or "unset (standard)"
+        if allowed_tiers:
+            allowed_text = f"{allowed_text}, or unset (standard)"
         raise ModelConfigError(
-            f"Model '{model_name}' does not support service_tier=flex "
-            f"with provider '{provider.config_name}'. Allowed values are fast or unset "
-            "(standard)."
+            f"Model '{model_name}' does not support service_tier={service_tier} "
+            f"with provider '{provider.config_name}'. Allowed values are {allowed_text}."
         )
 
 
@@ -970,6 +1020,81 @@ def _validate_lite_constraints(provider: Provider, model_name: str, lite: bool |
         )
 
 
+def _parse_compaction_query(
+    query_params: ModelQueryPairs, model_spec: str
+) -> CompactionMode | None:
+    if not _has_query_key(query_params, "compaction"):
+        return None
+    raw_value = _collect_query_values(query_params, ("compaction",))[-1]
+    match raw_value.strip().lower():
+        case "native":
+            return "native"
+        case "client":
+            return "client"
+    raise ModelConfigError(
+        f"Invalid compaction query value: '{raw_value}' in '{model_spec}'. "
+        "Use native (provider-native compaction) or client (fast-agent's summary)."
+    )
+
+
+def _parse_compact_at_query(query_params: ModelQueryPairs, model_spec: str) -> CompactAt | None:
+    if not _has_query_key(query_params, "compact_at"):
+        return None
+    raw_value = _collect_query_values(query_params, ("compact_at",))[-1]
+    try:
+        return CompactAt.parse(raw_value)
+    except ValueError as exc:
+        raise ModelConfigError(f"{exc} in '{model_spec}'.") from exc
+
+
+_CONTEXT_WINDOW_QUERY_RE = re.compile(r"(\d+)(ki|mi|k|m)?")
+_CONTEXT_WINDOW_MULTIPLIERS = {
+    None: 1,
+    "k": 1_000,
+    "m": 1_000_000,
+    "ki": 1_024,
+    "mi": 1_048_576,
+}
+
+
+def _parse_context_window_query(query_params: ModelQueryPairs, model_spec: str) -> int | None:
+    if not _has_query_key(query_params, "context_window"):
+        return None
+    raw_value = _collect_query_values(query_params, ("context_window",))[-1]
+    cleaned = raw_value.strip().lower().replace("_", "")
+    match = _CONTEXT_WINDOW_QUERY_RE.fullmatch(cleaned)
+    if match:
+        tokens = int(match.group(1)) * _CONTEXT_WINDOW_MULTIPLIERS[match.group(2)]
+        if tokens >= 1_000:
+            return tokens
+    raise ModelConfigError(
+        f"Invalid context_window value '{raw_value}' in '{model_spec}'. "
+        "Use a token count of at least 1,000 (e.g. 128k, 256ki, 1m, 262144)."
+    )
+
+
+def _validate_compaction_constraints(
+    provider: Provider, model_name: str, compaction: CompactionMode | None
+) -> None:
+    """``compaction=native`` only where the route has verified native compaction."""
+    if compaction != "native":
+        return
+    if provider in (Provider.RESPONSES, Provider.CODEX_RESPONSES, Provider.XAI):
+        return
+    if provider == Provider.COPILOT:
+        spec = get_copilot_model(model_name)
+        if spec.supports_native_compaction or spec.supports_threshold_compaction:
+            return
+        raise ModelConfigError(
+            f"Copilot model '{model_name}' does not support native compaction "
+            "(compaction=native); use compaction=client or omit it."
+        )
+    raise ModelConfigError(
+        "compaction=native is supported with providers 'responses', 'codexresponses', "
+        f"'copilot' and 'xai', not '{provider.config_name}'."
+    )
+
+
 def _validate_max_tokens_constraints(
     provider: Provider,
     max_tokens: int | None,
@@ -981,6 +1106,51 @@ def _validate_max_tokens_constraints(
             "Provider 'codexresponses' does not support max_tokens: "
             "the Codex Responses endpoint does not accept max_output_tokens."
         )
+
+
+def _validate_profile_constraint(
+    provider: Provider,
+    profile: str | None,
+    model_spec: str,
+) -> None:
+    if profile is not None and resolve_profile_model_params(profile, provider=provider) is None:
+        raise ModelConfigError(
+            f"Unknown model profile '{profile}' in '{model_spec}': not found in ModelDatabase."
+        )
+
+
+def _instant_model_candidates(model_name: str, effective_profile: str | None) -> set[str]:
+    if effective_profile:
+        candidates = {strip_casefold(effective_profile)}
+        normalized_profile = ModelDatabase.normalize_model_name(effective_profile)
+        if normalized_profile:
+            candidates.add(strip_casefold(normalized_profile))
+        return candidates
+    return {
+        strip_casefold(model_name),
+        strip_casefold(model_name.rsplit(":", 1)[0]),
+    }
+
+
+def _validation_model_name(
+    provider: Provider,
+    model_name: str,
+    effective_profile: str | None,
+) -> str:
+    # Copilot and Vertex tier support is determined by the actual wire model.
+    if provider not in {Provider.COPILOT, Provider.GOOGLE_VERTEX} and effective_profile:
+        return ModelDatabase.normalize_model_name(effective_profile) or effective_profile
+    return model_name
+
+
+def _validate_query_constraints(
+    provider: Provider, model_name: str, overrides: ModelQueryOverrides
+) -> None:
+    _validate_transport_constraints(provider, model_name, overrides.transport)
+    _validate_service_tier_constraints(provider, model_name, overrides.service_tier)
+    _validate_lite_constraints(provider, model_name, overrides.lite)
+    _validate_compaction_constraints(provider, model_name, overrides.compaction)
+    _validate_max_tokens_constraints(provider, overrides.max_tokens)
 
 
 class ModelFactory:
@@ -1022,6 +1192,8 @@ class ModelFactory:
         cls,
         model_string: str,
         presets: Mapping[str, str] | None = None,
+        *,
+        default_profile: str | None = None,
     ) -> ParsedModelSpec:
         """Parse a model string into a canonical ParsedModelSpec.
 
@@ -1056,11 +1228,16 @@ class ModelFactory:
                 ModelQueryOverrides(
                     transport=(
                         "websocket"
-                        if get_copilot_model(model_name).wire_api == "responses"
+                        if "websocket" in get_copilot_model(model_name).transports
                         else "sse"
                     )
                 )
             )
+
+        _validate_profile_constraint(provider, merged_overrides.profile, raw_input)
+        if merged_overrides.profile is None and default_profile is not None:
+            _validate_profile_constraint(provider, default_profile, raw_input)
+        effective_profile = merged_overrides.profile or default_profile
 
         reasoning_effort = merged_overrides.reasoning_effort
         if merged_overrides.instant is not None:
@@ -1068,8 +1245,8 @@ class ModelFactory:
                 raise ModelConfigError(
                     f"Multiple reasoning settings provided for '{expanded_model_spec}'."
                 )
-            base_model = strip_casefold(model_name.rsplit(":", 1)[0])
-            if base_model not in {"moonshotai/kimi-k2.5", "moonshotai/kimi-k2.6"}:
+            instant_candidates = _instant_model_candidates(model_name, effective_profile)
+            if not (instant_candidates & {"moonshotai/kimi-k2.5", "moonshotai/kimi-k2.6"}):
                 raise ModelConfigError(
                     "Instant mode is only supported for moonshotai/kimi-k2.5 "
                     f"and moonshotai/kimi-k2.6, got '{model_name}'."
@@ -1079,13 +1256,8 @@ class ModelFactory:
                 value=not merged_overrides.instant,
             )
 
-        _validate_transport_constraints(provider, model_name, merged_overrides.transport)
-        _validate_service_tier_constraints(provider, model_name, merged_overrides.service_tier)
-        _validate_lite_constraints(provider, model_name, merged_overrides.lite)
-        _validate_max_tokens_constraints(
-            provider,
-            merged_overrides.max_tokens,
-        )
+        validation_model = _validation_model_name(provider, model_name, effective_profile)
+        _validate_query_constraints(provider, validation_model, merged_overrides)
         return ParsedModelSpec(
             raw_input=raw_input,
             expanded_input=expanded_model_spec,
@@ -1122,10 +1294,48 @@ class ModelFactory:
 
         if selected_overlay is not None:
             source: Literal["overlay", "preset", "direct"] = "overlay"
-            parsed = cls.parse_model_spec(
-                model_string,
-                presets={selected_overlay.name: selected_overlay.compiled_model_spec},
-            )
+            if selected_overlay.preserve_wire_model_name:
+                _, explicit_overrides = _split_model_spec_and_query(model_string)
+                _, default_overrides = _split_model_spec_and_query(
+                    selected_overlay.compiled_placeholder_spec()
+                )
+                merged_overrides = explicit_overrides.with_defaults(default_overrides)
+                provider = selected_overlay.provider
+                model_name = selected_overlay.model_name
+                _validate_profile_constraint(provider, merged_overrides.profile, model_string)
+                effective_profile = merged_overrides.profile or selected_overlay.manifest.profile
+                reasoning_effort = merged_overrides.reasoning_effort
+                if merged_overrides.instant is not None:
+                    if reasoning_effort is not None:
+                        raise ModelConfigError(
+                            f"Multiple reasoning settings provided for '{selected_overlay.name}'."
+                        )
+                    instant_candidates = _instant_model_candidates(model_name, effective_profile)
+                    if not (instant_candidates & {"moonshotai/kimi-k2.5", "moonshotai/kimi-k2.6"}):
+                        raise ModelConfigError(
+                            "Instant mode is only supported for moonshotai/kimi-k2.5 "
+                            f"and moonshotai/kimi-k2.6, got '{model_name}'."
+                        )
+                    reasoning_effort = ReasoningEffortSetting(
+                        kind="toggle",
+                        value=not merged_overrides.instant,
+                    )
+                validation_model = _validation_model_name(provider, model_name, effective_profile)
+                _validate_query_constraints(provider, validation_model, merged_overrides)
+                parsed = ParsedModelSpec(
+                    raw_input=model_string,
+                    expanded_input=selected_overlay.compiled_model_spec,
+                    provider=provider,
+                    model_name=model_name,
+                    reasoning_effort=reasoning_effort,
+                    query_overrides=merged_overrides,
+                )
+            else:
+                parsed = cls.parse_model_spec(
+                    model_string,
+                    presets={selected_overlay.name: selected_overlay.compiled_model_spec},
+                    default_profile=selected_overlay.manifest.profile,
+                )
         else:
             if presets is None:
                 presets = cls.get_runtime_presets()
@@ -1136,6 +1346,23 @@ class ModelFactory:
 
         model_config = parsed.to_model_config()
         if selected_overlay is not None:
+            contract = selected_overlay.manifest.metadata.reasoning_effort_spec
+            if model_config.reasoning_effort is not None and contract is not None:
+                if contract is False:
+                    raise ModelConfigError(
+                        f"'{selected_overlay.name}' does not advertise adjustable reasoning effort."
+                    )
+                try:
+                    validated = validate_reasoning_setting(model_config.reasoning_effort, contract)
+                except ValueError as exc:
+                    raise ModelConfigError(str(exc)) from exc
+                # Profile aliases (e.g. medium → high) must not silently replace
+                # an exact request for a level the server does not advertise.
+                if contract.kind == "effort" and validated != model_config.reasoning_effort:
+                    raise ModelConfigError(
+                        f"Unsupported reasoning effort. Choose from: {', '.join(contract.allowed_efforts or [])}."
+                    )
+                model_config.reasoning_effort = validated
             _validate_max_tokens_constraints(
                 parsed.provider,
                 selected_overlay.manifest.defaults.max_tokens,
@@ -1143,16 +1370,28 @@ class ModelFactory:
 
         model_params = None
         if selected_overlay is not None:
-            model_params = selected_overlay.build_model_parameters()
+            model_params = selected_overlay.build_model_parameters(
+                profile_override=parsed.query_overrides.profile
+            )
+        elif parsed.query_overrides.profile is not None:
+            model_params = resolve_profile_model_params(
+                parsed.query_overrides.profile,
+                provider=parsed.provider,
+            )
         if model_params is None:
             model_params = resolve_base_model_params(
                 provider=parsed.provider,
                 model_name=parsed.model_name,
             )
-        wire_model_name = ModelDatabase.resolve_wire_model_name(
-            provider=parsed.provider,
-            model_name=parsed.model_name,
-        )
+        if (
+            selected_overlay is not None and selected_overlay.preserve_wire_model_name
+        ) or parsed.query_overrides.profile is not None:
+            wire_model_name = parsed.model_name.strip()
+        else:
+            wire_model_name = ModelDatabase.resolve_wire_model_name(
+                provider=parsed.provider,
+                model_name=parsed.model_name,
+            )
 
         return ResolvedModelSpec(
             raw_input=model_string,
@@ -1179,15 +1418,25 @@ class ModelFactory:
         Returns:
             A callable that takes an agent parameter and returns an LLM instance
         """
-        resolved_model = cls.resolve_model_spec(model_string, presets=presets)
+        return cls.create_factory_for_resolved_model(
+            cls.resolve_model_spec(model_string, presets=presets)
+        )
+
+    @classmethod
+    def create_factory_for_resolved_model(
+        cls, resolved_model: ResolvedModelSpec
+    ) -> LLMFactoryProtocol:
+        """Build an attachment factory using an already validated model selection."""
         config = resolved_model.model_config
 
         if config.provider == Provider.COPILOT:
             spec = get_copilot_model(config.model_name)
             module_name = f"fast_agent.llm.provider.copilot.{spec.wire_api}"
-            class_name = (
-                "CopilotMessagesLLM" if spec.wire_api == "messages" else "CopilotResponsesLLM"
-            )
+            class_name = {
+                "messages": "CopilotMessagesLLM",
+                "responses": "CopilotResponsesLLM",
+                "chat_completions": "CopilotChatCompletionsLLM",
+            }[spec.wire_api]
             try:
                 llm_class = vars(import_module(module_name))[class_name]
             except Exception as exc:

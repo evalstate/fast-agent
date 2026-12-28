@@ -28,11 +28,16 @@ The following variables are available in System Prompt templates:
 | <nobr>`{{agentType}}`</nobr> | Current agent type |  |
 | <nobr>`{{agentCardPath}}`</nobr> | Source AgentCard path | `(internal)` when not loaded from a card |
 | <nobr>`{{agentCardDir}}`</nobr> | Directory containing the source AgentCard | `(internal)` when not loaded from a card |
+| <nobr>`{{modelName}}`</nobr> | Active resolved model ID | Without provider prefix or query options; empty before an LLM is attached |
+| <nobr>`{{modelProvider}}`</nobr> | Active provider route | Config name such as `responses`, `copilot`, or `anthropic`; empty before an LLM is attached |
 | <nobr>`{{modelReferences}}`</nobr> | Model references | Includes `$system.default` when one resolves. Useful for instructing CLI-based subagents |
 | <nobr>`{{model_specific}}`</nobr> | Model-specific prompt guidance from the resolved model catalog entry or model overlay | Empty when the selected model has no model-specific guidance |
 | <nobr>`{{hostPlatform}}`</nobr> | Host platform information |  |
 | <nobr>`{{pythonVer}}`</nobr> | Python version |  |
 | <nobr>`{{env}}`</nobr> | Formatted environment block with all environment details |  |
+| <nobr>`{{env:noninteractive}}`</nobr> | Guidance for non-interactive runs | Empty in interactive sessions |
+| <nobr>`{{herdrInstructions}}`</nobr> | Built-in fast-agent/herdr-core guidance plus optional `~/.fast-agent/AGENTS.herdr.md` (or `$FAST_AGENT_HOME/AGENTS.herdr.md`) | Empty when native Herdr tools are disabled or unavailable |
+| <nobr>`{{ptcInstructions}}`</nobr> | Batching guidance for [programmatic tool calling (PTC)](../ref/config_file.md#programmatic-tool-calling-ptc) | Empty when PTC is disabled |
 | <nobr>`{{currentDate}}`</nobr> | Current date in long format |  |
 
 **Example `{{env}}` output:**
@@ -57,10 +62,27 @@ You are a helpful AI Agent.
 {{agentSkills}}
 {{file_silent:AGENTS.md}}
 {{env}}
+{{env:noninteractive}}
+{{herdrInstructions}}
+
+Mermaid diagrams between code fences are supported.
+
 {{model_specific}}
+{{ptcInstructions}}
 
 The current date is {{currentDate}}.
 ```
+
+The default prompt groups `{{model_specific}}` and `{{ptcInstructions}}` before the date.
+In a custom prompt, use `{{ptcInstructions}}` to choose where the batching guidance appears.
+If you omit it, fast-agent appends the guidance when PTC is enabled.
+
+`{{herdrInstructions}}` is included in the default prompt; custom AgentCards can include or
+omit it explicitly. The prompt follows the [Herdr tools](../guides/herdr.md#built-in-worker-tools):
+coordinators get the bundled `herdr.md` and optional `AGENTS.herdr.md`, while workers
+get reply instructions only. Automatic detection requires an interactive session, a local
+host shell, `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET` and `hc` on PATH. No `hc` process is
+started for detection. `--no-herdr` disables both tools and guidance.
 
 You can also include only the AgentCard guidance section inside your own instruction template:
 
@@ -70,6 +92,17 @@ You are a safety-focused assistant.
 Always confirm before destructive operations.
 ```
 
+
+Use the active model's identity in an instruction:
+
+```text
+You are running as {{modelName}} via {{modelProvider}}.
+```
+
+These values follow the agent's attached model, including model switches and
+subagent model overrides. `{{modelReferences}}` describes configured references,
+and `{{model_specific}}` supplies model-specific guidance; neither is the current
+model's identity.
 
 ## Using Instructions
 
@@ -163,10 +196,12 @@ fast-agent --instruction mcp-expert.md --model sonnet --url https://huggingface.
 
 Starts an interactive agent session, with the MCP Schema loaded, attached to Sonnet with the Hugging Face MCP Server.
 
-![Instructions](instructions.png)
+In this local fixture, `/system` displays the loaded instructions before the agent answers.
 
-You can even specify multiple models to directly compare their outputs:
+![Live terminal showing the loaded MCP schema instructions and a reply comparing resources, tools, and prompts](instructions.png)
 
-![Instructions Parallel](instructions_parallel.png)
+Pass comma-separated model names to `--model` to compare their replies to the same prompt and instructions. This one-shot example uses fixture replies rather than live model calls.
+
+![One-shot terminal output showing the two model replies and their usage summary](instructions_parallel.png)
 
 Read more about the `fast-agent` command [here](../ref/go_command/).

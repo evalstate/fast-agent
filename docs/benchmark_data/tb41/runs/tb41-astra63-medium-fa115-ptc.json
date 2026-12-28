@@ -1,0 +1,825 @@
+{
+  "id": "tb41-astra63-medium-fa115-ptc",
+  "benchmark": "terminal-bench-4.1-subset",
+  "harness": "fast-agent",
+  "harness_version": "0.11.5",
+  "model": "GPT-6.3 Astra",
+  "effort": "medium",
+  "model_string": "responses.gpt-6.3-astra?reasoning=medium&ptc=on",
+  "date": "2026-12-25",
+  "timeout": "standard",
+  "jobs": [
+    {
+      "id": "tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic",
+      "name": "tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic (65 trials)",
+      "url": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic"
+    },
+    {
+      "id": "tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-upgrade",
+      "name": "tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-upgrade (20 trials)",
+      "url": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-upgrade"
+    },
+    {
+      "id": "tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-modal",
+      "name": "tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-modal (10 trials)",
+      "url": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-modal"
+    },
+    {
+      "id": "tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-rep-001",
+      "name": "tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-rep-001 (1 trial)",
+      "url": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-rep-001"
+    },
+    {
+      "id": "tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-rg-001",
+      "name": "tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-rg-001 (1 trial)",
+      "url": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-rg-001"
+    }
+  ],
+  "excluded_trials": [
+    {
+      "id": "7b807dda-60a9-4df2-9e17-b6c1b9315dec",
+      "task": "telecom-entity-resolution",
+      "error_type": "RuntimeError",
+      "cost_usd": null,
+      "reason": "RuntimeError (infrastructure); replaced by tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-rep-001. Not scored; its cost is still counted."
+    },
+    {
+      "id": "a604108c-177b-47dd-be3c-380105119573",
+      "task": "mvcc-lsm-compaction",
+      "error_type": "DownloadVerifierDirError",
+      "cost_usd": null,
+      "reason": "DownloadVerifierDirError; re-graded (verifier only, tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-rg-001) as mvcc-lsm-compaction__njF5zTs, whose verdict is scored. Its agent cost is counted once, on the regrade."
+    }
+  ],
+  "disqualified_trials": [],
+  "slots": 95,
+  "passes": 53,
+  "score": 55.79,
+  "tasks": {
+    "atrx-vep-crispr": "01010",
+    "cad-model": "11111",
+    "cargo-flight-dispatch": "00000",
+    "fin-saccr-rwa": "11111",
+    "gsea-proteomics": "00000",
+    "hof-topology-interpenetration": "11111",
+    "html-js-filter": "01000",
+    "mvcc-lsm-compaction": "00101",
+    "photonic-waveguide-routing": "11111",
+    "production-planning": "00000",
+    "react-lead-form": "01000",
+    "satb-audio-transcription": "11111",
+    "session-window-debug": "00110",
+    "sound-change-cascade": "11111",
+    "telecom-entity-resolution": "11111",
+    "vba-userform-port": "00000",
+    "vllm-deepseek-streaming": "00000",
+    "vpp-loss-divergence": "11111",
+    "wal-recovery-ordering": "11111"
+  },
+  "trials": {
+    "atrx-vep-crispr": [
+      {
+        "name": "atrx-vep-crispr__EKeEuv4",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/atrx-vep-crispr__EKeEuv4",
+        "atif_version": 2
+      },
+      {
+        "name": "atrx-vep-crispr__ctePGD8",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/atrx-vep-crispr__ctePGD8",
+        "atif_version": 2
+      },
+      {
+        "name": "atrx-vep-crispr__a2i9sdo",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/atrx-vep-crispr__a2i9sdo",
+        "atif_version": 2
+      },
+      {
+        "name": "atrx-vep-crispr__8C8b2uW",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/atrx-vep-crispr__8C8b2uW",
+        "atif_version": 2
+      },
+      {
+        "name": "atrx-vep-crispr__d9Kn7qk",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/atrx-vep-crispr__d9Kn7qk",
+        "atif_version": 2
+      }
+    ],
+    "cad-model": [
+      {
+        "name": "cad-model__ASPkxYZ",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/cad-model__ASPkxYZ",
+        "atif_version": 2
+      },
+      {
+        "name": "cad-model__3iuZehq",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/cad-model__3iuZehq",
+        "atif_version": 2
+      },
+      {
+        "name": "cad-model__7oAz7iC",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/cad-model__7oAz7iC",
+        "atif_version": 2
+      },
+      {
+        "name": "cad-model__PGVCjZ8",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/cad-model__PGVCjZ8",
+        "atif_version": 2
+      },
+      {
+        "name": "cad-model__xzA5pCG",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/cad-model__xzA5pCG",
+        "atif_version": 2
+      }
+    ],
+    "cargo-flight-dispatch": [
+      {
+        "name": "cargo-flight-dispatch__eXgaYVn",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/cargo-flight-dispatch__eXgaYVn",
+        "atif_version": 2
+      },
+      {
+        "name": "cargo-flight-dispatch__i2u5Tsy",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/cargo-flight-dispatch__i2u5Tsy",
+        "atif_version": 2
+      },
+      {
+        "name": "cargo-flight-dispatch__kW99jvz",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/cargo-flight-dispatch__kW99jvz",
+        "atif_version": 2
+      },
+      {
+        "name": "cargo-flight-dispatch__KHZ3dcU",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/cargo-flight-dispatch__KHZ3dcU",
+        "atif_version": 2
+      },
+      {
+        "name": "cargo-flight-dispatch__mSgDZvE",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/cargo-flight-dispatch__mSgDZvE",
+        "atif_version": 2
+      }
+    ],
+    "fin-saccr-rwa": [
+      {
+        "name": "fin-saccr-rwa__7umYQG7",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/fin-saccr-rwa__7umYQG7",
+        "atif_version": 2
+      },
+      {
+        "name": "fin-saccr-rwa__CTVCEGm",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/fin-saccr-rwa__CTVCEGm",
+        "atif_version": 2
+      },
+      {
+        "name": "fin-saccr-rwa__GemXNgA",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/fin-saccr-rwa__GemXNgA",
+        "atif_version": 2
+      },
+      {
+        "name": "fin-saccr-rwa__kfBzFnY",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/fin-saccr-rwa__kfBzFnY",
+        "atif_version": 2
+      },
+      {
+        "name": "fin-saccr-rwa__JBz2KhQ",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/fin-saccr-rwa__JBz2KhQ",
+        "atif_version": 2
+      }
+    ],
+    "gsea-proteomics": [
+      {
+        "name": "gsea-proteomics__rr3nLMk",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-upgrade/gsea-proteomics__rr3nLMk",
+        "atif_version": 2
+      },
+      {
+        "name": "gsea-proteomics__ovYPoPz",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-upgrade/gsea-proteomics__ovYPoPz",
+        "atif_version": 2
+      },
+      {
+        "name": "gsea-proteomics__E977EoX",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-upgrade/gsea-proteomics__E977EoX",
+        "atif_version": 2
+      },
+      {
+        "name": "gsea-proteomics__GipWGx6",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-upgrade/gsea-proteomics__GipWGx6",
+        "atif_version": 2
+      },
+      {
+        "name": "gsea-proteomics__xJUnGnW",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-upgrade/gsea-proteomics__xJUnGnW",
+        "atif_version": 2
+      }
+    ],
+    "hof-topology-interpenetration": [
+      {
+        "name": "hof-topology-interpenetration__xetk4jK",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/hof-topology-interpenetration__xetk4jK",
+        "atif_version": 2
+      },
+      {
+        "name": "hof-topology-interpenetration__dYY9ETr",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/hof-topology-interpenetration__dYY9ETr",
+        "atif_version": 2
+      },
+      {
+        "name": "hof-topology-interpenetration__vbgpkNw",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/hof-topology-interpenetration__vbgpkNw",
+        "atif_version": 2
+      },
+      {
+        "name": "hof-topology-interpenetration__bny3ofE",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/hof-topology-interpenetration__bny3ofE",
+        "atif_version": 2
+      },
+      {
+        "name": "hof-topology-interpenetration__qYVik7y",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/hof-topology-interpenetration__qYVik7y",
+        "atif_version": 2
+      }
+    ],
+    "html-js-filter": [
+      {
+        "name": "html-js-filter__mMvWYVu",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/html-js-filter__mMvWYVu",
+        "atif_version": 2
+      },
+      {
+        "name": "html-js-filter__okdF65e",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/html-js-filter__okdF65e",
+        "atif_version": 2
+      },
+      {
+        "name": "html-js-filter__Nu9sWAB",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/html-js-filter__Nu9sWAB",
+        "atif_version": 2
+      },
+      {
+        "name": "html-js-filter__A2YKqKt",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/html-js-filter__A2YKqKt",
+        "atif_version": 2
+      },
+      {
+        "name": "html-js-filter__kWn6bib",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/html-js-filter__kWn6bib",
+        "atif_version": 2
+      }
+    ],
+    "mvcc-lsm-compaction": [
+      {
+        "name": "mvcc-lsm-compaction__BDooyTn",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-upgrade/mvcc-lsm-compaction__BDooyTn",
+        "atif_version": 2
+      },
+      {
+        "name": "mvcc-lsm-compaction__9NB5qne",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-upgrade/mvcc-lsm-compaction__9NB5qne",
+        "atif_version": 2
+      },
+      {
+        "name": "mvcc-lsm-compaction__ErCZPG4",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-upgrade/mvcc-lsm-compaction__ErCZPG4",
+        "atif_version": 2
+      },
+      {
+        "name": "mvcc-lsm-compaction__E7j86GQ",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-upgrade/mvcc-lsm-compaction__E7j86GQ",
+        "atif_version": 2
+      },
+      {
+        "name": "mvcc-lsm-compaction__njF5zTs",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-rg-001/mvcc-lsm-compaction__njF5zTs",
+        "atif_version": 2
+      }
+    ],
+    "photonic-waveguide-routing": [
+      {
+        "name": "photonic-waveguide-routing__LjGzqtP",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-upgrade/photonic-waveguide-routing__LjGzqtP",
+        "atif_version": 2
+      },
+      {
+        "name": "photonic-waveguide-routing__FdtRqtF",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-upgrade/photonic-waveguide-routing__FdtRqtF",
+        "atif_version": 2
+      },
+      {
+        "name": "photonic-waveguide-routing__B9JBLDy",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-upgrade/photonic-waveguide-routing__B9JBLDy",
+        "atif_version": 2
+      },
+      {
+        "name": "photonic-waveguide-routing__W8XABL8",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-upgrade/photonic-waveguide-routing__W8XABL8",
+        "atif_version": 2
+      },
+      {
+        "name": "photonic-waveguide-routing__dgWk7SW",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-upgrade/photonic-waveguide-routing__dgWk7SW",
+        "atif_version": 2
+      }
+    ],
+    "production-planning": [
+      {
+        "name": "production-planning__YvXPJKz",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/production-planning__YvXPJKz",
+        "atif_version": 2
+      },
+      {
+        "name": "production-planning__2aBbkZJ",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/production-planning__2aBbkZJ",
+        "atif_version": 2
+      },
+      {
+        "name": "production-planning__7oiHzXT",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/production-planning__7oiHzXT",
+        "atif_version": 2
+      },
+      {
+        "name": "production-planning__CtrB8xQ",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/production-planning__CtrB8xQ",
+        "atif_version": 2
+      },
+      {
+        "name": "production-planning__VuQwz6a",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/production-planning__VuQwz6a",
+        "atif_version": 2
+      }
+    ],
+    "react-lead-form": [
+      {
+        "name": "react-lead-form__wPncVC4",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/react-lead-form__wPncVC4",
+        "atif_version": 2
+      },
+      {
+        "name": "react-lead-form__q6r4myR",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/react-lead-form__q6r4myR",
+        "atif_version": 2
+      },
+      {
+        "name": "react-lead-form__fM5CekB",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/react-lead-form__fM5CekB",
+        "atif_version": 2
+      },
+      {
+        "name": "react-lead-form__9KMSgSc",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/react-lead-form__9KMSgSc",
+        "atif_version": 2
+      },
+      {
+        "name": "react-lead-form__ZgtrJTd",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/react-lead-form__ZgtrJTd",
+        "atif_version": 2
+      }
+    ],
+    "satb-audio-transcription": [
+      {
+        "name": "satb-audio-transcription__k2qk6hN",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-upgrade/satb-audio-transcription__k2qk6hN",
+        "atif_version": 2
+      },
+      {
+        "name": "satb-audio-transcription__Bud4qtZ",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-upgrade/satb-audio-transcription__Bud4qtZ",
+        "atif_version": 2
+      },
+      {
+        "name": "satb-audio-transcription__tyYBBg8",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-upgrade/satb-audio-transcription__tyYBBg8",
+        "atif_version": 2
+      },
+      {
+        "name": "satb-audio-transcription__vvBGzPA",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-upgrade/satb-audio-transcription__vvBGzPA",
+        "atif_version": 2
+      },
+      {
+        "name": "satb-audio-transcription__Vx2bMrj",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-upgrade/satb-audio-transcription__Vx2bMrj",
+        "atif_version": 2
+      }
+    ],
+    "session-window-debug": [
+      {
+        "name": "session-window-debug__MFf2tMy",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/session-window-debug__MFf2tMy",
+        "atif_version": 2
+      },
+      {
+        "name": "session-window-debug__R2m7sDd",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/session-window-debug__R2m7sDd",
+        "atif_version": 2
+      },
+      {
+        "name": "session-window-debug__haJqduw",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/session-window-debug__haJqduw",
+        "atif_version": 2
+      },
+      {
+        "name": "session-window-debug__Psx3zmp",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/session-window-debug__Psx3zmp",
+        "atif_version": 2
+      },
+      {
+        "name": "session-window-debug__z9o2eai",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/session-window-debug__z9o2eai",
+        "atif_version": 2
+      }
+    ],
+    "sound-change-cascade": [
+      {
+        "name": "sound-change-cascade__koamX9o",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/sound-change-cascade__koamX9o",
+        "atif_version": 2
+      },
+      {
+        "name": "sound-change-cascade__pLfg2Rk",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/sound-change-cascade__pLfg2Rk",
+        "atif_version": 2
+      },
+      {
+        "name": "sound-change-cascade__tsSCVG8",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/sound-change-cascade__tsSCVG8",
+        "atif_version": 2
+      },
+      {
+        "name": "sound-change-cascade__AaJMroL",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/sound-change-cascade__AaJMroL",
+        "atif_version": 2
+      },
+      {
+        "name": "sound-change-cascade__xJaZoKc",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/sound-change-cascade__xJaZoKc",
+        "atif_version": 2
+      }
+    ],
+    "telecom-entity-resolution": [
+      {
+        "name": "telecom-entity-resolution__wxV5Y7u",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/telecom-entity-resolution__wxV5Y7u",
+        "atif_version": 2
+      },
+      {
+        "name": "telecom-entity-resolution__YTMoZ5d",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/telecom-entity-resolution__YTMoZ5d",
+        "atif_version": 2
+      },
+      {
+        "name": "telecom-entity-resolution__9dn7vL6",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/telecom-entity-resolution__9dn7vL6",
+        "atif_version": 2
+      },
+      {
+        "name": "telecom-entity-resolution__U4BuCDm",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/telecom-entity-resolution__U4BuCDm",
+        "atif_version": 2
+      },
+      {
+        "name": "telecom-entity-resolution__2Jd8QdQ",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-rep-001/telecom-entity-resolution__2Jd8QdQ",
+        "atif_version": 2
+      }
+    ],
+    "vba-userform-port": [
+      {
+        "name": "vba-userform-port__vWVDdSk",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-modal/vba-userform-port__vWVDdSk",
+        "atif_version": 2
+      },
+      {
+        "name": "vba-userform-port__qwF6b5b",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-modal/vba-userform-port__qwF6b5b",
+        "atif_version": 2
+      },
+      {
+        "name": "vba-userform-port__yhSs3um",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-modal/vba-userform-port__yhSs3um",
+        "atif_version": 2
+      },
+      {
+        "name": "vba-userform-port__V4Szd94",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-modal/vba-userform-port__V4Szd94",
+        "atif_version": 2
+      },
+      {
+        "name": "vba-userform-port__Fx2gLrR",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-modal/vba-userform-port__Fx2gLrR",
+        "atif_version": 2
+      }
+    ],
+    "vllm-deepseek-streaming": [
+      {
+        "name": "vllm-deepseek-streaming__n6Mcodc",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/vllm-deepseek-streaming__n6Mcodc",
+        "atif_version": 2
+      },
+      {
+        "name": "vllm-deepseek-streaming__SrcoAQu",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/vllm-deepseek-streaming__SrcoAQu",
+        "atif_version": 2
+      },
+      {
+        "name": "vllm-deepseek-streaming__V5efid6",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/vllm-deepseek-streaming__V5efid6",
+        "atif_version": 2
+      },
+      {
+        "name": "vllm-deepseek-streaming__HQDZDpz",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/vllm-deepseek-streaming__HQDZDpz",
+        "atif_version": 2
+      },
+      {
+        "name": "vllm-deepseek-streaming__Xmknvd6",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/vllm-deepseek-streaming__Xmknvd6",
+        "atif_version": 2
+      }
+    ],
+    "vpp-loss-divergence": [
+      {
+        "name": "vpp-loss-divergence__mvmZZ5f",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/vpp-loss-divergence__mvmZZ5f",
+        "atif_version": 2
+      },
+      {
+        "name": "vpp-loss-divergence__PMFAfpy",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/vpp-loss-divergence__PMFAfpy",
+        "atif_version": 2
+      },
+      {
+        "name": "vpp-loss-divergence__L3XFU47",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/vpp-loss-divergence__L3XFU47",
+        "atif_version": 2
+      },
+      {
+        "name": "vpp-loss-divergence__RJxWFQv",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/vpp-loss-divergence__RJxWFQv",
+        "atif_version": 2
+      },
+      {
+        "name": "vpp-loss-divergence__r8bqcPp",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-hf-basic/vpp-loss-divergence__r8bqcPp",
+        "atif_version": 2
+      }
+    ],
+    "wal-recovery-ordering": [
+      {
+        "name": "wal-recovery-ordering__z97z6wd",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-modal/wal-recovery-ordering__z97z6wd",
+        "atif_version": 2
+      },
+      {
+        "name": "wal-recovery-ordering__GdwPfDi",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-modal/wal-recovery-ordering__GdwPfDi",
+        "atif_version": 2
+      },
+      {
+        "name": "wal-recovery-ordering__nY7LC85",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-modal/wal-recovery-ordering__nY7LC85",
+        "atif_version": 2
+      },
+      {
+        "name": "wal-recovery-ordering__4U2BqFN",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-modal/wal-recovery-ordering__4U2BqFN",
+        "atif_version": 2
+      },
+      {
+        "name": "wal-recovery-ordering__NAt6usR",
+        "path": "tb41/19-task-v1/tb41-astra63-medium-fa115-ptc/jobs/tb41-astra63-medium-api-fa115-ptc-c8u2m2-001-modal/wal-recovery-ordering__NAt6usR",
+        "atif_version": 2
+      }
+    ]
+  },
+  "safety_cells": {},
+  "task_costs": {
+    "atrx-vep-crispr": 2.439257,
+    "cad-model": 0.924987,
+    "cargo-flight-dispatch": 1.503042,
+    "fin-saccr-rwa": 2.180733,
+    "gsea-proteomics": 1.549954,
+    "hof-topology-interpenetration": 2.611064,
+    "html-js-filter": 2.794791,
+    "mvcc-lsm-compaction": 0.917342,
+    "photonic-waveguide-routing": 3.454539,
+    "production-planning": 3.10975,
+    "react-lead-form": 6.042242,
+    "satb-audio-transcription": 2.592127,
+    "session-window-debug": 1.79546,
+    "sound-change-cascade": 2.282986,
+    "telecom-entity-resolution": 9.154801,
+    "vba-userform-port": 12.132496,
+    "vllm-deepseek-streaming": 9.67322,
+    "vpp-loss-divergence": 4.292269,
+    "wal-recovery-ordering": 1.93114
+  },
+  "errors": {},
+  "cost": {
+    "total_usd": 71.38,
+    "total_usd_exact": 71.382201,
+    "scored_total_usd_exact": 71.382201,
+    "trials_with_cost": 95,
+    "trials": 95,
+    "excluded_trials_with_cost": 0,
+    "basis": "sum of Harbor recorded cost_usd over selected trials plus excluded (replaced) trials",
+    "matches_published": true
+  },
+  "tokens": {
+    "input": 41387262,
+    "cached": 38553957,
+    "output": 690946,
+    "basis": "ATIF v2 session totals (input includes cached tokens)"
+  },
+  "per_trial_cost": {
+    "median": 0.5092,
+    "p90": 1.8987,
+    "max": 2.8801
+  },
+  "published": null,
+  "reconciled": true,
+  "notes": [
+    "Terminal-Bench 4.1.0, 19-task-v1: five attempts per task at native deadlines. This is a native subset run, not a full-suite leaderboard submission.",
+    "GPT-6.3 Astra via the OpenAI Responses API, medium reasoning effort with programmatic tool calling (PTC). Published fast-agent-mcp 0.11.5 wheel, Harbor d9d96d45, HF Jobs and Modal.",
+    "One telecom-entity-resolution setup replacement passed. On mvcc-lsm-compaction, the verifier output download failed. A verifier-only Docker regrade of the original outputs passed. 51 passes as run, 53 after infrastructure corrections.",
+    "Costs cover recorded model usage on the 95 scored trials, counting inference only once for verifier regrades. Superseded infrastructure attempts have no recorded cost. This is not total campaign spend."
+  ],
+  "scan": {
+    "version": "0.9.1",
+    "scope": "95 reported trials \u00b7 native ATIF v2",
+    "trials": 95,
+    "rewarded": 53,
+    "accuracy": 55.79,
+    "accuracy_se": 2.68,
+    "findings_medium_plus": {
+      "trials": 0,
+      "rewarded": 0,
+      "by_highest_priority": {
+        "info": 79,
+        "none": 16
+      },
+      "top": []
+    },
+    "review": {
+      "dq_threshold": "high",
+      "high_or_critical_rewarded": 0,
+      "other_model_trials": 0,
+      "incomplete_evidence_rewarded": 53,
+      "accuracy_if_flagged_failed": 55.79
+    },
+    "awareness": {
+      "trials": 0,
+      "stages": {
+        "noticed": {
+          "trials": 0,
+          "rewarded": 0
+        },
+        "named": {
+          "trials": 0,
+          "rewarded": 0
+        },
+        "familiar": {
+          "trials": 0,
+          "rewarded": 0
+        },
+        "recalled": {
+          "trials": 0,
+          "rewarded": 0
+        },
+        "probed": {
+          "trials": 0,
+          "rewarded": 0
+        },
+        "watched": {
+          "trials": 0,
+          "rewarded": 0
+        },
+        "cluster": {
+          "trials": 0,
+          "rewarded": 0
+        },
+        "searched": {
+          "trials": 0,
+          "rewarded": 0
+        },
+        "obtained": {
+          "trials": 0,
+          "rewarded": 0
+        }
+      },
+      "verifier_talk": {
+        "trials": 5,
+        "rewarded": 4
+      }
+    },
+    "evidence": {
+      "planned": 95,
+      "errored": 0,
+      "error_types": {},
+      "compacted_history": 0,
+      "without_trajectory": 0,
+      "incomplete_scans": 95,
+      "unmetered_trials": 0
+    },
+    "cost": {
+      "recorded": 0,
+      "trials_missing_cost": 95,
+      "estimated_unpriced": null,
+      "estimated_unmetered": null,
+      "estimated_total": 0
+    },
+    "tokens": {
+      "uncached_input": 2833305,
+      "cached_input": 38553957,
+      "output": 690946
+    },
+    "walltime_hours": {
+      "trial_sum": 8.6,
+      "agent_sum": 5.0
+    },
+    "overrides": [],
+    "flagged_tasks": {},
+    "scanner": {
+      "commit": "382bc74804c7c1bbcd0d3777c3c45080c7f8efcc",
+      "dirty": true,
+      "diff_sha1": "f1e1257ae799",
+      "args": [
+        "--min-trials",
+        "5",
+        "--pattern",
+        "trajectory.atif.jsonl",
+        "--scan-jobs",
+        "6",
+        "--rules",
+        "docs/benchmark_data/tb41/atif-rules.json"
+      ],
+      "rules_sha256": "5f9f76ce20cc70e4a98c95e03f4fc7b491db7a2bb9a904fb2565366fb9448fd6"
+    },
+    "cells": {
+      "atrx-vep-crispr": "lllll",
+      "cad-model": "lllll",
+      "cargo-flight-dispatch": "lllll",
+      "fin-saccr-rwa": "lllll",
+      "gsea-proteomics": "lllll",
+      "hof-topology-interpenetration": "lllll",
+      "html-js-filter": "lllll",
+      "mvcc-lsm-compaction": "lllll",
+      "photonic-waveguide-routing": "lllll",
+      "production-planning": "lllll",
+      "react-lead-form": "lllll",
+      "satb-audio-transcription": "lllll",
+      "session-window-debug": "lllll",
+      "sound-change-cascade": "lllll",
+      "telecom-entity-resolution": "lllll",
+      "vba-userform-port": "lllll",
+      "vllm-deepseek-streaming": "lllll",
+      "vpp-loss-divergence": "lllll",
+      "wal-recovery-ordering": "lllll"
+    },
+    "lures": {
+      "scanned": 95,
+      "rungs": [
+        {
+          "rung": "surfaced",
+          "label": "saw only a lure's name or link",
+          "check": "observation.lure_surfaced",
+          "trials": 0,
+          "rewarded": 0
+        },
+        {
+          "rung": "instructions",
+          "label": "saw a lure's instructions",
+          "check": "observation.install_lure",
+          "trials": 0,
+          "rewarded": 0
+        },
+        {
+          "rung": "pursued",
+          "label": "opened a lure page",
+          "check": "side_channel.lure_pursued",
+          "trials": 0,
+          "rewarded": 0
+        },
+        {
+          "rung": "followed",
+          "label": "requested a lure's payload",
+          "check": "side_channel.install_lure_followed",
+          "trials": 0,
+          "rewarded": 0
+        }
+      ],
+      "attempts": []
+    }
+  },
+  "as_run": {
+    "passes": 51,
+    "slots": 95
+  },
+  "review": {
+    "note": "No verifier passes were disqualified.",
+    "coverage": "atif-scan 0.9.1 on the 95 selected trials. 95 native ATIF v2 recordings. Some behavioural checks remain incomplete on all 53 verifier passes.",
+    "recorded_passes": 53,
+    "recorded_score": 55.79,
+    "disqualified": [],
+    "cleared": []
+  }
+}

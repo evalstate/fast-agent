@@ -14,6 +14,7 @@ from fast_agent.ui.usage_display import (
     _collect_usage_display_data,
     _format_cache_percentage,
     _usage_table,
+    collect_agents_from_provider,
     format_usage_markdown,
 )
 
@@ -174,3 +175,46 @@ def test_usage_markdown_contains_model_visible_values() -> None:
 
     assert "| Agent | Input | Cache hit | Output | Tool calls | Last context | Model |" in rendered
     assert "| dev | 1,000 | 85% | 20 | 3 | - | unknown |" in rendered
+
+
+def test_usage_supports_duck_typed_accumulators_and_provider_shapes() -> None:
+    parent_acc = SimpleNamespace(
+        summary=SimpleNamespace(
+            prompt=SimpleNamespace(total=400, cache_read=200),
+            completion=SimpleNamespace(total=30),
+            provider_attempts=2,
+            tool_calls=3,
+        ),
+        context_usage_percentage=25.0,
+        turns=[
+            SimpleNamespace(model="parent-m", cost_usd=0.05),
+            SimpleNamespace(model="child-m", cost_usd=0.02),
+        ],
+    )
+    child_acc = SimpleNamespace(
+        summary=SimpleNamespace(
+            prompt=SimpleNamespace(total=150, cache_read=100),
+            completion=SimpleNamespace(total=10),
+            provider_attempts=1,
+            tool_calls=2,
+        ),
+        turns=[SimpleNamespace(model="child-m", cost_usd=0.02)],
+    )
+    agent = SimpleNamespace(
+        usage_accumulator=parent_acc,
+        subagent_usage_accumulator=child_acc,
+    )
+
+    data = _collect_usage_display_data({"dev": agent})
+    assert data is not None
+    assert [(row.name, row.input_tokens, row.output_tokens, row.model) for row in data.rows] == [
+        ("dev", 250, 20, "unknown"),
+        ("dev › subagents", 150, 10, "child-m"),
+    ]
+
+    pair_provider = SimpleNamespace(registered_agents=lambda: [("alpha", agent)])
+    assert collect_agents_from_provider(pair_provider) == {"alpha": agent}
+
+    empty_named_agent = SimpleNamespace(name="")
+    single_provider = SimpleNamespace(agent=empty_named_agent)
+    assert collect_agents_from_provider(single_provider) == {"": empty_named_agent}

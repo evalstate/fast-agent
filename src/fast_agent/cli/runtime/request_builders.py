@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+# PEP 810: deferred until first use on Python 3.15+, ignored on earlier versions.
+__lazy_modules__ = ["fast_agent.mcp.connect_targets"]
+
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal
@@ -9,6 +12,7 @@ from urllib.parse import urlparse
 
 import typer
 
+from fast_agent.cli.commands.url_parser import split_url_list
 from fast_agent.constants import DEFAULT_AGENT_INSTRUCTION
 from fast_agent.core.agent_card_paths import is_agent_card_path
 from fast_agent.mcp.connect_targets import (
@@ -154,6 +158,19 @@ def validate_subagent_conflicts(
         raise typer.BadParameter(
             "Cannot combine --subagent-model with --no-subagents.",
             param_hint="--subagent-model",
+        )
+
+
+def validate_image_gen_conflicts(
+    *,
+    image_gen: bool | None,
+    image_gen_model: str | None,
+) -> None:
+    """Reject an explicit disable paired with an explicit image generation model."""
+    if image_gen is False and image_gen_model is not None:
+        raise typer.BadParameter(
+            "Cannot combine --image-gen-model with --no-image-gen.",
+            param_hint="--image-gen-model",
         )
 
 
@@ -333,7 +350,7 @@ def resolve_instance_scope(
 def _expand_startup_urls(urls: list[str] | None) -> list[str]:
     expanded: list[str] = []
     for occurrence, value in enumerate(urls or (), start=1):
-        for item in value.split(","):
+        for item in split_url_list(value):
             url = strip_to_none(item)
             if url is None:
                 raise typer.BadParameter(
@@ -386,6 +403,7 @@ def _materialize_startup_mcp_servers(
     client_metadata_url: str | None,
     stdio_commands: list[str] | None,
     protocol_mode: McpProtocolMode | None,
+    definition_cache: bool | None = None,
 ) -> StartupMcpMerge:
     url_values = _expand_startup_urls(urls)
     auth_token: str | None = None
@@ -441,6 +459,8 @@ def _materialize_startup_mcp_servers(
     common_overrides: dict[str, Any] = {}
     if protocol_mode is not None:
         common_overrides["protocol_mode"] = protocol_mode
+    if definition_cache is not None:
+        common_overrides["definition_cache"] = definition_cache
 
     for source, target, target_auth, input_url in targets:
         server_name = _allocate_startup_server_name(infer_server_name(target), selected_names)
@@ -494,6 +514,8 @@ def build_agent_run_request(
     prompt_file: str | None,
     result_file: str | None,
     trajectory_output: Path | None = None,
+    atif2_output: Path | None = None,
+    atif2_exclude_tool_errors: bool = False,
     trajectory_format: Literal["atif"] = "atif",
     resume: str | None,
     stdio_commands: list[str] | None,
@@ -515,6 +537,7 @@ def build_agent_run_request(
     quiet: bool = False,
     timeout_seconds: int | None = None,
     prefer_local_shell: bool = False,
+    acp_client_tools: bool | None = None,
     no_shell: bool = False,
     missing_shell_cwd_policy: Literal["ask", "create", "warn", "error"] | None = None,
     json_schema: str | None = None,
@@ -527,9 +550,61 @@ def build_agent_run_request(
     workspace: Path | None = None,
     subagents: bool | None = None,
     subagent_model: str | None = None,
+    herdr: bool | None = None,
+    herdr_worker_parent: str | None = None,
+    image_gen: bool | None = None,
+    image_gen_model: str | None = None,
     model_base_url: str | None = None,
+    ptc: bool | None = None,
+    ptc_all: bool = False,
+    force_model_picker: bool = False,
+    ptc_search: bool = False,
+    live: bool | None = None,
+    live_mode: str | None = None,
 ) -> AgentRunRequest:
     """Build a normalized runtime request from legacy CLI kwargs."""
+    if ptc is False and ptc_all:
+        raise typer.BadParameter("Cannot combine --ptc-all with --no-ptc.", param_hint="--ptc-all")
+    if ptc is False and ptc_search:
+        raise typer.BadParameter(
+            "Cannot combine --ptc-search with --no-ptc.", param_hint="--ptc-search"
+        )
+    if ptc_all and ptc_search:
+        raise typer.BadParameter(
+            "Cannot combine --ptc-all with --ptc-search.", param_hint="--ptc-search"
+        )
+    normalized_live_mode: Literal["fullscreen", "scrollback"] | None = None
+    if live_mode is not None:
+        candidate_mode = live_mode.strip().casefold()
+        if candidate_mode in ("workbench", "screen", "reflow"):
+            candidate_mode = "fullscreen"
+        elif candidate_mode == "stream":
+            candidate_mode = "scrollback"
+        if candidate_mode not in ("fullscreen", "scrollback"):
+            raise typer.BadParameter(
+                "Must be 'fullscreen', 'scrollback', 'workbench', 'screen', or 'stream'.",
+                param_hint="--live-mode",
+            )
+        normalized_live_mode = candidate_mode  # type: ignore[assignment]
+        if live is False:
+            raise typer.BadParameter(
+                "Cannot combine --live-mode with --no-live.",
+                param_hint="--live-mode",
+            )
+        if live is None:
+            live = True
+    if live is True:
+        if mode != "interactive" or message is not None or prompt_file is not None:
+            raise typer.BadParameter(
+                "--live requires an interactive session and cannot be combined with --message or --prompt-file.",
+                param_hint="--live",
+            )
+        if quiet:
+            raise typer.BadParameter(
+                "Cannot combine --live with --quiet.",
+                param_hint="--live",
+            )
+
     validate_no_home_conflicts(
         no_home=no_home,
         home=home,
@@ -537,6 +612,7 @@ def build_agent_run_request(
     )
     validate_shell_conflicts(shell_enabled=shell_enabled, no_shell=no_shell)
     validate_subagent_conflicts(subagents=subagents, subagent_model=subagent_model)
+    validate_image_gen_conflicts(image_gen=image_gen, image_gen_model=image_gen_model)
     execution_mode = validate_execution_mode_inputs(
         message=message,
         prompt_file=prompt_file,
@@ -565,6 +641,7 @@ def build_agent_run_request(
     if isolated:
         no_shell = True
         subagents = False
+        image_gen = False
     if no_home or isolated:
         merged_agent_cards = normalize_explicit_card_sources(agent_cards)
         merged_card_tools = normalize_explicit_card_sources(card_tools)
@@ -602,6 +679,8 @@ def build_agent_run_request(
         structured_tool_policy=resolved_structured_tool_policy,
         result_file=result_file,
         trajectory_output=trajectory_output,
+        atif2_output=atif2_output,
+        atif2_exclude_tool_errors=atif2_exclude_tool_errors,
         trajectory_format=trajectory_format,
         resume=resume,
         startup_mcp_servers=mcp_merge.servers,
@@ -617,6 +696,7 @@ def build_agent_run_request(
         shell_runtime=effective_shell_enabled,
         no_shell=no_shell,
         prefer_local_shell=prefer_local_shell,
+        acp_client_tools=acp_client_tools,
         mode=mode,
         transport=transport,
         host=host,
@@ -636,7 +716,17 @@ def build_agent_run_request(
         missing_shell_cwd_policy=missing_shell_cwd_policy,
         subagents=True if subagent_model is not None else subagents,
         subagent_model=subagent_model,
+        herdr=herdr,
+        herdr_worker_parent=herdr_worker_parent,
+        image_gen=True if image_gen_model is not None else image_gen,
+        image_gen_model=image_gen_model,
         model_base_url=model_base_url,
+        ptc=True if (ptc_all or ptc_search) else ptc,
+        ptc_search=False if ptc_all else (True if ptc_search else None),
+        ptc_search_forced=bool(ptc_search),
+        force_model_picker=force_model_picker,
+        live=live,
+        live_mode=normalized_live_mode,
     )
 
 
@@ -668,6 +758,8 @@ def build_command_run_request(
     prompt_file: str | None,
     result_file: str | None,
     trajectory_output: Path | None = None,
+    atif2_output: Path | None = None,
+    atif2_exclude_tool_errors: bool = False,
     trajectory_format: Literal["atif"] = "atif",
     resume: str | None,
     npx: str | None,
@@ -690,6 +782,7 @@ def build_command_run_request(
     quiet: bool = False,
     timeout_seconds: int | None = None,
     prefer_local_shell: bool = False,
+    acp_client_tools: bool | None = None,
     no_shell: bool = False,
     missing_shell_cwd_policy: Literal["ask", "create", "warn", "error"] | None = None,
     no_home: bool = False,
@@ -702,7 +795,17 @@ def build_command_run_request(
     workspace: Path | None = None,
     subagents: bool | None = None,
     subagent_model: str | None = None,
+    herdr: bool | None = None,
+    herdr_worker_parent: str | None = None,
+    image_gen: bool | None = None,
+    image_gen_model: str | None = None,
     model_base_url: str | None = None,
+    ptc: bool | None = None,
+    ptc_all: bool = False,
+    force_model_picker: bool = False,
+    ptc_search: bool = False,
+    live: bool | None = None,
+    live_mode: str | None = None,
 ) -> AgentRunRequest:
     """Build a normalized request directly from command option values."""
     validate_no_home_conflicts(
@@ -712,6 +815,7 @@ def build_command_run_request(
     )
     validate_shell_conflicts(shell_enabled=shell_enabled, no_shell=no_shell)
     validate_subagent_conflicts(subagents=subagents, subagent_model=subagent_model)
+    validate_image_gen_conflicts(image_gen=image_gen, image_gen_model=image_gen_model)
 
     stdio_commands = collect_stdio_commands(npx, uvx, stdio)
     resolved_instruction = resolve_instruction_option(
@@ -740,6 +844,8 @@ def build_command_run_request(
         structured_tool_policy=structured_tool_policy,
         result_file=result_file,
         trajectory_output=trajectory_output,
+        atif2_output=atif2_output,
+        atif2_exclude_tool_errors=atif2_exclude_tool_errors,
         trajectory_format=trajectory_format,
         resume=resume,
         stdio_commands=stdio_commands,
@@ -753,6 +859,7 @@ def build_command_run_request(
         isolated=isolated,
         shell_enabled=shell_enabled,
         prefer_local_shell=prefer_local_shell,
+        acp_client_tools=acp_client_tools,
         no_shell=no_shell,
         mode=mode,
         transport=transport,
@@ -769,5 +876,15 @@ def build_command_run_request(
         missing_shell_cwd_policy=missing_shell_cwd_policy,
         subagents=subagents,
         subagent_model=subagent_model,
+        herdr=herdr,
+        herdr_worker_parent=herdr_worker_parent,
+        image_gen=image_gen,
+        image_gen_model=image_gen_model,
         model_base_url=model_base_url,
+        ptc=ptc,
+        ptc_all=ptc_all,
+        force_model_picker=force_model_picker,
+        ptc_search=ptc_search,
+        live=live,
+        live_mode=live_mode,
     )

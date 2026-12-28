@@ -36,7 +36,7 @@ from fast_agent.ui.edit_file_preview import (
 from fast_agent.ui.streaming.json_prefix import JsonPrefixFormatter
 from fast_agent.ui.syntax_highlighting import syntax_language_for_path
 from fast_agent.utils.reasoning_stream_parser import ReasoningSegment, ReasoningStreamParser
-from fast_agent.utils.text import strip_casefold
+from fast_agent.utils.text import strip_casefold, strip_str_to_none
 from fast_agent.utils.tool_names import is_write_text_file_tool_name
 
 if TYPE_CHECKING:
@@ -466,19 +466,38 @@ class ToolStreamState:
         tool_name = self.canonical_tool_name or self.tool_name
         if is_write_text_file_tool_name(tool_name):
             content = extract_partial_json_string_field(self.raw_text, field_name="content")
-            if content is None or not content.value:
-                return None
-            path = extract_partial_json_string_field(self.raw_text, field_name="path")
-            language = syntax_language_for_path(path.value.strip()) if path is not None else None
+            path_field = extract_partial_json_string_field(self.raw_text, field_name="path")
+            early_path = strip_str_to_none(path_field.value) if path_field is not None else None
+            clean_path = early_path if path_field is not None and path_field.complete else None
+            language = syntax_language_for_path(early_path) if early_path is not None else None
+            if content is None:
+                if clean_path is None:
+                    return None
+                return ToolCodePreview(
+                    code="",
+                    language=language or "text",
+                    complete=False,
+                    path=clean_path,
+                )
             return ToolCodePreview(
                 code=content.value,
                 language=language or "text",
                 complete=content.complete,
+                path=clean_path,
             )
 
         preview_spec = _tool_code_preview_spec(self.tool_metadata)
         if preview_spec is None:
             return None
+        if preview_spec.raw_input:
+            if not self.raw_text:
+                return None
+            return ToolCodePreview(
+                code=self.raw_text,
+                language=preview_spec.language,
+                complete=self.completed,
+                variant=preview_spec.variant,
+            )
         extracted = extract_partial_json_string_field(
             self.raw_text,
             field_name=preview_spec.field_name,
@@ -810,6 +829,7 @@ class ToolCodePreview:
     language: str
     complete: bool
     variant: Literal["code", "shell"] = "code"
+    path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -817,6 +837,8 @@ class ToolCodePreviewSpec:
     field_name: str
     language: str
     variant: Literal["code", "shell"]
+    raw_input: bool = False
+    """The streamed tool input is the code itself (a freeform tool), not JSON arguments."""
 
 
 def _tool_code_preview_spec(metadata: Mapping[str, Any] | None) -> ToolCodePreviewSpec | None:
@@ -841,7 +863,12 @@ def _tool_code_preview_spec(metadata: Mapping[str, Any] | None) -> ToolCodePrevi
         return None
     if not isinstance(language, str) or not language:
         return None
-    return ToolCodePreviewSpec(field_name=code_arg, language=language, variant=variant)
+    return ToolCodePreviewSpec(
+        field_name=code_arg,
+        language=language,
+        variant=variant,
+        raw_input=metadata.get("code_format") == "raw",
+    )
 
 
 def _decode_json_string_at(raw_text: str, start_index: int) -> tuple[str, int, bool]:

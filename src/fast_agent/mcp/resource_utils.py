@@ -1,7 +1,7 @@
 import base64
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from mcp_types import (
     BlobResourceContents,
@@ -53,7 +53,7 @@ def load_resource_content(resource_path: str, prompt_files: list[Path]) -> Resou
         raise FileNotFoundError(f"Resource not found: {resource_path}")
 
     # Determine mime type
-    mime_type = mime_utils.guess_mime_type(str(resource_file))
+    mime_type = mime_utils.guess_file_mime_type(resource_file)
     is_binary = mime_utils.is_binary_content(mime_type)
 
     if is_binary:
@@ -79,7 +79,7 @@ def to_any_url(value: str | AnyUrl) -> AnyUrl:
 
 def create_resource_uri(path: str) -> str:
     """Create a resource URI from a path"""
-    return f"resource://fast-agent/{Path(path).name}"
+    return f"resource://fast-agent/{quote(Path(path).name, safe='')}"
 
 
 def create_embedded_resource(
@@ -121,4 +121,4 @@ def extract_title_from_uri(uri: AnyUrl | str) -> str:
     """Extract a readable title from a URI."""
     uri_str = str(uri)
     path = urlsplit(uri_str).path
-    return Path(path).name if path else uri_str
+    return unquote(Path(path).name) if path else uri_str

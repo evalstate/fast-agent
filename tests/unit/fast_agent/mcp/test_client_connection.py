@@ -1,35 +1,67 @@
 import json
 import warnings
-from collections.abc import Awaitable, Callable
-from typing import Literal, cast
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from typing import Any, Literal, cast
 
+import anyio
 import httpx2
 import pytest
 from anyio import Event, create_task_group, sleep_forever
 from mcp.client import Client
 from mcp.client.streamable_http import streamable_http_client
-from mcp.shared.exceptions import MCPDeprecationWarning, MCPError
+from mcp.shared.exceptions import (
+    MCPDeprecationWarning,
+    MCPError,
+    RequestTimeoutError,
+    SessionNotFoundError,
+)
+from mcp.shared.inbound import validate_mcp_param_headers
+from mcp.shared.message import SessionMessage
+from mcp.shared.subscriptions import SUBSCRIPTION_ID_META_KEY
 from mcp_types import (
     INVALID_REQUEST,
+    LATEST_PROTOCOL_VERSION,
     METHOD_NOT_FOUND,
     BlobResourceContents,
     EmbeddedResource,
+    JSONRPCRequest,
+    JSONRPCResponse,
     PromptReference,
+    ServerCapabilities,
     TextContent,
     TextResourceContents,
 )
 
 from fast_agent.config import MCPServerSettings
+from fast_agent.context import Context
 from fast_agent.core.exceptions import ServerSessionTerminatedError
 from fast_agent.mcp.client_callback_runtime import MCPClientCallbackRuntime
 from fast_agent.mcp.client_connection import MCPClientConnection
-from fast_agent.mcp.skills_extension import GetSkillResult, ListSkillsResult
+from fast_agent.mcp.events_extension import (
+    EVENTS_EXTENSION,
+    EVENTS_NOT_FOUND,
+    EventOccurrence,
+    EventStreamActive,
+    EventStreamHeartbeat,
+    EventStreamTerminated,
+    ListEventsResult,
+    PollEventsResult,
+)
+from fast_agent.mcp.mcp_aggregator import MCPAggregator
+from fast_agent.mcp.skills_extension import (
+    SKILLS_EXTENSION,
+    GetSkillResult,
+    ListSkillsResult,
+    ReadResourceDirectoryResult,
+)
 from fast_agent.mcp.tool_result_metadata import url_elicitation_required_payload
 from fast_agent.mcp.uri_security import is_file_uri
 
 
 class StatefulStreamableHTTPSimulator:
-    def __init__(self, *, terminal_message: str | None = None) -> None:
+    def __init__(self, *, terminal_message: str | None = None, status: int = 400) -> None:
+        self.status = status
         self.terminal_message = terminal_message
         self.session_id: str | None = None
 
@@ -70,7 +102,7 @@ class StatefulStreamableHTTPSimulator:
                     "jsonrpc": "2.0",
                     "id": payload["id"],
                     "result": {
-                        "supportedVersions": ["2026-07-28"],
+                        "supportedVersions": [LATEST_PROTOCOL_VERSION],
                         "capabilities": {},
                         "resultType": "complete",
                     },
@@ -78,7 +110,7 @@ class StatefulStreamableHTTPSimulator:
             )
         if self.terminal_message is not None:
             return httpx2.Response(
-                400,
+                self.status,
                 headers={"content-type": "application/json"},
                 json={
                     "jsonrpc": "2.0",
@@ -139,6 +171,10 @@ class BlockingDiscoverStreamableHTTPSimulator(StatefulStreamableHTTPSimulator):
 
 
 class SkillsResponseStreamableHTTPSimulator(StatefulStreamableHTTPSimulator):
+    def __init__(self) -> None:
+        super().__init__()
+        self.requests: list[tuple[str, dict[str, object]]] = []
+
     async def __call__(self, request: httpx2.Request) -> httpx2.Response:
         if request.method != "POST":
             return await super().__call__(request)
@@ -153,6 +189,7 @@ class SkillsResponseStreamableHTTPSimulator(StatefulStreamableHTTPSimulator):
             assert request.headers["mcp-session-id"] == self.session_id
         params = payload["params"]
         assert isinstance(params, dict)
+        self.requests.append((method, params))
         skill = {
             "uri": "skill://demo/SKILL.md",
             "frontmatter": {"name": "demo", "description": "Demo skill"},
@@ -163,8 +200,30 @@ class SkillsResponseStreamableHTTPSimulator(StatefulStreamableHTTPSimulator):
                     "size": 42,
                 }
             ],
+            "_meta": {"example.com/provenance": "signed"},
         }
-        if method == "skills/list":
+        if method == "resources/directory/read":
+            assert params["uri"] == "skill://demo/templates"
+            assert params["cursor"] == "dir-1"
+            result = {
+                "resultType": "complete",
+                "resources": [
+                    {
+                        "uri": "skill://demo/templates/invoice.md",
+                        "name": "invoice.md",
+                        "mimeType": "text/markdown",
+                    },
+                    {
+                        "uri": "skill://demo/templates/regional",
+                        "name": "regional",
+                        "mimeType": "inode/directory",
+                    },
+                ],
+                "nextCursor": "dir-2",
+                "ttlMs": 30_000,
+                "cacheScope": "public",
+            }
+        elif method == "skills/list":
             assert params["cursor"] == "page-1"
             result = {
                 "resultType": "complete",
@@ -175,7 +234,6 @@ class SkillsResponseStreamableHTTPSimulator(StatefulStreamableHTTPSimulator):
             }
         else:
             assert method == "skills/get"
-            assert params["uri"] == skill["uri"]
             result = {
                 "resultType": "complete",
                 "skill": skill,
@@ -230,7 +288,7 @@ class MixedResponseStreamableHTTPSimulator:
                     "jsonrpc": "2.0",
                     "id": payload["id"],
                     "result": {
-                        "supportedVersions": ["2026-07-28"],
+                        "supportedVersions": [LATEST_PROTOCOL_VERSION],
                         "capabilities": {"tools": {"listChanged": False}},
                         "resultType": "complete",
                     },
@@ -565,6 +623,18 @@ async def test_forced_modern_discovery_cancellation_closes_client() -> None:
 
 
 @pytest.mark.asyncio
+async def test_skills_get_rejects_another_skill_uri() -> None:
+    simulator = SkillsResponseStreamableHTTPSimulator()
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(simulator)) as http_client:
+        transport = streamable_http_client("https://example.test/mcp", http_client=http_client)
+        callbacks = MCPClientCallbackRuntime(server_name="test-server", server_config=None)
+        async with MCPClientConnection(transport, callbacks, protocol_mode="modern") as connection:
+            with pytest.raises(ValueError, match="not requested URI"):
+                await connection.get_skill("skill://other/SKILL.md")
+    assert simulator.requests[0][1]["uri"] == "skill://other/SKILL.md"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("protocol_mode", ["legacy", "modern"])
 async def test_skills_extension_requests_and_parses_results(
     protocol_mode: Literal["legacy", "modern"],
@@ -582,6 +652,7 @@ async def test_skills_extension_requests_and_parses_results(
     ) as connection:
         listed = await connection.list_skills(cursor="page-1")
         skill = await connection.get_skill("skill://demo/SKILL.md")
+        directory = await connection.read_directory("skill://demo/templates", cursor="dir-1")
 
     await http_client.aclose()
 
@@ -592,15 +663,349 @@ async def test_skills_extension_requests_and_parses_results(
     assert isinstance(listed.skills[0].resources, list)
     assert listed.skills[0].resources[0].digest == "sha256:" + "a" * 64
     assert listed.skills[0].resources[0].size == 42
+    assert listed.skills[0].meta == {"example.com/provenance": "signed"}
     assert isinstance(skill, GetSkillResult)
     assert skill.skill.frontmatter["name"] == "demo"
+    assert skill.skill.meta == {"example.com/provenance": "signed"}
     assert skill.ttl_ms == 30_000
     assert skill.cache_scope == "private"
+    assert isinstance(directory, ReadResourceDirectoryResult)
+    assert directory.result_type == "complete"
+    assert [str(resource.uri) for resource in directory.resources] == [
+        "skill://demo/templates/invoice.md",
+        "skill://demo/templates/regional",
+    ]
+    assert directory.resources[1].mime_type == "inode/directory"
+    assert directory.next_cursor == "dir-2"
+    assert directory.ttl_ms == 30_000
+    assert directory.cache_scope == "public"
+
+    assert [method for method, _ in simulator.requests] == [
+        "skills/list",
+        "skills/get",
+        "resources/directory/read",
+    ]
+    if protocol_mode == "modern":
+        for _, params in simulator.requests:
+            meta = params["_meta"]
+            assert isinstance(meta, dict)
+            assert meta["io.modelcontextprotocol/protocolVersion"] == LATEST_PROTOCOL_VERSION
+            assert isinstance(meta["io.modelcontextprotocol/clientInfo"], dict)
+            capabilities = meta["io.modelcontextprotocol/clientCapabilities"]
+            assert capabilities["extensions"][SKILLS_EXTENSION] == {}
+
+
+class EventsResponseStreamableHTTPSimulator(StatefulStreamableHTTPSimulator):
+    def __init__(self) -> None:
+        super().__init__()
+        self.requests: list[tuple[str, dict[str, object], str | None]] = []
+        self.initialize_capabilities: dict[str, object] | None = None
+
+    async def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        if request.method != "POST":
+            return await super().__call__(request)
+
+        payload = json.loads(request.content)
+        assert isinstance(payload, dict)
+        method = payload["method"]
+        if method == "initialize":
+            self.initialize_capabilities = payload["params"]["capabilities"]
+        if method in {"initialize", "notifications/initialized", "server/discover"}:
+            return await super().__call__(request)
+
+        params = payload["params"]
+        assert isinstance(params, dict)
+        self.requests.append((method, params, request.headers.get("mcp-name")))
+        if method == "events/list":
+            result: dict[str, object] = {
+                "resultType": "complete",
+                "events": [
+                    {
+                        "name": "job.status_changed",
+                        "description": "Fires when a job changes stage",
+                        "delivery": ["poll"],
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"job_id": {"type": "string"}},
+                        },
+                        "payloadSchema": {"type": "object"},
+                        "_meta": {"example.com/owner": "jobs"},
+                    },
+                    {
+                        "name": "job.badly_annotated",
+                        "delivery": ["poll"],
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"regions": {"type": "array", "x-mcp-header": "Region"}},
+                        },
+                    },
+                ],
+                "nextCursor": "page-2",
+            }
+        elif params["name"] == "missing":
+            return httpx2.Response(
+                200,
+                headers={"content-type": "application/json"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "error": {
+                        "code": EVENTS_NOT_FOUND,
+                        "message": "NotFound",
+                        "data": {"kind": "event"},
+                    },
+                },
+            )
+        elif "cursor" not in params:
+            result = {
+                "resultType": "complete",
+                "events": [],
+                "cursor": "stage:RUNNING",
+                "truncated": False,
+                "hasMore": False,
+                "nextPollMs": 30_000,
+            }
+        else:
+            assert params["cursor"] == "stage:RUNNING"
+            assert params["maxEvents"] == 10
+            result = {
+                "resultType": "complete",
+                "events": [
+                    {
+                        "eventId": "job-1:COMPLETED",
+                        "name": "job.status_changed",
+                        "timestamp": "2026-11-12T10:00:00Z",
+                        "data": {"job_id": "job-1", "stage": "COMPLETED"},
+                    }
+                ],
+                "cursor": "stage:COMPLETED",
+                "truncated": True,
+                "hasMore": True,
+                "nextPollMs": 60_000,
+            }
+        return httpx2.Response(
+            200,
+            headers={"content-type": "application/json"},
+            json={"jsonrpc": "2.0", "id": payload["id"], "result": result},
+        )
 
 
 @pytest.mark.asyncio
-async def test_legacy_request_requires_exact_session_terminated_message() -> None:
-    simulator = StatefulStreamableHTTPSimulator(terminal_message="Invalid request")
+@pytest.mark.parametrize("protocol_mode", ["legacy", "modern"])
+async def test_events_extension_requests_and_parses_results(
+    protocol_mode: Literal["legacy", "modern"],
+) -> None:
+    simulator = EventsResponseStreamableHTTPSimulator()
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(simulator))
+    transport = streamable_http_client("https://example.test/mcp", http_client=http_client)
+    callbacks = MCPClientCallbackRuntime(server_name="test-server", server_config=None)
+
+    async with MCPClientConnection(
+        transport,
+        callbacks,
+        cache=False,
+        protocol_mode=protocol_mode,
+    ) as connection:
+        listed = await connection.list_events(cursor="page-1")
+        first = await connection.poll_events("job.status_changed", {"job_id": "job-1"})
+        second = await connection.poll_events(
+            "job.status_changed",
+            {"job_id": "job-1"},
+            cursor=first.cursor,
+            max_events=10,
+        )
+        with pytest.raises(MCPError) as missing:
+            await connection.poll_events("missing")
+
+    await http_client.aclose()
+
+    assert isinstance(listed, ListEventsResult)
+    assert listed.next_cursor == "page-2"
+    # An event type with an invalid x-mcp-header annotation is left out.
+    assert [event.name for event in listed.events] == ["job.status_changed"]
+    descriptor = listed.events[0]
+    assert descriptor.name == "job.status_changed"
+    assert descriptor.supports("poll")
+    assert not descriptor.supports("push")
+    assert descriptor.input_schema is not None
+    assert descriptor.meta == {"example.com/owner": "jobs"}
+
+    assert isinstance(first, PollEventsResult)
+    assert first.events == []
+    assert first.cursor == "stage:RUNNING"
+    assert first.next_poll_ms == 30_000
+    assert not first.has_more
+
+    assert second.cursor == "stage:COMPLETED"
+    assert second.truncated
+    assert second.has_more
+    assert second.events[0].event_id == "job-1:COMPLETED"
+    assert second.events[0].data["stage"] == "COMPLETED"
+    assert second.events[0].cursor is None
+
+    assert missing.value.code == EVENTS_NOT_FOUND
+
+    assert [(method, name) for method, _, name in simulator.requests] == [
+        ("events/list", None),
+        ("events/poll", "job.status_changed"),
+        ("events/poll", "job.status_changed"),
+        ("events/poll", "missing"),
+    ]
+    first_poll_params = simulator.requests[1][1]
+    assert first_poll_params["arguments"] == {"job_id": "job-1"}
+    assert "cursor" not in first_poll_params
+
+    if protocol_mode == "modern":
+        for _, params, _ in simulator.requests:
+            meta = params["_meta"]
+            assert isinstance(meta, dict)
+            capabilities = meta["io.modelcontextprotocol/clientCapabilities"]
+            assert capabilities["extensions"][EVENTS_EXTENSION] == {}
+            assert capabilities["extensions"][SKILLS_EXTENSION] == {}
+    else:
+        assert simulator.initialize_capabilities is not None
+        assert simulator.initialize_capabilities["extensions"] == {
+            EVENTS_EXTENSION: {},
+            SKILLS_EXTENSION: {},
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol_mode", ["legacy", "auto", "modern"])
+async def test_events_and_tasks_notifications_are_routed_in_wire_order(
+    protocol_mode: Literal["legacy", "auto", "modern"],
+) -> None:
+    simulator = StatefulStreamableHTTPSimulator()
+    notified: list[str] = []
+    tool_list_changed = Event()
+
+    async def on_tool_list_changed(_server_name: str) -> None:
+        tool_list_changed.set()
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method != "POST":
+            return await simulator(request)
+        payload = json.loads(request.content)
+        if payload["method"] != "events/stream":
+            return await simulator(request)
+
+        request_id = payload["id"]
+        meta = {"_meta": {SUBSCRIPTION_ID_META_KEY: request_id}}
+        timestamp = "2026-11-12T10:00:00Z"
+        notifications = [
+            ("notifications/events/active", meta),
+            ("notifications/events/heartbeat", {**meta, "cursor": "0"}),
+            (
+                "notifications/tasks",
+                {
+                    "taskId": "job-1",
+                    "status": "working",
+                    "createdAt": timestamp,
+                    "lastUpdatedAt": timestamp,
+                    "ttlMs": 10000,
+                },
+            ),
+            (
+                "notifications/events/event",
+                {
+                    **meta,
+                    "eventId": "1",
+                    "name": "job.status_changed",
+                    "timestamp": timestamp,
+                    "data": {},
+                },
+            ),
+            ("notifications/tools/list_changed", {}),
+            (
+                "notifications/events/terminated",
+                {**meta, "error": {"code": -1, "message": "closed"}},
+            ),
+        ]
+        frames = [
+            {"jsonrpc": "2.0", "method": method, "params": params}
+            for method, params in notifications
+        ]
+        frames.append({"jsonrpc": "2.0", "id": request_id, "result": {"resultType": "complete"}})
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text="".join(f"event: message\ndata: {json.dumps(frame)}\n\n" for frame in frames),
+        )
+
+    callbacks = MCPClientCallbackRuntime(
+        server_name="test-server",
+        server_config=None,
+        tool_list_changed_callback=on_tool_list_changed,
+        transport_notification_handler=notified.append,
+    )
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as http_client:
+        transport = streamable_http_client("https://example.test/mcp", http_client=http_client)
+        async with MCPClientConnection(
+            transport, callbacks, protocol_mode=protocol_mode
+        ) as connection:
+            with anyio.fail_after(3):
+                stream = await connection.open_event_stream("job.status_changed")
+                event_types = [type(frame) async for frame in stream]
+                await tool_list_changed.wait()
+
+    assert event_types == [
+        EventStreamActive,
+        EventStreamHeartbeat,
+        EventOccurrence,
+        EventStreamTerminated,
+    ]
+    assert notified == [
+        "notifications/events/active",
+        "notifications/tasks",
+        "notifications/events/event",
+        "notifications/events/terminated",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cache", [True, False])
+async def test_notification_filter_preserves_client_cache_configuration(cache: bool) -> None:
+    simulator = StatefulStreamableHTTPSimulator()
+    list_requests = 0
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method != "POST":
+            return await simulator(request)
+        payload = json.loads(request.content)
+        if payload["method"] != "tools/list":
+            return await simulator(request)
+
+        nonlocal list_requests
+        list_requests += 1
+        return httpx2.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": {
+                    "resultType": "complete",
+                    "ttlMs": 60_000,
+                    "cacheScope": "private",
+                    "tools": [],
+                },
+            },
+        )
+
+    callbacks = MCPClientCallbackRuntime(server_name="test-server", server_config=None)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as http_client:
+        transport = streamable_http_client("https://example.test/mcp", http_client=http_client)
+        async with MCPClientConnection(
+            transport, callbacks, cache=cache, protocol_mode="modern"
+        ) as connection:
+            await connection.list_tools()
+            await connection.list_tools()
+
+    assert list_requests == (1 if cache else 2)
+
+
+@pytest.mark.asyncio
+async def test_legacy_request_does_not_replay_based_on_error_text() -> None:
+    simulator = StatefulStreamableHTTPSimulator(terminal_message="Session terminated")
     http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(simulator))
     transport = streamable_http_client("https://example.test/mcp", http_client=http_client)
     callbacks = MCPClientCallbackRuntime(server_name="test-server", server_config=None)
@@ -616,7 +1021,21 @@ async def test_legacy_request_requires_exact_session_terminated_message() -> Non
 
     await http_client.aclose()
     assert exc_info.value.code == INVALID_REQUEST
-    assert exc_info.value.message == "Invalid request"
+    assert exc_info.value.message == "Session terminated"
+
+
+@pytest.mark.asyncio
+async def test_legacy_session_loss_preserves_custom_404_error() -> None:
+    simulator = StatefulStreamableHTTPSimulator(terminal_message="Lease expired", status=404)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(simulator)) as http_client:
+        transport = streamable_http_client("https://example.test/mcp", http_client=http_client)
+        callbacks = MCPClientCallbackRuntime(server_name="test-server", server_config=None)
+        async with MCPClientConnection(transport, callbacks, protocol_mode="legacy") as connection:
+            with pytest.raises(ServerSessionTerminatedError) as exc_info:
+                await connection.list_tools()
+    cause = exc_info.value.__cause__
+    assert isinstance(cause, SessionNotFoundError)
+    assert cause.message == "Lease expired"
 
 
 @pytest.mark.asyncio
@@ -770,3 +1189,253 @@ async def test_sanitized_interactive_result_keeps_pending_url_elicitation(
     assert [(item.message, item.url, item.elicitation_id) for item in payload.elicitations] == [
         ("Authenticate to continue", "https://example.test/auth", "auth-1")
     ]
+
+
+@asynccontextmanager
+async def _exiting_legacy_server_transport(server_exited: Event):
+    """Stream transport to a scripted legacy server whose output ends once ``server_exited`` is set."""
+    to_client, client_read = anyio.create_memory_object_stream[SessionMessage | Exception](8)
+    client_write, from_client = anyio.create_memory_object_stream[SessionMessage](8)
+
+    async def serve() -> None:
+        async for session_message in from_client:
+            request = session_message.message
+            if isinstance(request, JSONRPCRequest) and request.method == "initialize":
+                result = {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "serverInfo": {"name": "scripted", "version": "1"},
+                }
+                response = JSONRPCResponse(jsonrpc="2.0", id=request.id, result=result)
+                await to_client.send(SessionMessage(response))
+
+    async def end_output_on_exit() -> None:
+        await server_exited.wait()
+        await to_client.aclose()
+
+    async with create_task_group() as task_group:
+        task_group.start_soon(serve)
+        task_group.start_soon(end_output_on_exit)
+        yield client_read, client_write
+        task_group.cancel_scope.cancel()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_transport_closed_returns_when_server_output_ends() -> None:
+    server_exited = Event()
+    callbacks = MCPClientCallbackRuntime(server_name="test-server", server_config=None)
+
+    async with MCPClientConnection(
+        _exiting_legacy_server_transport(server_exited),
+        callbacks,
+        protocol_mode="legacy",
+        cache=False,
+    ) as connection:
+        with anyio.move_on_after(0.1) as still_open:
+            await connection.wait_for_transport_closed()
+        assert still_open.cancelled_caught
+
+        server_exited.set()
+        with anyio.fail_after(5):
+            await connection.wait_for_transport_closed()
+
+        with pytest.raises(MCPError, match="Connection closed"):
+            await connection.list_tools()
+
+
+class EventHeadersSimulator(StatefulStreamableHTTPSimulator):
+    def __init__(self) -> None:
+        super().__init__()
+        self.annotation = "Region"
+        self.seen: dict[str, httpx2.Headers] = {}
+
+    async def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        if request.method != "POST":
+            return await super().__call__(request)
+        payload = json.loads(request.content)
+        method = payload["method"]
+        if method in {"initialize", "notifications/initialized", "server/discover"}:
+            return await super().__call__(request)
+        self.seen[method] = request.headers
+        if method == "events/list":
+            result: dict[str, object] = {
+                "resultType": "complete",
+                "events": [
+                    {
+                        "name": "incident.created",
+                        "delivery": ["poll", "push"],
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "region": {"type": "string", "x-mcp-header": self.annotation},
+                                "severity": {"type": "string"},
+                            },
+                        },
+                    }
+                ],
+            }
+        elif method == "events/poll":
+            result = {
+                "resultType": "complete",
+                "events": [],
+                "cursor": "c1",
+                "hasMore": False,
+                "nextPollMs": 30_000,
+            }
+        else:
+            assert method == "events/stream"
+            request_id = payload["id"]
+            meta = {"_meta": {SUBSCRIPTION_ID_META_KEY: request_id}}
+            frames = [
+                {"jsonrpc": "2.0", "method": "notifications/events/active", "params": meta},
+                {"jsonrpc": "2.0", "id": request_id, "result": {"resultType": "complete"}},
+            ]
+            return httpx2.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                text="".join(f"event: message\ndata: {json.dumps(f)}\n\n" for f in frames),
+            )
+        return httpx2.Response(
+            200,
+            headers={"content-type": "application/json"},
+            json={"jsonrpc": "2.0", "id": payload["id"], "result": result},
+        )
+
+    @asynccontextmanager
+    async def connect(self, *, timeout: float | None = None) -> AsyncGenerator[MCPClientConnection]:
+        callbacks = MCPClientCallbackRuntime(server_name="test-server", server_config=None)
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(self)) as http_client:
+            transport = streamable_http_client("https://example.test/mcp", http_client=http_client)
+            async with MCPClientConnection(
+                transport, callbacks, protocol_mode="modern", read_timeout_seconds=timeout
+            ) as client:
+                yield client
+
+
+@pytest.mark.asyncio
+async def test_events_requests_mirror_x_mcp_header_arguments_as_mcp_param_headers() -> None:
+    """SEP-3415: events/poll and events/stream carry Mcp-Param-{Name} for annotated arguments."""
+    simulator = EventHeadersSimulator()
+    arguments = {"region": "us-west1", "severity": "high"}
+    async with simulator.connect() as connection:
+        await connection.list_events()
+        await connection.poll_events("incident.created", arguments)
+        with anyio.fail_after(3):
+            stream = await connection.open_event_stream("incident.created", arguments)
+            [frame async for frame in stream]
+
+    for method in ("events/poll", "events/stream"):
+        headers = simulator.seen[method]
+        assert headers.get("mcp-name") == "incident.created", method
+        assert headers.get("mcp-param-region") == "us-west1", method
+        assert headers.get("mcp-param-severity") is None, method
+
+
+class _EventHeadersAggregator(MCPAggregator):
+    def __init__(self, simulator: EventHeadersSimulator) -> None:
+        super().__init__(
+            server_names=["east", "west"], connection_persistence=False, context=Context()
+        )
+        self.initialized = True
+        self.simulator = simulator
+
+    async def get_capabilities(self, server_name: str) -> ServerCapabilities:
+        return ServerCapabilities(extensions={EVENTS_EXTENSION: {}})
+
+    async def _execute_temporary_server_operation(self, server_name: str, try_execute: Any) -> Any:
+        async with self.simulator.connect() as client:
+            return await try_execute(client)
+
+
+@pytest.mark.asyncio
+async def test_event_headers_survive_temporary_connections_and_follow_server_cache() -> None:
+    simulator = EventHeadersSimulator()
+    aggregator = _EventHeadersAggregator(simulator)
+    arguments = {"region": "us-west1"}
+    await aggregator.events.list_descriptors("west")
+    simulator.annotation = "Location"
+    await aggregator.events.list_descriptors("east")
+    await aggregator.poll_events("west", "incident.created", arguments)
+    headers = simulator.seen["events/poll"]
+    assert headers.get("mcp-param-region") == "us-west1"
+    assert "mcp-param-location" not in headers
+
+    aggregator.events.clear_descriptor_cache("west")
+    await aggregator.poll_events("west", "incident.created", arguments)
+    assert "mcp-param-region" not in simulator.seen["events/poll"]
+    await aggregator.poll_events("east", "incident.created", arguments)
+    assert simulator.seen["events/poll"].get("mcp-param-location") == "us-west1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cursor", [None, "page-2"])
+async def test_invalid_event_annotation_on_relist_removes_old_routing_header(
+    cursor: str | None,
+) -> None:
+    simulator = EventHeadersSimulator()
+    arguments = {"region": "us-west1"}
+    async with simulator.connect() as connection:
+        await connection.list_events()
+        await connection.poll_events("incident.created", arguments)
+        assert simulator.seen["events/poll"].get("mcp-param-region") == "us-west1"
+
+        simulator.annotation = "invalid token"
+        assert (await connection.list_events(cursor=cursor)).events == []
+        await connection.poll_events("incident.created", arguments)
+        assert "mcp-param-region" not in simulator.seen["events/poll"]
+
+
+@pytest.mark.asyncio
+async def test_initial_poll_retries_header_mismatch_with_refreshed_schema() -> None:
+    attempts: list[tuple[str, int]] = []
+
+    class StrictServer(EventHeadersSimulator):
+        async def __call__(self, request: httpx2.Request) -> httpx2.Response:
+            if request.headers.get("mcp-method") == "events/poll":
+                params = json.loads(request.content)["params"]
+                attempts.append((params["cursor"], params["maxAgeMs"]))
+                schema = {
+                    "properties": {"region": {"type": "string", "x-mcp-header": self.annotation}}
+                }
+                rejection = validate_mcp_param_headers(schema, params["arguments"], request.headers)
+                if rejection:
+                    return httpx2.Response(
+                        400,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": rejection.code, "message": rejection.message},
+                        },
+                    )
+            return await super().__call__(request)
+
+    simulator = StrictServer()
+    manager = _EventHeadersAggregator(simulator).events
+    await manager.list_descriptors("west")
+    simulator.annotation = "Location"
+    try:
+        with anyio.fail_after(3):
+            await manager.subscribe(
+                "west", "incident.created", {"region": "us-west1"}, cursor="c0", max_age_ms=500
+            )
+        assert attempts == [("c0", 500), ("c0", 500)]
+        assert "mcp-param-region" not in simulator.seen["events/poll"]
+        assert simulator.seen["events/poll"]["mcp-param-location"] == "us-west1"
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_annotated_poll_keeps_sdk_read_timeout() -> None:
+    class StalledServer(EventHeadersSimulator):
+        async def __call__(self, request: httpx2.Request) -> httpx2.Response:
+            if request.headers.get("mcp-method") == "events/poll":
+                await sleep_forever()
+            if request.headers.get("mcp-method") == "notifications/cancelled":
+                return httpx2.Response(202)
+            return await super().__call__(request)
+
+    async with StalledServer().connect(timeout=0.25) as connection:
+        await connection.list_events()
+        with anyio.fail_after(3), pytest.raises(RequestTimeoutError):
+            await connection.poll_events("incident.created", {"region": "us-west1"})

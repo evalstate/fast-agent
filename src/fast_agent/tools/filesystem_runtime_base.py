@@ -17,6 +17,7 @@ from fast_agent.tools.attach_media import (
     supported_attach_media_mime_types,
 )
 from fast_agent.tools.edit_file_tool import EDIT_FILE_TOOL_NAME, build_edit_file_tool
+from fast_agent.tools.file_read_access import SandboxFileReads
 from fast_agent.tools.filesystem_tool_definitions import (
     ATTACH_MEDIA_TOOL_NAME,
     READ_TEXT_FILE_TOOL_NAME,
@@ -37,7 +38,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from fast_agent.llm.model_info import ModelInfo
-    from fast_agent.mcp.tool_execution_handler import ToolExecutionHandler
+    from fast_agent.tools.runtime_host import RuntimeHost
     from fast_agent.types import RequestParams
 
 
@@ -62,8 +63,7 @@ class FilesystemRuntimeBase(ABC):
         enable_attach_media: str | None = "auto",
         attach_media_max_bytes: int = DEFAULT_ATTACH_MEDIA_MAX_BYTES,
         model_info: ModelInfo | None = None,
-        tool_handler_resolver: Callable[[RequestParams | None], ToolExecutionHandler | None]
-        | None = None,
+        host: RuntimeHost | None = None,
     ) -> None:
         self._tracking_source = tracking_source
         self._enable_read = enable_read
@@ -73,12 +73,11 @@ class FilesystemRuntimeBase(ABC):
         self._enable_attach_media = enable_attach_media or "auto"
         self._attach_media_max_bytes = normalize_attach_media_max_bytes(attach_media_max_bytes)
         self._model_info = model_info
-        self._tool_handler_resolver = tool_handler_resolver
+        self._host = host
         self._read_tool = set_tool_source(build_read_text_file_tool(), SHELL_TOOL_SOURCE)
         self._write_tool = set_tool_source(build_write_text_file_tool(), SHELL_TOOL_SOURCE)
         self._apply_patch_tool = set_tool_source(build_apply_patch_tool(), SHELL_TOOL_SOURCE)
         self._edit_file_tool = set_tool_source(build_edit_file_tool(), SHELL_TOOL_SOURCE)
-        self._attach_media_tool = self._build_attach_media_tool()
         self._pending_media_attachments: list[ContentBlock] = []
         self._tool_specs: tuple[FilesystemToolSpec, ...] = (
             FilesystemToolSpec(
@@ -108,7 +107,7 @@ class FilesystemRuntimeBase(ABC):
             FilesystemToolSpec(
                 name=ATTACH_MEDIA_TOOL_NAME,
                 enabled=self._attach_media_enabled,
-                tool=lambda: self._attach_media_tool,
+                tool=self._build_attach_media_tool,
                 handler=self.attach_media,
             ),
         )
@@ -136,23 +135,32 @@ class FilesystemRuntimeBase(ABC):
 
     def set_model_info(self, model_info: ModelInfo | None) -> None:
         self._model_info = model_info
-        self._attach_media_tool = self._build_attach_media_tool()
 
-    def set_tool_handler_resolver(
-        self,
-        resolver: Callable[[RequestParams | None], ToolExecutionHandler | None] | None,
-    ) -> None:
-        self._tool_handler_resolver = resolver
+    def bind(self, host: RuntimeHost) -> None:
+        """Bind to the agent that owns this runtime."""
+        self._host = host
 
     def _build_attach_media_tool(self) -> Tool:
-        return set_tool_source(
-            build_attach_media_tool(
-                supported_attach_media_mime_types(self._model_info),
-                is_google=self._model_uses_google_media_payloads(),
-                max_bytes=self._attach_media_max_bytes,
-            ),
-            SHELL_TOOL_SOURCE,
+        access = self._host.file_read_access if self._host is not None else None
+        mime_types = supported_attach_media_mime_types(self._model_info)
+        is_google = self._model_uses_google_media_payloads()
+        tool = build_attach_media_tool(
+            mime_types,
+            is_google=is_google,
+            max_bytes=self._attach_media_max_bytes,
+            text_reader=access.reader if access is not None else READ_TEXT_FILE_TOOL_NAME,
         )
+        if isinstance(access, SandboxFileReads):
+            from fast_agent.ptc.builtin_docs import MEDIA_FORMATS_META
+
+            formats = ", ".join(sorted(set(mime_types))) or "no embedded MIME types advertised"
+            youtube = " Gemini YouTube links supported." if is_google else ""
+            tool.meta = {
+                MEDIA_FORMATS_META: (
+                    f"Formats: {formats}. Local limit: {self._attach_media_max_bytes} bytes.{youtube}"
+                )
+            }
+        return set_tool_source(tool, SHELL_TOOL_SOURCE)
 
     def _model_uses_google_media_payloads(self) -> bool:
         if self._model_info is None:
@@ -199,9 +207,7 @@ class FilesystemRuntimeBase(ABC):
         ],
     ) -> CallToolResult:
         tool_handler = (
-            self._tool_handler_resolver(request_params)
-            if self._tool_handler_resolver is not None
-            else None
+            self._host.tool_handler_for(request_params) if self._host is not None else None
         )
         tool_call_id: str | None = None
         if tool_handler is not None:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlencode
@@ -15,6 +15,7 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 import fast_agent.config as config_module
 from fast_agent.config import load_yaml_mapping
+from fast_agent.config.providers import PROMPT_IMAGE_LIMIT_PROVIDERS, MaxPromptImages
 from fast_agent.constants import (
     MAX_PROCESS_POLL_WAIT_SECONDS,
     MAX_TERMINAL_OUTPUT_BYTE_LIMIT,
@@ -22,8 +23,10 @@ from fast_agent.constants import (
 from fast_agent.core.exceptions import ModelConfigError
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.home import resolve_fast_agent_home
+from fast_agent.llm.compaction_support import CompactAt
 from fast_agent.llm.model_database import ModelDatabase, ModelParameters
 from fast_agent.llm.provider_types import Provider
+from fast_agent.llm.reasoning_effort import ReasoningEffortSpec  # noqa: TC001 - Pydantic field
 from fast_agent.paths import resolve_settings_start_path
 from fast_agent.utils.action_normalization import normalize_action_token, on_off_label
 from fast_agent.utils.text import starts_with_casefold, strip_casefold, strip_to_none
@@ -35,6 +38,20 @@ _SLASH_PROVIDER_PREFIXES: dict[str, Provider] = {
 }
 _SLASH_PROVIDER_PREFIXES["huggingface"] = Provider.HUGGINGFACE
 _MODEL_OVERLAY_SUFFIXES = {".yaml", ".yml"}
+_OPENAI_COMPATIBLE_REASONING_REPLAY_PROVIDERS = frozenset(
+    {
+        Provider.GENERIC,
+        Provider.OPENROUTER,
+        Provider.TENSORZERO,
+        Provider.HUGGINGFACE,
+        Provider.DEEPSEEK,
+        Provider.ZAI,
+        Provider.MOONSHOT,
+        Provider.TENCENT_EVAL,
+        Provider.ALIYUN,
+        Provider.GROQ,
+    }
+)
 
 
 def _normalize_reasoning_value(value: str | bool | int | None) -> str | None:
@@ -66,7 +83,63 @@ def _prefixed_model_spec(provider: Provider, model_name: str) -> str:
 
 
 def _existing_model_params(provider: Provider, model_name: str) -> ModelParameters | None:
-    return ModelDatabase.get_model_params(model_name, provider=provider)
+    from fast_agent.llm.resolved_model import resolve_base_model_params
+
+    return resolve_base_model_params(provider=provider, model_name=model_name)
+
+
+def resolve_profile_model_params(profile: str, *, provider: Provider) -> ModelParameters | None:
+    """Resolve a model `profile` directly from static ModelDatabase entries.
+
+    Never delegates to ModelFactory or overlay registry loading, preventing recursion
+    while validating on-disk overlay manifests.
+    """
+    raw = strip_to_none(profile)
+    if raw is None:
+        return None
+    spec_without_query = raw.partition("?")[0].strip()
+    if not spec_without_query:
+        return None
+
+    direct_candidates = [spec_without_query]
+    if ":" in spec_without_query:
+        base_direct = _strip_hf_provider_suffix(spec_without_query)
+        if base_direct != spec_without_query:
+            direct_candidates.append(base_direct)
+
+    for candidate in direct_candidates:
+        params = ModelDatabase.get_static_model_params(candidate, provider=provider)
+        if params is not None:
+            return params
+        params = ModelDatabase.get_static_model_params(candidate)
+        if params is not None:
+            return params
+
+    prefix_provider, bare_model = _split_provider_prefix(spec_without_query)
+    if prefix_provider is None:
+        return None
+
+    stripped_candidates = [bare_model]
+    if ":" in bare_model:
+        base_without_route = _strip_hf_provider_suffix(bare_model)
+        if base_without_route != bare_model:
+            stripped_candidates.append(base_without_route)
+
+    for candidate in stripped_candidates:
+        params = ModelDatabase.get_static_model_params(candidate, provider=prefix_provider)
+        if params is not None:
+            return params
+        if prefix_provider != provider:
+            params = ModelDatabase.get_static_model_params(candidate, provider=provider)
+            if params is not None:
+                return params
+        params = ModelDatabase.get_static_model_params(candidate)
+        if params is not None:
+            return params
+    return None
+
+
+_profile_model_params = resolve_profile_model_params
 
 
 class ModelOverlayConnection(BaseModel):
@@ -75,6 +148,9 @@ class ModelOverlayConnection(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     base_url: str | None = None
+    # Omitted inherits the endpoint policy; an explicit null disables it.
+    max_prompt_images: MaxPromptImages = None
+    isolate_origin_headers: bool | None = None
     auth: Literal["none", "env", "secret_ref"] | None = None
     api_key_env: str | None = None
     secret_ref: str | None = None
@@ -128,6 +204,8 @@ class ModelOverlayDefaults(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     reasoning: str | bool | int | None = None
+    context_window: int | None = Field(default=None, ge=1000)
+    compact_at: str | None = None
     temperature: float | None = None
     top_p: float | None = None
     top_k: int | None = None
@@ -135,7 +213,7 @@ class ModelOverlayDefaults(BaseModel):
     presence_penalty: float | None = None
     repetition_penalty: float | None = None
     transport: Literal["sse", "websocket", "auto"] | None = None
-    service_tier: Literal["fast", "flex"] | None = None
+    service_tier: Literal["fast", "flex", "ultrafast"] | None = None
     streaming_timeout: float | None = None
     web_search: bool | None = None
     web_fetch: bool | None = None
@@ -157,6 +235,14 @@ class ModelOverlayDefaults(BaseModel):
     @classmethod
     def _reject_bool_numeric_values(cls, value: object) -> object:
         return _reject_bool_numeric_overlay_value(value)
+
+    @field_validator("compact_at", mode="before")
+    @classmethod
+    def _validate_compact_at(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        point = CompactAt.parse(str(value))
+        return str(point.tokens if point.tokens is not None else point.fraction)
 
     @field_validator("streaming_timeout", mode="before")
     @classmethod
@@ -185,6 +271,8 @@ class ModelOverlayDefaults(BaseModel):
             pairs.append(("reasoning", reasoning))
 
         scalar_values: tuple[tuple[str, object | None], ...] = (
+            ("context_window", self.context_window),
+            ("compact_at", self.compact_at),
             ("temperature", self.temperature),
             ("top_p", self.top_p),
             ("top_k", self.top_k),
@@ -220,6 +308,21 @@ class ModelOverlayMetadata(BaseModel):
     max_output_tokens: int | None = None
     tokenizes: list[str] | None = None
     json_mode: Literal["schema", "object"] | None = None
+    reasoning: (
+        Literal[
+            "openai",
+            "reasoning_content",
+            "tags",
+            "gpt_oss",
+            "stream",
+            "anthropic_thinking",
+            "google_thinking",
+            "off",
+        ]
+        | None
+    ) = None
+    # None inherits the profile; false is an explicit lack of user-selectable reasoning.
+    reasoning_effort_spec: ReasoningEffortSpec | Literal[False] | None = None
     structured_tool_policy: Literal["always", "defer", "no_tools"] | None = None
     managed_process_poll_folding: bool | None = None
     process_poll_default_wait_seconds: int | None = Field(
@@ -232,6 +335,7 @@ class ModelOverlayMetadata(BaseModel):
         ge=1,
         le=MAX_TERMINAL_OUTPUT_BYTE_LIMIT,
     )
+    compaction_trigger_tokens: int | None = Field(default=None, ge=1_000)
     shell_tool_name: str | None = Field(default=None, pattern=r"^[A-Za-z][A-Za-z0-9_-]*$")
     shell_tool_requires_description: bool | None = None
     shell_edit_tool: Literal["write_text_file", "edit_file", "apply_patch", "off"] | None = None
@@ -246,6 +350,7 @@ class ModelOverlayMetadata(BaseModel):
         "max_output_tokens",
         "process_poll_default_wait_seconds",
         "shell_output_byte_limit",
+        "compaction_trigger_tokens",
         "default_temperature",
         mode="before",
     )
@@ -258,6 +363,16 @@ class ModelOverlayMetadata(BaseModel):
     def _normalize_json_mode(cls, value: object) -> object:
         if isinstance(value, str) and strip_casefold(value) == "none":
             return None
+        return value
+
+    @field_validator("reasoning", mode="before")
+    @classmethod
+    def _normalize_reasoning_mode(cls, value: object) -> object:
+        if isinstance(value, str):
+            normalized = strip_casefold(value)
+            if normalized == "none":
+                return None
+            return normalized
         return value
 
 
@@ -289,6 +404,7 @@ class ModelOverlayManifest(BaseModel):
     name: str
     provider: Provider
     model: str
+    profile: str | None = None
     connection: ModelOverlayConnection = Field(default_factory=ModelOverlayConnection)
     defaults: ModelOverlayDefaults = Field(
         default_factory=ModelOverlayDefaults,
@@ -300,10 +416,32 @@ class ModelOverlayManifest(BaseModel):
     )
     picker: ModelOverlayPicker = Field(default_factory=ModelOverlayPicker)
 
+    @field_validator("profile", mode="before")
+    @classmethod
+    def _normalize_profile(cls, value: object) -> object:
+        if isinstance(value, str):
+            return strip_to_none(value)
+        return value
+
     @model_validator(mode="after")
     def _validate_provider_connection_options(self) -> "ModelOverlayManifest":
+        if (
+            "max_prompt_images" in self.connection.model_fields_set
+            and self.provider not in PROMPT_IMAGE_LIMIT_PROVIDERS
+        ):
+            raise ValueError(
+                "connection.max_prompt_images is supported only for 'hf', 'generic' and "
+                "'openresponses'"
+            )
         if self.connection.reasoning_field is not None and self.provider is not Provider.GENERIC:
             raise ValueError("connection.reasoning_field is supported only for provider 'generic'")
+        if (
+            self.profile is not None
+            and _profile_model_params(self.profile, provider=self.provider) is None
+        ):
+            raise ValueError(
+                f"Unknown model overlay profile {self.profile!r}: not found in ModelDatabase"
+            )
         return self
 
 
@@ -314,6 +452,12 @@ class LoadedModelOverlay:
     manifest: ModelOverlayManifest
     manifest_path: Path
     secret_entry: ModelOverlaySecretEntry | None = None
+    override_model_parameters: ModelParameters | None = None
+    override_api_key: str | None = field(default=None, repr=False)
+    preserve_wire_model_name: bool = False
+    isolate_origin_headers: bool = False
+    default_plain_reasoning: bool = False
+    display_name_override: str | None = None
 
     @property
     def name(self) -> str:
@@ -355,6 +499,14 @@ class LoadedModelOverlay:
             return model_spec
         return f"{model_spec}?{urlencode(query)}"
 
+    def compiled_placeholder_spec(self, placeholder: str = "__opaque_wire_model__") -> str:
+        """Compile provider + default query params without exposing the raw wire ID to spec parsing."""
+        model_spec = f"{self.provider.value}.{placeholder}"
+        query = self.manifest.defaults.to_query_pairs()
+        if not query:
+            return model_spec
+        return f"{model_spec}?{urlencode(query)}"
+
     def resolved_default_headers(self) -> dict[str, str] | None:
         headers = dict(self.manifest.connection.default_headers)
         if self.secret_entry and self.secret_entry.default_headers:
@@ -362,6 +514,8 @@ class LoadedModelOverlay:
         return headers or None
 
     def resolved_api_key(self) -> str | None:
+        if self.override_api_key is not None:
+            return self.override_api_key
         auth_mode = self.manifest.connection.auth_mode()
         if auth_mode == "none":
             return ""
@@ -408,32 +562,59 @@ class LoadedModelOverlay:
             kwargs["reasoning_field"] = self.manifest.connection.reasoning_field
         return kwargs
 
-    def build_model_parameters(self) -> ModelParameters | None:
-        existing = _existing_model_params(self.provider, self.model_name)
+    def build_model_parameters(
+        self,
+        *,
+        profile_override: str | None = None,
+    ) -> ModelParameters | None:
+        if self.override_model_parameters is not None and profile_override is None:
+            return self.override_model_parameters
+
+        effective_profile = profile_override or self.manifest.profile
+        existing = (
+            resolve_profile_model_params(effective_profile, provider=self.provider)
+            if effective_profile is not None
+            else None
+        )
+        if existing is None:
+            existing = _existing_model_params(self.provider, self.model_name)
+        if existing is None and self.provider == Provider.OPENRESPONSES:
+            from fast_agent.llm.llamacpp_discovery import match_llamacpp_model_database_entry
+
+            matched = match_llamacpp_model_database_entry(
+                self.model_name,
+                model_alias=self.manifest.picker.label,
+            )
+            if matched is not None:
+                existing = matched[1]
         context_window, max_output_tokens = self._resolved_model_limits(existing)
 
         if context_window is None or max_output_tokens is None:
             return None
 
         if existing is not None:
-            return existing.model_copy(
-                update=self._existing_model_update_payload(
-                    context_window=context_window,
-                    max_output_tokens=max_output_tokens,
-                )
+            update = self._existing_model_update_payload(
+                context_window=context_window,
+                max_output_tokens=max_output_tokens,
             )
+            if self.default_plain_reasoning:
+                update["openresponses_plain_reasoning"] = existing.model_url_plain_reasoning()
+            return existing.model_copy(update=update)
 
         return ModelParameters(
             context_window=context_window,
             max_output_tokens=max_output_tokens,
             tokenizes=self.manifest.metadata.tokenizes or list(ModelDatabase.TEXT_ONLY),
             json_mode=self._new_model_json_mode(),
+            reasoning=self._new_model_reasoning_mode(),
+            reasoning_effort_spec=self._reasoning_effort_override(),
             structured_tool_policy=self.manifest.metadata.structured_tool_policy,
             managed_process_poll_folding=(self.manifest.metadata.managed_process_poll_folding),
             process_poll_default_wait_seconds=(
                 self.manifest.metadata.process_poll_default_wait_seconds or 0
             ),
             shell_output_byte_limit=self.manifest.metadata.shell_output_byte_limit,
+            compaction_trigger_tokens=self.manifest.metadata.compaction_trigger_tokens,
             shell_tool_name=self.manifest.metadata.shell_tool_name,
             shell_tool_requires_description=(
                 self.manifest.metadata.shell_tool_requires_description or False
@@ -458,6 +639,8 @@ class LoadedModelOverlay:
             max_output_tokens = self.manifest.defaults.max_tokens
         if max_output_tokens is None and existing is not None:
             max_output_tokens = existing.max_output_tokens
+            if context_window is not None:
+                max_output_tokens = min(max_output_tokens, context_window)
 
         return context_window, max_output_tokens
 
@@ -482,6 +665,12 @@ class LoadedModelOverlay:
             update_payload["tokenizes"] = metadata.tokenizes
         if "json_mode" in metadata.model_fields_set:
             update_payload["json_mode"] = metadata.json_mode
+        if "reasoning" in metadata.model_fields_set:
+            update_payload["reasoning"] = (
+                None if metadata.reasoning == "off" else metadata.reasoning
+            )
+        if metadata.reasoning_effort_spec is not None:
+            update_payload["reasoning_effort_spec"] = self._reasoning_effort_override()
         if metadata.structured_tool_policy is not None:
             update_payload["structured_tool_policy"] = metadata.structured_tool_policy
         if metadata.managed_process_poll_folding is not None:
@@ -492,6 +681,8 @@ class LoadedModelOverlay:
             )
         if metadata.shell_output_byte_limit is not None:
             update_payload["shell_output_byte_limit"] = metadata.shell_output_byte_limit
+        if metadata.compaction_trigger_tokens is not None:
+            update_payload["compaction_trigger_tokens"] = metadata.compaction_trigger_tokens
         if metadata.shell_tool_name is not None:
             update_payload["shell_tool_name"] = metadata.shell_tool_name
         if metadata.shell_tool_requires_description is not None:
@@ -507,6 +698,25 @@ class LoadedModelOverlay:
         if metadata.fast is not None:
             update_payload["fast"] = metadata.fast
         return update_payload
+
+    def _reasoning_effort_override(self) -> ReasoningEffortSpec | None:
+        override = self.manifest.metadata.reasoning_effort_spec
+        return None if override is False else override
+
+    def _new_model_reasoning_mode(self) -> str | None:
+        metadata = self.manifest.metadata
+        if "reasoning" in metadata.model_fields_set:
+            return None if metadata.reasoning == "off" else metadata.reasoning
+        if self.provider in _OPENAI_COMPATIBLE_REASONING_REPLAY_PROVIDERS:
+            return "reasoning_content"
+        if self.provider == Provider.OPENAI:
+            from fast_agent.llm.provider.openai.runtime_context_window import (
+                is_custom_openai_base_url,
+            )
+
+            if is_custom_openai_base_url(self.manifest.connection.base_url):
+                return "reasoning_content"
+        return None
 
     def _new_model_json_mode(self) -> str | None:
         if "json_mode" in self.manifest.metadata.model_fields_set:
@@ -613,6 +823,7 @@ def _load_overlay_file(
         manifest=manifest,
         manifest_path=path,
         secret_entry=secret_entry,
+        isolate_origin_headers=bool(manifest.connection.isolate_origin_headers),
     )
 
 
@@ -654,10 +865,20 @@ def load_model_overlay_secret_entries(
     return _load_secret_entries(paths.secrets_path)
 
 
+def model_overlay_manifest_payload(manifest: ModelOverlayManifest) -> dict[str, object]:
+    """Build the shared JSON and YAML representation of an overlay manifest."""
+
+    payload = manifest.model_dump(mode="json", exclude_none=True)
+    # An explicit null disables image limits; absence inherits the provider policy.
+    if "max_prompt_images" in manifest.connection.model_fields_set:
+        payload["connection"]["max_prompt_images"] = manifest.connection.max_prompt_images
+    return payload
+
+
 def serialize_model_overlay_manifest(manifest: ModelOverlayManifest) -> str:
     """Serialize a model overlay manifest to YAML."""
 
-    payload = manifest.model_dump(mode="json", exclude_none=True)
+    payload = model_overlay_manifest_payload(manifest)
     return f"{yaml.safe_dump(payload, sort_keys=False).rstrip()}\n"
 
 
@@ -776,6 +997,7 @@ def build_model_overlay_manifest_from_database(
         managed_process_poll_folding=existing.managed_process_poll_folding,
         process_poll_default_wait_seconds=existing.process_poll_default_wait_seconds,
         shell_output_byte_limit=existing.shell_output_byte_limit,
+        compaction_trigger_tokens=existing.compaction_trigger_tokens,
         fast=existing.fast,
         default_temperature=existing.default_temperature,
     )
@@ -868,12 +1090,30 @@ def _settings_home_override(
     return base_path, home
 
 
+_EPHEMERAL_MODEL_OVERLAYS: dict[str, LoadedModelOverlay] = {}
+
+
+def register_ephemeral_model_overlay(overlay: LoadedModelOverlay) -> None:
+    """Register an in-memory runtime overlay (e.g. for `fast-agent --local`)."""
+    _EPHEMERAL_MODEL_OVERLAYS[overlay.name] = overlay
+
+
+def is_ephemeral_model_overlay(name: str) -> bool:
+    """Whether this alias resolves only within the current process."""
+    return name in _EPHEMERAL_MODEL_OVERLAYS
+
+
+def clear_ephemeral_model_overlays() -> None:
+    """Clear all in-memory runtime overlays."""
+    _EPHEMERAL_MODEL_OVERLAYS.clear()
+
+
 def load_model_overlay_registry(
     *,
     start_path: Path | None = None,
     home: str | Path | None = None,
 ) -> ModelOverlayRegistry:
-    """Load static model overlays from the active home."""
+    """Load static model overlays from the active home plus any ephemeral overlays."""
 
     paths = resolve_model_overlay_paths(start_path=start_path, home=home)
     secret_entries = _load_secret_entries(paths.secrets_path)
@@ -894,6 +1134,9 @@ def load_model_overlay_registry(
                     path=str(path),
                 )
             loaded[overlay.name] = overlay
+
+    for name, overlay in _EPHEMERAL_MODEL_OVERLAYS.items():
+        loaded[name] = overlay
 
     return ModelOverlayRegistry(
         overlays=tuple(loaded.values()),

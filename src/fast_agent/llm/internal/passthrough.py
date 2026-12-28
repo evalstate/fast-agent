@@ -1,8 +1,7 @@
 import json  # Import at the module level
 from typing import Any
 
-from mcp import CallToolRequest, Tool
-from mcp_types import CallToolRequestParams, PromptMessage
+from mcp_types import CallToolRequest, CallToolRequestParams, PromptMessage, Tool
 
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.llm.fastagent_llm import (

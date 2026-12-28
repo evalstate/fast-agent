@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 
 import pytest
 from mcp_types import TextContent
@@ -8,7 +9,9 @@ from mcp_types import TextContent
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.llm_agent import LlmAgent
 from fast_agent.constants import FAST_AGENT_USAGE
+from fast_agent.llm.model_factory import ModelFactory
 from fast_agent.llm.provider.openai.codex_responses import CodexResponsesLLM
+from fast_agent.llm.provider.openai.llm_huggingface import HuggingFaceLLM
 from fast_agent.llm.provider.openai.openresponses import OpenResponsesLLM
 from fast_agent.llm.provider.openai.responses import ResponsesLLM
 from fast_agent.llm.provider_types import Provider
@@ -197,6 +200,40 @@ def test_load_history_rehydrates_responses_usage_when_model_matches(tmp_path) ->
     assert turn.prompt.total == 120
     assert turn.completion.total == 30
     assert llm.usage_accumulator.model == "gpt-5.3-codex"
+
+
+@pytest.mark.unit
+def test_restore_hf_usage_keeps_reported_cost(tmp_path) -> None:
+    model = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+    usage = {
+        "schema": "fast-agent.usage/v2",
+        "provider_attempts": [
+            {
+                "provider": "hf",
+                "upstream_provider": "together",
+                "usage_schema": "openai-chat",
+                "model": model,
+                "prompt": {"total": 288},
+                "completion": {"total": 3},
+                "cost_usd": 0.00009,
+            }
+        ],
+    }
+    assistant = Prompt.assistant("OK")
+    assistant.channels = {FAST_AGENT_USAGE: [TextContent(type="text", text=json.dumps(usage))]}
+    history_path = tmp_path / "history.json"
+    save_messages([Prompt.user("Say OK."), assistant], str(history_path))
+    agent = LlmAgent(AgentConfig("resume-hf"))
+    llm = ModelFactory.create_factory(f"hf.{model}:together")(agent=agent)
+    assert isinstance(llm, HuggingFaceLLM)
+    agent._llm = llm
+
+    assert rehydrate_usage_from_history(agent, history_path) is None
+    assert rehydrate_usage_from_history(agent, history_path) is None
+
+    [attempt] = llm.usage_accumulator.turns
+    assert attempt.cost_usd == 0.00009
+    assert attempt.total == 291
 
 
 @pytest.mark.unit
@@ -417,3 +454,114 @@ def test_load_history_clears_stale_usage_when_history_has_no_usage_payload(tmp_p
 
     assert notice is None
     assert len(llm.usage_accumulator.turns) == 0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("provider", "usage_schema", "model_spec", "model"),
+    [
+        ("anthropic", "anthropic", "anthropic.claude-opus-5", "claude-opus-5"),
+        ("google", "google-generate-content", "google.gemini-4-neon", "gemini-4-neon"),
+        ("openai", "openai-chat", "openai.gpt-6.1-sol", "gpt-6.1-sol"),
+        ("copilot", "openai-responses", "copilot.gpt-6.1-sol", "gpt-6.1-sol"),
+    ],
+)
+def test_rehydrate_usage_restores_every_provider_and_prices_missing_cost(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    provider: str,
+    usage_schema: str,
+    model_spec: str,
+    model: str,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))  # bundled pricing catalog only
+    for key in ("ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY"):
+        monkeypatch.setenv(key, "test-key")
+    prompt: dict[str, int] = {"total": 1000}
+    if provider == "anthropic":
+        prompt.update(uncached=1000, cache_read=0, cache_write=0)
+    usage = {
+        "schema": "fast-agent.usage/v2",
+        "provider_attempts": [
+            {
+                "provider": provider,
+                "usage_schema": usage_schema,
+                "model": model,
+                "prompt": prompt,
+                "completion": {"total": 100},
+            }
+        ],
+    }
+    assistant = Prompt.assistant("done")
+    assistant.channels = {FAST_AGENT_USAGE: [TextContent(type="text", text=json.dumps(usage))]}
+    agent = LlmAgent(AgentConfig(f"resume-{provider}"))
+    llm = ModelFactory.create_factory(model_spec)(agent=agent)
+    assert llm.provider == Provider(provider)
+    agent._llm = llm
+
+    assert rehydrate_usage_from_history(agent, [Prompt.user("hello"), assistant]) is None
+
+    assert llm.usage_accumulator is not None
+    [attempt] = llm.usage_accumulator.turns
+    assert attempt.provider == Provider(provider)
+    assert attempt.total == 1100
+    if provider == "copilot":
+        # A subscription's list-price equivalent is not stored as if it were billed.
+        assert attempt.cost_usd is None
+    else:
+        assert attempt.cost_usd is not None and attempt.cost_usd > 0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("legacy", [True, False])
+@pytest.mark.parametrize("clock", ["attempt", "message", "unknown"])
+def test_resume_uses_saved_time_not_load_time_for_cache_warmth(tmp_path, clock, legacy) -> None:
+    model = "gpt-6.2-sol"
+    agent = LlmAgent(AgentConfig("resumed"))
+    llm = CodexResponsesLLM(provider=Provider.CODEX_RESPONSES, model=model)
+    agent._llm = llm
+    retention = llm.cache_retention_seconds
+    assert retention is not None
+    completed = 1_750_000_000.0
+    message = Prompt.assistant("saved")
+    if clock != "unknown":
+        message.timestamp = datetime.fromtimestamp(completed + 5, UTC)
+
+    if legacy:
+        payload = _legacy_usage_payload(
+            model=model, input_tokens=100, output_tokens=10, provider="codexresponses"
+        )
+        attempt = payload["turn"]
+    else:
+        payload = _usage_payload(
+            model=model, input_tokens=100, output_tokens=10, provider="codexresponses"
+        )
+        attempts = payload["provider_attempts"]
+        assert isinstance(attempts, list)
+        attempt = attempts[0]
+    assert isinstance(attempt, dict)
+    if clock == "attempt":
+        attempt["timestamp"] = completed
+    else:
+        attempt.pop("timestamp", None)
+    if not legacy:
+        attempt["timing"] = {"duration_ms": 2000}
+    message.channels = {FAST_AGENT_USAGE: [TextContent(type="text", text=json.dumps(payload))]}
+    history_path = tmp_path / "history.json"
+    save_messages([Prompt.user("hello"), message], str(history_path))
+
+    for _ in range(2):
+        assert _load_history_for_rehydration_test(agent, history_path) is None
+        assert llm.usage_accumulator.summary.total == 110
+        expiry = agent.cache_warmer.status().lapses_at
+        if clock == "unknown":
+            assert expiry is None
+        else:
+            timestamp = completed if clock == "attempt" else completed + 5
+            assert expiry == timestamp + retention - (0 if legacy else 2)
+
+    # Fresh usage still starts a new window after an undated session.
+    live = _seed_turn(model)
+    llm.usage_accumulator.add_turn(live)
+    assert live.timestamp is not None
+    assert agent.cache_warmer.status().lapses_at == live.timestamp + retention

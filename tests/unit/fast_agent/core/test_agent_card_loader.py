@@ -220,6 +220,48 @@ def test_mcp_connect_mapping_roundtrip_preserves_canonical_form(tmp_path: Path) 
     assert roundtripped.mcp_connect == config.mcp_connect
 
 
+def test_mcp_connect_events_roundtrip_and_reach_server_settings(tmp_path: Path) -> None:
+    card_path = tmp_path / "events_agent.yaml"
+    card_path.write_text(
+        "\n".join(
+            [
+                "name: events_agent",
+                "mcp_connect:",
+                "  jobs:",
+                '    target: "https://demo.hf.space"',
+                "    events:",
+                "      - name: job.status_changed",
+                "        arguments:",
+                "          job_id: job-1",
+                "        wake: true",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = load_agent_cards(card_path)[0]
+    [entry] = loaded.agent_data["config"].mcp_connect
+    [event] = entry.materialize(source_path="mcp_connect.jobs").events or []
+    assert (event.name, event.arguments, event.wake) == (
+        "job.status_changed",
+        {"job_id": "job-1"},
+        True,
+    )
+
+    dumped = dump_agent_to_string("events_agent", loaded.agent_data, as_yaml=True)
+    assert yaml.safe_load(dumped)["mcp_connect"]["jobs"]["events"] == [
+        {"name": "job.status_changed", "arguments": {"job_id": "job-1"}, "wake": True}
+    ]
+
+    card_path.write_text(
+        "name: events_agent\nmcp_connect:\n  jobs:\n    target: https://demo.hf.space\n"
+        "    events: job.status_changed\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(AgentConfigError, match="mcp_connect"):
+        load_agent_cards(card_path)
+
+
 def test_mcp_connect_list_roundtrip_preserves_compatibility_form(tmp_path: Path) -> None:
     card_path = tmp_path / "mcp_agent.yaml"
     card_path.write_text(
@@ -318,6 +360,26 @@ def test_load_agent_card_parses_subagent_controls(
     assert config.subagents is (suffix == ".md")
     assert config.subagent_model == "passthrough"
     assert config.harness_tools is True
+
+
+@pytest.mark.parametrize("enabled", [None, True, False])
+def test_herdr_card_override_roundtrip(tmp_path: Path, enabled: bool | None) -> None:
+    path = tmp_path / "card.yaml"
+    payload = {"name": "card"} if enabled is None else {"name": "card", "herdr": enabled}
+    path.write_text(yaml.safe_dump(payload), encoding="utf-8")
+    loaded = load_agent_cards(path)[0]
+    assert loaded.agent_data["config"].herdr is enabled
+    dumped = yaml.safe_load(dump_agent_to_string("card", loaded.agent_data, as_yaml=True))
+    assert ("herdr" in dumped) is (enabled is not None)
+    assert dumped.get("herdr") is enabled
+
+
+@pytest.mark.parametrize("value", ["null", "1", "auto"])
+def test_herdr_card_requires_boolean(tmp_path: Path, value: str) -> None:
+    path = tmp_path / "card.yaml"
+    path.write_text(f"name: card\nherdr: {value}\n", encoding="utf-8")
+    with pytest.raises(AgentConfigError, match="herdr.*boolean"):
+        load_agent_cards(path)
 
 
 def test_load_agent_card_rejects_harness_tools_on_tool_only_agent(tmp_path: Path) -> None:
@@ -799,6 +861,20 @@ def test_load_agent_card_warns_when_required_property_description_missing(tmp_pa
 
     with pytest.warns(UserWarning, match="required property 'query'"):
         load_agent_cards(card_path)
+
+
+@pytest.mark.parametrize("timeout", [None, 45.0, 150.0])
+def test_dump_agent_card_preserves_explicit_timeout(tmp_path: Path, timeout: float | None) -> None:
+    card_path = tmp_path / "timeout.yaml"
+    card_path.write_text(
+        yaml.safe_dump({"name": "timeout", "request_params": {"streaming_timeout": timeout}})
+    )
+    loaded = load_agent_cards(card_path)[0]
+    card_path.write_text(dump_agent_to_string("timeout", loaded.agent_data, as_yaml=True))
+    restored = load_agent_cards(card_path)[0].agent_data["config"].default_request_params
+    assert restored is not None
+    assert restored.streaming_timeout == timeout
+    assert "streaming_timeout" in restored.model_fields_set
 
 
 def test_dump_agent_card_preserves_tool_input_schema(tmp_path: Path) -> None:

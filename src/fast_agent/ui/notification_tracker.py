@@ -3,12 +3,28 @@ Enhanced notification tracker for prompt_toolkit toolbar display.
 Tracks both active events (sampling/elicitation) and completed notifications.
 """
 
+import sys
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, TypeAlias
 
+from fast_agent.mcp.background_wake import (
+    clear_mcp_event_counts as _clear_mcp_event_counts,
+)
+from fast_agent.mcp.background_wake import (
+    get_mcp_event_count_total as _get_mcp_event_count_total,
+)
+from fast_agent.mcp.background_wake import (
+    increment_mcp_event_count as _increment_mcp_event_count,
+)
+from fast_agent.mcp.background_wake import (
+    record_mcp_event_count as _record_mcp_event_count,
+)
+from fast_agent.mcp.background_wake import (
+    set_mcp_event_invalidation_hook as _set_mcp_event_invalidation_hook,
+)
 from fast_agent.utils.count_display import format_count
 from fast_agent.utils.text import strip_casefold
 
@@ -21,9 +37,10 @@ class EventDisplay:
 
 
 # Display metadata for toolbar summaries (singular, plural, compact label)
-_EVENT_ORDER = ("tool_update", "sampling", "elicitation", "warning")
+_EVENT_ORDER = ("tool_update", "mcp_event", "sampling", "elicitation", "warning")
 _EVENT_DISPLAY = {
     "tool_update": EventDisplay("tool update", "tool updates", "tool"),
+    "mcp_event": EventDisplay("event", "events", "evt"),
     "sampling": EventDisplay("sample", "samples", "samp"),
     "elicitation": EventDisplay("elicitation", "elicitations", "elic"),
     "warning": EventDisplay("warning", "warnings", "warn"),
@@ -35,6 +52,8 @@ active_events: dict[ActiveEventKey, dict[str, str]] = {}
 
 # Completed notifications history
 notifications: list[dict[str, str]] = []
+
+# Bounded pending MCP event counts keyed by (owner, server_name)
 
 # Startup warnings are tracked separately so they can be emitted once
 # without polluting toolbar warning counters.
@@ -53,6 +72,26 @@ def add_tool_update(server_name: str) -> None:
         server_name: Name of the server that had tools updated
     """
     notifications.append(_notification("tool_update", server=server_name))
+
+
+def set_mcp_event_count(
+    count: int,
+    *,
+    owner: str | None = None,
+    server_name: str | None = None,
+) -> None:
+    """Set the bounded pending MCP event count for an owner (and optional server)."""
+    _record_mcp_event_count(count, owner=owner, server_name=server_name)
+
+
+def add_mcp_event(server_name: str, *, owner: str | None = None) -> None:
+    """Increment the pending MCP event count for a server waiting for the next model call."""
+    _increment_mcp_event_count(server_name, owner=owner)
+
+
+def clear_mcp_events(*, server_name: str | None = None, owner: str | None = None) -> int:
+    """Clear pending MCP event notifications, optionally scoped by server and/or owner."""
+    return _clear_mcp_event_counts(server_name=server_name, owner=owner)
 
 
 def add_warning(
@@ -109,12 +148,17 @@ def remove_startup_warnings_containing(fragment: str) -> int:
 
 def _invalidate_prompt() -> None:
     """Ask prompt_toolkit to redraw when an interactive app is active."""
+    if "prompt_toolkit.application.current" not in sys.modules:
+        return
     try:
         from prompt_toolkit.application.current import get_app
 
         get_app().invalidate()
     except Exception:
         pass
+
+
+_set_mcp_event_invalidation_hook(_invalidate_prompt)
 
 
 def _start_active_event(event_type: str, server_name: str) -> None:
@@ -185,6 +229,7 @@ def get_active_status() -> dict[str, str] | None:
 def clear() -> None:
     """Clear all notifications and active events."""
     notifications.clear()
+    _clear_mcp_event_counts()
     active_events.clear()
     startup_warnings.clear()
     _startup_warning_seen.clear()
@@ -192,12 +237,15 @@ def clear() -> None:
 
 def get_count() -> int:
     """Get the current completed notification count."""
-    return len(notifications)
+    return len(notifications) + _get_mcp_event_count_total()
 
 
 def get_counts_by_type() -> dict[str, int]:
     """Aggregate completed notifications by event type."""
     counts = Counter(notification["type"] for notification in notifications)
+    mcp_event_total = _get_mcp_event_count_total()
+    if mcp_event_total > 0:
+        counts["mcp_event"] += mcp_event_total
     return _ordered_event_counts(counts)
 
 

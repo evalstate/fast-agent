@@ -4,11 +4,12 @@ import json
 from typing import TYPE_CHECKING
 
 import pytest
+from mcp_types import BlobResourceContents, ReadResourceResult, TextResourceContents
 
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.mcp_agent import McpAgent
 from fast_agent.agents.tool_agent import ToolAgent
-from fast_agent.config import Settings, SkillsSettings
+from fast_agent.config import ProgrammaticToolCallingSettings, Settings, SkillsSettings
 from fast_agent.context import Context
 from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.core.harness_tools import (
@@ -18,8 +19,10 @@ from fast_agent.core.harness_tools import (
     harness_tools_enabled,
     set_harness_tools,
 )
+from fast_agent.mcp.aggregator_status import ServerStatus
 from fast_agent.mcp.helpers.content_helpers import get_text
 from fast_agent.mcp.mcp_aggregator import MCPAttachResult, MCPDetachResult
+from fast_agent.ptc import PTC_TOOL_NAME
 from fast_agent.skills.mcp_registry import McpRegistrySkill, McpSkillRegistry
 from fast_agent.tools.function_tool_loader import build_default_function_tool
 
@@ -115,6 +118,33 @@ class _SkillsCatalogAgent(ToolAgent):
 
 
 @pytest.mark.asyncio
+async def test_mcp_harness_reports_attachment_without_relisting_and_separates_calls() -> None:
+    class ReportingAgent(_SimulatedMcpAgent):
+        async def tool_surface(self):
+            raise AssertionError("reporting a connected server should not refresh the catalog")
+
+        async def get_server_status(self) -> dict[str, ServerStatus]:
+            return {
+                "demo": ServerStatus(
+                    server_name="demo",
+                    is_connected=True,
+                    transport="http",
+                    call_counts={"tools/list": 3, "tools/call": 1},
+                )
+            }
+
+    agent = ReportingAgent()
+    set_harness_tools(agent, True)
+    result = await agent.call_tool(
+        SLASH_COMMAND_TOOL_NAME, {"command": "/mcp connect --name demo npx demo-server"}
+    )
+    assert not result.is_error
+    status = await agent.call_tool(SLASH_COMMAND_TOOL_NAME, {"command": "/mcp status"})
+    output = get_text(status.content[0])
+    assert output and "Tool calls | Ops" in output and "demo | yes | http | 1 | 4 |" in output
+
+
+@pytest.mark.asyncio
 async def test_harness_tools_install_execute_and_disable() -> None:
     agent = ToolAgent(AgentConfig("dev", instruction="System details", harness_tools=True))
 
@@ -143,6 +173,10 @@ async def test_harness_tools_install_execute_and_disable() -> None:
     assert "/mcp" in commands_text
     assert "/skills" in commands_text
     assert "/status" in commands_text
+    _, tools_heading, after_tools_heading = commands_text.partition("- `/tools`")
+    assert tools_heading
+    tools_entry = after_tools_heading.partition("\n- ")[0]
+    assert tools_entry.endswith("\n  - list, view, cache, ptc")
     assert "AgentCard" in resource_text
 
     for command, expected in (
@@ -216,7 +250,10 @@ async def test_harness_tools_install_execute_and_disable() -> None:
     skills_help_text = get_text(skills_help.content[0])
     assert not skills_help.is_error
     assert skills_help_text is not None
-    assert "/skills \\[list|available|search|add|remove|update|registry|help\\]" in skills_help_text
+    assert (
+        "/skills \\[list|available|search|discover|add|remove|update|registry|help\\]"
+        in skills_help_text
+    )
 
     assert not set_harness_tools(agent, False)
     assert not harness_tools_enabled(agent)
@@ -235,8 +272,8 @@ async def test_harness_tools_manage_mcp_servers() -> None:
     connected_text = get_text(connected.content[0])
     assert not connected.is_error
     assert connected_text is not None
-    assert "Connected MCP server 'demo'" in connected_text
-    assert "(npx)" in connected_text
+    assert "demo connected" in connected_text
+    assert "1 tool" in connected_text
     assert agent.attached_servers == ["demo"]
     assert agent.last_server_config is not None
     assert agent.last_options is not None
@@ -274,8 +311,7 @@ async def test_harness_tools_manage_mcp_servers() -> None:
     reconnected_text = get_text(reconnected.content[0])
     assert not reconnected.is_error
     assert reconnected_text is not None
-    assert "Reconnected MCP server 'demo'" in reconnected_text
-    assert "via stdio" in reconnected_text
+    assert "demo reconnected · 0 tools" in reconnected_text
 
     disconnected = await agent.call_tool(
         SLASH_COMMAND_TOOL_NAME,
@@ -331,6 +367,27 @@ async def test_harness_command_discovery_drilldowns_are_available() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["add", "select", "browse", "explore"])
+async def test_harness_tools_discovery_hides_draft_actions(action: str) -> None:
+    agent = ToolAgent(AgentConfig("dev", harness_tools=True))
+    set_harness_tools(agent, True)
+
+    command = f"/commands tools {action}"
+    markdown = await agent.call_tool(SLASH_COMMAND_TOOL_NAME, {"command": command})
+    markdown_text = get_text(markdown.content[0])
+    assert markdown.is_error
+    assert markdown_text is not None
+    assert "Unknown command action" in markdown_text
+
+    structured = await agent.call_tool(SLASH_COMMAND_TOOL_NAME, {"command": f"{command} --json"})
+    structured_text = get_text(structured.content[0])
+    assert structured_text is not None
+    payload = json.loads(structured_text)
+    assert payload["kind"] == "error"
+    assert f"Unknown action '{action}'" in payload["error"]
+
+
+@pytest.mark.asyncio
 async def test_harness_skills_catalog_supports_one_shot_mcp_json() -> None:
     agent = _SkillsCatalogAgent(AgentConfig("dev", harness_tools=True))
     set_harness_tools(agent, True)
@@ -356,15 +413,22 @@ async def test_harness_mcp_connect_protects_host_execution_and_credentials() -> 
     agent = _SimulatedMcpAgent(shell=False)
     set_harness_tools(agent, True)
 
-    stdio = await agent.call_tool(
-        SLASH_COMMAND_TOOL_NAME,
-        {"command": "/mcp connect --name run sh -c 'echo unsafe'"},
-    )
-    stdio_text = get_text(stdio.content[0])
-    assert stdio.is_error
-    assert stdio_text is not None
-    assert "Shell access is required" in stdio_text
-    assert agent.attached_servers == []
+    for target in (
+        "sh -c 'echo unsafe'",
+        "npx -c 'echo unsafe'",
+        "npx -y demo-server",
+        "uvx demo-server",
+        "@scope/demo-server",
+    ):
+        stdio = await agent.call_tool(
+            SLASH_COMMAND_TOOL_NAME,
+            {"command": f"/mcp connect --name run {target}"},
+        )
+        stdio_text = get_text(stdio.content[0])
+        assert stdio.is_error
+        assert stdio_text is not None
+        assert "Shell access is required" in stdio_text
+        assert agent.attached_servers == []
 
     auth = await agent.call_tool(
         SLASH_COMMAND_TOOL_NAME,
@@ -479,3 +543,35 @@ async def test_isolated_clone_does_not_inherit_harness_tools() -> None:
         assert HARNESS_TOOL_NAMES <= _tool_names(parent)
     finally:
         await clone.shutdown()
+
+
+class _ImageResourceAgent(McpAgent):
+    async def get_resource(
+        self, resource_uri: str, namespace: str | None = None, server_name: str | None = None
+    ) -> ReadResourceResult:
+        del namespace, server_name
+        return ReadResourceResult(
+            contents=[
+                TextResourceContents(uri=resource_uri, mime_type="text/plain", text="caption"),
+                BlobResourceContents(uri=resource_uri, mime_type="image/png", blob="iVBORw0K"),
+            ]
+        )
+
+
+@pytest.mark.asyncio
+async def test_get_resource_returns_images_as_media_and_slash_command_stays_direct() -> None:
+    pytest.importorskip("pydantic_monty")
+    agent = _ImageResourceAgent(
+        config=AgentConfig("dev", harness_tools=True),
+        context=Context(config=Settings(ptc=ProgrammaticToolCallingSettings(enabled=True))),
+    )
+    assert set_harness_tools(agent, True)
+
+    result = await agent.call_tool(GET_RESOURCE_TOOL_NAME, {"uri": "res://shot"})
+    tools = (await agent.list_tools()).tools
+
+    assert [block.type for block in result.content] == ["text", "text", "image"]
+    assert "caption" in (get_text(result.content[0]) or "")
+    assert [tool.name for tool in tools] == [PTC_TOOL_NAME, SLASH_COMMAND_TOOL_NAME]
+    assert "async def get_resource(" in (tools[0].description or "")
+    await agent.shutdown()

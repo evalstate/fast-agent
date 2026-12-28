@@ -1,26 +1,26 @@
 import os
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, ClassVar, cast
+from unittest.mock import AsyncMock
 
 import pytest
 from acp.schema import ToolCallProgress, ToolCallStart
-from mcp.client.auth import OAuthFlowError
+from mcp.client.oauth import OAuthError
 
 from fast_agent import config as config_module
 from fast_agent.acp.slash.handlers import mcp as mcp_handler_module
-from fast_agent.acp.slash_commands import SlashCommandHandler
 from fast_agent.commands.mcp_command_intents import MCP_TOP_LEVEL_ACTIONS
 from fast_agent.commands.results import CommandOutcome
 from fast_agent.config import MCPServerSettings, MCPSettings, Settings
-from fast_agent.core.fastagent import AgentInstance
 from fast_agent.mcp.connect_targets import parse_connect_command_text
+from fast_agent.mcp.definition_tags import ServerToolCacheState, ToolCacheRefreshResult
 from fast_agent.mcp.mcp_aggregator import MCPAttachResult, MCPDetachResult
 from fast_agent.mcp.oauth_client import OAuthEvent
+from tests.support.acp_slash import make_provider_slash_handler, make_slash_handler
 
 if TYPE_CHECKING:
     from fast_agent.acp.acp_context import ACPContext
-    from fast_agent.core.agent_app import AgentApp
-    from fast_agent.interfaces import AgentProtocol
+    from fast_agent.acp.slash_commands import SlashCommandHandler
 
 
 class _Agent:
@@ -181,7 +181,7 @@ class _FailingMcpApp(_App):
 class _OAuthFailingMcpApp(_App):
     async def attach_mcp_server(self, _agent_name, server_name, server_config=None, options=None):
         del server_name, server_config, options
-        raise OAuthFlowError("OAuth callback could not be completed")
+        raise OAuthError("OAuth callback could not be completed")
 
 
 class _FakeACPContext:
@@ -203,6 +203,19 @@ class _FakeACPContext:
         return None
 
 
+def _mcp_handler(app: _App, *, callbacks: _App | None = None) -> "SlashCommandHandler":
+    """Build a handler whose MCP callbacks are wired to ``callbacks`` (default: ``app``)."""
+    callbacks = callbacks or app
+    return make_slash_handler(
+        app,
+        _Agent(),
+        attach_mcp_server_callback=callbacks.attach_mcp_server,
+        detach_mcp_server_callback=callbacks.detach_mcp_server,
+        list_attached_mcp_servers_callback=callbacks.list_attached_mcp_servers,
+        list_configured_detached_mcp_servers_callback=callbacks.list_configured_detached_mcp_servers,
+    )
+
+
 @pytest.mark.asyncio
 async def test_slash_command_mcp_inventory_status_attach_connect_reconnect_disconnect(
     monkeypatch,
@@ -222,20 +235,7 @@ async def test_slash_command_mcp_inventory_status_attach_connect_reconnect_disco
         ),
     )
     app = _App()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", _Agent())},
-        registry_version=0,
-    )
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=instance,
-        primary_agent_name="main",
-        attach_mcp_server_callback=app.attach_mcp_server,
-        detach_mcp_server_callback=app.detach_mcp_server,
-        list_attached_mcp_servers_callback=app.list_attached_mcp_servers,
-        list_configured_detached_mcp_servers_callback=app.list_configured_detached_mcp_servers,
-    )
+    handler = _mcp_handler(app)
     assert "connect" in {command.name for command in handler.get_available_commands()}
 
     listed = await handler.execute_command("mcp", " LIST ")
@@ -250,47 +250,59 @@ async def test_slash_command_mcp_inventory_status_attach_connect_reconnect_disco
     assert await handler.execute_command("mcp", "") == status
 
     attached = await handler.execute_command("mcp", "attach docs")
-    assert "Attached configured MCP server 'docs'" in attached
+    assert "docs attached" in attached
     assert app.attached_configs[-1] is None
 
     connected = await handler.execute_command("mcp", "CONNECT --name demo npx demo-server")
-    assert "Connected MCP server 'demo'" in connected
+    assert "demo connected" in connected
 
     alias_connected = await handler.execute_command("connect", "docs")
-    assert "Connected configured MCP server 'docs' via stdio." in alias_connected
+    assert "docs connected" in alias_connected
     assert app.attached_configs[-1] is None
 
     explicit_connected = await handler.execute_command("mcp", "connect docs")
-    assert "Connected MCP server 'docs' (stdio)." in explicit_connected
+    assert "docs connected" in explicit_connected
     explicit_config = app.attached_configs[-1]
     assert getattr(explicit_config, "command", None) == "docs"
 
     reconnected = await handler.execute_command("mcp", "ReConnect demo")
-    assert "Reconnected MCP server 'demo'" in reconnected
+    assert "demo reconnected" in reconnected
 
     disconnected = await handler.execute_command("mcp", "DISCONNECT demo")
     assert "Disconnected MCP server 'demo'" in disconnected
 
 
 @pytest.mark.asyncio
+async def test_slash_command_mcp_cache_reads_only_local_state() -> None:
+    state = ServerToolCacheState(
+        server_name="docs", tool_count=2, last_decision="Reused this turn", model_reuses=3
+    )
+    refresh = AsyncMock(return_value=[ToolCacheRefreshResult("docs", ok=True, tool_count=2)])
+    agent = SimpleNamespace(
+        aggregator=SimpleNamespace(
+            get_tool_cache_states=lambda: [state], refresh_tool_cache=refresh
+        )
+    )
+    handler = make_provider_slash_handler({"main": agent}, "main")
+
+    report = await handler.execute_command("mcp", "cache")
+    assert "docs" in report
+    assert "last model decision: Reused this turn" in report
+    assert "/tools cache refresh|clear|mode" in report
+
+    invalid = await handler.execute_command("mcp", "cache refresh docs extra")
+    assert "Usage: /mcp cache" in invalid
+    refresh.assert_not_awaited()
+
+    refreshed = await handler.execute_command("mcp", "cache refresh docs")
+    assert "docs: refreshed (2 tools)" in refreshed
+    refresh.assert_awaited_once_with("docs")
+
+
+@pytest.mark.asyncio
 async def test_slash_command_mcp_uses_callbacks_not_instance_app() -> None:
     callback_manager = _App()
-    instance = AgentInstance(
-        app=cast("AgentApp", _FailingMcpApp()),
-        agents={"main": cast("AgentProtocol", _Agent())},
-        registry_version=0,
-    )
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=instance,
-        primary_agent_name="main",
-        attach_mcp_server_callback=callback_manager.attach_mcp_server,
-        detach_mcp_server_callback=callback_manager.detach_mcp_server,
-        list_attached_mcp_servers_callback=callback_manager.list_attached_mcp_servers,
-        list_configured_detached_mcp_servers_callback=(
-            callback_manager.list_configured_detached_mcp_servers
-        ),
-    )
+    handler = _mcp_handler(_FailingMcpApp(), callbacks=callback_manager)
 
     listed = await handler.execute_command("mcp", "list")
     connected = await handler.execute_command("mcp", "connect --name demo npx demo-server")
@@ -298,27 +310,14 @@ async def test_slash_command_mcp_uses_callbacks_not_instance_app() -> None:
     disconnected = await handler.execute_command("mcp", "disconnect demo")
 
     assert "Attached MCP servers" in listed
-    assert "Connected MCP server 'demo'" in connected
-    assert "Reconnected MCP server 'demo'" in reconnected
+    assert "demo connected" in connected
+    assert "demo reconnected" in reconnected
     assert "Disconnected MCP server 'demo'" in disconnected
 
 
 @pytest.mark.asyncio
 async def test_slash_connect_renders_typed_acp_oauth_failure() -> None:
-    app = _OAuthFailingMcpApp()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", _Agent())},
-        registry_version=0,
-    )
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=instance,
-        primary_agent_name="main",
-        attach_mcp_server_callback=app.attach_mcp_server,
-        detach_mcp_server_callback=app.detach_mcp_server,
-        list_attached_mcp_servers_callback=app.list_attached_mcp_servers,
-    )
+    handler = _mcp_handler(_OAuthFailingMcpApp())
 
     result = await handler.execute_command("connect", "https://example.com/mcp")
 
@@ -330,20 +329,7 @@ async def test_slash_connect_renders_typed_acp_oauth_failure() -> None:
 @pytest.mark.asyncio
 async def test_slash_command_mcp_rejects_extra_reconnect_disconnect_args() -> None:
     app = _App()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", _Agent())},
-        registry_version=0,
-    )
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=instance,
-        primary_agent_name="main",
-        attach_mcp_server_callback=app.attach_mcp_server,
-        detach_mcp_server_callback=app.detach_mcp_server,
-        list_attached_mcp_servers_callback=app.list_attached_mcp_servers,
-        list_configured_detached_mcp_servers_callback=app.list_configured_detached_mcp_servers,
-    )
+    handler = _mcp_handler(app)
 
     reconnected = await handler.execute_command("mcp", "reconnect demo extra")
     disconnected = await handler.execute_command("mcp", "disconnect demo extra")
@@ -355,21 +341,7 @@ async def test_slash_command_mcp_rejects_extra_reconnect_disconnect_args() -> No
 
 @pytest.mark.asyncio
 async def test_slash_command_mcp_reports_split_errors() -> None:
-    app = _App()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", _Agent())},
-        registry_version=0,
-    )
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=instance,
-        primary_agent_name="main",
-        attach_mcp_server_callback=app.attach_mcp_server,
-        detach_mcp_server_callback=app.detach_mcp_server,
-        list_attached_mcp_servers_callback=app.list_attached_mcp_servers,
-        list_configured_detached_mcp_servers_callback=app.list_configured_detached_mcp_servers,
-    )
+    handler = _mcp_handler(_App())
 
     rendered = await handler.execute_command("mcp", 'reconnect "unterminated')
 
@@ -379,20 +351,7 @@ async def test_slash_command_mcp_reports_split_errors() -> None:
 @pytest.mark.asyncio
 async def test_slash_command_mcp_rejects_empty_reconnect_disconnect_server_name() -> None:
     app = _App()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", _Agent())},
-        registry_version=0,
-    )
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=instance,
-        primary_agent_name="main",
-        attach_mcp_server_callback=app.attach_mcp_server,
-        detach_mcp_server_callback=app.detach_mcp_server,
-        list_attached_mcp_servers_callback=app.list_attached_mcp_servers,
-        list_configured_detached_mcp_servers_callback=app.list_configured_detached_mcp_servers,
-    )
+    handler = _mcp_handler(app)
 
     reconnected = await handler.execute_command("mcp", 'reconnect ""')
     disconnected = await handler.execute_command("mcp", 'disconnect ""')
@@ -404,26 +363,12 @@ async def test_slash_command_mcp_rejects_empty_reconnect_disconnect_server_name(
 
 @pytest.mark.asyncio
 async def test_slash_command_mcp_connect_sends_acp_progress_updates() -> None:
-    app = _App()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", _Agent())},
-        registry_version=0,
-    )
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=instance,
-        primary_agent_name="main",
-        attach_mcp_server_callback=app.attach_mcp_server,
-        detach_mcp_server_callback=app.detach_mcp_server,
-        list_attached_mcp_servers_callback=app.list_attached_mcp_servers,
-        list_configured_detached_mcp_servers_callback=app.list_configured_detached_mcp_servers,
-    )
+    handler = _mcp_handler(_App())
     acp_context = _FakeACPContext()
     handler.set_acp_context(cast("ACPContext", acp_context))
 
     connected = await handler.execute_command("mcp", "connect --name demo npx demo-server")
-    assert "Connected MCP server 'demo'" in connected
+    assert "demo connected" in connected
     assert len(acp_context.updates) >= 2
     assert any("auth.example.com" in str(update) for update in acp_context.updates)
     assert any(isinstance(update, ToolCallStart) for update in acp_context.updates)
@@ -438,29 +383,15 @@ async def test_slash_command_mcp_connect_sends_acp_progress_updates() -> None:
         isinstance(update, ToolCallProgress) and getattr(update, "status", None) == "completed"
         for update in acp_context.updates
     )
-    assert any("Connected MCP server 'demo'" in str(update) for update in acp_context.updates)
+    assert any("demo connected" in str(update) for update in acp_context.updates)
 
 
 @pytest.mark.asyncio
 async def test_slash_command_mcp_connect_redacts_auth_in_acp_updates() -> None:
     original_value = os.environ.get("MCP_TOKEN")
     os.environ["MCP_TOKEN"] = "secret-token-value"
-    app = _App()
     try:
-        instance = AgentInstance(
-            app=cast("AgentApp", app),
-            agents={"main": cast("AgentProtocol", _Agent())},
-            registry_version=0,
-        )
-        handler = SlashCommandHandler(
-            session_id="s1",
-            instance=instance,
-            primary_agent_name="main",
-            attach_mcp_server_callback=app.attach_mcp_server,
-            detach_mcp_server_callback=app.detach_mcp_server,
-            list_attached_mcp_servers_callback=app.list_attached_mcp_servers,
-            list_configured_detached_mcp_servers_callback=app.list_configured_detached_mcp_servers,
-        )
+        handler = _mcp_handler(_App())
         acp_context = _FakeACPContext()
         handler.set_acp_context(cast("ACPContext", acp_context))
 
@@ -469,7 +400,7 @@ async def test_slash_command_mcp_connect_redacts_auth_in_acp_updates() -> None:
             "connect https://example.com/mcp --name demo --auth $MCP_TOKEN",
         )
 
-        assert "Connected MCP server 'demo'" in connected
+        assert "demo connected" in connected
         rendered_updates = "\n".join(str(update) for update in acp_context.updates)
         assert "secret-token-value" not in rendered_updates
         assert "--auth" in rendered_updates
@@ -484,27 +415,14 @@ async def test_slash_command_mcp_connect_redacts_auth_in_acp_updates() -> None:
 @pytest.mark.asyncio
 async def test_slash_command_mcp_connect_preserves_quoted_target_arguments() -> None:
     app = _App()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", _Agent())},
-        registry_version=0,
-    )
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=instance,
-        primary_agent_name="main",
-        attach_mcp_server_callback=app.attach_mcp_server,
-        detach_mcp_server_callback=app.detach_mcp_server,
-        list_attached_mcp_servers_callback=app.list_attached_mcp_servers,
-        list_configured_detached_mcp_servers_callback=app.list_configured_detached_mcp_servers,
-    )
+    handler = _mcp_handler(app)
 
     connected = await handler.execute_command(
         "mcp",
         'connect --name docs demo-server --root "My Folder"',
     )
 
-    assert "Connected MCP server 'docs'" in connected
+    assert "docs connected" in connected
     assert app.attached_configs
     server_config = app.attached_configs[-1]
     assert getattr(server_config, "command", None) == "demo-server"
@@ -514,27 +432,14 @@ async def test_slash_command_mcp_connect_preserves_quoted_target_arguments() -> 
 @pytest.mark.asyncio
 async def test_slash_command_mcp_connect_preserves_quoted_windows_path() -> None:
     app = _App()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", _Agent())},
-        registry_version=0,
-    )
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=instance,
-        primary_agent_name="main",
-        attach_mcp_server_callback=app.attach_mcp_server,
-        detach_mcp_server_callback=app.detach_mcp_server,
-        list_attached_mcp_servers_callback=app.list_attached_mcp_servers,
-        list_configured_detached_mcp_servers_callback=app.list_configured_detached_mcp_servers,
-    )
+    handler = _mcp_handler(app)
 
     connected = await handler.execute_command(
         "mcp",
         'connect --name docs "C:\\Program Files\\Tool\\tool.exe" --flag',
     )
 
-    assert "Connected MCP server 'docs'" in connected
+    assert "docs connected" in connected
     assert app.attached_configs
     server_config = app.attached_configs[-1]
     assert getattr(server_config, "command", None) == "C:\\Program Files\\Tool\\tool.exe"

@@ -5,6 +5,7 @@ This provides an implementation that delegates operations to a sequence of
 other agents, chaining their outputs together.
 """
 
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from mcp import Tool
@@ -183,74 +184,12 @@ class ChainAgent(LlmAgent):
         Returns:
             The parsed response from the final agent, or None if parsing fails
         """
-        tracer = trace.get_tracer(__name__)
-        forward_params = child_request_params(request_params)
-
-        with tracer.start_as_current_span(f"Chain: '{self._name}' structured"):
-            if not self.cumulative:
-                if len(self.agents) == 1:
-                    return await self.agents[0].structured(
-                        messages,
-                        model,
-                        forward_params,
-                    )
-
-                final_messages = await self._run_non_cumulative_intermediate_agents(
-                    messages,
-                    forward_params,
-                )
-                last_agent = self.agents[-1]
-                async with self.workflow_telemetry.start_step(
-                    "chain.step_structured",
-                    server_name=self.name,
-                    arguments={
-                        "agent": last_agent.name,
-                        "step": len(self.agents),
-                        "total": len(self.agents),
-                    },
-                ) as step:
-                    structured_response = await last_agent.structured(
-                        final_messages,
-                        model,
-                        forward_params,
-                    )
-                    await step.finish(
-                        True,
-                        text=(
-                            f"{last_agent.name} produced structured output "
-                            f"{len(self.agents)}/{len(self.agents)}"
-                        ),
-                    )
-                    return structured_response
-
-            final_messages = await self._run_cumulative_intermediate_agents(
-                messages,
-                forward_params,
-            )
-            last_agent = self.agents[-1]
-            async with self.workflow_telemetry.start_step(
-                "chain.step_structured",
-                server_name=self.name,
-                arguments={
-                    "agent": last_agent.name,
-                    "step": len(self.agents),
-                    "total": len(self.agents),
-                    "cumulative": True,
-                },
-            ) as step:
-                structured_response = await last_agent.structured(
-                    final_messages,
-                    model,
-                    forward_params,
-                )
-                await step.finish(
-                    True,
-                    text=(
-                        f"{last_agent.name} produced structured output "
-                        f"{len(self.agents)}/{len(self.agents)}"
-                    ),
-                )
-                return structured_response
+        return await self._delegate_structured(
+            messages,
+            request_params,
+            "structured",
+            lambda agent, items, params: agent.structured(items, model, params),
+        )
 
     async def structured_schema_impl(
         self,
@@ -258,66 +197,48 @@ class ChainAgent(LlmAgent):
         schema: dict[str, Any],
         request_params: RequestParams | None = None,
     ) -> tuple[Any | None, PromptMessageExtended]:
+        return await self._delegate_structured(
+            messages,
+            request_params,
+            "structured_schema",
+            lambda agent, items, params: agent.structured_schema(items, schema, params),
+        )
+
+    async def _delegate_structured[T](
+        self,
+        messages: list[PromptMessageExtended],
+        request_params: RequestParams | None,
+        operation: str,
+        invoke: Callable[
+            [LlmAgent, list[PromptMessageExtended], RequestParams | None],
+            Awaitable[tuple[T | None, PromptMessageExtended]],
+        ],
+    ) -> tuple[T | None, PromptMessageExtended]:
         tracer = trace.get_tracer(__name__)
         forward_params = child_request_params(request_params)
+        with tracer.start_as_current_span(f"Chain: '{self._name}' {operation}"):
+            if not self.cumulative and len(self.agents) == 1:
+                return await invoke(self.agents[0], messages, forward_params)
 
-        with tracer.start_as_current_span(f"Chain: '{self._name}' structured_schema"):
-            if not self.cumulative:
-                if len(self.agents) == 1:
-                    return await self.agents[0].structured_schema(
-                        messages,
-                        schema,
-                        forward_params,
-                    )
-
-                final_messages = await self._run_non_cumulative_intermediate_agents(
-                    messages,
-                    forward_params,
-                )
-                last_agent = self.agents[-1]
-                async with self.workflow_telemetry.start_step(
-                    "chain.step_structured_schema",
-                    server_name=self.name,
-                    arguments={
-                        "agent": last_agent.name,
-                        "step": len(self.agents),
-                        "total": len(self.agents),
-                    },
-                ) as step:
-                    structured_response = await last_agent.structured_schema(
-                        final_messages,
-                        schema,
-                        forward_params,
-                    )
-                    await step.finish(
-                        True,
-                        text=(
-                            f"{last_agent.name} produced structured output "
-                            f"{len(self.agents)}/{len(self.agents)}"
-                        ),
-                    )
-                    return structured_response
-
-            final_messages = await self._run_cumulative_intermediate_agents(
-                messages,
-                forward_params,
+            run_intermediate = (
+                self._run_cumulative_intermediate_agents
+                if self.cumulative
+                else self._run_non_cumulative_intermediate_agents
             )
+            step_options = {"cumulative": True} if self.cumulative else {}
+            final_messages = await run_intermediate(messages, forward_params)
             last_agent = self.agents[-1]
             async with self.workflow_telemetry.start_step(
-                "chain.step_structured_schema",
+                f"chain.step_{operation}",
                 server_name=self.name,
                 arguments={
                     "agent": last_agent.name,
                     "step": len(self.agents),
                     "total": len(self.agents),
-                    "cumulative": True,
+                    **step_options,
                 },
             ) as step:
-                structured_response = await last_agent.structured_schema(
-                    final_messages,
-                    schema,
-                    forward_params,
-                )
+                result = await invoke(last_agent, final_messages, forward_params)
                 await step.finish(
                     True,
                     text=(
@@ -325,7 +246,7 @@ class ChainAgent(LlmAgent):
                         f"{len(self.agents)}/{len(self.agents)}"
                     ),
                 )
-                return structured_response
+                return result
 
     async def _run_non_cumulative_intermediate_agents(
         self,

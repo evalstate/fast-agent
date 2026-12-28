@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
@@ -18,7 +19,9 @@ from fast_agent.utils.text import strip_to_none
 
 if TYPE_CHECKING:
     from fast_agent.config import Settings
+    from fast_agent.session.snapshot import StoredSession
     from fast_agent.ui.model_picker_common import ProviderActivation
+    from fast_agent.ui.model_picker_state import StartupSession
 
     from .run_request import AgentRunRequest
 
@@ -290,6 +293,7 @@ def persist_model_picker_last_used_selection(
     settings: Settings,
     model_spec: str,
 ) -> bool:
+    from fast_agent.llm.model_overlays import is_ephemeral_model_overlay
     from fast_agent.llm.model_reference_config import (
         ModelReferenceConfigService,
         resolve_model_reference_start_path,
@@ -297,7 +301,11 @@ def persist_model_picker_last_used_selection(
     from fast_agent.paths import resolve_home_dir
 
     normalized_model = strip_to_none(model_spec)
-    if request.no_home or normalized_model is None:
+    if (
+        request.no_home
+        or normalized_model is None
+        or is_ephemeral_model_overlay(normalized_model.partition("?")[0].strip())
+    ):
         return False
 
     start_path = resolve_model_reference_start_path(settings=settings, fallback_path=Path.cwd())
@@ -317,6 +325,16 @@ def persist_model_picker_last_used_selection(
         cwd=Path.cwd(),
         override=request.home or settings.home,
     )
+    # Home configuration takes precedence over (rather than merging with)
+    # a discovered project file. Creating a last-used-only home file here
+    # would hide the project's tools and TUI settings on the very next load.
+    # Don't write to a project file without an explicit --config-path either.
+    if (
+        explicit_config_path is None
+        and settings._config_file
+        and Path(settings._config_file).parent.resolve() != home.resolve()
+    ):
+        return False
     write_target = "project" if explicit_config_path is not None else "env"
 
     try:
@@ -450,27 +468,136 @@ def activate_model_picker_provider(action: ProviderActivation) -> bool:
     return True
 
 
+def _startup_session_choice(stored: StoredSession) -> StartupSession:
+    from fast_agent.session.session_manager import display_session_name
+    from fast_agent.ui.model_picker_state import StartupSession
+
+    from .harness_startup import snapshot_model_spec
+
+    return StartupSession(
+        session_id=stored.session_id,
+        title=stored.snapshot.display_title or display_session_name(stored.session_id),
+        last_activity=stored.snapshot.last_activity,
+        model_spec=snapshot_model_spec(stored.snapshot),
+    )
+
+
+def _startup_model_is_available(stored: StoredSession) -> bool:
+    return not stored.snapshot.requires_endpoint_options
+
+
+def _startup_session(home: Path | None) -> StartupSession | None:
+    from fast_agent.session.session_manager import SessionManager
+
+    from .harness_startup import latest_resumable_session
+
+    # Discovery is optional. An unreadable session store must not block new chats.
+    try:
+        stored = latest_resumable_session(
+            SessionManager(home_override=home), eligible=_startup_model_is_available
+        )
+    except (OSError, ValueError):
+        logger.debug("Could not read the latest session for the startup picker", exc_info=True)
+        return None
+    return _startup_session_choice(stored) if stored is not None else None
+
+
+def _startup_sessions(home: Path | None) -> tuple[StartupSession, ...]:
+    from fast_agent.core.harness import HARNESS_SESSION_ID_PATTERN
+    from fast_agent.session.session_manager import SessionManager
+
+    from .harness_startup import _stored_session_has_persisted_content
+
+    # Match the explicit harness resume target rules without acquiring any leases.
+    try:
+        manager = SessionManager(home_override=home)
+        return tuple(
+            _startup_session_choice(stored)
+            for stored in manager.list_sessions()
+            if stored.snapshot.execution.resumable
+            and HARNESS_SESSION_ID_PATTERN.fullmatch(stored.session_id)
+            and not manager.owned_elsewhere(stored.session_id)
+            and _startup_model_is_available(stored)
+            and _stored_session_has_persisted_content(stored)
+        )
+    except (OSError, ValueError):
+        logger.debug("Could not list sessions for the startup picker", exc_info=True)
+        return ()
+
+
 async def select_model_from_picker(
     request: AgentRunRequest,
     *,
     config_payload: dict[str, Any] | None = None,
     initial_provider: str | None = None,
     initial_model_spec: str | None = None,
-) -> str:
-    """Prompt user for model selection and return a resolved model string."""
+) -> str | StartupSession:
+    """Choose a new model or a specific session to resume."""
+    from fast_agent.integrations.herdr_lifecycle import herdr_blocked
+
+    # Startup picker: terminal managers (herdr-core) should show this as waiting.
+    with herdr_blocked(kind="question", activate=True):
+        return await _select_model_from_picker(
+            request,
+            config_payload=config_payload,
+            initial_provider=initial_provider,
+            initial_model_spec=initial_model_spec,
+        )
+
+
+async def _select_model_from_picker(
+    request: AgentRunRequest,
+    *,
+    config_payload: dict[str, Any] | None,
+    initial_provider: str | None,
+    initial_model_spec: str | None,
+) -> str | StartupSession:
+    from fast_agent.config import TUISettings
+    from fast_agent.home import resolve_fast_agent_home
     from fast_agent.llm.model_reference_config import resolve_model_reference_start_path
     from fast_agent.llm.provider_types import Provider
     from fast_agent.ui.model_picker import run_model_picker_async
     from fast_agent.ui.model_picker_common import LLAMACPP_PROVIDER_KEY
+    from fast_agent.ui.model_picker_state import StartupSession
 
     config_path = Path(request.config_path) if request.config_path else None
+    if config_path is None or config_payload is None:
+        settings = load_request_settings(request)
+        if config_payload is None:
+            config_payload = settings.model_dump()
     picker_start_path = (
         config_path.parent
         if config_path is not None
-        else resolve_model_reference_start_path(settings=load_request_settings(request))
+        else resolve_model_reference_start_path(settings=settings)
     )
+
+    # Only the fullscreen workbench owns the alternate screen. Keep startup
+    # inline for both classic sessions and the live scrollback renderer.
+    tui = TUISettings.model_validate(config_payload.get("tui", {}))
+    recents_path = None
+    if request.repl_live_mode(tui) == "fullscreen" and os.environ.get("TERM", "").lower() != "dumb":
+        from fast_agent.ui.live.startup_model_picker import run_startup_model_picker
+
+        # Keep the renderer chosen here even if persisting $system.last_used
+        # creates a new home config before the agent reloads its settings.
+        request.live = True
+        request.live_mode = "fullscreen"
+        can_resume = request.allow_sessions and request.model_base_url is None
+        home = resolve_fast_agent_home(
+            cli_override=request.home or config_payload.get("home"), no_home=request.no_home
+        )
+        recents_path = home.path if home is not None else None
+        run_picker = partial(
+            run_startup_model_picker,
+            load_session=partial(_startup_session, request.home) if can_resume else None,
+            load_sessions=partial(_startup_sessions, request.home) if can_resume else None,
+            recents_path=recents_path,
+        )
+    else:
+        run_picker = run_model_picker_async
+
     while True:
-        picker_result = await run_model_picker_async(
+        picker_result = await run_picker(
             config_path=config_path,
             config_payload=config_payload,
             start_path=picker_start_path,
@@ -481,6 +608,9 @@ async def select_model_from_picker(
             typer.echo("Model selection cancelled.", err=True)
             raise typer.Exit(1)
 
+        if isinstance(picker_result, StartupSession):
+            return picker_result
+
         initial_provider = picker_result.provider
 
         if picker_result.activation_action is not None:
@@ -488,49 +618,53 @@ async def select_model_from_picker(
                 from fast_agent.cli.runtime.copilot_activation import activate_copilot
                 from fast_agent.config import CopilotSettings
 
-                settings = load_request_settings(request)
-                copilot_settings = (
-                    CopilotSettings.model_validate(config_payload.get("copilot") or {})
-                    if config_payload is not None
-                    else settings.copilot
+                copilot_settings = CopilotSettings.model_validate(
+                    config_payload.get("copilot") or {}
                 )
                 activated = await activate_copilot(copilot_settings)
             else:
                 activated = activate_model_picker_provider(picker_result.activation_action)
-            if activated:
-                if picker_result.selected_model:
-                    return picker_result.selected_model
+            if activated and picker_result.selected_model:
+                model_spec = picker_result.selected_model
+                break
             continue
 
-        if picker_result.provider == LLAMACPP_PROVIDER_KEY:
+        if picker_result.provider == LLAMACPP_PROVIDER_KEY and not picker_result.resolved_model:
             imported_overlay = await import_llamacpp_overlay_from_picker(
                 request=request,
                 start_path=picker_start_path,
             )
             if imported_overlay is not None:
                 typer.echo(f"Imported llama.cpp overlay '{imported_overlay}'.", err=True)
-                return imported_overlay
+                model_spec = imported_overlay
+                break
             continue
 
         if (
             picker_result.provider == Provider.GENERIC.config_name
             and picker_result.resolved_model is None
         ):
-            return await prompt_for_generic_model_spec(
+            model_spec = await prompt_for_generic_model_spec(
                 default_model=generic_model_prompt_default(initial_model_spec),
             )
+            break
 
-        if picker_result.refer_to_docs or not picker_result.resolved_model:
+        if not picker_result.resolved_model:
             typer.echo(
                 "Selected provider requires manual model IDs/options. "
-                "Please choose a concrete model (or press q to cancel).",
+                "Please choose a concrete model (or press Esc to cancel).",
                 err=True,
             )
             continue
 
-        selected_model = picker_result.resolved_model or picker_result.selected_model
-        assert selected_model is not None
-        return selected_model
+        model_spec = picker_result.resolved_model
+        break
+
+    if recents_path is not None:
+        from fast_agent.ui.model_recents import record_recent
+
+        record_recent(recents_path, model_spec)
+    return model_spec
 
 
 __all__ = [

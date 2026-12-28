@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
-from fast_agent.integrations import herdr_session
+from fast_agent.integrations import herdr_lifecycle, herdr_session
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.usage_tracking import (
     CompletionTokenUsage,
@@ -21,19 +21,30 @@ if TYPE_CHECKING:
 
 
 def test_report_session_maps_persisted_and_active_metadata(monkeypatch) -> None:
+    from fast_agent.session.snapshot import (
+        SessionContinuationSnapshot,
+        SessionLineageSnapshot,
+        SessionMetadataSnapshot,
+        SessionSnapshot,
+    )
+
     reports: list[dict[str, object]] = []
+    now = datetime.now(timezone.utc)
     session = SimpleNamespace(
-        info=SimpleNamespace(
-            name="session-1",
-            metadata={
-                "title": "Review auth",
-                "agent_name": "saved-agent",
-                "pinned": True,
-                "forked_from": "session-0",
-                "last_user_prompt": "Check the latest auth changes",
-            },
-            created_at=datetime.now(),
-            last_activity=datetime.now(),
+        session_id="session-1",
+        snapshot=SessionSnapshot(
+            session_id="session-1",
+            created_at=now,
+            last_activity=now,
+            continuation=SessionContinuationSnapshot(
+                active_agent="saved-agent",
+                lineage=SessionLineageSnapshot(forked_from="session-0"),
+            ),
+            metadata=SessionMetadataSnapshot(
+                title="Review auth",
+                pinned=True,
+                last_user_prompt="Check the latest auth changes",
+            ),
         ),
         directory=Path("/tmp/sessions/session-1"),
     )
@@ -64,7 +75,7 @@ def test_report_session_maps_persisted_and_active_metadata(monkeypatch) -> None:
         "report_session_metadata",
         lambda **kwargs: reports.append(kwargs),
     )
-    monkeypatch.setenv("HERDR_ENV", "1")
+    monkeypatch.setattr(herdr_lifecycle, "program_status_enabled", lambda: True)
 
     herdr_session.report_session(
         cast("Session", session),
@@ -87,9 +98,13 @@ def test_report_session_maps_persisted_and_active_metadata(monkeypatch) -> None:
 
 
 def test_report_session_resolves_model_reference_for_herdr(monkeypatch) -> None:
+    from fast_agent.session.snapshot import SessionSnapshot
+
     reports: list[dict[str, object]] = []
+    now = datetime.now(timezone.utc)
     session = SimpleNamespace(
-        info=SimpleNamespace(name="session-1", metadata={}),
+        session_id="session-1",
+        snapshot=SessionSnapshot(session_id="session-1", created_at=now, last_activity=now),
         directory=Path("/tmp/sessions/session-1"),
     )
     agent = SimpleNamespace(
@@ -104,7 +119,7 @@ def test_report_session_resolves_model_reference_for_herdr(monkeypatch) -> None:
         "report_session_metadata",
         lambda **kwargs: reports.append(kwargs),
     )
-    monkeypatch.setenv("HERDR_ENV", "1")
+    monkeypatch.setattr(herdr_lifecycle, "program_status_enabled", lambda: True)
 
     herdr_session.report_session(
         cast("Session", session),
@@ -153,7 +168,7 @@ def test_report_current_session_clears_metadata_without_a_session(monkeypatch) -
         "report_session_metadata",
         lambda **kwargs: reports.append(kwargs),
     )
-    monkeypatch.setenv("HERDR_ENV", "1")
+    monkeypatch.setattr(herdr_lifecycle, "program_status_enabled", lambda: True)
     manager = SimpleNamespace(current_session=None)
 
     herdr_session.report_current_session(cast("SessionManager", manager))
@@ -173,15 +188,38 @@ def test_report_current_session_clears_metadata_without_a_session(monkeypatch) -
     ]
 
 
+def _make_snapshot(
+    *,
+    title: str | None = None,
+    last_user_prompt: str | None = None,
+    first_user_preview: str | None = None,
+):
+    from datetime import datetime, timezone
+
+    from fast_agent.session.snapshot import SessionMetadataSnapshot, SessionSnapshot
+
+    now = datetime.now(timezone.utc)
+    return SessionSnapshot(
+        session_id="test-session",
+        created_at=now,
+        last_activity=now,
+        metadata=SessionMetadataSnapshot(
+            title=title,
+            last_user_prompt=last_user_prompt,
+            first_user_preview=first_user_preview,
+        ),
+    )
+
+
 def test_session_presentation_prefers_manual_title_over_latest_prompt() -> None:
     prompt = "latest prompt"
 
     assert herdr_session._session_presentation(
-        {
-            "title": "  Manual session title ",
-            "last_user_prompt": prompt,
-            "first_user_preview": "first prompt",
-        }
+        _make_snapshot(
+            title="  Manual session title ",
+            last_user_prompt=prompt,
+            first_user_preview="first prompt",
+        )
     ) == ("Manual session title", prompt)
 
 
@@ -190,24 +228,48 @@ def test_session_presentation_uses_normalized_capped_latest_prompt() -> None:
     normalized = " ".join(prompt.split())[:200]
 
     assert herdr_session._session_presentation(
-        {
-            "last_user_prompt": prompt,
-            "first_user_preview": "first prompt",
-        }
+        _make_snapshot(
+            last_user_prompt=prompt,
+            first_user_preview="first prompt",
+        )
     ) == (normalized, normalized)
 
 
 def test_session_presentation_falls_back_for_older_sessions() -> None:
-    assert herdr_session._session_presentation({"first_user_preview": " Original prompt "}) == (
+    assert herdr_session._session_presentation(
+        _make_snapshot(first_user_preview=" Original prompt ")
+    ) == (
         "Original prompt",
         None,
     )
 
 
 def test_report_current_session_does_not_resolve_agent_when_inactive(monkeypatch) -> None:
-    monkeypatch.delenv("HERDR_ENV", raising=False)
+    monkeypatch.setattr(herdr_lifecycle, "program_status_enabled", lambda: False)
 
     herdr_session.report_current_session(
         cast("SessionManager", SimpleNamespace(current_session=None)),
         agent_lookup=lambda: (_ for _ in ()).throw(AssertionError("unexpected lookup")),
+    )
+
+
+def test_session_presentation_omits_hc_message_envelopes() -> None:
+    # herdr-core wraps messages typed by another terminal; truncation can drop the close.
+    prompt = '<hc from="t17" reach="hc send t17 when done">Review x.rs\nthen report</hc>'
+    assert herdr_session._session_presentation(_make_snapshot(last_user_prompt=prompt)) == (
+        "Review x.rs then report",
+        "Review x.rs then report",
+    )
+    truncated = '<hc from="t17">' + "word " * 60
+    title, _ = herdr_session._session_presentation(_make_snapshot(last_user_prompt=truncated))
+    assert title is not None and not title.startswith("<hc")
+    assert herdr_session._session_presentation(_make_snapshot(last_user_prompt="<hc></hc>")) == (
+        None,
+        None,
+    )
+    assert herdr_session._session_presentation(
+        _make_snapshot(last_user_prompt="use <html> tags")
+    ) == (
+        "use <html> tags",
+        "use <html> tags",
     )

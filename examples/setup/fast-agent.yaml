@@ -61,9 +61,15 @@
 # History compaction keeps long conversations within the model context window.
 compaction:
   auto: true # automatically compact when the threshold is crossed
-  threshold: 0.85 # fraction of the context window that triggers compaction
+  # threshold: 0.85 # fraction of the context window that triggers compaction (unset: model default)
   keep_turns: 2 # recent turns kept verbatim after compaction
   # prompt: null # built-in prompt; set inline text or a relative file path
+
+# Keep provider prompt caches warm during tool waits and idle pauses.
+# cache_warm:
+#   auto: true # automatic warming for tools/subagents and idle sessions awaiting hc children
+#   max_minutes: 30 # automatic window after the last own model request; default /warm duration
+#   interval_seconds: null # unset: derive from provider cache retention
 
 # otel:
 #   enabled: true
@@ -102,13 +108,19 @@ anthropic:
 #   api_key: "${ZAI_API_KEY}"
 #   # base_url: "https://api.z.ai/api/paas/v4/"
 #   # Coding Plan: "https://api.z.ai/api/coding/paas/v4/"
-#   # default_model: "glm-5.2"
+#   # default_model: "glm-5.3"
 
 # Native Moonshot Chat Completions provider:
 # moonshot:
 #   api_key: "${MOONSHOT_API_KEY}"
 #   # base_url: "https://api.moonshot.ai/v1"
-#   # default_model: "kimi-k3"
+#   # default_model: "kimi-k3.1-pro"
+
+# Native Tencent Eval Chat Completions provider (direct selection only; off picker):
+# tencent-eval:
+#   api_key: "${TENCENT_EVAL_API_KEY}" # Also falls back to HY4_API_KEY
+#   # base_url: "https://eval.hunyuan.tencent.com/openapi/v2/data"
+#   # default_model: "hy4-flash-dev"
 
 # Experimental Grok 4.5/4.6 Responses streaming:
 # xai:
@@ -119,9 +131,22 @@ anthropic:
 #   image_upload_mode: inline
 #   image_upload_ttl_seconds: 86400 # 1 hour to 30 days
 
+# Programmatic tool calling: null follows the model default.
+# Catalog defaults: https://fast-agent.ai/ref/config_file/#ptc-model-defaults
+# CLI --ptc/--ptc-search/--ptc-all/--no-ptc and model query ?ptc=on|off override this.
+# Local POSIX only (model defaults fall back to direct tools elsewhere);
+# pydantic-monty is included in the core install.
+#ptc:
+#  enabled: null
+# Defer extra stubs behind search_tools() when their combined size exceeds 32 KiB.
+# --ptc-search forces deferral; --ptc-all includes all stubs upfront.
+#  search: true
+# Temporary benchmark comparison only: canonical vocabulary v1 | previous profile names.
+#  function_names: canonical
+
 #shell_execution:
-# model-facing shell tools: auto (Grok shell/Process; others Bash/Process),
-# minimal_process, grok_shell, or native
+# Direct-mode shell tools: auto selects the catalog profile. PTC uses shell/process.
+# minimal_process, grok_shell, luna_exec, freeform_shell, or native
 # (legacy execute/poll_process/terminate_process compatibility)
 #  tool_profile: auto
 # length of time before terminating subprocess
@@ -138,6 +163,8 @@ anthropic:
 # model-facing shell output preview bytes; omitted uses a catalog override or
 # the 16000 global default; null uses automatic model sizing
 #  output_byte_limit: 16000
+# preview bytes for still-running commands (1/8 head, 7/8 tail); null = normal preview
+#  running_output_byte_limit: 6000
 # retain complete truncated output in private session-scoped temporary files
 #  retain_truncated_output: true
 # maximum retained bytes per shell process
@@ -202,6 +229,8 @@ mcp:
     protocol_mode: auto # auto, modern, or legacy
     reconnect_on_disconnect: true
     include_instructions: true
+    definition_cache: true
+    zero_ttl_policy: connection # connection (until invalidated), turn, or step
 
   client:
     auto_sampling: true

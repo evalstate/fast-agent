@@ -13,6 +13,7 @@ from rich.text import Text
 from fast_agent.commands.handlers._text_formatting import indexed_row
 from fast_agent.commands.handlers._text_utils import truncate_description
 from fast_agent.commands.handlers.shared import (
+    SelectionOption,
     load_prompt_messages_result,
     prompt_selection_after_message,
     replace_agent_history,
@@ -656,6 +657,27 @@ def _add_prompt_not_found_message(
     )
 
 
+def _prompt_sheet_options(prompts: "Sequence[PromptSummary]") -> list[SelectionOption]:
+    items: list[SelectionOption] = []
+    for index, prompt in enumerate(prompts, 1):
+        meta_parts: list[str] = []
+        server = str(prompt.get("server") or "").strip()
+        if server:
+            meta_parts.append(server)
+        raw_desc = prompt.get("description")
+        desc = " ".join(str(raw_desc).split()) if isinstance(raw_desc, str) else ""
+        if desc and desc != "No description":
+            meta_parts.append(desc)
+        items.append(
+            SelectionOption(
+                value=str(index),
+                label=prompt["name"],
+                meta=" · ".join(meta_parts),
+            )
+        )
+    return items
+
+
 async def _select_from_matching_prompts(
     ctx: CommandContext,
     *,
@@ -687,6 +709,8 @@ async def _select_from_matching_prompts(
         options=[str(i) for i, _ in enumerate(matching_prompts, 1)],
         allow_cancel=False,
         default="1",
+        sheet_title="load prompt",
+        sheet_options=_prompt_sheet_options(matching_prompts),
     )
 
     return _selected_prompt_from_selection(
@@ -748,6 +772,8 @@ async def _select_prompt_by_request(
         prompt="Enter prompt number to select (or press Enter to cancel): ",
         options=prompt_names,
         allow_cancel=True,
+        sheet_title="load prompt",
+        sheet_options=_prompt_sheet_options(all_prompts),
     )
 
     return _selected_prompt_from_selection(

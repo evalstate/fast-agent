@@ -10,6 +10,7 @@ from fast_agent.agents.mcp_agent import McpAgent
 from fast_agent.context import Context
 from fast_agent.skills import SKILLS_DEFAULT
 from fast_agent.skills.registry import SkillRegistry, format_skills_for_prompt
+from fast_agent.tools.file_read_access import TOOL_FILE_READS
 from fast_agent.tools.skill_reader import READ_SKILL_TOOL_NAME, SkillReader
 from fast_agent.ui import console, notification_tracker
 
@@ -39,6 +40,24 @@ def create_skill(
     lines.extend(["---", body, ""])
 
     manifest.write_text("\n".join(lines), encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_initial_skills_and_shell_switch_create_one_runtime(tmp_path: Path) -> None:
+    from fast_agent.tools.shell_runtime import ShellRuntime
+
+    skills_root = tmp_path / "skills"
+    create_skill(skills_root, "alpha")
+    manifests = SkillRegistry.load_directory(skills_root)
+    context = Context().model_copy(update={"shell_runtime": True})
+    config = AgentConfig(name="test", instruction="Instruction", skill_manifests=manifests)
+
+    with patch("fast_agent.tools.shell_runtime.ShellRuntime", wraps=ShellRuntime) as factory:
+        agent = McpAgent(config=config, context=context)
+        assert agent.shell_access_modes == ("skills", "switch")
+        agent.set_skill_manifests(manifests)
+        factory.assert_called_once()
+    await agent.shutdown()
 
 
 @pytest.mark.asyncio
@@ -459,7 +478,7 @@ def test_format_skills_for_prompt_custom_read_tool(tmp_path: Path) -> None:
     create_skill(skills_root, "test-skill", description="Test description")
 
     manifests = SkillRegistry.load_directory(skills_root)
-    prompt = format_skills_for_prompt(manifests, read_tool_name="read_text_file")
+    prompt = format_skills_for_prompt(manifests, read_access=TOOL_FILE_READS)
 
     # Check preamble mentions the custom tool name
     assert "read_text_file" in prompt

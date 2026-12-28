@@ -11,22 +11,14 @@ social:
 
 # Model Overlays
 
-**Model overlays** let you create local, named model entries that behave like built-in model presets, but carry extra runtime configuration with them.
+A model overlay is a YAML file that gives a model a local name. For example,
+`qwen-local` can select a model on your laptop, while `qwen-remote` uses the
+same model on a different server.
 
-They are useful when you want a short token such as `qwen-local` or `sonnet-lab` to stand for:
-
-- a specific provider and model
-- a custom `base_url`
-- authentication rules for that endpoint
-- default request settings such as `temperature`, `top_p`, or `max_tokens`
-- local metadata used by the model picker and status displays
-
-In practice, overlays are the easiest way to work with:
-
-- local OpenAI-compatible servers
-- self-hosted `llama.cpp` endpoints
-- alternate gateways for the same wire model
-- multiple differently-tuned variants of the same underlying model
+To create one without editing YAML, [open the model picker](index.md#customise-and-save-a-model),
+highlight a model and press **Ctrl+S**. **Save as…** writes a new file. To
+make a second version, select the saved model under **My Models**, press
+**F3** to adjust it, then **Ctrl+S** to save it under a different name.
 
 ## What an overlay does
 
@@ -146,6 +138,37 @@ picker:
 - `provider`: the fast-agent provider to use
 - `model`: the backend model name sent on the wire
 
+### Optional `profile` inheritance
+
+When serving a renamed, quantized, or fine-tuned checkpoint, set top-level `profile` to a known `ModelDatabase` model ID so the overlay inherits its capabilities, modalities, reasoning contract, and defaults while overriding `connection`, `metadata`, or `defaults`:
+
+```yaml
+name: my-inkling-finetune
+provider: generic
+model: acme/inkling-2-mini-fp8
+profile: thinkingmachines/inkling-2-mini
+connection:
+  base_url: http://localhost:8000/v1
+metadata:
+  context_window: 65536
+```
+
+Unknown `profile` values fail manifest validation.
+
+For one-off CLI runs or automated harnesses without writing an overlay file, pass
+`?profile=<model_id>` directly on any model string:
+
+```bash
+fast-agent --model "generic.acme/inkling-2-mini-fp8?profile=thinkingmachines/inkling-2-mini"
+```
+
+If an overlay already sets `profile:` and you also pass
+`<overlay-name>?profile=<other_id>`, the explicit `?profile=` query parameter
+overrides `manifest.profile` while retaining any explicit `metadata` overrides
+from the overlay.
+
+For one-off runs against vLLM, llama.cpp, or generic OpenAI-compatible endpoints without writing an overlay file, you can also use `fast-agent --model-url "<url>"` (with optional `--model-api-key-env` — preferred to avoid argv visibility — or `--model-auth`).
+
 ### Connection settings
 
 Use `connection` for endpoint and authentication settings (the streaming
@@ -156,6 +179,9 @@ Use `connection` for endpoint and authentication settings (the streaming
 - `api_key_env`: environment variable name to read when `auth: env`
 - `secret_ref`: companion secret entry name when `auth: secret_ref`
 - `default_headers`: optional headers to send on each request
+- `max_prompt_images`: override [images per prompt](providers/additional.md#images-per-prompt)
+  for a `generic`, `openresponses`, or dedicated `hf` connection. Use `auto`,
+  a positive integer, or `null` to disable count fitting.
 - `reasoning_field`: for `provider: generic` overlays, the top-level OpenAI
   Chat Completions request field that receives the final `reasoning` value.
   fast-agent passes the value through the OpenAI SDK's `extra_body` mechanism,
@@ -185,6 +211,8 @@ Common examples:
 - `min_p`
 - `max_tokens`
 - `reasoning`
+- `context_window`: active token budget, for example `128000`. This leaves the server's capacity in `metadata.context_window` unchanged.
+- `compact_at`: when to compact, for example `0.7` for 70% of the active window, or `90000` for a fixed token count.
 - `streaming_timeout`: positive seconds between provider stream events, or `none` to disable
 - `transport`
 - `service_tier`
@@ -202,6 +230,11 @@ Common fields:
 - `context_window`
 - `max_output_tokens`
 - `tokenizes`
+- `reasoning_effort_spec`: discovery stores the effort levels reported by
+  llama.cpp here, or `false` when the endpoint explicitly reports no effort
+  selector. Omit this field to inherit the profile's controls. This is distinct
+  from `defaults.reasoning`, which selects a value, and does not turn the
+  model's thinking on or off.
 - `managed_process_poll_folding`: whether automatic folding of repetitive
   quiet `poll_process` exchanges has been validated for this model. This is
   consulted when `shell_execution.managed_process_poll_history_folding` is
@@ -212,6 +245,9 @@ Common fields:
   `shell_execution.process_poll_max_wait_seconds` caps it instead. An explicit
   model-string `poll_period` takes precedence over this metadata and is rejected
   only if it exceeds an explicitly configured maximum.
+- `compaction_trigger_tokens`: input tokens at which auto-compaction fires (at least
+  1,000), e.g. to stay below a long-context price tier. A model-string `compact_at`
+  or `compaction.threshold` in config takes precedence.
 - `model_specific`: system-prompt text substituted for `{{model_specific}}` in
   the default instruction. Set it to an empty string to suppress the catalog
   text for the base model.
@@ -294,7 +330,7 @@ Overlays are home-local, so different environments can define different overlay 
 
 The easiest way to create a local overlay is the `fast-agent model llamacpp` command.
 
-It queries a llama.cpp-compatible server, discovers models from the models endpoint, reads runtime defaults from the props endpoint, and writes an overlay into the active fast-agent home. The generated overlay uses the `openresponses` provider, the normalized `/v1` base URL, the selected auth mode, and the discovered request defaults and metadata.
+It queries a llama.cpp-compatible server (probing `LLAMA_ARG_HOST`/`LLAMA_ARG_PORT`, `http://localhost:9931/v1`, and `http://localhost:8080/v1` in order when `--url` is omitted), discovers models from the models endpoint, reads runtime capabilities from the props endpoint, and writes an overlay into the active fast-agent home. The generated overlay uses the `openresponses` provider, the normalized `/v1` base URL, the selected auth mode, the discovered capability metadata, and a matched `profile:` when the model matches fast-agent's model catalog. Sampling defaults (`temperature`, `top_k`, `top_p`, `min_p`) are opt-in via `--include-sampling-defaults` so overlays do not freeze the server's sampling policy by default.
 
 ### Discover available models
 
@@ -319,6 +355,12 @@ fast-agent will:
 1. interrogate the selected model for runtime defaults
 1. generate an overlay manifest
 1. write it to `model-overlays/<name>.yaml`
+
+Selecting the same model and endpoint again in Live reuses the existing
+OpenResponses overlay without rewriting it. This preserves credentials,
+headers, request defaults, and any custom context window. To refresh a
+generated overlay's discovery metadata, run `fast-agent model llamacpp import`
+again without `--name`.
 
 ### Dry-run and print the generated YAML
 
@@ -390,7 +432,9 @@ If `auth: secret_ref`, make sure the referenced entry exists in `model-overlays.
 
 ### The model picker does not show my overlay
 
-Make sure the overlay file loads cleanly and includes valid YAML. Invalid overlay manifests are skipped with a warning.
+Check **My Models → Saved** first. **Ready** only lists models with the
+required credentials. If the name is missing from both tabs, check the active
+home directory and look for a YAML warning at startup.
 
 ### I want different endpoints for the same model
 

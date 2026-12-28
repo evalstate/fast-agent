@@ -2,39 +2,40 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from rich.text import Text
 
+from fast_agent.command_actions.runtime import PluginToolsState
 from fast_agent.commands.command_catalog import (
     command_usage_lines,
-    format_unknown_command_action,
-    normalize_command_action,
 )
 from fast_agent.commands.handlers._marketplace_argument_parsing import (
     PluginScope,
     optional_selector,
     parse_add_argument,
+    parse_remove_argument,
     parse_update_argument,
     resolve_registry_argument,
+)
+from fast_agent.commands.handlers._marketplace_common import (
+    dispatch_marketplace_command,
+    format_marketplace_updates,
 )
 from fast_agent.commands.handlers._text_formatting import (
     append_detail_line,
     append_heading,
     append_indexed_current_line,
     append_indexed_name_line,
-    append_revision_line,
-    append_status_line,
     append_warning_line,
     append_wrapped_text,
     format_display_path,
     indexed_row,
-    update_status_text,
 )
 from fast_agent.commands.handlers.shared import (
+    SelectionOption,
     add_info_messages,
     prompt_selection_after_message,
     unique_selection_options,
@@ -42,6 +43,7 @@ from fast_agent.commands.handlers.shared import (
 from fast_agent.commands.results import CommandOutcome
 from fast_agent.config import find_config_in_directory, get_settings
 from fast_agent.home import PREFERRED_CONFIG_FILENAME
+from fast_agent.interfaces import PluginToolsAware
 from fast_agent.marketplace.formatting import (
     format_installed_revision_display,
     format_source_provenance,
@@ -53,8 +55,10 @@ from fast_agent.plugins.configuration import (
     enable_plugin_in_config,
     enabled_plugins_by_scope,
     get_marketplace_url,
+    has_plugin_tools_enabled_override_in_config,
     installed_plugin_roots,
     resolve_registries,
+    set_plugin_tools_enabled_in_config,
 )
 from fast_agent.plugins.manifest import load_plugin_manifest
 from fast_agent.plugins.operations import (
@@ -69,7 +73,6 @@ from fast_agent.plugins.operations import (
     select_plugin_updates,
 )
 from fast_agent.plugins.provenance import format_revision_short
-from fast_agent.utils.action_normalization import is_help_flag
 from fast_agent.utils.async_utils import run_in_thread
 from fast_agent.utils.text import strip_to_none
 
@@ -242,15 +245,10 @@ def _format_local_plugins(*, plugins_dir: Path, plugins: Sequence[LocalPlugin]) 
 
     content.append_text(Text("Browse marketplace plugins with /plugins available", style="dim"))
     content.append("\n")
-    content.append_text(
-        Text("Remove project plugins with /plugins remove <number|name>", style="dim")
-    )
+    content.append_text(Text("Remove global plugins with /plugins remove <name>", style="dim"))
     content.append("\n")
     content.append_text(
-        Text(
-            "Remove global plugins with fast-agent plugins remove <number|name> --global",
-            style="dim",
-        )
+        Text("Remove project plugins with /plugins remove <name> --project", style="dim")
     )
     return content
 
@@ -376,18 +374,13 @@ def _format_installed_plugins(
 
     content.append_text(Text("Browse marketplace plugins with /plugins available", style="dim"))
     content.append("\n")
-    content.append_text(
-        Text("Remove project plugins with /plugins remove <number|name>", style="dim")
-    )
+    content.append_text(Text("Remove global plugins with /plugins remove <name>", style="dim"))
     content.append("\n")
     content.append_text(
-        Text(
-            "Remove global plugins with fast-agent plugins remove <number|name> --global",
-            style="dim",
-        )
+        Text("Remove project plugins with /plugins remove <name> --project", style="dim")
     )
     content.append("\n")
-    content.append_text(Text("Update both scopes with /plugins update all --yes", style="dim"))
+    content.append_text(Text("Update both scopes with /plugins update", style="dim"))
     content.append("\n")
     content.append_text(
         Text(
@@ -558,7 +551,7 @@ async def _select_plugin_install_target(
             )
         return target
     if not interactive:
-        return targets["project"]
+        return targets.get("global") or targets["project"]
 
     default_scope: PluginScope = "global" if "global" in targets else "project"
     selected_scope = await prompt_selection_after_message(
@@ -570,6 +563,16 @@ async def _select_plugin_install_target(
         options=[scope for scope in ("global", "project") if scope in targets],
         allow_cancel=True,
         default=default_scope,
+        sheet_title="install plugin scope",
+        sheet_options=[
+            SelectionOption(
+                value=scope,
+                label=scope,
+                meta=str(targets[scope].plugins_dir),
+            )
+            for scope in ("global", "project")
+            if scope in targets
+        ],
     )
     if selected_scope not in ("global", "project"):
         return None
@@ -602,7 +605,7 @@ def _add_plugin_install_guidance(
     add_info_messages(
         outcome,
         (
-            "Install globally with `/plugins add <number|name> --global`.",
+            "Install globally (default) with `/plugins add <number|name>`.",
             "Install for this project with `/plugins add <number|name> --project`.",
         ),
         right_info="plugins",
@@ -611,38 +614,13 @@ def _add_plugin_install_guidance(
 
 
 def _format_update_results(updates: Sequence[PluginUpdateInfo], *, title: str) -> Text:
-    content = Text()
-    append_heading(content, title)
-    if not updates:
-        append_warning_line(content, "No managed plugins found.")
-        return content
-
-    for update in updates:
-        append_indexed_name_line(content, update.index, update.name)
-
-        append_detail_line(
-            content,
-            "source",
-            format_display_path(update.plugin_dir),
-            value_style="dim green",
-        )
-
-        append_revision_line(
-            content,
-            update.current_revision,
-            update.available_revision,
-            format_revision=format_revision_short,
-        )
-
-        status = update_status_text(
-            update.status,
-            detail=update.detail,
-        )
-
-        append_status_line(content, status)
-        content.append("\n")
-
-    return content
+    return format_marketplace_updates(
+        updates,
+        title=title,
+        empty_message="No managed plugins found.",
+        dir_attr="plugin_dir",
+        format_revision=format_revision_short,
+    )
 
 
 def _plugin_updates_for_scope(
@@ -662,8 +640,31 @@ def _plugin_update_title(title: str, scope: PluginScope | None) -> str:
     return f"{title} ({scope or 'project + global'}):"
 
 
-def _refresh_provider_plugins(ctx: CommandContext, config_path: Path) -> None:
-    settings = get_settings(config_path=str(config_path))
+def _refresh_provider_plugins(
+    ctx: CommandContext,
+    config_path: Path,
+    *,
+    force_reload: bool = False,
+) -> None:
+    home_override: str | None = None
+    no_home = False
+    if ctx.settings is not None:
+        no_home = ctx.settings._fast_agent_no_home
+        if ctx.settings._fast_agent_home_source == "cli" and ctx.settings._fast_agent_home:
+            home_override = ctx.settings._fast_agent_home
+    settings = get_settings(
+        config_path=str(config_path),
+        home=home_override,
+        no_home=no_home,
+    )
+    if ctx.settings is not None:
+        ctx.settings._plugin_tools = settings._plugin_tools
+        ctx.settings._plugin_post_user_turn = settings._plugin_post_user_turn
+        ctx.settings._plugin_tool_call_review = settings._plugin_tool_call_review
+        ctx.settings.plugins.config = {
+            name: dict(values) for name, values in settings.plugins.config.items()
+        }
+        ctx.settings.plugins.tools_enabled = dict(settings.plugins.tools_enabled)
     provider = ctx.agent_provider
     if isinstance(provider, _PluginCommandProvider):
         provider.set_plugin_commands(settings.commands, base_path=config_path.parent)
@@ -672,6 +673,103 @@ def _refresh_provider_plugins(ctx: CommandContext, config_path: Path) -> None:
             settings._plugin_post_user_turn,
             config=settings.plugins.config,
         )
+    for agent in provider.registered_agents().values():
+        if isinstance(agent, PluginToolsAware):
+            agent.set_plugin_tools(
+                settings._plugin_tools,
+                config=settings.plugins.config,
+                force_reload=force_reload,
+            )
+
+
+def _resolve_enabled_plugin_manifest(
+    ctx: CommandContext,
+    plugin_name: str,
+) -> tuple[bool, bool, bool]:
+    """Return ``(is_enabled, enabled_in_project, manifest_tools_enabled)`` for a plugin."""
+    settings = ctx.resolve_settings()
+    home_enabled, project_enabled = enabled_plugins_by_scope(settings)
+    in_project = plugin_name in project_enabled
+    in_home = plugin_name in home_enabled
+    if not (in_project or in_home):
+        return False, False, True
+
+    home_paths = resolve_home_paths(settings)
+    roots = dict(installed_plugin_roots(settings, project_plugins=home_paths.plugins))
+    search_roots: list[Path] = []
+    if in_project and "project" in roots:
+        search_roots.append(roots["project"])
+    if in_home and "global" in roots:
+        search_roots.append(roots["global"])
+    for root in search_roots:
+        for entry in list_local_plugins(destination_root=root):
+            if entry.manifest is not None and entry.manifest.name == plugin_name:
+                return True, in_project, entry.manifest.tools_enabled
+    return True, in_project, True
+
+
+async def get_plugin_tools_state(
+    ctx: CommandContext,
+    *,
+    plugin_name: str,
+) -> PluginToolsState:
+    """Inspect whether an enabled plugin's tools are currently exposed to agents."""
+    is_enabled, _in_project, manifest_default = _resolve_enabled_plugin_manifest(ctx, plugin_name)
+    if not is_enabled:
+        raise ValueError(f"Plugin '{plugin_name}' is not enabled.")
+    settings = ctx.resolve_settings()
+    effective_enabled = settings.plugins.tools_enabled.get(plugin_name, manifest_default)
+    tool_names = tuple(
+        spec.name for spec in settings._plugin_tools if spec.plugin_name == plugin_name
+    )
+    return PluginToolsState(
+        plugin_name=plugin_name,
+        enabled=effective_enabled,
+        tool_names=tool_names,
+        config_path=None,
+    )
+
+
+async def set_plugin_tools_enabled(
+    ctx: CommandContext,
+    *,
+    plugin_name: str,
+    enabled: bool,
+) -> PluginToolsState:
+    """Persist and immediately apply a plugin's tool-exposure state on live agents."""
+    is_enabled, in_project, _manifest_default = _resolve_enabled_plugin_manifest(ctx, plugin_name)
+    if not is_enabled:
+        raise ValueError(f"Plugin '{plugin_name}' is not enabled.")
+
+    targets = _plugin_install_targets(ctx)
+    project_config = targets["project"].config_path
+    global_target = targets.get("global")
+    if (
+        in_project
+        or global_target is None
+        or has_plugin_tools_enabled_override_in_config(project_config, plugin_name)
+    ):
+        target_config = project_config
+    else:
+        target_config = global_target.config_path
+
+    set_plugin_tools_enabled_in_config(target_config, plugin_name, enabled)
+    _refresh_provider_plugins(ctx, project_config, force_reload=False)
+
+    refreshed_settings = ctx.resolve_settings()
+    effective_enabled = refreshed_settings.plugins.tools_enabled.get(
+        plugin_name,
+        _manifest_default,
+    )
+    tool_names = tuple(
+        spec.name for spec in refreshed_settings._plugin_tools if spec.plugin_name == plugin_name
+    )
+    return PluginToolsState(
+        plugin_name=plugin_name,
+        enabled=effective_enabled,
+        tool_names=tool_names,
+        config_path=target_config,
+    )
 
 
 async def handle_list_plugins(ctx: CommandContext, *, agent_name: str) -> CommandOutcome:
@@ -777,6 +875,15 @@ async def _select_plugin_for_add(
         prompt="Install plugin by number or name (empty to cancel): ",
         options=_plugin_selection_options(plugins),
         allow_cancel=True,
+        sheet_title="install plugin",
+        sheet_options=[
+            SelectionOption(
+                value=entry.name,
+                label=entry.name,
+                meta=entry.description or "",
+            )
+            for entry in plugins
+        ],
     )
 
 
@@ -885,23 +992,47 @@ async def handle_remove_plugin(
     interactive: bool = True,
 ) -> CommandOutcome:
     outcome = CommandOutcome()
+    parsed = parse_remove_argument(argument, allow_scope=True)
+    if parsed.error is not None:
+        outcome.add_message(parsed.error, channel="warning")
+        return outcome
+
     settings = ctx.resolve_settings()
-    home_paths = resolve_home_paths(settings)
-    config_path = _config_path_for_settings(ctx)
-    plugins = list_local_plugins(destination_root=home_paths.plugins)
+    if ctx.no_home or settings._fast_agent_no_home:
+        outcome.add_message(
+            "Plugin removal is disabled in no_home mode.",
+            channel="error",
+        )
+        return outcome
+
+    targets = _plugin_install_targets(ctx)
+    if parsed.scope is not None:
+        target = targets.get(parsed.scope)
+        if target is None:
+            outcome.add_message(
+                "Global plugin installs are unavailable in this environment.",
+                channel="error",
+            )
+            return outcome
+    else:
+        target = targets.get("global") or targets["project"]
+
+    active_config_path = _config_path_for_settings(ctx)
+    plugins = list_local_plugins(destination_root=target.plugins_dir)
 
     if not plugins:
         outcome.add_message("No local plugins to remove.", channel="warning")
         return outcome
 
-    selection = optional_selector(argument)
+    selection = parsed.selector
     if not selection:
-        content = _format_local_plugins(plugins_dir=home_paths.plugins, plugins=plugins)
+        content = _format_local_plugins(plugins_dir=target.plugins_dir, plugins=plugins)
+        scope_flag = " --project" if target.scope == "project" else ""
         if not interactive:
             outcome.add_message(content, right_info="plugins", agent_name=agent_name)
             add_info_messages(
                 outcome,
-                ("Remove with `/plugins remove <number|name>`.",),
+                (f"Remove with `/plugins remove <number|name>{scope_flag}`.",),
                 right_info="plugins",
                 agent_name=agent_name,
             )
@@ -915,6 +1046,19 @@ async def handle_remove_plugin(
             prompt="Remove plugin by number or name (empty to cancel): ",
             options=_local_plugin_selection_options(plugins),
             allow_cancel=True,
+            sheet_title="remove plugin",
+            sheet_options=[
+                SelectionOption(
+                    value=entry.name,
+                    label=entry.name,
+                    meta=(
+                        entry.manifest.description
+                        if entry.manifest and entry.manifest.description
+                        else entry.plugin_dir.name
+                    ),
+                )
+                for entry in plugins
+            ],
         )
         if selection is None:
             return outcome
@@ -925,9 +1069,9 @@ async def handle_remove_plugin(
         return outcome
 
     try:
-        remove_local_plugin(selected.plugin_dir, destination_root=home_paths.plugins)
-        disable_plugin_in_config(config_path, selected.name)
-        _refresh_provider_plugins(ctx, config_path)
+        remove_local_plugin(selected.plugin_dir, destination_root=target.plugins_dir)
+        disable_plugin_in_config(target.config_path, selected.name)
+        _refresh_provider_plugins(ctx, active_config_path)
     except Exception as exc:
         outcome.add_message(f"Failed to remove plugin: {exc}", channel="error")
         return outcome
@@ -955,27 +1099,55 @@ async def handle_update_plugin(
         return outcome
 
     settings = ctx.resolve_settings()
-    home_paths = resolve_home_paths(settings)
-    roots = installed_plugin_roots(settings, project_plugins=home_paths.plugins)
-    if parsed.scope is not None and all(scope != parsed.scope for scope, _ in roots):
+    if ctx.no_home or settings._fast_agent_no_home:
         outcome.add_message(
-            f"Plugin {parsed.scope} scope is unavailable.",
+            "Plugin updates are disabled in no_home mode.",
             channel="error",
         )
         return outcome
+
+    home_paths = resolve_home_paths(settings)
+    roots = installed_plugin_roots(settings, project_plugins=home_paths.plugins)
+    scoped_roots = roots
+    if parsed.scope is not None and all(scope != parsed.scope for scope, _ in roots):
+        global_home_value = (
+            strip_to_none(settings._fast_agent_global_plugin_home)
+            if parsed.scope == "global"
+            else None
+        )
+        if global_home_value is not None:
+            scoped_roots = [("global", Path(global_home_value).expanduser() / "plugins")]
+        else:
+            outcome.add_message(
+                f"Plugin {parsed.scope} scope is unavailable.",
+                channel="error",
+            )
+            return outcome
     all_updates = await run_in_thread(
         check_plugin_updates_in_roots,
         destination_roots=[root for _, root in roots],
     )
-    updates = _plugin_updates_for_scope(all_updates, roots, parsed.scope)
+    updates = _plugin_updates_for_scope(all_updates, scoped_roots, parsed.scope)
 
-    if parsed.selector is None:
+    if parsed.selector is not None and parsed.selector.strip().lower() != "all":
+        selected = select_plugin_updates(updates, parsed.selector)
+        if not selected:
+            scope_suffix = f" in {parsed.scope} scope" if parsed.scope is not None else ""
+            outcome.add_message(
+                f"Plugin not found{scope_suffix}: {parsed.selector}",
+                channel="error",
+            )
+            return outcome
+    else:
+        selected = updates
+
+    if parsed.check:
         apply_hint = (
-            "Apply with `/plugins update <number|name|all> [--global|--project] [--force] [--yes]`."
+            "Apply with `/plugins update [<number|name|all>] [--global|--project] [--force]`."
         )
         outcome.add_message(
             _format_update_results(
-                updates,
+                selected,
                 title=_plugin_update_title("Plugin update check", parsed.scope),
             ),
             right_info="plugins",
@@ -989,27 +1161,12 @@ async def handle_update_plugin(
         )
         return outcome
 
-    selected = select_plugin_updates(updates, parsed.selector)
     if not selected:
-        scope_suffix = f" in {parsed.scope} scope" if parsed.scope is not None else ""
-        outcome.add_message(
-            f"Plugin not found{scope_suffix}: {parsed.selector}",
-            channel="error",
-        )
-        return outcome
-
-    if len(selected) > 1 and not parsed.yes:
         outcome.add_message(
             _format_update_results(
-                selected,
-                title=_plugin_update_title("Update plan", parsed.scope),
+                [],
+                title=_plugin_update_title("Plugin update results", parsed.scope),
             ),
-            right_info="plugins",
-            agent_name=agent_name,
-        )
-        outcome.add_message(
-            "Multiple plugins selected. Re-run with `--yes` to apply updates.",
-            channel="warning",
             right_info="plugins",
             agent_name=agent_name,
         )
@@ -1025,7 +1182,7 @@ async def handle_update_plugin(
         agent_name=agent_name,
     )
     if any(is_update_applied(update.status) for update in applied):
-        _refresh_provider_plugins(ctx, _config_path_for_settings(ctx))
+        _refresh_provider_plugins(ctx, _config_path_for_settings(ctx), force_reload=True)
     return outcome
 
 
@@ -1082,65 +1239,6 @@ async def handle_set_plugins_registry(
     return outcome
 
 
-type _PluginsActionHandler = Callable[
-    ["CommandContext", str, str | None],
-    Awaitable[CommandOutcome],
-]
-
-
-async def _handle_plugins_list_action(
-    ctx: "CommandContext",
-    agent_name: str,
-    _argument: str | None,
-) -> CommandOutcome:
-    return await handle_list_plugins(ctx, agent_name=agent_name)
-
-
-async def _handle_plugins_available_action(
-    ctx: "CommandContext",
-    agent_name: str,
-    _argument: str | None,
-) -> CommandOutcome:
-    return await handle_list_marketplace_plugins(ctx, agent_name=agent_name)
-
-
-async def _handle_plugins_remove_action(
-    ctx: "CommandContext",
-    agent_name: str,
-    argument: str | None,
-) -> CommandOutcome:
-    return await handle_remove_plugin(ctx, agent_name=agent_name, argument=argument)
-
-
-async def _handle_plugins_update_action(
-    ctx: "CommandContext",
-    agent_name: str,
-    argument: str | None,
-) -> CommandOutcome:
-    return await handle_update_plugin(ctx, agent_name=agent_name, argument=argument)
-
-
-async def _handle_plugins_registry_action(
-    ctx: "CommandContext",
-    agent_name: str,
-    argument: str | None,
-) -> CommandOutcome:
-    return await handle_set_plugins_registry(
-        ctx,
-        argument=argument,
-        agent_name=agent_name,
-    )
-
-
-_PLUGINS_ACTION_HANDLERS: dict[str, _PluginsActionHandler] = {
-    "list": _handle_plugins_list_action,
-    "available": _handle_plugins_available_action,
-    "remove": _handle_plugins_remove_action,
-    "update": _handle_plugins_update_action,
-    "registry": _handle_plugins_registry_action,
-}
-
-
 async def handle_plugins_command(
     ctx: CommandContext,
     *,
@@ -1149,34 +1247,25 @@ async def handle_plugins_command(
     argument: str | None,
     interactive: bool = True,
 ) -> CommandOutcome:
-    normalized = normalize_command_action("plugins", action)
-
-    if is_help_flag(action) or is_help_flag(argument):
-        return handle_plugins_help(agent_name=agent_name)
-
-    if normalized == "add":
-        return await handle_add_plugin(
-            ctx,
-            agent_name=agent_name,
-            argument=argument,
-            interactive=interactive,
-        )
-
-    handler = _PLUGINS_ACTION_HANDLERS.get(normalized)
-    if handler is not None:
-        return await handler(ctx, agent_name, argument)
-
-    outcome = CommandOutcome()
-    outcome.add_message(
-        format_unknown_command_action("plugins", normalized),
-        channel="warning",
-        right_info="plugins",
+    return await dispatch_marketplace_command(
+        ctx,
+        command_name="plugins",
+        action=action,
+        argument=argument,
+        help_handler=lambda: handle_plugins_help(agent_name=agent_name),
         agent_name=agent_name,
+        handlers={
+            "list": lambda: handle_list_plugins(ctx, agent_name=agent_name),
+            "available": lambda: handle_list_marketplace_plugins(ctx, agent_name=agent_name),
+            "add": lambda: handle_add_plugin(
+                ctx, agent_name=agent_name, argument=argument, interactive=interactive
+            ),
+            "remove": lambda: handle_remove_plugin(
+                ctx, agent_name=agent_name, argument=argument, interactive=interactive
+            ),
+            "update": lambda: handle_update_plugin(ctx, agent_name=agent_name, argument=argument),
+            "registry": lambda: handle_set_plugins_registry(
+                ctx, argument=argument, agent_name=agent_name
+            ),
+        },
     )
-    add_info_messages(
-        outcome,
-        ("\n".join(command_usage_lines("plugins")),),
-        right_info="plugins",
-        agent_name=agent_name,
-    )
-    return outcome

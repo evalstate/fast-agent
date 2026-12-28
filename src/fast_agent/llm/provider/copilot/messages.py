@@ -2,44 +2,41 @@
 
 from __future__ import annotations
 
-from contextvars import ContextVar
+from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
-from uuid import uuid4
 
 from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient, omit
 
 from fast_agent.config import AnthropicSettings
+from fast_agent.event_progress import ProgressAction
+from fast_agent.llm.compaction_support import CompactionSupport
 from fast_agent.llm.provider.anthropic.llm_anthropic import AnthropicLLM, CacheTTL
 from fast_agent.llm.provider.copilot import broker
-from fast_agent.llm.provider.copilot.broker import CopilotEndpoint, copilot_settings
-from fast_agent.llm.provider.copilot.images import CopilotImageUploads
+from fast_agent.llm.provider.copilot.broker import copilot_settings
+from fast_agent.llm.provider.copilot.images import MAX_MESSAGES_URL_IMAGES, CopilotImageUploads
 from fast_agent.llm.provider.copilot.models import get_copilot_model
-from fast_agent.llm.provider.copilot.policy import apply_policy, reject_overrides
+from fast_agent.llm.provider.copilot.policy import apply_policy, contains_type, reject_overrides
+from fast_agent.llm.provider.image_observations import finish_image_uploads
 from fast_agent.llm.provider_types import Provider
 
 if TYPE_CHECKING:
     from anthropic.types.beta import BetaMessageParam
 
-    from fast_agent.llm.provider.anthropic.llm_anthropic import _AnthropicCompletionRequest
+    from fast_agent.llm.provider.request_images import ImageBudget, ImageFitReport
     from fast_agent.llm.structured_output_mode import StructuredOutputMode
-    from fast_agent.types import PromptMessageExtended, RequestParams
+    from fast_agent.types import RequestParams
 
 
-class CopilotMessagesLLM(AnthropicLLM):
-    config_section = "copilot"
-
+class CopilotMessagesLLM(broker.CopilotProviderMixin, AnthropicLLM):
     def __init__(self, **kwargs: Any) -> None:
         reject_overrides(kwargs)
         if kwargs.get("web_search") or kwargs.get("web_fetch"):
             raise ValueError("Copilot provider web tools are not supported.")
         if kwargs.get("transport") not in (None, "sse"):
             raise ValueError("Copilot Messages only supports SSE.")
-        self._copilot_owner_id = uuid4().hex
+        self._init_copilot_endpoint("copilot_messages_endpoint")
         self._image_uploads = CopilotImageUploads()
-        self._copilot_endpoint: ContextVar[CopilotEndpoint] = ContextVar(
-            "copilot_messages_endpoint"
-        )
         super().__init__(**kwargs)
         spec = get_copilot_model(self.default_request_params.model or "")
         if spec.wire_api != "messages":
@@ -49,25 +46,16 @@ class CopilotMessagesLLM(AnthropicLLM):
     def provider_identity(cls) -> Provider:
         return Provider.COPILOT
 
-    def _get_provider_config(self) -> None:
-        return None
-
     def _anthropic_settings(self) -> None:
         return None
 
     def _provider_config_fallback_sections(self) -> tuple[str, ...]:
         return ()
 
-    def validate_provider_credentials(self) -> None:
-        # Credentials exist only after an asynchronous broker resolution.
-        return None
-
     async def _prepare_anthropic_client(self, model: str) -> None:
         if self.provider_managed_mcp_state.has_servers():
             raise ValueError("Copilot native MCP is not supported.")
-        endpoint = await broker.get_copilot_broker(self.context).resolve(
-            model, owner_id=self._copilot_owner_id, transport="sse"
-        )
+        endpoint = await self._resolve_copilot_endpoint(self.context, model, "sse")
         self._copilot_endpoint.set(endpoint)
 
     def _provider_base_url(self) -> str:
@@ -82,7 +70,9 @@ class CopilotMessagesLLM(AnthropicLLM):
         # header so it sends none; the omit sentinel also satisfies SDK auth
         # validation without borrowing environment credentials.
         headers: dict[str, Any] = {**endpoint.headers, "X-Api-Key": omit}
-        http_client = DefaultAsyncHttpxClient(trust_env=False, follow_redirects=False)
+        http_client = DefaultAsyncHttpxClient(
+            verify=self._provider_ssl_context, trust_env=False, follow_redirects=False
+        )
         # The pinned Anthropic SDK installs environment proxy mounts even when
         # trust_env=False. Keep its default transport/limits, but remove those routes.
         http_client._mounts.clear()
@@ -98,32 +88,82 @@ class CopilotMessagesLLM(AnthropicLLM):
         client._custom_headers = headers
         return client
 
-    async def _prepare_anthropic_completion_request(
-        self,
-        anthropic: Any,
-        message_param: BetaMessageParam,
-        request_params: RequestParams | None,
-        pre_messages: list[BetaMessageParam] | None,
-        history: list[PromptMessageExtended] | None,
-        current_extended: PromptMessageExtended | None,
-    ) -> _AnthropicCompletionRequest:
-        request = await super()._prepare_anthropic_completion_request(
-            anthropic, message_param, request_params, pre_messages, history, current_extended
+    def _anthropic_image_budget(self) -> ImageBudget:
+        return replace(
+            super()._anthropic_image_budget(),
+            url_image_slots=MAX_MESSAGES_URL_IMAGES,
+            max_url_images=MAX_MESSAGES_URL_IMAGES,
         )
+
+    def _anthropic_413_retry_budget(self, sent_bytes: int) -> ImageBudget:
+        return replace(
+            super()._anthropic_413_retry_budget(sent_bytes),
+            url_image_slots=MAX_MESSAGES_URL_IMAGES,
+            max_url_images=MAX_MESSAGES_URL_IMAGES,
+        )
+
+    async def _upload_messages_with_fallback(
+        self,
+        arguments: dict[str, Any],
+        budget: ImageBudget,
+        report: ImageFitReport,
+    ) -> tuple[dict[str, Any], ImageFitReport]:
         endpoint = self._copilot_endpoint.get()
         normalized = await self._image_uploads.normalize(
-            {"messages": request.messages},
+            {"messages": arguments["messages"]},
             endpoint,
             on_progress=partial(self._log_upload_progress, model=endpoint.model_id, noun="image"),
         )
-        request.messages = cast("list[BetaMessageParam]", normalized["messages"])
-        return request
+        updated = {**arguments, "messages": cast("list[BetaMessageParam]", normalized["messages"])}
+        return finish_image_uploads(updated, report, self._image_fitter, budget, "messages")
+
+    async def _fit_anthropic_request_images(
+        self,
+        base_args: dict[str, Any],
+        *,
+        model: str,
+    ) -> tuple[dict[str, Any], ImageFitReport]:
+        fitted, report = await super()._fit_anthropic_request_images(base_args, model=model)
+        if not report.images:
+            return fitted, report
+        return await self._upload_messages_with_fallback(
+            fitted, self._anthropic_image_budget(), report
+        )
+
+    async def _prepare_anthropic_413_retry_arguments(
+        self,
+        arguments: dict[str, Any],
+        retry_budget: ImageBudget,
+        report: ImageFitReport,
+    ) -> tuple[dict[str, Any], ImageFitReport]:
+        arguments, report = await self._upload_messages_with_fallback(
+            arguments, retry_budget, report
+        )
+        extra_headers = arguments.get("extra_headers")
+        if (
+            isinstance(extra_headers, dict)
+            and "copilot-vision-request" in extra_headers
+            and not contains_type(arguments.get("messages"), {"image", "input_image", "image_url"})
+        ):
+            updated_headers = {
+                k: v for k, v in extra_headers.items() if k != "copilot-vision-request"
+            }
+            arguments = {**arguments, "extra_headers": updated_headers}
+        return arguments, report
 
     def supports_files_api(self) -> bool:
         return False
 
     def supports_web_tools(self) -> bool:
         return False
+
+    @property
+    def compaction_support(self) -> CompactionSupport:
+        # The gateway forwards the threshold beta but strips the on-demand one.
+        spec = get_copilot_model(self.default_request_params.model or "")
+        if spec.supports_threshold_compaction and self.compaction_mode != "client":
+            return CompactionSupport.IN_REQUEST
+        return CompactionSupport.CLIENT
 
     def supports_direct_anthropic_beta(self, feature: str) -> bool:
         # Verified against the gateway; other betas are accepted but untested or inert.
@@ -132,7 +172,15 @@ class CopilotMessagesLLM(AnthropicLLM):
     def _supports_native_json_schema(self, model: str) -> bool:
         # These models cannot use the legacy forced-tool structured-output fallback.
         # Native output_config.format does not require direct Anthropic beta headers.
-        return model in {"claude-opus-5.5", "claude-sonnet-5.5", "claude-haiku-5.5"}
+        return model in {
+            "claude-fable-5.1",
+            "claude-fable-5.2",
+            "claude-opus-5.5",
+            "claude-opus-5.6",
+            "claude-sonnet-5.5",
+            "claude-sonnet-5.6",
+            "claude-haiku-5.5",
+        }
 
     def _get_cache_mode(self) -> str:
         return copilot_settings(self.context).cache_mode
@@ -185,4 +233,9 @@ class CopilotMessagesLLM(AnthropicLLM):
         arguments = super().prepare_provider_arguments(base_args, request_params, exclude_fields)
         spec = get_copilot_model(self.default_request_params.model or "")
         endpoint = self._copilot_endpoint.get()
-        return apply_policy(arguments, spec, endpoint.headers)
+        return apply_policy(
+            arguments,
+            spec,
+            endpoint.headers,
+            agent_initiated=self.verb == ProgressAction.WARMING_CACHE,
+        )

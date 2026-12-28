@@ -26,6 +26,9 @@ FAST_AGENT_REPO_PATH=../fast-agent uv run python docs/generate_reference_docs.py
 ```
 
 Generated files are written to `docs/_generated/` and included in pages via `pymdownx.snippets`.
+`exclude_docs` in `docs/zensical.toml` keeps them from being published as standalone pages.
+When moving or merging a page, delete it and add an entry to the `redirect_maps` table in
+`docs/zensical.toml` so existing links keep working.
 
 ## Source-Backed Config Values
 
@@ -39,3 +42,14 @@ hand.
 Keep the annotated setup template in `examples/setup/fast-agent.yaml`; packaged setup resources are
 copied from there during build. When setup defaults mirror code-owned settings, add focused tests so
 the sample config and generated docs fail visibly if the code default changes.
+
+The PTC-on model list and provider-specific exceptions are generated from
+`ModelParameters.ptc_enabled` in the bundled catalog and its provider overrides.
+Include `_generated/ptc_model_defaults.md` only in the configuration reference.
+Elsewhere, link to [PTC model defaults](config_file.md#ptc-model-defaults).
+The unit suite checks that the committed snippet matches the catalog.
+
+Keep the [`go` command reference](go_command.md) independent of individual
+models. Use the configured default or shell variables in examples. Put
+checkpoint-specific commands and compatibility notes in the relevant
+provider guide and link to it rather than embedding model lists.

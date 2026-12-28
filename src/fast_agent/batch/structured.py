@@ -11,6 +11,7 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
+from dataclasses import fields as dataclass_fields
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO, TypeAlias, cast
@@ -193,16 +194,7 @@ class _ParallelChunkMonitor:
 
 def _snapshot_usage_totals(totals: BatchUsageTotals) -> _UsageTotalsSnapshot:
     return _UsageTotalsSnapshot(
-        prompt_tokens=totals.prompt_tokens,
-        completion_tokens=totals.completion_tokens,
-        total_tokens=totals.total_tokens,
-        reasoning_tokens=totals.reasoning_tokens,
-        tool_use_prompt_tokens=totals.tool_use_prompt_tokens,
-        tool_calls=totals.tool_calls,
-        rows_with_usage=totals.rows_with_usage,
-        cache_read_tokens=totals.cache_read_tokens,
-        cache_write_tokens=totals.cache_write_tokens,
-        rows_with_cache_activity=totals.rows_with_cache_activity,
+        **{name.name: getattr(totals, name.name) for name in dataclass_fields(_UsageTotalsSnapshot)}
     )
 
 
@@ -218,6 +210,18 @@ def _snapshot_chunk_summary(summary: BatchSummary) -> _ChunkMonitorSnapshot:
     )
 
 
+_OPTIONAL_USAGE_FIELDS = (
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "reasoning_tokens",
+    "tool_use_prompt_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+)
+_COUNTER_USAGE_FIELDS = ("tool_calls", "rows_with_usage", "rows_with_cache_activity")
+
+
 def _add_usage_totals_delta(
     target: BatchUsageTotals,
     *,
@@ -225,47 +229,18 @@ def _add_usage_totals_delta(
     previous: _UsageTotalsSnapshot,
 ) -> None:
     had_usage = target.rows_with_usage > 0
-    target.prompt_tokens = _add_optional_delta(
-        target.prompt_tokens, current.prompt_tokens, previous.prompt_tokens, had_usage=had_usage
-    )
-    target.completion_tokens = _add_optional_delta(
-        target.completion_tokens,
-        current.completion_tokens,
-        previous.completion_tokens,
-        had_usage=had_usage,
-    )
-    target.total_tokens = _add_optional_delta(
-        target.total_tokens, current.total_tokens, previous.total_tokens, had_usage=had_usage
-    )
-    target.reasoning_tokens = _add_optional_delta(
-        target.reasoning_tokens,
-        current.reasoning_tokens,
-        previous.reasoning_tokens,
-        had_usage=had_usage,
-    )
-    target.tool_use_prompt_tokens = _add_optional_delta(
-        target.tool_use_prompt_tokens,
-        current.tool_use_prompt_tokens,
-        previous.tool_use_prompt_tokens,
-        had_usage=had_usage,
-    )
-    target.tool_calls += current.tool_calls - previous.tool_calls
-    target.rows_with_usage += current.rows_with_usage - previous.rows_with_usage
-    target.cache_read_tokens = _add_optional_delta(
-        target.cache_read_tokens,
-        current.cache_read_tokens,
-        previous.cache_read_tokens,
-        had_usage=had_usage,
-    )
-    target.cache_write_tokens = _add_optional_delta(
-        target.cache_write_tokens,
-        current.cache_write_tokens,
-        previous.cache_write_tokens,
-        had_usage=had_usage,
-    )
-    target.rows_with_cache_activity += (
-        current.rows_with_cache_activity - previous.rows_with_cache_activity
-    )
+    for name in _OPTIONAL_USAGE_FIELDS:
+        delta = _add_optional_delta(
+            getattr(target, name),
+            getattr(current, name),
+            getattr(previous, name),
+            had_usage=had_usage,
+        )
+        setattr(target, name, delta)
+    for name in _COUNTER_USAGE_FIELDS:
+        setattr(
+            target, name, getattr(target, name) + getattr(current, name) - getattr(previous, name)
+        )
 
 
 def _add_optional_delta(
@@ -1650,6 +1625,41 @@ def _merge_jsonl_chunks(source_paths: list[Path], output_path: Path, work_dir: P
     tmp_path.replace(output_path)
 
 
+def _parallel_summary_header(
+    options: StructuredBatchOptions,
+    *,
+    agent: Any,
+    structured_output: bool,
+    worker_count: int,
+    chunk_count: int,
+    work_dir: Path,
+    started_at: str,
+    completed_at: str,
+) -> dict[str, Any]:
+    return {
+        "model": options.model,
+        "input": str(options.input_path),
+        "output": str(options.output_path),
+        "schema": str(options.schema_source) if options.schema_source is not None else None,
+        "schema_model": options.schema_model,
+        "instruction": str(options.instruction_source) if options.instruction_source else None,
+        "agent_card": options.agent_card_source,
+        "agent": agent,
+        "template": str(options.template_source) if options.template_source else "<default>",
+        "shell_runtime": options.shell_runtime,
+        "output_mode": "structured" if structured_output else "text",
+        "export_traces": None,
+        "hf_dataset": None,
+        "hf_dataset_path": None,
+        "parallel": worker_count,
+        "worker_count": worker_count,
+        "chunk_count": chunk_count,
+        "work_dir": str(work_dir),
+        "started_at": started_at,
+        "completed_at": completed_at,
+    }
+
+
 def _merge_parallel_summaries(
     *,
     options: StructuredBatchOptions,
@@ -1663,30 +1673,19 @@ def _merge_parallel_summaries(
     chunks: list[BatchChunk],
     chunk_summaries: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    schema_source = load_schema_source(options)
     processed_rows = sum(_summary_int(summary, "processed_rows") for summary in chunk_summaries)
     usage_totals = merge_usage_totals_from_summaries(chunk_summaries)
-    payload: dict[str, Any] = {
-        "model": options.model,
-        "input": str(options.input_path),
-        "output": str(options.output_path),
-        "schema": str(options.schema_source) if options.schema_source is not None else None,
-        "schema_model": options.schema_model,
-        "instruction": str(options.instruction_source) if options.instruction_source else None,
-        "agent_card": options.agent_card_source,
-        "agent": _first_summary_value(chunk_summaries, "agent"),
-        "template": str(options.template_source) if options.template_source else "<default>",
-        "shell_runtime": options.shell_runtime,
-        "output_mode": "structured" if schema_source is not None else "text",
-        "export_traces": None,
-        "hf_dataset": None,
-        "hf_dataset_path": None,
-        "parallel": worker_count,
-        "worker_count": worker_count,
-        "chunk_count": len(chunks),
-        "work_dir": str(work_dir),
-        "started_at": started_at,
-        "completed_at": completed_at,
+    return {
+        **_parallel_summary_header(
+            options,
+            agent=_first_summary_value(chunk_summaries, "agent"),
+            structured_output=load_schema_source(options) is not None,
+            worker_count=worker_count,
+            chunk_count=len(chunks),
+            work_dir=work_dir,
+            started_at=started_at,
+            completed_at=completed_at,
+        ),
         "input_rows": input_rows,
         "selected_rows": selected_rows,
         "processed_rows": processed_rows,
@@ -1706,7 +1705,6 @@ def _merge_parallel_summaries(
             for chunk in chunks
         ],
     }
-    return payload
 
 
 def _empty_parallel_summary(
@@ -1717,31 +1715,18 @@ def _empty_parallel_summary(
     *,
     worker_count: int,
 ) -> dict[str, Any]:
-    completed_at = utc_now_iso()
     usage_totals = BatchUsageTotals()
     return {
-        "model": options.model,
-        "input": str(options.input_path),
-        "output": str(options.output_path),
-        "schema": str(options.schema_source) if options.schema_source is not None else None,
-        "schema_model": options.schema_model,
-        "instruction": str(options.instruction_source) if options.instruction_source else None,
-        "agent_card": options.agent_card_source,
-        "agent": None,
-        "template": str(options.template_source) if options.template_source else "<default>",
-        "shell_runtime": options.shell_runtime,
-        "output_mode": "structured"
-        if options.schema_source is not None or options.schema_model is not None
-        else "text",
-        "export_traces": None,
-        "hf_dataset": None,
-        "hf_dataset_path": None,
-        "parallel": worker_count,
-        "worker_count": worker_count,
-        "chunk_count": 0,
-        "work_dir": str(work_dir),
-        "started_at": started_at,
-        "completed_at": completed_at,
+        **_parallel_summary_header(
+            options,
+            agent=None,
+            structured_output=options.schema_source is not None or options.schema_model is not None,
+            worker_count=worker_count,
+            chunk_count=0,
+            work_dir=work_dir,
+            started_at=started_at,
+            completed_at=utc_now_iso(),
+        ),
         "input_rows": input_rows,
         "selected_rows": 0,
         "processed_rows": 0,

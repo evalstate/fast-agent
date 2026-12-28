@@ -44,10 +44,12 @@ from fast_agent.core.exceptions import (
     EnvironmentStartupError,
     ModelConfigError,
     PromptExitError,
+    ProviderAccessError,
     ProviderKeyError,
     ServerConfigError,
     ServerInitializationError,
 )
+from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.core.instruction_utils import apply_instruction_context
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.managed_runtime import ManagedRuntimeMixin
@@ -76,6 +78,8 @@ if TYPE_CHECKING:
     from fast_agent.core.harness import AgentHarness
     from fast_agent.interfaces import AgentProtocol, ModelFactoryFunctionProtocol
     from fast_agent.mcp.mcp_aggregator import MCPAttachOptions, MCPAttachResult, MCPDetachResult
+    from fast_agent.session.hydrator import SessionHydrationPolicy
+    from fast_agent.session.terminal_pointers import HcParentSessionTarget
     from fast_agent.tools.environment_registry import EnvironmentRegistry, EnvironmentSelection
     from fast_agent.tools.execution_environment import ShellEnvironment
     from fast_agent.types import PromptMessageExtended
@@ -259,6 +263,28 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
         parser = self._constructor_arg_parser()
         known_args, _unknown = parser.parse_known_args()
         self.args = known_args
+        model_profile = getattr(self.args, "model_profile", None)
+        if model_profile is not None:
+            import typer
+
+            from fast_agent.cli.shared_options import (
+                fold_model_profile_into_spec,
+                validate_model_profile_option,
+            )
+
+            try:
+                validated_profile = validate_model_profile_option(
+                    model_profile,
+                    model=getattr(self.args, "model", None),
+                    require_target_hint="Requires --model.",
+                )
+                if validated_profile is not None and self.args.model is not None:
+                    self.args.model = fold_model_profile_into_spec(
+                        self.args.model,
+                        validated_profile,
+                    )
+            except typer.BadParameter as exc:
+                parser.error(str(exc))
         self._normalize_constructor_cli_server_flags()
         self._handle_constructor_version_flag()
 
@@ -266,6 +292,10 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
     def _constructor_arg_parser() -> argparse.ArgumentParser:
         parser = argparse.ArgumentParser(description="DirectFastAgent Application")
         parser.add_argument("--model", help="Override the default model for all agents")
+        parser.add_argument(
+            "--model-profile",
+            help="Apply a catalog capability profile to --model (sugar for ?profile=<catalog-model>)",
+        )
         parser.add_argument(
             "--agent",
             default=None,
@@ -281,6 +311,11 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
             "--quiet",
             action="store_true",
             help="Disable progress display, tool and message logging for cleaner output",
+        )
+        parser.add_argument(
+            "--tui",
+            action="store_true",
+            help="Use the legacy interactive TUI (removed in 0.12.0)",
         )
         parser.add_argument("--version", action="store_true", help="Show version and exit")
         parser.add_argument(
@@ -423,6 +458,9 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
         return instance_settings
 
     def _apply_constructor_config_overrides(self, settings: config.Settings) -> None:
+        if getattr(self.args, "tui", False) or getattr(self.args, "quiet", False):
+            settings.tui.live = False
+
         if self._programmatic_quiet:
             settings.logger.progress_display = False
             settings.logger.show_chat = False
@@ -600,15 +638,18 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
         finally:
             temp_path.unlink(missing_ok=True)
 
-    def attach_agent_tools(self, parent_name: str, child_names: Sequence[str]) -> list[str]:
-        """Attach loaded agents to a parent agent via Agents-as-Tools."""
+    def _agents_as_tools_parent(self, parent_name: str) -> AgentCardData:
         parent_data = self.agents.get(parent_name)
         if not parent_data:
             raise AgentConfigError(f"Agent '{parent_name}' not found")
 
         if parent_data.get("type") not in ("basic", "custom"):
             raise AgentConfigError(f"Agent '{parent_name}' does not support agents-as-tools")
+        return parent_data
 
+    def attach_agent_tools(self, parent_name: str, child_names: Sequence[str]) -> list[str]:
+        """Attach loaded agents to a parent agent via Agents-as-Tools."""
+        parent_data = self._agents_as_tools_parent(parent_name)
         missing = [
             name for name in child_names if name and name != parent_name and name not in self.agents
         ]
@@ -636,13 +677,7 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
 
     def detach_agent_tools(self, parent_name: str, child_names: Sequence[str]) -> list[str]:
         """Detach agents-as-tools from a parent agent."""
-        parent_data = self.agents.get(parent_name)
-        if not parent_data:
-            raise AgentConfigError(f"Agent '{parent_name}' not found")
-
-        if parent_data.get("type") not in ("basic", "custom"):
-            raise AgentConfigError(f"Agent '{parent_name}' does not support agents-as-tools")
-
+        parent_data = self._agents_as_tools_parent(parent_name)
         existing = list(parent_data.get("child_agents") or [])
         removed: list[str] = []
         for name in child_names:
@@ -653,7 +688,8 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
             removed.append(name)
 
         if removed:
-            pruned = [name for name in existing if name not in set(removed)]
+            removed_names = set(removed)
+            pruned = [name for name in existing if name not in removed_names]
             if pruned:
                 parent_data["child_agents"] = pruned
             else:
@@ -854,11 +890,11 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
     def _refresh_prompt_context_skills(self, context: dict[str, str]) -> None:
         """Keep shared prompt skills aligned with the active run environment."""
         from fast_agent.skills.registry import format_skills_for_prompt
-        from fast_agent.tools.filesystem_tool_definitions import READ_TEXT_FILE_TOOL_NAME
+        from fast_agent.tools.file_read_access import TOOL_FILE_READS
 
         context["agentSkills"] = format_skills_for_prompt(
             self._default_skill_manifests,
-            read_tool_name=READ_TEXT_FILE_TOOL_NAME,
+            read_access=TOOL_FILE_READS,
         )
 
     def _environment_skill_directories(self) -> list[str] | None:
@@ -942,6 +978,12 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
             self._skills_directory_override,
             no_home=no_home_mode,
         )
+        if getattr(self.args, "message", None) or getattr(self.args, "prompt_file", None):
+            from fast_agent.constants import NONINTERACTIVE_ENVIRONMENT_INSTRUCTION
+
+            context_variables.setdefault(
+                "env:noninteractive", NONINTERACTIVE_ENVIRONMENT_INSTRUCTION
+            )
         context_variables.update(self._extra_prompt_context)
         return context_variables or None
 
@@ -964,11 +1006,19 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
         *,
         model: str | None = None,
         environment: "EnvironmentSelection" = None,
+        hc_parent: "HcParentSessionTarget | None" = None,
+        hydration_policy: "SessionHydrationPolicy | None" = None,
     ) -> "AgentHarness":
         """Create a headless session harness for this fast-agent app."""
         from fast_agent.core.harness import AgentHarness
 
-        return AgentHarness(self, model=model, environment=environment)
+        return AgentHarness(
+            self,
+            model=model,
+            environment=environment,
+            hc_parent=hc_parent,
+            hydration_policy=hydration_policy,
+        )
 
     @property
     def environments(self) -> "EnvironmentRegistry":
@@ -1205,6 +1255,8 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
                 "Server Configuration Error",
                 "Please check your 'fast-agent.yaml' configuration file and add the missing server definitions.",
             )
+        elif isinstance(e, ProviderAccessError):
+            handle_error(e, "Provider Access Error")
         elif isinstance(e, ProviderKeyError):
             handle_error(
                 e,
@@ -1280,4 +1332,4 @@ class AgentInstance:
                 if inspect.isawaitable(result):
                     await result
             except Exception:
-                pass
+                block_fast_exit("agent.shutdown.failed")

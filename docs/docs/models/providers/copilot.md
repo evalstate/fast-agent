@@ -11,11 +11,11 @@ social:
 # GitHub Copilot
 
 The `copilot` provider uses native GitHub authentication and provides
-direct access to Anthropic and OpenAI models via Messages or
-Responses wire formats respectively. The Responses API supports websockets.
+direct access to Anthropic models via Messages, and OpenAI and xAI models
+via Responses, plus Gemini models via Chat Completions. GPT models support websockets.
 
 The native provider sends `Copilot-Integration-Id: copilot-sdk` by default on
-Messages, Responses HTTP/SSE and WebSocket requests. 
+Messages, Chat Completions, Responses HTTP/SSE and WebSocket requests.
 
 ## Setup
 
@@ -88,6 +88,9 @@ configuration too.
 
 ## Exact model names
 
+`copilot.astra` selects GPT-6.3 Astra. To stay on 6.2, use `copilot.gpt-6.2-astra`.
+Availability depends on your [Copilot plan and policy](https://docs.github.com/en/copilot/reference/ai-models/supported-models).
+
 Use these provider-qualified names; `copilot.opus` and `copilot.opus55` select
 Opus 5.5. Unknown IDs
 are rejected rather than routed to another provider. `copilot.claude-opus5` is
@@ -97,32 +100,108 @@ not canonical and has no alias; use `copilot.claude-opus-5`.
 | --- | --- |
 | `copilot.claude-haiku-5.5` (`copilot.haiku`, `copilot.haiku55`) | Messages |
 | `copilot.claude-haiku-4.5` | Messages |
-| `copilot.claude-sonnet-5.5` (`copilot.sonnet`, `copilot.sonnet55`) | Messages |
+| `copilot.claude-sonnet-5.6` (`copilot.sonnet`, `copilot.sonnet56`) | Messages |
+| `copilot.claude-sonnet-5.5` (`copilot.sonnet55`) | Messages |
 | `copilot.claude-sonnet-5` (pinned older version) | Messages |
 | `copilot.claude-opus-4-8` | Messages |
+| `copilot.claude-opus-5.6` (`copilot.opus56`) | Messages |
 | `copilot.claude-opus-5.5` (`copilot.opus`, `copilot.opus55`) | Messages |
 | `copilot.claude-opus-5` (pinned older version) | Messages |
 | `copilot.claude-fable-5` | Messages |
 | `copilot.claude-fable-5.1` | Messages |
+| `copilot.claude-fable-5.2` (`copilot.fable`, `copilot.fable52`, `cp.fable`) | Messages |
 | `copilot.gpt-5.6-luna` | Responses |
 | `copilot.gpt-5.6-terra` | Responses |
 | `copilot.gpt-5.6-sol` | Responses |
+| `copilot.gpt-6.3-astra` (`copilot.astra`) | Responses |
+| `copilot.gpt-6.2-astra` | Responses |
+| `copilot.gpt-6.2-sol` (`copilot.sol`) | Responses |
 | `copilot.gpt-6-astra` | Responses |
 | `copilot.gpt-6.1-sol` | Responses |
+| `copilot.gpt-6.1-terra` | Responses |
 | `copilot.gpt-6-sol` | Responses |
 | `copilot.gpt-6-luna` | Responses |
+| `copilot.gemini-helium` (`copilot.helium`) | Chat Completions (SSE) |
+| `copilot.gemini-4-neon` | Chat Completions (SSE) |
+| `copilot.gemini-4-argon` | Chat Completions (SSE) |
+| `copilot.gemini-4-carbon` | Chat Completions (SSE) |
+| `copilot.gemini-4-hydrogen` | Chat Completions (SSE) |
+
+The Copilot picker lists Opus and Sonnet 5.6 ahead of their 5.5 versions.
+Availability varies by account. Use `copilot.opus56` or `copilot.sonnet56` to pin 5.6.
+`copilot.sonnet` selects Sonnet 5.6; `copilot.opus` remains on Opus 5.5.
 
 Provider identity stays Copilot regardless of wire API; Anthropic/OpenAI API
 keys are not used for these models. The status bar prefixes Copilot model labels
 with `(cp)`; this does not change the model name used in configuration.
 
+## Web search
+
+Provider-hosted web search is **opt-in**. Add `?web_search=on` to a supported
+model, for example `copilot.gpt-6.2-astra?web_search=on` or `copilot.sol?web_search=on`.
+
+Live checks on December 12, 2026 confirmed completed `web_search_call` events
+on all active GPT and Grok Responses routes in the fast-agent Copilot registry.
+Copilot rejected the search tool on Claude Messages. Gemini Chat Completions
+accepted search options but returned no search calls or grounding metadata,
+so search remains disabled there. Copilot reported `gpt-5.6-terra` and
+`claude-opus-4-8` as deprecated and unavailable.
+
+## GPT-6.3 Astra
+
+```bash
+fast-agent go --model 'copilot.astra?reasoning=high&web_search=on'
+```
+
+Reasoning defaults to `medium`. Supported levels are `low`, `medium`, `high`,
+`xhigh`, and `max`. Omit `service_tier`: Copilot rejects it, including Fast.
+The default context budget is 272,000 tokens with up to 128,000 output tokens.
+Copilot lists a 1,050,000-token extended window, but fast-agent does not enable
+`long_context` on this route. Copilot rejects `previous_response_id`, so
+fast-agent replays the full history with a stable prompt cache key.
+
+Live checks on December 12, 2026 verified Responses over WebSockets and SSE,
+web search, native compaction and replay, function and freeform tools, and JSON
+schema output with and without tools. Audio works inline (tested with WAV);
+use embedded audio rather than remote URLs. Multiple inline images also worked
+despite the single-image limit listed in the catalog.
+
+## Gemini Chat Completions
+
+Copilot's `/models` catalog lists `gemini-helium` on `/chat/completions`.
+Helium supports `minimal`, `low`, `medium`, `high` (default), and `xhigh`.
+Use `copilot.gemini-helium?reasoning=minimal` for short turns.
+`copilot.helium` and `copilot.gemini-4-helium` are aliases for the same route.
+Helium replaces Hydrogen in the picker; `copilot.gemini-4-hydrogen` remains available by ID.
+
+Argon and Carbon advertise `low`, `medium`, and `high` reasoning effort; Neon and
+Hydrogen also advertise `xhigh`.
+
+This is an OpenAI-compatible gateway route, not the native Google API. Native
+Google thinking configuration, thought-signature replay, Search grounding, and
+service tiers are not enabled through Copilot. Neon text, `xhigh` reasoning and
+PTC tool calls were smoke-tested on November 18, 2026; structured output has not
+been verified for any Gemini route. Catalog availability does not guarantee
+entitlement for every account.
+
+Gemini 4 routes use Google's implicit prompt caching (4,096-token minimum, no
+cache-write charge, exact `cached_tokens` reported in usage) rather than
+`copilot.cache_mode` / `copilot.cache_ttl`. Because implicit caching has no
+documented fixed TTL, [prompt-cache warming](../../guides/cache_warming.md)
+schedules keep-warm requests from conservative observed retentions (`neon`: 30m,
+`hydrogen`/`carbon`: 15m, `argon`: 4m) using `x-initiator: agent`.
+
 ## Structured output
 
-GPT-6 Astra/Sol/Luna and GPT-6.1 Sol use Responses JSON schema (`text.format`).
+GPT-6 Astra/Sol/Luna and GPT-6.1 Sol/Terra use Responses JSON schema (`text.format`).
 Opus 5.5 and Sonnet 5.5 select Messages JSON schema (`output_config.format`)
 automatically, without direct Anthropic beta headers. Regular tools can coexist
 with the schema; explicit `structured_tool_policy` overrides remain supported.
-Legacy forced-tool output mode is rejected for Claude 5.5.
+Opus and Sonnet 5.6 also use Messages JSON schema. These models reject legacy
+forced-tool output mode.
+Fable 5.1 and 5.2 also select Messages JSON schema, since Copilot rejects forced
+tool choice for them; both passed schema-only and tool-call-to-schema live smoke
+tests on November 10, 2026.
 
 Live schema-only and tool-call-to-schema smoke tests passed for all five models
 on September 28, 2026, including the Sonnet 5.5 wire ID `claude-sonnet-5.5` and
@@ -203,13 +282,14 @@ contract, poll settings, structured-output policy and tokenizer support as
   acceptance is checked only by actual inference.
 - `response_service_tiers`: cleared; Copilot rejects service-tier selection.
 - `codex_responses_lite`: off; this is a Codex-only request contract.
-- `long_context_window`: cleared; extended-context tiers are an upstream
-  billing feature the gateway does not expose.
+- `long_context_window`: cleared; fast-agent does not inherit extended
+  context budgets from direct providers.
 - `anthropic_web_search_version`, `anthropic_web_fetch_version`,
   `anthropic_required_betas`: cleared; the gateway exposes no Anthropic
-  server-side web tools or beta headers.
+  server-side web tools, and forwards only the beta headers fast-agent has
+  verified (see [Compaction](#compaction)).
 
-Claude Opus 5, Sonnet 5, and Fable 5/5.1 have no default file-creation advisory;
+Claude Opus 5, Sonnet 5, and Fable 5/5.1/5.2 have no default file-creation advisory;
 older Claude models retain the heredoc guidance. This does not change tool availability.
 
 ## Prompt caching
@@ -225,19 +305,72 @@ Use `copilot.cache_mode` to change this policy. Direct `anthropic.cache_mode`,
 `anthropic.cache_ttl` and diagnostic settings do not affect Copilot. Explicit
 request cache controls are still forwarded even when automatic planning is off.
 
+## Compaction
+
+Claude Messages models, except Haiku 4.5, Opus 5.6 and Sonnet 5.6, use Anthropic's
+**server-side threshold compaction**: when a request's input reaches
+`compaction.threshold` of the context window (at least 50,000 tokens, the API
+minimum), Claude summarizes the earlier conversation into a `compaction` block and
+continues the response. fast-agent keeps the block in history and sends it back;
+the API ignores everything before it. fast-agent's own auto-compaction stands
+aside for these models, so the two never compete.
+
+- `/compact` still uses fast-agent's summary, on demand.
+- Anthropic's on-demand compaction is not available: the gateway does not forward
+  its beta header.
+- Set `compaction.strategy: client` to use fast-agent's summary instead, or
+  `compaction.auto: false` to turn automatic compaction off.
+
+Opus and Sonnet 5.6 use client compaction because threshold compaction on their
+Copilot routes is not yet verified.
+
+GPT models, including GPT-6.3 Astra, use OpenAI
+[provider-native checkpoints](../../guides/compaction.md#openai-provider-native-checkpoints)
+by default (`copilot.native_compaction`, or `?compaction=client` per model).
+GPT-6.3 Astra requires at least 20,000 `max_output_tokens` if a limit is set
+on a checkpoint request. GPT-6.2 Astra and Sol use client compaction instead.
+
+Add `?compaction=client` to a Claude model string to use fast-agent's summary
+instead of threshold compaction.
+
 ## Transport and compatibility
 
-The GPT models default to **WebSockets**, using static curated capability
-metadata; no remote catalog is required. Select HTTP/SSE explicitly if needed:
+GPT models default to **WebSockets**, using static curated capability metadata;
+no remote catalog is required. GPT-6.3 Astra, GPT-6.2 Astra and GPT-6.2 Sol
+use append-only history like OpenAI Responses: the system prompt
+leads the input, and effort and structured-output changes are sent as
+`configuration_update` items (see
+[Responses prompt caching](../../guides/responses-caching.md)).
+Select HTTP/SSE explicitly if needed:
 
 ```bash
-fast-agent --model 'copilot.gpt-6-astra?transport=sse'
+fast-agent --model 'copilot.astra?transport=sse'
 ```
 
 The default (and explicit `?transport=websocket`) has **no SSE fallback**.
 Explicit `?transport=auto` tries WebSocket first, with SSE fallback on early errors.
 Ordinary OpenAI/Codex Responses defaults to `auto`.
 Claude models use SSE only. The native runtime does not query `/models`.
+
+## Grok
+
+`copilot.grok-4.7` and `copilot.grok-4.6` use the Responses
+route over HTTP/SSE only; the gateway offers no WebSocket endpoint for them.
+They inherit the `xai.grok-*` model parameters (reasoning efforts, shell
+profile, compaction threshold). Verified through the gateway: streaming,
+function tools (parallel and forced), stateless replay with encrypted
+reasoning, structured outputs, inline images, prompt caching, reasoning
+summaries and `?web_search=on`.
+
+Not available on this route:
+
+- Native compaction: the gateway rejects `compaction_trigger` and has no
+  `/responses/compact`, so fast-agent's summary compaction is used.
+- PDF input: as with direct `xai.grok-*`, PDF attachments are removed before
+  sending, with a notice (the gateway rejects them).
+- Custom (freeform) tools.
+- xAI `x_search`: the gateway executes it, but fast-agent does not yet enable it
+  for Copilot.
 
 ## Image attachments
 
@@ -249,15 +382,17 @@ Copilot credential; upload failures fall back to inline images.
 The adapter retains original image data in saved history. Upload URLs are cached
 in memory per adapter and credential (up to 128 entries, refreshed after 30
 minutes), not persisted into the session. Resuming a session uploads its images
-again as needed. At most 20 image URLs are used per request, including existing
-URL images; additional inline images remain inline rather than being dropped.
+again as needed. Per request, up to 20 image URLs are used on Messages and up to
+50 on Responses (including existing URL images); additional images remain inline.
 
-Messages images are proportionally resized to a maximum dimension of 2,000
-pixels before upload or inline fallback, avoiding the stricter dimension limit
-on many-image requests. JPEG stays JPEG; other resized formats become PNG
-(animated images are flattened to the first frame when resizing is necessary).
-This only changes the request representation, not the original files or history.
-It does not remove the provider's total image-count or context limits.
+Inline request images are deterministically normalized (proportionally resized to
+1,568 pixels on Messages and 2,048 pixels on Responses, with heavy opaque PNGs
+re-encoded as JPEG when smaller; animated Messages images above 2,000 pixels are
+flattened to the first frame). If a screenshot-heavy conversation still
+approaches the route's HTTP body limit before token compaction triggers, the
+oldest request images are omitted in a batch with a text placeholder down to a
+low-water mark so subsequent turns preserve prompt caching while canonical
+session history stays intact.
 
 Run the live smoke test with existing Copilot credentials (uses inference quota):
 

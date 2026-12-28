@@ -1,11 +1,18 @@
-"""Publish fast-agent session presentation through the optional Herdr integration."""
+"""Publish session presentation to terminal status and the legacy Herdr integration."""
 
 from __future__ import annotations
 
-import os
-from typing import TYPE_CHECKING
+import re
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-from fast_agent.integrations.herdr_lifecycle import report_session_metadata
+from fast_agent.integrations.herdr_lifecycle import (
+    report_session_metadata,
+    session_reporting_enabled,
+)
+from fast_agent.integrations.program_resume import (
+    program_resume_configured,
+    report_program_resume_session,
+)
 from fast_agent.llm.model_display_name import format_model_display_name
 from fast_agent.session import extract_session_title
 from fast_agent.ui.context_usage_display import format_compact_context_usage_percent
@@ -15,15 +22,21 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from fast_agent.interfaces import AgentProtocol
-    from fast_agent.session import Session, SessionManager
+    from fast_agent.session import Session, SessionManager, SessionSnapshot
 
 _PROMPT_LIMIT = 200
+# herdr-core wraps messages typed by another terminal: <hc from="t7">...</hc>.
+# Truncated prompts may lose the closing tag, so remove each tag on its own.
+_HC_ENVELOPE_TAG = re.compile(r"</?hc\b[^>]*>")
 
 
-def _metadata_text(
-    metadata: dict[str, object], key: str, *, limit: int | None = None
-) -> str | None:
-    value = metadata.get(key)
+def _without_hc_envelope(text: str | None) -> str | None:
+    if text is None or "<hc" not in text and "</hc" not in text:
+        return text
+    return " ".join(_HC_ENVELOPE_TAG.sub(" ", text).split()) or None
+
+
+def _normalize_text(value: object, *, limit: int | None = None) -> str | None:
     if not isinstance(value, str):
         return None
     normalized = " ".join(value.split())
@@ -32,10 +45,14 @@ def _metadata_text(
     return normalized[:limit] if limit is not None else normalized
 
 
-def _session_presentation(metadata: dict[str, object]) -> tuple[str | None, str | None]:
-    prompt = _metadata_text(metadata, "last_user_prompt", limit=_PROMPT_LIMIT)
-    manual_title = _metadata_text(metadata, "title") or _metadata_text(metadata, "label")
-    display_title = manual_title or prompt or extract_session_title(metadata)
+def _session_presentation(snapshot: "SessionSnapshot | None") -> tuple[str | None, str | None]:
+    if snapshot is None:
+        return None, None
+    metadata = snapshot.metadata
+    prompt = _normalize_text(metadata.last_user_prompt, limit=_PROMPT_LIMIT)
+    manual_title = _normalize_text(metadata.title) or _normalize_text(metadata.label)
+    prompt = _without_hc_envelope(prompt)
+    display_title = manual_title or prompt or _without_hc_envelope(extract_session_title(snapshot))
     return display_title, prompt
 
 
@@ -81,15 +98,49 @@ def _usage_metadata(
     return context_usage, " · ".join(token_parts) or None
 
 
+@runtime_checkable
+class _SnapshotReadableSession(Protocol):
+    def load_snapshot_unlocked(self) -> "SessionSnapshot": ...
+
+
+def _has_persisted_event_subscriptions(session: "Session") -> bool:
+    if not isinstance(session, _SnapshotReadableSession):
+        return False
+    try:
+        snapshot = session.load_snapshot_unlocked()
+    except Exception:
+        return False
+    return any(
+        bool(agent_snapshot.event_subscriptions)
+        for agent_snapshot in snapshot.continuation.agents.values()
+    )
+
+
+def _resumable_session_id(session: "Session | None") -> str | None:
+    # argv alone cannot tell us about implicit keys or /model switches.
+    if session is None or session.snapshot.requires_endpoint_options:
+        return None
+    if not session.snapshot.history_files and not _has_persisted_event_subscriptions(session):
+        return None
+    return session.session_id or None
+
+
 def report_session(
     session: "Session | None",
     *,
     agent: "AgentProtocol | None" = None,
 ) -> None:
-    if os.environ.get("HERDR_ENV") != "1":
+    if program_resume_configured():
+        report_program_resume_session(_resumable_session_id(session))
+    if not session_reporting_enabled():
         return
-    metadata = session.info.metadata if session is not None else {}
-    configured_agent_name = metadata.get("agent_name")
+    snapshot = session.snapshot if session is not None else None
+    extras = snapshot.metadata.extras if snapshot is not None else {}
+    configured_agent_name = (
+        snapshot.continuation.active_agent or extras.get("agent_name")
+        if snapshot is not None
+        else None
+    )
     agent_name = (
         configured_agent_name
         if isinstance(configured_agent_name, str) and configured_agent_name
@@ -97,16 +148,16 @@ def report_session(
         if agent is not None
         else None
     )
-    model = _reported_model(agent, metadata.get("model"))
-    forked_from = metadata.get("forked_from")
-    display_title, prompt = _session_presentation(metadata)
+    model = _reported_model(agent, extras.get("model"))
+    forked_from = snapshot.continuation.lineage.forked_from if snapshot is not None else None
+    display_title, prompt = _session_presentation(snapshot)
     context_usage, token_usage = _usage_metadata(agent, model=model)
     report_session_metadata(
-        session_id=session.info.name if session is not None else None,
+        session_id=session.session_id if session is not None else None,
         title=display_title,
         model=model,
         agent_name=agent_name,
-        pinned=metadata.get("pinned") is True,
+        pinned=snapshot.is_pinned if snapshot is not None else False,
         forked_from=forked_from if isinstance(forked_from, str) else None,
         context_usage=context_usage,
         token_usage=token_usage,
@@ -120,7 +171,7 @@ def report_current_session(
     agent: "AgentProtocol | None" = None,
     agent_lookup: "Callable[[], AgentProtocol | None] | None" = None,
 ) -> None:
-    if os.environ.get("HERDR_ENV") != "1" or manager is None:
+    if (not session_reporting_enabled() and not program_resume_configured()) or manager is None:
         return
     if agent is None and agent_lookup is not None:
         agent = agent_lookup()

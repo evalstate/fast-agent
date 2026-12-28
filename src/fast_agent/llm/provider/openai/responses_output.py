@@ -5,12 +5,14 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 from mcp_types import CallToolRequest, CallToolRequestParams, ContentBlock, TextContent
-from openai.types.responses import ResponseReasoningItem, ResponseUsage
+from openai.types.responses import Response, ResponseReasoningItem, ResponseUsage
 from pydantic_core import from_json
 
 from fast_agent.core.logging.json_serializer import snapshot_json_value
 from fast_agent.event_progress import ProgressAction
+from fast_agent.llm.provider.openai.compaction_replay import capture_compaction_replay
 from fast_agent.llm.provider.openai.reasoning_replay import capture_reasoning_replay
+from fast_agent.llm.provider.openai.responses_events import is_responses_terminal_event
 from fast_agent.llm.provider.openai.tool_event_helpers import (
     first_nonempty_string,
     item_type_is_responses_function_tool_call,
@@ -21,7 +23,10 @@ from fast_agent.llm.provider.openai.web_tools import (
     normalize_web_search_call_payload,
 )
 from fast_agent.llm.provider_types import Provider
-from fast_agent.llm.usage_tracking import usage_from_openai_responses
+from fast_agent.llm.usage_tracking import (
+    usage_from_openai_responses,
+    usage_from_responses_compatible,
+)
 from fast_agent.mcp.helpers.content_helpers import text_content
 from fast_agent.tools.apply_patch_tool import APPLY_PATCH_INPUT_FIELD
 from fast_agent.types.assistant_message_phase import (
@@ -33,6 +38,16 @@ from fast_agent.utils.reasoning_chunk_join import (
     join_reasoning_summary_parts,
 )
 from fast_agent.utils.text import strip_casefold
+
+
+def raw_response_output_text(response: Any) -> str | None:
+    """Read a provider's top-level text without invoking the SDK's computed property."""
+    if isinstance(response, Response):
+        # The property iterates output, which may be missing or null on sparse events.
+        response = response.model_extra or {}
+    if isinstance(response, dict):
+        return response.get("output_text")
+    return getattr(response, "output_text", None)
 
 
 class ResponsesOutputMixin:
@@ -52,8 +67,10 @@ class ResponsesOutputMixin:
             usage: TurnUsage,
             /,
             *,
-            requested_service_tier: Literal["fast", "flex"] | None = None,
+            requested_service_tier: Literal["fast", "flex", "ultrafast"] | None = None,
         ) -> None: ...
+
+        def _observe_stream_usage(self, turn: TurnUsage, *, partial: bool = False) -> None: ...
 
         def _normalize_tool_ids(self, tool_use_id: str | None) -> tuple[str, str]: ...
 
@@ -245,13 +262,31 @@ class ResponsesOutputMixin:
         message_phase = phases[0] if len(unique_phases) == 1 else None
         return blocks, message_phase
 
+    def _observe_responses_stream_event_usage(self, event: Any, model: str) -> None:
+        response = getattr(event, "response", None)
+        usage = getattr(response, "usage", None)
+        if usage is None:
+            return
+        event_type = getattr(event, "type", None)
+        self._record_usage(
+            usage,
+            model,
+            service_tier=getattr(response, "service_tier", None),
+            stream_receipt=True,
+            partial=not (
+                is_responses_terminal_event(event_type) or event_type == "response.failed"
+            ),
+        )
+
     def _record_usage(
         self,
         usage: ResponseUsage,
         model_name: str,
         *,
-        requested_service_tier: Literal["fast", "flex"] | None = None,
+        requested_service_tier: Literal["fast", "flex", "ultrafast"] | None = None,
         service_tier: str | None = None,
+        stream_receipt: bool = False,
+        partial: bool = False,
     ) -> None:
         try:
             provider_value = getattr(self, "provider", Provider.RESPONSES)
@@ -264,12 +299,17 @@ class ResponsesOutputMixin:
                 model=model_name,
             )
             turn_usage.service_tier = service_tier
-            self._finalize_turn_usage(
-                turn_usage,
-                requested_service_tier=requested_service_tier,
-            )
+            if stream_receipt:
+                self._observe_stream_usage(turn_usage, partial=partial)
+            else:
+                self._finalize_turn_usage(
+                    turn_usage,
+                    requested_service_tier=requested_service_tier,
+                )
         except Exception as e:
             self.logger.warning(f"Failed to track Responses usage: {e}")
+
+    _compatible_usage_payload = False
 
     def _translate_responses_usage(
         self,
@@ -278,9 +318,15 @@ class ResponsesOutputMixin:
         provider: Provider,
         model: str,
     ) -> TurnUsage:
+        if self._compatible_usage_payload:
+            return usage_from_responses_compatible(
+                usage.model_dump(mode="json"), provider=provider, model=model
+            )
         return usage_from_openai_responses(usage, provider=provider, model=model)
 
-    def _extract_tool_calls(self, response: Any) -> dict[str, CallToolRequest] | None:
+    def _extract_tool_calls(
+        self, response: Any, *, replay_metadata: list[ContentBlock] | None = None
+    ) -> dict[str, CallToolRequest] | None:
         tool_calls: dict[str, CallToolRequest] = {}
         duplicate_call_ids: list[str] = []
         duplicate_call_names: dict[str, str] = {}
@@ -328,6 +374,15 @@ class ResponsesOutputMixin:
                 tool_kind_map=tool_kind_map,
                 seen_tool_call_ids=seen_tool_call_ids,
             )
+            if replay_metadata is not None:
+                metadata = {
+                    "tool_use_id": tool_use_id,
+                    "type": item_type,
+                    "call_id": call_id,
+                }
+                if item_id is not None:
+                    metadata["id"] = item_id
+                replay_metadata.append(text_content(json.dumps(metadata)))
             tool_calls[tool_use_id] = CallToolRequest(
                 method="tools/call",
                 params=CallToolRequestParams(name=name, arguments=arguments),
@@ -503,6 +558,24 @@ class ResponsesOutputMixin:
                 )
             )
         return encrypted_blocks
+
+    def _capture_compaction_blocks(self, response: Any, *, origin: str) -> list[ContentBlock]:
+        blocks: list[ContentBlock] = []
+        # Dispatch on the wire discriminator, not the SDK class: the WebSocket transport
+        # yields attribute views over the raw JSON, not typed SDK output items.
+        for output_item in getattr(response, "output", []) or []:
+            if getattr(output_item, "type", None) != "compaction":
+                continue
+            payload = capture_compaction_replay(output_item, origin=origin)
+            if payload is None:
+                continue
+            blocks.append(
+                TextContent(
+                    type="text",
+                    text=json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                )
+            )
+        return blocks
 
     @staticmethod
     def _web_citation_dedupe_key(

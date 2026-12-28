@@ -156,9 +156,10 @@ Use this information when needed.
         # Should find no valid HTTP/HTTPS URLs
         assert len(matches) == 0
 
-    def test_mixed_templates(self):
+    def test_mixed_templates(self, http_instruction):
         """Test both currentDate and URL templates together."""
-        text = "Date: {{currentDate}} and content: {{url:https://raw.githubusercontent.com/evalstate/fast-agent/refs/heads/main/README.md}}."
+        url, content = http_instruction
+        text = "Date: {{currentDate}} and content: {{url:%s}}." % url
 
         # Test currentDate still works
         result = _apply_templates(text)
@@ -172,4 +173,4 @@ Use this information when needed.
 
         date_pattern = r"\d{1,2} [A-Z][a-z]+ \d{4}"
         assert re.search(date_pattern, result)
-        assert "fast-agent" in result
+        assert f"and content: {content}." in result

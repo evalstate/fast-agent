@@ -15,7 +15,7 @@ from pydantic_core import PydanticUndefined
 
 DOCS_ROOT = Path(__file__).resolve().parent
 GENERATED_DIR = DOCS_ROOT / "docs" / "_generated"
-SHARED_RESOURCES_DIR = DOCS_ROOT.parent / "resources" / "shared"
+SHARED_RESOURCES_DIR = DOCS_ROOT.parent / "src" / "fast_agent" / "resources" / "shared"
 SIGNATURE_MAX_WIDTH = 88
 
 
@@ -139,18 +139,37 @@ def _compact_signature_defaults(sig: inspect.Signature) -> inspect.Signature:
     return sig.replace(parameters=params)
 
 
-def _prefixed_signature_width(name: str) -> int:
-    # `inspect.Signature.format()` only sees the parenthesized signature, not the
-    # callable name we prepend in the generated docs. Account for that prefix so
-    # reference signatures wrap before the rendered code block needs horizontal
-    # scrolling.
-    return max(1, SIGNATURE_MAX_WIDTH - len(name))
+def _render_signature(name: str, sig: inspect.Signature) -> str:
+    # The callable name is prepended after rendering.
+    width = max(1, SIGNATURE_MAX_WIDTH - len(name))
+    if sys.version_info >= (3, 13):
+        return sig.format(max_width=width)
+
+    # Python 3.12 lacks Signature.format. Wrap whole parameters so commas
+    # inside annotations and defaults stay intact.
+    text = str(sig)
+    if len(text) <= width or not sig.parameters:
+        return text
+
+    parts = []
+    keyword_only = False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.KEYWORD_ONLY and not keyword_only:
+            parts.append("*")
+        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.KEYWORD_ONLY):
+            keyword_only = True
+        parts.append(str(param))
+    positional_only = sum(
+        p.kind == inspect.Parameter.POSITIONAL_ONLY for p in sig.parameters.values()
+    )
+    if positional_only:
+        parts.insert(positional_only, "/")
+    suffix = str(sig.replace(parameters=[])).removeprefix("()")
+    return "(\n" + "".join(f"    {part},\n" for part in parts) + ")" + suffix
 
 
 def _format_signature(name: str, func: Any) -> str:
-    sig = _compact_signature_defaults(inspect.signature(func)).format(
-        max_width=_prefixed_signature_width(name)
-    )
+    sig = _render_signature(name, _compact_signature_defaults(inspect.signature(func)))
     sig = _wrap_workflow_return_annotation(_clean_signature_text(sig))
     return f"{name}{sig}"
 
@@ -227,6 +246,18 @@ def generate_request_params_reference() -> str:
     return "".join(lines)
 
 
+def generate_streaming_timeout_defaults() -> str:
+    from fast_agent.types import RequestParams
+
+    description = RequestParams.model_fields["streaming_timeout"].description
+    assert description is not None
+    return (
+        "<!-- GENERATED FILE — DO NOT EDIT. Source: generate_reference_docs.py -->\n\n"
+        + description
+        + "\n"
+    )
+
+
 def _signature_without_self(func: Any) -> inspect.Signature:
     sig = _compact_signature_defaults(inspect.signature(func))
     params = list(sig.parameters.values())
@@ -236,7 +267,7 @@ def _signature_without_self(func: Any) -> inspect.Signature:
 
 
 def _format_method_signature(name: str, func: Any) -> str:
-    sig = _signature_without_self(func).format(max_width=_prefixed_signature_width(name))
+    sig = _render_signature(name, _signature_without_self(func))
     text = _clean_signature_text(sig)
     text = re.sub(r" -> \"'([^']+)'\"", r" -> \1", text)
     text = re.sub(r": '([^']+)'", r": \1", text)
@@ -677,8 +708,9 @@ def _yaml_default_text(default: object) -> str:
 
 _COMPACTION_SNIPPET_COMMENTS = {
     "auto": "automatically compact when the threshold is crossed",
-    "threshold": "fraction of the context window that triggers compaction",
+    "threshold": "context-window fraction that triggers compaction; unset: model default",
     "keep_turns": "recent turns kept verbatim after compaction",
+    "strategy": "auto: provider-native where supported; client: always summarize",
     "prompt": "built-in prompt; set inline text or a relative file path",
 }
 
@@ -708,6 +740,95 @@ def generate_compaction_config_snippet() -> str:
             lines.append(f"  {key:<13} {value:<5} # {comment}\n")
     lines.append("```\n")
     return "".join(lines)
+
+
+def generate_cache_warm_config_snippet() -> str:
+    """Generate prompt-cache warming defaults from the settings model."""
+    from fast_agent.config import CacheWarmSettings
+
+    lines = [
+        "<!-- GENERATED FILE — DO NOT EDIT. Source: CacheWarmSettings -->\n\n",
+        "```yaml\ncache_warm:\n",
+    ]
+    for name, value in CacheWarmSettings().model_dump().items():
+        prefix = "# " if value is None else ""
+        lines.append(f"  {prefix}{name}: {_yaml_scalar(value)}\n")
+    lines.append("```\n")
+    return "".join(lines)
+
+
+def generate_cache_warm_settings_reference() -> str:
+    """Generate the prompt-cache warming table from settings field descriptions."""
+    from fast_agent.config import CacheWarmSettings
+
+    lines = [
+        "<!-- GENERATED FILE — DO NOT EDIT. Source: CacheWarmSettings -->\n\n",
+        "| Setting | Default | Description |\n",
+        "| --- | --- | --- |\n",
+    ]
+    for name, field in CacheWarmSettings.model_fields.items():
+        lines.append(
+            f"| `cache_warm.{name}` | {_yaml_default_text(field.default)} | "
+            f"{_escape_table(field.description or '')} |\n"
+        )
+    return "".join(lines)
+
+
+def generate_ptc_model_defaults_snippet() -> str:
+    """Generate the bundled catalog's PTC defaults, not runtime overlay models."""
+    from fast_agent.llm.model_database import ModelDatabase
+
+    models = {name for name, params in ModelDatabase.MODELS.items() if params.ptc_enabled}
+    exceptions = sorted(
+        (f"{provider.value}.{name}", params.ptc_enabled)
+        for (provider, name), params in ModelDatabase._PROVIDER_MODEL_OVERRIDES.items()
+        if params.ptc_enabled != (name in models)
+    )
+    lines = [
+        "<!-- GENERATED FILE — DO NOT EDIT. Source: ModelParameters.ptc_enabled -->\n\n",
+        (
+            "PTC defaults to **on** for these catalog model IDs, including aliases that resolve "
+            "to them:\n\n"
+        ),
+    ]
+    lines.extend(f"- `{name}`\n" for name in sorted(models))
+    if exceptions:
+        lines.append("\nProvider-specific defaults override the list above:\n\n")
+        for route, enabled in exceptions:
+            lines.append(f"- `{route}`: **{'on' if enabled else 'off'}**\n")
+    lines.append(
+        "\nOther models default to **off**. Model defaults apply only in supported local POSIX "
+        "environments; unsupported environments fall back to direct tools.\n"
+    )
+    return "".join(lines)
+
+
+def generate_ptc_config_snippet() -> str:
+    """Generate bundled PTC defaults from the settings model."""
+    from fast_agent.config import ProgrammaticToolCallingSettings
+
+    lines = [
+        "<!-- GENERATED FILE — DO NOT EDIT. Source: ProgrammaticToolCallingSettings -->\n\n",
+        "```yaml\nptc:\n",
+    ]
+    for name, value in ProgrammaticToolCallingSettings().model_dump().items():
+        lines.append(f"  {name}: {_yaml_scalar(value)}\n")
+    lines.append("```\n")
+    return "".join(lines)
+
+
+def generate_session_history_config_snippet() -> str:
+    """Generate session history defaults from the settings model."""
+    from fast_agent.config import Settings
+
+    fields = Settings.model_fields
+    return (
+        "<!-- GENERATED FILE — DO NOT EDIT. Source: Settings -->\n\n"
+        "```yaml\n"
+        f"session_history: {_yaml_scalar(fields['session_history'].default)}\n"
+        f"session_history_window: {_yaml_scalar(fields['session_history_window'].default)}\n"
+        "```\n"
+    )
 
 
 def generate_copilot_config_snippet() -> str:
@@ -912,6 +1033,8 @@ def generate_tui_runtime_reference() -> str:
         "shell_execution.process_poll_max_wait_seconds",
         "shell_execution.foreground_auto_await_max_seconds",
         "shell_execution.managed_process_poll_history_folding",
+        "tui.live_mode",
+        "tui.detail",
         "tui.completion_menu_reserved_lines",
     ]
     descriptions = {
@@ -950,7 +1073,7 @@ def generate_tui_runtime_reference() -> str:
         ),
         "logger.terminal_images.width": "Image render width.",
         "logger.terminal_images.height": "Image render height.",
-        "shell_execution.tool_profile": "Model-specific shell/process contract.",
+        "shell_execution.tool_profile": "Direct-mode shell/process contract; canonical PTC uses shell/process.",
         "shell_execution.output_display_lines": "Maximum shell/read_text_file lines to display.",
         "shell_execution.show_bash": "Show shell command output on the console.",
         "shell_execution.interactive_use_pty": "Use a PTY for interactive prompt shell commands.",
@@ -961,6 +1084,7 @@ def generate_tui_runtime_reference() -> str:
             "Maximum total foreground runtime before returning a live process."
         ),
         "shell_execution.managed_process_poll_history_folding": "Fold repetitive quiet managed-process polling.",
+        "tui.live_mode": "Starting Live view for interactive sessions: alternate screen or native scrollback.",
         "tui.completion_menu_reserved_lines": "Prompt-toolkit lines reserved below the input for completion menus.",
     }
 
@@ -987,6 +1111,8 @@ def generate_tui_runtime_reference() -> str:
         default = field.default
         if default is PydanticUndefined:
             default = field.default_factory() if field.default_factory is not None else ""
+        if isinstance(field.json_schema_extra, dict):
+            default = field.json_schema_extra.get("default", default)
         description = descriptions.get(setting_path) or field.description or ""
         lines.append(
             f"| `{setting_path}` | `{_env_name(setting_path)}` | "
@@ -1566,6 +1692,9 @@ def main() -> int:
         _write(GENERATED_DIR / "harness_reference.md", generate_harness_reference())
         _write(GENERATED_DIR / "extension_reference.md", generate_extension_reference())
         _write(GENERATED_DIR / "request_params_reference.md", generate_request_params_reference())
+        _write(
+            GENERATED_DIR / "streaming_timeout_defaults.md", generate_streaming_timeout_defaults()
+        )
         _write(GENERATED_DIR / "models_reference.md", generate_models_reference())
         _write(
             GENERATED_DIR / "current_models_responses.md", generate_current_model_table("responses")
@@ -1578,7 +1707,18 @@ def main() -> int:
         _write(GENERATED_DIR / "current_models_metaai.md", generate_current_model_table("metaai"))
         _write(GENERATED_DIR / "tui_runtime_reference.md", generate_tui_runtime_reference())
         _write(GENERATED_DIR / "compaction_config_snippet.md", generate_compaction_config_snippet())
+        _write(GENERATED_DIR / "cache_warm_config_snippet.md", generate_cache_warm_config_snippet())
+        _write(
+            GENERATED_DIR / "cache_warm_settings_reference.md",
+            generate_cache_warm_settings_reference(),
+        )
         _write(GENERATED_DIR / "copilot_config_snippet.md", generate_copilot_config_snippet())
+        _write(GENERATED_DIR / "ptc_config_snippet.md", generate_ptc_config_snippet())
+        _write(
+            GENERATED_DIR / "session_history_config_snippet.md",
+            generate_session_history_config_snippet(),
+        )
+        _write(GENERATED_DIR / "ptc_model_defaults.md", generate_ptc_model_defaults_snippet())
         _write(
             GENERATED_DIR / "compaction_settings_reference.md",
             generate_compaction_settings_reference(),

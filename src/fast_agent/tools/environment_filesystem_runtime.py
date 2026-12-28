@@ -7,14 +7,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlparse
 
-from fast_agent.mcp.mime_utils import is_image_mime_type
-from fast_agent.mcp.tool_result_metadata import set_tool_result_media_preview
-from fast_agent.patch.errors import ApplyPatchError, InvalidHunkError, InvalidPatchError
-from fast_agent.patch.parser import parse_patch
-from fast_agent.tools.apply_patch_tool import extract_apply_patch_input
+from fast_agent import trace
+from fast_agent.patch.errors import ApplyPatchError
+from fast_agent.tools.apply_patch_tool import extract_apply_patch_input, parse_patch_hunks
 from fast_agent.tools.attach_media import (
     DEFAULT_ATTACH_MEDIA_MAX_BYTES,
-    attach_media_staging_message,
+    attach_media_tool_result,
     attachment_uri,
     build_attach_media_from_bytes,
     build_attach_media_link,
@@ -32,22 +30,32 @@ from fast_agent.tools.filesystem_tool_args import (
     parse_read_text_file_arguments,
     parse_write_text_file_arguments,
 )
+from fast_agent.tools.filesystem_trace import (
+    environment_root,
+    environment_scope,
+    record_edit_result,
+    record_patch,
+    record_read,
+)
+from fast_agent.utils.text import split_lines
 
 from .execution_environment import EnvironmentFilesystemWithBytes
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from mcp_types import CallToolResult
 
     from fast_agent.llm.model_info import ModelInfo
-    from fast_agent.mcp.tool_execution_handler import ToolExecutionHandler
     from fast_agent.tools.execution_environment import EnvironmentFilesystem
-    from fast_agent.types import RequestParams
+    from fast_agent.tools.runtime_host import RuntimeHost
 
 
 class EnvironmentFilesystemRuntime(FilesystemRuntimeBase):
     """Expose existing LLM filesystem tools against an environment filesystem."""
+
+    @property
+    def filesystem(self) -> EnvironmentFilesystem:
+        """The filesystem owning this runtime's paths."""
+        return self._filesystem
 
     def __init__(
         self,
@@ -60,8 +68,7 @@ class EnvironmentFilesystemRuntime(FilesystemRuntimeBase):
         enable_attach_media: str | None = "auto",
         attach_media_max_bytes: int = DEFAULT_ATTACH_MEDIA_MAX_BYTES,
         model_info: "ModelInfo | None" = None,
-        tool_handler_resolver: "Callable[[RequestParams | None], ToolExecutionHandler | None]"
-        | None = None,
+        host: "RuntimeHost | None" = None,
     ) -> None:
         self._filesystem = filesystem
         super().__init__(
@@ -73,7 +80,7 @@ class EnvironmentFilesystemRuntime(FilesystemRuntimeBase):
             enable_attach_media=enable_attach_media,
             attach_media_max_bytes=attach_media_max_bytes,
             model_info=model_info,
-            tool_handler_resolver=tool_handler_resolver,
+            host=host,
         )
 
     def _attach_media_enabled(self) -> bool:
@@ -87,12 +94,13 @@ class EnvironmentFilesystemRuntime(FilesystemRuntimeBase):
         del tool_use_id
         try:
             parsed = parse_read_text_file_arguments(arguments)
+            record_read(parsed, environment_scope(parsed.path, self._filesystem))
             content = await self._filesystem.read_text(parsed.path)
         except Exception as exc:
             return text_result(f"Error reading file: {exc}", is_error=True)
 
         if parsed.line is not None or parsed.limit is not None:
-            lines = content.splitlines()
+            lines = split_lines(content)
             start_index = (parsed.line - 1) if parsed.line is not None else 0
             selected = lines[start_index:]
             if parsed.limit is not None:
@@ -106,6 +114,11 @@ class EnvironmentFilesystemRuntime(FilesystemRuntimeBase):
         del tool_use_id
         try:
             parsed = parse_write_text_file_arguments(arguments)
+            trace.canonical(
+                "file_write",
+                path=parsed.path,
+                scope=environment_scope(parsed.path, self._filesystem),
+            )
             await self._filesystem.write_text(parsed.path, parsed.content)
         except Exception as exc:
             return text_result(f"Error writing file: {exc}", is_error=True)
@@ -114,7 +127,6 @@ class EnvironmentFilesystemRuntime(FilesystemRuntimeBase):
     async def attach_media(
         self, arguments: dict[str, Any] | None = None, tool_use_id: str | None = None
     ) -> CallToolResult:
-        del tool_use_id
         if not isinstance(self._filesystem, EnvironmentFilesystemWithBytes):
             return text_result(
                 "Error: attach_media is not available for this environment filesystem",
@@ -131,6 +143,7 @@ class EnvironmentFilesystemRuntime(FilesystemRuntimeBase):
                     name=parsed_args.name,
                     description=parsed_args.description,
                     model_info=self._model_info,
+                    trace_staging=True,
                 )
             else:
                 environment_path = _environment_path_from_source(source)
@@ -143,18 +156,13 @@ class EnvironmentFilesystemRuntime(FilesystemRuntimeBase):
                     name=parsed_args.name,
                     model_info=self._model_info,
                     max_bytes=self._attach_media_max_bytes,
+                    trace_staging=True,
                 )
         except Exception as exc:
             return text_result(str(exc), is_error=True)
 
         self._pending_media_attachments.append(attached.block)
-        result = text_result(
-            attach_media_staging_message(attached),
-            is_error=False,
-        )
-        if is_image_mime_type(attached.mime_type):
-            set_tool_result_media_preview(result, [attached.block])
-        return result
+        return attach_media_tool_result(attached, tool_use_id=tool_use_id)
 
     async def edit_file(
         self, arguments: dict[str, Any] | None = None, tool_use_id: str | None = None
@@ -171,6 +179,11 @@ class EnvironmentFilesystemRuntime(FilesystemRuntimeBase):
                 is_error=True,
             )
 
+        trace.canonical(
+            "file_write",
+            path=edit_input.path,
+            scope=environment_scope(edit_input.path, self._filesystem),
+        )
         with tempfile.TemporaryDirectory(prefix="fast-agent-environment-edit-") as temp_dir:
             local_path = Path(temp_dir) / "target.txt"
             if edit_input.old_string == "":
@@ -188,7 +201,9 @@ class EnvironmentFilesystemRuntime(FilesystemRuntimeBase):
             else:
                 try:
                     local_path.write_text(
-                        await self._filesystem.read_text(edit_input.path), encoding="utf-8"
+                        await self._filesystem.read_text(edit_input.path),
+                        encoding="utf-8",
+                        newline="",
                     )
                 except Exception as exc:
                     return text_result(f"Error reading file: {exc}", is_error=True)
@@ -202,12 +217,15 @@ class EnvironmentFilesystemRuntime(FilesystemRuntimeBase):
             )
             if result["success"] is True:
                 try:
+                    with local_path.open("r", encoding="utf-8", newline="") as handle:
+                        updated_content = handle.read()
                     await self._filesystem.write_text(
                         edit_input.path,
-                        local_path.read_text(encoding="utf-8"),
+                        updated_content,
                     )
                 except Exception as exc:
                     return text_result(f"Error writing file: {exc}", is_error=True)
+                record_edit_result(result)
             return text_result(
                 _format_jsonish(serialize_edit_file_result(result)),
                 is_error=result["success"] is False,
@@ -224,21 +242,13 @@ class EnvironmentFilesystemRuntime(FilesystemRuntimeBase):
             )
 
         try:
-            parsed = parse_patch(patch_text)
-        except InvalidPatchError as exc:
-            return text_result(f"Invalid patch: {exc}", is_error=True)
-        except InvalidHunkError as exc:
-            return text_result(
-                f"Invalid patch hunk on line {exc.line_number}: {exc.message}",
-                is_error=True,
-            )
-
-        try:
-            output = await apply_patch_to_environment_filesystem(self._filesystem, parsed.hunks)
+            hunks = parse_patch_hunks(patch_text)
+            output = await apply_patch_to_environment_filesystem(self._filesystem, hunks)
         except ApplyPatchError as exc:
             return text_result(str(exc), is_error=True)
         except Exception as exc:
             return text_result(f"Error applying patch: {exc}", is_error=True)
+        record_patch(hunks, environment_root(self._filesystem))
         return text_result(output, is_error=False)
 
     def metadata(self) -> dict[str, Any]:

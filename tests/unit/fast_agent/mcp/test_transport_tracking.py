@@ -283,6 +283,24 @@ def test_response_channel_ignores_requests_until_response_arrives() -> None:
     assert metrics.consume_response_channel(42) == "get"
 
 
+def test_response_channel_expires_old_attribution_without_losing_counts() -> None:
+    metrics = TransportChannelMetrics()
+    for request_id in range(2048):
+        metrics.record_event(
+            ChannelEvent(
+                channel="post-json",
+                event_type="message",
+                message=JSONRPCResponse(jsonrpc="2.0", id=request_id, result={}),
+            )
+        )
+
+    assert metrics.consume_response_channel(0) is None
+    assert metrics.consume_response_channel(2047) == "post-json"
+    channel = metrics.snapshot().post_json
+    assert channel is not None
+    assert channel.response_count == 2048
+
+
 def test_response_channel_records_error_response() -> None:
     metrics = TransportChannelMetrics()
 
@@ -327,3 +345,33 @@ def test_ping_request_variants_are_classified_as_ping(method: str) -> None:
     assert snapshot.stdio.last_message_summary == "ping"
     assert snapshot.stdio.activity_buckets[-1] == "ping"
     assert snapshot.stdio.request_count == 0
+
+
+def test_snapshot_builds_activity_buckets_only_for_active_channels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    metrics = TransportChannelMetrics(bucket_seconds=60, bucket_count=2)
+    metrics.record_event(ChannelEvent(channel="stdio", event_type="error", detail="boom"))
+
+    built: list[str] = []
+    merged: list[tuple[str, ...]] = []
+    build = metrics._build_activity_buckets
+    merge = metrics._merge_activity_buckets
+
+    def spy_build(key, now):
+        built.append(key)
+        return build(key, now)
+
+    def spy_merge(keys, now):
+        merged.append(keys)
+        return merge(keys, now)
+
+    monkeypatch.setattr(metrics, "_build_activity_buckets", spy_build)
+    monkeypatch.setattr(metrics, "_merge_activity_buckets", spy_merge)
+
+    snapshot = metrics.snapshot()
+
+    assert snapshot.stdio is not None
+    assert snapshot.stdio.activity_buckets == ["none", "error"]
+    assert built == ["stdio"]
+    assert merged == []

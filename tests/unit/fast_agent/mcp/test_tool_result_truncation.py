@@ -3,12 +3,16 @@ from mcp_types import (
     CallToolResult,
     EmbeddedResource,
     ImageContent,
+    ResourceLink,
     TextContent,
     TextResourceContents,
 )
 
 from fast_agent.mcp.helpers.content_helpers import canonicalize_tool_result_content_for_llm
-from fast_agent.mcp.tool_result_truncation import bound_tool_result_for_llm
+from fast_agent.mcp.tool_result_truncation import (
+    bound_tool_result_for_llm,
+    page_read_text_file_result,
+)
 
 
 async def _no_retained_copy() -> None:
@@ -67,6 +71,47 @@ async def test_tool_result_uses_one_budget_across_text_blocks() -> None:
 
 
 @pytest.mark.asyncio
+async def test_media_link_does_not_consume_text_budget() -> None:
+    result = CallToolResult(
+        content=[
+            TextContent(type="text", text="é" * 20),
+            ResourceLink(
+                type="resource_link",
+                uri="https://example.test/image.png",
+                name="image",
+                mime_type="image/png",
+                description="x" * 100,
+            ),
+        ]
+    )
+
+    assert await _bound(result, 40) is result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "mime_type"),
+    [("readme.txt", None), ("readme.png", "text/plain"), ("download", "application/octet-stream")],
+)
+async def test_non_media_link_uses_text_budget(path: str, mime_type: str | None) -> None:
+    link = ResourceLink(
+        type="resource_link",
+        uri=f"https://example.test/{path}",
+        name="readme",
+        mime_type=mime_type,
+        description="x" * 100,
+    )
+
+    truncated = await _bound(CallToolResult(content=[link]), 48)
+
+    (preview,) = truncated.content
+    assert isinstance(preview, TextContent)
+    assert preview.text.startswith("[ResourceLink: readme (")
+    assert "[Tool result truncated:" in preview.text
+    assert preview.text.endswith("x" * 24)
+
+
+@pytest.mark.asyncio
 async def test_tool_result_truncates_embedded_text_resources() -> None:
     resource = EmbeddedResource(
         type="resource",
@@ -100,3 +145,12 @@ async def test_retained_copy_guidance_replaces_default_advice() -> None:
     assert isinstance(content, TextContent)
     assert "The complete result is at /tmp/full.txt." in content.text
     assert "narrower query" not in content.text
+
+
+def test_file_read_paging_leaves_unpageable_results_to_generic_truncation() -> None:
+    long_line = CallToolResult(content=[TextContent(type="text", text="x" * 500)])
+    error = CallToolResult(content=[TextContent(type="text", text="a\n" * 500)], is_error=True)
+    small = CallToolResult(content=[TextContent(type="text", text="a\nb\n")])
+
+    for result in (long_line, error, small):
+        assert page_read_text_file_result(result, tool_args={}, byte_limit=100) is None

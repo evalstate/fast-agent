@@ -9,14 +9,16 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import httpx
-from a2a.client import A2ACardResolver, ClientConfig, create_client
+from a2a.client import A2ACardResolver, AgentCardResolutionError, ClientConfig, create_client
 from a2a.types import Message, Part, Role, SendMessageRequest, TaskState
 from google.protobuf.json_format import MessageToDict
 from mcp_types import TextContent
 
+from fast_agent.a2a.connect import startup_card_headers
 from fast_agent.a2a.content import part_from_content
 from fast_agent.agents.agent_types import AgentConfig, AgentType
 from fast_agent.agents.llm_decorator import LlmDecorator
+from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.event_progress import ProgressAction
 from fast_agent.llm.stream_types import StreamChunk
@@ -115,6 +117,11 @@ class A2ARemoteAgent(LlmDecorator):
     ) -> None:
         super().__init__(config=config, context=context)
         self.a2a_config = a2a_config
+        self._explicit_headers = a2a_config.headers
+        if config.source_path and (credentials := startup_card_headers.get()):
+            self._explicit_headers = credentials.get(
+                (config.source_path, a2a_config.url), self._explicit_headers
+            )
         self.context_id: str | None = None
         self.current_task_id: str | None = None
         self.last_task_state: str | None = None
@@ -132,7 +139,7 @@ class A2ARemoteAgent(LlmDecorator):
 
     async def initialize(self) -> None:
         await super().initialize()
-        headers = add_hf_auth_header(self.a2a_config.url, self.a2a_config.headers)
+        headers = add_hf_auth_header(self.a2a_config.url, self._explicit_headers)
         self._httpx_client = httpx.AsyncClient(
             headers=headers or None,
             timeout=self.a2a_config.request_timeout_seconds,
@@ -153,11 +160,17 @@ class A2ARemoteAgent(LlmDecorator):
             self.a2a_config.url,
             self.a2a_config.relative_card_path or "/.well-known/agent-card.json",
         )
-        self.remote_card = await resolver.get_agent_card()
+        try:
+            self.remote_card = await resolver.get_agent_card()
+        except AgentCardResolutionError as exc:
+            raise AgentConfigError(
+                f"Could not resolve A2A agent card for '{self.name}'",
+                f"{self.a2a_config.url}: {exc}",
+            ) from exc
         card_headers = _headers_for_resolved_card(
             url=self.a2a_config.url,
             headers=headers,
-            explicit_headers=bool(self.a2a_config.headers),
+            explicit_headers=bool(self._explicit_headers),
             card=self.remote_card,
         )
         if card_headers != headers:
@@ -184,13 +197,18 @@ class A2ARemoteAgent(LlmDecorator):
 
     async def shutdown(self) -> None:
         client = self._client
-        if client is not None:
-            await client.close()
-            self._client = None
-        if self._httpx_client is not None:
-            await self._httpx_client.aclose()
+        self._client = None
+        try:
+            if client is not None:
+                await client.close()
+        finally:
+            httpx_client = self._httpx_client
             self._httpx_client = None
-        await super().shutdown()
+            try:
+                if httpx_client is not None:
+                    await httpx_client.aclose()
+            finally:
+                await super().shutdown()
 
     def add_stream_listener(self, listener: Callable[[StreamChunk], None]) -> Callable[[], None]:
         self._stream_listeners.append(listener)
@@ -216,7 +234,7 @@ class A2ARemoteAgent(LlmDecorator):
         )
         if auth_config is None and not (_card_advertises_oauth(card) or hf_space_bearer):
             return None
-        if self.a2a_config.headers:
+        if self._explicit_headers:
             return None
         if _headers_for_resolved_card(
             url=self.a2a_config.url,
@@ -280,7 +298,7 @@ class A2ARemoteAgent(LlmDecorator):
         return (
             f"(a2a) - Context ID: {context}. "
             f"Tasks: {summary.finished} finished, {summary.pending} pending. "
-            "/tasks for info"
+            "/a2a tasks for info"
         )
 
     async def generate_impl(

@@ -13,12 +13,17 @@ from fast_agent.command_actions.models import (
     PluginCommandCompletion,
     PluginCommandCompletionContext,
     PluginCommandCompletionFunction,
+    TerminalInteractionUnavailable,
 )
 from fast_agent.command_actions.registry import (
     PluginCommandActionRegistry,
     normalize_plugin_command_action_result,
 )
-from fast_agent.command_actions.runtime import PluginRuntime, PluginRuntimeFacade
+from fast_agent.command_actions.runtime import (
+    PluginRuntime,
+    PluginRuntimeFacade,
+    PluginToolsState,
+)
 
 __all__ = [
     "FAST_AGENT_AUDIT_CHANNEL",
@@ -35,6 +40,8 @@ __all__ = [
     "PluginCommandCompletionFunction",
     "PluginRuntime",
     "PluginRuntimeFacade",
+    "PluginToolsState",
+    "TerminalInteractionUnavailable",
     "normalize_plugin_command_action_result",
     "parse_plugin_command_action_specs",
 ]

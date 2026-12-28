@@ -4,7 +4,7 @@ import asyncio
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, AsyncIterator
+from typing import TYPE_CHECKING
 
 import pytest_asyncio
 from acp.schema import (
@@ -22,6 +22,8 @@ if str(TEST_DIR) not in sys.path:
 from test_client import TestClient  # noqa: E402
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, AsyncIterator
+
     from acp.client.connection import ClientSideConnection
 
 CONFIG_PATH = TEST_DIR / "fastagent.config.yaml"
@@ -31,8 +33,10 @@ def _fast_agent_cmd(
     name: str,
     *,
     servers: tuple[str, ...] = (),
+    home: Path = TEST_DIR / ".fast-agent",
     no_permissions: bool = False,
     shell: bool = False,
+    acp_client_tools: bool = False,
 ) -> tuple[str, ...]:
     cmd = [
         sys.executable,
@@ -48,7 +52,7 @@ def _fast_agent_cmd(
         "--name",
         name,
         "--home",
-        str(TEST_DIR / ".fast-agent"),
+        str(home),
     ]
     if servers:
         cmd.extend(["--servers", *servers])
@@ -56,6 +60,8 @@ def _fast_agent_cmd(
         cmd.append("--no-permissions")
     if shell:
         cmd.append("--shell")
+    if acp_client_tools:
+        cmd.append("--acp-client-tools")
     return tuple(cmd)
 
 
@@ -68,7 +74,7 @@ async def _spawn_initialized_agent(
     fs_write: bool = True,
     client_name: str = "pytest-client",
     client_version: str = "0.0.1",
-) -> AsyncIterator[tuple[ClientSideConnection, TestClient, InitializeResponse]]:
+) -> AsyncGenerator[tuple[ClientSideConnection, TestClient, InitializeResponse]]:
     client = TestClient()
     async with spawn_agent_process(lambda _: client, *cmd) as (connection, _process):
         init_response = await _initialize_agent(
@@ -177,6 +183,7 @@ async def acp_filesystem_toolcall_process() -> AsyncIterator[
     cmd = _fast_agent_cmd(
         "fast-agent-acp-filesystem-toolcall-test",
         no_permissions=True,
+        acp_client_tools=True,
     )
     async with _spawn_initialized_agent(
         cmd,
@@ -195,25 +202,15 @@ async def acp_filesystem_toolcall(
     yield connection, client, init_response
 
 
-@pytest_asyncio.fixture(scope="module", loop_scope="module")
-async def acp_permissions_process() -> AsyncIterator[
-    tuple[ClientSideConnection, TestClient, InitializeResponse]
-]:
-    cmd = _fast_agent_cmd(
-        "fast-agent-acp-test",
-        servers=("progress_test",),
-    )
-    async with _spawn_initialized_agent(cmd, terminal=False) as harness:
-        yield harness
-
-
-@pytest_asyncio.fixture
+@pytest_asyncio.fixture(loop_scope="module")
 async def acp_permissions(
-    acp_permissions_process: tuple[ClientSideConnection, TestClient, InitializeResponse],
-) -> AsyncIterator[tuple[ClientSideConnection, TestClient, InitializeResponse]]:
-    connection, client, init_response = acp_permissions_process
-    client.reset()
-    yield connection, client, init_response
+    tmp_path: Path,
+) -> AsyncIterator[tuple[ClientSideConnection, TestClient, InitializeResponse, Path]]:
+    # Persistent decisions apply to all sessions using this home, even with different cwds.
+    home = tmp_path / "permissions-home"
+    cmd = _fast_agent_cmd("fast-agent-acp-test", servers=("progress_test",), home=home)
+    async with _spawn_initialized_agent(cmd, terminal=False) as (connection, client, response):
+        yield connection, client, response, home
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="module")
@@ -246,6 +243,7 @@ async def acp_runtime_telemetry_shell_process() -> AsyncIterator[
         "fast-agent-acp-runtime-telemetry-test",
         no_permissions=True,
         shell=True,
+        acp_client_tools=True,
     )
     async with _spawn_initialized_agent(
         cmd,
@@ -273,6 +271,7 @@ async def acp_runtime_telemetry_process() -> AsyncIterator[
     cmd = _fast_agent_cmd(
         "fast-agent-acp-runtime-telemetry-test",
         no_permissions=True,
+        acp_client_tools=True,
     )
     async with _spawn_initialized_agent(
         cmd,
@@ -320,6 +319,7 @@ async def acp_terminal_shell_process() -> AsyncIterator[
     cmd = _fast_agent_cmd(
         "fast-agent-acp-terminal-test",
         shell=True,
+        acp_client_tools=True,
     )
     async with _spawn_initialized_agent(
         cmd,
@@ -342,7 +342,10 @@ async def acp_terminal_shell(
 async def acp_terminal_no_shell_process() -> AsyncIterator[
     tuple[ClientSideConnection, TestClient, InitializeResponse]
 ]:
-    cmd = _fast_agent_cmd("fast-agent-acp-terminal-test")
+    cmd = _fast_agent_cmd(
+        "fast-agent-acp-terminal-test",
+        acp_client_tools=True,
+    )
     async with _spawn_initialized_agent(
         cmd,
         terminal=True,
@@ -367,6 +370,7 @@ async def acp_terminal_client_unsupported_process() -> AsyncIterator[
     cmd = _fast_agent_cmd(
         "fast-agent-acp-terminal-test",
         shell=True,
+        acp_client_tools=True,
     )
     async with _spawn_initialized_agent(
         cmd,

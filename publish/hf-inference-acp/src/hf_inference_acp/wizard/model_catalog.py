@@ -24,24 +24,19 @@ def _get_model_string(alias: str) -> str:
 # Curated list of recommended models for HuggingFace inference
 CURATED_MODELS: list[CuratedModel] = [
     CuratedModel(
-        id="kimi",
-        display_name="Kimi K2 Instruct",
-        description="Kimi K2-Instruct-0905 is the latest, most capable version of Kimi K2. (default)",
-    ),
-    CuratedModel(
         id="glm",
-        display_name="ZAI GLM 5",
-        description="ZAI GLM-5: Superior Agentic, Reasoning and Coding Capabilities",
+        display_name="ZAI GLM 5.4",
+        description="Text-only via Prime Intellect, with a 1M context and PTC enabled.",
     ),
     CuratedModel(
-        id="minimax",
-        display_name="MiniMax M2.1",
-        description="MiniMax-M2.1, Optimized specifically for robustness in coding, tool use, instruction following, and long-horizon planning.",
+        id="kimi",
+        display_name="Kimi K3.1 Pro",
+        description="Kimi K3.1 Pro via Fireworks, with image input and reasoning. (default)",
     ),
     CuratedModel(
-        id="deepseek4pro",
-        display_name="DeepSeek V4 Pro",
-        description="DeepSeek-V4-Pro via Fireworks AI, with a 1M token context window and native reasoning stream output.",
+        id="deepseek-hf",
+        display_name="DeepSeek V4.1 Flash",
+        description="DeepSeek-V4.1-Flash-1214 via Fireworks, with a 1M token context window and image input.",
     ),
     CuratedModel(
         id="gpt-oss",
@@ -143,11 +138,11 @@ def format_model_list_help() -> str:
             "```",
             "",
             "**Examples:**",
-            "- `/set-model kimi` - Use the Kimi K2 model",
-            "- `/set-model glm` - Use GLM 4.6",
+            "- `/set-model kimi` - Use Kimi K3.1 Pro",
+            "- `/set-model glm` - Use GLM 5.4 via Prime Intellect",
             "- `/set-model kimi25instant` - Use Kimi 2.5 instant profile",
             "- `/set-model qwen35instruct` - Use Qwen 3.5 with instruct sampling profile",
-            "- `/set-model deepseek4pro` - Use DeepSeek V4 Pro",
+            "- `/set-model deepseek-hf` - Use DeepSeek V4.1 Flash",
             "",
             "## Model String Format",
             "",

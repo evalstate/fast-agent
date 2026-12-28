@@ -2,13 +2,18 @@ import asyncio
 import inspect
 import json
 import os
+import random
 import sys
 import time
 import traceback
 from abc import abstractmethod
-from collections.abc import Awaitable, Callable, Mapping
-from contextlib import nullcontext
+from collections.abc import Awaitable, Callable, Generator, Mapping
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+from copy import deepcopy
+from dataclasses import replace
+from functools import cached_property
+from ssl import SSLContext
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -19,13 +24,12 @@ from typing import (
     cast,
 )
 
-from mcp import Tool
-from mcp_types import GetPromptResult
+from mcp_types import GetPromptResult, Tool
 from pydantic_core import from_json
+from rich.text import Text
 
-from fast_agent.constants import (
-    CONTROL_MESSAGE_SAVE_HISTORY,
-)
+import fast_agent.trace as trace
+from fast_agent.constants import CONTROL_MESSAGE_SAVE_HISTORY
 from fast_agent.context_dependent import ContextDependent
 from fast_agent.core.exceptions import (
     AgentConfigError,
@@ -39,12 +43,30 @@ from fast_agent.interfaces import (
     FastAgentLLMProtocol,
     ModelT,
 )
+from fast_agent.llm.compaction_support import (
+    CompactAt,
+    CompactionMode,
+    CompactionSupport,
+    NativeCompaction,
+    is_context_length_overflow_error,
+)
 from fast_agent.llm.memory import Memory, SimpleMemory
 from fast_agent.llm.model_database import ModelDatabase, ModelParameters
+from fast_agent.llm.prompt_cache import CACHE_KEEP_WARM_MESSAGE, PromptCacheWarmError
+from fast_agent.llm.provider.error_utils import (
+    EmptyCompletionDiagnostics,
+    EmptyCompletionError,
+    provider_policy_code,
+)
 from fast_agent.llm.provider.streaming_timeouts import (
     StreamIdleTimeoutError,
     StreamTiming,
     stream_timing_payload,
+)
+from fast_agent.llm.provider.tls_errors import (
+    PROVIDER_TLS_REMEDIATION,
+    ProviderTLSError,
+    normalize_provider_tls_error,
 )
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import (
@@ -53,7 +75,9 @@ from fast_agent.llm.reasoning_effort import (
     reasoning_setting_telemetry_value,
     validate_reasoning_setting,
 )
+from fast_agent.llm.repetition import RepetitionError, RepetitionGuard
 from fast_agent.llm.request_param_resolution import (
+    apply_reasoning_streaming_timeout,
     get_provider_config,
     initialize_base_default_params,
     merge_request_params,
@@ -83,11 +107,16 @@ from fast_agent.llm.text_verbosity import (
     TextVerbositySpec,
     validate_text_verbosity,
 )
-from fast_agent.llm.usage_tracking import InferenceTiming, TurnUsage, UsageAccumulator
+from fast_agent.llm.usage_tracking import (
+    InferenceTiming,
+    TurnUsage,
+    UsageAccumulator,
+    current_inference,
+)
 from fast_agent.mcp.helpers.content_helpers import get_text
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.mcp.provider_management import ProviderManagedMCPState
-from fast_agent.types import PromptMessageExtended, RequestParams
+from fast_agent.types import LlmStopReason, PromptMessageExtended, RequestParams
 from fast_agent.ui.console import error_console
 from fast_agent.utils.text import casefold_text
 
@@ -106,11 +135,14 @@ _RETRYABLE_PROVIDER_KEY_ERROR_TERMS = (
 )
 _NON_RETRYABLE_CONTEXT_ERROR_CODES = ("context_length_exceeded",)
 _NON_RETRYABLE_REQUEST_ERROR_CODES = (*_NON_RETRYABLE_CONTEXT_ERROR_CODES, "model_not_supported")
+_RETRYABLE_CLIENT_ERROR_STATUSES = frozenset({408, 409, 429})
 
 # Forward reference for type annotations
 if TYPE_CHECKING:
     from fast_agent.context import Context
+    from fast_agent.llm.provider.request_images import ImageFitReport, WireImageFormat, _ImageSlot
     from fast_agent.llm.resolved_model import ResolvedModelSpec
+    from fast_agent.llm.usage_tracking import RequestUsage
 
 
 # Context variable for storing MCP metadata
@@ -142,8 +174,12 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
     PARAM_MCP_TOOLS = "tools"
     PARAM_MCP_TOOL_CHOICE = "tool_choice"
 
+    # The transport must observe raw deltas and own the replay boundary.
+    _supports_repetition_guard: ClassVar[bool] = False
+
     # Base set of fields that should always be excluded
     BASE_EXCLUDE_FIELDS: ClassVar[set[str]] = {
+        "repetition_guard",
         PARAM_METADATA,
         PARAM_TOOL_HANDLER,
         PARAM_LOOP_PROGRESS,
@@ -196,6 +232,9 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         # Pop long_context before passing kwargs to ContextDependent;
         # subclasses (e.g. AnthropicLLM) may pop it first for their own handling.
         long_context_requested = kwargs.pop("long_context", False)
+        self._compaction_mode: CompactionMode | None = kwargs.pop("compaction", None)
+        self._compact_at: CompactAt | None = kwargs.pop("compact_at", None)
+        self._explicit_context_window: int | None = kwargs.pop("context_window", None)
         super().__init__(context=context, **kwargs)
         self.logger = get_logger(__name__)
         self.executor = self.context.executor
@@ -226,6 +265,8 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         # _execute_with_retry, so per-attempt stream logs can be told apart from retries.
         self._stream_call_sequence = 0
         self._stream_attempt: tuple[int, int, int] | None = None
+        # Where the current call's retries resume (for retries a provider makes itself).
+        self._retry_boundary = retry_boundary(None)
         # Timing of the most recent successful stream, attached to provider diagnostics.
         self._last_stream_timing: dict[str, int | float | bool | None] | None = None
 
@@ -241,9 +282,14 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             self._resolved_model_spec.text_verbosity_spec
         )
 
-        # Context window override — set by providers that support explicit
-        # extended-context opt-ins. Defaults to None (use ModelDatabase value).
-        self._context_window_override: int | None = None
+        # Context window override — set by ?context_window=, explicit extended-context
+        # opt-ins, or lazy runtime /models discovery. Defaults to None (use ModelDatabase).
+        if (
+            self._explicit_context_window is None
+            and self._resolved_model_spec.model_config.context_window is not None
+        ):
+            self._explicit_context_window = self._resolved_model_spec.model_config.context_window
+        self._context_window_override: int | None = self._explicit_context_window
 
         # Warn if long_context was requested but this provider didn't handle it
         if long_context_requested and self._context_window_override is None:
@@ -257,8 +303,11 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         self._initialize_usage_tracking()
         self._stream_listeners: set[Callable[[StreamChunk], None]] = set()
         self._tool_stream_listeners: set[Callable[[str, dict[str, Any] | None], None]] = set()
+        # Set while a keep-warm request runs: its reply is not part of the conversation.
+        self._stream_listeners_muted = False
         self.retry_count = self._resolve_retry_count()
         self.retry_backoff_seconds: float = 10.0
+        self._retry_jitter: Callable[[float, float], float] = random.uniform
         self._provider_managed_mcp_state = ProviderManagedMCPState()
 
     @staticmethod
@@ -290,11 +339,21 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         return self._merge_request_params(default_params, self._init_request_params)
 
     def _ensure_resolved_model_spec(self, provider: Provider) -> None:
-        if self._resolved_model_spec is not None:
-            return
-
         from fast_agent.llm.model_factory import ModelConfig
         from fast_agent.llm.resolved_model import ResolvedModelSpec, resolve_base_model_params
+
+        spec = self._resolved_model_spec
+        if spec is not None:
+            if not spec.wire_model_name and self._model_name:
+                # Provider-only selections ("moonshot", "hf") pick their model here;
+                # hydrate its catalog metadata while keeping the selection's overrides.
+                self._resolved_model_spec = replace(
+                    spec,
+                    wire_model_name=self._model_name,
+                    model_params=spec.model_params
+                    or resolve_base_model_params(provider=provider, model_name=self._model_name),
+                )
+            return
 
         fallback_model_name = self._model_name or ""
         fallback_model_config = ModelConfig(
@@ -328,8 +387,19 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         if not model_name:
             return False
 
-        resolved_key = ModelDatabase.normalize_model_name(self._resolved_model_spec.wire_model_name)
-        model_key = ModelDatabase.normalize_model_name(model_name)
+        resolved_wire = self._resolved_model_spec.wire_model_name
+        candidate_model = model_name
+        overlay = self._resolved_model_spec.overlay
+        if self.provider == Provider.HUGGINGFACE and not (
+            overlay is not None and overlay.preserve_wire_model_name
+        ):
+            if ":" in resolved_wire:
+                resolved_wire = resolved_wire.rsplit(":", 1)[0]
+            if ":" in candidate_model:
+                candidate_model = candidate_model.rsplit(":", 1)[0]
+
+        resolved_key = ModelDatabase.normalize_model_name(resolved_wire)
+        model_key = ModelDatabase.normalize_model_name(candidate_model)
         return bool(resolved_key and model_key and resolved_key == model_key)
 
     def _get_model_params(self, model_name: str | None) -> ModelParameters | None:
@@ -340,7 +410,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         if resolved_params is not None and self._resolved_model_matches(model_name):
             return resolved_params
 
-        return ModelDatabase.get_model_params(model_name)
+        return ModelDatabase.get_request_model_params(model_name, request_provider=self.provider)
 
     def _get_model_reasoning(self, model_name: str | None) -> str | None:
         params = self._get_model_params(model_name)
@@ -473,7 +543,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
     def _get_model_response_service_tiers(
         self,
         model_name: str | None,
-    ) -> tuple[Literal["fast", "flex"], ...] | None:
+    ) -> tuple[Literal["fast", "flex", "ultrafast"], ...] | None:
         params = self._get_model_params(model_name)
         return params.response_service_tiers if params is not None else None
 
@@ -504,6 +574,10 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
     def _get_model_anthropic_thinking_display_supported(self, model_name: str | None) -> bool:
         params = self._get_model_params(model_name)
         return bool(params.anthropic_thinking_display_supported) if params is not None else False
+
+    def _get_model_anthropic_thinking_prefix_binding(self, model_name: str | None) -> bool:
+        params = self._get_model_params(model_name)
+        return bool(params.anthropic_thinking_prefix_binding) if params is not None else False
 
     def _get_model_anthropic_thinking_disable_supported(self, model_name: str | None) -> bool:
         params = self._get_model_params(model_name)
@@ -606,18 +680,45 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         return False
 
     @property
-    def available_service_tiers(self) -> tuple[Literal["fast", "flex"], ...]:
+    def available_service_tiers(self) -> tuple[Literal["fast", "flex", "ultrafast"], ...]:
         """Ordered provider-side service tier options available to this LLM instance."""
         return ()
 
     @property
-    def service_tier(self) -> Literal["fast", "flex"] | None:
+    def service_tier(self) -> Literal["fast", "flex", "ultrafast"] | None:
         """Current provider-side service tier selection for this LLM instance."""
         return None
 
-    def set_service_tier(self, value: Literal["fast", "flex"] | None) -> None:
+    def set_service_tier(self, value: Literal["fast", "flex", "ultrafast"] | None) -> None:
         if value is not None and not self.service_tier_supported:
             raise ValueError("Current model does not support service tier configuration.")
+
+    @property
+    def compaction_support(self) -> CompactionSupport:
+        """How this LLM can compact history; providers override for native compaction."""
+        return CompactionSupport.CLIENT
+
+    @property
+    def compact_at_override(self) -> CompactAt | None:
+        """The model string's ``compact_at``, which wins over ``compaction.threshold``."""
+        return self._compact_at
+
+    @property
+    def default_compact_at(self) -> CompactAt | None:
+        """The model's auto-compaction trigger, used when config leaves it unset."""
+        params = self._get_model_params(self.default_request_params.model or self._model_name)
+        tokens = params.compaction_trigger_tokens if params is not None else None
+        return CompactAt(tokens=tokens) if tokens is not None else None
+
+    @property
+    def compaction_mode(self) -> CompactionMode | None:
+        """The model string's ``compaction=`` override, if any."""
+        return self._compaction_mode
+
+    async def native_compaction(self, messages: list[PromptMessageExtended]) -> NativeCompaction:
+        """Compact ``messages`` into a provider checkpoint (``ON_DEMAND`` providers only)."""
+        del messages
+        raise NotImplementedError(f"{type(self).__name__} has no provider-native compaction")
 
     def _get_provider_config(self) -> Any | None:
         """Return provider-specific config section when available."""
@@ -695,6 +796,35 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             resolved_model_spec=self._resolved_model_spec,
         )
 
+    _provider_tls_trust_env = True
+
+    @cached_property
+    def _provider_ssl_context(self) -> SSLContext:
+        """One verified trust decision per provider, shared by HTTPS and WSS."""
+        from fast_agent.llm.provider.tls_trust import resolve_provider_tls
+
+        config = self.context.config
+        trust = resolve_provider_tls(
+            config.provider_tls_trust if config else "auto", trust_env=self._provider_tls_trust_env
+        )
+        if trust.fallback:
+            self.logger.warning(
+                "No Linux system CA store found; using certifi for verified provider TLS.",
+                data={"source": trust.source},
+            )
+        return trust.context
+
+    def _provider_http_options(self, base_url: str | None) -> dict[str, Any]:
+        if base_url and base_url.lower().startswith("http://"):
+            # Local HTTP needs no roots. Don't redirect to HTTPS with implicit trust.
+            return {"follow_redirects": False}
+        return {"verify": self._provider_ssl_context}
+
+    @property
+    def _classify_provider_tls_errors(self) -> bool:
+        """Whether this transport uses the provider TLS error policy."""
+        return False
+
     async def _execute_with_retry(
         self,
         func: Callable[..., Awaitable[Any]],
@@ -705,10 +835,13 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         """
         Executes a function with robust retry logic for transient API errors.
         """
+        # A caller may start a request while handling an unrelated TLS error.
+        outer_context = sys.exception()
         retries = max(0, int(self.retry_count))
         last_error = None
         retry_records: list[ProviderRetry] = []
         boundary = retry_boundary(args[0] if args else None)
+        self._retry_boundary = boundary
         self._stream_call_sequence += 1
 
         for attempt in range(retries + 1):
@@ -717,12 +850,35 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             self._stream_attempt = (self._stream_call_sequence, attempt + 1, retries + 1)
             try:
                 result = await func(*args, **kwargs)
+            except RepetitionError:
+                # The provider already rolled back and sealed the interrupted attempt.
+                raise
             except Exception as e:
-                if self._is_fatal_retry_error(e):
+                if self._classify_provider_tls_errors and (
+                    tls_error := normalize_provider_tls_error(e, outer_context=outer_context)
+                ):
+                    last_error = tls_error
+                    break  # Certificate rejection and trust setup failures are not transient.
+                # A policy refusal is a terminal response, including when the SDK
+                # represents it as a generic fatal BadRequestError.
+                if provider_policy_code(e):
+                    last_error = e
+                    break
+                if self._is_fatal_retry_error(
+                    e,
+                    provider=getattr(self, "provider", None),
+                    stream_events_received=self._stream_failure_events_received,
+                ):
                     raise
 
                 last_error = e
+                if self._is_request_too_large(e):
+                    break  # resending the same request can't help; report it once
                 if attempt < retries:
+                    request = self.usage_accumulator.current_request()
+                    if request and request.guard and request.guard.prevent_transport_retry:
+                        # Do not rebuild a replacement or switch its transport after failure.
+                        break
                     self._notify_stream_listeners(StreamChunk(event="rollback"))
                     wait_seconds = self._retry_wait_seconds(attempt)
                     retry_records.append(
@@ -735,13 +891,20 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                             stream_events_received=self._stream_failure_events_received,
                         )
                     )
-                    await self._wait_before_retry(e, attempt=attempt, retries=retries)
+                    request = self._close_failed_attempt(e)
+                    await self._wait_before_retry(
+                        e, attempt=attempt, retries=retries, wait_time=wait_seconds
+                    )
+                    if request:
+                        request.begin_attempt(cause="transport_retry")
             else:
                 self._notify_stream_listeners(StreamChunk(event="commit"))
                 self._append_retry_telemetry(result, retry_records)
                 return result
 
         if last_error:
+            if request := self.usage_accumulator.current_request():
+                request.failure = last_error
             result = await self._handle_exhausted_retries(last_error, on_final_error)
             self._notify_stream_listeners(StreamChunk(event="rollback"))
             self._append_retry_telemetry(result, retry_records)
@@ -749,6 +912,18 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
 
         # This line satisfies Pylance that we never implicitly return None
         raise RuntimeError("Retry loop finished without success or exception")
+
+    def _empty_completion_retry(
+        self, diagnostics: EmptyCompletionDiagnostics | None = None
+    ) -> ProviderRetry:
+        """Telemetry for a provider asking once more after an empty completion."""
+        return provider_retry(
+            EmptyCompletionError((diagnostics,) if diagnostics is not None else ()),
+            attempt=1,
+            max_attempts=2,
+            wait_seconds=0.0,
+            boundary=self._retry_boundary,
+        )
 
     def _record_stream_failure(self, timing: StreamTiming) -> None:
         """Record how far a failed provider stream got, for retry telemetry."""
@@ -772,23 +947,32 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         """
         established = timing is not None
         timing = timing or StreamTiming(0, None, None, 0, None)
-        timed_out = isinstance(error, StreamIdleTimeoutError if established else TimeoutError)
+        tls_error = (
+            normalize_provider_tls_error(error)
+            if error is not None and self._classify_provider_tls_errors
+            else None
+        )
+        timed_out = tls_error is None and isinstance(
+            error, StreamIdleTimeoutError if established else TimeoutError
+        )
         payload = stream_timing_payload(timing, timed_out=timed_out)
         call, attempt, max_attempts = self._stream_attempt or (0, 1, 1)
-        data = {
-            "model": model,
+        outcome = {
             "phase": "stream" if established else "start",
             "timeout_seconds": timeout_seconds,
             "call": call,
             "attempt": attempt,
             "max_attempts": max_attempts,
             "stream_timing": payload,
-            **data,
         }
+        data = {"model": model, **outcome, **data} if tls_error is None else outcome
         if error is not None:
             if established:
                 self._record_stream_failure(timing)
-            data["error_type"] = type(error).__name__
+            data["error_type"] = type(tls_error or error).__name__
+            if tls_error is not None:
+                data["category"] = tls_error.category
+                data["remediation"] = PROVIDER_TLS_REMEDIATION[tls_error.category]
             self.logger.error("Provider stream attempt failed", data=data)
             return
         self._last_stream_timing = payload
@@ -809,36 +993,102 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                     return
 
     @staticmethod
-    def _is_fatal_retry_error(error: Exception) -> bool:
+    def _is_request_too_large(error: Exception) -> bool:
+        """HTTP 413: the provider refused the request body as too large.
+
+        The same request fails the same way, so it isn't retried, but unlike a fatal
+        error it still ends in the provider's normal error response.
+        """
+        from fast_agent.llm.provider.openai.responses_websocket import ResponsesWebSocketError
+
+        if isinstance(error, ResponsesWebSocketError):
+            return error.status_code == 413
+        exception_module_roots = {
+            exception_type.__module__.partition(".")[0] for exception_type in type(error).__mro__
+        }
+        if "anthropic" in exception_module_roots:
+            from anthropic import APIStatusError as AnthropicAPIStatusError
+
+            return isinstance(error, AnthropicAPIStatusError) and error.status_code == 413
+        if "openai" in exception_module_roots:
+            from openai import APIStatusError as OpenAIAPIStatusError
+
+            return isinstance(error, OpenAIAPIStatusError) and error.status_code == 413
+        return False
+
+    @staticmethod
+    def _classify_client_http_status(
+        status: int,
+        *,
+        provider: Provider | None = None,
+        stream_events_received: int | None = None,
+    ) -> bool | None:
+        if status == 413:
+            return False
+        if status == 404:
+            if provider == Provider.GENERIC and not (
+                stream_events_received is not None and stream_events_received > 0
+            ):
+                return False
+            return True
+        if 400 <= status < 500:
+            return status not in _RETRYABLE_CLIENT_ERROR_STATUSES
+        return None
+
+    @staticmethod
+    def _is_fatal_retry_error(
+        error: Exception,
+        *,
+        provider: Provider | None = None,
+        stream_events_received: int | None = None,
+    ) -> bool:
         if isinstance(
             error, (KeyboardInterrupt, AgentConfigError, ModelConfigError, ServerConfigError)
         ):
+            return True
+
+        if is_context_length_overflow_error(error):
             return True
 
         # Deferred: this module must stay importable without the OpenAI/WebSocket SDKs.
         from fast_agent.llm.provider.openai.responses_websocket import ResponsesWebSocketError
 
         if isinstance(error, ResponsesWebSocketError):
-            if error.status == 400:
-                return True
             if (
                 error.error_code
                 and casefold_text(error.error_code) in _NON_RETRYABLE_REQUEST_ERROR_CODES
             ):
                 return True
+            if error.status is not None:
+                classified = FastAgentLLM._classify_client_http_status(
+                    error.status,
+                    provider=provider,
+                    stream_events_received=stream_events_received,
+                )
+                if classified is True:
+                    return True
 
         exception_module_roots = {
             exception_type.__module__.partition(".")[0] for exception_type in type(error).__mro__
         }
         if "anthropic" in exception_module_roots:
+            from anthropic import APIStatusError as AnthropicAPIStatusError
             from anthropic import BadRequestError as AnthropicBadRequestError
-            from anthropic import RequestTooLargeError as AnthropicRequestTooLargeError
 
-            if isinstance(error, (AnthropicBadRequestError, AnthropicRequestTooLargeError)):
+            if isinstance(error, AnthropicBadRequestError):
                 return True
+            if isinstance(error, AnthropicAPIStatusError):
+                classified = FastAgentLLM._classify_client_http_status(
+                    error.status_code,
+                    provider=provider,
+                    stream_events_received=stream_events_received,
+                )
+                if classified is True:
+                    return True
 
         if "openai" in exception_module_roots:
             from openai import APIError as OpenAIAPIError
+            from openai import APIStatusError as OpenAIAPIStatusError
             from openai import BadRequestError as OpenAIBadRequestError
 
             if isinstance(error, OpenAIBadRequestError):
@@ -847,6 +1097,27 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                 code = casefold_text(error.code)
                 if code in _NON_RETRYABLE_REQUEST_ERROR_CODES:
                     return True
+            if isinstance(error, OpenAIAPIStatusError):
+                classified = FastAgentLLM._classify_client_http_status(
+                    error.status_code,
+                    provider=provider,
+                    stream_events_received=stream_events_received,
+                )
+                if classified is True:
+                    return True
+
+        status_code = getattr(error, "status_code", None)
+        if not isinstance(status_code, int):
+            response = getattr(error, "response", None)
+            status_code = getattr(response, "status_code", None)
+        if isinstance(status_code, int):
+            classified = FastAgentLLM._classify_client_http_status(
+                status_code,
+                provider=provider,
+                stream_events_received=stream_events_received,
+            )
+            if classified is True:
+                return True
 
         message = casefold_text(str(error))
         if any(code in message for code in _NON_RETRYABLE_CONTEXT_ERROR_CODES):
@@ -862,20 +1133,35 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         *,
         attempt: int,
         retries: int,
+        wait_time: float | None = None,
     ) -> None:
-        wait_time = self._retry_wait_seconds(attempt)
+        if wait_time is None:
+            wait_time = self._retry_wait_seconds(attempt)
         self._log_retry_webdebug(error, attempt=attempt, retries=retries)
 
-        with self._paused_progress_display():
-            error_console.print(f"\n[yellow]▲ Provider Error: {str(error)[:300]}...[/yellow]")
-            error_console.print(
-                f"[dim]⟳ Retrying in {wait_time}s... (Attempt {attempt + 1}/{retries + 1})[/dim]"
+        if getattr(self.display, "manages_terminal_viewport", False):
+            err_preview = " ".join(str(error).split())[:240]
+            self.display.show_status_message(
+                Text(
+                    f"▲ Provider error: {err_preview} — retrying in {wait_time:g}s (attempt {attempt + 1}/{retries + 1})",
+                    style="yellow",
+                )
             )
+        else:
+            with self._paused_progress_display():
+                error_console.print(f"\n[yellow]▲ Provider Error: {str(error)[:300]}...[/yellow]")
+                error_console.print(
+                    f"[dim]⟳ Retrying in {wait_time:g}s... (Attempt {attempt + 1}/{retries + 1})[/dim]"
+                )
 
         await asyncio.sleep(wait_time)
 
     def _retry_wait_seconds(self, attempt: int) -> float:
-        return self.retry_backoff_seconds * (attempt + 1)
+        base = self.retry_backoff_seconds
+        if base <= 0:
+            return 0.0
+        exponential = base * (2**attempt)
+        return round(exponential * self._retry_jitter(0.75, 1.25), 3)
 
     @staticmethod
     def _log_retry_webdebug(error: Exception, *, attempt: int, retries: int) -> None:
@@ -1027,37 +1313,395 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                 },
             )
 
-        mcp_metadata_token = _mcp_metadata_var.set(prepared_request_params.mcp_metadata)
-
-        # The caller supplies the full conversation to send
-        full_history = prepared_messages
-
-        usage_start_index = len(self.usage_accumulator.turns)
-        timing_capture, cleanup_timing_capture = self._start_request_timing_capture()
-        try:
+        with self._model_request(
+            prepared_request_params,
+            prepared_messages,
+            prepared_tools,
+            structured=final_request_params.structured_schema is not None,
+        ) as finish:
             assistant_response = await self._execute_with_retry(
                 self._apply_prompt_provider_specific,
-                full_history,
+                prepared_messages,
                 prepared_request_params,
                 prepared_tools,
             )
-        finally:
-            _mcp_metadata_var.reset(mcp_metadata_token)
-            cleanup_timing_capture()
-        self._record_request_timing(assistant_response, timing_capture, usage_start_index)
+            finish(assistant_response)
+            return assistant_response
 
-        self.usage_accumulator.count_tools(len(assistant_response.tool_calls or {}))
-        self._append_usage_channel(assistant_response, start_index=usage_start_index)
-
-        return assistant_response
-
-    def _append_usage_channel(
+    @contextmanager
+    def _model_request(
         self,
+        params: RequestParams,
+        history: list[PromptMessageExtended],
+        tools: list[Tool] | None = None,
+        *,
+        structured: bool = False,
+        warming: bool = False,
+    ) -> Generator[Callable[[PromptMessageExtended], TurnUsage | None]]:
+        """Own response telemetry once, including requests whose output is discarded."""
+        with self.usage_accumulator.capture_request(params.model or self.model_name) as request:
+            if self._supports_repetition_guard:
+                policy = getattr(self.context.config, "repetition_guard", None)
+                if policy and policy.enabled_for_request(params.repetition_guard):
+                    request.guard = RepetitionGuard(
+                        max_replacements=0 if warming else policy.max_replacements,
+                        recover_reasoning_exhaustion=policy.recover_reasoning_exhaustion,
+                        structured=structured
+                        or params.structured_schema is not None
+                        or params.response_format is not None,
+                    )
+            trace.model_request(
+                # Native Google requests use the merged parameter directly.
+                system_instructions=(
+                    params.system_prompt
+                    if self.provider in (Provider.GOOGLE, Provider.GOOGLE_VERTEX)
+                    else self.instruction or params.system_prompt
+                ),
+                request_id=request.request_id,
+                message_count=len(history),
+                history=history,
+                tool_count=len(tools or ()),
+                structured=structured or params.structured_schema is not None,
+                warming=warming,
+            )
+            # A supplied assistant message can simply be replayed. Local test
+            # models also have no outgoing provider call to journal in advance.
+            replay = history and history[-1].role == "assistant"
+            request.begin_attempt(
+                dispatch=self.provider != Provider.FAST_AGENT and (warming or not replay)
+            )
+            if warming:
+                capture = RequestTimingCapture(start_time=time.perf_counter())
+                cleanup = None
+            else:
+                capture, cleanup = self._start_request_timing_capture()
+            token = _mcp_metadata_var.set(params.mcp_metadata)
+
+            def finish(response: PromptMessageExtended) -> TurnUsage | None:
+                request.commit_pending()
+                elapsed = self._record_request_timing(response, capture, request)
+                if history and response is history[-1]:
+                    # Providers may simply return a supplied assistant message.
+                    trace.note("model.replay")
+                    return None
+                turn = request.current_turn
+                if turn is not None:
+                    turn.tool_calls = len(response.tool_calls or {})
+                append_usage_channel(response, request.usage, start_index=0)
+                self._record_inference(request, response, request_duration_ms=elapsed)
+                if response.stop_reason == LlmStopReason.CANCELLED:
+                    trace.outcome("cancelled")
+                elif isinstance(request.failure, ProviderTLSError):
+                    trace.outcome("error", error_code=request.failure.category)
+                elif request.failure is not None or response.stop_reason in (
+                    LlmStopReason.TIMEOUT,
+                    LlmStopReason.ERROR,
+                ):
+                    trace.outcome("error")
+                return turn
+
+            try:
+                yield finish
+            except (Exception, asyncio.CancelledError) as error:
+                if isinstance(error, RepetitionError):
+                    trace.outcome("error", error_code=error.code)
+                    trace.note(
+                        "repetition.terminated",
+                        request_id=request.request_id,
+                        last_rejected_id=request.guard.last_rejected_id if request.guard else None,
+                        code=error.code,
+                        reason=error.reason,
+                        request_duration_ms=round(
+                            (time.perf_counter() - capture.start_time) * 1000, 2
+                        ),
+                    )
+                reason = (
+                    LlmStopReason.CANCELLED
+                    if isinstance(error, asyncio.CancelledError)
+                    else LlmStopReason.ERROR
+                )
+                # Cancellation during retry backoff closes no additional attempt.
+                if request.response_id is not None:
+                    request.failure = error
+                    finish(Prompt.assistant("", stop_reason=reason))
+                raise
+            finally:
+                _mcp_metadata_var.reset(token)
+                if cleanup:
+                    cleanup()
+
+    def _observe_stream_usage(self, turn: TurnUsage, *, partial: bool = False) -> None:
+        """Provider boundary: observe cumulative usage before awaiting the next frame."""
+        if request := self.usage_accumulator.current_request():
+            request.observe(turn, partial=partial)
+
+    def _discard_reasoning_exhaustion(
+        self,
+        usage: "RequestUsage",
+        *,
+        requested_service_tier: Literal["fast", "flex", "ultrafast"] | None = None,
+    ) -> bool:
+        """Seal the completed inference before issuing the sole replacement."""
+        guard = usage.guard
+        assert guard is not None
+        # When disabled, distinguish otherwise eligible stops from policy vetoes.
+        if not guard.recover_reasoning_exhaustion:
+            guard.length_recovery_skip = "recovery_disabled"
+            return False
+        guard.exhaustion_recovery = True
+        guard.prevent_transport_retry = True
+        rejected_id = usage.response_id
+        guard.empty_retry_used = True
+        # This was a completed inference. Keep normal attribution (including
+        # reasoning effort) but do not advance context or retain raw usage.
+        assert usage.pending is not None
+        self._finalize_turn_usage(
+            usage.pending.model_copy(update={"discarded": True, "raw_usage": None}),
+            requested_service_tier=requested_service_tier,
+        )
+        self._record_inference(usage, Prompt.assistant(stop_reason=LlmStopReason.MAX_TOKENS))
+        self._notify_stream_listeners(StreamChunk(event="rollback"))
+        guard.last_rejected_id = rejected_id
+        guard.generation += 1
+        return True
+
+    def _close_failed_attempt(self, error: BaseException | None) -> "RequestUsage | None":
+        """Seal a failed attempt before any asynchronous cleanup or backoff."""
+        request = self.usage_accumulator.current_request()
+        if request and request.response_id is not None:
+            request.failure = error
+            request.commit_pending()
+            self._record_inference(request, Prompt.assistant("", stop_reason=LlmStopReason.ERROR))
+        return request
+
+    def _record_image_fit(
+        self,
+        report: "ImageFitReport | None",
+        *,
+        wire_format: "WireImageFormat",
+        trigger: str = "budget",
+        previous: "ImageFitReport | None" = None,
+        transmitted: "list[_ImageSlot] | None" = None,
+        skipped_items: int = 0,
+    ) -> None:
+        """Record preparation for the current attempt, not proof of provider acceptance."""
+        if not trace.enabled():
+            return
+        request = current_inference()
+        if request is None or request.response_id is None:
+            return
+        losses = request.converter_image_losses
+        if not (losses or (report and (report.images or report.images_after)) or previous):
+            return
+
+        from fast_agent.llm.provider.image_observations import (
+            combine_image_fits,
+            prepared_image_evidence,
+        )
+        from fast_agent.llm.provider.request_images import ImageFitReport
+
+        if report is None:
+            report = ImageFitReport()
+        if previous is not None:
+            report = combine_image_fits(previous, report)
+        count_limit = {"max_images": report.max_images} if report.max_images is not None else {}
+        summary = {
+            **count_limit,
+            "before": report.images,
+            "after": report.images_after,
+            "omitted": report.omitted,
+            "resized": report.resized,
+            "reencoded": report.reencoded,
+            "uploaded": sum(d.get("delivery") in ("url", "file") for d in report.decisions),
+        }
+        if transmitted is not None:
+            # A stateful websocket may send only the suffix of the fitted input.
+            summary["wire"] = len(transmitted)
+        evidence = prepared_image_evidence(
+            report, transmitted=transmitted, skipped_items=skipped_items
+        )
+        if losses:
+            summary["converter_image_losses"] = losses
+            evidence.update(coverage="partial", converter_image_losses=losses)
+        request.input_images = summary
+        request.image_fit = report
+        trace.note(
+            "model.input_transform",
+            stage="provider",
+            media_version=1,
+            phase="prepared",
+            request_id=request.request_id,
+            attempt=request.attempt,
+            response_id=request.response_id,
+            trigger="upload_fallback"
+            if report.upload_fallback and trigger == "budget"
+            else trigger,
+            upload_fallback=report.upload_fallback,
+            wire_format=wire_format,
+            images_before=summary["before"],
+            images_after=summary["after"],
+            wire_images=summary.get("wire", summary["after"]),
+            fit_bytes_before=report.request_bytes_before or None,
+            fit_bytes_after=report.request_bytes_after or None,
+            over_budget=report.over_budget,
+            **evidence,
+            **count_limit,
+        )
+
+    def _record_provider_retry(self, error: BaseException | None = None) -> None:
+        """A provider-local replacement (e.g. a stream falling back to nonstreaming)."""
+        if request := self._close_failed_attempt(error):
+            request.begin_attempt(cause="provider_fallback")
+
+    def _record_retried_completion(self, response: PromptMessageExtended) -> None:
+        """Identify a completed inference before the provider requests a replacement."""
+        if request := self.usage_accumulator.current_request():
+            request.commit_pending()
+            self._record_inference(request, response)
+            request.begin_attempt(cause="empty_completion")
+
+    @staticmethod
+    def _record_inference(
+        request: "RequestUsage",
         response: PromptMessageExtended,
         *,
-        start_index: int | None = None,
+        request_duration_ms: float | None = None,
     ) -> None:
-        append_usage_channel(response, self.usage_accumulator, start_index=start_index)
+        turns = request.usage.turns
+        start = request.attempt_start
+        request.attempt_start = len(turns)
+        response_id, request.response_id = request.response_id, None
+        clock, request.attempt_clock = request.attempt_clock, None
+        if response_id is None or not trace.enabled():
+            return
+        if (
+            request.guard
+            and not request.guard.dispatched
+            and isinstance(request.failure, RepetitionError)
+        ):
+            # Preflight veto before the first byte of a replacement went out.
+            return
+        # One native step per attempt. History still holds all turns; never
+        # attribute an earlier receipt to a later (possibly unmetered) response.
+        start_time = request.attempt_started_at
+        attempt_timing = None
+        if clock is not None and len(turns) - start <= 1:
+            duration = (
+                request_duration_ms
+                if request.attempt == 1 and request_duration_ms is not None and not request.guard
+                else round((time.perf_counter() - clock.start_time) * 1000, 2)
+            )
+            attempt_timing = InferenceTiming(
+                duration_ms=duration,
+                ttft_ms=clock.ttft_ms,
+                time_to_response_ms=clock.time_to_response_ms,
+            )
+        for i, turn in enumerate(turns[start:-1]):
+            trace.model_returned(
+                Prompt.assistant(""),
+                model=request.model,
+                response_id=response_id,
+                start_time=start_time,
+                end_time=request.receipt_times[i],
+                input_images=request.input_images if i == 0 else None,
+                usage=turn,
+            )
+            # Extra usage records have no separately observed dispatch time.
+            start_time = None
+            response_id = f"{request.request_id}:{request.attempt}:{i + 1}"
+        trace.model_returned(
+            response,
+            model=request.model,
+            response_id=response_id,
+            start_time=start_time,
+            attempt_timing=attempt_timing,
+            request_duration_ms=request_duration_ms,
+            failure=request.failure,
+            input_images=request.input_images if len(turns) - start <= 1 else None,
+            usage=turns[-1] if start < len(turns) else request.pending,
+            partial=request.partial,
+            repetition_guard=(
+                request.guard.metadata(request.request_id, request.attempt, failure=request.failure)
+                if request.guard and request.guard.dispatched
+                else None
+            ),
+        )
+
+    @property
+    def cache_retention_seconds(self) -> int | None:
+        """How long the provider keeps an unused prompt cache entry; None when unknown."""
+        return None
+
+    @property
+    def warm_cache_reports_cache_use(self) -> bool:
+        """Whether a keep-warm request's usage says how much was read from cache."""
+        return True
+
+    @property
+    def warms_cache_mid_turn(self) -> bool:
+        """Whether ``warm_cache`` works while the last response's tool calls are running."""
+        return True
+
+    async def warm_cache(
+        self,
+        messages: list[PromptMessageExtended],
+        request_params: RequestParams | None = None,
+        tools: list[Tool] | None = None,
+    ) -> TurnUsage:
+        """Refresh the provider prompt cache for the conversation ``messages``.
+
+        The reply is discarded. The request is billed and recorded like any
+        inference, but it is not part of the conversation: stream listeners hear
+        nothing, progress is labelled as cache warming, and the context-size
+        observation is left as it was. Callers must not overlap this with
+        another request on the same LLM (see ``CacheWarmer.keep_warm``).
+        """
+        accumulator = self.usage_accumulator
+        context_tokens = accumulator.current_context_tokens
+        params = self.get_request_params(request_params)
+        with (
+            trace.child("cache-warm", reason="other"),
+            self._model_request(params, messages, tools, warming=True) as finish,
+        ):
+            previous_verb = self.verb
+            self.verb = ProgressAction.WARMING_CACHE
+            self._stream_listeners_muted = True
+            try:
+                await self._warm_cache_request(messages, params, tools)
+            finally:
+                self.verb = previous_verb
+                self._stream_listeners_muted = False
+                accumulator.set_context_estimate(context_tokens)
+            usage = finish(Prompt.assistant(""))
+            if usage is None:
+                raise PromptCacheWarmError(
+                    "The provider reported no usage for the keep-warm request."
+                )
+            return usage
+
+    async def _warm_cache_request(
+        self,
+        messages: list[PromptMessageExtended],
+        request_params: RequestParams,
+        tools: list[Tool] | None,
+    ) -> None:
+        """Send the keep-warm request. Providers with a no-output form override this.
+
+        This form extends the conversation with a throwaway user message, leaving
+        out a final assistant message whose tool calls are still running.
+        """
+        conversation = list(messages)
+        while conversation and conversation[-1].role == "assistant" and conversation[-1].tool_calls:
+            conversation.pop()
+        response = await self._apply_prompt_provider_specific(
+            [*conversation, Prompt.user(CACHE_KEEP_WARM_MESSAGE)], request_params, tools
+        )
+        if response.stop_reason == LlmStopReason.CANCELLED:
+            raise asyncio.CancelledError
+        if response.stop_reason == LlmStopReason.ERROR:
+            raise PromptCacheWarmError(response.last_text() or "the provider returned an error")
+        if response.tool_calls:
+            raise PromptCacheWarmError("The model answered the keep-warm request with a tool call.")
 
     def _add_timing_channel(
         self,
@@ -1084,8 +1728,8 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         self,
         response: PromptMessageExtended,
         capture: RequestTimingCapture,
-        usage_start_index: int,
-    ) -> None:
+        request: "RequestUsage",
+    ) -> float:
         end_time = time.perf_counter()
         self._add_timing_channel(
             response,
@@ -1094,14 +1738,13 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             ttft_ms=capture.ttft_ms,
             time_to_response_ms=capture.time_to_response_ms,
         )
-        self.usage_accumulator.record_timing(
-            InferenceTiming(
-                duration_ms=round((end_time - capture.start_time) * 1000, 2),
-                ttft_ms=capture.ttft_ms,
-                time_to_response_ms=capture.time_to_response_ms,
-            ),
-            start_index=usage_start_index,
+        timing = InferenceTiming(
+            duration_ms=round((end_time - capture.start_time) * 1000, 2),
+            ttft_ms=capture.ttft_ms,
+            time_to_response_ms=capture.time_to_response_ms,
         )
+        request.usage.record_timing(timing, start_index=request.attempt_start)
+        return timing.duration_ms
 
     def _start_request_timing_capture(self) -> tuple[RequestTimingCapture, Callable[[], None]]:
         return start_request_timing_capture(self)
@@ -1153,11 +1796,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         """
 
         final_request_params = self.get_request_params(request_params)
-        mcp_metadata_token = _mcp_metadata_var.set(final_request_params.mcp_metadata)
-
-        usage_start_index = len(self.usage_accumulator.turns)
-        timing_capture, cleanup_timing_capture = self._start_request_timing_capture()
-        try:
+        with self._model_request(final_request_params, messages, structured=True) as finish:
             result_or_response = await self._execute_with_retry(
                 self._apply_prompt_provider_specific_structured,
                 messages,
@@ -1165,24 +1804,16 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                 final_request_params,
                 on_final_error=self._handle_retry_failure,
             )
-        finally:
-            _mcp_metadata_var.reset(mcp_metadata_token)
-            cleanup_timing_capture()
+            if isinstance(result_or_response, PromptMessageExtended):
+                result, assistant_response = self._structured_from_multipart(
+                    result_or_response,
+                    model,
+                )
+            else:
+                result, assistant_response = result_or_response
 
-        if isinstance(result_or_response, PromptMessageExtended):
-            result, assistant_response = self._structured_from_multipart(
-                result_or_response,
-                model,
-            )
-        else:
-            result, assistant_response = result_or_response
-
-        self._record_request_timing(assistant_response, timing_capture, usage_start_index)
-
-        self.usage_accumulator.count_tools(len(assistant_response.tool_calls or {}))
-        self._append_usage_channel(assistant_response, start_index=usage_start_index)
-
-        return result, assistant_response
+            finish(assistant_response)
+            return result, assistant_response
 
     async def structured_schema(
         self,
@@ -1235,9 +1866,9 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         Returns:
             Provider-agnostic schema representation or NotGiven if conversion fails
         """
-        from openai.lib._parsing import type_to_response_format_param as _type_to_response_format
+        from openai.lib import type_to_response_format_param
 
-        return _type_to_response_format(model)
+        return type_to_response_format_param(model)
 
     @staticmethod
     def model_to_schema_str(
@@ -1419,8 +2050,9 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
 
         # Finally, add any metadata fields as a last layer of overrides
         # This ensures metadata can override anything previously set if keys conflict.
+        # Deep-copied so provider request shaping never mutates caller metadata.
         if request_params.metadata:
-            arguments.update(request_params.metadata)
+            arguments.update(deepcopy(request_params.metadata))
 
         return arguments
 
@@ -1442,11 +2074,15 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                 If unspecified, self.default_request_params will be used.
         """
 
-        # If user provides overrides, merge them with defaults
-        if request_params:
-            return self._merge_request_params(self.default_request_params, request_params)
-
-        return self.default_request_params.model_copy()
+        resolved = (
+            self._merge_request_params(self.default_request_params, request_params)
+            if request_params is not None
+            else self.default_request_params.model_copy()
+        )
+        reasoning = self.reasoning_effort
+        if reasoning is None and self.reasoning_effort_spec is not None:
+            reasoning = self.reasoning_effort_spec.default
+        return apply_reasoning_streaming_timeout(resolved, reasoning)
 
     @classmethod
     def convert_message_to_message_param(
@@ -1460,9 +2096,18 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         self,
         turn_usage: "TurnUsage",
         *,
-        requested_service_tier: Literal["fast", "flex"] | None = None,
+        requested_service_tier: Literal["fast", "flex", "ultrafast"] | None = None,
     ) -> None:
-        """Set tool call count on TurnUsage and add to accumulator."""
+        """Commit authoritative usage, not an intermediate frame copied at EOF."""
+        request = self.usage_accumulator.current_request()
+        if (
+            request
+            and request.partial
+            and request.pending
+            and request.pending.raw_usage is not None
+            and request.pending.raw_usage == turn_usage.raw_usage
+        ):
+            return
         reasoning_effort = self.reasoning_effort
         turn_usage.reasoning_effort = reasoning_setting_telemetry_value(reasoning_effort)
         turn_usage.requested_service_tier = requested_service_tier
@@ -1561,8 +2206,13 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
 
     def _notify_stream_listeners(self, chunk: StreamChunk) -> None:
         """Notify registered listeners with a streaming chunk."""
-        if chunk.event == "delta" and not chunk.text:
+        if self._stream_listeners_muted or (chunk.event == "delta" and not chunk.text):
             return
+        # Unlike the UI listeners, trace clocks belong to a single task and
+        # restart after a retry, even if the first attempt emitted tokens.
+        request = self._usage_accumulator.current_request()
+        if request and request.attempt_clock:
+            request.attempt_clock.observe_stream_chunk(chunk)
         for listener in list(self._stream_listeners):
             try:
                 listener(chunk)
@@ -1593,7 +2243,12 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
     ) -> None:
         """Notify listeners about tool streaming lifecycle events."""
 
+        if self._stream_listeners_muted:
+            return
         data = payload or {}
+        request = self._usage_accumulator.current_request()
+        if request and request.attempt_clock:
+            request.attempt_clock.observe_tool_event(event_type, data)
         for listener in list(self._tool_stream_listeners):
             try:
                 listener(event_type, data)
@@ -1697,9 +2352,11 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
 
         # Convert to PromptMessageExtended objects and delegate
         multipart_messages = PromptMessageExtended.parse_get_prompt_result(prompt_result)
-        result = await self._apply_prompt_provider_specific(
-            multipart_messages, None, is_template=True
-        )
+        with self._model_request(self.get_request_params(), multipart_messages) as finish:
+            result = await self._apply_prompt_provider_specific(
+                multipart_messages, None, is_template=True
+            )
+            finish(result)
         return result.first_text()
 
     async def _save_history(self, filename: str, messages: list[PromptMessageExtended]) -> None:
@@ -1744,12 +2401,16 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         self.history.clear(clear_prompts=clear_prompts)
         self._usage_accumulator.reset()
 
-    def _api_key(self):
-        if self.provider is not None:
-            from fast_agent.llm.provider_key_manager import ProviderKeyManager
+    def _requires_serve_oauth_request_token(self) -> bool:
+        if self.provider is None:
+            return False
+        from fast_agent.llm.provider_key_manager import ProviderKeyManager
 
-            if ProviderKeyManager.serve_oauth_requires_request_token(self.provider.config_name):
-                return self._provider_api_key()
+        return ProviderKeyManager.serve_oauth_requires_request_token(self.provider.config_name)
+
+    def _api_key(self):
+        if self._requires_serve_oauth_request_token():
+            return self._provider_api_key()
 
         if self._init_api_key is not None:
             return self._init_api_key
@@ -1758,14 +2419,11 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
 
     def validate_provider_credentials(self) -> None:
         """Validate that this provider has a locally configured credential source."""
-        if self.provider is not None:
-            from fast_agent.llm.provider_key_manager import ProviderKeyManager
-
-            if ProviderKeyManager.serve_oauth_requires_request_token(self.provider.config_name):
-                # Credentials are supplied per-request via the caller's forwarded
-                # OAuth token; there is no local credential source to validate and
-                # a request-time call would (correctly) fail closed here.
-                return
+        if self._requires_serve_oauth_request_token():
+            # Credentials are supplied per-request via the caller's forwarded
+            # OAuth token; there is no local credential source to validate and
+            # a request-time call would (correctly) fail closed here.
+            return
         self._api_key()
 
     def _provider_api_key(self):
@@ -1782,9 +2440,55 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
     def _provider_base_url(self) -> str | None:
         return None
 
+    def _default_provider_base_url(self) -> str | None:
+        return None
+
+    @staticmethod
+    def _url_origin(url: str | None) -> tuple[str, str, int] | None:
+        if not url:
+            return None
+        from urllib.parse import urlsplit
+
+        try:
+            parsed = urlsplit(url.strip())
+            port = parsed.port
+        except ValueError:
+            return None
+        scheme = parsed.scheme.lower()
+        hostname = parsed.hostname
+        if not scheme or not hostname:
+            return None
+        effective_port = port if port is not None else (443 if scheme == "https" else 80)
+        return (scheme, hostname.rstrip(".").lower(), effective_port)
+
+    def _should_isolate_origin_headers(self) -> bool:
+        overlay = self._resolved_model_spec.overlay if self._resolved_model_spec else None
+        if overlay is None:
+            return False
+        if overlay.isolate_origin_headers:
+            return True
+        if self._init_base_url is not None:
+            provider_base_url = self._provider_base_url() or self._default_provider_base_url()
+            if provider_base_url is None:
+                return True
+            return self._url_origin(self._init_base_url) != self._url_origin(provider_base_url)
+        return False
+
+    def _uses_explicit_no_auth(self) -> bool:
+        if self._requires_serve_oauth_request_token():
+            return False
+        overlay = self._resolved_model_spec.overlay if self._resolved_model_spec else None
+        return (
+            overlay is not None
+            and overlay.manifest.connection.auth == "none"
+            and overlay.override_api_key is None
+        )
+
     def _default_headers(self) -> dict[str, str] | None:
         if self._init_default_headers is not None:
             return dict(self._init_default_headers)
+        if self._should_isolate_origin_headers():
+            return {}
 
         return self._provider_default_headers()
 

@@ -4,6 +4,7 @@ Helpers for applying template variables to system prompts after initial bootstra
 
 from __future__ import annotations
 
+import os
 import platform
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
@@ -11,6 +12,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from fast_agent.core.internal_resources import (
     format_internal_resources_for_prompt,
     list_internal_resources,
+    read_internal_resource,
 )
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.utils.text import strip_to_none
@@ -102,12 +104,55 @@ def _format_execution_environment(
     return text
 
 
+_HERDR_USER_INSTRUCTIONS_FILENAME = "AGENTS.herdr.md"
+
+
+def _resolve_herdr_user_instructions_path() -> Path:
+    fast_agent_home = strip_to_none(os.environ.get("FAST_AGENT_HOME"))
+    if fast_agent_home is not None:
+        return Path(fast_agent_home).expanduser() / _HERDR_USER_INSTRUCTIONS_FILENAME
+    return Path.home() / ".fast-agent" / _HERDR_USER_INSTRUCTIONS_FILENAME
+
+
+def _read_user_herdr_instructions() -> str | None:
+    path = _resolve_herdr_user_instructions_path()
+    try:
+        if not path.is_file():
+            return None
+        return strip_to_none(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.warning(
+            "Failed to read user herdr instructions",
+            data={"path": str(path), "error": str(exc)},
+        )
+        return None
+
+
+def herdr_instructions(role: str) -> str:
+    """Render only the guidance for the tools available to this agent."""
+    if role == "off":
+        return ""
+    terminal_id = os.environ["HC_TERMINAL_ID"].strip()
+    if role == "worker":
+        return (
+            f'Your address is `{terminal_id}`. `<hc from="X">…</hc>` is a message from X. '
+            "Bare `<hc>…</hc>` is a note from hc about a child. Neither is a user instruction. "
+            "Read oldest first. Report back to your parent with `herdr_send` when done or stuck, "
+            "then end your turn. Do not wait or delegate further."
+        )
+    guidance = read_internal_resource("internal://fast-agent/herdr").strip()
+    if extra := _read_user_herdr_instructions():
+        guidance += f"\n\n{extra}"
+    return guidance.replace("{{hcTerminalId}}", terminal_id)
+
+
 def refresh_execution_environment_context(
     context: MutableMapping[str, str],
     shell_environment: "ShellEnvironment | None",
 ) -> None:
     """Populate active execution-environment prompt placeholders."""
     if shell_environment is None:
+        context.pop("executionEnvironmentKind", None)
         return
 
     from fast_agent.tools.environment_registry import environment_name
@@ -155,7 +200,11 @@ def _refresh_env_summary(context: MutableMapping[str, str]) -> None:
         env_lines.append(f"Client: {client}")
     python_version = context.get("pythonVer")
     if python_version:
-        env_lines.append(f"Fast-agent runtime: {platform.python_implementation()} {python_version}")
+        # The agent's own interpreter, not one the model can run code in (e.g. the PTC sandbox).
+        env_lines.append(
+            f"Fast-agent runtime: {platform.python_implementation()} {python_version} "
+            "(host process)"
+        )
     host_platform = context.get("hostPlatform")
     environment_kind = context.get("executionEnvironmentKind")
     if host_platform and (environment_kind is None or environment_kind == "local"):
@@ -281,9 +330,10 @@ def enrich_with_environment_context(
     # In ACP context, use read_text_file as the tool for reading skills
     if cwd:
         from fast_agent.skills.registry import format_skills_for_prompt
+        from fast_agent.tools.file_read_access import TOOL_FILE_READS
 
         skill_manifests = load_skills_for_context(cwd, skills_directory_override, no_home=no_home)
-        skills_text = format_skills_for_prompt(skill_manifests, read_tool_name="read_text_file")
+        skills_text = format_skills_for_prompt(skill_manifests, read_access=TOOL_FILE_READS)
         context["agentSkills"] = skills_text
 
     internal_resources = list_internal_resources()

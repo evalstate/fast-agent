@@ -186,7 +186,7 @@ class AsyncioExecutor(Executor):
             self._activity_semaphore = asyncio.Semaphore(self.config.max_concurrent_activities)
 
     @asynccontextmanager
-    async def _activity_limit(self) -> AsyncIterator[None]:
+    async def _activity_limit(self) -> AsyncGenerator[None]:
         if self._activity_semaphore is None:
             yield
             return
@@ -246,10 +246,10 @@ class AsyncioExecutor(Executor):
         results: list[R | BaseException] = []
 
         try:
-            results.extend([await task for task in running])
+            results.extend(await asyncio.gather(*running))
         except BaseException:
             for task in running:
-                if not task.done():
+                if not task.done() and not task.cancelling():
                     task.cancel()
             await asyncio.gather(*running, return_exceptions=True)
             raise

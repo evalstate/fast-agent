@@ -6,27 +6,29 @@ Tests the full flow of content blocks from ACP client -> server -> PromptMessage
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 import pytest
-from acp.helpers import text_block
 from acp.schema import (
     BlobResourceContents,
     EmbeddedResourceContentBlock,
     ImageContentBlock,
     InitializeResponse,
     StopReason,
+    TextContentBlock,
     TextResourceContents,
 )
 
+from tests.support.acp_helpers import require_notifications as _wait_for_notifications
+
 if TYPE_CHECKING:
     from acp.client.connection import ClientSideConnection
-    from acp.helpers import ContentBlock as ACPContentBlock
     from test_client import TestClient
+
+    from fast_agent.acp.types import ACPContentBlock
 
 TEST_DIR = Path(__file__).parent
 if str(TEST_DIR) not in sys.path:
@@ -91,7 +93,7 @@ async def test_acp_image_content_processing(
 
     # Send prompt with text and image
     prompt_blocks = _prompt_blocks(
-        text_block("Analyze this image:"),
+        TextContentBlock(text="Analyze this image:"),
         ImageContentBlock(
             type="image",
             data=fake_image_data,
@@ -142,7 +144,7 @@ async def test_acp_embedded_text_resource_processing(
 
     # Send prompt with text resource
     prompt_blocks = _prompt_blocks(
-        text_block("Review this code:"),
+        TextContentBlock(text="Review this code:"),
         EmbeddedResourceContentBlock(
             type="resource",
             resource=TextResourceContents(
@@ -188,7 +190,7 @@ async def test_acp_embedded_blob_resource_processing(
 
     # Send prompt with blob resource
     prompt_blocks = _prompt_blocks(
-        text_block("Summarize this document:"),
+        TextContentBlock(text="Summarize this document:"),
         EmbeddedResourceContentBlock(
             type="resource",
             resource=BlobResourceContents(
@@ -228,7 +230,7 @@ async def test_acp_mixed_content_blocks(
     image_data = base64.b64encode(b"fake-screenshot").decode("utf-8")
 
     prompt_blocks = _prompt_blocks(
-        text_block("I need help with this code:"),
+        TextContentBlock(text="I need help with this code:"),
         EmbeddedResourceContentBlock(
             type="resource",
             resource=TextResourceContents(
@@ -237,13 +239,13 @@ async def test_acp_mixed_content_blocks(
                 text="import sys\nprint(sys.version)",
             ),
         ),
-        text_block("And here's a screenshot of the error:"),
+        TextContentBlock(text="And here's a screenshot of the error:"),
         ImageContentBlock(
             type="image",
             data=image_data,
             mime_type="image/png",
         ),
-        text_block("What's wrong?"),
+        TextContentBlock(text="What's wrong?"),
     )
 
     prompt_response = await connection.prompt(session_id=session_id, prompt=prompt_blocks)
@@ -312,14 +314,3 @@ async def test_acp_resource_only_prompt_not_slash_command(
     # (passthrough model echoes the input)
     response_text = str(last_update["update"])
     assert "Unknown command" not in response_text
-
-
-async def _wait_for_notifications(client: TestClient, timeout: float = 2.0) -> None:
-    """Wait for the ACP client to receive at least one sessionUpdate."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
-    while loop.time() < deadline:
-        if client.notifications:
-            return
-        await asyncio.sleep(0.05)
-    raise AssertionError("Expected streamed session updates")

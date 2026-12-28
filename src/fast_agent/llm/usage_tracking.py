@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Annotated, Literal
+from uuid import uuid4
 
 from pydantic import (
     BaseModel,
@@ -17,15 +20,22 @@ from pydantic import (
     model_validator,
 )
 
+import fast_agent.trace as trace
 from fast_agent.core.logging.json_serializer import JsonValue, snapshot_json_value
 from fast_agent.llm.model_database import ModelDatabase
 from fast_agent.llm.provider_types import Provider
+from fast_agent.llm.response_telemetry import RequestTimingCapture
 
 if TYPE_CHECKING:
+    from anthropic.types.beta import BetaCompactionIterationUsage, BetaIterationsUsage
     from anthropic.types.beta import BetaUsage as AnthropicUsage
     from google.genai.types import GenerateContentResponseUsageMetadata, UsageMetadata
     from openai.types.completion_usage import CompletionUsage
     from openai.types.responses.response_usage import ResponseUsage
+
+    from fast_agent.llm.provider.request_images import ImageFitReport
+    from fast_agent.llm.repetition import RepetitionGuard
+    from fast_agent.trace.staging import Link
 
 
 TokenCount = Annotated[int, Field(ge=0)]
@@ -111,10 +121,26 @@ class TurnUsage(BaseModel):
     requested_service_tier: str | None = None
     service_tier: str | None = None
     cost_usd: CostUsd | None = None
-    timestamp: float = Field(default_factory=time.time)
+    discarded: bool = Field(default=False, exclude_if=lambda value: not value)
+    """Billed response discarded before completion; never advances conversation context."""
+    timestamp: float | None = Field(default_factory=time.time)
+    """Completion time; None for restored history with no recorded wall clock."""
     timing: InferenceTiming | None = None
     """Set on the final attempt of each request; failed retries leave it unset."""
     raw_usage: JsonValue = None
+    context_tokens: TokenCount | None = None
+    """Tokens occupying the context window after this inference, when the provider
+    reports it separately from billed totals (e.g. server-side iterations).
+    None falls back to ``total``; zero suppresses that fallback when a compaction-only
+    response provides no observation of the resumed context."""
+
+    @field_validator("provider", mode="before")
+    @classmethod
+    def normalize_retired_provider(cls, value: object) -> object:
+        # Preserve readability of persisted usage records from retired providers.
+        if value == "googleoai":
+            return Provider.GOOGLE
+        return value
 
     @field_validator("raw_usage", mode="before")
     @classmethod
@@ -247,12 +273,25 @@ def usage_from_anthropic(
     provider: Provider,
     model: str,
 ) -> TurnUsage:
-    """Translate Anthropic's disjoint prompt partitions."""
+    """Translate Anthropic's disjoint prompt partitions.
 
+    Server-side compaction iterations are billed but excluded from the top-level
+    fields, so they are folded into the totals here. Context size comes from the
+    last ``message`` iteration, as the API documents for iterated responses.
+    """
+
+    iterations = usage.iterations or []
+    compactions = _anthropic_compaction_iterations(iterations)
+    uncached = usage.input_tokens + sum(item.input_tokens for item in compactions)
+    output_tokens = usage.output_tokens + sum(item.output_tokens for item in compactions)
     cache_read = usage.cache_read_input_tokens
     cache_write = usage.cache_creation_input_tokens
+    if cache_read is not None:
+        cache_read += sum(item.cache_read_input_tokens for item in compactions)
+    if cache_write is not None:
+        cache_write += sum(item.cache_creation_input_tokens for item in compactions)
     prompt_total = (
-        usage.input_tokens + cache_read + cache_write
+        uncached + cache_read + cache_write
         if cache_read is not None and cache_write is not None
         else None
     )
@@ -263,17 +302,44 @@ def usage_from_anthropic(
         model=model,
         prompt=PromptTokenUsage(
             total=prompt_total,
-            uncached=usage.input_tokens,
+            uncached=uncached,
             cache_read=cache_read,
             cache_write=cache_write,
         ),
         completion=CompletionTokenUsage(
-            total=usage.output_tokens,
+            total=output_tokens,
             reasoning=(output_details.thinking_tokens if output_details is not None else None),
         ),
         service_tier=usage.service_tier,
         raw_usage=snapshot_json_value(usage),
+        context_tokens=_anthropic_context_tokens(iterations),
     )
+
+
+def _anthropic_compaction_iterations(
+    iterations: BetaIterationsUsage,
+) -> list[BetaCompactionIterationUsage]:
+    return [item for item in iterations if item.type == "compaction"]
+
+
+def _anthropic_context_tokens(iterations: BetaIterationsUsage) -> int | None:
+    """Context size from the last sampling iteration, excluding compaction billing.
+
+    None allows the usual billed-total fallback when no compaction occurred.
+    Zero means compaction-only: no resumed context was observed, so do not fall back.
+    """
+    if not _anthropic_compaction_iterations(iterations):
+        return None
+    for item in reversed(iterations):
+        if item.type == "message":
+            return (
+                item.input_tokens
+                + item.cache_read_input_tokens
+                + item.cache_creation_input_tokens
+                + item.output_tokens
+            )
+    # An on-demand compaction response has no sampling iteration: no context observed.
+    return 0
 
 
 def usage_from_openai_chat(
@@ -282,6 +348,7 @@ def usage_from_openai_chat(
     provider: Provider,
     model: str,
     upstream_provider: str | None = None,
+    cost_usd: float | None = None,
 ) -> TurnUsage:
     """Translate OpenAI Chat Completions subset semantics."""
 
@@ -298,6 +365,19 @@ def usage_from_openai_chat(
         raw_cached_tokens = usage.model_extra.get("cached_tokens")
         if isinstance(raw_cached_tokens, int):
             cache_read = raw_cached_tokens
+    reasoning = completion_details.reasoning_tokens if completion_details is not None else None
+    if reasoning is None and usage.model_extra:
+        raw_reasoning_tokens = usage.model_extra.get("reasoning_tokens")
+        if isinstance(raw_reasoning_tokens, int) and not isinstance(raw_reasoning_tokens, bool):
+            reasoning = raw_reasoning_tokens
+    # HF can report more reasoning tokens than completion tokens (Glimmer on
+    # DeepInfra). Keep the validated totals, cost and raw usage, not a made-up split.
+    if (
+        provider is Provider.HUGGINGFACE
+        and reasoning is not None
+        and reasoning > usage.completion_tokens
+    ):
+        reasoning = None
     return TurnUsage(
         provider=provider,
         upstream_provider=upstream_provider,
@@ -310,10 +390,9 @@ def usage_from_openai_chat(
         ),
         completion=CompletionTokenUsage(
             total=usage.completion_tokens,
-            reasoning=(
-                completion_details.reasoning_tokens if completion_details is not None else None
-            ),
+            reasoning=reasoning,
         ),
+        cost_usd=cost_usd,
         raw_usage=snapshot_json_value(usage),
     )
 
@@ -325,7 +404,10 @@ def usage_from_openai_responses(
     model: str,
     upstream_provider: str | None = None,
 ) -> TurnUsage:
-    """Translate the distinct OpenAI Responses usage type."""
+    """Translate SDK responses and sparse WebSocket usage frames."""
+
+    input_details = getattr(usage, "input_tokens_details", None)
+    output_details = getattr(usage, "output_tokens_details", None)
 
     _validated_provider_total(
         usage.total_tokens,
@@ -340,15 +422,33 @@ def usage_from_openai_responses(
         model=model,
         prompt=PromptTokenUsage(
             total=usage.input_tokens,
-            cache_read=usage.input_tokens_details.cached_tokens,
-            cache_write=usage.input_tokens_details.cache_write_tokens,
+            cache_read=getattr(input_details, "cached_tokens", None),
+            cache_write=getattr(input_details, "cache_write_tokens", None),
         ),
         completion=CompletionTokenUsage(
             total=usage.output_tokens,
-            reasoning=usage.output_tokens_details.reasoning_tokens,
+            reasoning=getattr(output_details, "reasoning_tokens", None),
         ),
         raw_usage=snapshot_json_value(usage),
     )
+
+
+def _optional_count(mapping: Mapping[str, object], key: str) -> TokenCount | None:
+    value = mapping.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{key} must be a nonnegative integer or null")
+    return value
+
+
+def _usage_details(usage: Mapping[str, object], key: str) -> Mapping[str, object]:
+    value = usage.get(key)
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{key} must be an object or null")
+    return {str(name): item for name, item in value.items()}
 
 
 def usage_from_responses_compatible(
@@ -359,31 +459,12 @@ def usage_from_responses_compatible(
 ) -> TurnUsage:
     """Translate Responses-compatible usage without inventing omitted details."""
 
-    def optional_count(mapping: Mapping[str, object], key: str) -> TokenCount | None:
-        value = mapping.get(key)
-        if value is None:
-            return None
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise ValueError(f"{key} must be a nonnegative integer or null")
-        return value
-
-    def details(key: str) -> Mapping[str, object]:
-        value = usage.get(key)
-        if value is None:
-            return {}
-        if not isinstance(value, Mapping):
-            raise ValueError(f"{key} must be an object or null")
-        return {str(name): item for name, item in value.items()}
-
-    input_details = details("input_tokens_details")
-    output_details = details("output_tokens_details")
-    input_total = optional_count(usage, "input_tokens")
-    output_total = optional_count(usage, "output_tokens")
-    reported_total = optional_count(usage, "total_tokens")
-    if None not in (reported_total, input_total, output_total):
-        assert reported_total is not None
-        assert input_total is not None
-        assert output_total is not None
+    input_details = _usage_details(usage, "input_tokens_details")
+    output_details = _usage_details(usage, "output_tokens_details")
+    input_total = _optional_count(usage, "input_tokens")
+    output_total = _optional_count(usage, "output_tokens")
+    reported_total = _optional_count(usage, "total_tokens")
+    if reported_total is not None and input_total is not None and output_total is not None:
         _validated_provider_total(
             reported_total,
             input_total,
@@ -396,12 +477,12 @@ def usage_from_responses_compatible(
         model=model,
         prompt=PromptTokenUsage(
             total=input_total,
-            cache_read=optional_count(input_details, "cached_tokens"),
-            cache_write=optional_count(input_details, "cache_write_tokens"),
+            cache_read=_optional_count(input_details, "cached_tokens"),
+            cache_write=_optional_count(input_details, "cache_write_tokens"),
         ),
         completion=CompletionTokenUsage(
             total=output_total,
-            reasoning=optional_count(output_details, "reasoning_tokens"),
+            reasoning=_optional_count(output_details, "reasoning_tokens"),
         ),
         raw_usage=snapshot_json_value(usage),
     )
@@ -422,17 +503,25 @@ def _google_completion_total(
 
 
 def _usage_from_google(
+    usage: GenerateContentResponseUsageMetadata | UsageMetadata,
     *,
-    prompt: int | None,
     visible: int | None,
-    thoughts: int | None,
-    cached: int | None,
-    tool_use: int | None,
-    provider_total: int | None,
-    service_tier: str | None,
     model: str,
-    raw_usage: object,
+    provider: Provider = Provider.GOOGLE,
 ) -> TurnUsage:
+    # Developer API reports serviceTier directly; Vertex may only report trafficType.
+    service_tier = usage.service_tier.value if usage.service_tier is not None else None
+    if service_tier in (None, "unspecified"):
+        service_tier = {
+            "ON_DEMAND_FLEX": "flex",
+            "ON_DEMAND_PRIORITY": "priority",
+            "ON_DEMAND": "standard",
+        }.get(usage.traffic_type.value if usage.traffic_type is not None else "")
+
+    prompt = usage.prompt_token_count
+    tool_use = usage.tool_use_prompt_token_count
+    thoughts = usage.thoughts_token_count
+    provider_total = usage.total_token_count
     # Google reports tool-use prompt tokens separately from prompt_token_count,
     # while total_token_count includes them. We have not observed a nonzero
     # value in captured responses yet; the synthetic contract test covers it.
@@ -451,17 +540,17 @@ def _usage_from_google(
     ):
         raise ValueError("Google reported total does not equal prompt plus completion")
     return TurnUsage(
-        provider=Provider.GOOGLE,
+        provider=provider,
         usage_schema=UsageSchema.GOOGLE_GENERATE_CONTENT,
         model=model,
         prompt=PromptTokenUsage(
             total=prompt_total,
-            cache_read=cached,
+            cache_read=usage.cached_content_token_count,
             tool_use=tool_use,
         ),
         completion=CompletionTokenUsage(total=completion_total, reasoning=thoughts),
         service_tier=service_tier,
-        raw_usage=snapshot_json_value(raw_usage),
+        raw_usage=snapshot_json_value(usage),
     )
 
 
@@ -469,24 +558,10 @@ def usage_from_google_generate_content(
     usage: GenerateContentResponseUsageMetadata,
     *,
     model: str,
+    provider: Provider = Provider.GOOGLE,
 ) -> TurnUsage:
-    traffic_type = usage.traffic_type
-    traffic_value = traffic_type.value if traffic_type is not None else None
-    service_tier = {
-        "ON_DEMAND_FLEX": "flex",
-        "ON_DEMAND_PRIORITY": "priority",
-        "ON_DEMAND": "standard",
-    }.get(traffic_value or "")
     return _usage_from_google(
-        prompt=usage.prompt_token_count,
-        visible=usage.candidates_token_count,
-        thoughts=usage.thoughts_token_count,
-        cached=usage.cached_content_token_count,
-        tool_use=usage.tool_use_prompt_token_count,
-        provider_total=usage.total_token_count,
-        service_tier=service_tier,
-        model=model,
-        raw_usage=usage,
+        usage, visible=usage.candidates_token_count, model=model, provider=provider
     )
 
 
@@ -495,18 +570,7 @@ def usage_from_google_usage_metadata(
     *,
     model: str,
 ) -> TurnUsage:
-    service_tier = usage.service_tier
-    return _usage_from_google(
-        prompt=usage.prompt_token_count,
-        visible=usage.response_token_count,
-        thoughts=usage.thoughts_token_count,
-        cached=usage.cached_content_token_count,
-        tool_use=usage.tool_use_prompt_token_count,
-        provider_total=usage.total_token_count,
-        service_tier=service_tier.value if service_tier is not None else None,
-        model=model,
-        raw_usage=usage,
-    )
+    return _usage_from_google(usage, visible=usage.response_token_count, model=model)
 
 
 def usage_from_openai_compatible(
@@ -518,37 +582,18 @@ def usage_from_openai_compatible(
 ) -> TurnUsage:
     """Decode a genuinely dynamic OpenAI Chat-compatible usage payload."""
 
-    def optional_count(mapping: Mapping[str, object], key: str) -> int | None:
-        value = mapping.get(key)
-        if value is None:
-            return None
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise ValueError(f"{key} must be a nonnegative integer or null")
-        return value
-
-    def details(key: str) -> Mapping[str, object]:
-        value = usage.get(key)
-        if value is None:
-            return {}
-        if not isinstance(value, Mapping):
-            raise ValueError(f"{key} must be an object or null")
-        return {str(item_key): item for item_key, item in value.items()}
-
-    prompt_total = optional_count(usage, "prompt_tokens")
-    completion_total = optional_count(usage, "completion_tokens")
-    reported_total = optional_count(usage, "total_tokens")
-    if None not in (reported_total, prompt_total, completion_total):
-        assert reported_total is not None
-        assert prompt_total is not None
-        assert completion_total is not None
+    prompt_total = _optional_count(usage, "prompt_tokens")
+    completion_total = _optional_count(usage, "completion_tokens")
+    reported_total = _optional_count(usage, "total_tokens")
+    if reported_total is not None and prompt_total is not None and completion_total is not None:
         _validated_provider_total(
             reported_total,
             prompt_total,
             completion_total,
             schema=UsageSchema.OPENAI_CHAT,
         )
-    prompt_details = details("prompt_tokens_details")
-    completion_details = details("completion_tokens_details")
+    prompt_details = _usage_details(usage, "prompt_tokens_details")
+    completion_details = _usage_details(usage, "completion_tokens_details")
     return TurnUsage(
         provider=provider,
         upstream_provider=upstream_provider,
@@ -556,12 +601,12 @@ def usage_from_openai_compatible(
         model=model,
         prompt=PromptTokenUsage(
             total=prompt_total,
-            cache_read=optional_count(prompt_details, "cached_tokens"),
-            cache_write=optional_count(prompt_details, "cache_write_tokens"),
+            cache_read=_optional_count(prompt_details, "cached_tokens"),
+            cache_write=_optional_count(prompt_details, "cache_write_tokens"),
         ),
         completion=CompletionTokenUsage(
             total=completion_total,
-            reasoning=optional_count(completion_details, "reasoning_tokens"),
+            reasoning=_optional_count(completion_details, "reasoning_tokens"),
         ),
         raw_usage=snapshot_json_value(usage),
     )
@@ -615,9 +660,32 @@ class UsageAccumulator(BaseModel):
         self.last_cache_activity_time = None
         self._context_estimate = None
 
+    @contextmanager
+    def capture_request(self, model: str | None) -> Generator[RequestUsage]:
+        """Collect the same turn objects, without including concurrent or nested requests."""
+        request = RequestUsage(self, model, UsageAccumulator())
+        token = _request_usage.set(request)
+        try:
+            yield request
+        finally:
+            _request_usage.reset(token)
+
+    def current_request(self) -> RequestUsage | None:
+        request = _request_usage.get()
+        return request if request is not None and request.source is self else None
+
     def add_turn(self, turn: TurnUsage) -> None:
-        self._context_estimate = None
+        if not turn.discarded:
+            self._context_estimate = None
         self.turns.append(turn)
+        if request := self.current_request():
+            if request.pending is None and request.current_turn is None:
+                request.observe(turn, partial=False)
+            if request.attempt_clock is not None:
+                request.receipt_times.append(trace.timestamp())
+            request.usage.turns.append(turn)
+            request.pending = None
+            request.partial = False
         if self.model is None:
             self.model = turn.model
         if (turn.prompt.cache_read or 0) > 0 or (turn.prompt.cache_write or 0) > 0:
@@ -641,9 +709,10 @@ class UsageAccumulator(BaseModel):
     def current_context_tokens(self) -> int | None:
         if self._context_estimate is not None:
             return self._context_estimate
-        if not self.turns:
-            return None
-        return self.turns[-1].total
+        for turn in reversed(self.turns):
+            if not turn.discarded:
+                return turn.context_tokens if turn.context_tokens is not None else turn.total
+        return None
 
     @computed_field
     @property
@@ -671,6 +740,114 @@ class UsageAccumulator(BaseModel):
             "context_window_size": self.context_window_size,
             "context_usage_percentage": self.context_usage_percentage,
         }
+
+
+@dataclass(slots=True)
+class RequestUsage:
+    """A request can include several billed completions as well as transport retries."""
+
+    source: UsageAccumulator
+    model: str | None
+    usage: UsageAccumulator
+    attempt_start: int = 0
+    request_id: str = field(default_factory=lambda: uuid4().hex)
+    attempt: int = 0
+    response_id: str | None = None
+    attempt_started_at: str | None = None
+    attempt_clock: RequestTimingCapture | None = None
+    receipt_times: list[str | None] = field(default_factory=list)
+    pending: TurnUsage | None = None
+    failure: BaseException | None = None
+    partial: bool = False
+
+    input_images: dict[str, int] | None = None
+    withhold_media: bool = False
+    converter_image_losses: int = 0
+    image_links: tuple[Link | None, ...] = ()
+    image_fit: "ImageFitReport | None" = None
+    guard: "RepetitionGuard | None" = None
+
+    def begin_attempt(self, *, dispatch: bool = True, cause: str = "original") -> None:
+        """One identity across all snapshots and the terminal ATIF step."""
+        self.attempt += 1
+        self.input_images = None
+        # In-place resend attempts reuse the converted payload. Only an
+        # outer transport retry runs the converter again.
+        if cause == "transport_retry":
+            self.converter_image_losses = 0
+        self.image_fit = None
+        self.response_id = f"{self.request_id}:{self.attempt}"
+        self.failure = None
+        self.pending = None
+        self.partial = False
+        if self.guard:
+            # The transport knows the actual send boundary after normalization and fitting.
+            self.guard.cause = cause
+            self.guard.dispatched = False
+            self.guard.visible_match = None
+            self.guard.stream_veto = "unobserved_stream"
+            self.guard.length_trailer = None
+            self.guard.length_recovery_skip = None
+            dispatch = False
+        self.attempt_started_at = trace.model_started(
+            self.response_id, model=self.model, dispatch=dispatch
+        )
+        self.receipt_times.clear()
+        if self.attempt_started_at is not None:
+            self.attempt_clock = RequestTimingCapture(start_time=time.perf_counter())
+
+    def guard_dispatched(self) -> None:
+        if not self.guard or self.response_id is None:
+            return
+        self.guard.dispatched = True
+        self.attempt_started_at = trace.model_started(
+            self.response_id, model=self.model, dispatch=True
+        )
+        if self.attempt_started_at is not None:
+            self.attempt_clock = RequestTimingCapture(start_time=time.perf_counter())
+            trace.note(
+                "repetition.dispatch",
+                response_id=self.response_id,
+                **self.guard.metadata(self.request_id, self.attempt, opening=True),
+            )
+
+    def observe(self, turn: TurnUsage, *, partial: bool) -> None:
+        """Snapshots replace, never add. The final provider return takes precedence."""
+        if self.response_id is None:
+            return
+        self.partial = partial
+        self.pending = turn
+        trace.model_progress(
+            self.response_id,
+            model=self.model,
+            usage=turn,
+            partial=partial,
+            start_time=self.attempt_started_at,
+        )
+
+    def commit_pending(self) -> None:
+        """Promote a final receipt even when normal finalization was interrupted.
+
+        Partial snapshots remain trace evidence, not priceable history turns.
+        """
+        if self.pending is not None and not self.partial and self.current_turn is None:
+            self.source.add_turn(
+                self.pending.model_copy(update={"discarded": True, "raw_usage": None})
+            )
+
+    @property
+    def current_turn(self) -> TurnUsage | None:
+        if len(self.usage.turns) > self.attempt_start:
+            return self.usage.turns[-1]
+        return None
+
+
+_request_usage: ContextVar[RequestUsage | None] = ContextVar("request_usage", default=None)
+
+
+def current_inference() -> RequestUsage | None:
+    """Context-local request for converters without an accumulator instance."""
+    return _request_usage.get()
 
 
 def create_character_usage(

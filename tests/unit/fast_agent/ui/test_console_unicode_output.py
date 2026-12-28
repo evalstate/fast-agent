@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import io
 import os
+import select
+import subprocess
 import sys
 
+import pytest
 from rich.progress import Progress
 
 from fast_agent.ui.console import (
@@ -109,3 +112,113 @@ def test_original_stdout_is_redirected_to_blocking_stream(monkeypatch) -> None:
         os.close(source_write)
         os.close(target_read)
         os.close(target_write)
+
+
+def _drain_pty_master(master_fd: int) -> str:
+    captured = bytearray()
+    while True:
+        ready, _, _ = select.select([master_fd], [], [], 0.1)
+        if not ready:
+            break
+        try:
+            chunk = os.read(master_fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        captured.extend(chunk)
+    return captured.decode("utf-8", "replace")
+
+
+@pytest.mark.skipif(not hasattr(os, "openpty"), reason="POSIX PTY required")
+def test_ensure_blocking_console_preserves_distinct_stdout_and_stderr_ptys() -> None:
+    master_out, slave_out = os.openpty()
+    master_err, slave_err = os.openpty()
+
+    child_code = r"""
+import os
+import sys
+
+from fast_agent.ui.console import (
+    configure_console_stream,
+    console,
+    ensure_blocking_console,
+    error_console,
+)
+
+os.set_blocking(1, False)
+os.set_blocking(2, False)
+
+tty_out_before = os.ttyname(1)
+tty_err_before = os.ttyname(2)
+assert tty_out_before != tty_err_before
+
+ensure_blocking_console()
+
+assert os.get_blocking(1) is True
+assert os.get_blocking(2) is True
+assert os.ttyname(1) == tty_out_before
+assert os.ttyname(2) == tty_err_before
+
+sys.stdout.write("STDOUT_DIRECT\n")
+sys.stdout.flush()
+sys.stderr.write("STDERR_DIRECT\n")
+sys.stderr.flush()
+console.print("CONSOLE_STDOUT")
+error_console.print("ERROR_CONSOLE_STDERR")
+
+# Re-entering with stderr non-blocking and toggling console stream to stderr
+# must also open PTY B rather than reusing PTY A's cached blocking stream.
+os.set_blocking(2, False)
+configure_console_stream("stderr")
+assert os.get_blocking(2) is True
+assert os.ttyname(2) == tty_err_before
+console.print("CONSOLE_TOGGLED_STDERR")
+"""
+
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-c", child_code],
+            stdin=subprocess.DEVNULL,
+            stdout=slave_out,
+            stderr=slave_err,
+            close_fds=True,
+        )
+        os.close(slave_out)
+        os.close(slave_err)
+        slave_out = -1
+        slave_err = -1
+
+        rc = proc.wait(timeout=15)
+        stdout_text = _drain_pty_master(master_out)
+        stderr_text = _drain_pty_master(master_err)
+        assert rc == 0, f"child exited {rc}\nstdout={stdout_text!r}\nstderr={stderr_text!r}"
+    finally:
+        for fd in (master_out, master_err, slave_out, slave_err):
+            if fd >= 0:
+                os.close(fd)
+
+    assert "STDOUT_DIRECT" in stdout_text
+    assert "CONSOLE_STDOUT" in stdout_text
+    assert "STDERR_DIRECT" not in stdout_text
+    assert "ERROR_CONSOLE_STDERR" not in stdout_text
+    assert "CONSOLE_TOGGLED_STDERR" not in stdout_text
+
+    assert "STDERR_DIRECT" in stderr_text
+    assert "ERROR_CONSOLE_STDERR" in stderr_text
+    assert "CONSOLE_TOGGLED_STDERR" in stderr_text
+    assert "STDOUT_DIRECT" not in stderr_text
+    assert "CONSOLE_STDOUT" not in stderr_text
+
+
+def test_tty_helpers_are_safe_without_posix_tty_apis(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fast_agent.ui.console import ensure_blocking_console
+    from fast_agent.ui.terminal_streams import ensure_blocking_tty_outputs
+
+    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.delattr(os, "ttyname", raising=False)
+    monkeypatch.delattr(os, "O_NOCTTY", raising=False)
+    monkeypatch.delattr(os, "get_blocking", raising=False)
+
+    ensure_blocking_tty_outputs()
+    ensure_blocking_console()

@@ -25,16 +25,16 @@ from acp import (
     run_agent,
 )
 from acp.exceptions import RequestError
-from acp.helpers import ContentBlock as ACPContentBlock
 from acp.schema import (
     AcpMcpServer,
     AgentCapabilities,
     AuthenticateResponse,
     AuthMethodAgent,
     AvailableCommandsUpdate,
-    EnvVarAuthMethod,
     HttpMcpServer,
     Implementation,
+    InitialSessionConfigOption1,
+    InitialSessionConfigOption2,
     ListSessionsResponse,
     LoadSessionResponse,
     McpCapabilities,
@@ -45,6 +45,7 @@ from acp.schema import (
     SessionListCapabilities,
     SessionResumeCapabilities,
     SseMcpServer,
+    SystemPrompt,
     TerminalAuthMethod,
 )
 from acp.schema import (
@@ -62,6 +63,8 @@ from fast_agent.acp.server.prompt_flow import ACPPromptFlow, PromptFlowHost
 from fast_agent.acp.server.session_runtime import ACPServerSessionRuntime, SessionRuntimeHost
 from fast_agent.acp.server.session_store import ACPServerSessionStore, SessionStoreHost
 from fast_agent.acp.server.slash_runtime import ACPServerSlashRuntime, SlashRuntimeHost
+from fast_agent.acp.server.unsupported_methods import UnsupportedACPMethods
+from fast_agent.acp.types import ACPContentBlock
 from fast_agent.agents.tool_runner import ToolRunnerHooks
 from fast_agent.config import MCPServerSettings, get_settings
 from fast_agent.constants import DEFAULT_HOME_DIR
@@ -91,7 +94,7 @@ ACP_AUTH_RECOMMENDED_COMMANDS: tuple[str, ...] = (
 )
 
 
-class AgentACPServer(ACPAgent):
+class AgentACPServer(UnsupportedACPMethods, ACPAgent):
     """
     Exposes FastAgent agents as an ACP agent through stdio.
 
@@ -111,6 +114,7 @@ class AgentACPServer(ACPAgent):
         server_version: str | None = None,
         skills_directory_override: Sequence[str | Path] | str | Path | None = None,
         permissions_enabled: bool = True,
+        use_client_tools: bool = False,
         load_card_callback: Callable[[str, str | None], Awaitable[AgentCardLoadResult]]
         | None = None,
         attach_agent_tools_callback: Callable[[str, Sequence[str]], Awaitable[list[str]]]
@@ -131,6 +135,7 @@ class AgentACPServer(ACPAgent):
             server_version: Version of the server (defaults to fast-agent version)
             skills_directory_override: Optional skills directory override (relative to session cwd)
             permissions_enabled: Whether to request tool permissions from client (default: True)
+            use_client_tools: Opt in to delegating shell/filesystem tools to client-advertised ACP capabilities (default: False)
             load_card_callback: Optional callback to load AgentCards at runtime
             attach_agent_tools_callback: Optional callback to attach agent tools at runtime
             detach_agent_tools_callback: Optional callback to detach agent tools at runtime
@@ -152,6 +157,7 @@ class AgentACPServer(ACPAgent):
         self.server_name = server_name
         self._skills_directory_override = skills_directory_override
         self._permissions_enabled = permissions_enabled
+        self._use_client_tools = use_client_tools
         # Use provided version or get fast-agent version
         if server_version is None:
             try:
@@ -349,7 +355,7 @@ class AgentACPServer(ACPAgent):
             #
             # In ACP 0.9.x this uses the explicit agent auth schema, but we still
             # keep it to the minimal id/name/description shape.
-            auth_methods: list[EnvVarAuthMethod | TerminalAuthMethod | AuthMethodAgent] = [
+            auth_methods: list[TerminalAuthMethod | AuthMethodAgent] = [
                 AuthMethodAgent(
                     id=ACP_AUTH_METHOD_ID,
                     name="Configure fast-agent",
@@ -604,11 +610,25 @@ class AgentACPServer(ACPAgent):
         self,
         session_id: str,
         cwd: str,
+        cursor_id: str | None = None,
         additional_directories: list[str] | None = None,
         mcp_servers: list[HttpMcpServer | SseMcpServer | AcpMcpServer | McpServerStdio]
         | None = None,
+        system_prompt: SystemPrompt | None = None,
+        config_options: list[InitialSessionConfigOption1 | InitialSessionConfigOption2]
+        | None = None,
         **kwargs: Any,
     ) -> Never:
+        _ = (
+            session_id,
+            cwd,
+            cursor_id,
+            additional_directories,
+            mcp_servers,
+            system_prompt,
+            config_options,
+            kwargs,
+        )
         raise RequestError.method_not_found("session/fork")
 
     async def close_session(self, session_id: str, **kwargs: Any) -> Never:
@@ -624,10 +644,10 @@ class AgentACPServer(ACPAgent):
         self,
         cwd: str | None = None,
         cursor: str | None = None,
-        additional_directories: list[str] | None = None,
+        archived: str | None = None,
         **kwargs: Any,
     ) -> ListSessionsResponse:
-        _ = additional_directories
+        _ = archived
         return await self._session_store.list_sessions(cursor=cursor, cwd=cwd, **kwargs)
 
     async def load_session(
@@ -637,9 +657,12 @@ class AgentACPServer(ACPAgent):
         mcp_servers: list[HttpMcpServer | SseMcpServer | AcpMcpServer | McpServerStdio]
         | None = None,
         additional_directories: list[str] | None = None,
+        system_prompt: SystemPrompt | None = None,
+        config_options: list[InitialSessionConfigOption1 | InitialSessionConfigOption2]
+        | None = None,
         **kwargs: Any,
     ) -> LoadSessionResponse | None:
-        _ = additional_directories
+        _ = (additional_directories, system_prompt, config_options)
         return await self._session_store.load_session(
             cwd=cwd,
             session_id=session_id,
@@ -654,9 +677,12 @@ class AgentACPServer(ACPAgent):
         additional_directories: list[str] | None = None,
         mcp_servers: list[HttpMcpServer | SseMcpServer | AcpMcpServer | McpServerStdio]
         | None = None,
+        system_prompt: SystemPrompt | None = None,
+        config_options: list[InitialSessionConfigOption1 | InitialSessionConfigOption2]
+        | None = None,
         **kwargs: Any,
     ) -> ResumeSessionResponse:
-        _ = additional_directories
+        _ = (additional_directories, system_prompt, config_options)
         return await self._session_store.resume_session(
             cwd=cwd,
             session_id=session_id,
@@ -670,6 +696,9 @@ class AgentACPServer(ACPAgent):
         additional_directories: list[str] | None = None,
         mcp_servers: list[HttpMcpServer | SseMcpServer | AcpMcpServer | McpServerStdio]
         | None = None,
+        system_prompt: SystemPrompt | None = None,
+        config_options: list[InitialSessionConfigOption1 | InitialSessionConfigOption2]
+        | None = None,
         **kwargs: Any,
     ) -> NewSessionResponse:
         """
@@ -677,7 +706,7 @@ class AgentACPServer(ACPAgent):
 
         Creates a new ACP session with its own dedicated agent instance.
         """
-        _ = additional_directories
+        _ = (additional_directories, system_prompt, config_options)
         request_cwd = cast(
             "str",
             self._resolve_request_cwd(
@@ -1024,9 +1053,23 @@ class AgentACPServer(ACPAgent):
                     name="acp_context_cleanup_error",
                 )
 
-        if state.persisted_session is not None and state.session_manager is not None:
-            state.session_manager.release_session(state.persisted_session.info.name)
-            state.persisted_session = None
+        if state.session_manager is not None:
+            release_ids: list[str] = []
+            if state.persisted_session is not None:
+                release_ids.append(state.persisted_session.session_id)
+                state.persisted_session = None
+            if session_id not in release_ids and state.session_manager.owns_session(session_id):
+                release_ids.append(session_id)
+            for release_id in release_ids:
+                try:
+                    await state.session_manager.wait_for_session_saves(release_id)
+                except Exception as e:
+                    logger.error(
+                        f"Error draining saves for session {release_id}: {e}",
+                        name="acp_session_cleanup_error",
+                    )
+                if state.session_manager.owns_session(release_id):
+                    state.session_manager.release_session(release_id)
 
     async def _rollback_session_initialization(self, session_id: str) -> None:
         """Dispose state published by a failed session initialization."""

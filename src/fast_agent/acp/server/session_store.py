@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol, cast
 
 from acp.exceptions import RequestError
-from acp.helpers import update_agent_message, update_user_message
 from acp.schema import (
     AcpMcpServer,
     AgentMessageChunk,
@@ -35,13 +34,17 @@ if TYPE_CHECKING:
 
 from fast_agent.acp.content_conversion import convert_mcp_content_to_acp
 from fast_agent.core.logging.logger import get_logger
+from fast_agent.mcp.background_wake import is_mcp_wake_message
 from fast_agent.mcp.message_roles import is_message_role
+from fast_agent.ptc.context_blocks import user_authored_content
 from fast_agent.session import (
     Session,
     SessionBusyError,
     SessionHydrationResult,
     SessionHydrator,
     SessionManager,
+    SessionSnapshot,
+    StoredSession,
     extract_session_title,
     get_session_history_window,
 )
@@ -84,17 +87,28 @@ class ACPServerSessionStore:
         self._host = host
 
     @staticmethod
-    def extract_session_title(metadata: object) -> str | None:
-        if not isinstance(metadata, Mapping):
-            return None
-        return extract_session_title(cast("Mapping[str, object]", metadata))
+    def extract_session_title(target: object) -> str | None:
+        if isinstance(target, (Session, StoredSession, SessionSnapshot)):
+            return extract_session_title(target)
+        if isinstance(target, Mapping):
+            return extract_session_title(cast("Mapping[str, object]", target))
+        return None
 
     @staticmethod
-    def extract_session_cwd(metadata: object) -> str | None:
-        if not isinstance(metadata, Mapping):
-            return None
-        cwd = cast("Mapping[str, object]", metadata).get("cwd")
-        return strip_str_to_none(cwd)
+    def extract_session_cwd(target: object) -> str | None:
+        snapshot: SessionSnapshot | None = None
+        if isinstance(target, (Session, StoredSession)):
+            snapshot = target.snapshot
+        elif isinstance(target, SessionSnapshot):
+            snapshot = target
+        if snapshot is not None:
+            return strip_str_to_none(snapshot.continuation.cwd) or strip_str_to_none(
+                snapshot.metadata.extras.get("cwd")
+            )
+        if isinstance(target, Mapping):
+            cwd = cast("Mapping[str, object]", target).get("cwd")
+            return strip_str_to_none(cwd)
+        return None
 
     @staticmethod
     def legacy_session_cwd(manager: Any) -> str:
@@ -132,7 +146,13 @@ class ACPServerSessionStore:
     def load_persisted_session_for_state(self, session_state: ACPSessionState) -> Session | None:
         manager = self.session_manager_for_state(session_state)
         session_state.attach_session_manager(manager)
-        loaded_session = manager.load_session(session_state.session_id)
+        if isinstance(manager, SessionManager):
+            loaded_session = manager.load_session(
+                session_state.session_id,
+                activate=not manager.retain_multiple,
+            )
+        else:
+            loaded_session = manager.load_session(session_state.session_id)
         if loaded_session is None:
             return None
         return loaded_session
@@ -246,8 +266,8 @@ class ACPServerSessionStore:
     ) -> list[UserMessageChunk | AgentMessageChunk]:
         updates: list[UserMessageChunk | AgentMessageChunk] = []
         update_builders = {
-            "user": update_user_message,
-            "assistant": update_agent_message,
+            "user": UserMessageChunk,
+            "assistant": AgentMessageChunk,
         }
         for message in history:
             role_value = str(message.role)
@@ -255,11 +275,14 @@ class ACPServerSessionStore:
                 continue
             update_builder = update_builders[role_value]
 
-            for content in message.content:
+            blocks = user_authored_content(message.content, as_typed=role_value == "user")
+            if not blocks and role_value == "user" and is_mcp_wake_message(message):
+                blocks = list(message.content)
+            for content in blocks:
                 acp_block = convert_mcp_content_to_acp(content)
                 if acp_block is None:
                     continue
-                updates.append(update_builder(acp_block))
+                updates.append(update_builder(content=acp_block))
 
         return updates
 
@@ -273,10 +296,10 @@ class ACPServerSessionStore:
             return
 
         try:
-            title = self.extract_session_title(session.info.metadata)
+            title = self.extract_session_title(session)
             info_payload: dict[str, Any] = {
                 "session_update": "session_info_update",
-                "updated_at": session.info.last_activity.isoformat(),
+                "updated_at": session.snapshot.last_activity.isoformat(),
             }
             if title is not None:
                 info_payload["title"] = title
@@ -332,20 +355,25 @@ class ACPServerSessionStore:
         )
         session_entries = self.session_manager_entries(filter_cwd)
 
-        sessions_by_id: dict[str, tuple[Any, str]] = {}
+        sessions_by_id: dict[str, tuple[StoredSession, str]] = {}
         for manager, legacy_cwd in session_entries:
-            for session_info in manager.list_sessions():
-                session_cwd = self.extract_session_cwd(session_info.metadata) or legacy_cwd
+            listed_sessions = (
+                manager.list_sessions(include_empty=False)
+                if isinstance(manager, SessionManager)
+                else manager.list_sessions()
+            )
+            for stored in listed_sessions:
+                session_cwd = self.extract_session_cwd(stored) or legacy_cwd
                 if filter_cwd is not None and session_cwd != filter_cwd:
                     continue
 
-                existing_entry = sessions_by_id.get(session_info.name)
+                existing_entry = sessions_by_id.get(stored.session_id)
                 if existing_entry is None:
-                    sessions_by_id[session_info.name] = (session_info, session_cwd)
+                    sessions_by_id[stored.session_id] = (stored, session_cwd)
 
         sessions = sorted(
             sessions_by_id.values(),
-            key=lambda item: item[0].last_activity,
+            key=lambda item: item[0].snapshot.last_activity,
             reverse=True,
         )
 
@@ -366,14 +394,14 @@ class ACPServerSessionStore:
             next_cursor = None
 
         acp_sessions = []
-        for session_info, session_cwd in page:
-            title = self.extract_session_title(session_info.metadata)
+        for stored, session_cwd in page:
+            title = self.extract_session_title(stored)
             acp_sessions.append(
                 AcpSessionInfo(
-                    session_id=session_info.name,
+                    session_id=stored.session_id,
                     cwd=str(session_cwd),
                     title=title,
-                    updated_at=session_info.last_activity.isoformat(),
+                    updated_at=stored.snapshot.last_activity.isoformat(),
                 )
             )
 
@@ -412,10 +440,10 @@ class ACPServerSessionStore:
         ):
             # ACP session/load follows the protocol sessionId contract and does not
             # resolve display aliases or local shorthand identifiers.
-            candidate_session = candidate_manager.get_session(session_id)
+            candidate_session = candidate_manager.read_session(session_id)
             if candidate_session is None:
                 continue
-            persisted_cwd = self.extract_session_cwd(candidate_session.info.metadata)
+            persisted_cwd = self.extract_session_cwd(candidate_session)
             if persisted_cwd and str(Path(persisted_cwd).expanduser().resolve()) != request_cwd:
                 logger.warning(
                     "ACP load session cwd mismatch",
@@ -438,7 +466,13 @@ class ACPServerSessionStore:
             else False
         )
         try:
-            loaded_session = persisted_manager.load_session(session_id)
+            if isinstance(persisted_manager, SessionManager):
+                loaded_session = persisted_manager.load_session(
+                    session_id,
+                    activate=not persisted_manager.retain_multiple,
+                )
+            else:
+                loaded_session = persisted_manager.load_session(session_id)
         except SessionBusyError as exc:
             self._raise_session_busy(exc)
         if loaded_session is None:

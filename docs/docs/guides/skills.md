@@ -105,12 +105,18 @@ This displays available skills with numbers. Install by name or number:
     ```
 
 
+The recording uses a local sample repository. In fullscreen Live, `/skills add`
+installs `field-notes`; after the repository publishes a new revision,
+`/skills update --check` previews the change and `/skills update` applies it.
+
 <div
   class="fa-terminal-demo"
+  role="group"
+  aria-label="Fullscreen Live demo: install, check, and update a local skill"
   data-fa-asciinema-cast="../../assets/tui/skills-slash-commands.cast"
   data-fa-asciinema-cols="96"
-  data-fa-asciinema-rows="24"
-  data-fa-asciinema-poster="npt:0:05"
+  data-fa-asciinema-rows="29"
+  data-fa-asciinema-poster="npt:0:08.6"
   data-fa-asciinema-speed="1"
   data-fa-asciinema-idle-time-limit="1.3"
   data-fa-asciinema-fit="width"
@@ -236,12 +242,17 @@ fast-agent go --skills ~/skill-development/testing/ --model "gpt-5-mini?reasonin
 fast-agent go -x
 ```
 
+You can also install and update a skill directly from the command line. This
+recording uses the same local `field-notes` sample repository.
+
 <div
   class="fa-terminal-demo"
+  role="group"
+  aria-label="Command line demo: install a local skill and apply a new revision"
   data-fa-asciinema-cast="../../assets/tui/skills-direct-install.cast"
   data-fa-asciinema-cols="96"
-  data-fa-asciinema-rows="20"
-  data-fa-asciinema-poster="npt:0:01"
+  data-fa-asciinema-rows="24"
+  data-fa-asciinema-poster="npt:0:05.3"
   data-fa-asciinema-speed="1"
   data-fa-asciinema-idle-time-limit="1.3"
   data-fa-asciinema-fit="width"

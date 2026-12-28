@@ -30,6 +30,7 @@ from fast_agent.core.agent_card_mcp_connect_validation import (
     validate_parsed_mcp_connect_entry,
 )
 from fast_agent.core.agent_card_paths import (
+    has_frontmatter_marker,
     is_agent_card_path,
     is_markdown_agent_card_path,
     is_yaml_agent_card_path,
@@ -55,7 +56,7 @@ from fast_agent.tools.function_tool_config import (
     serialize_function_tools,
 )
 from fast_agent.types import RequestParams
-from fast_agent.utils.text import strip_str_to_none, strip_to_none
+from fast_agent.utils.text import split_lines, strip_str_to_none, strip_to_none
 from fast_agent.utils.type_narrowing import is_str_object_dict
 
 CardTypeSerializer = Callable[[dict[str, Any], AgentCardData, AgentConfig], None]
@@ -211,14 +212,7 @@ def _markdown_has_frontmatter(path: Path) -> bool:
         raw_text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
         return False
-    if raw_text.startswith("\ufeff"):
-        raw_text = raw_text.lstrip("\ufeff")
-    for line in raw_text.splitlines():
-        stripped = strip_to_none(line)
-        if stripped is None:
-            continue
-        return stripped in ("---", "+++")
-    return False
+    return has_frontmatter_marker(raw_text)
 
 
 def _build_card_from_data(
@@ -381,7 +375,7 @@ def _reject_remote_messages(raw: dict[str, Any], remote_source: str | None) -> N
 def _extract_body_instruction(body: str, path: Path) -> str:
     if not body:
         return ""
-    lines = body.splitlines()
+    lines = split_lines(body)
     first_non_empty = None
     for idx, line in enumerate(lines):
         if strip_to_none(line) is not None:
@@ -531,6 +525,20 @@ def _build_agent_data(
     )
     if "subagent_model" in raw and subagent_model is None:
         raise AgentConfigError(f"'subagent_model' must be a non-empty string in {path}")
+    herdr = raw.get("herdr")
+    if "herdr" in raw and not isinstance(herdr, bool):
+        raise AgentConfigError(f"'herdr' must be a boolean in {path}")
+    image_gen_value = raw.get("image_gen")
+    image_gen: bool | str | None = None
+    if "image_gen" in raw:
+        if isinstance(image_gen_value, bool):
+            image_gen = image_gen_value
+        elif isinstance(image_gen_value, str) and image_gen_value.strip():
+            image_gen = image_gen_value.strip()
+        else:
+            raise AgentConfigError(
+                f"'image_gen' must be a boolean or non-empty model string in {path}"
+            )
     harness_tools = _ensure_bool(raw.get("harness_tools"), "harness_tools", path, default=False)
     if harness_tools and tool_only:
         raise AgentConfigError(f"'harness_tools' cannot be enabled on a tool-only agent in {path}")
@@ -564,6 +572,8 @@ def _build_agent_data(
         tool_only=tool_only,
         subagents=subagents,
         subagent_model=subagent_model,
+        herdr=herdr,
+        image_gen=image_gen,
         harness_tools=harness_tools,
         api_key=api_key,
         function_tools=function_tools,
@@ -1063,18 +1073,6 @@ def _resolve_dump_instruction(name: str, config: AgentConfig) -> str:
     return instruction
 
 
-def _set_allowed(
-    card: dict[str, Any],
-    allowed_fields: set[str],
-    field: str,
-    value: Any,
-    *,
-    when: bool,
-) -> None:
-    if when and field in allowed_fields:
-        card[field] = value
-
-
 def _serialize_use_history(
     card: dict[str, Any],
     card_type: CardType,
@@ -1093,79 +1091,35 @@ def _serialize_optional_common_fields(
     allowed_fields: set[str],
     config: AgentConfig,
 ) -> None:
-    _set_allowed(card, allowed_fields, "default", True, when=config.default)
-    _set_allowed(card, allowed_fields, "tool_only", True, when=config.tool_only)
-    _set_allowed(
-        card,
-        allowed_fields,
-        "subagents",
-        config.subagents,
-        when=config.subagents is not None,
-    )
-    _set_allowed(
-        card,
-        allowed_fields,
-        "subagent_model",
-        config.subagent_model,
-        when=config.subagent_model is not None,
-    )
-    _set_allowed(
-        card,
-        allowed_fields,
-        "harness_tools",
-        True,
-        when=config.harness_tools,
-    )
-    _set_allowed(
-        card,
-        allowed_fields,
-        "description",
-        config.description,
-        when=bool(config.description),
-    )
-    _set_allowed(
-        card,
-        allowed_fields,
-        "tool_input_schema",
-        config.tool_input_schema,
-        when=config.tool_input_schema is not None,
-    )
-    _set_allowed(card, allowed_fields, "model", config.model, when=bool(config.model))
-    _set_allowed(card, allowed_fields, "human_input", True, when=config.human_input)
-    _set_allowed(
-        card,
-        allowed_fields,
-        "save_trajectory",
-        True,
-        when=config.save_trajectory,
-    )
-    _set_allowed(card, allowed_fields, "api_key", config.api_key, when=bool(config.api_key))
-    _set_allowed(
-        card,
-        allowed_fields,
-        "servers",
-        list(config.servers),
-        when=bool(config.servers),
-    )
-    _set_allowed(
-        card,
-        allowed_fields,
-        "mcp_connect",
-        _serialize_mcp_connect_targets(
-            config.mcp_connect,
-            config.mcp_connect_source_form,
+    # Keep dump order stable. False is meaningful for optional overrides, while
+    # most legacy fields are omitted when empty or disabled.
+    values = (
+        ("default", True, config.default),
+        ("tool_only", True, config.tool_only),
+        ("subagents", config.subagents, config.subagents is not None),
+        ("subagent_model", config.subagent_model, config.subagent_model is not None),
+        ("herdr", config.herdr, config.herdr is not None),
+        ("image_gen", config.image_gen, config.image_gen is not None),
+        ("harness_tools", True, config.harness_tools),
+        ("description", config.description, bool(config.description)),
+        ("tool_input_schema", config.tool_input_schema, config.tool_input_schema is not None),
+        ("model", config.model, bool(config.model)),
+        ("human_input", True, config.human_input),
+        ("save_trajectory", True, config.save_trajectory),
+        ("api_key", config.api_key, bool(config.api_key)),
+        ("servers", list(config.servers), bool(config.servers)),
+        (
+            "mcp_connect",
+            _serialize_mcp_connect_targets(config.mcp_connect, config.mcp_connect_source_form),
+            bool(config.mcp_connect),
         ),
-        when=bool(config.mcp_connect),
+        ("tools", config.tools, bool(config.tools)),
+        ("resources", config.resources, bool(config.resources)),
+        ("prompts", config.prompts, bool(config.prompts)),
     )
-    _set_allowed(card, allowed_fields, "tools", config.tools, when=bool(config.tools))
-    _set_allowed(
-        card,
-        allowed_fields,
-        "resources",
-        config.resources,
-        when=bool(config.resources),
+    card.update(
+        (name, value) for name, value, include in values if include and name in allowed_fields
     )
-    _set_allowed(card, allowed_fields, "prompts", config.prompts, when=bool(config.prompts))
 
 
 def _serialize_common_card_fields(
@@ -1218,6 +1172,10 @@ def _optional_mcp_connect_fields(entry: MCPConnectTarget) -> dict[str, Any]:
         fields["auth"] = dict(entry.auth)
     if entry.protocol_mode is not None:
         fields["protocol_mode"] = entry.protocol_mode
+    if entry.definition_cache is not None:
+        fields["definition_cache"] = entry.definition_cache
+    if entry.events is not None:
+        fields["events"] = [dict(event) for event in entry.events]
     return fields
 
 
@@ -1462,6 +1420,10 @@ def _dump_request_params(params: RequestParams | None) -> dict[str, Any] | None:
         exclude_defaults=True,
         exclude={"messages", "systemPrompt", "use_history", "model", "batch_context"},
     )
+    if "streaming_timeout" in params.model_fields_set:
+        dump["streaming_timeout"] = params.streaming_timeout
+    else:
+        dump.pop("streaming_timeout", None)
     return dump or None
 
 

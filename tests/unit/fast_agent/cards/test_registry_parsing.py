@@ -128,27 +128,6 @@ def test_parse_installed_card_pack_source_normalizes_kind() -> None:
     assert source.kind == "card"
 
 
-def test_parse_marketplace_payload_names_normalized_manifest_path_from_parent_dir() -> None:
-    payload = {
-        "entries": [
-            {
-                "kind": "bundle",
-                "repo_url": "https://github.com/example/cards",
-                "repo_path": r"packs\alpha\card-pack.yaml",
-            }
-        ]
-    }
-
-    packs = manager._parse_marketplace_payload(
-        payload, source_url="https://example.com/marketplace.json"
-    )
-
-    assert len(packs) == 1
-    assert packs[0].name == "alpha"
-    assert packs[0].repo_path == "packs/alpha/card-pack.yaml"
-    assert packs[0].repo_subdir == "packs/alpha"
-
-
 def test_parse_marketplace_payload_does_not_hide_entry_conversion_failures(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -170,88 +149,79 @@ def test_parse_marketplace_payload_does_not_hide_entry_conversion_failures(
         )
 
 
-def test_parse_marketplace_payload_treats_scp_source_url_as_repo_url() -> None:
-    payload = {
-        "entries": [
+_REGISTRY = "https://example.com/marketplace.json"
+
+
+@pytest.mark.parametrize(
+    ("entry", "expected"),
+    [
+        pytest.param(
+            {
+                "kind": "bundle",
+                "repo_url": "https://github.com/example/cards",
+                "repo_path": r"packs\alpha\card-pack.yaml",
+            },
+            {
+                "name": "alpha",
+                "repo_path": "packs/alpha/card-pack.yaml",
+                "repo_subdir": "packs/alpha",
+            },
+            id="names_normalized_manifest_path_from_parent_dir",
+        ),
+        pytest.param(
             {
                 "name": "alpha",
                 "kind": "bundle",
                 "url": "git@github.com:example/cards.git",
                 "repo_path": "packs/alpha",
-            }
-        ]
-    }
-
-    packs = manager._parse_marketplace_payload(
-        payload, source_url="https://example.com/marketplace.json"
-    )
-
-    assert len(packs) == 1
-    assert packs[0].repo_url == "git@github.com:example/cards.git"
-    assert packs[0].repo_path == "packs/alpha"
-
-
-def test_parse_marketplace_payload_treats_local_source_url_as_repo_url() -> None:
-    payload = {
-        "entries": [
+            },
+            {"repo_url": "git@github.com:example/cards.git", "repo_path": "packs/alpha"},
+            id="treats_scp_source_url_as_repo_url",
+        ),
+        pytest.param(
             {
                 "name": "alpha",
                 "kind": "bundle",
                 "source_url": "/tmp/card-packs",
                 "repo_path": "packs/alpha",
-            }
-        ]
-    }
-
-    packs = manager._parse_marketplace_payload(
-        payload,
-        source_url="https://example.com/marketplace.json",
-    )
+            },
+            {
+                "repo_url": "/tmp/card-packs",
+                "repo_path": "packs/alpha",
+                "source_url": "/tmp/card-packs",
+            },
+            id="treats_local_source_url_as_repo_url",
+        ),
+    ],
+)
+def test_parse_marketplace_payload_single_pack(
+    entry: dict[str, str], expected: dict[str, object]
+) -> None:
+    packs = manager._parse_marketplace_payload({"entries": [entry]}, source_url=_REGISTRY)
 
     assert len(packs) == 1
-    assert packs[0].repo_url == "/tmp/card-packs"
-    assert packs[0].repo_path == "packs/alpha"
-    assert packs[0].source_url == "/tmp/card-packs"
+    assert {field: getattr(packs[0], field) for field in expected} == expected
 
 
-def test_parse_marketplace_payload_does_not_treat_registry_url_as_repo_url() -> None:
-    payload = {
-        "entries": [
-            {
-                "name": "alpha",
-                "kind": "bundle",
-                "repo_path": "packs/alpha",
-            }
-        ]
-    }
-
-    packs = manager._parse_marketplace_payload(
-        payload,
-        source_url="https://example.com/marketplace.json",
-    )
-
-    assert packs == []
-
-
-def test_parse_marketplace_payload_does_not_parse_github_registry_url_as_pack_path() -> None:
-    payload = {
-        "entries": [
-            {
-                "name": "alpha",
-                "kind": "bundle",
-                "repo_url": "https://github.com/example/cards",
-            }
-        ]
-    }
-
-    packs = manager._parse_marketplace_payload(
-        payload,
-        source_url=(
-            "https://raw.githubusercontent.com/example/cards/main/.claude-plugin/marketplace.json"
+@pytest.mark.parametrize(
+    ("entry", "source_url"),
+    [
+        pytest.param(
+            {"name": "alpha", "kind": "bundle", "repo_path": "packs/alpha"},
+            _REGISTRY,
+            id="does_not_treat_registry_url_as_repo_url",
         ),
-    )
-
-    assert packs == []
+        pytest.param(
+            {"name": "alpha", "kind": "bundle", "repo_url": "https://github.com/example/cards"},
+            "https://raw.githubusercontent.com/example/cards/main/.claude-plugin/marketplace.json",
+            id="does_not_parse_github_registry_url_as_pack_path",
+        ),
+    ],
+)
+def test_parse_marketplace_payload_rejects_entry_without_pack_location(
+    entry: dict[str, str], source_url: str
+) -> None:
+    assert manager._parse_marketplace_payload({"entries": [entry]}, source_url=source_url) == []
 
 
 def test_select_card_pack_by_name_or_index() -> None:
@@ -277,3 +247,59 @@ def test_select_card_pack_by_name_or_index() -> None:
     assert manager.select_card_pack_by_name_or_index(entries, "1") == entries[0]
     assert manager.select_card_pack_by_name_or_index(entries, "beta") == entries[1]
     assert manager.select_card_pack_by_name_or_index(entries, "missing") is None
+
+
+def test_parse_marketplace_payload_preserves_explicit_repo_path_and_url_ref_precedence() -> None:
+    registry_url = "https://github.com/acme/packs/blob/main/marketplace.json"
+    packs = manager._parse_marketplace_payload(
+        {
+            "card_packs": [
+                {
+                    "name": "non-git-doc-url",
+                    "repo": "https://github.com/acme/packs",
+                    "path": "packs/foo",
+                    "source_url": "docs/foo",
+                },
+                {
+                    "name": "tree-source-url",
+                    "repo": "https://github.com/acme/packs",
+                    "path": "packs/bar",
+                    "source_url": "https://github.com/acme/packs/tree/dev/other",
+                },
+                {
+                    "name": "url-ref-wins",
+                    "repo": "https://github.com/acme/packs/tree/urlref/packs/baz",
+                    "ref": "explicitref",
+                },
+            ]
+        },
+        source_url=registry_url,
+    )
+
+    assert [(p.name, p.repo_url, p.repo_ref, p.repo_path) for p in packs] == [
+        ("non-git-doc-url", "https://github.com/acme/packs", "main", "packs/foo"),
+        ("tree-source-url", "https://github.com/acme/packs", "main", "packs/bar"),
+        ("url-ref-wins", "https://github.com/acme/packs", "urlref", "packs/baz"),
+    ]
+
+
+def test_parse_marketplace_payload_preserves_branch_and_repo_tree_ref_over_registry_ref() -> None:
+    registry_url = "https://github.com/acme/packs/blob/main/marketplace.json"
+    packs = manager._parse_marketplace_payload(
+        {
+            "card_packs": [
+                {"name": "explicit-branch", "path": "packs/one", "branch": "stable"},
+                {
+                    "name": "repo-tree-with-path",
+                    "repo": "https://github.com/acme/packs/tree/dev/packs/one",
+                    "path": "packs/override",
+                },
+            ]
+        },
+        source_url=registry_url,
+    )
+
+    assert [(p.name, p.repo_ref, p.repo_path) for p in packs] == [
+        ("explicit-branch", "stable", "packs/one"),
+        ("repo-tree-with-path", "dev", "packs/override"),
+    ]

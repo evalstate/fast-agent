@@ -9,7 +9,7 @@ import shutil
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 os.environ.setdefault("FAST_AGENT_LLM_TRACE", "1")
 
@@ -27,6 +27,8 @@ from fast_agent.llm.request_params import RequestParams
 from fast_agent.types.llm_stop_reason import LlmStopReason
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 
 REPO_ROOT = Path(__file__).resolve().parents[2]

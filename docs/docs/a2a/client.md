@@ -156,7 +156,7 @@ Useful diagnostics:
 ```text
 /a2a list
 /a2a status [agent]
-/tasks [agent]
+/a2a tasks [agent]
 /a2a card [agent]
 /a2a transport [agent]
 /a2a reset [agent]
@@ -166,10 +166,10 @@ After an A2A turn starts a remote context, fast-agent shows a compact status
 line above the input:
 
 ```text
-(a2a) - Context ID: 7b7c...8d9e. Tasks: 4 finished, 3 pending. /tasks for info
+(a2a) - Context ID: 7b7c...8d9e. Tasks: 4 finished, 3 pending. /a2a tasks for info
 ```
 
-`/tasks` shows the current A2A `context_id`, pending `task_id`, last event type,
+`/a2a tasks` shows the current A2A `context_id`, pending `task_id`, last event type,
 last task state, finished/pending task counts, outstanding task ids, and selected
 client transport. `/a2a status` remains available for the same connection
 diagnostics.
@@ -182,7 +182,7 @@ keeps the returned `context_id` after a refinement message, and keeps both the
 
 For research-style A2A agents, this means a refinement reply can return a plain
 A2A `Message` first. The TUI still shows the context id, and the next user turn
-is sent in that context. Once the server starts a research task, `/tasks` lists
+is sent in that context. Once the server starts a research task, `/a2a tasks` lists
 any outstanding task ids for monitoring.
 
 ## Task Updates
@@ -230,22 +230,25 @@ The second turn is sent with the pending A2A task id and completes the task:
 input received: blue
 ```
 
-Use `/a2a status` between those turns to inspect the preserved `Context`, `Task`,
-and `Last state` fields.
+Between turns, open `/a2a tasks` in Live to inspect the context ID, task ID and
+current state. In the classic interface, use `/a2a status`.
 
 ### Turn Continuation Recording
 
-This recording shows the task id being retained only while the remote task is in
-`TASK_STATE_INPUT_REQUIRED`; after the follow-up completes, the task id is
-cleared and the context id remains available for future turns.
+In the Live UI, `/a2a tasks` shows the pending task from the local fake server.
+Close the inspector and reply `blue`, then reopen it: the task is complete and
+the context ID is unchanged.
 
 <div
   class="fa-terminal-demo"
+  role="group"
+  aria-label="Live A2A client: inspect a pending task, reply, and verify completion"
   data-fa-asciinema-cast="../../assets/a2a/a2a-client-input-required.cast"
-  data-fa-asciinema-cols="96"
-  data-fa-asciinema-rows="18"
+  data-fa-asciinema-cols="82"
+  data-fa-asciinema-rows="22"
   data-fa-asciinema-speed="1"
-  data-fa-asciinema-idle-time-limit="1"
+  data-fa-asciinema-idle-time-limit="3"
+  data-fa-asciinema-poster="npt:0:04"
   data-fa-asciinema-fit="width"
 >
   <div class="fa-terminal-theme-switch" aria-label="Terminal theme">

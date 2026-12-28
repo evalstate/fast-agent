@@ -5,11 +5,14 @@ import os
 import sys
 import threading
 from dataclasses import dataclass, field
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
+import pytest
 import yaml
 from typer.testing import CliRunner
 
@@ -800,6 +803,52 @@ def test_model_llamacpp_unnamed_import_does_not_reuse_named_overlay(tmp_path: Pa
     assert "Overlay token: llamacpp-qwen3-5-9b-gguf" in unnamed.stdout
 
 
+@pytest.mark.parametrize("limit", [3, "auto", None, "omitted"])
+def test_llamacpp_reimport_preserves_prompt_image_limit_in_yaml_and_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: int | str | None
+) -> None:
+    def reply(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "vision"}]})
+        assert request.url.path == "/props"
+        return httpx.Response(200, json={"default_generation_settings": {"n_ctx": 8192}})
+
+    monkeypatch.setattr(
+        httpx, "AsyncClient", partial(httpx.AsyncClient, transport=httpx.MockTransport(reply))
+    )
+    monkeypatch.setenv("FAST_AGENT_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    args = ["llamacpp", "import", "--url", "http://example.test", "--json", "vision"]
+    first = runner.invoke(model_command.app, args)
+    assert first.exit_code == 0, first.stdout
+    path = Path(json.loads(first.stdout)["overlay_path"])
+    manifest = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert "max_prompt_images" not in manifest["connection"]
+    if limit != "omitted":
+        manifest["connection"]["max_prompt_images"] = limit
+        path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+
+    second = runner.invoke(model_command.app, [*args, "--auth", "none"])
+    assert second.exit_code == 0, second.stdout
+    payload = json.loads(second.stdout)
+    assert Path(payload["overlay_path"]) == path
+    saved = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert saved["connection"].get("max_prompt_images", "omitted") == limit
+    assert payload["manifest"]["connection"] == saved["connection"]
+
+    if limit == 3:
+        other_args = ["llamacpp", "import", "--url", "http://other.test", "--json", "vision"]
+        other = runner.invoke(model_command.app, other_args)
+        assert other.exit_code == 0, other.stdout
+        other_payload = json.loads(other.stdout)
+        other_path = Path(other_payload["overlay_path"])
+        assert other_path != path
+        assert "max_prompt_images" not in other_payload["manifest"]["connection"]
+        other_saved = yaml.safe_load(other_path.read_text(encoding="utf-8"))
+        assert "max_prompt_images" not in other_saved["connection"]
+
+
 def test_model_llamacpp_reused_generated_overlay_preserves_existing_auth(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     home = workspace / ".model-env"
@@ -854,3 +903,113 @@ def test_model_llamacpp_reused_generated_overlay_preserves_existing_auth(tmp_pat
     payload = yaml.safe_load(overlay_path.read_text(encoding="utf-8"))
     assert payload["connection"]["auth"] == "env"
     assert payload["connection"]["api_key_env"] == "LLAMA_CPP_TOKEN"
+
+
+def test_model_llamacpp_list_auto_probes_without_url_and_displays_meta_n_ctx(
+    tmp_path: Path, monkeypatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True)
+    runner = CliRunner()
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if urlsplit(self.path).path == "/v1/models":
+                body = json.dumps(
+                    {
+                        "data": [
+                            {
+                                "id": "ggml-org/Inkling-2-Mini-GGUF:IQ4_NL",
+                                "owned_by": "llamacpp",
+                                "meta": {"n_ctx": 65536, "n_ctx_train": 1048576},
+                            },
+                            {
+                                "id": "configured-model",
+                                "owned_by": "llamacpp",
+                                "status": {"value": "unloaded"},
+                                "context_length": 32768,
+                                "meta": {"n_ctx_train": 131072},
+                            },
+                        ]
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if urlsplit(self.path).path == "/props":
+                body = json.dumps(
+                    {
+                        "default_generation_settings": {
+                            "n_ctx": 65536,
+                            "params": {"n_predict": -1},
+                        },
+                        "modalities": {"vision": False},
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host = str(server.server_address[0])
+    port = int(server.server_address[1])
+
+    monkeypatch.setenv("LLAMA_ARG_HOST", host)
+    monkeypatch.setenv("LLAMA_ARG_PORT", str(port))
+    monkeypatch.chdir(workspace)
+    try:
+        list_result = runner.invoke(model_command.app, ["llamacpp", "list"])
+        json_result = runner.invoke(model_command.app, ["llamacpp", "list", "--json"])
+        preview_result = runner.invoke(
+            model_command.app,
+            [
+                "llamacpp",
+                "preview",
+                "ggml-org/Inkling-2-Mini-GGUF:IQ4_NL",
+                "--name",
+                "inkling-auto",
+            ],
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    assert list_result.exit_code == 0, list_result.stdout
+    assert "ggml-org/Inkling-2-Mini-GGUF:IQ4_NL (ctx 65536)" in list_result.stdout
+    assert "configured-model (ctx 32768)" in list_result.stdout
+
+    assert json_result.exit_code == 0, json_result.stdout
+    json_payload = json.loads(json_result.stdout)
+    assert json_payload["models"] == [
+        {
+            "id": "ggml-org/Inkling-2-Mini-GGUF:IQ4_NL",
+            "owned_by": "llamacpp",
+            "runtime_context_window": 65536,
+            "training_context_window": 1048576,
+        },
+        {
+            "id": "configured-model",
+            "owned_by": "llamacpp",
+            "configured_context_window": 32768,
+            "training_context_window": 131072,
+        },
+    ]
+
+    assert preview_result.exit_code == 0, preview_result.stdout
+    assert "profile: thinkingmachines/inkling-2-mini" in preview_result.stdout
+    assert "context_window: 65536" in preview_result.stdout
+    assert "max_tokens:" not in preview_result.stdout

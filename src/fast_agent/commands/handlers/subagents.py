@@ -16,20 +16,22 @@ from fast_agent.utils.markdown import escape_markdown_table_cell
 
 if TYPE_CHECKING:
     from fast_agent.commands.context import CommandContext
-    from fast_agent.session import Session
+    from fast_agent.session import Session, StoredSession
 
 _USAGE = "Usage: /subagents [list|status|on|off|toggle|help]"
 
 
-def _active_root_session(ctx: "CommandContext") -> "Session | None":
+def _active_root_session(ctx: "CommandContext") -> "Session | StoredSession | None":
     if not ctx.sessions_enabled:
         return None
     manager = ctx.resolve_session_manager()
     session = manager.current_session
     if ctx.acp_session_id is not None and (
-        session is None or session.info.name != ctx.acp_session_id
+        session is None or session.session_id != ctx.acp_session_id
     ):
-        return manager.get_session(ctx.acp_session_id)
+        return manager.get_owned_session(ctx.acp_session_id) or manager.read_session(
+            ctx.acp_session_id
+        )
     return session
 
 
@@ -95,10 +97,11 @@ def _list_outcome(ctx: "CommandContext", *, agent_name: str) -> CommandOutcome:
         "| --- | --- | --- | --- |",
     ]
     for run in runs:
-        task = run.task_preview or run.label or ""
+        alias = f"hc:{run.alias}" if run.tool_name == "hc" else run.alias
+        task = run.task_preview or run.label or (run.hc_terminal_id or "")
         lines.append(
             "| "
-            f"{escape_markdown_table_cell(run.alias)} | "
+            f"{escape_markdown_table_cell(alias)} | "
             f"{escape_markdown_table_cell(run.status)} | "
             f"{escape_markdown_table_cell(run.parent_agent_name)} | "
             f"{escape_markdown_table_cell(task)} |"

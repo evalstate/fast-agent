@@ -5,34 +5,56 @@ site_description = "MCP-native agents, workflows, and servers"
 repo_url = "https://github.com/evalstate/fast-agent"
 repo_name = "evalstate/fast-agent"
 edit_uri = "edit/main/docs/docs"
+# Snippet include fragments and asset notes are not pages.
+exclude_docs = """
+_generated/
+assets/**/README.md
+!.well-known/
+"""
+# Unlinked prototypes: rendered by `zensical serve`, omitted from builds.
+draft_docs = """
+benchmarks/ledger-prototype.md
+"""
 copyright = "© 2025-2026 llmindset.co.uk"
 extra_css = [
   "stylesheets/brand.css",
   "stylesheets/home.css",
+  "stylesheets/image-zoom.css",
 ]
 extra_javascript = [
   "javascripts/asciinema-demos.js",
   "javascripts/benchmarks-loader.js",
+  "javascripts/image-zoom.js",
   "javascripts/migration-command-converter.js",
 ]
 nav = [
   { "Home" = "index.md" },
-  { "Benchmarks" = "benchmarks/index.md" },
+  { "Benchmarks" = [
+    { "Results" = "benchmarks/index.md" },
+    { "Methodology" = [
+      { "Terminal-Bench 2.1" = "benchmarks/methodology/terminal-bench-2-1/index.md" },
+      { "Terminal-Bench 4 subset" = "benchmarks/methodology/terminal-bench-4-subset/index.md" },
+    ] },
+  ] },
   { "Guides" = [
     { "Core Concepts" = "guides/core-concepts.md" },
-    { "Migrating to 0.10" = "guides/migrating-to-0-10.md" },
     "guides/subagents.md",
+    { "Herdr" = "guides/herdr.md" },
     "guides/tui.md",
-    "guides/codex.md",
-    "guides/hf-dev.md",
+    { "PTC (Code Mode)" = "guides/ptc.md" },
     { "Migrate Automations" = "guides/migrate-automations.md" },
     { "Agent Skills" = "guides/skills.md" },
     "guides/batch-processing.md",
     { "GEPA Optimization" = "guides/gepa.md" },
     "guides/structured-outputs.md",
+    { "Agent Traces" = "guides/agent-traces.md" },
+    { "ATIF v2" = "guides/atif.md" },
     { "Privacy Filter" = "guides/privacy_filter.md" },
     { "Compaction" = "guides/compaction.md" },
+    { "Prompt-cache warming" = "guides/cache_warming.md" },
     { "Responses prompt caching" = "guides/responses-caching.md" },
+    { "Migrating to 0.11" = "guides/migrating-to-0-11.md" },
+    { "Migrating to 0.10" = "guides/migrating-to-0-10.md" },
   ] },
   { "Agents" = [
     { "Defining Agents" = [
@@ -61,9 +83,12 @@ nav = [
       { "DeepSeek" = "models/providers/deepseek.md" },
       { "Moonshot" = "models/providers/moonshot.md" },
       { "Z.ai" = "models/providers/zai.md" },
+      { "Tencent Eval" = "models/providers/tencent-eval.md" },
       { "Hugging Face" = "models/providers/huggingface.md" },
       { "Google" = "models/providers/google.md" },
-      { "llama.cpp" = "models/providers/llamacpp.md" },
+      { "Vertex AI" = "models/providers/vertex.md" },
+      { "Custom Endpoints (vLLM, llama.cpp)" = "models/providers/custom-endpoints.md" },
+      { "llama.cpp Local Setup" = "models/providers/llamacpp.md" },
       { "Azure" = "models/providers/azure.md" },
       { "Bedrock" = "models/providers/bedrock.md" },
       { "Additional Providers" = "models/providers/additional.md" },
@@ -72,7 +97,8 @@ nav = [
     { "Model Overlays" = "models/model_overlays.md" },
     { "Models Reference" = "models/models_reference.md" },
     { "Internal Models" = "models/internal_models.md" },
-    ]}
+    ]},
+    { "Integration Reports" = "models/integration/index.md" },
   ] },
   { "ACP" = [
     {"Agent Client Protocol"  = [
@@ -111,12 +137,15 @@ nav = [
     ] },
     { "Features" = [
       { "Skills over MCP" = "mcp/skills-over-mcp.md" },
+      { "MCP Events" = "mcp/events.md" },
+      { "MCP Tasks" = "mcp/tasks.md" },
       { "Elicitations" = "mcp/elicitations.md" },
       "mcp/resources.md",
     ] },
   ] },
   { "Reference" = [
     { "fast-agent go" = "ref/go_command.md" },
+    { "Terminal reference" = "ref/terminal.md" },
     { "Export Command" = "ref/export_command.md" },
     { "Batch Processing" = "ref/batch.md" },
     { "Config File" = "ref/config_file.md" },
@@ -217,5 +246,13 @@ alternate_style = true
 
 [project.plugins.search]
 
-# Exclude standalone include fragments from search via _generated/.meta.yml.
-[project.plugins.meta]
+# Moved pages: keep old URLs working.
+[project.plugins.redirects.redirect_maps]
+"guides/atif-examples.md" = "guides/atif.md#example-recordings"
+"guides/codex.md" = "models/providers/openai.md#codex-oauth-responses"
+"guides/hf-dev.md" = "guides/agent-traces.md"
+"mcp/types.md" = "mcp/index.md#integration-with-mcp-types"
+"models/providers/aliyun.md" = "models/providers/additional.md#aliyun"
+"models/providers/generic.md" = "models/providers/additional.md#generic-openai-compatible-endpoints"
+"models/providers/groq.md" = "models/providers/additional.md#groq"
+"models/providers/openrouter.md" = "models/providers/additional.md#openrouter"

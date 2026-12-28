@@ -56,6 +56,8 @@ AGENT_CARD_FIELDS = {
     *COMMON_CARD_FIELDS,
     "subagents",
     "subagent_model",
+    "herdr",
+    "image_gen",
     "harness_tools",
     "agents",
     "servers",
@@ -205,6 +207,8 @@ MCP_CONNECT_ALLOWED_KEYS = frozenset(
         "defer_loading",
         "auth",
         "protocol_mode",
+        "definition_cache",
+        "events",
     }
 )
 

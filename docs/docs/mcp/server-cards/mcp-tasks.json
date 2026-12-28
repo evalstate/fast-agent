@@ -1,0 +1,23 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json",
+  "name": "ai.fast-agent/mcp-tasks",
+  "version": "2026.07.28",
+  "title": "MCP Tasks Playground",
+  "description": "Interactive SEP-2663 MCP Tasks playground for async jobs, input_required, cancellation, and TTL.",
+  "websiteUrl": "https://mcp-tasks.fast-agent.ai",
+  "icons": [
+    {
+      "src": "https://fast-agent.ai/assets/brand/fast-agent-icon.png",
+      "mimeType": "image/png"
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://mcp-tasks.fast-agent.ai/mcp",
+      "supportedProtocolVersions": [
+        "2025-11-25"
+      ]
+    }
+  ]
+}

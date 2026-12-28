@@ -41,15 +41,216 @@ execution_engine: "asyncio"
 # Base directory for fast-agent runtime data
 home: ".fast-agent"
 
-# Session history storage (on/off)
-session_history: true
-
-# Session history rolling window (number of recent sessions to keep)
-session_history_window: 20
-
 # Persist git repository provenance in session snapshots and trace exports
 git_aware: false
 ```
+
+### Session history
+
+--8<-- "_generated/session_history_config_snippet.md"
+
+Set `session_history_window: 0` to disable automatic pruning.
+
+You can [export a saved session as an agent trace](../guides/agent-traces.md) or
+[an ATIF v1.8 trajectory](../guides/agent-traces.md#export-atif-v18).
+[ATIF v2 recording](../guides/atif.md) works even when session history is off.
+
+### Programmatic tool calling (PTC)
+
+[PTC (Code Mode)](../guides/ptc.md) is included in the core install from **0.10.53**, using the bundled
+`python-monty` engine (`pydantic-monty`). It exposes tools as async Python functions
+behind `exec_sandbox`, allowing the model to filter and aggregate results in code
+rather than sending every result back into its context.
+
+When PTC is enabled, `{{ptcInstructions}}` places batching guidance in the
+[system prompt](../agents/instructions.md). If the template omits this variable,
+fast-agent appends the guidance instead.
+
+Enablement precedence (highest first):
+
+1. CLI `--ptc`, `--ptc-search` or `--ptc-all` to enable, or `--no-ptc` to disable.
+2. Model query `ptc=on|true|off|false`, for example `glm53flash?ptc=off`.
+3. YAML `ptc.enabled: true` or `false`.
+4. Model database default (see [PTC model defaults](#ptc-model-defaults)).
+
+Omit `ptc.enabled` or set it to `null` to use model defaults. Limits and tool
+exposure settings are independent of enablement:
+
+--8<-- "_generated/ptc_config_snippet.md"
+
+#### Sandbox environment
+
+`os.environ` and `os.getenv()` see the same filtered snapshot on each `exec_sandbox`
+call. File-read access provides `HOME` for `os.path.expanduser()`. With a local shell,
+the snapshot also includes `USER` and `LOGNAME` when set, `FAST_AGENT_RUNTIME_HOME`
+for the active home, and `HC_TERMINAL_ID` inside Herdr.
+
+To include additional non-secret values for shell-enabled agents, set
+`ptc.inherit_env: [PROJECT_NAME, BUILD_ID]`. Names are exact, not glob patterns.
+Anything included is visible to the model. This does not restrict what a shell
+command can access or change the environment of MCP servers.
+
+#### Tool search
+
+With the default `canonical` function names and `ptc.search: true`, built-ins and tools
+also exposed directly stay listed in `exec_sandbox`. If the **combined size** of the
+remaining Python stubs exceeds **32 KiB** (32,768 UTF-8 bytes), fast-agent defers all
+of those stubs, not just the ones over the limit. The number of tools doesn't matter.
+
+Deferred functions remain callable and are still type-checked by default. The model
+can print the result of `search_tools()` in `exec_sandbox` to discover them:
+
+| Call | Result |
+| --- | --- |
+| `await search_tools()` | Searchable sources and function counts |
+| `await search_tools(server="github")` | One-line signatures for that source |
+| `await search_tools(query="list issues")` | Ranked Python stubs with documentation when available; additional matches may appear as signatures to fit the result budget |
+
+Set `ptc.search: false` to include all stubs upfront without changing whether PTC is
+enabled. For a single run, `--ptc-search` enables PTC and forces deferral even for
+small catalogs, while `--ptc-all` enables PTC with all stubs upfront. The temporary
+`profile` naming mode does not support tool search.
+
+The model sees searchable sources (for example `github: 91 functions`) in the
+conversation rather than in the tool description, so connecting a server with
+`/mcp connect` does not rewrite it.
+
+`/tools` shows upfront and searchable functions. To give the model a definition yourself,
+mention it in a prompt as `^tool:<name>`, use `/tools add <name>...`, or browse and pick
+functions with `/tools select`.
+
+In the [Live tool picker](terminal.md#select-tool-definitions), `☑` means you've
+selected a definition for your next message. The dot on the right shows whether
+the current stub is already in context (`●`) or not (`○`). The text picker uses
+`[-]` for a signature already in context. You can still select it again.
+
+Mentions work in interactive prompts (including
+`#agent` messages, resolved against that agent), ACP clients, and `go --message` /
+`--prompt-file`. A mention inside a sentence is sent as the function name in backticks;
+mentions at the end of the prompt are removed from the text. Either way the definitions
+are added to the message, and an unknown name stops the prompt from being sent. Agents
+without PTC treat `^tool:` as ordinary text (or as a resource of an MCP server named `tool`).
+
+#### PTC function names and tool exposure
+
+Canonical PTC function names are saved with the session. If a tool disconnects or a
+built-in is disabled, calling its old function raises a catchable `RuntimeError`.
+The same tool can use its name again when it returns. Resume reports unresolved names.
+In the Python API, `agent.ptc_bindings.functions` maps each saved Python name to its
+origin and tool name. `(await agent.tool_surface()).programmatic.retired` lists the
+currently unavailable names when PTC is enabled.
+
+`direct_tools` keeps matching tools callable directly; `nested_tools` makes
+matching tools code-only, with `direct_tools` taking precedence. The engine
+is not configurable.
+
+PTC vocabulary **v1** is independent of the model and its direct-mode profile.
+With local shell access, every model gets the same keyword-only functions:
+
+- `shell(command=..., working_directory=..., background=..., timeout=..., check=...)`.
+  Only `command` is required. `background=True` starts a service; `check=True` waits
+  and raises on failure. Shell results retain `stdout`, `stderr`, `exit_code`, `status`,
+  `process_id`, and `truncated`. An explicit `timeout` is a **1–600 second hard
+  deadline**, not a wait interval. Out-of-range values are rejected before launch;
+  expiry kills the process group. For a slow build or test without a hard deadline,
+  omit both `timeout` and `background`. If it is still running, repeat
+  `process(action="wait", process_id=...)` until it finishes. Ending the session
+  terminates unfinished foreground jobs. Reserve `background=True` for services
+  that must survive session exit; it cannot be combined with `timeout`.
+- `process(process_id=..., action=..., wait_sec=..., offset=..., limit=..., query=...)`,
+  with the existing `list`, `status`, `wait`, `stop`, and `read_output` actions.
+- `write_text_file` and `edit_file`. Use `write_text_file` for intentional
+  whole-file writes. To create a file without overwriting, call `edit_file`
+  without `old_string`. To edit, supply a unique exact match or set
+  `replace_all=True` for all matches. Only `shell_execution.write_text_file_mode: off`
+  disables both tools in PTC. Model edit preferences and `apply_patch` are
+  direct-mode only.
+- No `read_text_file`: code reads files with `open()`/`pathlib`, and the skills prompt,
+  `attach_media` and retained-output notices say so. Add `read_text_file` to
+  `ptc.direct_tools` to keep it as a direct tool. In the sandbox, keep file I/O
+  out of generator expressions. Use `f.readlines()` before `enumerate` or `zip`.
+- `subagent`, `attach_media`, `get_resource`, `generate_image`, and `edit_image` keep their names when enabled.
+  The code tool remains `exec_sandbox` (JSON `code` or freeform `input`).
+
+Inside `exec_sandbox`, `await attach_media(source="frame.png")` stages the file for the
+next model call immediately. Its return value is a receipt: printing, assigning or returning
+it doesn't affect staging. The script status reports staged and failed attachments even if
+the script later raises. A staged item isn't confirmation that the provider processed it.
+
+By contrast, a function that returns an image, audio or binary resource as tool output
+gives the script a `{"media_id": ...}` handle. Include the handle in the final expression
+to show that media; printing it only shows the handle. You can return a list of selected
+handles. Structured results carry handles in `content` alongside `structured_content`.
+
+Return values are unchanged.
+Local Python function tools annotated with a JSON type (`bool`, `int`, `float`, `None`,
+`list[...]`, `dict[str, ...]` and unions of those) give code the value itself (`-> int`
+gives `137`, not `"137"`), and their stubs declare that type. Other annotations, including
+`str`, unions with `str`, `Annotated`, models, enums and dates, keep the text rules (JSON
+text is parsed) and are typed `Any`. Structured results from FastMCP tools that
+wrap a value as `{"result": ...}` are unwrapped; their stubs add `dict[str, Any]`,
+the shape of a result that also carries media.
+Built-ins keep their names on collision; user/MCP tools receive a `_tool` suffix
+and a warning. Other Python identifier collisions are resolved deterministically.
+A user function moved aside when installing `subagent` or harness tools retains
+that installed alias for the lifetime of the agent, including a later switch to
+direct mode; a fresh direct-mode agent still rejects reserved-name conflicts.
+
+**Temporary comparison switch:** `ptc.function_names: profile` restores the previous
+per-model PTC vocabulary for matched benchmarks; `canonical` is the default.
+The temporary model query `ptc_names=profile|canonical` takes precedence over this
+setting (for example `kimi?ptc=on&ptc_names=profile`), so benchmark routes can select
+an arm without adding an environment variable. It does not enable PTC itself.
+Profile mode retains the parent instruction/stub ordering and prose, including
+historical `exec_tool` diagnostics; canonical fixes those diagnostics.
+This switch is scheduled for removal after the naming evaluation, not a permanent
+compatibility option. Direct mode is unaffected. For two or three releases, old
+PTC names such as `bash`, `Shell`, `exec_tool`, `execute`, `poll_process`,
+`terminate_process`, and `apply_patch` receive a type-error hint naming the
+replacement; they are not hidden aliases.
+
+`ptc.direct_tools: ["shell"]` exposes the canonical shell directly on every model
+(and removes it from the sandbox, as with other `direct_tools` matches).
+An old exact `["bash"]` selector is migrated to `shell` with a warning.
+Use `/tools` to inspect the vocabulary version: `1` for canonical, `0` for the
+temporary profile arm. Code-tool and result metadata carry
+`fast-agent-ptc-vocabulary`; nested call records also carry `function` alongside
+the dispatched `tool` name. JSON `--results` headers also record the actual
+vocabulary and `ptc_functions`, including runs with no code calls.
+
+This comparison measures the whole v1 contract, not names alone: non-GPT-6
+profiles gain `working_directory` and hard `timeout`, `background` replaces
+`run_in_background`, minimal-profile `description` is removed, and Grok/Qwen
+adopt the aligned shell guidance. GPT-5.6/Sol/Terra lose extended shell/process
+verification guidance and `apply_patch`; native profiles lose `cwd`,
+`yield_after_idle_sec`, and `output_byte_limit`. Process lifecycle, default
+auto-await behavior and program-facing return values are unchanged.
+ACP local-shell users with persisted allows for old names will be prompted
+once for `shell`; hooks still see the outer code tool. MCP tools merely named
+`bash`/`Shell` no longer receive local-shell dict-result guidance.
+
+!!! warning "Local POSIX only"
+    PTC does not yet support Docker, remote, ACP-owned terminal/filesystem, custom
+    execution environments or non-POSIX hosts (including native Windows, even
+    when using `pwsh`). A model default falls back to direct tools there; an
+    explicit `--ptc`, `--ptc-search`, `--ptc-all`, `ptc=on` or
+    `ptc.enabled: true` is rejected. With local shell/filesystem access
+    enabled, sandbox file operations access the host working directory directly,
+    without tool permission prompts; this is not a filesystem sandbox.
+
+PTC is decided when a session starts and stays fixed for it: when the model is
+attached (including `/model`, which starts a new session) and, for ACP, when the
+client's terminal or filesystem is bound. A resumed session keeps the setting it was
+saved with, falling back to direct tools (with a warning) where it cannot be served.
+
+See the [PTC example](https://github.com/evalstate/fast-agent/tree/main/examples/ptc)
+for a runnable demonstration.
+
+#### PTC model defaults
+
+--8<-- "_generated/ptc_model_defaults.md"
+
+### History compaction defaults
 
 History compaction defaults are generated from `fast_agent.config.CompactionSettings`:
 
@@ -61,6 +262,62 @@ resolved from the process current working directory.
 
 `llm_retries` defaults to `2` and is the preferred way to control retry attempts. If unset in
 config, the `FAST_AGENT_RETRIES` environment variable is used as a fallback.
+
+### Provider TLS trust
+
+`provider_tls_trust` controls CA selection for:
+
+- Responses providers (OpenAI, Codex, DeepSeek, Meta, xAI and OpenResponses),
+  including secure WebSockets where supported.
+- OpenAI-compatible Chat Completions, including Azure OpenAI and dedicated
+  Hugging Face endpoints and their authenticated context-window discovery.
+- Anthropic Messages, both direct and Claude on Vertex AI.
+- Copilot inference (Chat Completions, Messages and Responses, including secure
+  WebSockets).
+
+This setting covers model requests, not the Azure or Google credential libraries,
+native Google GenAI, Copilot login and image uploads, MCP, or `--model-url`
+catalog lookup. Plain HTTP endpoints do not follow redirects; configure the final
+HTTPS endpoint directly. The setting does not apply to a proxy serving a plaintext
+HTTP origin.
+
+```yaml
+provider_tls_trust: auto  # auto (default), system, or certifi
+```
+
+- `auto` uses system trust. On Linux only, if the system CA store is **absent**,
+  fast-agent uses the packaged `certifi` bundle and logs a warning. Existing but
+  empty, broken or inaccessible stores do not authorize fallback.
+- `system` never substitutes the packaged bundle. Use this for deployments that
+  intentionally remove public roots, since a removed store can look like a minimal image.
+- `certifi` explicitly uses the packaged public roots **instead of** system roots.
+
+Copilot ignores ambient CA overrides to keep its broker credentials isolated.
+For other covered providers, `SSL_CERT_FILE` or `SSL_CERT_DIR` takes precedence
+over all three modes (file first). Use an OpenSSL-hashed directory for `SSL_CERT_DIR`.
+A blank or invalid override does not enable fallback. For a private CA or TLS-inspecting
+proxy, configure the required CA bundle rather than selecting public roots. Recreate
+the provider after changing trust settings.
+
+A certificate rejection ends the request without a retry or change of roots.
+For `tls_verification`, check the issuer, hostname, certificate dates and system clock.
+For `tls_configuration`, check that the selected CA file or directory is readable
+and contains the intended certificates.
+
+### MCP TLS trust
+
+Remote MCP clients (Streamable HTTP, SSE and OAuth) independently use automatic
+CA selection. On Linux they use `certifi` only when the system store is absent,
+never after a certificate rejection. Ordinary clients honor `SSL_CERT_FILE` and
+`SSL_CERT_DIR`. With `disallow_private_networks`, the DNS-pinned transport ignores
+environment proxies and CA overrides, including on redirects. This transport is
+also used for bounded document downloads. Stdio connections do not use TLS.
+
+### Prompt-cache warming defaults
+
+Prompt-cache warming defaults are generated from `fast_agent.config.CacheWarmSettings`:
+
+--8<-- "_generated/cache_warm_config_snippet.md"
 
 ## Namespaced Model References
 
@@ -169,6 +426,17 @@ You can also compact on demand:
 - `/compact prompt` &mdash; print the active summarization prompt.
 
 The pre-compaction history is archived to a `compacted_*.json` file in the session directory so the original conversation is never lost.
+
+### Prompt-cache warming
+
+`cache_warm` controls keep-warm requests during tool waits and idle pauses.
+Automatic warming is bounded by `max_minutes` after the agent's last own model request;
+`/warm [minutes]` starts an explicit idle-prompt window.
+
+--8<-- "_generated/cache_warm_settings_reference.md"
+
+See [Prompt-cache warming](../guides/cache_warming.md) for provider behaviour, commands,
+diagnostics, and costs.
 
 ## Model Providers
 
@@ -351,9 +619,17 @@ behavior.
 
 ```yaml
 google:
-  api_key: "your_google_key"  # Can also use GOOGLE_API_KEY env var
-  base_url: "https://generativelanguage.googleapis.com/v1beta/openai"  # Optional
+  api_key: "your_google_key"  # Gemini Developer API; can also use GOOGLE_API_KEY
+  vertex_ai:                 # Optional settings for google-vertex.* models
+    project_id: "my-cloud-project"
+    location: global
 ```
+
+Omit `vertex_ai` if you only use the Developer API. The native Google provider
+doesn't use Google's `/openai` compatibility endpoint; leave `base_url` unset
+to use the SDK's default endpoint. Vertex uses ADC, not the API key above.
+See [Vertex AI setup](../models/providers/vertex.md)
+for sign-in, configuration precedence, and troubleshooting.
 
 ### xAI (Grok)
 
@@ -475,6 +751,7 @@ mcp:
     include_instructions: true
   client:
     auto_sampling: true
+    max_consecutive_wakes: 100  # 0 = no limit
   diagnostics:
     enabled: true
     timeline:
@@ -519,7 +796,10 @@ like `headers` and `auth` instead.
 
 `mcp.defaults` applies `protocol_mode`, `reconnect_on_disconnect`, and
 `include_instructions` only when omitted from a server. `mcp.client` contains
-client behavior such as `auto_sampling`. `mcp.diagnostics` controls diagnostics
+client behavior such as `auto_sampling`. `max_consecutive_wakes` is the number
+of wake-up turns in a row, from [MCP Events](../mcp/events.md) and
+[MCP Tasks](../mcp/tasks.md), after which an idle agent is no longer woken until
+you type a turn; `0` means no limit. `mcp.diagnostics` controls diagnostics
 collection and timeline display.
 
 See [Migrate MCP configuration](../mcp/migration.md) for the legacy path
@@ -639,6 +919,11 @@ mcp:
       auth:  # Optional authentication
         oauth: true
       include_instructions: true  # Whether to include instructions in {{serverInstructions}}
+      events:  # Optional MCP Events subscriptions, started when the agent is first used
+        - name: "job.status_changed"
+          arguments: {job_id: "abc123"}
+          wake: false  # true starts a turn in an idle agent
+          delivery: push  # or poll; left out, push is used when the event type offers it
 
     # Example SSE server
     sse_server:
@@ -747,6 +1032,32 @@ otel:
   sample_rate: 1.0  # Sample rate (0.0-1.0)
 ```
 
+Third-party SDK instrumentation can record request content and exception traces
+before fast-agent handles an error. The redaction of fast-agent TLS diagnostics
+does not apply to those spans. Leave `otel.enabled` off if you cannot export that data.
+
+## Terminal Display Settings
+
+```yaml
+tui:
+  live_mode: fullscreen  # Or scrollback for native terminal history
+  detail: clean          # Or compact, standard, or detailed
+```
+
+`live_mode` selects fullscreen or scrollback. `detail` sets the starting
+[View Mode](terminal.md#working-in-live) for interactive Live sessions.
+`TUI__LIVE_MODE` and `TUI__DETAIL` supply values for settings not explicitly
+set in the loaded YAML. For example, `TUI__DETAIL=compact` shows completed-turn
+receipts alongside the default summaries. Changes made with **F3**, **Shift+F3** or `/view` last for
+the current session only.
+
+The CLI `--live-mode` option overrides `live_mode`. One-shot prompts use
+the [one-shot display rules](go_command.md#terminal-display).
+
+The existing `tui.live: false` opt-out still works for interactive runs in 0.11.x.
+Remove it before 0.12.0, when the classic interactive interface is retired. See
+[Migrating to 0.11](../guides/migrating-to-0-11.md).
+
 ## Logging Settings
 
 ```yaml
@@ -785,15 +1096,34 @@ recovered by the transport's bounded reconnect. File logging persists these even
 as JSONL even at `level: "error"`; they do not depend on a completed assistant
 response or ATIF export. Logging disabled with `type: "none"` does not persist them.
 
-The `fast-agent.responses-websocket-failure/v1` payload includes an allowlisted
+The `fast-agent.responses-websocket-failure/v2` payload includes an allowlisted
 `error_code` (`null` when absent, `unknown` for unrecognized codes), `stream_started`,
 connection ages at request start and failure in seconds (`null` when unknown),
 reuse status, and `reconnect_eligible`. Ages use the connection manager's monotonic
 clock. Eligibility describes the existing single transport reconnect only, not
 outer provider retries; `websocket_attempt` / `websocket_max_attempts` distinguish
 that bound from the provider `call`, `attempt`, and `max_attempts` counters.
+When a stream ends without a completion event, v2 adds how it ended (otherwise
+`null`):
+
+- `close_kind`: one of `close_frame_received`, `no_close_frame` (the peer dropped
+  the connection without a WebSocket close frame), `close_code`, `no_close_code`
+  or `unknown`.
+- `close_code`: the numeric close code, if any.
+- `events_seen`: the number of frames received.
+- `last_event_types`: up to the last five frame types. Responses event names are
+  kept, Copilot's untyped header frame is recorded as `headers`, and anything else
+  becomes `other` or `untyped`.
+- `seconds_since_request` and `seconds_since_last_frame`.
+
 The diagnostic contains no error text, headers, URLs, request/response bodies,
 prompts, or credentials. It does not change retry or timeout policy.
+
+The raised error's message is more detailed but is not persisted by this event. It
+lists the recent frames, including header names and `*request-id*` header values
+that match a strict identifier pattern, which are useful when contacting the
+provider. The exception also exposes `last_frame`, the raw last frame (at most
+16 KiB), for programmatic inspection. It is never logged.
 
 ## MCP Diagnostics Settings
 
@@ -817,11 +1147,12 @@ skills:
 
 ```yaml
 shell_execution:
-  tool_profile: auto  # Grok uses shell + process; other models use bash + process
+  tool_profile: auto  # Direct mode: select the model's catalog profile; PTC uses shell + process
   timeout_seconds: 90
   warning_interval_seconds: 30
   interactive_use_pty: true  # Use PTY for interactive prompt shell commands
   output_byte_limit: 16000  # Explicit value; omit for catalog/default selection, null for auto
+  running_output_byte_limit: 6000  # Preview for still-running commands (1/8 head, 7/8 tail); null = normal preview
   retain_truncated_output: true
   retained_output_max_bytes: 2097152  # Per shell process
   durable_output_max_bytes: 2097152  # Per persistent stdout/stderr/combined log
@@ -831,14 +1162,16 @@ shell_execution:
   managed_process_poll_history_folding: auto  # auto | on | off
 ```
 
-`tool_profile` controls the model-facing contract only. The default `auto`
-profile selects the catalog contract for the active model. Grok models expose
-`shell(command, working_directory?, background?, timeout?)` plus unified
-`process(...)`; other models retain `bash(...)` plus unified `process(...)`.
+`tool_profile` controls the **direct-mode** contract. `auto` selects the catalog
+contract: for example Grok/Qwen3.8 use `shell`, GPT-6 uses freeform `shell`,
+DeepSeek uses `Shell`, and the generic fallback is `bash`. All use unified
+`process` unless the `native` profile is selected. Canonical PTC instead always
+uses the vocabulary above, regardless of this setting.
 Use `process(action="list")` to list retained managed processes in creation
 order; `process_id` is required for `status`, `wait`, and `stop`.
 
-Set `tool_profile` explicitly to `minimal_process`, `grok_shell`, or `native`
+Set `tool_profile` explicitly to `minimal_process`, `grok_shell`, `luna_exec`,
+`freeform_shell`, or `native`
 to override automatic selection, including after runtime model switches.
 `native` remains a compatibility escape hatch for the legacy `execute`,
 `poll_process`, and `terminate_process` schemas. All profiles use the same
@@ -848,6 +1181,25 @@ When `output_byte_limit` is omitted, a model-catalog override is used when
 available, followed by the global 16,000-byte default. An explicit positive
 value always wins. Set the field to `null` to use automatic sizing from model
 output-token metadata.
+
+`running_output_byte_limit` changes the preview of a command that is still running
+(it outlasted the foreground wait, or a `process` wait/status returned it running):
+an eighth of the budget from the start of the unread output and the rest from the end,
+at most `output_byte_limit`. This applies to both session-managed and persistent
+processes. An explicit `process` preview `limit` takes precedence; `null` disables
+the running-specific policy. Completed commands keep the normal preview for their
+new, unread output; completion does not replay earlier omitted output.
+Session-managed output is retained when `retain_truncated_output` is enabled and a
+preview is shortened, subject to `retained_output_max_bytes`. Persistent processes
+retain logs subject to `durable_output_max_bytes`.
+
+In PTC, `show(r)` prints a summary of the bounded capture, including capture loss
+(`truncated=True`), and `show(r, pattern="error|fail")` searches both stderr and stdout.
+Summarising with `show()` does not itself retain output: short command output may
+have no `process(action="read_output")` backing log. If further inspection may be
+needed, use `await store("result", r)` and recover it in a later call with
+`r = await load("result")`. This preserves the returned capture, not bytes already
+dropped by capture or retention limits.
 
 When `retain_truncated_output` is enabled, fast-agent creates a private
 session-scoped directory and lazily writes a `0600` file only when a shell
@@ -898,11 +1250,145 @@ managed-process polling exchanges are collapsed before the next model call:
 - `on` forces folding for every model.
 - `off` preserves every poll exchange in model history.
 
+## Image Generation Settings
+
+Configure defaults for the built-in `generate_image` and `edit_image` tools (enabled via `--image-gen`, `--image-gen-model`, or `image_gen` in an AgentCard):
+
+```yaml
+image_gen:
+  # Default model spec (also supports ?complexity=high or ?resolution=2k)
+  model: codexresponses.gpt-image-2.6-flare
+  # Directory for auto-saved images (defaults to <environment_dir>/images)
+  output_dir: .fast-agent/images
+  # Optional OpenAI GPT-Image-2.6 complexity default: low | medium | high
+  complexity: medium
+  # Optional resolution default: 1k | 2k (xAI Imagine) or 1k | 2k | 4k | 8k (Google Nano Banana; 8k requires gemini-nano-banana-3)
+  resolution: 2k
+```
+
+An explicit image model or provider shorthand (for example, `--image-gen=xai`)
+overrides `image_gen.model`. If neither is set, fast-agent uses the main
+model's provider when supported. Otherwise it picks the first available
+credential in this order:
+
+| Provider shorthand | Default image model | Credentials |
+| --- | --- | --- |
+| `codex` | `codexresponses.gpt-image-2.6-flare` | `fast-agent auth provider login codex` |
+| `openai` | `openai.gpt-image-2.6-flare` | `OPENAI_API_KEY` |
+| `xai` | `xai.grok-imagine-image-2.0` | `fast-agent auth provider login xai` or `XAI_API_KEY` |
+| `google` or `nano-banana` | `google.gemini-nano-banana-3` | `GOOGLE_API_KEY` |
+
+To pin a different model, use its full name, for example
+`--image-gen-model codexresponses.gpt-image-2.6-sunburst`.
+
 ## LLM Retries
 
 ```yaml
 llm_retries: 2
 ```
+
+### Runaway reasoning
+
+Exact repetition detection is on by default for all models using fast-agent's
+Chat Completions or Responses adapters, including Codex, xAI and OpenResponses.
+It checks exposed reasoning even when reasoning display is off. It never
+requests hidden reasoning.
+
+- Chat Completions checks reasoning deltas and non-streaming fallbacks.
+- Responses checks `response.reasoning_text.delta` events within a single
+  output item and content part, over SSE or WebSocket. It does **not** scan
+  summaries, encrypted reasoning or final snapshots for loops. A provider
+  exposing only summaries can still qualify for [reasoning exhaustion
+  recovery](#reasoning-exhaustion-recovery).
+
+```yaml
+repetition_guard:
+  enabled: true
+  max_replacements: 3
+  recover_reasoning_exhaustion: true
+```
+
+The guard checks for exact repetition every 128 Unicode characters and at
+the end of a continuous run. In reasoning, it detects patterns of 1–64
+characters repeated across 4,096 characters. Patterns of 65–8,192
+characters must repeat for **at least 32,768 characters and 24 full
+cycles**. For example, a 2,000-character pattern must repeat across
+48,000 characters. The guard doesn't catch paraphrases.
+Visible prose is checked only for short patterns and never interrupted.
+Structured answers, prompts, tool arguments and tool results aren't scanned.
+
+On a reasoning match, fast-agent discards the uncommitted response. It first
+retries unchanged, then adds a temporary user-role recovery note, then replaces
+that note with a different one. The notes never enter conversation history.
+Completed tools are not rerun. These replacements can incur additional
+charges, independently of `llm_retries`. The fourth match ends the call with
+`repetition_exhausted`. If replay is unsafe (for example, an ACP client may
+already have received output), the call stops with `repetition_unsafe_replay`
+instead. Closing a local stream does not prove the provider stopped billing.
+
+On Responses, the guard won't replay requests that use hosted tools, stored
+responses, background execution, a server-side conversation or a continuation
+(`previous_response_id` or Codex turn state). Once the stream shows a tool
+call or refusal, the guard leaves it alone. WebSocket replacements use a fresh
+connection so temporary recovery notes never become a continuation prefix.
+
+`max_replacements` accepts 0–3. Set it to `0` to detect and stop without
+retrying. Set `enabled: false` or `REPETITION_GUARD__ENABLED=false` to
+disable the guard globally. Use `RequestParams(repetition_guard=False)` for
+one request, for example if long exact repeats are intentional or an endpoint
+puts cumulative snapshots in Chat delta fields. A request cannot override a
+global disable. Applications consuming non-retractable output can wrap calls
+in `fast_agent.llm.repetition.prevent_repetition_replay()`.
+
+With ATIF v2 capture, each observed call has its own agent step. Interrupted
+steps record `error.code: repetition`; the `ai.fast-agent` extension includes
+the generation, hint index and match location, not the discarded text.
+Partial usage is a lower bound and missing usage is unknown.
+
+### Reasoning exhaustion recovery
+
+**On by default.** When a model spends its output budget on reasoning
+alone, fast-agent can retry once, even if the model never repeated itself.
+To disable only this retry and keep exact repetition detection, set this in
+`fast-agent.yaml`:
+
+```yaml
+repetition_guard:
+  recover_reasoning_exhaustion: false
+```
+
+Or set the environment variable:
+
+```bash
+export REPETITION_GUARD__RECOVER_REASONING_EXHAUSTION=false
+```
+
+This applies to streamed Chat Completions and Responses. All of these
+conditions must hold:
+
+- the repetition guard is enabled with `max_replacements` of at least 1;
+- the first attempt offers local tools, sets no explicit `max_tokens`,
+  `max_completion_tokens` or `max_output_tokens`, and asks for no structured output;
+- Chat Completions ends with `length` after exposed reasoning, or Responses
+  ends with `status: incomplete` and `incomplete_details.reason: max_output_tokens`;
+- there is no visible answer or tool call;
+- the provider reports complete usage with at least 65,536 completion tokens
+  (including reasoning) and at most 16 tokens outside reasoning;
+- the request can be replayed safely.
+
+On Responses, a limit supplied by the model catalog is not an explicit cap.
+Setting the same value yourself still disables this retry.
+
+The retry adds a temporary user-role note asking for a brief, concrete next
+step. The note never enters conversation history. Recovery happens at most
+once per request; a second length stop is returned as `MAX_TOKENS`. Both
+calls keep their usage and cost, so the retry can incur additional charges.
+
+When the option is off, fast-agent still classifies the stop. An ATIF step
+records `length_recovery_skip: recovery_disabled` only when the response
+would otherwise have qualified. Other exclusions keep their own reasons
+(for example `explicit_limit`, `no_tools` or `token_threshold`). See
+[ATIF output-limit diagnostics](../guides/atif.md#diagnose-an-output-limit).
 
 ## Example Full Configuration
 

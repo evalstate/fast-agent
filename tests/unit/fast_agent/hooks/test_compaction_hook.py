@@ -10,9 +10,11 @@ from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.config import CompactionSettings, Settings
 from fast_agent.context import Context
 from fast_agent.core.direct_factory import _auto_compaction_after_turn_hook
-from fast_agent.history.compaction import MID_TURN_RECENT_TOOL_EXCHANGES
+from fast_agent.history.compaction import MID_TURN_RECENT_TOOL_EXCHANGES, CompactionResult
 from fast_agent.hooks.compaction import auto_compact_history, auto_compact_history_mid_turn
 from fast_agent.hooks.hook_context import HookContext
+from fast_agent.llm.compaction_support import CompactAt, CompactionSupport
+from fast_agent.llm.provider.copilot.messages import CopilotMessagesLLM
 from fast_agent.llm.request_params import RequestParams
 from fast_agent.llm.usage_tracking import UsageAccumulator
 from fast_agent.types import PromptMessageExtended
@@ -29,6 +31,7 @@ class _Agent:
         self.usage_accumulator.set_context_window_size(100)
         self.usage_accumulator.set_context_estimate(90)
         self.agent_registry = None
+        self.llm: Any = None
 
     def load_message_history(self, messages: list[PromptMessageExtended] | None) -> None:
         self.message_history = list(messages or [])
@@ -44,6 +47,19 @@ class _Runner:
         self.iteration = 0
         self.request_params = request_params
         self.delta_messages: list[PromptMessageExtended] = []
+
+
+def _result(agent_name: str, *, tokens_before: int = 90) -> CompactionResult:
+    return CompactionResult(
+        agent_name=agent_name,
+        summary_text="checkpoint",
+        messages_before=4,
+        messages_after=2,
+        tokens_before=tokens_before,
+        tokens_after_estimate=10,
+        context_window=100,
+        archive_file=None,
+    )
 
 
 def _complete_message() -> PromptMessageExtended:
@@ -84,15 +100,7 @@ async def test_copied_auto_compaction_hook_uses_runner_agent(
 
     async def fake_compact(agent: object, **_kwargs: object) -> object:
         compacted_agents.append(agent)
-        return SimpleNamespace(
-            agent_name="clone",
-            messages_before=4,
-            messages_after=2,
-            tokens_before=90,
-            tokens_after_estimate=10,
-            context_window=100,
-            archive_file=None,
-        )
+        return _result("clone")
 
     monkeypatch.setattr("fast_agent.hooks.compaction.compact_conversation", fake_compact)
 
@@ -100,6 +108,83 @@ async def test_copied_auto_compaction_hook_uses_runner_agent(
     await hook(_Runner(clone), _complete_message())
 
     assert compacted_agents == [clone]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mid_turn,suppress", [(True, False), (False, False), (False, True)])
+async def test_auto_summary_reuses_advertised_glimmer_schemas_without_relisting(
+    monkeypatch: pytest.MonkeyPatch, mid_turn: bool, suppress: bool
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from mcp_types import CallToolRequest, CallToolRequestParams, CallToolResult, Tool
+
+    from fast_agent.agents.tool_agent import ToolAgent
+    from fast_agent.agents.tool_runner import ToolRunner, ToolRunnerHooks
+    from fast_agent.history.compaction import is_compaction_message
+    from fast_agent.llm.provider.openai.llm_huggingface import HuggingFaceLLM
+    from fast_agent.mcp.prompt import Prompt
+
+    ctx = Context(
+        config=Settings(session_history=False, compaction=CompactionSettings(threshold=0.5))
+    )
+    llm = HuggingFaceLLM(context=ctx, model="meta-models/Muse-Glimmer-30B:together")
+    agent = ToolAgent(AgentConfig("glimmer"), context=ctx)
+    agent._llm = llm
+    agent.load_message_history([Prompt.user("old"), Prompt.assistant("reply")])
+    llm.usage_accumulator.set_context_window_size(10_000)
+    llm.usage_accumulator.set_context_estimate(9000)
+    tools = [
+        Tool(name=name, description="caller supplied", input_schema={"type": "object"})
+        for name in ("search", "lookup")
+    ]
+    run_tools = AsyncMock(
+        return_value=PromptMessageExtended(
+            role="user", content=[], tool_results={"id": CallToolResult(content=[])}
+        )
+    )
+    monkeypatch.setattr(agent, "run_tools", run_tools)
+    list_tools = AsyncMock()
+    monkeypatch.setattr(agent, "list_tools", list_tools)
+    if suppress:
+        monkeypatch.setattr(agent, "should_suppress_tools_for_structured_turn", lambda *_: True)
+
+    first = Prompt.assistant("done", stop_reason=LlmStopReason.END_TURN)
+    if mid_turn:
+        first = _tool_use_message()
+        first.tool_calls = {
+            "id": CallToolRequest(method="tools/call", params=CallToolRequestParams(name="search"))
+        }
+    replies = iter([first, Prompt.assistant("checkpoint"), Prompt.assistant("done")])
+    requests = []
+
+    async def generate(messages, request_params=None, tools=None):
+        requests.append(llm._openai_completion_request([], request_params, tools).arguments)
+        return next(replies)
+
+    monkeypatch.setattr(llm, "generate", generate)
+    runner = ToolRunner(
+        agent=agent,
+        tools=tools,
+        messages=[Prompt.user("current")],
+        hooks=ToolRunnerHooks(after_turn_complete=_auto_compaction_after_turn_hook(agent, None)),
+    )
+    await runner.until_done()
+
+    list_tools.assert_not_awaited()
+    assert run_tools.await_count == int(mid_turn)
+    assert any(is_compaction_message(m) for m in agent.message_history)
+    assert len(requests) == (3 if mid_turn else 2)
+    if suppress:
+        assert not requests[1].get("tools")
+        assert "tool_choice" not in requests[1]
+    else:
+        assert requests[1]["tools"] == requests[0]["tools"]
+        assert [t["function"]["name"] for t in requests[1]["tools"]] == ["search", "lookup"]
+        assert requests[1]["tool_choice"] == "none"
+        assert requests[0].get("tool_choice") != "none"
+        if mid_turn:
+            assert requests[2].get("tool_choice") != "none"
 
 
 @pytest.mark.asyncio
@@ -111,15 +196,7 @@ async def test_mid_turn_auto_compaction_preserves_active_turn(
 
     async def fake_compact(_agent: object, **kwargs: Any) -> object:
         kwargs_seen.append(kwargs)
-        return SimpleNamespace(
-            agent_name="source",
-            messages_before=4,
-            messages_after=2,
-            tokens_before=90,
-            tokens_after_estimate=10,
-            context_window=100,
-            archive_file=None,
-        )
+        return _result("source")
 
     monkeypatch.setattr("fast_agent.hooks.compaction.compact_conversation", fake_compact)
 
@@ -157,15 +234,7 @@ async def test_mid_turn_auto_compaction_accounts_for_pending_tool_result(
         nonlocal compacted, pending_context_tokens
         compacted = True
         pending_context_tokens = kwargs["pending_context_tokens"]
-        return SimpleNamespace(
-            agent_name="source",
-            messages_before=4,
-            messages_after=2,
-            tokens_before=40,
-            tokens_after_estimate=10,
-            context_window=100,
-            archive_file=None,
-        )
+        return _result("source", tokens_before=40)
 
     monkeypatch.setattr("fast_agent.hooks.compaction.compact_conversation", fake_compact)
 
@@ -182,8 +251,81 @@ async def test_mid_turn_auto_compaction_accounts_for_pending_tool_result(
     assert pending_context_tokens == 20
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mid_turn", [False, True])
+async def test_in_request_provider_compaction_suppresses_auto_compaction(
+    monkeypatch: pytest.MonkeyPatch,
+    mid_turn: bool,
+) -> None:
+    agent = _Agent("source")
+    agent.llm = SimpleNamespace(
+        compaction_support=CompactionSupport.IN_REQUEST,
+        usage_accumulator=agent.usage_accumulator,
+        compact_at_override=None,
+        default_compact_at=None,
+    )
+
+    async def fail_compact(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("provider in-request compaction must replace harness auto-compaction")
+
+    monkeypatch.setattr("fast_agent.hooks.compaction.compact_conversation", fail_compact)
+
+    hook = auto_compact_history_mid_turn if mid_turn else auto_compact_history
+    await hook(
+        HookContext(
+            runner=_Runner(agent),
+            agent=agent,
+            message=_tool_use_message() if mid_turn else _complete_message(),
+            hook_type="before_followup_llm_call" if mid_turn else "after_turn_complete",
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback", ["client", "custom_prompt", "unknown_window"])
+async def test_inactive_provider_compaction_keeps_harness_auto_compaction(
+    monkeypatch: pytest.MonkeyPatch,
+    fallback: str,
+) -> None:
+    agent = _Agent("source")
+    settings = CompactionSettings(threshold=0.5)
+    if fallback == "client":
+        settings.strategy = "client"
+    elif fallback == "custom_prompt":
+        settings.prompt = "Preserve all file paths."
+    agent.context = Context(config=Settings(compaction=settings))
+    agent.llm = CopilotMessagesLLM(context=agent.context, model="claude-sonnet-5.5")
+    if fallback == "unknown_window":
+        # The provider cannot send a trigger; harness-observed usage is still eligible.
+        agent.llm.usage_accumulator.model = None
+        agent.llm.usage_accumulator.set_context_window_size(None)
+    assert agent.llm._in_request_compaction_edit() is None
+    compacted: list[object] = []
+
+    async def fake_compact(compacted_agent: object, **_kwargs: object) -> object:
+        compacted.append(compacted_agent)
+        return _result("source")
+
+    monkeypatch.setattr("fast_agent.hooks.compaction.compact_conversation", fake_compact)
+
+    await auto_compact_history(
+        HookContext(
+            runner=_Runner(agent),
+            agent=agent,
+            message=_complete_message(),
+            hook_type="after_turn_complete",
+        )
+    )
+
+    assert compacted == [agent]
+
+
 class _SummaryLLM:
     verb: str | None = None
+    compaction_support = CompactionSupport.CLIENT
+    compact_at_override: CompactAt | None = None
+    default_compact_at: CompactAt | None = None
+    usage_accumulator = None
 
     def __init__(self) -> None:
         self.calls = 0
@@ -268,3 +410,38 @@ async def test_pending_image_compaction_uses_fixed_estimate(
     else:
         assert agent.message_history == history
         assert agent.usage_accumulator.current_context_tokens == current
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("proceeds", [False, True])
+async def test_compaction_is_announced_only_once_it_starts(
+    monkeypatch: pytest.MonkeyPatch, proceeds: bool
+) -> None:
+    from fast_agent.history.compaction import CompactionSkipped
+
+    agent = _Agent("source")
+    shown: list[str] = []
+
+    async def fake_compact(_agent: object, *, on_start: Any, **_kwargs: object) -> object:
+        if not proceeds:
+            raise CompactionSkipped("Not enough conversation history to compact.")
+        on_start()
+        return _result("source")
+
+    def record(_ctx: object, message: object, **_kwargs: object) -> None:
+        shown.append(str(message))
+
+    monkeypatch.setattr("fast_agent.hooks.compaction.compact_conversation", fake_compact)
+    monkeypatch.setattr("fast_agent.hooks.compaction.show_hook_message", record)
+
+    await auto_compact_history_mid_turn(
+        HookContext(
+            runner=_Runner(agent),
+            agent=agent,
+            message=_tool_use_message(),
+            hook_type="before_followup_llm_call",
+        )
+    )
+
+    announcements = [line for line in shown if "compacting history" in line]
+    assert announcements == (["context at 90% — compacting history mid-turn"] if proceeds else [])

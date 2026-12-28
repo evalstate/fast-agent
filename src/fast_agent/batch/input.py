@@ -112,7 +112,7 @@ def iter_jsonl_stream(handle: TextIO) -> Iterable[RowCandidate]:
 
 
 def iter_jsonl_rows(path: Path) -> Iterable[RowCandidate]:
-    with path.open("r", encoding="utf-8") as handle:
+    with path.open("r", encoding="utf-8-sig") as handle:
         yield from iter_jsonl_stream(handle)
 
 
@@ -164,7 +164,7 @@ def _duplicate_csv_headers(fieldnames: Sequence[str]) -> list[str]:
 
 
 def iter_csv_rows(path: Path) -> Iterable[RowCandidate]:
-    with path.open("r", encoding="utf-8", newline="") as handle:
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
         yield from iter_csv_stream(handle)
 
 
@@ -251,7 +251,7 @@ def _iter_hf_text_rows(
         with filesystem.open(source, "rb") as binary_handle:
             import io
 
-            with io.TextIOWrapper(binary_handle, encoding="utf-8", newline="") as text_handle:
+            with io.TextIOWrapper(binary_handle, encoding="utf-8-sig", newline="") as text_handle:
                 if suffix == ".jsonl":
                     yield from iter_jsonl_stream(text_handle)
                 else:
@@ -537,18 +537,16 @@ def _read_parquet_records_with_python_duckdb(
     limit: int | None = None,
     sql: str | None = None,
 ) -> list[dict[str, Any]]:
-    try:
-        duckdb = importlib.import_module("duckdb")
-    except ImportError:
-        raise
+    duckdb = importlib.import_module("duckdb")
+    user_query = _normalize_user_sql(sql) if sql is not None else None
 
     connection = duckdb.connect()
     try:
         for statement in _duckdb_secret_statements():
             connection.execute(statement)
-        if sql is not None:
+        if user_query is not None:
             connection.execute(_parquet_view_query(sources))
-            relation = connection.sql(_normalize_user_sql(sql))
+            relation = connection.sql(user_query)
         else:
             relation = connection.sql(_parquet_query(sources, offset=offset, limit=limit))
         columns = tuple(column[0] for column in relation.description)
@@ -559,19 +557,13 @@ def _read_parquet_records_with_python_duckdb(
 
 
 def _count_parquet_records_with_python_duckdb(sources: list[str]) -> int:
-    try:
-        duckdb = importlib.import_module("duckdb")
-    except ImportError:
-        raise
-
+    duckdb = importlib.import_module("duckdb")
     connection = duckdb.connect()
     try:
         for statement in _duckdb_secret_statements():
             connection.execute(statement)
-        row = connection.sql(_parquet_count_query(sources)).fetchone()
-        if row is None:
-            return 0
-        return int(row[0])
+        [(count,)] = connection.execute(_parquet_count_query(sources)).fetchall()
+        return int(count)
     finally:
         connection.close()
 
@@ -619,6 +611,7 @@ def _run_duckdb_cli_json(
         input="\n".join([*setup, query + ";"]),
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     if result.returncode != 0:

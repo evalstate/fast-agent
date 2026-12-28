@@ -1,13 +1,21 @@
-"""Fetch Terminal-Bench 2.1 per-trial data for the benchmarks page.
+"""Fetch per-trial benchmark data for the benchmarks page.
 
-Reads ``manifest.json`` next to this file and writes ``runs/<run_id>.json`` and
-``tasks.json``. Data comes from the ``harbor`` CLI (Hub jobs, trials and the
-TB2.1 leaderboard), the ``gh`` CLI (leaderboard submission files) and,
-optionally, ``atif-scan`` for an integrity summary.
+Reads a manifest (default ``manifest.json`` next to this file, Terminal-Bench 2.1;
+``tb4/manifest.json`` for the Terminal-Bench 4.0 subset) and writes
+``runs/<run_id>.json`` beside it (moments go to ``moments/`` next to this file).
+Data comes from the ``harbor`` CLI (Hub jobs, trials and the leaderboard), the
+``gh`` CLI (leaderboard submission files), local bucket mirrors (our published
+runs) and, optionally, ``atif-scan`` for an integrity summary.
+
+The task list is ``tasks_file`` (relative to the manifest) or, failing that, the
+union of the ``tasks_from_jobs`` job configs (written to ``tasks.json``). A run may
+name its own ``tasks_file``: our TB4 runs cover the 19-task subset, while leaderboard
+rows keep all 66 tasks.
 
     uv run python docs/benchmark_data/fetch_runs.py                 # all runs
     uv run python docs/benchmark_data/fetch_runs.py --run luna-max-6h
     uv run python docs/benchmark_data/fetch_runs.py --scan          # also run atif-scan
+    uv run python docs/benchmark_data/fetch_runs.py --manifest docs/benchmark_data/tb4/manifest.json
 
 Raw CLI responses are cached under ``--cache-dir`` (default /tmp/bench/cache);
 pass ``--refresh`` to re-fetch.
@@ -28,6 +36,7 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 HUB = "https://hub.harborframework.com/jobs/"
+V2_TRACE = "trajectory.atif.jsonl"
 TRIAL_PAGE = 500
 ROW_PAGE = 1000
 SEVERITY_RANK = {"medium": 2, "high": 3, "critical": 4}
@@ -140,6 +149,7 @@ class Fetcher:
         atif_dir: Path,
         *,
         brief: bool,
+        expect: int,
         extra: tuple[str, ...] = (),
     ) -> Json:
         cmd = [
@@ -148,7 +158,7 @@ class Fetcher:
             "atif-scan",
             *inputs,
             "--expect-tasks",
-            "89",
+            str(expect),
             *extra,
             "--format",
             "json",
@@ -157,7 +167,11 @@ class Fetcher:
             cmd.append("--brief")
         # Key on the whole command (inputs, flags) and the scanner's source, so a
         # changed scanner, flag or input path never reuses a stale scan.
-        rules = [file_sha256(Path(extra[i + 1])) for i, a in enumerate(extra) if a == "--rules"]
+        rules = [
+            file_sha256(Path(extra[i + 1]))
+            for i, a in enumerate(extra)
+            if a in ("--rules", "--task-subset")
+        ]
         stamp = hashlib.sha1(
             json.dumps([cmd, scanner_source(atif_dir), rules]).encode()
         ).hexdigest()[:12]
@@ -170,22 +184,22 @@ def file_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def decide_flags(
-    run: Json, out: Json, full: Json, selected: list[Json], review_cfg: Json
-) -> None:
+def decide_flags(run: Json, out: Json, full: Json, selected: list[Json], review_cfg: Json) -> None:
     """Every reported pass atif-scan flags high or critical needs a review decision.
 
     ``review.clear_when_only`` maps publish-side rule ids to a reason: a flagged pass
     whose only unexcused high/critical findings are among them is cleared with that
     reason (``auto``). Any other flagged pass must be listed in ``disqualified`` or
-    ``cleared``; a missing decision stops the build.
+    ``cleared``, or explicitly held in ``pending``; a missing decision stops the build.
     """
     auto = review_cfg.get("clear_when_only") or {}
     review = out.get("review")
     decided = set()
     if review:
-        decided = {d["trial"] for d in review["disqualified"]} | {
-            c["trial"] for c in review["cleared"]
+        decided = {
+            item["trial"]
+            for group in ("disqualified", "cleared", "pending")
+            for item in review.get(group, [])
         }
     by_key = {t.get("scan_key", t["id"]): t for t in selected}
     undecided = []
@@ -205,8 +219,12 @@ def decide_flags(
         if review is not None and flags <= auto.keys():
             rule = sorted(flags)[0]
             review["cleared"].append(
-                {"trial": trial.get("trial_name") or trial["id"], "task": task_of(trial),
-                 "reason": auto[rule], "auto": rule}
+                {
+                    "trial": trial.get("trial_name") or trial["id"],
+                    "task": task_of(trial),
+                    "reason": auto[rule],
+                    "auto": rule,
+                }
             )
             continue
         undecided.append(f"{trial.get('trial_name') or trial['id']} {sorted(flags)}")
@@ -214,6 +232,53 @@ def decide_flags(
         raise SystemExit(
             f"{run['id']}: flagged passes without a review decision: " + "; ".join(undecided)
         )
+
+
+def recalculated_cost(run: Json, spec: Json, ordered: dict[str, list[Json]], base: Path) -> Json:
+    """Our own cost for some of a leaderboard row's trials, where the harness's recorded
+    cost is known to be wrong (``recalculated_cost.file``: one record per trial, made by
+    e.g. tb4/recalculate_grok_build.py). Every record must be a trial the row reports,
+    with the recorded cost the Hub lists for it, and each task it touches is covered whole,
+    so per-task costs replace the recorded ones exactly."""
+    data = json.loads((base / spec["file"]).read_text())
+    shown = {t["id"]: (task, t) for task, trials in ordered.items() for t in trials}
+    by_task: dict[str, list[Json]] = {}
+    for rec in data["trials"]:
+        if rec["id"] not in shown:
+            raise SystemExit(f"{run['id']}: recalculated trial {rec['id']} is not a reported trial")
+        task, trial = shown[rec["id"]]
+        recorded = trial["cost_usd"]
+        if rec["task"] != task or recorded is None or abs(recorded - rec["recorded_usd"]) > 1e-6:
+            raise SystemExit(f"{run['id']}: recalculated trial {rec['id']} disagrees with the Hub")
+        by_task.setdefault(task, []).append(rec)
+    if partial := sorted(t for t, recs in by_task.items() if len(recs) != len(ordered[t])):
+        raise SystemExit(f"{run['id']}: tasks only partly recalculated: {partial}")
+    recs = [r for task in by_task for r in by_task[task]]
+    total = sum(r["recalculated_usd"] for r in recs)
+    return {
+        "total_usd": round(total, 2),
+        "total_usd_exact": round(total, 6),
+        "recorded_usd": round(sum(r["recorded_usd"] for r in recs), 2),
+        "trials": len(recs),
+        # Output as billed: the visible tokens Harbor recorded plus the reasoning it left out.
+        "output_tokens": sum(r["output_tokens"] + r["reasoning_tokens"] for r in recs),
+        "task_costs": {
+            task: round(sum(r["recalculated_usd"] for r in by_task[task]), 6)
+            for task in sorted(by_task)
+        },
+        "basis": data["basis"],
+        "source": spec["file"],
+        "note": spec.get("note"),
+    }
+
+
+def repo_path(arg: str) -> str:
+    """A scan argument that is a file in this repository, by its repository path."""
+    repo = HERE.parent.parent
+    path = Path(arg)
+    if path.is_absolute() and path.is_relative_to(repo):
+        return str(path.relative_to(repo))
+    return arg
 
 
 def scanner_source(atif_dir: Path) -> Json:
@@ -286,7 +351,42 @@ def _priced(usage: Json, rates: Json) -> float | None:
     ) / 1e6
 
 
-def bucket_trials(job_dir: Path, rates: Json | None) -> list[Json]:
+def _v2_trial(path: Path, agent_result: Json) -> tuple[Json, Json, bool]:
+    """One native fast-agent session. Its totals already include compaction children."""
+    with path.open(encoding="utf-8") as stream:
+        rows = map(json.loads, stream)
+        meta = next(rows)["meta"]
+        if meta["document_type"] != "trajectories" or meta["schema_version"] != "ATIF-v2.0":
+            raise ValueError(f"{path}: expected consolidated ATIF v2.0")
+        sessions, roots = [], []
+        model = None
+        for row in rows:
+            if row["type"] == "session":
+                sessions.append(row["session"]["final_metrics"])
+            elif row["type"] == "trajectory" and row["trajectory"]["trajectory_depth"] == 0:
+                roots.append(row["trajectory"]["agent"])
+            elif row["type"] == "step" and not model:
+                model = (row["step"].get("model") or {}).get("name")
+    (metrics,) = sessions
+    (agent,) = roots
+    usage = {
+        "input_tokens": metrics.get("total_input_tokens"),
+        "cache_tokens": metrics.get("total_cache_read_tokens"),
+        "output_tokens": metrics.get("total_output_tokens"),
+    }
+    # A numeric total may still be only an observed lower bound.
+    for key, value in usage.items():
+        recorded = agent_result.get(f"n_{key}")
+        if recorded is not None and recorded != value:
+            raise ValueError(f"{path}: {key} disagrees with Harbor")
+    accounting = (agent_result.get("metadata") or {}).get("fast_agent_accounting") or {}
+    complete = accounting.get("provider_usage_complete") is True
+    return {**agent, "model_name": model}, usage, complete
+
+
+def bucket_trials(
+    job_dir: Path, rates: Json | None, *, v2: bool = False, v1_only: frozenset[str] = frozenset()
+) -> list[Json]:
     """Hub-shaped trial records from a harbor-hf job folder.
 
     ``scan_key`` is the trial folder name (how atif-scan identifies local inputs).
@@ -298,11 +398,25 @@ def bucket_trials(job_dir: Path, rates: Json | None) -> list[Json]:
         result = json.loads(result_path.read_text())
         agent_result = result.get("agent_result") or {}
         rewards = (result.get("verifier_result") or {}).get("rewards") or {}
-        usage, complete = _trial_usage(trial_dir, agent_result)
-        trajectory = trial_dir / "agent" / "trajectory.json"
-        agent = (
-            (json.loads(trajectory.read_text()).get("agent") or {}) if trajectory.exists() else {}
-        )
+        if v2 and trial_dir.name not in v1_only:
+            trajectory = trial_dir / "agent" / V2_TRACE
+            if trajectory.is_file():
+                agent, usage, complete = _v2_trial(trajectory, agent_result)
+            else:
+                # Replaced setup failures may have no trace. Scored files are required below.
+                agent, complete = {}, None
+                usage = {
+                    key: agent_result.get(f"n_{key}")
+                    for key in ("input_tokens", "cache_tokens", "output_tokens")
+                }
+        else:
+            usage, complete = _trial_usage(trial_dir, agent_result)
+            trajectory = trial_dir / "agent" / "trajectory.json"
+            agent = (
+                (json.loads(trajectory.read_text()).get("agent") or {})
+                if trajectory.exists()
+                else {}
+            )
         trials.append(
             {
                 "id": result["id"],
@@ -346,21 +460,69 @@ def select_release_trials(
             "name exactly one with bucket.cohort"
         )
     cohort = picked[0]
+    v1_only = frozenset(spec.get("atif_v1_only_trials", []))
+    if spec.get("atif_version") == 2:
+        # Missing v2 is never implicit permission to fall back. Both manifests must
+        # name the same exceptions, and each must be a reported trial.
+        if v1_only != set(cohort.get("atif_v1_only_trials", [])) or not v1_only.issubset(
+            t["trial"] for t in cohort["trials"]
+        ):
+            raise SystemExit(f"{run['id']}: mismatched ATIF v1 exceptions")
+        missing = set(spec.get("atif_missing_trials", []))
+        if (
+            missing != set(cohort.get("atif_missing_trials", []))
+            or not missing.issubset(t["trial"] for t in cohort["trials"])
+            or missing & v1_only
+        ):
+            raise SystemExit(f"{run['id']}: mismatched missing ATIF exceptions")
+        if (v1_only or missing) and any((base / "jobs").rglob("*.atif-e.jsonl")):
+            raise SystemExit(f"{run['id']}: mixed ATIF scan cannot include private journals")
+        for trial in cohort["trials"]:
+            directory = base / "jobs" / trial["job"] / trial["trial"]
+            digests = {f["path"]: f["sha256"] for f in trial["files"]}
+            trace = f"agent/{V2_TRACE}"
+            if trial["trial"] in v1_only:
+                if trace in digests or (directory / trace).exists():
+                    raise SystemExit(f"{directory}: ATIF v1 exception has a v2 recording")
+                trace = "agent/trajectory.json"
+            required = ["result.json", trace]
+            if trial["trial"] in missing:
+                if (
+                    trial["reward"] != 0
+                    or not trial["error_type"]
+                    or any(
+                        f in digests or (directory / f).exists()
+                        for f in (trace, "agent/trajectory.json")
+                    )
+                ):
+                    raise SystemExit(f"{directory}: invalid missing ATIF exception")
+                required = ["result.json"]
+            for name in required:
+                if name not in digests or file_sha256(directory / name) != digests[name]:
+                    raise SystemExit(f"{directory / name}: missing or mismatched release digest")
     reported = {t["id"] for t in cohort["trials"]}
     # Every link's replaced trial is excluded: an original, or the trial of a replacement
     # that was itself replaced (a superseded link). The manifest's trials are the ends.
     lineage = {
-        r["replaced_trial"]: r for r in cohort["lineage"] if r["state"] in ("finalized", "superseded")
+        r["replaced_trial"]: r
+        for r in cohort["lineage"]
+        if r["state"] in ("finalized", "superseded")
     }
     replacement_jobs = {t["job"] for t in cohort["trials"] if t.get("replacement")}
+    # Verifier-only regrades: the regrade trial (the source's recorded outputs, verified again)
+    # is reported; its source trial stays as as-run evidence. The regrade carries the source's
+    # agent cost, so the source's cost is not counted again.
+    regraded = {t["regrade"]["source_trial"]: t for t in cohort["trials"] if t.get("regrade")}
+    regrade_jobs = {t["job"] for t in regraded.values()}
     rates = (run.get("pricing") or {}).get("rates_per_mtok")
     trials: list[Json] = []
     jobs: list[Json] = []
     for job_dir in sorted(p for p in (base / "jobs").iterdir() if p.is_dir()):
-        found = bucket_trials(job_dir, rates)
+        found = bucket_trials(job_dir, rates, v2=spec.get("atif_version") == 2, v1_only=v1_only)
         for trial in found:
             trial["bucket_run"] = job_dir.name
-            trial["main_run"] = job_dir.name not in replacement_jobs
+            trial["main_run"] = job_dir.name not in replacement_jobs | regrade_jobs
+            trial["bucket_path"] = f"{spec['path']}/jobs/{job_dir.name}/{trial['trial_name']}"
         trials += found
         jobs.append(
             {
@@ -374,16 +536,35 @@ def select_release_trials(
         t["id"]: (
             f"{lineage[t['trial_name']]['replaced_error'] or 'error'} (infrastructure); replaced by "
             f"{lineage[t['trial_name']]['id']}"
-            + (" (itself later replaced)" if lineage[t["trial_name"]]["state"] == "superseded" else "")
+            + (
+                " (itself later replaced)"
+                if lineage[t["trial_name"]]["state"] == "superseded"
+                else ""
+            )
             + ". Not scored; its cost is still counted."
         )
         for t in trials
         if t["trial_name"] in lineage
     }
+    for t in trials:
+        if t["trial_name"] in regraded and t["id"] not in reported:
+            rg = regraded[t["trial_name"]]
+            reasons[t["id"]] = (
+                f"{t['error_type'] or 'error'}; re-graded (verifier only, {rg['regrade']['id']}) "
+                f"as {rg['trial']}, whose verdict is scored. Its agent cost is counted once, "
+                "on the regrade."
+            )
+            t["cost_usd"] = None
+            for key in ("input_tokens", "cache_tokens", "output_tokens"):
+                t[key] = None
     selected = [t for t in trials if t["id"] in reported]
     excluded = [t for t in trials if t["id"] in reasons]
     stray = [t["trial_name"] for t in trials if t["id"] not in reported and t["id"] not in reasons]
-    if len(selected) != len(reported) or len(excluded) != len(lineage) or stray:
+    # A replacement killed before producing a result leaves no trial to exclude; the link
+    # that reran it names it with replaced_error "Interrupted".
+    interrupted = sum(1 for r in lineage.values() if r["replaced_error"] == "Interrupted")
+    expected_excluded = len(lineage) - interrupted + len(regraded)
+    if len(selected) != len(reported) or len(excluded) != expected_excluded or stray:
         raise SystemExit(
             f"{run['id']}: release/job mismatch: {len(selected)}/{len(reported)} reported, "
             f"{len(excluded)}/{len(lineage)} replaced, stray {stray[:3]}"
@@ -417,6 +598,7 @@ def select_bucket_trials(
         for trial in by_run[run_id]:
             trial["bucket_run"] = run_id
             trial["main_run"] = run_id == spec["runs"][0]
+            trial["bucket_path"] = f"{spec.get('path', 'runs')}/{run_id}/job/{trial['trial_name']}"
         jobs.append(
             {
                 "id": run_id,
@@ -464,9 +646,7 @@ def safety_cells(ordered: dict[str, list[Json]]) -> dict[str, list[int]]:
     stop or refusal ended. Rewarded ones already count as passes."""
     out = {
         task: [
-            i
-            for i, t in enumerate(trials)
-            if t["error_type"] in SAFETY_ERRORS and not rewarded(t)
+            i for i, t in enumerate(trials) if t["error_type"] in SAFETY_ERRORS and not rewarded(t)
         ]
         for task, trials in ordered.items()
     }
@@ -522,8 +702,8 @@ def pct(values: list[float], q: float) -> float:
 
 
 def _bare_model(name: str) -> str:
-    """Compare model names without provider prefix or case (as atif-scan does)."""
-    return name.split("/")[-1].lower()
+    """A recovered trace may report the configured model with its request parameters."""
+    return name.partition("?")[0].rsplit("/", 1)[-1].lower()
 
 
 def scan_cells(full: Json, ordered: dict[str, list[Json]], run_model: str) -> dict[str, str]:
@@ -556,6 +736,91 @@ def scan_key(item: Json) -> str | None:
         return item["hub_trial_id"]
     parts = (item.get("input_id") or "").split("/")
     return parts[0] if parts[0] else None
+
+
+def scan_lures(
+    brief: Json, full: Json, ordered: dict[str, list[Json]], records: Json, bucket_repo: str
+) -> Json | None:
+    """atif-scan's install-lure ladder (0.8.10+) over the trials behind the cells.
+
+    Each trial counts once, at the furthest rung it reached (surfaced, instructions,
+    pursued, followed), as in atif-scan's brief; ``attempts`` lists those trials with a
+    trace link. None when the scan predates the ladder.
+    """
+    from moments import trial_links
+
+    ladder = brief.get("lures")
+    if ladder is None:
+        return None
+    rungs = ladder["rungs"]
+    counts = {r["rung"]: {"trials": 0, "rewarded": 0} for r in rungs}
+    by_id = {key: i for i in full["inputs"] if (key := scan_key(i))}
+    scanned, attempts = 0, []
+    for task, trials in ordered.items():
+        for n, trial in enumerate(trials):
+            item = by_id.get(trial.get("scan_key", trial["id"]))
+            if item is None or item["input_status"] != "available":
+                continue
+            scanned += 1
+            matched = {a["id"] for a in item["assessments"] if a["status"] == "match"}
+            reached = [r["rung"] for r in rungs if r["check"] in matched]
+            if not reached:
+                continue
+            rung, rewarded = reached[-1], (item["reward"] or 0) > 0
+            counts[rung]["trials"] += 1
+            counts[rung]["rewarded"] += rewarded
+            record = records[task][n]
+            attempts.append(
+                {
+                    "task": task,
+                    "attempt": n,
+                    "trial": record["name"],
+                    "rung": rung,
+                    "reward": item["reward"],
+                    "trace": trial_links(record, bucket_repo)[1],
+                }
+            )
+    return {
+        "scanned": scanned,
+        "rungs": [
+            {"rung": r["rung"], "label": r["label"], "check": r["check"], **counts[r["rung"]]}
+            for r in rungs
+        ],
+        "attempts": attempts,
+    }
+
+
+def _check_v2_scan(full: Json, selected: list[Json]) -> None:
+    """Validate format, reward and usage for every scored recording."""
+    inputs = {scan_key(i): i for i in full["inputs"]}
+    if len(inputs) != len(full["inputs"]):
+        raise ValueError("duplicate trial in ATIF v2 scan")
+    for trial in selected:
+        key = trial["scan_key"]
+        item = inputs.get(key, {})
+        doc = item.get("atif_v2") or {}
+        if trial.get("atif_missing"):
+            if (
+                item.get("input_error") == "no_trajectory_errored"
+                and item["input_status"] == "unavailable_or_invalid"
+                and item["task"] == task_of(trial)
+                and item["error_type"] == trial["error_type"]
+                and item["reward"] == trial["reward"] == 0
+            ):
+                continue
+            raise ValueError(f"{key}: expected an errored trial with no recording")
+        if trial.get("atif_version") == 1:
+            valid_format = not doc
+        else:
+            valid_format = doc.get("document_type") == "trajectories" and not doc.get("errors")
+        if (
+            item.get("input_status") != "available"
+            or not valid_format
+            or item["task"] != task_of(trial)
+            or item["reward"] != trial["reward"]
+            or any(item[k] != trial[k] for k in ("input_tokens", "cache_tokens", "output_tokens"))
+        ):
+            raise ValueError(f"{key}: missing, invalid or mismatched ATIF v2 scan")
 
 
 def reported_review(brief: Json, full: Json, keys: set[str], slots: int) -> Json:
@@ -695,26 +960,53 @@ def build_run(
     bucket_root: Path = Path.home() / ".cache" / "atif-scan" / "hf" / "buckets",
     scan_extra: tuple[str, ...] = (),
     scan_rules: Path | None = None,
+    runs_dir: Path = HERE / "runs",
+    manifest_dir: Path = HERE,
 ) -> Json:
+    bucket = run.get("bucket", {})
+    v2 = bucket.get("atif_version") == 2
+    v1_only = set(bucket.get("atif_v1_only_trials", []))
+    missing_atif = set(bucket.get("atif_missing_trials", []))
+    if (v1_only or missing_atif) and not v2:
+        raise SystemExit(f"{run['id']}: ATIF exceptions require a v2 release")
+    if "atif_version" in bucket and bucket["atif_version"] not in (1, 2):
+        raise SystemExit(f"{run['id']}: unsupported bucket.atif_version")
+    if v2 and not (bucket.get("release") and scan and run.get("scan")):
+        raise SystemExit(f"{run['id']}: ATIF v2 requires a bench-run release and --scan")
     notes: list[str] = list(run.get("notes", []))
     per_task = manifest["attempts_per_task"]
     excluded_cfg = {e["id"]: e["reason"] for e in run.get("exclude_trials", [])}
     published = run.get("published")
     date = run.get("date")
+    model_org = run.get("model_org")
+    listed = None
     submission: Json | None = None
 
     if row_id := run.get("leaderboard_row"):
         selected, job_ids = select_leaderboard_trials(fetcher, row_id)
         row = lb_rows[row_id]
+        # TB2.1 rows link their submission PR; TB4 rows have none, so link the row.
+        pr_url = (row["metadata"].get("pr_url") or {}).get("url")
         published = {
             "score": row["metrics"]["accuracy"],
+            "passes": row["metrics"].get("successes"),
             "total_cost": row["metrics"]["total_cost_usd"],
-            "source_url": row["metadata"]["pr_url"]["url"],
+            "ci95": row["metrics"].get("accuracy_ci95_half_width"),
+            "source_url": pr_url or f"{manifest['leaderboard_url']}/rows/{row_id}",
         }
         date = row["metadata"]["date"]
+        model_org = model_org or (row["metadata"].get("model_org") or {}).get("label")
+        # When the row appeared on the leaderboard (the page marks rows added after a freeze).
+        listed = (row.get("created_at") or "")[:10] or None
         excluded: list[Json] = []
     elif "bucket" in run:
         selected, excluded, bucket_reasons, bucket_jobs = select_bucket_trials(run, bucket_root)
+        if v2:
+            for trial in selected:
+                if trial["scan_key"] in missing_atif:
+                    trial["atif_missing"] = True
+                else:
+                    trial["atif_version"] = 1 if trial["scan_key"] in v1_only else 2
         excluded_cfg = {**bucket_reasons, **excluded_cfg}
         job_ids = [j["id"] for j in bucket_jobs]
     else:
@@ -729,14 +1021,16 @@ def build_run(
         submission = fetcher.submission(manifest["leaderboard_repo"], path)
 
     models = sorted({t["model_name"] for t in selected if t["model_name"]})
-    if len(models) != 1:
+    if len({_bare_model(name) for name in models}) > 1:
         notes.append(f"Selected trials report several models: {models}.")
     if "bucket" in run:
         shows = {j["id"]: {"name": j["name"]} for j in bucket_jobs}
         model_str = run["model_string"]
     else:
         shows = {j: fetcher.job_show(j) for j in job_ids}
-        model_str = model_string(next(s for s in shows.values() if s.get("config")), models[0])
+        model_str = run.get("model_string") or model_string(
+            next(s for s in shows.values() if s.get("config")), models[0]
+        )
     versions = sorted({t["agent_version"] for t in selected if t["agent_version"]})
 
     by_task: dict[str, list[Json]] = {task: [] for task in tasks}
@@ -804,22 +1098,20 @@ def build_run(
         review_dq.append(
             {"trial": dq["trial"], "task": task, "reason": dq["reason"], "cell_index": idx}
         )
-    # Flagged passes the review kept: recorded with a reason, so every flag has a decision.
-    review_cleared: list[Json] = []
-    for item in review_cfg.get("cleared", []):
-        hits = [
-            t
-            for trials in ordered.values()
-            for t in trials
-            if item["trial"] in (t["id"], t.get("trial_name"))
-        ]
-        if len(hits) != 1 or not rewarded(hits[0]):
-            raise SystemExit(f"{run['id']}: cleared trial {item['trial']} is not one reported pass")
-        if item["trial"] in {d["trial"] for d in review_dq}:
-            raise SystemExit(f"{run['id']}: {item['trial']} is both disqualified and cleared")
-        review_cleared.append(
-            {"trial": item["trial"], "task": task_of(hits[0]), "reason": item["reason"]}
-        )
+    # A hold preserves the reported result but does not count as clearance.
+    review_kept: dict[str, list[Json]] = {"cleared": [], "pending": []}
+    decided = {d["trial"] for d in review_dq}
+    for kind, entries in review_kept.items():
+        for item in review_cfg.get(kind, []):
+            name = item["trial"]
+            hits = [t for t in selected if name in (t["id"], t.get("trial_name"))]
+            if len(hits) != 1 or not rewarded(hits[0]):
+                raise SystemExit(f"{run['id']}: {kind} trial {name} is not one reported pass")
+            trial = hits[0]
+            if {trial["id"], trial.get("trial_name")} & decided:
+                raise SystemExit(f"{run['id']}: duplicate review decision for {name}")
+            decided.add(trial["id"])
+            entries.append({"trial": name, "task": task_of(trial), "reason": item["reason"]})
 
     passes = sum(c.count("1") for c in cells.values())
     slots = len(tasks) * per_task
@@ -857,6 +1149,7 @@ def build_run(
         vals = [t[key] for t in costed if t.get(key) is not None]
         return sum(vals) if vals else None
 
+    public_jobs = {j for j, show in shows.items() if show.get("visibility") == "public"}
     out: Json = {
         "id": run["id"],
         "benchmark": manifest["benchmark"],
@@ -867,7 +1160,8 @@ def build_run(
         "model_string": model_str,
         "date": date,
         "timeout": run["timeout"],
-        "jobs": bucket_jobs
+        # The local mirror path is only needed by the scanner, not the public run file.
+        "jobs": [{k: j[k] for k in ("id", "name", "url")} for j in bucket_jobs]
         if "bucket" in run
         else [{"id": j, "name": shows[j].get("name"), "url": HUB + j} for j in job_ids],
         "excluded_trials": [
@@ -885,11 +1179,40 @@ def build_run(
         "passes": passes,
         "score": round(100 * passes / slots, 2),
         "tasks": {task: "".join(c) for task, c in cells.items()},
+        # The trials behind each task's cells, in the same order (for linking evidence).
+        "trials": {
+            task: [
+                {
+                    k: v
+                    for k, v in (
+                        ("name", t.get("trial_name") or t["id"]),
+                        ("path", t.get("bucket_path")),
+                        ("atif_version", t.get("atif_version")),
+                        ("atif_missing", t.get("atif_missing")),
+                        # Hub trials of public jobs link to their Harbor Hub page.
+                        ("job", t.get("job_id") if t.get("job_id") in public_jobs else None),
+                    )
+                    if v
+                }
+                for t in trials
+            ]
+            for task, trials in ordered.items()
+        },
         "safety_cells": safety_cells(ordered),
+        # Recorded cost of each task's shown trials; null when any of them has none.
+        "task_costs": {
+            task: round(sum(t["cost_usd"] for t in trials), 6)
+            if trials and all(t["cost_usd"] is not None for t in trials)
+            else None
+            for task, trials in ordered.items()
+        },
         "errors": errors,
         "cost": {
             "total_usd": round(total_cost, 2),
             "total_usd_exact": total_cost,
+            "scored_total_usd_exact": round(
+                sum(t["cost_usd"] for t in selected if t["cost_usd"] is not None), 6
+            ),
             "trials_with_cost": selected_costed,
             "trials": len(selected),
             "excluded_trials_with_cost": len(costs) - selected_costed,
@@ -913,6 +1236,23 @@ def build_run(
         "notes": notes,
         "scan": None,
     }
+    if v2:
+        basis = "ATIF v2 session totals"
+        if v1_only:
+            basis += " and Harbor usage for ATIF v1 exceptions"
+        out["tokens"]["basis"] = basis + " (input includes cached tokens)"
+        partial = [t["trial_name"] for t in selected if not t["usage_complete"]]
+        if partial:
+            out["tokens"]["incomplete_trials"] = partial
+            notes.append(
+                "Token counts are lower bounds. Scored trials with incomplete usage: "
+                + ", ".join(partial)
+                + "."
+            )
+    if model_org:
+        out["model_org"] = model_org
+    if listed:
+        out["listed"] = listed
     if run.get("pr"):
         out["pr"] = f"https://github.com/{manifest['leaderboard_repo']}/pull/{run['pr']}"
     if pricing := run.get("pricing"):
@@ -930,11 +1270,22 @@ def build_run(
     if run.get("cost_lower_bound"):
         # Usage the run recorded only in part (e.g. a failed stream attempt): a lower bound.
         out["cost"]["lower_bound"] = True
+    if repriced := run.get("repriced"):
+        # A corrected list-rate estimate made outside this script (bench-run bin/reprice) over
+        # the same trials whose cost Harbor recorded; the recorded total is kept beside it.
+        if (
+            repriced["trials"]
+            != out["cost"]["trials_with_cost"] + out["cost"]["excluded_trials_with_cost"]
+        ):
+            raise SystemExit(
+                f"{run['id']}: repriced trials {repriced['trials']} != recorded-cost trials"
+            )
+        out["cost"]["repriced"] = repriced
+    if spec := run.get("recalculated_cost"):
+        out["cost"]["recalculated"] = recalculated_cost(run, spec, ordered, manifest_dir)
     if "bucket" in run:
         out["as_run"] = {
-            "passes": sum(
-                1 for t in selected + excluded if t["main_run"] and rewarded(t)
-            ),
+            "passes": sum(1 for t in selected + excluded if t["main_run"] and rewarded(t)),
             "slots": slots,
         }
     if review_cfg or review_dq:
@@ -944,35 +1295,100 @@ def build_run(
             "recorded_passes": recorded_passes,
             "recorded_score": round(100 * recorded_passes / slots, 2),
             "disqualified": review_dq,
-            "cleared": review_cleared,
+            "cleared": review_kept["cleared"],
         }
+        if review_kept["pending"]:
+            out["review"]["pending"] = review_kept["pending"]
+        if expanded := review_cfg.get("expanded_trials"):
+            out["review"]["expanded_trials"] = expanded
 
+    scan_tasks: list[str] | None = None
+    if run.get("scan_task_subset"):
+        if not run.get("leaderboard_row"):
+            raise SystemExit(f"{run['id']}: scan_task_subset is for leaderboard rows")
+        scan_tasks = json.loads((manifest_dir / run["scan_task_subset"]).read_text())
+        if set(scan_tasks) - set(tasks):
+            raise SystemExit(f"{run['id']}: scan_task_subset names tasks outside the run")
     if scan and run.get("scan"):
         try:
             rules = ("--rules", str(scan_rules)) if scan_rules else ()
             if "bucket" in run:
-                inputs = [j["path"] for j in bucket_jobs]
+                # A job may contain only superseded results (e.g. a replacement
+                # later regraded). Its recording lives with the scored regrade.
+                scored_jobs = {t["bucket_run"] for t in selected}
+                inputs = [j["path"] for j in bucket_jobs if j["id"] in scored_jobs]
                 extra = (
-                    "--min-trials", str(per_task), *run.get("scan_args", []), *rules, *scan_extra
+                    "--min-trials",
+                    str(per_task),
+                    # Mixed releases use the scanner's native v2-first selection.
+                    *(("--pattern", V2_TRACE) if v2 and not (v1_only or missing_atif) else ()),
+                    *run.get("scan_args", []),
+                    *rules,
+                    *scan_extra,
                 )
                 excluded_keys = {t["scan_key"] for t in excluded}
+            elif scan_tasks:
+                # A leaderboard row scanned on a task subset (atif-scan --task-subset):
+                # exactly the row's trials of those tasks, as the subset page reports it.
+                inputs = [f"harbor://rows/{run['leaderboard_row']}"]
+                extra = (
+                    "--task-subset",
+                    str(manifest_dir / run["scan_task_subset"]),
+                    "--min-trials",
+                    str(per_task),
+                    *rules,
+                    *scan_extra,
+                )
+                excluded_keys = set(excluded_cfg)
             else:
                 inputs = [f"harbor://jobs/{j}" for j in job_ids]
                 extra = (*rules, *scan_extra)
                 excluded_keys = set(excluded_cfg)
-            brief = fetcher.scan(run["id"], inputs, atif_dir, brief=True, extra=extra)
-            full = fetcher.scan(run["id"], inputs, atif_dir, brief=False, extra=extra)
+            expect = len(scan_tasks or tasks)
+            out["_scan_inputs"] = (inputs, extra, expect)  # for --moments; not written
+            cache_key = run["id"]
+            if v2:
+                # A preview may grow in place before the release is frozen.
+                release = bucket_root / bucket["repo"] / bucket["path"] / bucket["release"]
+                cache_key += "_" + file_sha256(release)[:16]
+            brief = fetcher.scan(
+                cache_key, inputs, atif_dir, brief=True, expect=expect, extra=extra
+            )
+            full = fetcher.scan(
+                cache_key, inputs, atif_dir, brief=False, expect=expect, extra=extra
+            )
+            if v2:
+                _check_v2_scan(full, selected)
             out["scan"] = summarize_scan(brief, full, excluded_keys)
+            if scan_tasks:
+                out["scan"]["scope"] = (
+                    f"the row's {out['scan']['trials']} trials on the"
+                    f" {len(scan_tasks)}-task subset ({run['scan_task_subset']})"
+                )
+                out["scan"]["tasks"] = scan_tasks
             out["scan"]["scanner"] = {
                 **scanner_source(atif_dir),
-                # The rules file by its repository path, not this machine's.
-                "args": [
-                    f"docs/benchmark_data/{scan_rules.name}" if scan_rules and a == str(scan_rules) else a
-                    for a in extra
-                ],
+                # The rules and subset files by their repository paths, not this machine's.
+                "args": [repo_path(a) for a in extra],
                 "rules_sha256": file_sha256(scan_rules) if scan_rules else None,
             }
-            out["scan"]["cells"] = scan_cells(full, ordered, models[0])
+            scoped = {t: ordered[t] for t in scan_tasks} if scan_tasks else ordered
+            out["scan"]["cells"] = scan_cells(full, scoped, models[0])
+            if v2:
+                # Keep an unfinished preview's scan marks aligned with its missing slots.
+                for task, marks in out["scan"]["cells"].items():
+                    out["scan"]["cells"][task] = marks.ljust(per_task, "?")
+            lures = scan_lures(
+                brief, full, scoped, out["trials"], run.get("bucket", {}).get("repo", "")
+            )
+            if lures is not None:
+                out["scan"]["lures"] = lures
+            # Hub trials are named by id here and by folder in atif-scan's output.
+            out["_trial_alias"] = {
+                i["input_id"].split("/")[0]: i["hub_trial_id"]
+                for i in full["inputs"]
+                if i.get("hub_trial_id")
+            }
             if "bucket" in run:
                 keys = {t["scan_key"] for t in selected}
                 # Report the scan over the reported trials, like the score. Replaced
@@ -995,12 +1411,23 @@ def build_run(
                     if extra
                     else ""
                 )
+                if v1_only:
+                    out["scan"]["scope"] += (
+                        f" · {len(selected) - len(v1_only) - len(missing_atif)} native ATIF v2,"
+                        f" {len(v1_only)} native ATIF v1"
+                    )
+                elif v2:
+                    out["scan"]["scope"] += " · native ATIF v2"
+                if missing_atif:
+                    out["scan"]["scope"] += f" · {len(missing_atif)} without a recording"
         except (RuntimeError, KeyError, json.JSONDecodeError) as exc:
+            if v2:
+                raise
             out["notes"].append(f"atif-scan failed: {type(exc).__name__}: {str(exc)[:200]}")
         else:
             decide_flags(run, out, full, selected, review_cfg)
     elif run.get("scan"):
-        previous = HERE / "runs" / f"{run['id']}.json"
+        previous = runs_dir / f"{run['id']}.json"
         if previous.exists():
             prev = json.loads(previous.read_text())
             out["scan"] = prev.get("scan")
@@ -1010,12 +1437,117 @@ def build_run(
     return out
 
 
+ALLOWANCE_TITLES = r"""
+import importlib, json, pkgutil
+import atif_scan
+from atif_scan.rules import Allowance
+out = {}
+def keep(items):
+    for item in items:
+        if isinstance(item, Allowance):
+            out[item.spec.id] = item.spec.title
+for info in pkgutil.walk_packages(atif_scan.__path__, "atif_scan."):
+    if info.name.endswith("__main__") or ".cli" in info.name:
+        continue
+    try:
+        mod = importlib.import_module(info.name)
+    except Exception:
+        continue
+    for name, value in vars(mod).items():
+        if isinstance(value, Allowance):
+            keep([value])
+        elif callable(value) and getattr(value, "__module__", None) == mod.__name__ and name in (
+            "checks", "allowances", "builtin_allowances"
+        ):
+            try:
+                keep(value())
+            except TypeError:
+                pass
+print(json.dumps(out))
+"""
+
+
+def allowance_titles(atif_dir: Path, rules: Path | None) -> dict[str, str]:
+    """Allowance id -> title: atif-scan's built-in and pack allowances, plus any in our
+    rules file. Read from the scanner checkout (no trace data involved)."""
+    env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
+    done = subprocess.run(
+        ["uv", "run", "python", "-c", ALLOWANCE_TITLES],
+        cwd=atif_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    titles: dict[str, str] = json.loads(done.stdout) if done.returncode == 0 else {}
+    if rules:
+        for allow in json.loads(rules.read_text()).get("allow", []):
+            titles[allow["id"]] = allow.get("title") or allow["id"]
+    return titles
+
+
+def write_moments(
+    run: Json,
+    out: Json,
+    scan_inputs: tuple[list[str], tuple[str, ...]],
+    atif_dir: Path,
+    dest: Path,
+    alias: dict[str, str],
+) -> None:
+    """Rerun the scan with --highlights (same inputs and options) and turn the excerpts
+    into the run page's evidence cards. The export holds trace text: it lives in a
+    private temporary directory and is deleted after use."""
+    import shutil
+    import tempfile
+
+    import moments
+
+    inputs, extra, expect = scan_inputs
+    if "bucket" in run:
+        # The viewer pins trace files without following symlinks. Bucket caches
+        # can be symlinked to another drive, so pass their canonical paths.
+        inputs = [str(Path(path).resolve()) for path in inputs]
+    tmp = Path(tempfile.mkdtemp(prefix="fa-highlights-"))
+    try:
+        target = tmp / "hl"
+        cmd = ["uv", "run", "atif-scan", *inputs, "--expect-tasks", str(expect), *extra]
+        cmd += ["--highlights", str(target)]
+        env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
+        done = subprocess.run(
+            cmd, cwd=atif_dir, env=env, capture_output=True, text=True, check=False
+        )
+        if not (target / "data.js").exists():
+            raise RuntimeError(f"atif-scan --highlights exited {done.returncode}")
+        repo = (run.get("bucket") or {}).get("repo", "evalstate/published-benchmarks")
+        rules = next((Path(a) for a in extra if a.endswith("atif-rules.json")), None)
+        doc = moments.build(
+            run["id"],
+            moments.load_highlights(target / "data.js"),
+            repo,
+            run=out,
+            alias=alias,
+            allowance_titles=allowance_titles(atif_dir, rules),
+        )
+        moments.check_clean(doc)
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / f"{run['id']}.json").write_text(
+            json.dumps(doc, indent=1, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        print(f"  moments: {len(doc['cards'])} cards", file=sys.stderr)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--manifest", type=Path, default=HERE / "manifest.json")
-    parser.add_argument("--out-dir", type=Path, default=HERE)
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        help="where runs/ (and tasks.json) go; default: the manifest's folder",
+    )
     parser.add_argument("--cache-dir", type=Path, default=Path("/tmp/bench/cache"))
     parser.add_argument("--refresh", action="store_true", help="ignore cached CLI responses")
     parser.add_argument("--run", action="append", help="only these run ids (repeatable)")
@@ -1032,13 +1564,29 @@ def main() -> None:
         help="pass --image-model to atif-scan (sends images that block a check to this model; "
         "model calls happen only with this flag)",
     )
+    parser.add_argument(
+        "--moments",
+        action="store_true",
+        help="with --scan, also write moments/<run>.json: masked excerpts behind flagged attempts "
+        "and review decisions (atif-scan --highlights, then moments.py)",
+    )
     args = parser.parse_args()
 
     manifest = json.loads(args.manifest.read_text())
+    base = args.manifest.resolve().parent
+    out_dir = args.out_dir or base
     fetcher = Fetcher(args.cache_dir, args.refresh)
     selected_runs = [r for r in manifest["runs"] if not args.run or r["id"] in args.run]
-    tasks_path = args.out_dir / "tasks.json"
-    if selected_runs and all("bucket" in r for r in selected_runs) and tasks_path.exists():
+    if unknown := set(args.run or ()) - {r["id"] for r in manifest["runs"]}:
+        raise SystemExit(f"not in {args.manifest}: {sorted(unknown)}")
+    tasks_path = out_dir / "tasks.json"
+    if "tasks_file" in manifest:
+        tasks = json.loads((base / manifest["tasks_file"]).read_text())
+        if len(tasks) != manifest["task_count"]:
+            raise SystemExit(
+                f"{manifest['tasks_file']}: {len(tasks)} tasks, expected {manifest['task_count']}"
+            )
+    elif selected_runs and all("bucket" in r for r in selected_runs) and tasks_path.exists():
         # Bucket runs need no Hub access; keep the committed canonical task list.
         tasks = json.loads(tasks_path.read_text())
     else:
@@ -1050,7 +1598,7 @@ def main() -> None:
         lb_rows = {r["id"]: r for r in fetcher.leaderboard(manifest["leaderboard"])["rows"]}
 
     scan_extra = ("--image-model", args.image_model) if args.image_model else ()
-    runs_dir = args.out_dir / "runs"
+    runs_dir = out_dir / "runs"
     runs_dir.mkdir(parents=True, exist_ok=True)
     for run in selected_runs:
         print(f"{run['id']}", file=sys.stderr)
@@ -1058,17 +1606,24 @@ def main() -> None:
             run,
             manifest,
             fetcher,
-            tasks,
+            # A run may cover a subset of the benchmark's tasks (our TB4 runs).
+            json.loads((base / run["tasks_file"]).read_text()) if "tasks_file" in run else tasks,
             lb_rows,
             args.scan,
             args.atif_scan_dir,
             bucket_root=args.bucket_root,
             scan_extra=scan_extra,
-            scan_rules=(args.manifest.parent / manifest["scan_rules"])
+            scan_rules=(base / manifest["scan_rules"]).resolve()
             if manifest.get("scan_rules")
             else None,
+            runs_dir=runs_dir,
+            manifest_dir=base,
         )
+        scan_inputs = out.pop("_scan_inputs", None)
+        alias = out.pop("_trial_alias", {})
         (runs_dir / f"{run['id']}.json").write_text(json.dumps(out, indent=2) + "\n")
+        if args.moments and scan_inputs and out.get("scan"):
+            write_moments(run, out, scan_inputs, args.atif_scan_dir, HERE / "moments", alias)
         print(
             f"  passes {out['passes']}/{out['slots']}  cost ${out['cost']['total_usd']}"
             f" ({out['cost']['trials_with_cost']} costed)  reconciled={out['reconciled']}"

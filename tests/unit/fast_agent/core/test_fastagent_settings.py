@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import pytest
+
 from fast_agent.config import get_settings, update_global_settings
 from fast_agent.core.fastagent import FastAgent
 from fast_agent.paths import resolve_home_paths
@@ -10,6 +12,23 @@ from fast_agent.tools.local_shell_executor import LocalShellExecutor
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+@pytest.mark.parametrize("flag", ["--tui", "--quiet"])
+def test_constructor_flag_selects_legacy_prompt(tmp_path: Path, monkeypatch, flag: str) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FAST_AGENT_HOME", str(tmp_path))
+    monkeypatch.setattr("sys.argv", ["agent.py", flag])
+    config_path = tmp_path / "fast-agent.yaml"
+    config_path.write_text("tui:\n  live: true\n  detail: calm\n", encoding="utf-8")
+    old_settings = get_settings()
+    try:
+        fast = FastAgent("test", config_path=str(config_path))
+
+        assert fast.config["tui"]["live"] is False
+        assert fast.config["tui"]["detail"] == "calm"
+    finally:
+        update_global_settings(old_settings)
 
 
 def _write_plugin(plugins_root: Path, name: str) -> None:
@@ -37,10 +56,10 @@ def test_fastagent_startup_preserves_global_plugin_home(
 ) -> None:
     global_home = tmp_path / "global-home"
     home_root = tmp_path / "project-env"
-    _write_plugin(global_home / "plugins", "discover")
+    _write_plugin(global_home / "plugins", "gallery")
     _write_plugin(home_root / "plugins", "images")
     (global_home / "fast-agent.yaml").write_text(
-        "plugins:\n  enabled: ['discover']\n",
+        "plugins:\n  enabled: ['gallery']\n",
         encoding="utf-8",
     )
     config_path = tmp_path / "fast-agent.yaml"
@@ -62,7 +81,7 @@ def test_fastagent_startup_preserves_global_plugin_home(
         assert fast.app._config_or_path is settings
         assert settings._fast_agent_global_plugin_home == global_home.as_posix()
         assert [scope for scope, _root in roots] == ["project", "global"]
-        assert sorted((settings.commands or {}).keys()) == ["discover", "images"]
+        assert sorted((settings.commands or {}).keys()) == ["gallery", "images"]
     finally:
         update_global_settings(old_settings)
 

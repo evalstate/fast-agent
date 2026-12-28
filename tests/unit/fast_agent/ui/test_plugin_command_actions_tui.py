@@ -158,6 +158,45 @@ def test_plugin_argument_completion_resolves_agent_relative_completer(tmp_path) 
     assert [completion.text for completion in completions] == ["alpha"]
 
 
+def test_plugin_argument_completion_caches_loaded_module_across_keystrokes(tmp_path) -> None:
+    counter_file = tmp_path / "loads.txt"
+    command_file = tmp_path / "commands.py"
+    command_file.write_text(
+        f"from pathlib import Path\n"
+        f"with Path({str(counter_file)!r}).open('a', encoding='utf-8') as fh:\n"
+        f"    fh.write('1\\n')\n"
+        f"async def complete(ctx):\n"
+        f"    return ['alpha', 'beta']\n",
+        encoding="utf-8",
+    )
+    completer = AgentCompleter(
+        agents=["dev"],
+        current_agent="dev",
+        agent_provider=cast(
+            "AgentApp",
+            _Provider(
+                AgentConfig(name="dev"),
+                plugin_commands={
+                    "review": PluginCommandActionSpec(
+                        name="review",
+                        description="Review",
+                        handler="./commands.py:review",
+                        completer="./commands.py:complete",
+                    )
+                },
+                plugin_command_base_path=tmp_path,
+            ),
+        ),
+    )
+
+    first = list(completer.get_completions(Document("/review ", 8), None))
+    second = list(completer.get_completions(Document("/review al", 10), None))
+
+    assert [c.text for c in first] == ["alpha", "beta"]
+    assert [c.text for c in second] == ["alpha"]
+    assert len(counter_file.read_text(encoding="utf-8").splitlines()) == 1
+
+
 @pytest.mark.asyncio
 async def test_plugin_argument_completion_runs_with_active_loop(tmp_path) -> None:
     command_file = tmp_path / "commands.py"
@@ -234,3 +273,98 @@ class _Provider:
 
     def get_agent(self, name: str) -> Any:
         return self.agent
+
+
+@pytest.mark.parametrize("source", ["native", "global", "agent"])
+def test_session_completion_displays_active_browser_metadata(source: str) -> None:
+    global_spec = PluginCommandActionSpec(
+        "session",
+        "Search archived sessions",
+        "./browser.py:run",
+        input_hint="[query]",
+        key="c-x s",
+    )
+    agent_spec = PluginCommandActionSpec(
+        "session",
+        "Find project sessions",
+        "./project.py:run",
+        input_hint="[project]",
+        key="c-x p",
+    )
+    provider = _Provider(
+        AgentConfig(name="dev", commands={"session": agent_spec} if source == "agent" else None),
+        {"session": global_spec} if source != "native" else None,
+    )
+    completer = AgentCompleter(
+        agents=["dev"], current_agent="dev", agent_provider=cast("AgentApp", provider)
+    )
+
+    [completion] = completer.get_completions(Document("/sess"), None)
+    assert completion.text == "session"
+    meta = completion.display_meta_text
+    if source == "native":
+        assert "resume" in meta and "export" in meta
+        return
+
+    active = agent_spec if source == "agent" else global_spec
+    assert active.description in meta
+    assert active.input_hint and active.input_hint in meta
+    assert active.key and active.key in meta
+    assert "/session list" in meta
+    if source == "agent":
+        assert global_spec.description not in meta
+
+
+def test_session_browser_extends_completion_without_replacing_native_actions(tmp_path) -> None:
+    (tmp_path / "browser.py").write_text(
+        "async def complete(ctx):\n"
+        "    return ['--browse'] if ctx.completed_tokens else ['dirs', 'here', 'list']\n"
+    )
+    spec = PluginCommandActionSpec(
+        "session", "Browse", "./browser.py:run", completer="./browser.py:complete"
+    )
+    provider = _Provider(AgentConfig(name="dev"), {"session": spec}, tmp_path)
+    completer = AgentCompleter(
+        agents=["dev"], current_agent="dev", agent_provider=cast("AgentApp", provider)
+    )
+
+    def names(text: str) -> list[str]:
+        return [item.text for item in completer.get_completions(Document(text), None)]
+
+    assert names("/sess") == ["session"]
+    assert names("/session ").count("list") == 1
+    assert set(names("/session d")) == {"delete", "dirs"}
+    assert names("/session dirs ") == ["--browse"]
+    assert "latest" in names("/session export ")
+    assert names("/session title ") == []
+
+
+def test_session_browser_only_receives_search_and_browse_requests() -> None:
+    from fast_agent.ui.interactive.command_dispatch import _plugin_command_request
+    from fast_agent.ui.prompt.parser import parse_special_input
+
+    spec = PluginCommandActionSpec("session", "Browse", "./browser.py:run")
+    provider = _Provider(AgentConfig(name="dev"), {"session": spec})
+
+    def request(text: str):
+        payload = parse_special_input(text)
+        assert not isinstance(payload, str)
+        return _plugin_command_request(
+            payload, prompt_provider=cast("AgentApp", provider), agent="dev"
+        )
+
+    for arguments in ("", 'here "hello world"', "help", "-- delete all"):
+        result = request(f"/session {arguments}")
+        assert result and result.arguments == arguments
+    for text in (
+        "/sessions",
+        "/session list",
+        '/session "resume" 3',
+        "/session clear all",
+        "/session export --help",
+        '/session title "unterminated',
+    ):
+        assert request(text) is None
+
+    provider.plugin_commands = None
+    assert request("/session") is None

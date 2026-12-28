@@ -88,6 +88,43 @@ def test_tool_result_images_render_without_console_display_state() -> None:
     assert render_tool_result_images(config, [_image_content()]) is not None
 
 
+def test_local_image_sources_respect_base_directory_and_link_captions(tmp_path) -> None:
+    image = tmp_path / "wide #1.png"
+    image.write_bytes(_PNG_BYTES)
+    artifact = terminal_image_renderer.read_markdown_image_source(
+        "wide%20%231.png", base_dir=tmp_path
+    )
+    assert artifact is not None and artifact.uri == image.as_uri()
+
+    rendered = render_plugin_command_images_for_settings(
+        TerminalImageSettings(enabled=True, backend="unicode"),
+        [PluginCommandActionImage(source=image.name, label="Chart")],
+        base_dir=tmp_path,
+    )
+    assert isinstance(rendered, Group)
+    console = Console(force_terminal=True, width=160)
+    with console.capture() as output:
+        console.print(rendered.renderables[0])
+    assert f";{image.as_uri()}\x1b\\" in output.get()
+    assert "Chart" in output.get()
+
+
+@pytest.mark.parametrize("source", [None, "file://remote.invalid/share", "javascript:alert(1)"])
+def test_image_captions_without_safe_sources_are_not_links(source) -> None:
+    block = _image_content()
+    if source:
+        block.meta = {"fast_agent_source_uri": source}
+    rendered = terminal_image_renderer.render_image_items(
+        TerminalImageSettings(enabled=True, backend="unicode"), extract_image_render_items([block])
+    )
+    assert rendered is not None
+    console = Console(force_terminal=True)
+    with console.capture() as output:
+        console.print(rendered.renderables[0])
+    assert "IMAGE 1" in output.get()
+    assert "\x1b]8;" not in output.get()
+
+
 def test_tool_result_media_preview_is_display_only() -> None:
     from mcp_types import CallToolResult
 
@@ -312,3 +349,134 @@ def test_render_content_blocks_summarizes_images_without_base64_payload() -> Non
 
     assert "[IMAGE: image/png," in rendered
     assert image.data not in rendered
+
+
+def _png_bytes_of_size(width: int, height: int) -> bytes:
+    from PIL import Image as PILImage
+
+    buf = BytesIO()
+    PILImage.new("RGBA", (width, height), (0, 0, 0, 255)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_aspect_ratio_fit_does_not_upscale_portrait_images(monkeypatch) -> None:
+    monkeypatch.setattr(
+        terminal_image_renderer,
+        "_terminal_viewport_geometry",
+        lambda: (180, 50, 9.0, 19.0),
+    )
+    settings = TerminalImageSettings(width="80%", height="auto")
+    portrait = terminal_image_renderer.ImageArtifact(
+        data=_png_bytes_of_size(196, 398),
+        mime_type="image/png",
+        label="State (test)",
+    )
+
+    cols, rows = terminal_image_renderer._resolve_render_dimensions(portrait, settings)
+    assert cols == 22
+    assert rows == 21
+
+
+def test_aspect_ratio_fit_clamps_tall_and_wide_images_to_viewport(monkeypatch) -> None:
+    monkeypatch.setattr(
+        terminal_image_renderer,
+        "_terminal_viewport_geometry",
+        lambda: (180, 50, 9.0, 19.0),
+    )
+    settings = TerminalImageSettings(width="80%", height="auto")
+
+    tall = terminal_image_renderer.ImageArtifact(
+        data=_png_bytes_of_size(400, 1600),
+        mime_type="image/png",
+        label="Tall",
+    )
+    tall_cols, tall_rows = terminal_image_renderer._resolve_render_dimensions(tall, settings)
+    assert tall_rows == 30  # 60% of 50 rows
+    assert tall_cols == 16
+
+    wide = terminal_image_renderer.ImageArtifact(
+        data=_png_bytes_of_size(1800, 400),
+        mime_type="image/png",
+        label="Wide",
+    )
+    wide_cols, wide_rows = terminal_image_renderer._resolve_render_dimensions(wide, settings)
+    assert wide_cols == 144  # 80% of 180 cols
+    assert wide_rows == 15
+
+
+def test_plugin_image_width_and_height_hints_are_honored_and_clamped(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(
+        terminal_image_renderer,
+        "_terminal_viewport_geometry",
+        lambda: (180, 50, 9.0, 19.0),
+    )
+    img_path = tmp_path / "wide.png"
+    img_path.write_bytes(_png_bytes_of_size(1800, 400))
+
+    captured: list[tuple[int | str | None, int | str | None]] = []
+
+    class FakeImage:
+        def __init__(self, _stream, *, width=None, height=None) -> None:
+            captured.append((width, height))
+
+    monkeypatch.setattr(
+        terminal_image_renderer,
+        "_resolve_textual_image_class",
+        lambda _backend: FakeImage,
+    )
+
+    settings = TerminalImageSettings(enabled=True, backend="kitty", width="80%", height="auto")
+    # Plugin suggests a narrower width (50 cells) -> honored
+    render_plugin_command_images_for_settings(
+        settings,
+        [PluginCommandActionImage(source=str(img_path), width=50)],
+    )
+    assert captured[-1] == (50, 5)
+
+    # Plugin suggests 100% width -> clamped to user settings (80% = 144 cells)
+    render_plugin_command_images_for_settings(
+        settings,
+        [PluginCommandActionImage(source=str(img_path), width="100%")],
+    )
+    assert captured[-1] == (144, 15)
+
+
+def test_ptc_outer_tool_result_skips_images_already_rendered_by_nested_call() -> None:
+    config = Settings(
+        logger=LoggerSettings(
+            terminal_images=TerminalImageSettings(
+                enabled=True,
+                backend="halfcell",
+                width="100%",
+                height="auto",
+            )
+        )
+    )
+    display = ConsoleDisplay(config=config)
+    tool_display = display._tool_display
+    img_a = _image_content()
+    other_png = _png_bytes_of_size(2, 2)
+    img_b = ImageContent(
+        type="image",
+        data=base64.b64encode(other_png).decode("ascii"),
+        mime_type="image/png",
+    )
+
+    # Nested PTC sub-tool renders img_a once
+    nested_rendered = tool_display._render_tool_result_images([img_a], "call_1::ptc-1")
+    assert nested_rendered is not None
+
+    # Outer exec_sandbox re-attaching only img_a suppresses the duplicate render
+    outer_dup = tool_display._render_tool_result_images([img_a], "call_1")
+    assert outer_dup is None
+
+    # Outer exec_sandbox returning both img_a (duplicate) and img_b (new) renders only img_b
+    assert tool_display._render_tool_result_images([img_a], "call_2::ptc-1") is not None
+    outer_mixed = tool_display._render_tool_result_images([img_a, img_b], "call_2")
+    assert isinstance(outer_mixed, Group)
+    # 1 image item = label + image renderable (2 renderables), not 4
+    assert len(outer_mixed.renderables) == 2
+
+    # Unrelated subsequent call with img_a still renders normally
+    unrelated = tool_display._render_tool_result_images([img_a], "call_3")
+    assert unrelated is not None

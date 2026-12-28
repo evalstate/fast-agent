@@ -7,10 +7,14 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from pydantic import BaseModel
 
-from fast_agent.llm.model_aliases import BUILTIN_MODEL_ALIASES
+from fast_agent.llm.model_aliases import ANTHROPIC_VERTEX_MODEL_IDS, BUILTIN_MODEL_ALIASES
 from fast_agent.llm.model_database import ModelDatabase
-from fast_agent.llm.model_overlays import ModelOverlayRegistry, load_model_overlay_registry
-from fast_agent.llm.provider.copilot.models import COPILOT_MODELS
+from fast_agent.llm.model_overlays import (
+    ModelOverlayRegistry,
+    load_model_overlay_registry,
+)
+from fast_agent.llm.provider.copilot.models import COPILOT_PICKER_MODELS
+from fast_agent.llm.provider.google.vertex_config import google_vertex_legacy_enabled
 from fast_agent.llm.provider_key_manager import ProviderKeyManager
 from fast_agent.llm.provider_model_catalog import ProviderModelCatalogRegistry
 from fast_agent.llm.provider_types import Provider
@@ -52,27 +56,54 @@ def _builtin_entry(
     )
 
 
+def _google_vertex_entry(
+    alias: str,
+    label: str,
+    *,
+    fast: bool = False,
+) -> CatalogModelEntry:
+    return _builtin_entry(
+        f"{Provider.GOOGLE_VERTEX.config_name}.{alias}",
+        display_label=f"{label} · Vertex",
+        description=(
+            "Requires verified enterprise access on Google Cloud."
+            if alias in {"neon", "helium"}
+            else None
+        ),
+        fast=fast,
+    )
+
+
 class ModelSelectionCatalog:
     """Catalog of current/listed and fast model preset tokens."""
 
     CATALOG_ENTRIES_BY_PROVIDER: ClassVar[dict[Provider, tuple[CatalogModelEntry, ...]]] = {
         Provider.RESPONSES: (
-            _builtin_entry("gpt-6-astra"),
-            _builtin_entry("gpt-6.1-sol"),
-            _builtin_entry("gpt-6-sol"),
+            _builtin_entry("gpt-6.3-astra"),
+            _builtin_entry("gpt-6.2-sol"),
+            _builtin_entry("gpt-6.2-astra", current=False),
+            _builtin_entry("gpt-6-astra", current=False),
+            _builtin_entry("gpt-6.1-sol", current=False),
+            _builtin_entry("gpt-6.1-terra", fast=True),
+            _builtin_entry("gpt-6-sol", current=False),
             _builtin_entry("gpt-6-luna", fast=True),
             _builtin_entry("gpt-5.6-sol"),
             _builtin_entry("gpt-5.6-terra", fast=True),
             _builtin_entry("gpt-5.6-luna", fast=True),
             _builtin_entry("chat-latest"),
-            _builtin_entry("gpt-5.5"),
-            _builtin_entry("gpt-5.4"),
+            _builtin_entry("gpt-5.5", current=False),
+            _builtin_entry("gpt-5.4", current=False),
             _builtin_entry("gpt-5.4-mini", fast=True),
             _builtin_entry("gpt-5.4-nano", fast=True),
-            _builtin_entry("gpt-5.3-codex"),
-            _builtin_entry("gpt-5.2"),
+            _builtin_entry("gpt-5.3-codex", current=False),
+            _builtin_entry("gpt-5.2", current=False),
         ),
         Provider.OPENAI: (
+            CatalogModelEntry(
+                alias="openai.gpt-6.3-astra",
+                model="openai.gpt-6.3-astra",
+                display_label="GPT-6.3-Astra",
+            ),
             _builtin_entry("gpt-4.1"),
             _builtin_entry("gpt-4o"),
             _builtin_entry("gpt-4.1-mini", fast=True),
@@ -88,16 +119,41 @@ class ModelSelectionCatalog:
             _builtin_entry("haiku45", fast=True),
         ),
         Provider.ANTHROPIC_VERTEX: (
-            CatalogModelEntry(alias="opus", model="anthropic-vertex.claude-opus-4-7"),
-            CatalogModelEntry(alias="opus46", model="anthropic-vertex.claude-opus-4-6"),
-            CatalogModelEntry(alias="sonnet", model="anthropic-vertex.claude-sonnet-5"),
-            CatalogModelEntry(
-                alias="haiku",
-                model="anthropic-vertex.claude-haiku-4-5",
+            _builtin_entry("anthropic-vertex.sonnet", display_label="Claude Sonnet 5.6 · Vertex"),
+            _builtin_entry("anthropic-vertex.opus", display_label="Claude Opus 5.6 · Vertex"),
+            _builtin_entry(
+                "anthropic-vertex.haiku",
+                display_label="Claude Haiku 5.5 · Vertex",
                 fast=True,
             ),
+            _builtin_entry("anthropic-vertex.fable", display_label="Claude Fable 5.2 · Vertex"),
         ),
         Provider.GOOGLE: (
+            CatalogModelEntry(
+                alias="carbon",
+                display_label="Gemini 4 Carbon",
+                model="google.gemini-4-carbon",
+                description="Most capable Gemini 4 reasoning for demanding coding and science.",
+            ),
+            CatalogModelEntry(
+                alias="neon",
+                display_label="Gemini 4 Neon",
+                model="google.gemini-4-neon",
+                description="Frontier intelligence with fast end-to-end coding and agentic work.",
+            ),
+            CatalogModelEntry(
+                alias="helium",
+                display_label="Gemini Helium",
+                model="google.gemini-helium",
+                fast=True,
+                description="Fast model for everyday coding and parallel agents.",
+            ),
+            CatalogModelEntry(
+                alias="argon",
+                display_label="Gemini 4 Argon",
+                model="google.gemini-4-argon",
+                description="Efficient frontier reasoning for complex coding and agents.",
+            ),
             CatalogModelEntry(
                 alias="gemini38flash",
                 display_label="Gemini 3.8 Flash",
@@ -132,9 +188,21 @@ class ModelSelectionCatalog:
                 model="google.gemini-3-flash-preview",
             ),
         ),
+        Provider.GOOGLE_VERTEX: (
+            _google_vertex_entry("neon", "Gemini 4 Neon"),
+            _google_vertex_entry("hydrogen", "Gemini 4 Hydrogen", fast=True),
+            _google_vertex_entry("carbon", "Gemini 4 Carbon"),
+            _google_vertex_entry("helium", "Gemini Helium", fast=True),
+            _google_vertex_entry("argon", "Gemini 4 Argon"),
+            _google_vertex_entry("gemini38flash", "Gemini 3.8 Flash", fast=True),
+            _google_vertex_entry("gemini35flash", "Gemini 3.5 Flash", fast=True),
+            _google_vertex_entry("gemini3.1", "Gemini 3.1 Pro"),
+            _google_vertex_entry("gemini3.1flashlite", "Gemini 3.1 Flash Lite", fast=True),
+            _google_vertex_entry("gemini3flash", "Gemini 3 Flash"),
+        ),
         Provider.COPILOT: tuple(
-            CatalogModelEntry(alias=model_id, model=f"copilot.{model_id}")
-            for model_id in COPILOT_MODELS
+            CatalogModelEntry(alias=spec.model_id, model=f"copilot.{spec.model_id}")
+            for spec in COPILOT_PICKER_MODELS
         ),
         Provider.XAI: (
             _builtin_entry("Grok 4.7"),
@@ -166,9 +234,12 @@ class ModelSelectionCatalog:
         Provider.ZAI: (
             _builtin_entry("zaiglm53", display_label="GLM 5.3"),
             _builtin_entry("zaiglm53flash", display_label="GLM 5.3 Flash", fast=True),
-            _builtin_entry("zaiglm", display_label="GLM 5.2", current=True),
+            _builtin_entry("zaiglm52", display_label="GLM 5.2"),
         ),
-        Provider.MOONSHOT: (_builtin_entry("kimik3", display_label="Kimi K3"),),
+        Provider.MOONSHOT: (
+            _builtin_entry("kimik31", display_label="Kimi K3.1 Pro"),
+            _builtin_entry("kimik3", display_label="Kimi K3", current=False),
+        ),
         Provider.OPENROUTER: (),
         Provider.ALIYUN: (
             _builtin_entry("qwen-turbo", fast=True),
@@ -176,52 +247,70 @@ class ModelSelectionCatalog:
         ),
         Provider.HUGGINGFACE: (
             _builtin_entry(
+                "deepseek-hf",
+                display_label="DeepSeek V4.1 Flash (fireworks-ai)",
+                description="1214 checkpoint",
+            ),
+            _builtin_entry(
+                "deepseek-hf-coreweave",
+                display_label="DeepSeek V4.1 Flash (coreweave)",
+                description="1214 checkpoint",
+            ),
+            _builtin_entry(
+                "GLM 5.4 (primeintellect)",
+                display_label="GLM 5.4 (primeintellect)",
+            ),
+            _builtin_entry(
+                "GLM 5.4 (modal)",
+                display_label="GLM 5.4 (modal)",
+            ),
+            _builtin_entry(
+                "ergo",
+                display_label="Amazon Ergo (amazon-bedrock)",
+                description="text-only HF route",
+            ),
+            _builtin_entry(
+                "hy4",
+                display_label="Hy4 (deepinfra)",
+            ),
+            _builtin_entry(
+                "hy4.1-flash",
+                display_label="Hy4.1 Flash (deepinfra)",
+                fast=True,
+            ),
+            _builtin_entry(
+                "beam",
+                display_label="Beam 1.0 (reflection)",
+                description="text-only HF route via OpenRouter",
+            ),
+            _builtin_entry(
                 "glimmer",
-                display_label="Muse Glimmer 30B (together)",
+                display_label="Muse Glimmer 30B (deepinfra)",
+            ),
+            _builtin_entry(
+                "inkling",
+                display_label="Inkling 2 Small (deepinfra)",
+            ),
+            _builtin_entry(
+                "Kimi K3.1 Pro (fireworks-ai)",
+                display_label="Kimi K3.1 Pro (fireworks-ai)",
+                description="image-only HF route",
             ),
             _builtin_entry(
                 "Kimi K3 (fireworks-ai)",
                 display_label="Kimi K3 (fireworks-ai)",
                 description="image-only HF route",
+                current=False,
             ),
             _builtin_entry(
-                "Kimi K3 (together)",
-                display_label="Kimi K3 (together)",
-                description="image-only HF route",
+                "GLM 5.3 (deepinfra)",
+                display_label="GLM 5.3 (deepinfra)",
             ),
             _builtin_entry(
-                "GLM 5.2 (zai-org)",
-                display_label="GLM 5.2 (zai-org)",
-            ),
-            _builtin_entry(
-                "GLM 5.2 (fireworks-ai)",
-                display_label="GLM 5.2 (fireworks-ai)",
-            ),
-            _builtin_entry(
-                "GLM 5.2 (deepinfra)",
-                display_label="GLM 5.2 (deepinfra)",
-            ),
-            _builtin_entry(
-                "kimi27",
-                display_label="Kimi 2.7-Code",
-                description="thinking mode",
+                "GLM 5.3 Flash (deepinfra)",
+                display_label="GLM 5.3 Flash (deepinfra)",
                 fast=True,
             ),
-            _builtin_entry("gemma4", display_label="Gemma 4 31B"),
-            _builtin_entry("minimax3", display_label="Minimax 3.0"),
-            _builtin_entry(
-                "DeepSeek V4 Flash 0731 (baseten)",
-                display_label="DeepSeek V4 Flash 0731 (baseten)",
-            ),
-            _builtin_entry(
-                "DeepSeek V4 Flash 0731 (deepinfra)",
-                display_label="DeepSeek V4 Flash 0731 (deepinfra)",
-            ),
-            _builtin_entry(
-                "DeepSeek V4.1 Flash (novita)",
-                display_label="DeepSeek V4.1 Flash (novita)",
-            ),
-            _builtin_entry("deepseek-hf", display_label="DeepSeek V4 Pro (HF)"),
             _builtin_entry(
                 "kimi26",
                 display_label="Kimi 2.6",
@@ -233,11 +322,14 @@ class ModelSelectionCatalog:
                 description="instant mode",
                 fast=True,
             ),
-            _builtin_entry("glm51", display_label="GLM 5.1"),
             _builtin_entry(
-                "minimax27",
-                display_label="Minimax 2.7",
-                current=False,
+                "qwen38",
+                display_label="Qwen 3.8 2.4T-A95B (fireworks-ai)",
+            ),
+            _builtin_entry(
+                "qwen38-27b",
+                display_label="Qwen 3.8 27B (deepinfra)",
+                fast=True,
             ),
             _builtin_entry(
                 "qwen35",
@@ -255,47 +347,35 @@ class ModelSelectionCatalog:
                 "qwen36instruct",
                 display_label="Qwen 3.6 35B-A3B (instruct)",
             ),
-            _builtin_entry(
-                "minimax25",
-                display_label="Minimax 2.5",
-                current=False,
-            ),
-            _builtin_entry(
-                "kimi25",
-                display_label="Kimi 2.5",
-                fast=True,
-                current=False,
-            ),
-            _builtin_entry(
-                "kimi25instant",
-                display_label="Kimi 2.5 (instant)",
-                fast=True,
-                current=False,
-            ),
-            _builtin_entry("glm5", current=False),
+            # _builtin_entry("kimi25", display_label="Kimi 2.5", fast=True, current=False),
+            # _builtin_entry("kimi25instant", display_label="Kimi 2.5 (instant)", fast=True, current=False),
+            # _builtin_entry("glm5", current=False),
             _builtin_entry("gpt-oss", fast=True),
-            _builtin_entry("glm47", current=False),
             _builtin_entry("gpt-oss-20b"),
             #            CatalogModelEntry(alias="deepseek31", model="hf.deepseek-ai/DeepSeek-V3.1"),
-            _builtin_entry("deepseek32", current=False),
         ),
         Provider.CODEX_RESPONSES: (
-            _builtin_entry("astra", display_label="GPT-6-Astra"),
-            _builtin_entry("sol", display_label="GPT-6.1-Sol"),
-            _builtin_entry("sol6", display_label="GPT-6-Sol"),
+            _builtin_entry("astra", display_label="GPT-6.3-Astra"),
+            _builtin_entry("sol", display_label="GPT-6.2-Sol"),
+            _builtin_entry("astra62", display_label="GPT-6.2-Astra", current=False),
+            _builtin_entry("astra6", display_label="GPT-6-Astra", current=False),
+            _builtin_entry("sol61", display_label="GPT-6.1-Sol", current=False),
+            _builtin_entry("terra", display_label="GPT-6.1-Terra", fast=True),
+            _builtin_entry("sol6", display_label="GPT-6-Sol", current=False),
             _builtin_entry("luna", display_label="GPT-6-Luna", fast=True),
-            _builtin_entry("sol56"),
-            _builtin_entry("terra"),
-            _builtin_entry("luna56"),
+            _builtin_entry("sol56", current=False),
+            _builtin_entry("terra56", current=False),
+            _builtin_entry("luna56", current=False),
             _builtin_entry("codexplan"),
-            _builtin_entry("codexplan55"),
-            _builtin_entry("codexplan54"),
-            _builtin_entry("codexplan53"),
-            _builtin_entry("codexspark", fast=True),
+            _builtin_entry("codexplan55", current=False),
+            _builtin_entry("codexplan54", current=False),
+            _builtin_entry("codexplan53", current=False),
+            _builtin_entry("codexspark", current=False, fast=True),
             CatalogModelEntry(
                 alias="gpt-5.4-mini",
                 model="codexresponses.gpt-5.4-mini?reasoning=medium",
                 fast=True,
+                current=False,
             ),
         ),
         Provider.GROQ: (
@@ -543,6 +623,7 @@ class ModelSelectionCatalog:
         cls,
         config: Any | None = None,
         *,
+        defer_adc: bool = False,
         overlay_registry: ModelOverlayRegistry | None = None,
         start_path: Path | None = None,
         home: str | Path | None = None,
@@ -558,16 +639,25 @@ class ModelSelectionCatalog:
         ):
             provider_name = provider.config_name
 
-            if provider == Provider.ANTHROPIC_VERTEX:
-                from fast_agent.llm.provider.anthropic.vertex_config import anthropic_vertex_ready
+            if provider in {Provider.ANTHROPIC_VERTEX, Provider.GOOGLE_VERTEX}:
+                if defer_adc:
+                    continue
+                if provider is Provider.ANTHROPIC_VERTEX:
+                    from fast_agent.llm.provider.anthropic.vertex_config import (
+                        anthropic_vertex_ready,
+                    )
 
-                ready, _ = anthropic_vertex_ready(config_payload)
+                    ready, _ = anthropic_vertex_ready(config_payload)
+                else:
+                    from fast_agent.llm.provider.google.vertex_config import google_vertex_ready
+
+                    ready, _ = google_vertex_ready(config_payload)
                 if ready:
                     providers.append(provider)
                 continue
 
-            # Google Vertex can run without an API key.
-            if provider == Provider.GOOGLE and cls._google_vertex_enabled(config_payload):
+            # Legacy google.* routing can run without an API key.
+            if provider == Provider.GOOGLE and google_vertex_legacy_enabled(config_payload):
                 providers.append(provider)
                 continue
 
@@ -601,18 +691,6 @@ class ModelSelectionCatalog:
         return {}
 
     @staticmethod
-    def _google_vertex_enabled(config_payload: dict[str, Any]) -> bool:
-        google_cfg = config_payload.get("google")
-        if not isinstance(google_cfg, dict):
-            return False
-
-        vertex_cfg = google_cfg.get("vertex_ai")
-        if not isinstance(vertex_cfg, dict):
-            return False
-
-        return bool(vertex_cfg.get("enabled"))
-
-    @staticmethod
     def _list_static_models_for_provider(
         provider: Provider,
         *,
@@ -628,15 +706,20 @@ class ModelSelectionCatalog:
                 home=home,
             ).entries_for_provider(provider)
         ]
-        models = ModelDatabase.list_models()
-        if provider == Provider.ANTHROPIC_VERTEX:
-            static_models = [
-                f"{provider.config_name}.{model}"
-                for model in models
-                if ModelDatabase.get_default_provider(model) == Provider.ANTHROPIC
-            ]
-            return unique_preserve_order([*overlay_models, *static_models])
-        static_models = [
-            model for model in models if ModelDatabase.get_default_provider(model) == provider
-        ]
+        static_models = ModelSelectionCatalog.static_model_ids(provider)
+        if provider in {Provider.ANTHROPIC_VERTEX, Provider.GOOGLE_VERTEX}:
+            static_models = [f"{provider.config_name}.{model}" for model in static_models]
         return unique_preserve_order([*overlay_models, *static_models])
+
+    @staticmethod
+    def static_model_ids(provider: Provider) -> list[str]:
+        """Unqualified IDs for the CLI and picker, without overlays or discovery."""
+        if provider is Provider.ANTHROPIC_VERTEX:
+            # Direct API snapshots aren't Google publisher IDs.
+            return list(ANTHROPIC_VERTEX_MODEL_IDS.values())
+        base_provider = Provider.GOOGLE if provider is Provider.GOOGLE_VERTEX else provider
+        return [
+            model
+            for model in ModelDatabase.list_models()
+            if ModelDatabase.get_default_provider(model) == base_provider
+        ]

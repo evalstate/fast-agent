@@ -28,6 +28,7 @@ from openai.types.chat.chat_completion_tool_message_param import ChatCompletionC
 from openai.types.chat.chat_completion_user_message_param import ChatCompletionContentPartParam
 
 from fast_agent.core.logging.logger import get_logger
+from fast_agent.llm.provider.converter_media import record_converter_media
 from fast_agent.mcp.helpers.content_helpers import (
     canonicalize_tool_result_content_for_llm,
     get_image_data,
@@ -218,8 +219,40 @@ class OpenAIConverter:
 
         _logger.debug(f"Converting {len(content)} content items for role '{role}'")
 
-        for item in content:
-            content_blocks.extend(OpenAIConverter._convert_content_item_to_blocks(item))
+        for slot, item in enumerate(content):
+            blocks = OpenAIConverter._convert_content_item_to_blocks(item)
+            if not blocks:
+                record_converter_media(
+                    item,
+                    converter="openai.chat",
+                    action="omitted",
+                    reason="no_media_output",
+                    slot=slot,
+                )
+            elif blocks[0].get("type") == "text":
+                record_converter_media(
+                    item,
+                    converter="openai.chat",
+                    action="placeholder",
+                    reason="unsupported_audio"
+                    if isinstance(item, AudioContent)
+                    else "media_to_text",
+                    slot=slot,
+                    placeholder_slot=(
+                        len(content_blocks)
+                        if role != "assistant" and not concatenate_text_blocks
+                        else None
+                    ),
+                )
+            elif role == "assistant":
+                record_converter_media(
+                    item,
+                    converter="openai.chat",
+                    action="omitted",
+                    reason="assistant_text_only",
+                    slot=slot,
+                )
+            content_blocks.extend(blocks)
 
         if not content_blocks:
             return OpenAIConverter._make_message(role, "")

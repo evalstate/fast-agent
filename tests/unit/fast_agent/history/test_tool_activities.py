@@ -1,14 +1,78 @@
 from mcp_types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent
 
-from fast_agent.constants import ANTHROPIC_ASSISTANT_RAW_CONTENT, ANTHROPIC_SERVER_TOOLS_CHANNEL
+from fast_agent.constants import (
+    ANTHROPIC_ASSISTANT_RAW_CONTENT,
+    ANTHROPIC_SERVER_TOOLS_CHANNEL,
+    FAST_AGENT_PTC_CALLS,
+)
 from fast_agent.history.tool_activities import (
     message_tool_call_count,
     message_tool_error_count,
     remote_tool_activities,
     tool_activities_for_message,
+    tool_invocation_counts,
 )
 from fast_agent.mcp.helpers.content_helpers import get_text
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+
+
+def test_invocation_counts_ignore_duplicate_representations_and_match_dispatch_names() -> None:
+    def request(name: str) -> CallToolRequest:
+        return CallToolRequest(params=CallToolRequestParams(name=name))
+
+    def ledger(*records: object) -> CallToolResult:
+        return CallToolResult(content=[], meta={FAST_AGENT_PTC_CALLS: list(records)})
+
+    request_message = PromptMessageExtended(
+        role="assistant",
+        content=[],
+        tool_calls={
+            "cell-1": request("exec_sandbox"),
+            "cell-2": request("exec_sandbox"),
+            "direct": request("shop__read_item"),
+            "cell-1::ptc-1": request("shop__read_item"),
+        },
+    )
+    fresh = {"id": "legacy-1", "tool": "shop__read_item", "function": "read_item"}
+    results_message = PromptMessageExtended(
+        role="user",
+        content=[],
+        tool_results={
+            "direct": CallToolResult(content=[], is_error=True),
+            "cell-1": ledger(
+                {"id": "cell-1::ptc-1", "tool": "shop__read_item"},
+                fresh,
+                fresh,
+                {"id": "search", "tool": "search_tools"},
+                None,
+            ),
+            "cell-2": ledger({**fresh, "tool": "archive__read_item"}),
+        },
+    )
+
+    template = PromptMessageExtended(
+        role="assistant",
+        content=[],
+        is_template=True,
+        tool_calls={"example": request("shop__read_item")},
+    )
+
+    assert tool_invocation_counts(
+        [template, request_message, results_message, results_message]
+    ) == {
+        "exec_sandbox": 2,
+        "shop__read_item": 3,
+        "archive__read_item": 1,
+        "search_tools": 1,
+    }
+
+    # A subsequent batch may reuse every provider call ID, even in the same turn.
+    assert tool_invocation_counts([request_message, results_message] * 2) == {
+        "exec_sandbox": 4,
+        "shop__read_item": 6,
+        "archive__read_item": 2,
+        "search_tools": 2,
+    }
 
 
 def test_remote_tool_activities_prefer_raw_assistant_order() -> None:

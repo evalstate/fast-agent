@@ -1,4 +1,4 @@
-"""Wire-payload policy shared by the two Copilot protocol adapters."""
+"""Wire-payload policy shared by the Copilot protocol adapters."""
 
 from collections.abc import Mapping
 from typing import Any
@@ -75,12 +75,12 @@ def reject_files(value: object) -> None:
             reject_files(child)
 
 
-def request_headers(payload: object) -> dict[str, str]:
+def request_headers(payload: object, *, agent_initiated: bool = False) -> dict[str, str]:
     """Classify the latest semantic input, not the presence of old tool history."""
     latest = payload[-1] if isinstance(payload, list) and payload else payload
-    agent = False
-    if isinstance(latest, Mapping):
-        agent = latest.get("role") == "assistant" or latest.get("type") in (
+    agent = agent_initiated
+    if not agent and isinstance(latest, Mapping):
+        agent = latest.get("role") in ("assistant", "tool") or latest.get("type") in (
             "function_call_output",
             "custom_tool_call_output",
         )
@@ -95,7 +95,7 @@ def request_headers(payload: object) -> dict[str, str]:
                 )
             )
     headers = {"x-initiator": "agent" if agent else "user"}
-    if contains_type(payload, {"image", "input_image"}):
+    if contains_type(payload, {"image", "input_image", "image_url"}):
         headers["copilot-vision-request"] = "true"
     return headers
 
@@ -104,6 +104,8 @@ def apply_policy(
     arguments: dict[str, Any],
     spec: CopilotModelSpec,
     broker_headers: Mapping[str, str],
+    *,
+    agent_initiated: bool = False,
 ) -> dict[str, Any]:
     # SDK request dictionaries are the deliberately dynamic boundary here.
     reject_overrides(arguments)
@@ -135,11 +137,14 @@ def apply_policy(
             allowed.add("web_search")
         if tool.get("type") not in allowed:
             raise ValueError(f"Copilot provider-hosted tool is not supported for {spec.model_id}.")
-    input_key = "messages" if spec.wire_api == "messages" else "input"
+    input_key = "input" if spec.wire_api == "responses" else "messages"
     payload = effective.get(input_key)
     reject_files(payload)
     headers = arguments.get("extra_headers") or {}
-    arguments["extra_headers"] = {**headers, **request_headers(payload)}
+    arguments["extra_headers"] = {
+        **headers,
+        **request_headers(payload, agent_initiated=agent_initiated),
+    }
     if spec.wire_api == "responses":
         if effective.get("previous_response_id") or effective.get("conversation"):
             raise ValueError("Copilot requires full-history replay, not stored continuations.")

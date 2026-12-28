@@ -23,18 +23,32 @@ PUBLIC_IDS = {
     "claude-haiku-5.5",
     "claude-sonnet-5",
     "claude-sonnet-5.5",
+    "claude-sonnet-5.6",
     "claude-opus-4-8",
     "claude-opus-5",
     "claude-opus-5.5",
+    "claude-opus-5.6",
     "claude-fable-5",
     "claude-fable-5.1",
+    "claude-fable-5.2",
     "gpt-5.6-luna",
     "gpt-5.6-terra",
     "gpt-5.6-sol",
+    "gpt-6.3-astra",
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
     "gpt-6-astra",
     "gpt-6.1-sol",
+    "gpt-6.1-terra",
     "gpt-6-sol",
     "gpt-6-luna",
+    "grok-4.6",
+    "grok-4.7",
+    "gemini-4-neon",
+    "gemini-4-argon",
+    "gemini-4-carbon",
+    "gemini-helium",
+    "gemini-4-hydrogen",
 }
 
 
@@ -43,6 +57,7 @@ def test_public_registry_contract():
     assert Provider.COPILOT.value == "copilot"
     assert Provider.COPILOT.display_name == "GitHub Copilot"
     assert not get_copilot_model("claude-fable-5.1").supports_named_tool_choice
+    assert not get_copilot_model("claude-fable-5.2").supports_named_tool_choice
     spec = get_copilot_model("claude-haiku-4.5")
     with pytest.raises(FrozenInstanceError):
         spec.model_id = "changed"  # ty: ignore[invalid-assignment]
@@ -57,11 +72,10 @@ def test_model_resolution_and_transport(model_id):
     assert resolved.provider == Provider.COPILOT
     assert resolved.wire_model_name == model_id
     spec = get_copilot_model(model_id)
-    assert resolved.model_config.transport == (
-        "websocket" if spec.wire_api == "responses" else "sse"
-    )
+    websocket = "websocket" in spec.transports
+    assert resolved.model_config.transport == ("websocket" if websocket else "sse")
     assert ModelFactory.parse_model_string(public_id + "?transport=sse").transport == "sse"
-    if spec.wire_api == "responses":
+    if websocket:
         assert ModelFactory.parse_model_string(public_id + "?transport=auto").transport == "auto"
         assert (
             ModelFactory.parse_model_string(public_id + "?transport=websocket").transport
@@ -71,6 +85,17 @@ def test_model_resolution_and_transport(model_id):
         with pytest.raises(ModelConfigError):
             ModelFactory.parse_model_string(public_id + "?transport=websocket")
     assert ModelDatabase.get_response_transports(public_id) == spec.transports
+
+
+@pytest.mark.parametrize(("variant", "model"), [("astra", "gpt-6.3-astra"), ("sol", "gpt-6.2-sol")])
+def test_copilot_gpt_alias_dispatches_to_responses(variant: str, model: str) -> None:
+    alias = f"copilot.{variant}"
+    resolved = ModelFactory.resolve_model_spec(alias)
+    assert resolved.provider is Provider.COPILOT
+    assert resolved.wire_model_name == model
+    assert resolved.model_config.transport == "websocket"
+    assert get_copilot_model(resolved.wire_model_name).wire_api == "responses"
+    assert ModelFactory.resolve_model_spec(variant).provider is Provider.CODEX_RESPONSES
 
 
 def test_provider_scoped_metadata():
@@ -119,7 +144,7 @@ def test_copilot_route_inherits_base_catalog_entry(public_id: str, base_id: str)
 
 @pytest.mark.parametrize(
     "model_id",
-    ["claude-opus-5", "claude-sonnet-5", "claude-fable-5", "claude-fable-5.1"],
+    ["claude-opus-5", "claude-sonnet-5", "claude-fable-5", "claude-fable-5.1", "claude-fable-5.2"],
 )
 def test_copilot_claude5_has_no_file_creation_advisory(model_id: str) -> None:
     assert ModelDatabase.get_model_specific(f"copilot.{model_id}") == ""
@@ -158,12 +183,14 @@ def test_settings_defaults_and_validation():
     assert first.copilot.runtime_timeout_seconds == 30
     assert first.copilot.cache_mode == "auto"
     assert first.copilot.cache_ttl is None
+    assert first.copilot.native_compaction is True
     assert set(CopilotSettings.model_fields) == {
         "base_url",
         "integration_id",
         "runtime_timeout_seconds",
         "cache_mode",
         "cache_ttl",
+        "native_compaction",
     }
     for timeout in (0, -1):
         with pytest.raises(ValidationError):
@@ -218,7 +245,7 @@ def test_obsolete_environment_settings_are_rejected(
 @pytest.mark.parametrize("tier", ["fast", "flex"])
 def test_copilot_factory_rejects_service_tiers(tier: str) -> None:
     with pytest.raises(ModelConfigError, match="service_tier"):
-        ModelFactory.create_factory(f"copilot.{min(PUBLIC_IDS)}?service_tier={tier}")
+        ModelFactory.create_factory(f"copilot.astra?service_tier={tier}")
 
 
 @pytest.mark.parametrize("mode", ["off", "prompt", "auto"])

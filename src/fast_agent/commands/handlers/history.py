@@ -254,21 +254,18 @@ def _history_rewind_target(
         return None
 
     selected_turn = selected.turn
-    user_message = selected_turn.first_user_message
-    if user_message is None:
-        outcome.add_message(
-            "Selected turn has no user message to rewind.",
-            channel="error",
-            agent_name=agent_name,
-        )
-        return None
-
-    content = user_message.content
+    content = selected_turn.prompt.content
     user_text = None
     if content:
         from fast_agent.mcp.helpers.content_helpers import get_text
 
-        user_text = optional_string(get_text(content[0]))
+        first_block = content[0]
+        original_text = (first_block.meta or {}).get("fast_agent_original_text")
+        user_text = (
+            original_text
+            if isinstance(original_text, str)
+            else optional_string(get_text(first_block))
+        )
     if not user_text or user_text == "<no text>":
         outcome.add_message(
             "Selected turn has no text content to rewind.",

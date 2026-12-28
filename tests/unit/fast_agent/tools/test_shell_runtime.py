@@ -12,9 +12,10 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
-from mcp_types import TextContent
+from mcp_types import CallToolResult, TextContent
 
 import fast_agent.tools.local_shell_executor as local_shell_executor
 import fast_agent.tools.shell_runtime as shell_runtime_module
@@ -38,6 +39,7 @@ from fast_agent.tools.execution_environment import (
 )
 from fast_agent.tools.local_shell_executor import LocalShellExecutor
 from fast_agent.tools.process_resources import ProcessResourceSnapshot
+from fast_agent.tools.shell_display import ShellDisplayController
 from fast_agent.tools.shell_output import ShellOutputBuffer
 from fast_agent.tools.shell_runtime import ShellRuntime
 from fast_agent.tools.shell_tool_definitions import parse_poll_process_arguments
@@ -444,8 +446,24 @@ class _CancellableLocalShellExecutor(LocalShellExecutor):
         process.returncode = -signal.SIGTERM
 
 
+def _result_text(result: CallToolResult) -> str:
+    assert result.content is not None
+    assert isinstance(result.content[0], TextContent)
+    return result.content[0].text
+
+
+def _shell_config(**shell_settings: Any) -> Settings:
+    return Settings(shell_execution=ShellSettings(**shell_settings))
+
+
+def _runtime(**kwargs: Any) -> ShellRuntime:
+    """Build a test ShellRuntime; keyword arguments override the defaults."""
+    kwargs.setdefault("logger", logging.getLogger("shell-runtime-test"))
+    return ShellRuntime(activation_reason="test", **kwargs)
+
+
 @contextmanager
-def _no_progress():
+def _no_progress(*, keep_dock: bool = False):
     yield
 
 
@@ -462,12 +480,7 @@ def _setup_runtime(
         warning_interval_seconds=runtime_kwargs.get("warning_interval_seconds", 30),
         config=runtime_kwargs.get("config"),
     )
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logger,
-        shell_environment=shell_environment,
-        **runtime_kwargs,
-    )
+    runtime = _runtime(logger=logger, shell_environment=shell_environment, **runtime_kwargs)
 
     dummy_process = DummyProcess()
     captured: dict[str, Any] = {}
@@ -517,9 +530,27 @@ def _parse_poll(runtime: ShellRuntime, arguments: dict[str, Any]):
     )
 
 
+@pytest.mark.skipif(os.name != "posix", reason="durable local processes require POSIX")
+def test_shell_runtime_starts_without_durable_storage_on_non_private_root(
+    tmp_path: Path,
+) -> None:
+    """Filesystems such as exFAT cannot make the process root private (0700)."""
+    from fast_agent.core.logging.logger import get_logger
+
+    root = tmp_path / "processes"
+    root.mkdir(mode=0o755)
+    root.chmod(0o755)
+
+    runtime = _runtime(
+        logger=get_logger(__name__), working_directory=tmp_path, durable_process_root=root
+    )
+
+    assert runtime.enabled
+    assert runtime.durable_process_root is None
+
+
 def test_shell_output_byte_limit_coerces_invalid_values() -> None:
-    logger = logging.getLogger("shell-runtime-test")
-    runtime = ShellRuntime(activation_reason="test", logger=logger)
+    runtime = _runtime()
 
     for value in (None, 0, -1, True):
         runtime.set_output_byte_limit(value)  # type: ignore[arg-type]
@@ -549,29 +580,23 @@ def test_truncation_notice_style_reflects_per_call_limit() -> None:
         output_byte_limit_requested=True,
     )
 
-    assert ShellRuntime._truncation_notice_style(configured_limit) == "black on red"
-    assert ShellRuntime._truncation_notice_style(per_call_limit) == "black on blue"
+    assert ShellDisplayController.truncation_notice_style(configured_limit) == "black on red"
+    assert ShellDisplayController.truncation_notice_style(per_call_limit) == "black on blue"
 
 
 def test_shell_runtime_reads_typed_shell_settings() -> None:
-    settings = Settings(
-        shell_execution=ShellSettings(
-            output_display_lines=7,
-            show_bash=False,
-            prefer_local_shell=True,
-            process_poll_max_wait_seconds=240,
-            foreground_auto_await_max_seconds=45,
-            managed_process_poll_history_folding="on",
-        )
+    settings = _shell_config(
+        output_display_lines=7,
+        show_bash=False,
+        prefer_local_shell=True,
+        process_poll_max_wait_seconds=240,
+        foreground_auto_await_max_seconds=45,
+        managed_process_poll_history_folding="on",
     )
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger(__name__),
-        config=settings,
-    )
+    runtime = _runtime(config=settings)
 
-    assert runtime._output_display_lines == 7
-    assert runtime._show_bash_output is False
+    assert runtime._display_controller.output_display_lines == 7
+    assert runtime._display_controller.show_bash_output is False
     assert runtime.prefer_local_shell is True
     assert runtime._max_process_poll_seconds == 240
     assert runtime._foreground_auto_await_max_seconds == 45
@@ -588,19 +613,11 @@ def test_shell_runtime_rejects_invalid_foreground_auto_await_override(
         ValueError,
         match="foreground_auto_await_max_seconds must be finite and between",
     ):
-        ShellRuntime(
-            activation_reason="test",
-            logger=logging.getLogger("shell-runtime-test"),
-            foreground_auto_await_max_seconds=value,
-        )
+        _runtime(foreground_auto_await_max_seconds=value)
 
 
 def test_execute_tool_schema_declares_per_call_options() -> None:
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        config=Settings(shell_execution=ShellSettings(tool_profile="native")),
-    )
+    runtime = _runtime(config=_shell_config(tool_profile="native"))
 
     assert runtime.tool is not None
     assert runtime.tool.description is not None
@@ -643,11 +660,7 @@ def test_execute_tool_schema_declares_per_call_options() -> None:
 
 
 def test_minimal_process_profile_exposes_only_bash_and_process() -> None:
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        config=Settings(shell_execution=ShellSettings(tool_profile="minimal_process")),
-    )
+    runtime = _runtime(config=_shell_config(tool_profile="minimal_process"))
 
     assert [tool.name for tool in runtime.tools] == ["bash", "process"]
     assert runtime.tool is not None
@@ -680,10 +693,8 @@ def test_minimal_process_profile_exposes_only_bash_and_process() -> None:
 
 
 def test_minimal_process_profile_supports_catalog_driven_shell_contract() -> None:
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        config=Settings(shell_execution=ShellSettings(tool_profile="minimal_process")),
+    runtime = _runtime(
+        config=_shell_config(tool_profile="minimal_process"),
         minimal_shell_tool_name="Shell",
         minimal_shell_tool_requires_description=True,
     )
@@ -702,11 +713,9 @@ def test_minimal_process_profile_supports_catalog_driven_shell_contract() -> Non
 @pytest.mark.asyncio
 async def test_catalog_driven_shell_contract_requires_description_at_runtime() -> None:
     environment = _RecordingShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
+    runtime = _runtime(
         shell_environment=environment,
-        config=Settings(shell_execution=ShellSettings(tool_profile="minimal_process")),
+        config=_shell_config(tool_profile="minimal_process"),
         minimal_shell_tool_name="Shell",
         minimal_shell_tool_requires_description=True,
     )
@@ -745,11 +754,8 @@ async def test_minimal_bash_rejects_detachment_before_environment_execution(
     command: str,
 ) -> None:
     environment = _RecordingShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=environment,
-        config=Settings(shell_execution=ShellSettings(tool_profile="minimal_process")),
+    runtime = _runtime(
+        shell_environment=environment, config=_shell_config(tool_profile="minimal_process")
     )
 
     result = await runtime.call_tool(
@@ -766,11 +772,8 @@ async def test_minimal_bash_rejects_detachment_before_environment_execution(
 @pytest.mark.asyncio
 async def test_minimal_bash_accepts_bitwise_arithmetic() -> None:
     environment = _RecordingShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=environment,
-        config=Settings(shell_execution=ShellSettings(tool_profile="minimal_process")),
+    runtime = _runtime(
+        shell_environment=environment, config=_shell_config(tool_profile="minimal_process")
     )
 
     result = await runtime.call_tool(
@@ -785,11 +788,8 @@ async def test_minimal_bash_accepts_bitwise_arithmetic() -> None:
 @pytest.mark.asyncio
 async def test_direct_user_shell_bypasses_model_detachment_policy() -> None:
     environment = _DirectShellEnvironment(stream_output=False)
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=environment,
-        config=Settings(shell_execution=ShellSettings(tool_profile="minimal_process")),
+    runtime = _runtime(
+        shell_environment=environment, config=_shell_config(tool_profile="minimal_process")
     )
 
     await runtime.execute_direct_shell("nohup service >service.log 2>&1 &")
@@ -800,12 +800,10 @@ async def test_direct_user_shell_bypasses_model_detachment_policy() -> None:
 @pytest.mark.asyncio
 async def test_minimal_process_actions_map_to_managed_runtime() -> None:
     environment = _ManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
+    runtime = _runtime(
         shell_environment=environment,
         process_poll_default_wait_seconds=7,
-        config=Settings(shell_execution=ShellSettings(tool_profile="minimal_process")),
+        config=_shell_config(tool_profile="minimal_process"),
     )
 
     started = await runtime.call_tool(
@@ -841,11 +839,8 @@ async def test_minimal_process_actions_map_to_managed_runtime() -> None:
 @pytest.mark.asyncio
 async def test_minimal_process_wait_uses_nonzero_fallback() -> None:
     environment = _ManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=environment,
-        config=Settings(shell_execution=ShellSettings(tool_profile="minimal_process")),
+    runtime = _runtime(
+        shell_environment=environment, config=_shell_config(tool_profile="minimal_process")
     )
 
     await runtime.call_tool(
@@ -878,12 +873,10 @@ async def test_minimal_process_wait_uses_nonzero_fallback() -> None:
 @pytest.mark.asyncio
 async def test_minimal_process_wait_clamps_explicit_budget_to_ten_seconds() -> None:
     environment = _ManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
+    runtime = _runtime(
         shell_environment=environment,
         process_poll_default_wait_seconds=7,
-        config=Settings(shell_execution=ShellSettings(tool_profile="minimal_process")),
+        config=_shell_config(tool_profile="minimal_process"),
     )
 
     await runtime.call_tool(
@@ -902,11 +895,8 @@ async def test_minimal_process_wait_clamps_explicit_budget_to_ten_seconds() -> N
 
 
 def test_minimal_process_metadata_matches_facade_operations() -> None:
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        process_poll_default_wait_seconds=7,
-        config=Settings(shell_execution=ShellSettings(tool_profile="minimal_process")),
+    runtime = _runtime(
+        process_poll_default_wait_seconds=7, config=_shell_config(tool_profile="minimal_process")
     )
 
     bash_metadata = runtime.metadata({"command": "service", "run_in_background": True})
@@ -952,11 +942,8 @@ def test_minimal_process_metadata_matches_facade_operations() -> None:
 @pytest.mark.asyncio
 async def test_minimal_process_list_reports_retained_handles_in_creation_order() -> None:
     environment = _ManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=environment,
-        config=Settings(shell_execution=ShellSettings(tool_profile="minimal_process")),
+    runtime = _runtime(
+        shell_environment=environment, config=_shell_config(tool_profile="minimal_process")
     )
 
     empty = await runtime.call_tool("Process", {"action": "list"})
@@ -1016,11 +1003,7 @@ async def test_minimal_process_list_validates_discriminated_arguments(
     arguments: dict[str, Any],
     expected_error: str,
 ) -> None:
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        config=Settings(shell_execution=ShellSettings(tool_profile="minimal_process")),
-    )
+    runtime = _runtime(config=_shell_config(tool_profile="minimal_process"))
 
     result = await runtime.call_tool("Process", arguments)
 
@@ -1032,11 +1015,7 @@ async def test_minimal_process_list_validates_discriminated_arguments(
 
 @pytest.mark.parametrize("action", ["status", "stop"])
 def test_minimal_process_ignores_wait_for_non_wait_actions(action: str) -> None:
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        config=Settings(shell_execution=ShellSettings(tool_profile="minimal_process")),
-    )
+    runtime = _runtime(config=_shell_config(tool_profile="minimal_process"))
 
     metadata = runtime.process_tool_metadata(
         "Process",
@@ -1051,11 +1030,8 @@ def test_minimal_process_ignores_wait_for_non_wait_actions(action: str) -> None:
 @pytest.mark.asyncio
 async def test_minimal_process_stop_terminates_managed_process() -> None:
     environment = _ManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=environment,
-        config=Settings(shell_execution=ShellSettings(tool_profile="minimal_process")),
+    runtime = _runtime(
+        shell_environment=environment, config=_shell_config(tool_profile="minimal_process")
     )
     await runtime.call_tool(
         "Bash",
@@ -1074,17 +1050,8 @@ async def test_minimal_process_stop_terminates_managed_process() -> None:
 
 
 def test_poll_process_schema_uses_configured_maximum_wait() -> None:
-    settings = Settings(
-        shell_execution=ShellSettings(
-            tool_profile="native",
-            process_poll_max_wait_seconds=240,
-        )
-    )
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        config=settings,
-    )
+    settings = _shell_config(tool_profile="native", process_poll_max_wait_seconds=240)
+    runtime = _runtime(config=settings)
 
     poll_tool = next(tool for tool in runtime.tools if tool.name == "poll_process")
     wait_schema = poll_tool.input_schema["properties"]["wait_sec"]
@@ -1094,11 +1061,8 @@ def test_poll_process_schema_uses_configured_maximum_wait() -> None:
 
 
 def test_poll_process_uses_model_default_wait_and_buffers_output() -> None:
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        process_poll_default_wait_seconds=30,
-        config=Settings(shell_execution=ShellSettings(tool_profile="native")),
+    runtime = _runtime(
+        process_poll_default_wait_seconds=30, config=_shell_config(tool_profile="native")
     )
 
     poll_tool = next(tool for tool in runtime.tools if tool.name == "poll_process")
@@ -1111,16 +1075,9 @@ def test_poll_process_uses_model_default_wait_and_buffers_output() -> None:
 
 
 def test_poll_process_clamps_model_default_to_configured_maximum() -> None:
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
+    runtime = _runtime(
         process_poll_default_wait_seconds=120,
-        config=Settings(
-            shell_execution=ShellSettings(
-                tool_profile="native",
-                process_poll_max_wait_seconds=50,
-            )
-        ),
+        config=_shell_config(tool_profile="native", process_poll_max_wait_seconds=50),
     )
 
     poll_tool = next(tool for tool in runtime.tools if tool.name == "poll_process")
@@ -1130,11 +1087,7 @@ def test_poll_process_clamps_model_default_to_configured_maximum() -> None:
 
 
 def test_poll_process_updates_default_for_model_switch() -> None:
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        config=Settings(shell_execution=ShellSettings(tool_profile="native")),
-    )
+    runtime = _runtime(config=_shell_config(tool_profile="native"))
 
     runtime.set_process_poll_default_wait_seconds(25)
 
@@ -1145,25 +1098,19 @@ def test_poll_process_updates_default_for_model_switch() -> None:
 
 
 def test_poll_process_clamps_wait_above_configured_maximum() -> None:
-    settings = Settings(shell_execution=ShellSettings(process_poll_max_wait_seconds=240))
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        config=settings,
-    )
+    settings = _shell_config(process_poll_max_wait_seconds=240)
+    runtime = _runtime(config=settings)
 
     assert _parse_poll(runtime, {"process_id": "process-1", "wait_sec": 241}).wait_sec == 240
     assert _parse_poll(runtime, {"process_id": "process-1", "wait_sec": 3600}).wait_sec == 240
 
 
 def test_shell_metadata_uses_effective_per_call_options() -> None:
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
+    runtime = _runtime(
         working_directory=Path("/default"),
         timeout_seconds=90,
         output_byte_limit=1000,
-        config=Settings(shell_execution=ShellSettings(tool_profile="native")),
+        config=_shell_config(tool_profile="native"),
     )
 
     metadata = runtime.metadata(
@@ -1251,11 +1198,7 @@ async def test_shell_environment_terminates_parallel_processes_when_cancelled() 
 @pytest.mark.asyncio
 @pytest.mark.skipif(platform.system() == "Windows", reason="Unix process groups")
 async def test_terminate_process_returns_when_term_exits_process() -> None:
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        config=Settings(shell_execution=ShellSettings(show_bash=False)),
-    )
+    runtime = _runtime(config=_shell_config(show_bash=False))
 
     try:
         await runtime.execute(
@@ -1301,8 +1244,7 @@ def _terminate_pid(pid_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_execute_simple_command() -> None:
     """Test that shell runtime can execute a simple cross-platform command."""
-    logger = logging.getLogger("shell-runtime-test")
-    runtime = ShellRuntime(activation_reason="test", logger=logger, timeout_seconds=10)
+    runtime = _runtime(timeout_seconds=10)
 
     # Use 'echo' which works on Windows, Linux, macOS
     result = await runtime.execute({"command": "echo hello"})
@@ -1318,8 +1260,7 @@ async def test_execute_simple_command() -> None:
 @pytest.mark.asyncio
 async def test_execute_command_with_exit_code() -> None:
     """Test that shell runtime captures non-zero exit codes."""
-    logger = logging.getLogger("shell-runtime-test")
-    runtime = ShellRuntime(activation_reason="test", logger=logger, timeout_seconds=10)
+    runtime = _runtime(timeout_seconds=10)
 
     # Use different exit commands based on platform
     if platform.system() == "Windows":
@@ -1338,13 +1279,7 @@ async def test_execute_command_with_exit_code() -> None:
 
 @pytest.mark.asyncio
 async def test_execute_shell_returns_structured_output(tmp_path: Path) -> None:
-    logger = logging.getLogger("shell-runtime-test")
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logger,
-        timeout_seconds=10,
-        config=Settings(shell_execution=ShellSettings(show_bash=False)),
-    )
+    runtime = _runtime(timeout_seconds=10, config=_shell_config(show_bash=False))
 
     script = (
         "import os, pathlib, sys; "
@@ -1370,12 +1305,8 @@ async def test_set_working_directory_updates_execute_shell_cwd(tmp_path: Path) -
     updated_dir = tmp_path / "updated"
     initial_dir.mkdir()
     updated_dir.mkdir()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        timeout_seconds=10,
-        working_directory=initial_dir,
-        config=Settings(shell_execution=ShellSettings(show_bash=False)),
+    runtime = _runtime(
+        timeout_seconds=10, working_directory=initial_dir, config=_shell_config(show_bash=False)
     )
 
     runtime.set_working_directory(updated_dir)
@@ -1396,12 +1327,8 @@ async def test_shell_recovers_after_workspace_directory_is_replaced(
     previous_cwd = Path.cwd()
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-cwd-recovery-test"),
-        timeout_seconds=10,
-        working_directory=workspace,
-        config=Settings(shell_execution=ShellSettings(show_bash=False)),
+    runtime = _runtime(
+        timeout_seconds=10, working_directory=workspace, config=_shell_config(show_bash=False)
     )
 
     try:
@@ -1433,12 +1360,8 @@ async def test_shell_recovers_to_parent_when_workspace_directory_remains_deleted
     previous_cwd = Path.cwd()
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-cwd-parent-recovery-test"),
-        timeout_seconds=10,
-        working_directory=workspace,
-        config=Settings(shell_execution=ShellSettings(show_bash=False)),
+    runtime = _runtime(
+        timeout_seconds=10, working_directory=workspace, config=_shell_config(show_bash=False)
     )
 
     try:
@@ -1458,12 +1381,7 @@ async def test_shell_recovers_to_parent_when_workspace_directory_remains_deleted
 @pytest.mark.asyncio
 async def test_shared_shell_environment_preserves_runtime_working_directory() -> None:
     environment = _RecordingShellEnvironment(cwd="/workspace")
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        working_directory=Path("/agent-cwd"),
-        shell_environment=environment,
-    )
+    runtime = _runtime(working_directory=Path("/agent-cwd"), shell_environment=environment)
 
     await runtime.execute_shell("pwd")
 
@@ -1477,12 +1395,7 @@ async def test_shared_shell_environment_preserves_runtime_working_directory() ->
 @pytest.mark.asyncio
 async def test_execute_tool_uses_runtime_working_directory_with_shared_environment() -> None:
     environment = _RecordingShellEnvironment(cwd="/workspace")
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        working_directory=Path("/agent-cwd"),
-        shell_environment=environment,
-    )
+    runtime = _runtime(working_directory=Path("/agent-cwd"), shell_environment=environment)
 
     result = await runtime.execute({"command": "pwd"})
 
@@ -1497,12 +1410,7 @@ async def test_execute_tool_uses_runtime_working_directory_with_shared_environme
 @pytest.mark.asyncio
 async def test_execute_honors_per_call_cwd_and_yield_options() -> None:
     environment = _RecordingShellEnvironment(cwd="/workspace")
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        working_directory=Path("/agent-cwd"),
-        shell_environment=environment,
-    )
+    runtime = _runtime(working_directory=Path("/agent-cwd"), shell_environment=environment)
 
     result = await runtime.execute(
         {
@@ -1522,12 +1430,7 @@ async def test_execute_honors_per_call_cwd_and_yield_options() -> None:
 @pytest.mark.asyncio
 async def test_execute_resolves_relative_per_call_cwd_against_active_working_directory() -> None:
     environment = _RecordingShellEnvironment(cwd="/workspace")
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        working_directory=Path("/agent-cwd"),
-        shell_environment=environment,
-    )
+    runtime = _runtime(working_directory=Path("/agent-cwd"), shell_environment=environment)
 
     result = await runtime.execute(
         {
@@ -1544,11 +1447,7 @@ async def test_execute_resolves_relative_per_call_cwd_against_active_working_dir
 @pytest.mark.asyncio
 async def test_execute_rejects_unknown_arguments_without_running() -> None:
     environment = _RecordingShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=environment,
-    )
+    runtime = _runtime(shell_environment=environment)
 
     timeout_result = await runtime.execute({"command": "touch /tmp/nope", "timeout": 120000})
     unknown_result = await runtime.execute({"command": "touch /tmp/nope", "stream": True})
@@ -1556,24 +1455,15 @@ async def test_execute_rejects_unknown_arguments_without_running() -> None:
     assert timeout_result.is_error is True
     assert unknown_result.is_error is True
     assert environment.requests == []
-    assert timeout_result.content is not None
-    assert isinstance(timeout_result.content[0], TextContent)
-    assert "omit it to use the bounded foreground total-runtime cap" in (
-        timeout_result.content[0].text
-    )
-    assert "background=true to return a live process ID promptly" in (
-        timeout_result.content[0].text
-    )
+    timeout_result_text = _result_text(timeout_result)
+    assert "omit it to use the bounded foreground total-runtime cap" in (timeout_result_text)
+    assert "background=true to return a live process ID promptly" in (timeout_result_text)
 
 
 @pytest.mark.asyncio
 async def test_execute_rejects_idle_yield_over_thirty_seconds() -> None:
     environment = _RecordingShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=environment,
-    )
+    runtime = _runtime(shell_environment=environment)
 
     result = await runtime.execute({"command": "sleep 3600", "yield_after_idle_sec": 31})
 
@@ -1587,9 +1477,7 @@ async def test_execute_rejects_idle_yield_over_thirty_seconds() -> None:
 @pytest.mark.asyncio
 async def test_silent_command_yields_alive_then_poll_reports_completion() -> None:
     environment = _ManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
+    runtime = _runtime(
         shell_environment=environment,
         idle_yield_seconds=0.05,
         foreground_yield_seconds=0.5,
@@ -1617,15 +1505,12 @@ async def test_silent_command_yields_alive_then_poll_reports_completion() -> Non
     assert disabled_auto_await["outcome"] == "disabled"
 
     running_poll = await runtime.poll_process({"process_id": "process-1"})
-    assert running_poll.content is not None
-    assert isinstance(running_poll.content[0], TextContent)
-    assert "Command is still running; no completion result is available yet." in (
-        running_poll.content[0].text
-    )
-    assert "Next: call `process` with action='wait' or 'status'." in (running_poll.content[0].text)
-    assert "because it is still running" not in running_poll.content[0].text
-    assert "output_activity: 0 lines / 0 bytes since last poll" in (running_poll.content[0].text)
-    assert "no output observed for" in running_poll.content[0].text
+    running_poll_text = _result_text(running_poll)
+    assert "Command is still running; no completion result is available yet." in (running_poll_text)
+    assert "Next: call `process` with action='wait' or 'status'." in (running_poll_text)
+    assert "because it is still running" not in running_poll_text
+    assert "output_activity: 0 lines / 0 bytes since last poll" in (running_poll_text)
+    assert "no output observed for" in running_poll_text
     running_metadata = (running_poll.meta or {})[FAST_AGENT_SHELL_PROCESS_METADATA]
     assert running_metadata["output_bytes_since_last_poll"] == 0
     assert running_metadata["seconds_since_last_output"] >= 0
@@ -1636,10 +1521,9 @@ async def test_silent_command_yields_alive_then_poll_reports_completion() -> Non
     poll_result = await runtime.poll_process({"process_id": "process-1", "wait_sec": 1})
 
     assert poll_result.is_error is False
-    assert poll_result.content is not None
-    assert isinstance(poll_result.content[0], TextContent)
-    assert "managed complete" in poll_result.content[0].text
-    assert "process exit code was 0" in poll_result.content[0].text
+    poll_result_text = _result_text(poll_result)
+    assert "managed complete" in poll_result_text
+    assert "process exit code was 0" in poll_result_text
     assert tool_result_display_metadata(poll_result).get("output_line_count") == 1
 
 
@@ -1647,8 +1531,7 @@ async def test_silent_command_yields_alive_then_poll_reports_completion() -> Non
 async def test_foreground_auto_await_returns_completion_after_idle_yield() -> None:
     environment = _ManagedShellEnvironment()
     logger = RecordingFastLogger()
-    runtime = ShellRuntime(
-        activation_reason="test",
+    runtime = _runtime(
         logger=logger,
         shell_environment=environment,
         idle_yield_seconds=0.01,
@@ -1690,9 +1573,7 @@ async def test_foreground_auto_await_returns_completion_after_idle_yield() -> No
 async def test_foreground_auto_await_returns_failure_after_initial_yield() -> None:
     environment = _ManagedShellEnvironment()
     environment.exit_code = 7
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
+    runtime = _runtime(
         shell_environment=environment,
         idle_yield_seconds=0.01,
         foreground_yield_seconds=1,
@@ -1716,9 +1597,7 @@ async def test_foreground_auto_await_returns_failure_after_initial_yield() -> No
 @pytest.mark.asyncio
 async def test_foreground_auto_await_returns_completion_after_total_runtime_yield() -> None:
     environment = _ActiveManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
+    runtime = _runtime(
         shell_environment=environment,
         idle_yield_seconds=0.2,
         foreground_yield_seconds=0.03,
@@ -1744,9 +1623,7 @@ async def test_foreground_auto_await_returns_completion_after_total_runtime_yiel
 @pytest.mark.asyncio
 async def test_foreground_auto_await_returns_live_process_at_cap_without_stopping() -> None:
     environment = _ManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
+    runtime = _runtime(
         shell_environment=environment,
         idle_yield_seconds=0.01,
         foreground_yield_seconds=1,
@@ -1791,9 +1668,7 @@ async def test_foreground_auto_await_returns_live_process_at_cap_without_stoppin
 @pytest.mark.asyncio
 async def test_foreground_auto_await_does_not_restart_budget_after_initial_yield() -> None:
     environment = _ManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
+    runtime = _runtime(
         shell_environment=environment,
         idle_yield_seconds=0.02,
         foreground_yield_seconds=1,
@@ -1821,9 +1696,7 @@ async def test_foreground_auto_await_does_not_restart_budget_after_initial_yield
 @pytest.mark.asyncio
 async def test_foreground_auto_await_preserves_parallel_shell_execution() -> None:
     environment = _ParallelManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
+    runtime = _runtime(
         shell_environment=environment,
         idle_yield_seconds=0.01,
         foreground_yield_seconds=1,
@@ -1856,9 +1729,7 @@ async def test_foreground_auto_await_preserves_parallel_shell_execution() -> Non
 @pytest.mark.asyncio
 async def test_cancelling_foreground_auto_await_terminates_session_process() -> None:
     environment = _ManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
+    runtime = _runtime(
         shell_environment=environment,
         idle_yield_seconds=0.01,
         foreground_yield_seconds=1,
@@ -1885,9 +1756,7 @@ async def test_cancelling_foreground_auto_await_terminates_session_process() -> 
 @pytest.mark.asyncio
 async def test_stopping_during_foreground_auto_await_records_termination() -> None:
     environment = _ManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
+    runtime = _runtime(
         shell_environment=environment,
         idle_yield_seconds=0.01,
         foreground_yield_seconds=1,
@@ -1913,9 +1782,7 @@ async def test_stopping_during_foreground_auto_await_records_termination() -> No
 @pytest.mark.asyncio
 async def test_runtime_close_during_foreground_auto_await_records_termination() -> None:
     environment = _ManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
+    runtime = _runtime(
         shell_environment=environment,
         idle_yield_seconds=0.01,
         foreground_yield_seconds=1,
@@ -1934,6 +1801,47 @@ async def test_runtime_close_during_foreground_auto_await_records_termination() 
     assert metadata["process_status"] == "terminated"
     assert metadata["foreground_auto_await"]["outcome"] == "terminated"
     assert environment.cancelled is True
+
+
+@pytest.mark.asyncio
+async def test_runtime_close_releases_resource_observers_without_disrupting_sibling(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import shutil
+    import threading
+
+    # Identify only workers that actually sample this test's directory.
+    workers: set[threading.Thread] = set()
+    disk_usage = shutil.disk_usage
+
+    def record_disk_usage(path: str):
+        if path == str(tmp_path):
+            workers.add(threading.current_thread())
+        return disk_usage(path)
+
+    monkeypatch.setattr(shutil, "disk_usage", record_disk_usage)
+    first = _runtime(shell_environment=_LocalManagedShellEnvironment(), working_directory=tmp_path)
+    sibling = _runtime(
+        shell_environment=_LocalManagedShellEnvironment(), working_directory=tmp_path
+    )
+    with suppress_interactive_display("monitor_only"):
+        try:
+            try:
+                await first.execute({"command": "build", "background": True})
+                assert workers
+                await sibling.execute({"command": "install", "background": True})
+            finally:
+                await first.close()
+
+            result = await sibling.poll_process({"process_id": "process-1"})
+            metadata = (result.meta or {})[FAST_AGENT_SHELL_PROCESS_METADATA]
+            assert "disk_free_bytes" in metadata["resource_snapshot"]
+        finally:
+            await sibling.close()
+
+    for worker in workers:
+        await asyncio.to_thread(worker.join, timeout=1)
+        assert not worker.is_alive(), f"Idle resource observer survived close: {worker}"
 
 
 @pytest.mark.asyncio
@@ -1961,11 +1869,7 @@ async def test_poll_resource_warning_is_anchored_to_same_result(
 
     monkeypatch.setattr(shell_runtime_module, "sample_process_resources", sample)
     environment = _LocalManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=environment,
-    )
+    runtime = _runtime(shell_environment=environment)
     await runtime.execute({"command": "large install", "background": True})
 
     result = await runtime.poll_process({"process_id": "process-1"})
@@ -1995,11 +1899,7 @@ async def test_resource_sampler_timeout_and_error_do_not_delay_poll(
 
     monkeypatch.setattr(shell_runtime_module, "sample_process_resources", sample)
     environment = _LocalManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=environment,
-    )
+    runtime = _runtime(shell_environment=environment)
     await runtime.execute({"command": "large install", "background": True})
     started = time.monotonic()
 
@@ -2015,9 +1915,7 @@ async def test_resource_sampler_timeout_and_error_do_not_delay_poll(
 @pytest.mark.asyncio
 async def test_continuous_output_still_yields_at_foreground_ceiling() -> None:
     environment = _ActiveManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
+    runtime = _runtime(
         shell_environment=environment,
         idle_yield_seconds=0.2,
         foreground_yield_seconds=0.05,
@@ -2027,9 +1925,7 @@ async def test_continuous_output_still_yields_at_foreground_ceiling() -> None:
     result = await runtime.execute({"command": "chatty-build"})
 
     assert result.is_error is False
-    assert result.content is not None
-    assert isinstance(result.content[0], TextContent)
-    text = result.content[0].text
+    text = _result_text(result)
     assert "still working" in text
     assert "reached the foreground yield threshold" in text
     assert "process_id: process-1" in text
@@ -2042,11 +1938,7 @@ async def test_continuous_output_still_yields_at_foreground_ceiling() -> None:
 @pytest.mark.asyncio
 async def test_running_poll_with_new_output_is_not_suppressed() -> None:
     environment = _ActiveManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=environment,
-    )
+    runtime = _runtime(shell_environment=environment)
     await runtime.execute({"command": "chatty-build", "background": True})
     await asyncio.sleep(0.03)
 
@@ -2071,11 +1963,7 @@ async def test_poll_with_pending_output_reports_output_after_debounce(
         0.05,
     )
     environment = _BurstThenQuietShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=environment,
-    )
+    runtime = _runtime(shell_environment=environment)
     await runtime.execute({"command": "chatty-build", "background": True})
 
     started = time.monotonic()
@@ -2117,11 +2005,7 @@ async def test_continuous_output_waits_until_poll_deadline(
         0.02,
     )
     environment = _ActiveManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=environment,
-    )
+    runtime = _runtime(shell_environment=environment)
     await runtime.execute({"command": "chatty-build", "background": True})
 
     started = time.monotonic()
@@ -2144,13 +2028,8 @@ async def test_continuous_output_waits_until_poll_deadline(
 @pytest.mark.asyncio
 async def test_terminate_process_is_not_blocked_by_quiet_poll_wait() -> None:
     environment = _ManagedShellEnvironment()
-    settings = Settings(shell_execution=ShellSettings(process_poll_max_wait_seconds=600))
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=environment,
-        config=settings,
-    )
+    settings = _shell_config(process_poll_max_wait_seconds=600)
+    runtime = _runtime(shell_environment=environment, config=settings)
     await runtime.execute({"command": "slow-build", "background": True})
     poll_task = asyncio.create_task(
         runtime.poll_process(
@@ -2178,11 +2057,7 @@ async def test_terminate_process_is_not_blocked_by_quiet_poll_wait() -> None:
 @pytest.mark.asyncio
 async def test_poll_can_buffer_output_until_process_completes() -> None:
     environment = _ActiveManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=environment,
-    )
+    runtime = _runtime(shell_environment=environment)
     await runtime.execute({"command": "chatty-build", "background": True})
     await asyncio.sleep(0.03)
 
@@ -2218,11 +2093,7 @@ async def test_poll_can_buffer_output_until_process_completes() -> None:
 @pytest.mark.asyncio
 async def test_poll_can_buffer_output_until_deadline() -> None:
     environment = _ActiveManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=environment,
-    )
+    runtime = _runtime(shell_environment=environment)
     await runtime.execute({"command": "chatty-build", "background": True})
     await asyncio.sleep(0.03)
 
@@ -2251,10 +2122,7 @@ async def test_poll_can_buffer_output_until_deadline() -> None:
 
 @pytest.mark.asyncio
 async def test_poll_rejects_non_boolean_wake_on_output() -> None:
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-    )
+    runtime = _runtime()
 
     result = await runtime.poll_process(
         {
@@ -2272,12 +2140,7 @@ async def test_poll_rejects_non_boolean_wake_on_output() -> None:
 @pytest.mark.asyncio
 async def test_background_command_returns_handle_and_terminate_cancels_job() -> None:
     environment = _ManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=environment,
-        config=Settings(shell_execution=ShellSettings(tool_profile="native")),
-    )
+    runtime = _runtime(shell_environment=environment, config=_shell_config(tool_profile="native"))
 
     with console.console.capture() as capture:
         result = await runtime.execute({"command": "server", "background": True})
@@ -2311,9 +2174,8 @@ async def test_background_command_returns_handle_and_terminate_cancels_job() -> 
         "process_status": "terminated",
     }
     assert environment.cancelled is True
-    assert terminate_result.content is not None
-    assert isinstance(terminate_result.content[0], TextContent)
-    assert "outcome: terminated" in terminate_result.content[0].text
+    terminate_result_text = _result_text(terminate_result)
+    assert "outcome: terminated" in terminate_result_text
     assert runtime.active_process_count == 0
     snapshots = await runtime.process_snapshots()
     assert snapshots[0].status == "terminated"
@@ -2324,11 +2186,7 @@ async def test_completed_process_snapshot_elapsed_time_stops_advancing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     environment = _ManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=environment,
-    )
+    runtime = _runtime(shell_environment=environment)
 
     await runtime.execute({"command": "quick task", "background": True})
     environment.release.set()
@@ -2353,11 +2211,7 @@ async def test_completed_process_snapshot_elapsed_time_stops_advancing(
 @pytest.mark.asyncio
 async def test_background_deferred_display_exposes_ordered_result() -> None:
     environment = _ManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=environment,
-    )
+    runtime = _runtime(shell_environment=environment)
 
     result = await runtime.execute(
         {"command": "server", "background": True},
@@ -2371,11 +2225,7 @@ async def test_background_deferred_display_exposes_ordered_result() -> None:
 @pytest.mark.asyncio
 async def test_terminate_process_reports_environment_cancellation_failure() -> None:
     environment = _FailedCancellationShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=environment,
-    )
+    runtime = _runtime(shell_environment=environment)
     await runtime.execute({"command": "server", "background": True})
 
     result = await runtime.terminate_process({"process_id": "process-1"})
@@ -2395,12 +2245,7 @@ async def test_terminate_process_reports_environment_cancellation_failure() -> N
 async def test_lifecycle_tool_calls_emit_correlated_progress() -> None:
     environment = _ManagedShellEnvironment()
     logger = RecordingFastLogger()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logger,
-        shell_environment=environment,
-        agent_name="assistant",
-    )
+    runtime = _runtime(logger=logger, shell_environment=environment, agent_name="assistant")
     await runtime.execute({"command": "server", "background": True})
     logger.info_calls.clear()
 
@@ -2439,12 +2284,7 @@ async def test_lifecycle_tool_calls_emit_correlated_progress() -> None:
 async def test_active_poll_emits_throttled_output_progress() -> None:
     environment = _BurstThenQuietShellEnvironment()
     logger = RecordingFastLogger()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logger,
-        shell_environment=environment,
-        agent_name="assistant",
-    )
+    runtime = _runtime(logger=logger, shell_environment=environment, agent_name="assistant")
     await runtime.execute({"command": "server", "background": True})
     logger.info_calls.clear()
 
@@ -2480,7 +2320,7 @@ async def test_active_poll_emits_throttled_output_progress() -> None:
     assert update["tool_event"] == "progress"
     assert update["details"] == "process-1"
     assert update["process_id"] == "process-1"
-    assert update["process_wait_seconds"] in {0, 1}
+    assert update["process_wait_seconds"] == 1
     assert update["process_has_observed_output"] is True
     assert update["process_seconds_since_last_output"] == 0
     assert update["process_total_output_bytes"] == len("burst output\n")
@@ -2496,12 +2336,7 @@ async def test_active_poll_emits_throttled_output_progress() -> None:
 async def test_chatty_poll_coalesces_output_progress_and_refreshes_totals() -> None:
     environment = _ActiveManagedShellEnvironment()
     logger = RecordingFastLogger()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logger,
-        shell_environment=environment,
-        agent_name="assistant",
-    )
+    runtime = _runtime(logger=logger, shell_environment=environment, agent_name="assistant")
     await runtime.execute({"command": "server", "background": True})
     logger.info_calls.clear()
 
@@ -2534,96 +2369,47 @@ async def test_chatty_poll_coalesces_output_progress_and_refreshes_totals() -> N
 
 
 @pytest.mark.asyncio
-async def test_runtime_close_detaches_default_background_process() -> None:
+@pytest.mark.parametrize(
+    ("lifecycle", "terminated"),
+    [
+        pytest.param(None, False, id="default-detaches"),
+        pytest.param("session", True, id="explicit-session-terminates"),
+        pytest.param("persistent", False, id="persistent-detaches"),
+    ],
+)
+async def test_runtime_close_applies_background_lifecycle(
+    lifecycle: str | None, terminated: bool
+) -> None:
     environment = _ManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=environment,
-    )
+    runtime = _runtime(shell_environment=environment)
+    arguments: dict[str, Any] = {"command": "server", "background": True}
+    if lifecycle is not None:
+        arguments["lifecycle"] = lifecycle
 
-    await runtime.execute({"command": "server", "background": True})
+    await runtime.execute(arguments)
     await runtime.close()
 
-    assert environment.cancelled is False
-    assert environment.requests[0].terminate_on_cancel is False
-    assert environment.requests[0].detach is True
+    assert environment.cancelled is terminated
+    assert environment.requests[0].detach is not terminated
+    if not terminated:
+        assert environment.requests[0].terminate_on_cancel is False
 
 
 @pytest.mark.asyncio
-async def test_runtime_close_terminates_explicit_session_process() -> None:
-    environment = _ManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=environment,
-    )
+@pytest.mark.parametrize(
+    ("environment_type", "command"),
+    [
+        pytest.param(_ManagedShellEnvironment, "server", id="running"),
+        pytest.param(_RecordingShellEnvironment, "quick", id="completed"),
+    ],
+)
+async def test_background_result_reports_effective_persistent_lifecycle(
+    environment_type: type[_ManagedShellEnvironment] | type[_RecordingShellEnvironment],
+    command: str,
+) -> None:
+    runtime = _runtime(shell_environment=environment_type())
 
-    await runtime.execute(
-        {
-            "command": "server",
-            "background": True,
-            "lifecycle": "session",
-        }
-    )
-    await runtime.close()
-
-    assert environment.cancelled is True
-    assert environment.requests[0].detach is False
-
-
-@pytest.mark.asyncio
-async def test_runtime_close_detaches_persistent_process() -> None:
-    environment = _ManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=environment,
-    )
-
-    await runtime.execute(
-        {
-            "command": "server",
-            "background": True,
-            "lifecycle": "persistent",
-        }
-    )
-    await runtime.close()
-
-    assert environment.cancelled is False
-    assert environment.requests[0].terminate_on_cancel is False
-    assert environment.requests[0].detach is True
-
-
-@pytest.mark.asyncio
-async def test_background_result_reports_effective_persistent_lifecycle() -> None:
-    environment = _ManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=environment,
-    )
-
-    result = await runtime.execute({"command": "server", "background": True})
-
-    assert result.content is not None
-    assert isinstance(result.content[0], TextContent)
-    assert "effective_lifecycle: persistent" in result.content[0].text
-    metadata = (result.meta or {})[FAST_AGENT_SHELL_PROCESS_METADATA]
-    assert metadata["lifecycle"] == "persistent"
-    await runtime.close()
-
-
-@pytest.mark.asyncio
-async def test_completed_background_result_reports_effective_lifecycle() -> None:
-    environment = _RecordingShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=environment,
-    )
-
-    result = await runtime.execute({"command": "quick", "background": True})
+    result = await runtime.execute({"command": command, "background": True})
 
     assert result.content is not None
     assert isinstance(result.content[0], TextContent)
@@ -2636,11 +2422,9 @@ async def test_completed_background_result_reports_effective_lifecycle() -> None
 @pytest.mark.asyncio
 async def test_automatically_yielded_foreground_process_remains_session_scoped() -> None:
     environment = _ManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
+    runtime = _runtime(
         shell_environment=environment,
-        config=Settings(shell_execution=ShellSettings(tool_profile="minimal_process")),
+        config=_shell_config(tool_profile="minimal_process"),
         idle_yield_seconds=0.05,
         foreground_yield_seconds=0.5,
         foreground_auto_await_max_seconds=0,
@@ -2664,11 +2448,7 @@ async def test_runtime_close_prints_running_process_ids(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     environment = _ManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=environment,
-    )
+    runtime = _runtime(shell_environment=environment)
     print_calls: list[str] = []
 
     def record_print(*messages: object, **kwargs: object) -> None:
@@ -2689,11 +2469,7 @@ async def test_runtime_close_prints_running_process_ids(
 @pytest.mark.asyncio
 async def test_terminate_process_overrides_persistent_lifecycle() -> None:
     environment = _ManagedShellEnvironment()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=environment,
-    )
+    runtime = _runtime(shell_environment=environment)
 
     await runtime.execute(
         {
@@ -2719,11 +2495,7 @@ async def test_local_persistent_process_survives_runtime_close(tmp_path: Path) -
         "time.sleep(60)\n",
         encoding="utf-8",
     )
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        working_directory=tmp_path,
-    )
+    runtime = _runtime(working_directory=tmp_path)
 
     try:
         await runtime.execute(
@@ -2747,11 +2519,99 @@ async def test_local_persistent_process_survives_runtime_close(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
-async def test_execute_rejects_invalid_argument_payloads() -> None:
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
+@pytest.mark.skipif(platform.system() == "Windows", reason="Unix process persistence")
+@pytest.mark.parametrize("use_durable_root", [True, False], ids=["durable-root", "no-home"])
+async def test_ptc_shell_background_survives_close_while_foreground_terminates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_durable_root: bool,
+) -> None:
+    from fast_agent.agents.agent_types import AgentConfig
+    from fast_agent.agents.mcp_shell_controller import McpShellController
+    from fast_agent.core.logging.logger import get_logger
+
+    bg_pid_path = tmp_path / "bg_server.pid"
+    fg_pid_path = tmp_path / "fg_worker.pid"
+    bg_script = tmp_path / "bg_server.py"
+    fg_script = tmp_path / "fg_worker.py"
+    for script_path, pid_path in ((bg_script, bg_pid_path), (fg_script, fg_pid_path)):
+        script_path.write_text(
+            "import os, pathlib, time\n"
+            f"pathlib.Path({str(pid_path)!r}).write_text(str(os.getpid()))\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr(shell_runtime_module, "BACKGROUND_LAUNCH_SETTLE_SECONDS", 0.05)
+
+    runtime = _runtime(
+        working_directory=tmp_path,
+        durable_process_root=tmp_path / "processes" if use_durable_root else None,
+        idle_yield_seconds=0.02,
+        foreground_yield_seconds=1,
+        foreground_auto_await_max_seconds=0.05,
     )
+    runtime.set_tool_profile("luna_exec", canonical_ptc=True)
+
+    controller = McpShellController(
+        name="test-agent",
+        config=AgentConfig(name="test-agent", shell=True, cwd=tmp_path),
+        context=None,
+        logger=get_logger(__name__),
+        host=cast("Any", object()),
+        record_warning=lambda message, *, surface=None: None,
+    )
+    controller.shell_runtime = runtime
+    controller.shell_runtime_enabled = True
+
+    try:
+        bg_result = await runtime.execute(
+            {"command": f'"{sys.executable}" "{bg_script}"', "background": True}
+        )
+        assert not bg_result.is_error
+
+        fg_result = await runtime.execute(
+            {"command": f'"{sys.executable}" "{fg_script}"', "background": False}
+        )
+        assert not fg_result.is_error
+        fg_meta = shell_runtime_module.process_result_metadata(fg_result)
+        assert fg_meta is not None
+        assert fg_meta.get("process_status") == "running"
+        assert fg_meta.get("lifecycle") == "session"
+
+        for pid_path in (bg_pid_path, fg_pid_path):
+            for _ in range(100):
+                if pid_path.exists():
+                    break
+                await asyncio.sleep(0.01)
+            assert pid_path.exists()
+
+        bg_pid = int(bg_pid_path.read_text(encoding="utf-8"))
+        fg_pid = int(fg_pid_path.read_text(encoding="utf-8"))
+
+        await controller.close()
+
+        # Background persistent process survives close().
+        os.kill(bg_pid, 0)
+
+        # Auto-yielded foreground (background=false) process is terminated on close().
+        fg_exited = False
+        for _ in range(100):
+            try:
+                os.kill(fg_pid, 0)
+            except ProcessLookupError:
+                fg_exited = True
+                break
+            await asyncio.sleep(0.02)
+        assert fg_exited is True
+    finally:
+        _terminate_pid(bg_pid_path)
+        _terminate_pid(fg_pid_path)
+
+
+@pytest.mark.asyncio
+async def test_execute_rejects_invalid_argument_payloads() -> None:
+    runtime = _runtime()
 
     invalid_results = [
         await runtime.execute(None),
@@ -2792,20 +2652,12 @@ async def test_execute_rejects_invalid_argument_payloads() -> None:
 
 @pytest.mark.asyncio
 async def test_execute_reports_informative_truncation_summary() -> None:
-    logger = logging.getLogger("shell-runtime-test")
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logger,
-        timeout_seconds=10,
-        output_byte_limit=120,
-    )
+    runtime = _runtime(timeout_seconds=10, output_byte_limit=120)
 
     long_echo = "echo " + ("x" * 2000)
     result = await runtime.execute({"command": long_echo})
 
-    assert result.content is not None
-    assert isinstance(result.content[0], TextContent)
-    text = result.content[0].text
+    text = _result_text(result)
     assert "[Output truncated: showing first" in text
     assert "Increase shell_execution.output_byte_limit to retain more." in text
     assert "omitted" in text
@@ -2815,26 +2667,20 @@ async def test_execute_reports_informative_truncation_summary() -> None:
 async def test_execute_retains_truncated_output_until_runtime_close(
     tmp_path: Path,
 ) -> None:
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
+    runtime = _runtime(
         timeout_seconds=10,
         output_byte_limit=80,
-        config=Settings(
-            shell_execution=ShellSettings(
-                show_bash=False,
-                retain_truncated_output=True,
-                retained_output_max_bytes=4096,
-                retained_output_temp_directory=tmp_path,
-            )
+        config=_shell_config(
+            show_bash=False,
+            retain_truncated_output=True,
+            retained_output_max_bytes=4096,
+            retained_output_temp_directory=tmp_path,
         ),
     )
 
     result = await runtime.execute({"command": f"{sys.executable} -c \"print('x' * 2000)\""})
 
-    assert result.content is not None
-    assert isinstance(result.content[0], TextContent)
-    text = result.content[0].text
+    text = _result_text(result)
     assert "Use read_text_file for selected line ranges" in text
     retained_directory = runtime._retained_output_directory
     assert retained_directory is not None
@@ -2850,26 +2696,20 @@ async def test_execute_retains_truncated_output_until_runtime_close(
 async def test_execute_retained_output_reports_quota(
     tmp_path: Path,
 ) -> None:
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
+    runtime = _runtime(
         timeout_seconds=10,
         output_byte_limit=80,
-        config=Settings(
-            shell_execution=ShellSettings(
-                show_bash=False,
-                retain_truncated_output=True,
-                retained_output_max_bytes=128,
-                retained_output_temp_directory=tmp_path,
-            )
+        config=_shell_config(
+            show_bash=False,
+            retain_truncated_output=True,
+            retained_output_max_bytes=128,
+            retained_output_temp_directory=tmp_path,
         ),
     )
 
     result = await runtime.execute({"command": f"{sys.executable} -c \"print('x' * 2000)\""})
 
-    assert result.content is not None
-    assert isinstance(result.content[0], TextContent)
-    text = result.content[0].text
+    text = _result_text(result)
     assert "temporary-file quota was reached" in text
     retained_directory = runtime._retained_output_directory
     assert retained_directory is not None
@@ -2887,19 +2727,15 @@ async def test_remote_execute_routes_retained_output_through_process(
         stream_output=True,
         stdout="x" * 2000,
     )
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
+    runtime = _runtime(
         timeout_seconds=10,
         output_byte_limit=80,
         shell_environment=environment,
-        config=Settings(
-            shell_execution=ShellSettings(
-                show_bash=False,
-                retain_truncated_output=True,
-                retained_output_max_bytes=4096,
-                retained_output_temp_directory=tmp_path,
-            )
+        config=_shell_config(
+            show_bash=False,
+            retain_truncated_output=True,
+            retained_output_max_bytes=4096,
+            retained_output_temp_directory=tmp_path,
         ),
     )
 
@@ -2985,21 +2821,16 @@ def test_shell_output_accepts_raw_byte_counts_from_spool_reader() -> None:
 
 @pytest.mark.asyncio
 async def test_execute_truncated_result_includes_tail() -> None:
-    logger = logging.getLogger("shell-runtime-test")
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logger,
+    runtime = _runtime(
         timeout_seconds=10,
         output_byte_limit=80,
-        config=Settings(shell_execution=ShellSettings(show_bash=False)),
+        config=_shell_config(show_bash=False),
     )
 
     script = "for i in range(30): print(f'line-{i:02d}')"
     result = await runtime.execute({"command": f"{sys.executable} -c {script!r}"})
 
-    assert result.content is not None
-    assert isinstance(result.content[0], TextContent)
-    text = result.content[0].text
+    text = _result_text(result)
     assert "line-00" in text
     assert "line-29" in text
     assert "last" in text
@@ -3008,77 +2839,68 @@ async def test_execute_truncated_result_includes_tail() -> None:
 
 
 @pytest.mark.asyncio
-async def test_execute_honors_per_call_output_byte_limit() -> None:
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
+@pytest.mark.parametrize(
+    ("configured_limit", "chars", "per_call_limit", "shown_bytes"),
+    [
+        pytest.param(1000, 2000, 80, 40, id="honors-per-call-limit"),
+        pytest.param(None, 40000, 50_000, 16500, id="clamps-oversized-per-call-limit"),
+    ],
+)
+async def test_execute_applies_per_call_output_byte_limit(
+    configured_limit: int | None, chars: int, per_call_limit: int, shown_bytes: int
+) -> None:
+    runtime = _runtime(
         timeout_seconds=10,
-        output_byte_limit=1000,
-        config=Settings(shell_execution=ShellSettings(show_bash=False)),
+        output_byte_limit=configured_limit,
+        config=_shell_config(show_bash=False),
     )
 
     result = await runtime.execute(
         {
-            "command": f"{sys.executable} -c \"print('x' * 2000)\"",
-            "output_byte_limit": 80,
+            "command": f"{sys.executable} -c \"print('x' * {chars})\"",
+            "output_byte_limit": per_call_limit,
         }
     )
 
     assert result.is_error is False
-    assert result.content is not None
-    assert isinstance(result.content[0], TextContent)
-    text = result.content[0].text
+    text = _result_text(result)
     assert "[Output truncated:" in text
-    assert "showing first 40 bytes and last 40 bytes" in text
+    assert f"showing first {shown_bytes} bytes and last {shown_bytes} bytes" in text
     assert "process exit code was 0" in text
 
 
 @pytest.mark.asyncio
-async def test_execute_clamps_oversized_per_call_output_byte_limit() -> None:
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        timeout_seconds=10,
-        config=Settings(shell_execution=ShellSettings(show_bash=False)),
+@pytest.mark.parametrize(
+    ("timeout_seconds", "byte_limit", "script", "max_text_bytes"),
+    [
+        pytest.param(5, 256, "print('x' * 70000)", None, id="overlong-lines-without-timeout"),
+        pytest.param(
+            10,
+            1024,
+            "import sys; sys.stdout.buffer.write(b'x' * 5_000_000)",
+            5_000,
+            id="huge-output-low-byte-limit",
+        ),
+    ],
+)
+async def test_execute_truncates_large_output_and_exits_cleanly(
+    timeout_seconds: int, byte_limit: int, script: str, max_text_bytes: int | None
+) -> None:
+    runtime = _runtime(
+        timeout_seconds=timeout_seconds,
+        output_byte_limit=byte_limit,
+        config=_shell_config(show_bash=False),
     )
 
-    result = await runtime.execute(
-        {
-            "command": f"{sys.executable} -c \"print('x' * 40000)\"",
-            "output_byte_limit": 50_000,
-        }
-    )
+    result = await runtime.execute({"command": f'"{sys.executable}" -c "{script}"'})
 
     assert result.is_error is False
-    assert result.content is not None
-    assert isinstance(result.content[0], TextContent)
-    text = result.content[0].text
-    assert "[Output truncated:" in text
-    assert "showing first 16500 bytes and last 16500 bytes" in text
-    assert "process exit code was 0" in text
-
-
-@pytest.mark.asyncio
-async def test_execute_handles_overlong_output_lines_without_timeout() -> None:
-    logger = logging.getLogger("shell-runtime-test")
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logger,
-        timeout_seconds=5,
-        output_byte_limit=256,
-        config=Settings(shell_execution=ShellSettings(show_bash=False)),
-    )
-
-    command = f'"{sys.executable}" -c "print(\'x\' * 70000)"'
-    result = await runtime.execute({"command": command})
-
-    assert result.is_error is False
-    assert result.content is not None
-    assert isinstance(result.content[0], TextContent)
-    text = result.content[0].text
+    text = _result_text(result)
     assert "timeout after" not in text
     assert "process exit code was 0" in text
     assert "[Output truncated: showing first" in text
+    if max_text_bytes is not None:
+        assert len(text.encode("utf-8")) < max_text_bytes
 
 
 @pytest.mark.asyncio
@@ -3088,13 +2910,7 @@ async def test_execute_returns_when_descendant_keeps_pipe_open(
 ) -> None:
     monkeypatch.setattr(local_shell_executor, "_IO_DRAIN_TIMEOUT_SECONDS", 0.1)
     monkeypatch.setattr(shell_runtime_module, "_IO_DRAIN_TIMEOUT_SECONDS", 0.1)
-    logger = logging.getLogger("shell-runtime-test")
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logger,
-        timeout_seconds=10,
-        config=Settings(shell_execution=ShellSettings(show_bash=False)),
-    )
+    runtime = _runtime(timeout_seconds=10, config=_shell_config(show_bash=False))
     pid_path = tmp_path / "descendant.pid"
     script_path = tmp_path / "hold_pipe.py"
     script_path.write_text(
@@ -3123,9 +2939,7 @@ async def test_execute_returns_when_descendant_keeps_pipe_open(
 
     assert elapsed < 1
     assert result.is_error is False
-    assert result.content is not None
-    assert isinstance(result.content[0], TextContent)
-    text = result.content[0].text
+    text = _result_text(result)
     assert "parent exiting" in text
     assert "Output collection stopped after" in text
     assert "process exit code was 0" in text
@@ -3154,7 +2968,7 @@ async def test_direct_executor_timeout_with_inherited_pipe_does_not_hang(
         timeout_seconds=0.1,
         warning_interval_seconds=10,
         working_directory=tmp_path,
-        config=Settings(shell_execution=ShellSettings(show_bash=False)),
+        config=_shell_config(show_bash=False),
     )
     pid_path = tmp_path / "descendant.pid"
     script_path = tmp_path / "timeout_hold_pipe.py"
@@ -3176,56 +2990,35 @@ async def test_direct_executor_timeout_with_inherited_pipe_does_not_hang(
         encoding="utf-8",
     )
 
-    started = time.monotonic()
+    async def wait_for_descendant(_pid: int | None) -> None:
+        # on_started runs before the idle watchdog. Don't charge interpreter
+        # startup to the 100 ms timeout intended for the inherited pipe.
+        while not pid_path.exists() or not pid_path.read_text():
+            await asyncio.sleep(0.01)
+        deadline.reschedule(asyncio.get_running_loop().time() + 1)
+
+    callbacks = Mock(spec=ShellExecutionCallbacks)
+    callbacks.on_started.side_effect = wait_for_descendant
     try:
-        execution = await executor.execute(
-            ShellExecutionRequest(command=f'"{sys.executable}" "{script_path}"')
-        )
+        async with asyncio.timeout(5) as deadline:
+            execution = await executor.execute(
+                ShellExecutionRequest(command=f'"{sys.executable}" "{script_path}"'),
+                callbacks=callbacks,
+            )
     finally:
         _terminate_pid(pid_path)
-    elapsed = time.monotonic() - started
 
-    assert elapsed < 1
     assert execution.timed_out is True
     assert execution.io_drain_timed_out is True
     assert "before idle timeout" in execution.result.stdout
 
 
 @pytest.mark.asyncio
-async def test_execute_huge_output_exits_cleanly_with_low_byte_limit() -> None:
-    logger = logging.getLogger("shell-runtime-test")
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logger,
-        timeout_seconds=10,
-        output_byte_limit=1024,
-        config=Settings(shell_execution=ShellSettings(show_bash=False)),
-    )
-
-    command = f'"{sys.executable}" -c "import sys; sys.stdout.buffer.write(b\'x\' * 5_000_000)"'
-    result = await runtime.execute({"command": command})
-
-    assert result.is_error is False
-    assert result.content is not None
-    assert isinstance(result.content[0], TextContent)
-    text = result.content[0].text
-    assert "process exit code was 0" in text
-    assert "[Output truncated: showing first" in text
-    assert len(text.encode("utf-8")) < 5_000
-
-
-@pytest.mark.asyncio
 async def test_execute_with_missing_working_directory_returns_actionable_error(
     tmp_path: Path,
 ) -> None:
-    logger = logging.getLogger("shell-runtime-test")
     missing_dir = tmp_path / "missing-dir"
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logger,
-        timeout_seconds=10,
-        working_directory=missing_dir,
-    )
+    runtime = _runtime(timeout_seconds=10, working_directory=missing_dir)
 
     result = await runtime.execute({"command": "pwd"})
 
@@ -3240,15 +3033,9 @@ async def test_execute_with_missing_working_directory_returns_actionable_error(
 async def test_execute_with_file_working_directory_returns_actionable_error(
     tmp_path: Path,
 ) -> None:
-    logger = logging.getLogger("shell-runtime-test")
     file_path = tmp_path / "not-a-directory.txt"
     file_path.write_text("x", encoding="utf-8")
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logger,
-        timeout_seconds=10,
-        working_directory=file_path,
-    )
+    runtime = _runtime(timeout_seconds=10, working_directory=file_path)
 
     result = await runtime.execute({"command": "pwd"})
 
@@ -3312,8 +3099,7 @@ async def test_windows_termination_escalates_after_ctrl_break_grace(
 @pytest.mark.asyncio
 async def test_execute_no_output_shows_compact_exit_banner_detail() -> None:
     """No-output commands should include compact '(no output)' + id detail."""
-    logger = logging.getLogger("shell-runtime-test")
-    runtime = ShellRuntime(activation_reason="test", logger=logger, timeout_seconds=10)
+    runtime = _runtime(timeout_seconds=10)
 
     command = "exit 0" if platform.system() == "Windows" else "true"
 
@@ -3333,9 +3119,7 @@ async def test_execute_no_output_shows_compact_exit_banner_detail() -> None:
 
 @pytest.mark.asyncio
 async def test_compact_tool_shell_defers_live_output_to_result_summary() -> None:
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
+    runtime = _runtime(
         config=Settings(),
         shell_environment=_DirectShellEnvironment(
             stream_output=True,
@@ -3353,48 +3137,31 @@ async def test_compact_tool_shell_defers_live_output_to_result_summary() -> None
 
 
 @pytest.mark.asyncio
-async def test_execute_direct_shell_displays_streamed_output_once() -> None:
-    logger = logging.getLogger("shell-runtime-test")
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logger,
-        shell_environment=_DirectShellEnvironment(stream_output=True),
-    )
+@pytest.mark.parametrize(
+    ("stream_output", "command", "output"),
+    [
+        pytest.param(True, "print-streamed", "streamed", id="streamed-once"),
+        pytest.param(False, "print-buffered", "buffered", id="buffered-when-not-streamed"),
+    ],
+)
+async def test_execute_direct_shell_displays_output_once(
+    stream_output: bool, command: str, output: str
+) -> None:
+    runtime = _runtime(shell_environment=_DirectShellEnvironment(stream_output=stream_output))
 
     with console.console.capture() as capture:
-        result = await runtime.execute_direct_shell("print-streamed")
+        result = await runtime.execute_direct_shell(command)
 
     rendered = capture.get()
-    assert result.stdout == "streamed\n"
-    assert rendered.count("streamed") == 1
-    assert "exit code" not in rendered
-
-
-@pytest.mark.asyncio
-async def test_execute_direct_shell_displays_buffered_output_when_adapter_does_not_stream() -> None:
-    logger = logging.getLogger("shell-runtime-test")
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logger,
-        shell_environment=_DirectShellEnvironment(stream_output=False),
-    )
-
-    with console.console.capture() as capture:
-        result = await runtime.execute_direct_shell("print-buffered")
-
-    rendered = capture.get()
-    assert result.stdout == "buffered\n"
-    assert rendered.count("buffered") == 1
+    assert result.stdout == f"{output}\n"
+    assert rendered.count(output) == 1
     assert "exit code" not in rendered
 
 
 @pytest.mark.asyncio
 async def test_execute_direct_shell_ignores_configured_display_line_limit() -> None:
-    logger = logging.getLogger("shell-runtime-test")
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logger,
-        config=Settings(shell_execution=ShellSettings(output_display_lines=5, show_bash=True)),
+    runtime = _runtime(
+        config=_shell_config(output_display_lines=5, show_bash=True),
         shell_environment=_DirectShellEnvironment(
             stream_output=True,
             stdout="0\n1\n2\n3\n4\n5\n6\n",
@@ -3413,10 +3180,7 @@ async def test_execute_direct_shell_ignores_configured_display_line_limit() -> N
 
 @pytest.mark.asyncio
 async def test_execute_direct_shell_displays_final_timeout_notice() -> None:
-    logger = logging.getLogger("shell-runtime-test")
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logger,
+    runtime = _runtime(
         shell_environment=_DirectShellEnvironment(stream_output=False, timed_out=True),
     )
 
@@ -3431,11 +3195,8 @@ async def test_execute_direct_shell_displays_final_timeout_notice() -> None:
 
 @pytest.mark.asyncio
 async def test_execute_direct_shell_does_not_duplicate_callback_timeout_notice() -> None:
-    logger = logging.getLogger("shell-runtime-test")
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logger,
-        shell_environment=_DirectShellEnvironment(stream_output=True, timed_out=True),
+    runtime = _runtime(
+        shell_environment=_DirectShellEnvironment(stream_output=True, timed_out=True)
     )
 
     with console.console.capture() as capture:
@@ -3449,10 +3210,7 @@ async def test_execute_direct_shell_does_not_duplicate_callback_timeout_notice()
 @pytest.mark.asyncio
 async def test_execute_live_display_truncates_with_head_and_tail_windows() -> None:
     """Live shell display should show head + marker + tail when line-limited."""
-    logger = logging.getLogger("shell-runtime-test")
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logger,
+    runtime = _runtime(
         timeout_seconds=10,
         config=Settings(
             logger=LoggerSettings(tool_display=ToolDisplaySettings(results="all")),
@@ -3484,8 +3242,7 @@ async def test_execute_live_display_truncates_with_head_and_tail_windows() -> No
 @pytest.mark.asyncio
 async def test_execute_deferred_display_suppresses_live_console_output() -> None:
     """When display is deferred, shell runtime should not stream output directly."""
-    logger = logging.getLogger("shell-runtime-test")
-    runtime = ShellRuntime(activation_reason="test", logger=logger, timeout_seconds=10)
+    runtime = _runtime(timeout_seconds=10)
 
     with console.console.capture() as capture:
         result = await runtime.execute(
@@ -3514,8 +3271,7 @@ async def test_suppressed_display_mode_hides_live_console_output(
     mode: InteractiveDisplayMode,
 ) -> None:
     """Nested display modes should suppress streamed shell output."""
-    logger = logging.getLogger("shell-runtime-test")
-    runtime = ShellRuntime(activation_reason="test", logger=logger, timeout_seconds=10)
+    runtime = _runtime(timeout_seconds=10)
 
     with suppress_interactive_display(mode):
         with console.console.capture() as capture:
@@ -3536,8 +3292,7 @@ async def test_execute_emits_shell_lifecycle_progress_events(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     logger = RecordingFastLogger()
-    runtime = ShellRuntime(
-        activation_reason="test",
+    runtime = _runtime(
         logger=logger,
         timeout_seconds=10,
         agent_name="assistant",
@@ -3595,12 +3350,7 @@ async def test_execute_emits_terminal_failed_progress_when_subprocess_start_fail
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     logger = RecordingFastLogger()
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logger,
-        timeout_seconds=10,
-        agent_name="assistant",
-    )
+    runtime = _runtime(logger=logger, timeout_seconds=10, agent_name="assistant")
 
     async def fail_shell(*args, **kwargs):
         raise RuntimeError("spawn failed")
@@ -3642,11 +3392,7 @@ async def test_process_wait_request_is_clamped_to_cache_warm_ceiling(
             process_poll_max_wait_seconds=configured_max,
         )
     )
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("wait-ceiling-test"),
-        config=Settings(shell_execution=shell_settings),
-    )
+    runtime = _runtime(config=Settings(shell_execution=shell_settings))
     process_tool = next(tool for tool in runtime.tools if tool.name == "process")
     assert process_tool.input_schema["properties"]["wait_sec"]["maximum"] == expected_wait
 
@@ -3663,11 +3409,7 @@ async def test_process_wait_request_is_clamped_to_cache_warm_ceiling(
 
 @pytest.mark.asyncio
 async def test_parallel_waits_on_one_process_run_once() -> None:
-    runtime = ShellRuntime(
-        activation_reason="test",
-        logger=logging.getLogger("shell-runtime-test"),
-        shell_environment=_ActiveManagedShellEnvironment(),
-    )
+    runtime = _runtime(shell_environment=_ActiveManagedShellEnvironment())
     await runtime.execute({"command": "chatty-build", "background": True})
     wait = {"process_id": "process-1", "wait_sec": 1}
 
@@ -3684,3 +3426,68 @@ async def test_parallel_waits_on_one_process_run_once() -> None:
     assert isinstance(follow_up.content[0], TextContent)
     assert "Skipped" not in follow_up.content[0].text
     await runtime.terminate_process({"process_id": "process-1"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(platform.system() == "Windows", reason="POSIX process-group survival check")
+async def test_background_true_survives_full_interpreter_exit_while_foreground_terminates(
+    tmp_path: Path,
+) -> None:
+    bg_pid_file = tmp_path / "bg.pid"
+    fg_pid_file = tmp_path / "fg.pid"
+    driver = tmp_path / "driver.py"
+    driver.write_text(
+        "import asyncio, logging, pathlib\n"
+        "from fast_agent.config import Settings, ShellSettings\n"
+        "from fast_agent.tools.shell_runtime import ShellRuntime\n"
+        "async def main() -> None:\n"
+        "    rt = ShellRuntime(\n"
+        "        activation_reason='exit-test',\n"
+        "        logger=logging.getLogger('exit-test'),\n"
+        "        foreground_yield_seconds=0.05,\n"
+        "        foreground_auto_await_max_seconds=0.05,\n"
+        "        config=Settings(shell_execution=ShellSettings(tool_profile='luna_exec')),\n"
+        "    )\n"
+        f"    await rt.call_tool('exec', {{'command': 'echo $$ > {bg_pid_file}; exec sleep 60', 'background': True}})\n"
+        f"    await rt.call_tool('exec', {{'command': 'echo $$ > {fg_pid_file}; exec sleep 60'}})\n"
+        "    await rt.close()\n"
+        "asyncio.run(main())\n",
+        encoding="utf-8",
+    )
+
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        str(driver),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await asyncio.wait_for(proc.communicate(), timeout=20.0)
+    assert proc.returncode == 0, stderr.decode("utf-8", errors="replace")
+
+    bg_pid = int(bg_pid_file.read_text(encoding="utf-8").strip())
+    fg_pid = int(fg_pid_file.read_text(encoding="utf-8").strip())
+    try:
+        # Persistent background=true process MUST still be alive after full Python exit.
+        os.kill(bg_pid, 0)
+
+        # Auto-yielded foreground process MUST be terminated on session exit.
+        fg_alive = True
+        for _ in range(20):
+            try:
+                os.kill(fg_pid, 0)
+            except ProcessLookupError:
+                fg_alive = False
+                break
+            await asyncio.sleep(0.05)
+        assert fg_alive is False
+    finally:
+        for pid in (bg_pid, fg_pid):
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass

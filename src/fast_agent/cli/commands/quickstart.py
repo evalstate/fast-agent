@@ -501,7 +501,7 @@ def tensorzero(
     # --- Find Source Directory ---
     use_as_file = False
     try:
-        # This path MUST match the "to" path from hatch_build.py
+        # This path MUST match the "to" path from scripts/hatch_build.py
         source_dir_traversable = (
             files("fast_agent").joinpath("resources").joinpath("examples").joinpath("tensorzero")
         )

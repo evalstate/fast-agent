@@ -2,16 +2,18 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from fast_agent.config import get_settings
 from fast_agent.constants import DEFAULT_HOME_DIR, FAST_AGENT_RUNTIME_HOME
-from fast_agent.llm.model_database import ModelDatabase
+from fast_agent.core.exceptions import ModelConfigError
 from fast_agent.llm.model_overlays import load_model_overlay_registry
 from fast_agent.llm.model_selection import CatalogModelEntry, ModelSelectionCatalog
-from fast_agent.llm.provider.anthropic.vertex_config import (
-    anthropic_vertex_ready,
+from fast_agent.llm.provider.anthropic.vertex_config import anthropic_vertex_ready
+from fast_agent.llm.provider.google.vertex_config import (
+    google_vertex_legacy_enabled,
+    google_vertex_ready,
 )
 from fast_agent.llm.provider_key_manager import ProviderKeyManager
 from fast_agent.llm.provider_types import Provider
@@ -22,7 +24,11 @@ from fast_agent.utils.huggingface_hub import get_huggingface_hub_token
 from fast_agent.utils.text import strip_str_to_none
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
+
+    from fast_agent.llm.compaction_support import CompactAt
+    from fast_agent.llm.model_overlays import LoadedModelOverlay
 
 ModelSource = Literal["curated", "all"]
 ModelAvailability = Literal["active", "attention", "inactive"]
@@ -36,6 +42,7 @@ PICKER_PROVIDER_ORDER: tuple[Provider, ...] = (
     Provider.ANTHROPIC,
     Provider.HUGGINGFACE,
     Provider.GOOGLE,
+    Provider.GOOGLE_VERTEX,
     Provider.XAI,
     Provider.META_AI,
     Provider.DEEPSEEK,
@@ -59,6 +66,10 @@ REFER_TO_DOCS_PROVIDERS: tuple[Provider, ...] = (
 )
 
 GENERIC_CUSTOM_MODEL_SENTINEL = "generic.__custom__"
+VERTEX_DOCTOR_COMMANDS = {
+    provider.config_name: f"fast-agent model doctor --provider {provider.config_name}"
+    for provider in (Provider.GOOGLE_VERTEX, Provider.ANTHROPIC_VERTEX)
+}
 LLAMACPP_PROVIDER_KEY = "llamacpp"
 LLAMACPP_IMPORT_SENTINEL = "llamacpp.__import__"
 PROVIDER_PREFIX_DELIMITERS = ("/", ".")
@@ -80,6 +91,8 @@ class ProviderOption:
     overlay_group: bool = False
     disabled_reason: str | None = None
     credential_label: str | None = None
+    oauth_pending: bool = False
+    oauth_ready: bool | None = None
 
     @property
     def option_key(self) -> str:
@@ -109,23 +122,27 @@ class ModelCapabilities:
     reasoning_values: tuple[str, ...]
     default_reasoning: str
     web_search_supported: bool
+    context_window: int | None
     supports_long_context: bool
+    long_context_enabled: bool
     long_context_window: int | None
     cache_ttl_default: str | None
+    compact_at: CompactAt | None = None
+
+
+@dataclass(frozen=True)
+class OverlayPickerAccess:
+    inherited_provider: Provider | None = None
+    credential_label: str | None = None
+    disabled_reason: str | None = None
+    session_bearer: bool = False
 
 
 @dataclass(frozen=True)
 class ModelPickerSnapshot:
     providers: tuple[ProviderOption, ...]
     config_payload: dict[str, Any]
-
-
-def _google_vertex_is_active(config_payload: dict[str, Any]) -> bool:
-    google_cfg = config_payload.get("google")
-    if not isinstance(google_cfg, dict):
-        return False
-    vertex_cfg = google_cfg.get("vertex_ai")
-    return isinstance(vertex_cfg, dict) and bool(vertex_cfg.get("enabled"))
+    overlay_access: dict[str, OverlayPickerAccess] = field(default_factory=dict)
 
 
 def _azure_default_credential_is_active(config_payload: dict[str, Any]) -> bool:
@@ -148,6 +165,7 @@ def _huggingface_hub_is_active(_config_payload: dict[str, Any]) -> bool:
 class ProviderCredentialSummary:
     active: bool
     label: str | None = None
+    disabled_reason: str | None = None
 
 
 def provider_credential_summary(
@@ -155,6 +173,7 @@ def provider_credential_summary(
     config_payload: dict[str, Any],
     *,
     copilot_authenticated: bool = False,
+    defer_oauth: bool = False,
 ) -> ProviderCredentialSummary:
     """Return whether a provider is usable and a short credential source label."""
     if provider == Provider.COPILOT:
@@ -166,9 +185,17 @@ def provider_credential_summary(
             else None,
         )
 
-    if provider == Provider.ANTHROPIC_VERTEX:
-        ready, _ = anthropic_vertex_ready(config_payload)
-        return ProviderCredentialSummary(active=ready, label="ADC" if ready else None)
+    if provider in {Provider.ANTHROPIC_VERTEX, Provider.GOOGLE_VERTEX}:
+        readiness = (
+            google_vertex_ready if provider is Provider.GOOGLE_VERTEX else anthropic_vertex_ready
+        )
+        ready, reason = readiness(config_payload)
+        return ProviderCredentialSummary(
+            active=ready, label="ADC" if ready else None, disabled_reason=reason
+        )
+
+    if provider == Provider.GOOGLE and google_vertex_legacy_enabled(config_payload):
+        return ProviderCredentialSummary(active=True, label="Vertex")
 
     if ProviderKeyManager.get_config_file_key(provider.config_name, config_payload):
         return ProviderCredentialSummary(active=True, label="api key")
@@ -176,6 +203,25 @@ def provider_credential_summary(
     if ProviderKeyManager.get_env_var(provider.config_name):
         return ProviderCredentialSummary(active=True, label="env")
 
+    if provider in {Provider.CODEX_RESPONSES, Provider.XAI}:
+        return (
+            ProviderCredentialSummary(False) if defer_oauth else oauth_credential_summary(provider)
+        )
+
+    if provider == Provider.HUGGINGFACE and _huggingface_hub_is_active(config_payload):
+        return ProviderCredentialSummary(active=True, label="hf login")
+
+    if provider == Provider.AZURE and _azure_default_credential_is_active(config_payload):
+        return ProviderCredentialSummary(active=True, label="Azure default")
+
+    if provider in {Provider.FAST_AGENT, Provider.GENERIC}:
+        return ProviderCredentialSummary(active=True, label="local")
+
+    return ProviderCredentialSummary(active=False)
+
+
+def oauth_credential_summary(provider: Provider) -> ProviderCredentialSummary:
+    """Probe stored credentials separately from any API key (xAI Fast requires OAuth)."""
     if provider == Provider.CODEX_RESPONSES:
         from fast_agent.cli.codex_oauth_display import codex_oauth_source_label
         from fast_agent.llm.provider.openai.codex_oauth import get_codex_token_status
@@ -203,19 +249,7 @@ def provider_credential_summary(
             return ProviderCredentialSummary(active=True, label=label)
         return ProviderCredentialSummary(active=False)
 
-    if provider == Provider.HUGGINGFACE and _huggingface_hub_is_active(config_payload):
-        return ProviderCredentialSummary(active=True, label="hf login")
-
-    if provider == Provider.GOOGLE and _google_vertex_is_active(config_payload):
-        return ProviderCredentialSummary(active=True, label="Vertex")
-
-    if provider == Provider.AZURE and _azure_default_credential_is_active(config_payload):
-        return ProviderCredentialSummary(active=True, label="Azure default")
-
-    if provider in {Provider.FAST_AGENT, Provider.GENERIC}:
-        return ProviderCredentialSummary(active=True, label="local")
-
-    return ProviderCredentialSummary(active=False)
+    raise ValueError(f"Unsupported OAuth provider: {provider}")
 
 
 def _catalog_options_from_entries(
@@ -364,14 +398,23 @@ def build_snapshot(
     config_payload: dict[str, Any] | None = None,
     start_path: Path | None = None,
     copilot_authenticated: bool = False,
+    defer_oauth: bool = False,
+    defer_adc: bool = False,
 ) -> ModelPickerSnapshot:
     if config_payload is None:
         settings = get_settings(str(config_path) if config_path else None)
         config_payload = settings.model_dump()
 
     credential_by_provider = {
-        provider: provider_credential_summary(
-            provider, config_payload, copilot_authenticated=copilot_authenticated
+        provider: (
+            ProviderCredentialSummary(False, disabled_reason="ADC not checked")
+            if defer_adc and provider.config_name in VERTEX_DOCTOR_COMMANDS
+            else provider_credential_summary(
+                provider,
+                config_payload,
+                copilot_authenticated=copilot_authenticated,
+                defer_oauth=defer_oauth,
+            )
         )
         for provider in PICKER_PROVIDER_ORDER
     }
@@ -380,7 +423,11 @@ def build_snapshot(
     }
     # Keep catalog-configured providers (env/config) even if they are not in the
     # picker order helper path above.
-    active_providers.update(ModelSelectionCatalog.configured_providers(config_payload))
+    # The catalog fallback can refresh OAuth credentials. ADC is handled above.
+    if not defer_oauth and not defer_adc:
+        active_providers.update(
+            ModelSelectionCatalog.configured_providers(config_payload, defer_adc=True)
+        )
 
     providers: list[ProviderOption] = []
     overlay_registry = _load_overlay_registry_for_snapshot(
@@ -388,29 +435,7 @@ def build_snapshot(
         config_payload=config_payload,
         start_path=start_path,
     )
-    overlay_entries = tuple(
-        CatalogModelEntry(
-            alias=overlay.name,
-            model=overlay.compiled_model_spec,
-            current=overlay.current,
-            fast=overlay.fast,
-            local=True,
-            display_label=overlay.display_label,
-            description=overlay.description,
-        )
-        for overlay in overlay_registry.overlays
-    )
-    overlay_group_active = bool(overlay_entries)
-    providers.append(
-        ProviderOption(
-            provider=None,
-            active=overlay_group_active,
-            curated_entries=overlay_entries,
-            key="overlays",
-            display_name="Overlays",
-            overlay_group=True,
-        )
-    )
+    providers.append(_overlay_group(overlay_registry.overlays))
     for provider in PICKER_PROVIDER_ORDER:
         entries = tuple(
             entry
@@ -442,12 +467,13 @@ def build_snapshot(
                 active=provider in active_providers,
                 curated_entries=entries,
                 display_name=("Generic (ollama)" if provider == Provider.GENERIC else None),
-                disabled_reason=(
-                    anthropic_vertex_ready(config_payload)[1]
-                    if provider == Provider.ANTHROPIC_VERTEX and provider not in active_providers
-                    else None
-                ),
+                disabled_reason=summary.disabled_reason,
                 credential_label=summary.label if provider in active_providers else None,
+                oauth_pending=defer_oauth
+                and (
+                    provider == Provider.XAI
+                    or (provider == Provider.CODEX_RESPONSES and not summary.active)
+                ),
             )
         )
 
@@ -458,7 +484,75 @@ def build_snapshot(
     provider_rows.sort(key=_provider_picker_sort_key)
     providers = [*overlay_groups, *provider_rows]
 
-    return ModelPickerSnapshot(providers=tuple(providers), config_payload=config_payload)
+    return ModelPickerSnapshot(
+        providers=tuple(providers),
+        config_payload=config_payload,
+        overlay_access={
+            overlay.name: _overlay_picker_access(overlay) for overlay in overlay_registry.overlays
+        },
+    )
+
+
+def _overlay_group(overlays: Sequence[LoadedModelOverlay]) -> ProviderOption:
+    overlay_entries = tuple(
+        CatalogModelEntry(
+            alias=overlay.name,
+            model=overlay.compiled_model_spec,
+            current=overlay.current,
+            fast=overlay.fast,
+            local=True,
+            display_label=overlay.display_label,
+            description=overlay.description,
+        )
+        for overlay in overlays
+    )
+    overlay_group_active = bool(overlay_entries)
+    return ProviderOption(
+        provider=None,
+        active=overlay_group_active,
+        curated_entries=overlay_entries,
+        key="overlays",
+        display_name="Overlays",
+        overlay_group=True,
+    )
+
+
+def snapshot_with_saved_model(
+    snapshot: ModelPickerSnapshot, overlay: LoadedModelOverlay
+) -> ModelPickerSnapshot:
+    """Publish a newly saved entry without rerunning provider credential checks."""
+    added = _overlay_group([overlay])
+    others = []
+    for option in snapshot.providers:
+        if option.overlay_group:
+            added = replace(
+                added, curated_entries=(*added.curated_entries, *option.curated_entries)
+            )
+        else:
+            others.append(option)
+    return replace(
+        snapshot,
+        providers=(added, *others),
+        overlay_access={**snapshot.overlay_access, overlay.name: _overlay_picker_access(overlay)},
+    )
+
+
+def _overlay_picker_access(overlay: LoadedModelOverlay) -> OverlayPickerAccess:
+    auth = overlay.manifest.connection.auth_mode()
+    if auth is None and overlay.override_api_key is None:
+        return OverlayPickerAccess(inherited_provider=overlay.provider)
+    try:
+        overlay.resolved_api_key()
+    except ModelConfigError as exc:
+        return OverlayPickerAccess(disabled_reason=str(exc))
+    return OverlayPickerAccess(
+        session_bearer=overlay.override_api_key is not None,
+        credential_label={
+            "none": "no auth",
+            "env": "env",
+            "secret_ref": "secret",
+        }.get(auth, "token"),
+    )
 
 
 def _provider_picker_sort_key(option: ProviderOption) -> tuple[bool, bool]:
@@ -680,18 +774,16 @@ def model_identity(model_spec: str) -> tuple[Provider, str] | None:
 
 
 def _static_provider_models(provider: Provider) -> list[str]:
-    models: list[str] = []
-    for model in ModelDatabase.list_models():
-        default_provider = ModelDatabase.get_default_provider(model)
-        if provider == Provider.ANTHROPIC_VERTEX:
-            if default_provider != Provider.ANTHROPIC:
-                continue
-            models.append(f"{provider.config_name}.{model}")
-            continue
-        if default_provider != provider:
-            continue
-        models.append(f"{provider.config_name}.{model}")
-    return models
+    return [
+        f"{provider.config_name}.{model}"
+        for model in ModelSelectionCatalog.static_model_ids(provider)
+        # Keep these IDs directly addressable without reintroducing them in "All".
+        if (provider, model)
+        not in {
+            (Provider.GOOGLE, "gemini-4-hydrogen"),
+            (Provider.HUGGINGFACE, "tencent/hy4-flash"),
+        }
+    ]
 
 
 def model_options_for_provider(
@@ -719,8 +811,10 @@ def model_options_for_provider(
 
         oauth_only = {(Provider.XAI, model) for model in XAI_OAUTH_ONLY_MODELS}
         # Fast uses OAuth even when ordinary Grok requests use an API key.
-        status = get_xai_token_status()
-        oauth_ready = bool(status.get("present")) and not bool(status.get("expired"))
+        oauth_ready = provider_option.oauth_ready
+        if oauth_ready is None and not provider_option.oauth_pending:
+            status = get_xai_token_status()
+            oauth_ready = bool(status.get("present")) and not bool(status.get("expired"))
         return [
             replace(
                 option,
@@ -735,6 +829,7 @@ def model_options_for_provider(
 
 def model_capabilities(model_spec: str) -> ModelCapabilities:
     from fast_agent.llm.model_factory import ModelFactory
+    from fast_agent.llm.provider.copilot.models import get_copilot_model
 
     resolved = ModelFactory.resolve_model_spec(model_spec)
     parsed = resolved.model_config
@@ -745,7 +840,6 @@ def model_capabilities(model_spec: str) -> ModelCapabilities:
     )
     long_context_window = resolved.long_context_window
     cache_ttl_default = resolved.cache_ttl
-    supports_long_context = long_context_window is not None
 
     return ModelCapabilities(
         provider=parsed.provider,
@@ -755,11 +849,18 @@ def model_capabilities(model_spec: str) -> ModelCapabilities:
         web_search_supported=(
             parsed.provider in {Provider.RESPONSES, Provider.CODEX_RESPONSES, Provider.XAI}
             or (
+                parsed.provider == Provider.COPILOT
+                and get_copilot_model(parsed.model_name).supports_web_search
+            )
+            or (
                 parsed.provider == Provider.ANTHROPIC
                 and resolved.anthropic_web_search_version is not None
             )
         ),
-        supports_long_context=supports_long_context,
+        context_window=resolved.context_window,
+        compact_at=parsed.compact_at,
+        supports_long_context=long_context_window is not None and parsed.context_window is None,
+        long_context_enabled=parsed.long_context,
         long_context_window=long_context_window,
         cache_ttl_default=cache_ttl_default,
     )

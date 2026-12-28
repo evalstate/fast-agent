@@ -1,0 +1,90 @@
+{
+  "specVersion": "1.0",
+  "host": {
+    "displayName": "fast-agent",
+    "identifier": "fast-agent.ai",
+    "documentationUrl": "https://fast-agent.ai/",
+    "logoUrl": "https://fast-agent.ai/assets/brand/fast-agent-icon.png"
+  },
+  "entries": [
+    {
+      "identifier": "urn:air:fast-agent.ai:mcp-tasks:mcp",
+      "displayName": "MCP Tasks Playground",
+      "type": "application/mcp-server-card+json",
+      "url": "https://fast-agent.ai/mcp/server-cards/mcp-tasks.json",
+      "description": "Interactive SEP-2663 MCP Tasks playground for exercising async task handles, MRTR input_required (elicitation and sampling), cancellation, TTL expiry, and error flows.",
+      "tags": [
+        "mcp",
+        "mcp-tasks",
+        "sep-2663",
+        "playground",
+        "fast-agent"
+      ],
+      "capabilities": [
+        "run_job",
+        "deploy_release",
+        "open_manual_task",
+        "mcp-tasks"
+      ],
+      "representativeQueries": [
+        "test MCP async tasks and cancellation",
+        "interactive SEP-2663 MCP Tasks playground server",
+        "exercise MCP elicitation and sampling input_required tasks"
+      ],
+      "version": "2026.07.28"
+    },
+    {
+      "identifier": "urn:air:fast-agent.ai:mcp-events:mcp",
+      "displayName": "MCP Events Test Lab",
+      "type": "application/mcp-server-card+json",
+      "url": "https://fast-agent.ai/mcp/server-cards/mcp-events.json",
+      "description": "Interactive SEP-3415 MCP Events test server with isolated rooms for testing poll and push event streams, heartbeats, gaps, revocations, and session resume replay.",
+      "tags": [
+        "mcp",
+        "mcp-events",
+        "sep-3415",
+        "playground",
+        "fast-agent"
+      ],
+      "capabilities": [
+        "start_job",
+        "advance_job",
+        "get_job_details",
+        "mcp-events"
+      ],
+      "representativeQueries": [
+        "test MCP Events poll and push subscriptions",
+        "interactive SEP-3415 MCP Events test lab",
+        "simulate MCP event stream gaps and revocations"
+      ],
+      "version": "0.1.0"
+    },
+    {
+      "identifier": "urn:air:fast-agent.ai:mcp-webcam:mcp",
+      "displayName": "WebCam",
+      "type": "application/mcp-server-card+json",
+      "url": "https://fast-agent.ai/mcp/server-cards/webcam.json",
+      "description": "Share your webcam, capture snapshots and screenshots, and stream MCP Events from the browser to an MCP client.",
+      "tags": [
+        "mcp",
+        "webcam",
+        "vision",
+        "screenshots",
+        "mcp-events",
+        "fast-agent"
+      ],
+      "capabilities": [
+        "capture",
+        "screenshot",
+        "get_event_snapshot",
+        "mcp-events"
+      ],
+      "representativeQueries": [
+        "capture a webcam photo or screenshot over MCP",
+        "connect an AI agent to a browser webcam",
+        "stream webcam snapshots via MCP Events"
+      ],
+      "version": "0.3.0"
+    }
+  ]
+}

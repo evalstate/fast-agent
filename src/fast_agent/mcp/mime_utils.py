@@ -1,6 +1,7 @@
 # mime_utils.py
 
 import mimetypes
+from pathlib import Path
 
 from fast_agent.utils.text import strip_casefold
 
@@ -70,6 +71,30 @@ def guess_mime_type(file_path: str) -> str:
     return mime_type or "application/octet-stream"
 
 
+def guess_file_mime_type(path: Path) -> str:
+    """
+    Guess the MIME type of a local file from its extension, then from its content.
+
+    Many source and config files (.go, .tsx, .yaml, ...) have no registered extension,
+    so the extension alone says application/octet-stream. Such a file is text/plain
+    if its content is UTF-8 text.
+    """
+    mime_type = guess_mime_type(str(path))
+    if mime_type == "application/octet-stream" and _is_utf8_text(path.read_bytes()):
+        return "text/plain"
+    return mime_type
+
+
+def _is_utf8_text(data: bytes) -> bool:
+    if b"\x00" in data:
+        return False
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
 def is_text_mime_type(mime_type: str) -> bool:
     """Determine if a MIME type represents text content."""
     normalized = normalize_mime_type(mime_type)
@@ -102,6 +127,7 @@ def is_document_mime_type(mime_type: str) -> bool:
 
 # Common reference mapping and normalization helpers
 _MIME_ALIASES = {
+    "audio/x-wav": "audio/wav",
     # Friendly or non-standard labels
     "document/pdf": "application/pdf",
     "image/jpg": "image/jpeg",
@@ -115,6 +141,7 @@ def normalize_mime_type(mime: str | None) -> str | None:
     Normalize a MIME-like string to a canonical MIME type.
 
     - Lowercases and trims
+    - Removes media type parameters before classification and alias lookup
     - Resolves common aliases (e.g. image/jpg -> image/jpeg, document/pdf -> application/pdf)
     - If input looks like a bare extension (e.g. "pdf", "png"), map via mimetypes
     - Returns None for falsy inputs
@@ -122,7 +149,7 @@ def normalize_mime_type(mime: str | None) -> str | None:
     if not mime:
         return None
 
-    m = strip_casefold(mime)
+    m = strip_casefold(mime.split(";", maxsplit=1)[0])
 
     # If it's an alias we know about
     if m in _MIME_ALIASES:

@@ -25,6 +25,7 @@ from fast_agent.llm.provider.anthropic.llm_anthropic import (
     STRUCTURED_OUTPUT_BETA,
     STRUCTURED_OUTPUT_TOOL_NAME,
     TEST_REFUSAL_TRIGGER_ENV,
+    THINKING_BINDING_BETA,
     AnthropicLLM,
 )
 from fast_agent.llm.provider.anthropic.llm_anthropic_vertex import AnthropicVertexLLM
@@ -33,6 +34,25 @@ from fast_agent.llm.reasoning_effort import ReasoningEffortSetting, is_auto_reas
 from fast_agent.llm.request_params import RequestParams
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.types.llm_stop_reason import LlmStopReason
+
+# Product decision: on direct Anthropic, models that bind thinking to the conversation
+# prefix drop stale blocks (e.g. after /connect adds tools) instead of failing the session.
+PREFIX_BOUND_MODELS = {
+    "claude-fable-5-1",
+    "claude-fable-5-2",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+}
+DROP_BLOCK = {"prefix_mismatch_behavior": "drop_block"}
+FABLE_5_MODELS = ("claude-fable-5", "claude-fable-5-1", "claude-fable-5-2")
+
+
+def _summarized(model: str) -> dict[str, Any]:
+    thinking: dict[str, Any] = {"type": "adaptive", "display": "summarized"}
+    return thinking | {"block_binding": DROP_BLOCK} if model in PREFIX_BOUND_MODELS else thinking
 
 
 def _make_llm(
@@ -86,87 +106,51 @@ class StructuredSample(BaseModel):
     tags: dict[str, str]
 
 
-def test_opus_46_uses_adaptive_thinking_by_default():
-    llm = _make_llm("claude-opus-4-6")
-
-    args, thinking_enabled = llm._resolve_thinking_arguments(
-        model="claude-opus-4-6",
-        max_tokens=16000,
-        structured_mode=None,
-    )
-
-    assert thinking_enabled
-    assert args["thinking"] == {"type": "adaptive"}
-    # No explicit effort — the API uses its built-in automatic mode
-    assert "output_config" not in args
-    assert args["max_tokens"] == 16000
-
-
 def test_opus_46_default_reasoning_effort_is_auto():
     """When no reasoning is configured, reasoning_effort should be 'auto'."""
     llm = _make_llm("claude-opus-4-6")
     assert is_auto_reasoning(llm.reasoning_effort)
 
 
-def test_opus_46_supports_max_effort():
-    llm = _make_llm("claude-opus-4-6", reasoning="max")
-
-    args, thinking_enabled = llm._resolve_thinking_arguments(
-        model="claude-opus-4-6",
-        max_tokens=16000,
-        structured_mode=None,
-    )
-
-    assert thinking_enabled
-    assert args["thinking"] == {"type": "adaptive"}
-    assert args["output_config"] == {"effort": "max"}
+def _expected_adaptive_thinking(model: str) -> dict[str, Any]:
+    return {"type": "adaptive"} if model == "claude-opus-4-6" else _summarized(model)
 
 
-def test_opus_47_requests_summarized_adaptive_thinking_by_default():
-    llm = _make_llm("claude-opus-4-7")
-
-    args, thinking_enabled = llm._resolve_thinking_arguments(
-        model="claude-opus-4-7",
-        max_tokens=16000,
-        structured_mode=None,
-    )
-
-    assert thinking_enabled
-    assert args["thinking"] == {"type": "adaptive", "display": "summarized"}
-    assert "output_config" not in args
-
-
-def test_opus_47_supports_xhigh_effort():
-    llm = _make_llm("claude-opus-4-7", reasoning="xhigh")
-
-    args, thinking_enabled = llm._resolve_thinking_arguments(
-        model="claude-opus-4-7",
-        max_tokens=16000,
-        structured_mode=None,
-    )
-
-    assert thinking_enabled
-    assert args["thinking"] == {"type": "adaptive", "display": "summarized"}
-    assert args["output_config"] == {"effort": "xhigh"}
-
-
-@pytest.mark.parametrize("model", ["claude-fable-5", "claude-fable-5-1"])
-def test_fable_5_requests_summarized_thinking_and_uses_provider_default_effort(model: str):
+@pytest.mark.parametrize(
+    "model",
+    ["claude-opus-4-6", "claude-opus-4-7", "claude-sonnet-5", "claude-opus-5", *FABLE_5_MODELS],
+)
+def test_adaptive_thinking_defaults_to_provider_effort(model: str):
     llm = _make_llm(model)
-
-    args, thinking_enabled = llm._resolve_thinking_arguments(
-        model=model,
-        max_tokens=16000,
-        structured_mode=None,
+    args, enabled = llm._resolve_thinking_arguments(
+        model=model, max_tokens=16000, structured_mode=None
     )
-
-    assert thinking_enabled
-    assert args["thinking"] == {"type": "adaptive", "display": "summarized"}
+    assert enabled
+    assert args["thinking"] == _expected_adaptive_thinking(model)
     assert "output_config" not in args
     assert args["max_tokens"] == 16000
 
 
-@pytest.mark.parametrize("model", ["claude-fable-5", "claude-fable-5-1"])
+@pytest.mark.parametrize(
+    "model, effort",
+    [
+        ("claude-opus-4-6", "max"),
+        ("claude-opus-4-7", "xhigh"),
+        ("claude-sonnet-5", "xhigh"),
+        *((model, "xhigh") for model in FABLE_5_MODELS),
+    ],
+)
+def test_adaptive_thinking_accepts_explicit_effort(model: str, effort: str):
+    llm = _make_llm(model, reasoning=effort)
+    args, enabled = llm._resolve_thinking_arguments(
+        model=model, max_tokens=16000, structured_mode=None
+    )
+    assert enabled
+    assert args["thinking"] == _expected_adaptive_thinking(model)
+    assert args["output_config"] == {"effort": effort}
+
+
+@pytest.mark.parametrize("model", FABLE_5_MODELS)
 def test_fable_5_does_not_allow_reasoning_disable(model: str):
     llm = _make_llm(model, reasoning=False)
 
@@ -177,23 +161,8 @@ def test_fable_5_does_not_allow_reasoning_disable(model: str):
     )
 
     assert thinking_enabled
-    assert args["thinking"] == {"type": "adaptive", "display": "summarized"}
+    assert args["thinking"] == _summarized(model)
     assert "output_config" not in args
-
-
-@pytest.mark.parametrize("model", ["claude-fable-5", "claude-fable-5-1"])
-def test_fable_5_supports_xhigh_effort_with_summarized_thinking(model: str):
-    llm = _make_llm(model, reasoning="xhigh")
-
-    args, thinking_enabled = llm._resolve_thinking_arguments(
-        model=model,
-        max_tokens=16000,
-        structured_mode=None,
-    )
-
-    assert thinking_enabled
-    assert args["thinking"] == {"type": "adaptive", "display": "summarized"}
-    assert args["output_config"] == {"effort": "xhigh"}
 
 
 def test_fable_5_tool_forced_structured_output_keeps_always_on_thinking():
@@ -210,26 +179,12 @@ def test_fable_5_tool_forced_structured_output_keeps_always_on_thinking():
     assert "output_config" not in args
 
 
-def test_sonnet_5_requests_summarized_adaptive_thinking():
-    llm = _make_llm("claude-sonnet-5")
+@pytest.mark.parametrize("model", ["claude-sonnet-5", "claude-opus-5"])
+def test_can_disable_adaptive_thinking(model: str):
+    llm = _make_llm(model, reasoning=False)
 
     args, thinking_enabled = llm._resolve_thinking_arguments(
-        model="claude-sonnet-5",
-        max_tokens=16000,
-        structured_mode=None,
-    )
-
-    assert thinking_enabled
-    assert args["thinking"] == {"type": "adaptive", "display": "summarized"}
-    assert "output_config" not in args
-    assert args["max_tokens"] == 16000
-
-
-def test_sonnet_5_can_disable_adaptive_thinking():
-    llm = _make_llm("claude-sonnet-5", reasoning=False)
-
-    args, thinking_enabled = llm._resolve_thinking_arguments(
-        model="claude-sonnet-5",
+        model=model,
         max_tokens=16000,
         structured_mode=None,
     )
@@ -239,50 +194,9 @@ def test_sonnet_5_can_disable_adaptive_thinking():
     assert args["max_tokens"] == 16000
 
 
-def test_sonnet_5_supports_xhigh_effort_with_summarized_thinking():
-    llm = _make_llm("claude-sonnet-5", reasoning="xhigh")
-
-    args, thinking_enabled = llm._resolve_thinking_arguments(
-        model="claude-sonnet-5",
-        max_tokens=16000,
-        structured_mode=None,
-    )
-
-    assert thinking_enabled
-    assert args["thinking"] == {"type": "adaptive", "display": "summarized"}
-    assert args["output_config"] == {"effort": "xhigh"}
-
-
-def test_opus_5_requests_summarized_adaptive_thinking():
-    llm = _make_llm("claude-opus-5")
-
-    args, thinking_enabled = llm._resolve_thinking_arguments(
-        model="claude-opus-5",
-        max_tokens=16000,
-        structured_mode=None,
-    )
-
-    assert thinking_enabled
-    assert args["thinking"] == {"type": "adaptive", "display": "summarized"}
-    assert "output_config" not in args
-    assert args["max_tokens"] == 16000
-
-
-def test_opus_5_can_disable_adaptive_thinking():
-    llm = _make_llm("claude-opus-5", reasoning=False)
-
-    args, thinking_enabled = llm._resolve_thinking_arguments(
-        model="claude-opus-5",
-        max_tokens=16000,
-        structured_mode=None,
-    )
-
-    assert not thinking_enabled
-    assert args["thinking"] == {"type": "disabled"}
-
-
-def test_opus_47_task_budget_merges_into_output_config() -> None:
-    llm = _make_llm("claude-opus-4-7")
+@pytest.mark.parametrize("make_llm", [_make_llm, _make_vertex_llm], ids=["direct", "vertex"])
+def test_opus_47_task_budget_merges_into_output_config(make_llm) -> None:
+    llm = make_llm("claude-opus-4-7")
     llm.set_task_budget_tokens(128_000)
 
     args, thinking_enabled = llm._build_anthropic_base_args(
@@ -301,43 +215,9 @@ def test_opus_47_task_budget_merges_into_output_config() -> None:
     assert args["output_config"]["task_budget"] == {"type": "tokens", "total": 128_000}
 
 
-def test_opus_47_task_budget_adds_beta_flag() -> None:
-    llm = _make_llm("claude-opus-4-7")
-    llm.set_task_budget_tokens(64_000)
-
-    beta_flags = llm._resolve_anthropic_beta_flags(
-        model="claude-opus-4-7",
-        structured_mode=None,
-        thinking_enabled=True,
-        request_tools=[],
-        web_tool_betas=[],
-    )
-
-    assert "task-budgets-2026-03-13" in beta_flags
-
-
-def test_vertex_opus_47_task_budget_merges_into_output_config() -> None:
-    llm = _make_vertex_llm("claude-opus-4-7")
-    llm.set_task_budget_tokens(128_000)
-
-    args, thinking_enabled = llm._build_anthropic_base_args(
-        model="claude-opus-4-7",
-        messages=[],
-        params=RequestParams(max_tokens=1024),
-        history=None,
-        current_extended=None,
-        request_tools=[],
-        structured_mode=None,
-        structured_model=None,
-    )
-
-    assert thinking_enabled
-    assert args["thinking"] == {"type": "adaptive", "display": "summarized"}
-    assert args["output_config"]["task_budget"] == {"type": "tokens", "total": 128_000}
-
-
-def test_vertex_opus_47_task_budget_adds_beta_flag() -> None:
-    llm = _make_vertex_llm("claude-opus-4-7")
+@pytest.mark.parametrize("make_llm", [_make_llm, _make_vertex_llm], ids=["direct", "vertex"])
+def test_opus_47_task_budget_adds_beta_flag(make_llm) -> None:
+    llm = make_llm("claude-opus-4-7")
     llm.set_task_budget_tokens(64_000)
 
     beta_flags = llm._resolve_anthropic_beta_flags(
@@ -605,12 +485,15 @@ def test_anthropic_adaptive_effort_normalizes_case_and_padding() -> None:
     assert llm._resolve_adaptive_effort("claude-opus-4-7") == "xhigh"
 
 
-def test_opus_47_drops_sampling_parameters_from_request_payload() -> None:
-    llm = _make_llm("claude-opus-4-7")
+@pytest.mark.parametrize(
+    "model", ["claude-opus-4-7", "claude-opus-5", "claude-sonnet-5", *FABLE_5_MODELS]
+)
+def test_model_drops_sampling_parameters_from_request_payload(model: str) -> None:
+    llm = _make_llm(model)
 
     result = llm.prepare_provider_arguments(
         {
-            "model": "claude-opus-4-7",
+            "model": model,
             "messages": [],
             "max_tokens": 1000,
         },
@@ -667,24 +550,6 @@ def test_sonnet_45_explicit_extra_body_sampling_takes_precedence() -> None:
     assert result["extra_body"] == {"temperature": 0.2}
 
 
-def test_opus_5_drops_sampling_parameters_from_request_payload() -> None:
-    llm = _make_llm("claude-opus-5")
-
-    result = llm.prepare_provider_arguments(
-        {
-            "model": "claude-opus-5",
-            "messages": [],
-            "max_tokens": 1000,
-        },
-        RequestParams(temperature=0.7, top_p=0.9, top_k=10),
-        llm.ANTHROPIC_EXCLUDE_FIELDS,
-    )
-
-    assert "temperature" not in result
-    assert "top_p" not in result
-    assert "top_k" not in result
-
-
 def test_opus_5_drops_sampling_parameters_from_extra_body() -> None:
     llm = _make_llm("claude-opus-5")
 
@@ -700,43 +565,6 @@ def test_opus_5_drops_sampling_parameters_from_extra_body() -> None:
     )
 
     assert result["extra_body"] == {"custom": True}
-
-
-@pytest.mark.parametrize("model", ["claude-fable-5", "claude-fable-5-1"])
-def test_fable_5_drops_sampling_parameters_from_request_payload(model: str) -> None:
-    llm = _make_llm(model)
-
-    result = llm.prepare_provider_arguments(
-        {
-            "model": model,
-            "messages": [],
-            "max_tokens": 1000,
-        },
-        RequestParams(temperature=0.7, top_p=0.9, top_k=10),
-        llm.ANTHROPIC_EXCLUDE_FIELDS,
-    )
-
-    assert "temperature" not in result
-    assert "top_p" not in result
-    assert "top_k" not in result
-
-
-def test_sonnet_5_drops_sampling_parameters_from_request_payload() -> None:
-    llm = _make_llm("claude-sonnet-5")
-
-    result = llm.prepare_provider_arguments(
-        {
-            "model": "claude-sonnet-5",
-            "messages": [],
-            "max_tokens": 1000,
-        },
-        RequestParams(temperature=0.7, top_p=0.9, top_k=10),
-        llm.ANTHROPIC_EXCLUDE_FIELDS,
-    )
-
-    assert "temperature" not in result
-    assert "top_p" not in result
-    assert "top_k" not in result
 
 
 def test_refusal_stop_details_are_captured_in_response_channels() -> None:
@@ -1132,7 +960,18 @@ def test_structured_output_modes_still_preserve_other_beta_flags() -> None:
 @pytest.mark.parametrize("choice", ["auto", "none", "any", "tool"])
 @pytest.mark.parametrize("in_extra_body", [False, True])
 @pytest.mark.parametrize(
-    "model", ["claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5", "claude-sonnet-5.5"]
+    "model",
+    [
+        "claude-fable-5-1",
+        "claude-fable-5-2",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-sonnet-5.5",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "claude-opus-5.6",
+        "claude-sonnet-5.6",
+    ],
 )
 def test_always_on_tool_choice_contract(choice: str, in_extra_body: bool, model: str) -> None:
     llm = _make_llm(model)
@@ -1148,22 +987,24 @@ def test_always_on_tool_choice_contract(choice: str, in_extra_body: bool, model:
         assert payload["tool_choice"] == {"type": choice}
 
 
-def test_fable_51_max_effort_and_native_structured_output() -> None:
-    llm = _make_llm("claude-fable-5-1", reasoning="max")
-    assert llm._resolve_structured_output_mode("claude-fable-5-1", _StructuredResponse) == "json"
+@pytest.mark.parametrize("model", ["claude-fable-5-1", "claude-fable-5-2"])
+def test_fable_51_max_effort_and_native_structured_output(model: str) -> None:
+    llm = _make_llm(model, reasoning="max")
+    assert llm._resolve_structured_output_mode(model, _StructuredResponse) == "json"
     args, enabled = llm._resolve_thinking_arguments(
-        model="claude-fable-5-1", max_tokens=128000, structured_mode="json"
+        model=model, max_tokens=128000, structured_mode="json"
     )
     assert enabled
-    assert args["thinking"] == {"type": "adaptive", "display": "summarized"}
+    assert args["thinking"] == _summarized(model)
     assert args["output_config"] == {"effort": "max"}
 
 
-def test_fable_51_drops_extra_body_sampling() -> None:
-    llm = _make_llm("claude-fable-5-1")
+@pytest.mark.parametrize("model", ["claude-fable-5-1", "claude-fable-5-2"])
+def test_fable_51_drops_extra_body_sampling(model: str) -> None:
+    llm = _make_llm(model)
     result = llm.prepare_provider_arguments(
         {
-            "model": "claude-fable-5-1",
+            "model": model,
             "extra_body": {"temperature": 0.5, "top_p": 0.8, "top_k": 10},
         },
         RequestParams(),
@@ -1171,27 +1012,55 @@ def test_fable_51_drops_extra_body_sampling() -> None:
     assert "extra_body" not in result
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [None, "claude-opus-5-6"])
+async def test_claude_56_wire_request_with_web_tools_and_task_budget(
+    monkeypatch: pytest.MonkeyPatch, model: str | None
+) -> None:
+    llm = AnthropicLLM(
+        context=Context(config=Settings()),
+        model=model,
+        web_search=True,
+        web_fetch=True,
+        task_budget_tokens=128_000,
+    )
+    monkeypatch.setattr(llm, "_initialize_anthropic_client", object)
+    request = await llm._build_anthropic_wire_request({"role": "user", "content": "Research."})
+    args = request.arguments
+    assert args["model"] == (model or "claude-sonnet-5-6")
+    assert args["output_config"] == {
+        "effort": "medium",
+        "task_budget": {"type": "tokens", "total": 128_000},
+    }
+    assert "task-budgets-2026-03-13" in args["betas"]
+    assert {tool["type"] for tool in args["tools"]} == {
+        "web_search_20260318",
+        "web_fetch_20260318",
+    }
+
+
 @pytest.mark.parametrize("reasoning", [None, False, "medium", 1024])
-def test_opus_55_always_on_defaults_to_medium(reasoning: str | int | bool | None) -> None:
-    llm = _make_llm("claude-opus-5-5", reasoning=reasoning)
+@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6"])
+def test_always_on_defaults_to_medium(model: str, reasoning: str | int | bool | None) -> None:
+    llm = _make_llm(model, reasoning=reasoning)
     args, enabled = llm._resolve_thinking_arguments(
-        model="claude-opus-5-5", max_tokens=128000, structured_mode="json"
+        model=model, max_tokens=128000, structured_mode="json"
     )
     assert enabled
-    assert args["thinking"] == {"type": "adaptive", "display": "summarized"}
+    assert args["thinking"] == _summarized(model)
     assert args["output_config"] == {"effort": "medium"}
-    assert llm._resolve_structured_output_mode("claude-opus-5-5", _StructuredResponse) == "json"
+    assert llm._resolve_structured_output_mode(model, _StructuredResponse) == "json"
 
 
 @pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max"])
-def test_opus_55_supported_efforts_reach_request(effort: str) -> None:
-    model = "claude-opus-5-5"
+@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6"])
+def test_supported_adaptive_efforts_reach_request(model: str, effort: str) -> None:
     llm = _make_llm(model, reasoning=effort)
     args, enabled = llm._resolve_thinking_arguments(
         model=model, max_tokens=128000, structured_mode="json"
     )
     assert enabled
-    assert args["thinking"] == {"type": "adaptive", "display": "summarized"}
+    assert args["thinking"] == _summarized(model)
     assert args["output_config"] == {"effort": effort}
 
 
@@ -1200,14 +1069,18 @@ def test_opus_55_supported_efforts_reach_request(effort: str) -> None:
     "thinking",
     [
         {"type": "disabled"},
+        {"type": "between_tools"},
         {"type": "enabled", "budget_tokens": 1024},
         {"type": "adaptive", "budget_tokens": 1024},
     ],
 )
-def test_opus_55_rejects_thinking_overrides(in_extra_body: bool, thinking: dict) -> None:
-    llm = _make_llm("claude-opus-5-5")
+@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6"])
+def test_always_on_rejects_thinking_overrides(
+    model: str, in_extra_body: bool, thinking: dict
+) -> None:
+    llm = _make_llm(model)
     override = {"thinking": thinking}
-    args = {"model": "claude-opus-5-5"}
+    args = {"model": model}
     args.update({"extra_body": override} if in_extra_body else override)
     with pytest.raises(ValueError, match="always-on adaptive"):
         llm.prepare_provider_arguments(args, RequestParams())
@@ -1260,7 +1133,7 @@ def test_sonnet_55_reasoning_request(model: str, reasoning: str | bool | None) -
         assert "output_config" not in result
     else:
         assert enabled
-        assert result["thinking"] == {"type": "adaptive", "display": "summarized"}
+        assert result["thinking"] == _summarized(model)
         if reasoning in {"low", "medium", "high"}:
             assert result["output_config"] == {"effort": reasoning}
 
@@ -1307,8 +1180,18 @@ def test_sonnet_55_effort_contract(
         assert payload["output_config"] == {"effort": effort}
 
 
-@pytest.mark.parametrize("model", ["claude-sonnet-5-5", "claude-sonnet-5.5"])
-def test_sonnet_55_drops_sampling(model: str) -> None:
+@pytest.mark.parametrize(
+    "model",
+    [
+        "claude-sonnet-5-5",
+        "claude-sonnet-5.5",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "claude-opus-5.6",
+        "claude-sonnet-5.6",
+    ],
+)
+def test_drops_unsupported_sampling(model: str) -> None:
     llm = _make_llm(model)
     result = llm.prepare_provider_arguments(
         {
@@ -1348,7 +1231,7 @@ def test_haiku_55_summarized_adaptive_thinking_strips_sampling_and_allows_forced
         model="claude-haiku-5-5", max_tokens=16000, structured_mode=None
     )
     assert thinking_enabled
-    assert args["thinking"] == {"type": "adaptive", "display": "summarized"}
+    assert args["thinking"] == _summarized("claude-haiku-5-5")
     assert args["output_config"] == {"effort": "xhigh"}
 
     forced = {"type": "tool", "name": "lookup"}
@@ -1358,3 +1241,52 @@ def test_haiku_55_summarized_adaptive_thinking_strips_sampling_and_allows_forced
     )
     assert "temperature" not in result
     assert result["tool_choice"] == forced
+
+
+@pytest.mark.parametrize("model", sorted(PREFIX_BOUND_MODELS))
+def test_prefix_bound_models_drop_mismatched_thinking_on_direct_anthropic(model: str) -> None:
+    llm = _make_llm(model)
+    args, enabled = llm._resolve_thinking_arguments(
+        model=model, max_tokens=16000, structured_mode=None
+    )
+    assert enabled
+    assert args["thinking"]["block_binding"] == DROP_BLOCK
+    beta_flags = llm._resolve_anthropic_beta_flags(
+        model=model,
+        structured_mode=None,
+        thinking_enabled=enabled,
+        request_tools=[],
+        web_tool_betas=[],
+    )
+    assert THINKING_BINDING_BETA in beta_flags
+
+
+@pytest.mark.parametrize(
+    ("llm", "model"),
+    [
+        (lambda: _make_llm("claude-fable-5"), "claude-fable-5"),
+        (lambda: _make_llm("claude-opus-5"), "claude-opus-5"),
+        (lambda: _make_llm("claude-sonnet-5-5", reasoning=False), "claude-sonnet-5-5"),
+        (
+            lambda: CopilotMessagesLLM(
+                context=Context(config=Settings()), model="claude-fable-5.2"
+            ),
+            "claude-fable-5.2",
+        ),
+    ],
+    ids=["fable-5", "opus-5", "sonnet-55-between-tools", "copilot-fable-52"],
+)
+def test_thinking_binding_controls_not_sent_where_unsupported(llm, model: str) -> None:
+    instance = llm()
+    args, enabled = instance._resolve_thinking_arguments(
+        model=model, max_tokens=16000, structured_mode=None
+    )
+    assert "block_binding" not in args.get("thinking", {})
+    beta_flags = instance._resolve_anthropic_beta_flags(
+        model=model,
+        structured_mode=None,
+        thinking_enabled=enabled,
+        request_tools=[],
+        web_tool_betas=[],
+    )
+    assert THINKING_BINDING_BETA not in beta_flags

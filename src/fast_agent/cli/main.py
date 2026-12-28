@@ -1,5 +1,13 @@
 """Main CLI entry point for MCP Agent."""
 
+# PEP 810: deferred until first use on Python 3.15+, ignored on earlier versions.
+# Keep this to modules whose names are only used inside functions.
+__lazy_modules__ = [
+    "fast_agent.cli.display",
+    "fast_agent.cli.update_check",
+    "importlib.metadata",
+]
+
 import importlib
 import os
 from importlib.metadata import PackageNotFoundError
@@ -11,12 +19,18 @@ import typer
 import typer.main
 from typer._click.core import Command, Context
 from typer._click.formatting import HelpFormatter
-from typer.core import TyperCommand, TyperGroup
+from typer.core import TyperCommand
 
 from fast_agent.cli.command_support import ensure_context_object
-from fast_agent.cli.constants import normalize_convenience_flag_args, normalize_resume_flag_args
+from fast_agent.cli.constants import (
+    normalize_convenience_flag_args,
+    normalize_model_flag_args,
+    normalize_resume_flag_args,
+    option_value_step,
+)
 from fast_agent.cli.display import print_section_header
 from fast_agent.cli.home_helpers import resolve_workspace_and_home_options
+from fast_agent.cli.prompt_argument_hint import PromptArgumentHintGroup
 from fast_agent.cli.terminal import Application
 from fast_agent.cli.update_check import (
     check_for_update_notice,
@@ -28,6 +42,7 @@ from fast_agent.ui.console import console as shared_console
 
 LAZY_SUBCOMMANDS: dict[str, str] = {
     "go": "fast_agent.cli.commands.go:app",
+    "local": "fast_agent.cli.commands.go:local_app",
     "serve": "fast_agent.cli.commands.serve:app",
     "acp": "fast_agent.cli.commands.acp:app",
     "scaffold": "fast_agent.cli.commands.setup:app",
@@ -43,6 +58,7 @@ LAZY_SUBCOMMANDS: dict[str, str] = {
     "quickstart": "fast_agent.cli.commands.quickstart:app",
     "bootstrap": "fast_agent.cli.commands.quickstart:app",
     "demo": "fast_agent.cli.commands.demo:app",
+    "discover": "fast_agent.cli.commands.discover:app",
     "export": "fast_agent.cli.commands.export:app",
 }
 
@@ -55,8 +71,10 @@ LAZY_SUBCOMMAND_HELP: dict[str, str] = {
     "check": "Check and diagnose FastAgent configuration",
     "config": "Configure fast-agent settings interactively.",
     "demo": "Demo commands for UI features.",
+    "discover": "Discover MCP servers, skills, docs, agents, and registries from a URL or ARD search.",
     "export": "Export persisted session traces.",
     "go": "Run an interactive agent directly from the command line without creating an agent.py file",
+    "local": "Connect directly to a running local llama.cpp server (shorthand for 'go --local')",
     "model": "Interactive model reference setup.",
     "plugins": "Manage command plugins (list/add/remove/update).",
     "quickstart": "Create fast-agent quickstarts",
@@ -88,14 +106,25 @@ def _installed_package_version(package_name: str) -> str:
 
 
 # TyperGroup overrides require vendored base types, not standalone Click types.
-class LazyGroup(TyperGroup):
+class LazyGroup(PromptArgumentHintGroup):
     lazy_subcommands: ClassVar[dict[str, str]] = {}
     lazy_subcommand_help: ClassVar[dict[str, str]] = {}
 
     def parse_args(self, ctx: Context, args: list[str]) -> list[str]:
         normalize_convenience_flag_args(args)
-        if _first_root_command(args) == "go":
+        first_command = _first_root_command(args)
+        if first_command == "local":
+            local_index = args.index("local")
+            args[local_index : local_index + 1] = ["go", "--local"]
+            first_command = "go"
+        elif first_command not in self.lazy_subcommands:
+            local_flag_index = _find_option_index(args, "--local")
+            if local_flag_index is not None:
+                args.insert(local_flag_index, "go")
+                first_command = "go"
+        if first_command == "go":
             normalize_resume_flag_args(args)
+            normalize_model_flag_args(args)
         return super().parse_args(ctx, args)
 
     def list_commands(self, ctx: Context) -> list[str]:
@@ -142,16 +171,28 @@ LazyGroup.lazy_subcommands = LAZY_SUBCOMMANDS
 LazyGroup.lazy_subcommand_help = LAZY_SUBCOMMAND_HELP
 
 
+def _find_option_index(args: list[str], target: str) -> int | None:
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            return None
+        if arg == target:
+            return index
+        index += option_value_step(args, index)
+    return None
+
+
 def _first_root_command(args: list[str]) -> str | None:
     index = 0
     while index < len(args):
         arg = args[index]
         if arg == "--":
             return args[index + 1] if index + 1 < len(args) else None
-        if arg in {"--home"}:
+        if arg in {"--home", "--workspace"}:
             index += 2
             continue
-        if arg.startswith("--home="):
+        if arg.startswith(("--home=", "--workspace=")):
             index += 1
             continue
         if arg.startswith("-") and arg != "-":
@@ -246,6 +287,8 @@ def main(
 
     context_payload = ensure_context_object(ctx)
     context_payload["no_update_check"] = no_update_check
+    context_payload["explicit_home"] = home is not None
+    context_payload["original_fast_agent_home"] = os.environ.get("FAST_AGENT_HOME")
 
     resolved_workspace, resolved_home = resolve_workspace_and_home_options(
         ctx,

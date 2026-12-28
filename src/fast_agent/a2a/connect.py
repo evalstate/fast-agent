@@ -4,12 +4,22 @@ from __future__ import annotations
 
 import re
 import shlex
+from contextvars import ContextVar
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit, urlunsplit
 
 if TYPE_CHECKING:
     from fast_agent.config import MCPServerAuthSettings
+
+# CLI credentials are scoped to the generated card and its original endpoint.
+# They must not be serialized into YAML or exported to child processes.
+CardHeaders = dict[tuple[Path, str], dict[str, str]]
+startup_card_headers: ContextVar[CardHeaders | None] = ContextVar(
+    "startup_card_headers", default=None
+)
+
 
 _TRANSPORT_ALIASES = {
     "jsonrpc": "JSONRPC",

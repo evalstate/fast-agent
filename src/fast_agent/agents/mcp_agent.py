@@ -9,15 +9,14 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
-import os
-import re
 import time
 from abc import ABC
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import suppress
+from contextlib import nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
-from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -40,7 +39,18 @@ from mcp_types import (
 )
 from pydantic import BaseModel
 
+from fast_agent import trace
 from fast_agent.agents.agent_types import AgentConfig, AgentType
+from fast_agent.agents.mcp_ptc_coordinator import McpPtcCoordinator
+from fast_agent.agents.mcp_shell_controller import (
+    McpShellController,
+)
+from fast_agent.agents.mcp_shell_controller import (
+    ShellEditToolFlags as ShellEditToolFlags,
+)
+from fast_agent.agents.mcp_shell_controller import (
+    ShellEditToolMode as ShellEditToolMode,
+)
 from fast_agent.agents.mcp_tool_planning import (
     PlannedMcpToolCall,
     build_mcp_tool_route,
@@ -54,35 +64,26 @@ from fast_agent.agents.mcp_tool_presentation import (
 )
 from fast_agent.agents.subagent_directive import resolve_subagent_directive
 from fast_agent.agents.tool_agent import ToolAgent
-from fast_agent.commands.model_capabilities import (
-    resolve_model_name,
-    resolve_model_params,
-    resolve_resolved_model,
-)
-from fast_agent.config import MCPServerSettings, ShellSettings
+from fast_agent.agents.tool_call_planning import PlannedToolCall, plan_tool_calls
+from fast_agent.command_actions.runtime import PluginRuntime, PluginRuntimeFacade
 from fast_agent.constants import (
-    DEFAULT_TERMINAL_OUTPUT_BYTE_LIMIT,
     HUMAN_INPUT_TOOL_NAME,
-    MAX_PROCESS_POLL_WAIT_SECONDS,
     should_parallelize_tool_calls,
 )
-from fast_agent.core.exceptions import AgentConfigError, ModelConfigError, PromptExitError
+from fast_agent.core.exceptions import AgentConfigError, PromptExitError
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.interfaces import FastAgentLLMProtocol
-from fast_agent.llm.model_database import ModelDatabase, ModelParameters
 from fast_agent.llm.provider_types import Provider
-from fast_agent.llm.resolved_model import ResolvedModelSpec
-from fast_agent.llm.terminal_output_limits import (
-    calculate_terminal_output_limit_for_max_tokens,
-    calculate_terminal_output_limit_for_model,
-    calculate_terminal_output_limit_for_resolved_model,
-)
+from fast_agent.mcp.aggregator_status import visible_server_status
 from fast_agent.mcp.common import (
     create_namespaced_name,
     get_resource_name,
     get_server_name,
     is_namespaced_name,
+    matches_server_filter,
 )
+from fast_agent.mcp.definition_tags import has_prepared_tool_catalog
+from fast_agent.mcp.helpers.content_helpers import canonicalize_tool_result_content_for_llm
 from fast_agent.mcp.mcp_aggregator import (
     MCPAggregator,
     MCPAttachOptions,
@@ -90,6 +91,7 @@ from fast_agent.mcp.mcp_aggregator import (
     MCPDetachResult,
     MCPToolCatalog,
     ServerStatus,
+    canonical_resource_uri,
 )
 from fast_agent.mcp.prompt_metadata import prompt_display_name
 from fast_agent.mcp.provider_management import (
@@ -98,38 +100,60 @@ from fast_agent.mcp.provider_management import (
     split_managed_server_names,
 )
 from fast_agent.mcp.tool_result_metadata import (
+    ProcessPreviewResult,
     ToolResultDisplayMetadata,
     tool_result_display_metadata,
 )
 from fast_agent.mcp.tool_result_spool import spool_tool_result
-from fast_agent.mcp.tool_result_truncation import bound_tool_result_for_llm
-from fast_agent.paths import resolve_home_paths
+from fast_agent.mcp.tool_result_truncation import (
+    bound_tool_result_for_llm,
+    page_read_text_file_result,
+    tool_result_budget_text,
+)
+from fast_agent.plugins.models import PluginToolContext, PluginToolSpec
+from fast_agent.ptc.catalog import (
+    PtcBindings,
+    ToolRoute,
+    unavailable_tool_message,
+)
+from fast_agent.ptc.store import SandboxStore  # noqa: TC001 - runtime type hints
+from fast_agent.ptc.vocabulary import is_builtin_function_metadata, is_builtin_tool
 from fast_agent.skills import SKILLS_DEFAULT, SkillManifest
+from fast_agent.skills.mcp_prompt import with_mcp_skills_notice
 from fast_agent.skills.registry import SkillRegistry
-from fast_agent.tools.apply_patch_tool import APPLY_PATCH_TOOL_NAME
 from fast_agent.tools.codex_web_search import CodexWebSearchAdapter
-from fast_agent.tools.edit_file_tool import EDIT_FILE_TOOL_NAME
 from fast_agent.tools.elicitation import (
     get_elicitation_tool,
     run_elicitation_form,
     set_elicitation_input_callback,
 )
-from fast_agent.tools.filesystem_tool_definitions import (
-    READ_TEXT_FILE_TOOL_NAME,
-    WRITE_TEXT_FILE_TOOL_NAME,
+from fast_agent.tools.events_tool import EventsToolRuntime
+from fast_agent.tools.file_read_access import (
+    SKILL_READER_FILE_READS,
+    TOOL_FILE_READS,
+    FileReadAccess,
 )
+from fast_agent.tools.image_gen import (
+    IMAGE_GEN_AUTO_SPEC,
+    ImageGenModelOption,
+    ImageGenRuntime,
+    ResolvedImageGenModel,
+    image_gen_model_options,
+    resolve_image_gen_model,
+)
+from fast_agent.tools.invocation_context import model_output_budget
+from fast_agent.tools.mcp_skills_tool import McpSkillsToolRuntime
 from fast_agent.tools.skill_reader import READ_SKILL_TOOL_NAME, SkillReader
+from fast_agent.tools.tasks_tool import TasksToolRuntime
+from fast_agent.tools.tool_surface import SurfaceTool, ToolContextCounts, ToolSurface
 from fast_agent.types import (
     PromptMessageExtended,
     RequestParams,
     ToolTimingInfo,
 )
-from fast_agent.ui import console
-from fast_agent.ui.shell_notice import format_shell_notice
 from fast_agent.ui.tool_display import ToolCallDisplayRequest, ToolResultDisplayRequest
 from fast_agent.utils.async_utils import gather_with_cancel
-from fast_agent.utils.text import strip_casefold, strip_to_none
-from fast_agent.utils.tool_names import BASH_TOOL_NAME, is_read_text_file_tool_name
+from fast_agent.utils.tool_names import is_read_text_file_tool_name
 
 # Define a TypeVar for models
 ModelT = TypeVar("ModelT", bound=BaseModel)
@@ -143,41 +167,6 @@ TOOL_DISPLAY_NAMES: dict[str, str] = {
 }
 
 
-class ShellEditToolMode(StrEnum):
-    WRITE_TEXT_FILE = WRITE_TEXT_FILE_TOOL_NAME
-    EDIT_FILE = EDIT_FILE_TOOL_NAME
-    APPLY_PATCH = APPLY_PATCH_TOOL_NAME
-    OFF = "off"
-
-
-@dataclass(frozen=True, slots=True)
-class ShellEditToolFlags:
-    write_text_file: bool
-    apply_patch: bool
-    edit_file: bool
-
-    @classmethod
-    def from_mode(cls, mode: ShellEditToolMode) -> "ShellEditToolFlags":
-        write_text_file = mode is ShellEditToolMode.WRITE_TEXT_FILE
-        return cls(
-            write_text_file=write_text_file,
-            apply_patch=mode is ShellEditToolMode.APPLY_PATCH,
-            edit_file=write_text_file or mode is ShellEditToolMode.EDIT_FILE,
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class _ShellRuntimeSettings:
-    timeout_seconds: int
-    warning_interval_seconds: int
-    output_byte_limit: int
-    process_poll_default_wait_seconds: int
-    tool_profile: ShellToolProfile
-    model_tool_profile: ResolvedShellToolProfile | None
-    model_shell_tool_name: str | None
-    process_poll_max_wait_seconds: int
-
-
 @dataclass(frozen=True, slots=True)
 class _ManagedMcpSetup:
     provider_state: ProviderManagedMCPState
@@ -187,22 +176,31 @@ class _ManagedMcpSetup:
 
 if TYPE_CHECKING:
     from a2a.types import AgentCard, AgentSkill
+    from fastmcp.tools import FunctionTool
     from rich.text import Text
 
     from fast_agent.agents.llm_decorator import LlmDecorator
-    from fast_agent.agents.tool_call_planning import PlannedToolCall
+    from fast_agent.config import MCPServerSettings
     from fast_agent.context import Context
+    from fast_agent.core.logging.logger import Logger
     from fast_agent.mcp.app_integrations import AppServerConfig
-    from fast_agent.tools.environment_filesystem_runtime import EnvironmentFilesystemRuntime
+    from fast_agent.mcp.background_wake import BackgroundWake
+    from fast_agent.mcp.definition_tags import PreparedToolTagContext
     from fast_agent.tools.execution_environment import (
         EnvironmentTemporaryArtifacts,
         ShellEnvironment,
     )
     from fast_agent.tools.external_runtime_protocol import ExternalRuntime
     from fast_agent.tools.filesystem_runtime_protocol import FilesystemRuntime
-    from fast_agent.tools.local_filesystem_runtime import LocalFilesystemRuntime
-    from fast_agent.tools.shell_profiles import ResolvedShellToolProfile, ShellToolProfile
     from fast_agent.tools.shell_runtime import ShellRuntime
+else:
+    Context = Any
+    MCPServerSettings = Any
+    EnvironmentTemporaryArtifacts = Any
+    ShellEnvironment = Any
+    ExternalRuntime = Any
+    FilesystemRuntime = Any
+    ShellRuntime = Any
 
 
 def _effective_configured_servers(
@@ -231,7 +229,6 @@ class McpAgent(ABC, ToolAgent):
         shell_environment: "ShellEnvironment | None" = None,
         **kwargs,
     ) -> None:
-        self._shell_environment = shell_environment
         super().__init__(
             config=config,
             context=context,
@@ -252,12 +249,14 @@ class McpAgent(ABC, ToolAgent):
             context=context,
             config=self.config,  # Pass the full config for access to elicitation_handler
             **kwargs,
+            agent_sampling_target_resolver=self._active_sampling_target,
         )
+        self._aggregator.display = self.display
         self._provider_managed_server_names = tuple(
             self._aggregator.server_display_name(name)
             for name in self._provider_managed_server_keys
         )
-        self._aggregator.set_supplemental_attached_servers(self._provider_managed_server_names)
+        self._aggregator.set_supplemental_attached_servers(self._provider_managed_server_keys)
 
         # Store the original template - resolved instruction set after build()
         self._instruction_template = self.config.instruction
@@ -267,27 +266,64 @@ class McpAgent(ABC, ToolAgent):
         self.logger = get_logger(f"{__name__}.{self._name}")
         manifests = self._initial_skill_manifests(context)
 
-        self._initialize_runtime_slots(context)
-        self._skill_manifests: list[SkillManifest] = []
-        self._skill_map: dict[str, SkillManifest] = {}
-        self._skill_reader: SkillReader | None = None
-        self.set_skill_manifests(manifests)
-        self.skill_registry = self._resolve_skill_registry(context)
+        self._show_shell_tool_call_id = False
+        self._defer_shell_display_to_tool_result = False
+        self._external_runtime: ExternalRuntime | None = None
         self._warnings: list[str] = []
         self._warning_messages_seen: set[str] = set()
-        self._configure_initial_shell_runtime(context)
-
         # Store instruction context for template resolution
         self._instruction_context: dict[str, str] = {}
-
-        self._allow_shell_notice = True
-
         # Store the default request params from config
         self._default_request_params = self.config.default_request_params
-
         # set with the "attach" method
         self._llm: FastAgentLLMProtocol | None = None
+        self._shell = McpShellController(
+            name=self._name,
+            config=self.config,
+            context=context,
+            logger=self.logger,
+            host=self,
+            record_warning=self._record_warning,
+            session_id_provider=lambda: self._current_shell_session_id(),
+            tool_output_byte_limit_provider=lambda llm=None: self._model_tool_output_byte_limit(
+                llm
+            ),
+            shell_environment=shell_environment,
+        )
         self._codex_web_search = CodexWebSearchAdapter(self)
+        # A task-local clock preserves call_tool overrides and isolates parallel invocations.
+        self._planned_tool_start: ContextVar[tuple[str, float] | None] = ContextVar(
+            "planned_tool_start", default=None
+        )
+        self._ptc = McpPtcCoordinator(
+            name=self._name,
+            config=self.config,
+            context=context,
+            logger=self.logger,
+            execution_tools=self._execution_tools,
+            displace_local_tool=self._displace_local_tool,
+            call_tool_route=self._call_tool_route,
+            call_unrouted_tool=self._call_unrouted_tool,
+            llm_provider=lambda: self._llm,
+            environment_supported=lambda: self._ptc_environment_supported(),
+            on_canonical_changed=lambda llm, canonical: self._shell.configure_for_llm(
+                llm, canonical_ptc=canonical
+            ),
+            working_directory_provider=lambda: self._shell.effective_working_directory(),
+            display_provider=lambda: self.display,
+            tool_handler_lookup=self.tool_handler_for,
+        )
+        self._update_skill_data(manifests)
+        self.skill_registry = self._resolve_skill_registry(context)
+        if self._shell.needs_initial_activation(skills_configured=bool(self._skill_manifests)):
+            self._shell.configure_initial(
+                skills_configured=bool(self._skill_manifests),
+                canonical_ptc=self._ptc.canonical,
+                llm=self._llm,
+            )
+        self._shell.allow_shell_notice = True
+        self._image_gen_runtime: ImageGenRuntime | None = None
+        self._image_gen_override: str | None = None
 
         # Instantiate human input tool once if enabled in config
         self._human_input_tool = self._initial_human_input_tool()
@@ -295,6 +331,18 @@ class McpAgent(ABC, ToolAgent):
         # Register the interactive elicitation handler so local tools can call it
         # without importing MCP types. This avoids circular imports and ensures the callback is ready.
         self._register_mcp_elicitation_adapter()
+
+        self._herdr_tools_cache: tuple[FunctionTool, ...] | None = None
+        self._discovery_tools_override: bool | None = None
+        self._discovery_tools_cache: tuple[FunctionTool, ...] | None = None
+        self._plugin_tools_override: tuple[PluginToolSpec, ...] | None = None
+        self._plugin_config_override: dict[str, dict[str, Any]] | None = None
+        self._plugin_tool_sources: dict[str, str] = {}
+        # declared manifest tool name -> (currently installed tool name, FunctionTool)
+        self._owned_plugin_tools: dict[str, tuple[str, FunctionTool]] = {}
+        self._owned_plugin_specs: dict[str, PluginToolSpec] = {}
+        self._plugin_tool_runtime: PluginRuntime = self._build_plugin_tool_runtime()
+        self._sync_runtime_tools()
 
     def _managed_mcp_setup(
         self,
@@ -339,84 +387,12 @@ class McpAgent(ABC, ToolAgent):
         except Exception:
             return []
 
-    def _initialize_runtime_slots(self, context: "Context | None") -> None:
-        self._shell_runtime: ShellRuntime | None = None
-        self._shell_notice_emitted = False
-        self._allow_shell_notice = False
-        self._shell_runtime_enabled = False
-        self._show_shell_tool_call_id = False
-        self._defer_shell_display_to_tool_result = False
-        self._shell_access_modes: tuple[str, ...] = ()
-        self._bash_tool: Tool | None = None
-        self._external_runtime: ExternalRuntime | None = None
-        self._filesystem_runtime: FilesystemRuntime | None = None
-        self._no_shell_requested = bool(context and getattr(context, "no_shell", False))
-        self._shell_runtime_activation_reason: str | None = None
-
     def _resolve_skill_registry(self, context: "Context | None") -> SkillRegistry | None:
         if isinstance(self.config.skills, SkillRegistry):
             return self.config.skills
         if self.config.skills is SKILLS_DEFAULT and context and context.skill_registry:
             return context.skill_registry
         return None
-
-    def _configure_initial_shell_runtime(self, context: "Context | None") -> None:
-        shell_flag_requested = (
-            bool(context and getattr(context, "shell_runtime", False))
-            and not self._no_shell_requested
-        )
-        shell_config_requested = bool(self.config.shell) and not self._no_shell_requested
-        skills_configured = bool(self._skill_manifests)
-        self._shell_runtime_activation_reason = self._shell_activation_reason(
-            shell_flag_requested=shell_flag_requested,
-            shell_config_requested=shell_config_requested,
-            skills_configured=skills_configured,
-        )
-        if self._shell_runtime_activation_reason is None:
-            return
-
-        self._shell_access_modes = self._shell_access_modes_for_activation(
-            shell_flag_requested=shell_flag_requested,
-            skills_configured=skills_configured,
-        )
-        self._activate_shell_runtime(
-            self._shell_runtime_activation_reason,
-            working_directory=self.config.cwd,
-            access_modes=self._shell_access_modes,
-        )
-
-    def _shell_activation_reason(
-        self,
-        *,
-        shell_flag_requested: bool,
-        shell_config_requested: bool,
-        skills_configured: bool,
-    ) -> str | None:
-        reasons: list[str] = []
-        if shell_flag_requested:
-            reasons.append("--shell flag")
-        if shell_config_requested:
-            reasons.append("agent config")
-        if skills_configured and not self._no_shell_requested:
-            reasons.append("agent skills configuration")
-        if not reasons:
-            return None
-        if reasons == ["agent skills configuration"]:
-            return "because agent skills are configured"
-        return "via " + " and ".join(reasons)
-
-    @staticmethod
-    def _shell_access_modes_for_activation(
-        *,
-        shell_flag_requested: bool,
-        skills_configured: bool,
-    ) -> tuple[str, ...]:
-        modes: list[str] = []
-        if skills_configured:
-            modes.append("skills")
-        if shell_flag_requested:
-            modes.append("switch")
-        return tuple(modes)
 
     def _initial_human_input_tool(self) -> Tool | None:
         if not self.config.human_input:
@@ -455,14 +431,15 @@ class McpAgent(ABC, ToolAgent):
 
     async def __aenter__(self):
         """Initialize the agent and its MCP aggregator."""
+        self._ptc.runtime()
         await self._aggregator.__aenter__()
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         """Clean up the agent and its MCP aggregator."""
         await self._close_transient_artifact_store()
-        if self._shell_runtime is not None:
-            await self._shell_runtime.close()
+        await self._shell.close()
+        await self._ptc.close()
         await self._aggregator.__aexit__(exc_type, exc_val, exc_tb)
 
     async def initialize(self) -> None:
@@ -486,12 +463,14 @@ class McpAgent(ABC, ToolAgent):
             return
         await self._run_lifecycle_hook("on_shutdown")
         await self._close_transient_artifact_store()
-        if self._shell_runtime is not None:
-            await self._shell_runtime.close()
+        await self._shell.close()
+        await self._ptc.close()
         await self._aggregator.close()
         await self._finalize_shutdown(run_hook=False)
 
-    def enable_shell(self, working_directory: Path | None = None) -> None:
+    def enable_shell(
+        self, working_directory: Path | None = None, *, access_mode: str = "direct"
+    ) -> None:
         """
         Enable shell runtime on this agent after creation.
 
@@ -500,41 +479,44 @@ class McpAgent(ABC, ToolAgent):
         Args:
             working_directory: Optional custom working directory for shell commands.
                               If not specified, uses the current working directory.
+            access_mode: Label shown in the shell notice describing how access was granted.
         """
-        if self._shell_runtime_enabled:
-            # Already enabled, but update working directory if specified
-            shell_runtime = self._shell_runtime
-            if working_directory is not None and shell_runtime is not None:
-                shell_runtime.set_working_directory(working_directory)
-                local_runtime = self._local_filesystem_runtime()
-                if local_runtime is not None:
-                    local_runtime.set_working_directory(working_directory)
-
-            self._maybe_enable_local_filesystem_runtime(working_directory)
+        if not self._shell.shell_runtime_enabled and self._external_runtime is not None:
             return
-
-        self._activate_shell_runtime(
-            "via enable_shell() call",
-            working_directory=working_directory,
-            access_modes=("[red]direct[/red]",),
+        self._shell.enable_shell(
+            working_directory,
+            access_mode=access_mode,
+            external_runtime=self._external_runtime,
+            canonical_ptc=self._ptc.canonical,
+            llm=self._llm,
         )
+        self._sync_runtime_tools()
+
+    @property
+    def background_wake(self) -> BackgroundWake:
+        """Unified background wake coordinator across MCP Events and MCP Tasks."""
+        return self._aggregator.background_wake
+
+    async def reset_events(self) -> None:
+        """Reset session-scoped event subscriptions, inbox, wake budget, and toolbar notices."""
+        await self._aggregator.reset_events()
 
     async def get_server_status(self) -> dict[str, ServerStatus]:
         """Expose server status details for UI and diagnostics consumers."""
+        return await self._get_server_status(initialize=True)
+
+    async def get_local_server_status(self) -> dict[str, ServerStatus]:
+        """Inspect full local diagnostics without connecting to or reloading servers."""
+        return await self._get_server_status(initialize=False)
+
+    async def _get_server_status(self, *, initialize: bool) -> dict[str, ServerStatus]:
         if not self._aggregator:
             return {}
-        status_map = await self._aggregator.collect_server_status()
+        status_map = await self._aggregator.collect_server_status(initialize=initialize)
 
-        server_settings_by_name = None
-        if self._context and self._context.config and self._context.config.mcp:
-            server_settings_by_name = self._context.config.mcp.servers
-
-        if not server_settings_by_name:
-            return status_map
-
-        auto_sampling = True
-        if self._context and self._context.config and self._context.config.mcp:
-            auto_sampling = self._context.config.mcp.client.auto_sampling
+        mcp = self._context.config.mcp if self._context and self._context.config else None
+        server_settings_by_name = mcp.servers if mcp else {}
+        auto_sampling = mcp.client.auto_sampling if mcp else True
 
         for server_name in self._provider_managed_server_keys:
             if server_name in status_map:
@@ -561,11 +543,9 @@ class McpAgent(ABC, ToolAgent):
                 ),
             )
 
-        visible_status: dict[str, ServerStatus] = {}
-        for server_name, status in status_map.items():
-            visible_name = self._aggregator.server_display_name(server_name)
-            visible_status[visible_name] = status.model_copy(update={"server_name": visible_name})
-        return visible_status
+        for key, status in status_map.items():
+            status.server_name = self._aggregator.server_display_name(key)
+        return visible_server_status(status_map)
 
     async def attach_mcp_server(
         self,
@@ -598,6 +578,9 @@ class McpAgent(ABC, ToolAgent):
     def list_attached_mcp_servers(self) -> list[str]:
         return unique_preserving_order(self._aggregator.list_attached_servers())
 
+    def list_attached_mcp_server_configs(self) -> dict[str, MCPServerSettings]:
+        return self._aggregator.attached_server_configs()
+
     async def list_servers(self) -> list[str]:
         return unique_preserving_order(
             [
@@ -628,38 +611,29 @@ class McpAgent(ABC, ToolAgent):
         return self._subagent_directive_found
 
     def process_rendered_instruction(self, instruction: str) -> str:
-        """Record and hide built-in subagent directives after rendering."""
+        """Resolve subagent directives and append guidance for enabled runtime tools."""
         directive = resolve_subagent_directive(instruction)
         self._subagent_directive_found |= directive.found
-        if self.config.subagent_child:
-            return directive.subagent_instruction
-        return directive.instruction
+        instruction = (
+            directive.subagent_instruction if self.config.subagent_child else directive.instruction
+        )
+        # Subagent installation can process an already-rendered instruction again.
+        return self._ptc.with_batching_instruction(instruction)
 
     def _clone_config(self) -> AgentConfig:
         config = super()._clone_config()
         config.instruction = self.instruction_template
+        # Detached agents share the parent's terminal, not its right to manage children.
+        config.herdr = False
         return config
 
     def _clone_constructor_kwargs(self) -> dict[str, Any]:
         kwargs = super()._clone_constructor_kwargs()
-        kwargs["shell_environment"] = self._shell_environment
+        kwargs["shell_environment"] = self._shell.shell_environment
         return kwargs
 
     def _temporary_artifact_environment(self) -> EnvironmentTemporaryArtifacts | None:
-        from fast_agent.tools.execution_environment import EnvironmentTemporaryArtifacts
-
-        environment = self._shell_environment
-        if not isinstance(environment, EnvironmentTemporaryArtifacts):
-            return None
-        if not self._shell_runtime_enabled or self._external_runtime is not None:
-            return None
-        filesystem_runtime = self._filesystem_runtime
-        if (
-            filesystem_runtime is not None
-            and filesystem_runtime is not self._environment_filesystem_runtime()
-        ):
-            return None
-        return environment
+        return self._shell.temporary_artifact_environment(external_runtime=self._external_runtime)
 
     async def _configure_cloned_instance(self, clone: "LlmDecorator") -> None:
         await super()._configure_cloned_instance(clone)
@@ -670,6 +644,12 @@ class McpAgent(ABC, ToolAgent):
         for server_name in self.list_attached_mcp_servers():
             if server_name not in attached:
                 await mcp_clone.attach_mcp_server(server_name=server_name)
+        if self._discovery_tools_override is not None:
+            mcp_clone.set_discovery_tools_enabled(self._discovery_tools_override)
+        mcp_clone.set_plugin_tools(
+            self._active_plugin_tool_specs(),
+            config=self._active_plugin_config(),
+        )
 
     @property
     def instruction_context(self) -> dict[str, str]:
@@ -681,84 +661,33 @@ class McpAgent(ABC, ToolAgent):
         """List of skill manifests configured for this agent."""
         return self._skill_manifests
 
-    def _local_filesystem_runtime(self) -> LocalFilesystemRuntime | None:
-        from fast_agent.tools.composite_filesystem_runtime import CompositeFilesystemRuntime
-        from fast_agent.tools.local_filesystem_runtime import LocalFilesystemRuntime
-
-        runtime = self._filesystem_runtime
-        if isinstance(runtime, LocalFilesystemRuntime):
-            return runtime
-        if isinstance(runtime, CompositeFilesystemRuntime):
-            primary = runtime.primary
-            if isinstance(primary, LocalFilesystemRuntime):
-                return primary
-            fallback = runtime.fallback
-            if isinstance(fallback, LocalFilesystemRuntime):
-                return fallback
-        return None
-
-    def _environment_filesystem_runtime(self) -> EnvironmentFilesystemRuntime | None:
-        from fast_agent.tools.composite_filesystem_runtime import CompositeFilesystemRuntime
-        from fast_agent.tools.environment_filesystem_runtime import EnvironmentFilesystemRuntime
-
-        runtime = self._filesystem_runtime
-        if isinstance(runtime, EnvironmentFilesystemRuntime):
-            return runtime
-        if isinstance(runtime, CompositeFilesystemRuntime):
-            primary = runtime.primary
-            if isinstance(primary, EnvironmentFilesystemRuntime):
-                return primary
-            fallback = runtime.fallback
-            if isinstance(fallback, EnvironmentFilesystemRuntime):
-                return fallback
-        return None
-
-    def _drop_local_filesystem_runtime(self) -> None:
-        from fast_agent.tools.composite_filesystem_runtime import CompositeFilesystemRuntime
-
-        local_runtime = self._local_filesystem_runtime()
-        if local_runtime is None:
-            return
-        runtime = self._filesystem_runtime
-        if runtime is local_runtime:
-            self._filesystem_runtime = None
-            return
-        if isinstance(runtime, CompositeFilesystemRuntime):
-            if runtime.primary is local_runtime:
-                self._filesystem_runtime = runtime.fallback
-            elif runtime.fallback is local_runtime:
-                self._filesystem_runtime = runtime.primary
-
     def _consume_pending_media_attachments(self) -> list[ContentBlock]:
-        local_runtime = self._local_filesystem_runtime()
-        if local_runtime is not None:
-            return local_runtime.consume_pending_media_attachments()
-        environment_runtime = self._environment_filesystem_runtime()
-        if environment_runtime is not None:
-            return environment_runtime.consume_pending_media_attachments()
-        return []
+        return self._shell.consume_pending_media_attachments()
 
     @property
     def has_filesystem_read_text_file_tool(self) -> bool:
         """Whether the active filesystem runtime currently exposes read_text_file."""
-        if self._filesystem_runtime is None:
-            return False
-        return any(
-            tool.name == READ_TEXT_FILE_TOOL_NAME for tool in self._filesystem_runtime.tools if tool
+        return self._shell.has_filesystem_read_text_file_tool
+
+    @property
+    def file_read_access(self) -> FileReadAccess:
+        """How the model reads files: sandbox ``open()`` under canonical PTC, else the tool."""
+        return (
+            self._ptc.sandbox_file_reads(shell_runtime_enabled=self._shell.shell_runtime_enabled)
+            or TOOL_FILE_READS
         )
 
     @property
-    def skill_read_tool_name(self) -> str:
-        """Return the tool name that should be referenced for reading skill content.
-
-        Skills are discovered from the active environment filesystem, so the
-        environment ``read_text_file`` tool reads skill paths directly;
-        ``read_skill`` remains the fallback when no read tool is exposed.
-        """
+    def skill_read_access(self) -> FileReadAccess:
+        """How the model loads skills; ``read_skill`` is the fallback without a file reader."""
+        if (
+            sandbox := self._ptc.sandbox_file_reads(
+                shell_runtime_enabled=self._shell.shell_runtime_enabled
+            )
+        ) is not None:
+            return sandbox
         return (
-            READ_TEXT_FILE_TOOL_NAME
-            if self.has_filesystem_read_text_file_tool
-            else READ_SKILL_TOOL_NAME
+            TOOL_FILE_READS if self.has_filesystem_read_text_file_tool else SKILL_READER_FILE_READS
         )
 
     @property
@@ -784,16 +713,19 @@ class McpAgent(ABC, ToolAgent):
         )
 
         if not self._instruction_template:
+            self.set_instruction(self.process_rendered_instruction(""))
             return
 
         # Build the instruction using the central helper
         new_instruction = await build_instruction(
             self._instruction_template,
             aggregator=self._aggregator,
+            tool_filters=self.config.tools,
             skill_manifests=resolve_instruction_skill_manifests(self, self._skill_manifests),
-            skill_read_tool_name=self.skill_read_tool_name,
-            context=self._instruction_context,
+            skill_read_access=self.skill_read_access,
+            context={**self._instruction_context, "ptcInstructions": self.ptc_instructions},
             source=self._name,
+            include_tool_names=not self.ptc_search_enabled,
         )
         new_instruction = self.process_rendered_instruction(new_instruction)
         self.set_instruction(new_instruction)
@@ -804,7 +736,7 @@ class McpAgent(ABC, ToolAgent):
         if self._skill_manifests and "{{agentSkills}}" not in self._instruction_template:
             formatted_skills = format_agent_skills(
                 self._skill_manifests,
-                self.skill_read_tool_name,
+                self.skill_read_access,
             )
             if formatted_skills and formatted_skills not in new_instruction:
                 warning_message = f"[dim]Agent '{self._name}' skills are configured but no {{{{agentSkills}}}} in system prompt.[/dim]"
@@ -812,423 +744,29 @@ class McpAgent(ABC, ToolAgent):
 
         self.logger.debug(f"Applied instruction templates for agent {self._name}")
 
-    @staticmethod
-    def _resolve_shell_working_directory(path: Path) -> Path:
-        """Resolve a configured shell working directory for validation messages."""
-        if path.is_absolute():
-            return path.resolve()
-        return (Path.cwd() / path).resolve()
-
-    def _warn_if_invalid_shell_working_directory(self, working_directory: Path | None) -> None:
-        """Emit a startup warning when a configured shell cwd is missing/invalid."""
-        if working_directory is None:
-            return
-
-        resolved = self._resolve_shell_working_directory(working_directory)
-        if not resolved.exists():
-            self._record_warning(
-                " ".join(
-                    [
-                        f"[dim]Agent '{self._name}' has shell cwd that does not exist: {resolved}.",
-                        f"Configured cwd: {working_directory}.",
-                        "Shell commands will fail until this path exists.[/dim]",
-                    ]
-                ),
-                surface="startup_once",
-            )
-            return
-
-        if not resolved.is_dir():
-            self._record_warning(
-                " ".join(
-                    [
-                        f"[dim]Agent '{self._name}' has shell cwd that is not a directory: {resolved}.",
-                        f"Configured cwd: {working_directory}.",
-                        "Shell commands will fail until this points to a directory.[/dim]",
-                    ]
-                ),
-                surface="startup_once",
-            )
-
     def set_skill_manifests(self, manifests: Sequence[SkillManifest]) -> None:
+        self._update_skill_data(manifests)
+        if self._skill_manifests and self._shell.needs_skills_activation(
+            external_runtime=self._external_runtime
+        ):
+            self._shell.ensure_for_skills(
+                external_runtime=self._external_runtime,
+                canonical_ptc=self._ptc.canonical,
+                llm=self._llm,
+            )
+            self._sync_runtime_tools()
+
+    def _update_skill_data(self, manifests: Sequence[SkillManifest]) -> None:
         self._skill_manifests = list(manifests)
         self._skill_map = {manifest.name: manifest for manifest in self._skill_manifests}
-        if self._skill_manifests:
-            self._skill_reader = SkillReader(self._skill_manifests, self.logger)
-            self._ensure_shell_runtime_for_skills()
-        else:
-            self._skill_reader = None
+        self._skill_reader = SkillReader(self._skill_manifests, self.logger) if manifests else None
 
-    def _ensure_shell_runtime_for_skills(self) -> None:
-        if self._no_shell_requested:
-            return
-        if self._shell_runtime_enabled:
-            return
-        if self._external_runtime is not None:
-            return
-
-        self._activate_shell_runtime(
-            "because agent skills are configured",
-            working_directory=self.config.cwd,
-            access_modes=("skills",),
-            show_shell_notice=True,
-        )
-
-    def _resolve_shell_runtime_settings(self) -> _ShellRuntimeSettings:
-        timeout_seconds = 90
-        warning_interval_seconds = 30
-        config_output_byte_limit = None
-        shell_config = None
-        if self._context and self._context.config:
-            shell_config = self._context.config.shell_execution
-        if shell_config:
-            timeout_seconds = shell_config.timeout_seconds
-            warning_interval_seconds = shell_config.warning_interval_seconds
-            config_output_byte_limit = shell_config.output_byte_limit
-
-        output_limit_selection = (
-            shell_config.output_byte_limit_selection if shell_config is not None else "auto"
-        )
-        configured_profile = shell_config.tool_profile if shell_config is not None else "auto"
-        model_params = self._resolve_shell_model_params()
-        model_tool_profile = model_params.shell_tool_profile if model_params is not None else None
-        model_shell_tool_name = model_params.shell_tool_name if model_params is not None else None
-        model_name = self._resolve_shell_tool_model_name()
-
-        if output_limit_selection == "explicit" and config_output_byte_limit is not None:
-            output_byte_limit = config_output_byte_limit
-        elif output_limit_selection == "auto":
-            max_output_tokens = (
-                ModelDatabase.get_max_output_tokens(model_name) if model_name else None
-            )
-            output_byte_limit = calculate_terminal_output_limit_for_max_tokens(max_output_tokens)
-        else:
-            model_override = (
-                ModelDatabase.get_shell_output_byte_limit(model_name) if model_name else None
-            )
-            output_byte_limit = (
-                model_override
-                if model_override is not None
-                else config_output_byte_limit or DEFAULT_TERMINAL_OUTPUT_BYTE_LIMIT
-            )
-        return _ShellRuntimeSettings(
-            timeout_seconds=timeout_seconds,
-            warning_interval_seconds=warning_interval_seconds,
-            output_byte_limit=output_byte_limit,
-            process_poll_default_wait_seconds=(self._model_process_poll_default_wait_seconds()),
-            tool_profile=configured_profile,
-            model_tool_profile=model_tool_profile,
-            model_shell_tool_name=model_shell_tool_name,
-            process_poll_max_wait_seconds=self._effective_process_poll_max_wait_seconds(),
-        )
-
-    def _model_process_poll_default_wait_seconds(
-        self,
-        llm: FastAgentLLMProtocol | None = None,
-    ) -> int:
-        active_llm = llm or self._llm
-        resolved_model = resolve_resolved_model(active_llm) if active_llm is not None else None
-        if isinstance(resolved_model, ResolvedModelSpec):
-            return resolved_model.process_poll_default_wait_seconds
-        model_params = resolve_model_params(active_llm)
-        if model_params is not None:
-            return model_params.process_poll_default_wait_seconds
-        model_name = (
-            resolve_model_name(active_llm)
-            if active_llm is not None
-            else self._resolve_shell_tool_model_name()
-        )
-        params = ModelDatabase.get_model_params(model_name) if model_name else None
-        return params.process_poll_default_wait_seconds if params is not None else 0
-
-    def _shell_read_text_file_enabled(self) -> bool:
-        """Return whether shell-enabled agents should expose local read_text_file."""
-        if not self._context or not self._context.config:
-            return True
-        return self._context.config.shell_execution.enable_read_text_file
-
-    def _shell_attach_media_mode(self) -> Literal["auto", "on", "off"]:
-        """Return whether shell-enabled agents should expose local attach_media."""
-        if not self._context or not self._context.config:
-            return "auto"
-        return self._context.config.shell_execution.enable_attach_media
-
-    def _resolve_shell_edit_tool_mode(
-        self,
-        llm: FastAgentLLMProtocol | None = None,
-    ) -> ShellEditToolMode:
-        """Return which shell edit tool should be exposed for the current model/config."""
-        mode_raw = (
-            self._context.config.shell_execution.write_text_file_mode
-            if self._context and self._context.config
-            else None
-        )
-        mode = strip_casefold(mode_raw) if isinstance(mode_raw, str) else None
-        configured_modes = {
-            "on": ShellEditToolMode.WRITE_TEXT_FILE,
-            ShellEditToolMode.OFF.value: ShellEditToolMode.OFF,
-            ShellEditToolMode.APPLY_PATCH.value: ShellEditToolMode.APPLY_PATCH,
-            ShellEditToolMode.EDIT_FILE.value: ShellEditToolMode.EDIT_FILE,
-        }
-        if mode in configured_modes:
-            return configured_modes[mode]
-
-        model_params = self._resolve_shell_model_params(llm)
-        if model_params is not None and model_params.shell_edit_tool is not None:
-            return ShellEditToolMode(model_params.shell_edit_tool)
-
-        model_name = (
-            resolve_model_name(llm) if llm is not None else self._resolve_shell_tool_model_name()
-        )
-        if self._prefers_apply_patch_model(model_name):
-            return ShellEditToolMode.APPLY_PATCH
-        if self._prefers_anthropic_edit_file_model(model_name):
-            return ShellEditToolMode.EDIT_FILE
-        return ShellEditToolMode.WRITE_TEXT_FILE
-
-    def _shell_edit_tool_flags(
-        self,
-        llm: FastAgentLLMProtocol | None = None,
-    ) -> ShellEditToolFlags:
-        return ShellEditToolFlags.from_mode(self._resolve_shell_edit_tool_mode(llm))
-
-    def _resolve_shell_tool_model_name(self) -> str | None:
-        """Resolve the best-available model name for shell tool policy decisions."""
-        llm = self._llm
-        llm_model = llm.model_name if llm is not None else None
-        if (model_name := strip_to_none(llm_model)) is not None:
-            return model_name
-
-        model_name = self.config.model
-        if not model_name and self._context and self._context.config:
-            model_name = self._context.config.default_model
-        return model_name
-
-    def _resolve_shell_model_params(
-        self,
-        llm: FastAgentLLMProtocol | None = None,
-    ) -> ModelParameters | None:
-        active_llm = llm or self._llm
-        if active_llm is not None:
-            model_params = resolve_model_params(active_llm)
-            if model_params is not None:
-                return model_params
-        model_name = self._resolve_shell_tool_model_name()
-        return ModelDatabase.get_model_params(model_name) if model_name else None
-
-    def _resolve_minimal_shell_tool_contract(
-        self,
-        llm: FastAgentLLMProtocol | None = None,
-    ) -> tuple[str, bool]:
-        model_params = self._resolve_shell_model_params(llm)
-        if model_params is None:
-            return BASH_TOOL_NAME, False
-        return (
-            model_params.shell_tool_name or BASH_TOOL_NAME,
-            model_params.shell_tool_requires_description,
-        )
-
-    @staticmethod
-    def _prefers_apply_patch_model(model_name: str | None) -> bool:
-        """Return True for Codex and GPT-5.2+ models."""
-        if not model_name:
-            return False
-
-        normalized = ModelDatabase.normalize_model_name(model_name)
-        if "codex" in normalized:
-            return True
-
-        match = re.match(r"^gpt-5(?:\.(\d+))?", normalized)
-        if match is None:
-            return False
-
-        minor = match.group(1)
-        if minor is None:
-            return False
-        return int(minor) >= 2
-
-    @staticmethod
-    def _prefers_extended_shell_guidance(model_name: str | None) -> bool:
-        """Return True for GPT-5.6-class models."""
-        if not model_name:
-            return False
-        normalized = ModelDatabase.normalize_model_name(model_name)
-        return re.match(r"^gpt-5\.6(?:$|[-.])", normalized) is not None
-
-    @staticmethod
-    def _prefers_anthropic_edit_file_model(model_name: str | None) -> bool:
-        """Return True for Anthropic-series models."""
-        if not model_name:
-            return False
-
-        normalized = ModelDatabase.normalize_model_name(model_name)
-        params = ModelDatabase.get_model_params(normalized)
-        if params is not None and params.default_provider in {
-            Provider.ANTHROPIC,
-            Provider.ANTHROPIC_VERTEX,
-        }:
-            return True
-        return re.search(r"(?:^|[./:])claude-", normalized) is not None
-
-    def _maybe_enable_local_filesystem_runtime(self, working_directory: Path | None = None) -> None:
-        """Enable local filesystem runtime when shell mode is active and configured."""
-        if not self._shell_runtime_enabled:
-            return
-
-        from fast_agent.tools.composite_filesystem_runtime import CompositeFilesystemRuntime
-        from fast_agent.tools.environment_filesystem_runtime import EnvironmentFilesystemRuntime
-        from fast_agent.tools.execution_environment import EnvironmentFilesystem
-        from fast_agent.tools.local_filesystem_runtime import LocalFilesystemRuntime
-
-        enable_read = self._shell_read_text_file_enabled()
-        enable_attach_media = self._shell_attach_media_mode()
-        model_info = self.llm.model_info if self.llm else None
-        edit_flags = self._shell_edit_tool_flags()
-        environment_filesystem = self._shell_environment
-        environment_runtime = self._environment_filesystem_runtime()
-        if isinstance(environment_filesystem, EnvironmentFilesystem):
-            if environment_runtime is not None:
-                environment_runtime.set_enabled_tools(
-                    enable_read=enable_read,
-                    enable_write=edit_flags.write_text_file,
-                    enable_apply_patch=edit_flags.apply_patch,
-                    enable_edit_file=edit_flags.edit_file,
-                    enable_attach_media=enable_attach_media,
-                )
-                environment_runtime.set_model_info(model_info)
-                environment_runtime.set_tool_handler_resolver(self._get_tool_handler)
-                return
-
-            environment_runtime = EnvironmentFilesystemRuntime(
-                environment_filesystem,
-                enable_read=enable_read,
-                enable_write=edit_flags.write_text_file,
-                enable_apply_patch=edit_flags.apply_patch,
-                enable_edit_file=edit_flags.edit_file,
-                enable_attach_media=enable_attach_media,
-                model_info=model_info,
-                tool_handler_resolver=self._get_tool_handler,
-            )
-            if self._filesystem_runtime is None:
-                self._filesystem_runtime = environment_runtime
-            else:
-                self._filesystem_runtime = CompositeFilesystemRuntime(
-                    primary=self._filesystem_runtime,
-                    fallback=environment_runtime,
-                )
-            self.logger.info(
-                "Environment filesystem runtime enabled",
-                runtime_type=type(self._filesystem_runtime).__name__,
-                read_enabled=enable_read,
-                write_enabled=edit_flags.write_text_file,
-                apply_patch_enabled=edit_flags.apply_patch,
-                edit_file_enabled=edit_flags.edit_file,
-                attach_media_enabled=enable_attach_media,
-            )
-            return
-
-        if self._shell_environment is not None:
-            self._drop_local_filesystem_runtime()
-            return
-
-        local_runtime = self._local_filesystem_runtime()
-        if local_runtime is not None:
-            if working_directory is not None:
-                local_runtime.set_working_directory(working_directory)
-            local_runtime.set_model_info(model_info)
-            local_runtime.set_tool_handler_resolver(self._get_tool_handler)
-            local_runtime.set_enabled_tools(
-                enable_read=enable_read,
-                enable_write=edit_flags.write_text_file,
-                enable_apply_patch=edit_flags.apply_patch,
-                enable_edit_file=edit_flags.edit_file,
-                enable_attach_media=enable_attach_media,
-            )
-            return
-
-        runtime_working_directory = (
-            working_directory if working_directory is not None else self.config.cwd
-        )
-        local_runtime = LocalFilesystemRuntime(
-            self.logger,
-            working_directory=runtime_working_directory,
-            enable_read=enable_read,
-            enable_write=edit_flags.write_text_file,
-            enable_apply_patch=edit_flags.apply_patch,
-            enable_edit_file=edit_flags.edit_file,
-            enable_attach_media=enable_attach_media,
-            model_info=model_info,
-            tool_handler_resolver=self._get_tool_handler,
-        )
-        if self._filesystem_runtime is None:
-            self._filesystem_runtime = local_runtime
-        else:
-            self._filesystem_runtime = CompositeFilesystemRuntime(
-                primary=self._filesystem_runtime,
-                fallback=local_runtime,
-            )
-        self.logger.info(
-            "Local filesystem runtime enabled",
-            runtime_type=type(self._filesystem_runtime).__name__,
-            read_enabled=enable_read,
-            write_enabled=edit_flags.write_text_file,
-            apply_patch_enabled=edit_flags.apply_patch,
-            edit_file_enabled=edit_flags.edit_file,
-            attach_media_enabled=enable_attach_media,
-        )
-
-    def _shell_output_limit_overridden(self) -> bool:
-        """Return True when shell output byte limit is explicitly configured."""
-        if not self._context or not self._context.config:
-            return False
-        shell_config = self._context.config.shell_execution
-        return shell_config.output_byte_limit_selection == "explicit"
-
-    def _validate_llm_attachment(self, llm: FastAgentLLMProtocol) -> None:
-        super()._validate_llm_attachment(llm)
-        resolved_model = resolve_resolved_model(llm)
-        if not isinstance(resolved_model, ResolvedModelSpec):
-            return
-        poll_period = resolved_model.model_config.process_poll_default_wait_seconds
-        if poll_period is None:
-            return
-        shell_config = self._shell_settings()
-        if "process_poll_max_wait_seconds" not in shell_config.model_fields_set:
-            # The default ceiling yields to an intentionally longer model wait period.
-            return
-        maximum = shell_config.process_poll_max_wait_seconds
-        if poll_period > maximum:
-            raise ModelConfigError(
-                f"Model query poll_period={poll_period} exceeds "
-                f"shell_execution.process_poll_max_wait_seconds={maximum}. "
-                "Lower poll_period or raise the configured maximum."
-            )
-
-    def _shell_settings(self) -> ShellSettings:
-        if self._context is not None and self._context.config is not None:
-            return self._context.config.shell_execution
-        return ShellSettings()
-
-    def _effective_process_poll_max_wait_seconds(
-        self,
-        llm: FastAgentLLMProtocol | None = None,
-    ) -> int:
-        """Return the wait ceiling: explicit config, or the cache-warm default.
-
-        The default ceiling keeps provider prompt caches warm between polls, but an
-        intentionally longer model wait period (catalogue, overlay or ``poll_period``)
-        raises it; an explicitly configured ceiling is authoritative.
-        """
-        shell_config = self._shell_settings()
-        configured = shell_config.process_poll_max_wait_seconds
-        if "process_poll_max_wait_seconds" in shell_config.model_fields_set:
-            return configured
-        model_period = self._model_process_poll_default_wait_seconds(llm)
-        return min(max(configured, model_period), MAX_PROCESS_POLL_WAIT_SECONDS)
-
-    def _on_llm_attached(self, llm: FastAgentLLMProtocol) -> None:
-        super()._on_llm_attached(llm)
-
+    def _validate_llm_attachment(
+        self, llm: FastAgentLLMProtocol, *, for_new_session: bool = False
+    ) -> None:
+        super()._validate_llm_attachment(llm, for_new_session=for_new_session)
+        self._resolve_image_gen_for_llm(llm)
+        self._ptc.decide(llm, for_new_session=for_new_session)
         if self._provider_managed_mcp_state.has_servers():
             if (
                 self._provider_managed_mcp_state.has_connectors()
@@ -1242,202 +780,176 @@ class McpAgent(ABC, ToolAgent):
                     "Provider-managed MCP is only supported for Anthropic Messages "
                     "and the OpenAI Responses provider."
                 )
+        self._shell.validate_llm_poll_period(llm)
+
+    def _on_llm_attached(self, llm: FastAgentLLMProtocol) -> None:
+        super()._on_llm_attached(llm)
+
+        if self._provider_managed_mcp_state.has_servers():
             llm.set_provider_managed_mcp_state(self._provider_managed_mcp_state)
 
-        local_runtime = self._local_filesystem_runtime()
-        if local_runtime is not None:
-            edit_flags = self._shell_edit_tool_flags(llm)
-            local_runtime.set_model_info(llm.model_info)
-            local_runtime.set_enabled_tools(
-                enable_read=self._shell_read_text_file_enabled(),
-                enable_write=edit_flags.write_text_file,
-                enable_apply_patch=edit_flags.apply_patch,
-                enable_edit_file=edit_flags.edit_file,
-                enable_attach_media=self._shell_attach_media_mode(),
-            )
-        environment_runtime = self._environment_filesystem_runtime()
-        if environment_runtime is not None:
-            edit_flags = self._shell_edit_tool_flags(llm)
-            environment_runtime.set_enabled_tools(
-                enable_read=self._shell_read_text_file_enabled(),
-                enable_write=edit_flags.write_text_file,
-                enable_apply_patch=edit_flags.apply_patch,
-                enable_edit_file=edit_flags.edit_file,
-                enable_attach_media=self._shell_attach_media_mode(),
-            )
-            environment_runtime.set_model_info(llm.model_info)
+        self._ptc.on_llm_attached(llm)
+        self._configure_image_gen_runtime(llm)
 
-        if self._shell_runtime is None:
-            return
-        model_name = resolve_model_name(llm)
-        shell_tool_name, require_description = self._resolve_minimal_shell_tool_contract(llm)
-        self._shell_runtime.set_minimal_shell_tool_contract(
-            tool_name=shell_tool_name,
-            require_description=require_description,
-            extended_guidance=self._prefers_extended_shell_guidance(model_name),
-        )
-        shell_config = (
-            self._context.config.shell_execution
-            if self._context is not None and self._context.config is not None
-            else None
-        )
-        configured_profile = shell_config.tool_profile if shell_config is not None else "auto"
-        model_params = self._resolve_shell_model_params(llm)
-        self._shell_runtime.set_max_process_poll_seconds(
-            self._effective_process_poll_max_wait_seconds(llm)
-        )
-        self._shell_runtime.set_tool_profile(
-            configured_profile,
-            model_profile=(model_params.shell_tool_profile if model_params is not None else None),
-            model_shell_tool_name=(
-                model_params.shell_tool_name if model_params is not None else None
-            ),
-        )
-        self._bash_tool = self._shell_runtime.tool
-        self._shell_runtime.set_process_poll_default_wait_seconds(
-            self._model_process_poll_default_wait_seconds(llm)
-        )
-        if self._shell_output_limit_overridden():
-            return
+    def _current_llm_supports_vision(self) -> bool:
+        if self._llm is None or self._llm.model_info is None:
+            return True
+        return self._llm.model_info.supports_vision
 
-        self._shell_runtime.set_output_byte_limit(self._model_tool_output_byte_limit(llm))
+    def _resolve_image_gen_for_llm(
+        self, llm: FastAgentLLMProtocol | None
+    ) -> ResolvedImageGenModel | None:
+        image_gen_cfg = self.config.image_gen
+        if not image_gen_cfg or not self.image_gen_supported:
+            return None
+        if self._shell.shell_environment is not None:
+            from fast_agent.tools.local_shell_executor import LocalEnvironment
+
+            if not isinstance(self._shell.shell_environment, LocalEnvironment):
+                raise AgentConfigError(
+                    "Built-in image generation is only supported in local environments."
+                )
+        spec = image_gen_cfg if isinstance(image_gen_cfg, str) else None
+        settings = self._context.config if self._context is not None else None
+        return resolve_image_gen_model(
+            spec,
+            settings=settings,
+            main_provider=llm.provider if llm is not None else None,
+        )
+
+    def _configure_image_gen_runtime(self, llm: FastAgentLLMProtocol | None) -> None:
+        resolved = self._resolve_image_gen_for_llm(llm)
+        if resolved is None:
+            self._image_gen_runtime = None
+            return
+        settings = self._context.config if self._context is not None else None
+        self._image_gen_runtime = ImageGenRuntime(
+            resolved,
+            settings=settings,
+            working_dir=self._image_gen_working_dir,
+            supports_vision=self._current_llm_supports_vision,
+            agent_name=self.name,
+        )
+        self.logger.info(f"Image generation: {resolved.spec}")
+
+    def _image_gen_working_dir(self) -> Path:
+        if self._shell.shell_environment is not None:
+            from fast_agent.tools.local_shell_executor import LocalEnvironment
+
+            if isinstance(self._shell.shell_environment, LocalEnvironment):
+                return self._shell.shell_environment.working_directory()
+        if (
+            self._context is not None
+            and self._context.acp is not None
+            and self._context.acp.session_cwd
+        ):
+            return Path(self._context.acp.session_cwd).expanduser().resolve()
+        return (self.config.cwd or Path.cwd()).resolve()
+
+    @property
+    def image_gen_model(self) -> str | None:
+        return (
+            self._image_gen_runtime.resolved.spec if self._image_gen_runtime is not None else None
+        )
+
+    @property
+    def image_gen_supported(self) -> bool:
+        """Whether this agent can offer the built-in image tools at all."""
+        return not (self.config.tool_only or self.config.subagent_child)
+
+    @property
+    def image_gen_override(self) -> str | None:
+        """The image generation setting chosen at runtime: a model spec, ``off``, or ``None``."""
+        return self._image_gen_override
+
+    def image_gen_model_options(self) -> list[ImageGenModelOption]:
+        """``auto`` and the known image models with their availability for this agent.
+
+        May refresh stored OAuth tokens; UI callers should run it off the event loop.
+        """
+        return image_gen_model_options(
+            settings=self._context.config if self._context is not None else None,
+            main_provider=self._llm.provider if self._llm is not None else None,
+        )
+
+    def set_image_gen(self, spec: str | None) -> ResolvedImageGenModel | None:
+        """Enable image generation with ``spec`` (``auto`` or a model spec), or disable it with ``None``.
+
+        The model is resolved and its credentials checked before anything changes, so a failure
+        (``ProviderKeyError``, ``ValueError``, ``AgentConfigError``) leaves the current setting.
+        An automatic choice is pinned to the model it resolves to now, so a later model switch
+        does not move image generation to another backend.
+        """
+        if spec is None:
+            self.config.image_gen = False
+            self._image_gen_runtime = None
+            self._image_gen_override = "off"
+            return None
+        if not self.image_gen_supported:
+            raise AgentConfigError(f"Image generation is not available for agent '{self.name}'.")
+        requested = spec.strip()
+        previous = self.config.image_gen
+        self.config.image_gen = True if requested in {"", IMAGE_GEN_AUTO_SPEC} else requested
+        try:
+            resolved = self._resolve_image_gen_for_llm(self._llm)
+        except BaseException:
+            self.config.image_gen = previous
+            raise
+        assert resolved is not None
+        if self.config.image_gen is True:
+            self.config.image_gen = resolved.spec
+        self._configure_image_gen_runtime(self._llm)
+        self._image_gen_override = str(self.config.image_gen)
+        return resolved
 
     def _model_tool_output_byte_limit(
         self,
         llm: FastAgentLLMProtocol | None = None,
     ) -> int:
-        active_llm = llm or self._llm
-        resolved_model = resolve_resolved_model(active_llm) if active_llm is not None else None
-        shell_config = (
-            self._context.config.shell_execution
-            if self._context is not None and self._context.config is not None
-            else None
-        )
-        automatic_sizing = (
-            shell_config is None or shell_config.output_byte_limit_selection == "auto"
-        )
-        if resolved_model is not None:
-            if automatic_sizing:
-                return calculate_terminal_output_limit_for_max_tokens(
-                    resolved_model.max_output_tokens
-                )
-            model_override = (
-                resolved_model.model_params.shell_output_byte_limit
-                if resolved_model.model_params is not None
-                else None
-            )
-            if model_override is not None:
-                return calculate_terminal_output_limit_for_resolved_model(resolved_model)
-        model_name = (
-            resolve_model_name(active_llm)
-            if active_llm is not None
-            else self._resolve_shell_tool_model_name()
-        )
-        model_override = (
-            ModelDatabase.get_shell_output_byte_limit(model_name) if model_name else None
-        )
-        if automatic_sizing:
-            max_output_tokens = (
-                ModelDatabase.get_max_output_tokens(model_name) if model_name else None
-            )
-            return calculate_terminal_output_limit_for_max_tokens(max_output_tokens)
-        if model_override is not None:
-            return calculate_terminal_output_limit_for_model(model_name)
-        return shell_config.output_byte_limit or DEFAULT_TERMINAL_OUTPUT_BYTE_LIMIT
-
-    def _activate_shell_runtime(
-        self,
-        activation_reason: str | None,
-        *,
-        working_directory: Path | None = None,
-        access_modes: tuple[str, ...] = (),
-        show_shell_notice: bool = False,
-    ) -> None:
-        if activation_reason is not None and self._external_runtime is not None:
-            return
-
-        from fast_agent.tools.shell_runtime import ShellRuntime
-
-        self._warn_if_invalid_shell_working_directory(working_directory)
-
-        shell_settings = self._resolve_shell_runtime_settings()
-        shell_tool_name, require_description = self._resolve_minimal_shell_tool_contract()
-        config = self._context.config if self._context else None
-        durable_process_root = (
-            resolve_home_paths(config).processes
-            if os.name == "posix"
-            and config is not None
-            and not config._fast_agent_no_home
-            and (config.home is not None or config._fast_agent_home is not None)
-            else None
-        )
-
-        self._shell_runtime_activation_reason = activation_reason
-        self._shell_runtime = ShellRuntime(
-            activation_reason,
-            self.logger,
-            timeout_seconds=shell_settings.timeout_seconds,
-            warning_interval_seconds=shell_settings.warning_interval_seconds,
-            working_directory=working_directory,
-            output_byte_limit=shell_settings.output_byte_limit,
-            process_poll_default_wait_seconds=(shell_settings.process_poll_default_wait_seconds),
-            tool_profile=shell_settings.tool_profile,
-            model_tool_profile=shell_settings.model_tool_profile,
-            model_shell_tool_name=shell_settings.model_shell_tool_name,
-            process_poll_max_wait_seconds=shell_settings.process_poll_max_wait_seconds,
-            config=config,
-            agent_name=self._name,
-            shell_environment=self._shell_environment,
-            minimal_shell_tool_name=shell_tool_name,
-            minimal_shell_tool_requires_description=require_description,
-            extended_guidance=self._prefers_extended_shell_guidance(
-                self._resolve_shell_tool_model_name()
-            ),
-            durable_process_root=durable_process_root,
-            session_id_provider=self._current_shell_session_id,
-        )
-        self._shell_runtime_enabled = self._shell_runtime.enabled
-        self._bash_tool = self._shell_runtime.tool
-        self._shell_access_modes = access_modes if self._shell_runtime_enabled else ()
-        self._maybe_enable_local_filesystem_runtime(working_directory)
-        if self._shell_runtime_enabled:
-            self._shell_runtime.announce()
-            if show_shell_notice and self._allow_shell_notice and not self._shell_notice_emitted:
-                self._shell_notice_emitted = True
-                with suppress(Exception):
-                    console.console.print(
-                        format_shell_notice(self._shell_access_modes, self._shell_runtime)
-                    )
+        return self._shell.model_tool_output_byte_limit(llm or self._llm)
 
     def _current_shell_session_id(self) -> str | None:
-        context = self._context
-        if context is None:
-            return None
-
-        # ACP instances share a workspace SessionManager, whose current session
-        # changes as other ACP sessions are initialized.  The ACP context is
-        # attached to this agent instance and therefore identifies the process
-        # origin unambiguously.
-        if context.acp is not None:
-            return context.acp.session_id
-
-        session_manager = context.session_manager
-        if session_manager is None:
-            return None
-        session = session_manager.current_session
-        return session.info.name if session is not None else None
+        return self._shell.current_shell_session_id()
 
     @property
     def shell_runtime_enabled(self) -> bool:
-        return self._shell_runtime_enabled
+        return self._shell.shell_runtime_enabled
 
     @property
     def shell_access_modes(self) -> tuple[str, ...]:
-        return self._shell_access_modes
+        return self._shell.shell_access_modes
 
     @property
     def shell_runtime(self) -> ShellRuntime | None:
-        return self._shell_runtime
+        return self._shell.shell_runtime
+
+    @property
+    def _shell_environment(self) -> ShellEnvironment | None:
+        return self._shell.shell_environment
+
+    @property
+    def _shell_runtime(self) -> ShellRuntime | None:
+        return self._shell.shell_runtime
+
+    @_shell_runtime.setter
+    def _shell_runtime(self, runtime: ShellRuntime | None) -> None:
+        self._shell.shell_runtime = runtime
+
+    @property
+    def _shell_runtime_enabled(self) -> bool:
+        return self._shell.shell_runtime_enabled
+
+    @_shell_runtime_enabled.setter
+    def _shell_runtime_enabled(self, enabled: bool) -> None:
+        self._shell.shell_runtime_enabled = enabled
+
+    @property
+    def _filesystem_runtime(self) -> FilesystemRuntime | None:
+        return self._shell.filesystem_runtime
+
+    @_filesystem_runtime.setter
+    def _filesystem_runtime(self, runtime: FilesystemRuntime | None) -> None:
+        self._shell.filesystem_runtime = runtime
 
     def _record_warning(
         self,
@@ -1570,13 +1082,9 @@ class McpAgent(ABC, ToolAgent):
         Args:
             tool_name: The name of the tool to check (namespaced)
         """
-        server_name = get_server_name(packed_name)
-        config_tools = self.config.tools or {}
-        if server_name not in config_tools:
-            return True
-        resource_name = get_resource_name(packed_name)
-        patterns = config_tools.get(server_name, [])
-        return any(self._matches_pattern(resource_name, pattern) for pattern in patterns)
+        return matches_server_filter(
+            self.config.tools, get_server_name(packed_name), get_resource_name(packed_name)
+        )
 
     def set_external_runtime(self, runtime: ExternalRuntime | None) -> None:
         """
@@ -1593,6 +1101,8 @@ class McpAgent(ABC, ToolAgent):
             f"External runtime injected: {type(runtime).__name__}",
             runtime_type=type(runtime).__name__,
         )
+        self._ptc.environment_bound()
+        self._sync_runtime_tools()
 
     def set_filesystem_runtime(self, runtime: FilesystemRuntime) -> None:
         """
@@ -1605,25 +1115,8 @@ class McpAgent(ABC, ToolAgent):
         Args:
             runtime: Runtime instance with tools property and read_text_file/write_text_file methods
         """
-        from fast_agent.tools.composite_filesystem_runtime import CompositeFilesystemRuntime
-        from fast_agent.tools.local_filesystem_runtime import LocalFilesystemRuntime
-
-        local_runtime = self._local_filesystem_runtime()
-        if isinstance(runtime, (LocalFilesystemRuntime, CompositeFilesystemRuntime)):
-            self._filesystem_runtime = runtime
-        elif local_runtime is not None and runtime is not local_runtime:
-            self._filesystem_runtime = CompositeFilesystemRuntime(
-                primary=runtime, fallback=local_runtime
-            )
-        else:
-            self._filesystem_runtime = runtime
-        current_local_runtime = self._local_filesystem_runtime()
-        if current_local_runtime is not None:
-            current_local_runtime.set_tool_handler_resolver(self._get_tool_handler)
-        self.logger.info(
-            f"Filesystem runtime injected: {type(runtime).__name__}",
-            runtime_type=type(runtime).__name__,
-        )
+        self._shell.set_filesystem_runtime(runtime)
+        self._ptc.environment_bound()
 
     async def call_tool(
         self,
@@ -1644,6 +1137,105 @@ class McpAgent(ABC, ToolAgent):
         Returns:
             Result of the tool call
         """
+        ptc_runtime = self._ptc.runtime()
+        if ptc_runtime is not None and name == ptc_runtime.tool_name:
+            invocation_start = self._planned_tool_start.get()
+            return await self._ptc.call_tool(
+                ptc_runtime,
+                arguments or {},
+                tool_use_id,
+                request_params=request_params,
+                parent_call_started_at=(
+                    invocation_start[1]
+                    if invocation_start is not None and invocation_start[0] == tool_use_id
+                    else None
+                ),
+            )
+        return await self._dispatch_tool_call(
+            name, arguments, tool_use_id, request_params=request_params
+        )
+
+    async def _dispatch_tool_call(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        tool_use_id: str | None = None,
+        *,
+        request_params: RequestParams | None = None,
+    ) -> CallToolResult:
+        if (route := self._ptc.alias_route(name)) is not None:
+            return await self._call_tool_route(
+                name,
+                route,
+                arguments,
+                tool_use_id,
+                request_params=request_params,
+            )
+        return await self._call_unrouted_tool(
+            name, arguments, tool_use_id, request_params=request_params
+        )
+
+    async def _call_tool_route(
+        self,
+        name: str,
+        route: ToolRoute,
+        arguments: dict[str, Any] | None,
+        tool_use_id: str | None,
+        request_params: RequestParams | None = None,
+    ) -> CallToolResult:
+        """Call exactly the tool ``route`` names; never a tool of the other origin."""
+        if route.origin == "builtin":
+            result = await self._call_local_tool(
+                route.name, arguments, tool_use_id, request_params=request_params, builtin_only=True
+            )
+            if result is not None:
+                return result
+        elif route.origin == "local":
+            with self._codex_web_search.turn(request_params):
+                self._codex_web_search.sync()
+                tool = self._ptc.local_function(route.name)
+                if tool is not None:
+                    denial = await self._codex_web_search.permission_error(
+                        tool.name, arguments, tool_use_id
+                    )
+                    if denial is not None:
+                        return denial
+                    if self._execution_tools.get(tool.name) is tool:
+                        return await super().call_tool(
+                            tool.name, arguments, tool_use_id, request_params=request_params
+                        )
+        elif route.destination is not None and self._mcp_tool_listed(route):
+            return await self._aggregator.call_tool(
+                route.name,
+                arguments,
+                tool_use_id,
+                request_tool_handler=(
+                    request_params.tool_execution_handler if request_params else None
+                ),
+                destination=route.destination,
+            )
+        return CallToolResult(
+            content=[TextContent(type="text", text=unavailable_tool_message(name))],
+            is_error=True,
+        )
+
+    def _mcp_tool_listed(self, route: ToolRoute) -> bool:
+        """Whether the agent's MCP tools still list ``route``'s exact destination."""
+        tool = self._aggregator.tool_catalog().namespaced_tool(route.name)
+        return (
+            tool is not None
+            and tool.destination == route.destination
+            and self._tool_matches_filter(route.name)
+        )
+
+    async def _call_unrouted_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None,
+        tool_use_id: str | None,
+        request_params: RequestParams | None = None,
+    ) -> CallToolResult:
+        """Call ``name`` as a local tool, or else through the MCP router."""
         with self._codex_web_search.turn(request_params):
             self._codex_web_search.sync()
             denial = await self._codex_web_search.permission_error(name, arguments, tool_use_id)
@@ -1668,6 +1260,82 @@ class McpAgent(ABC, ToolAgent):
             request_tool_handler=request_tool_handler,
         )
 
+    @property
+    def ptc_enabled(self) -> bool:
+        """Whether this session uses programmatic tool calling."""
+        return self._ptc.enabled
+
+    def restore_ptc(self, enabled: bool) -> None:
+        """Resume a session's PTC setting; falls back to direct tools where it cannot be served."""
+        self._ptc.restore(enabled)
+
+    async def clear_session_ptc(self, *, refresh_instruction: bool) -> None:
+        """Drop the previous session's override when starting a new conversation."""
+        if not self._ptc.clear_session_override():
+            return
+        if refresh_instruction:
+            from fast_agent.core.instruction_utils import apply_instruction_context
+
+            await apply_instruction_context([self], self.instruction_context)
+
+    @property
+    def ptc_mention_names(self) -> frozenset[str] | None:
+        """Names ``^tool:`` mentions resolve, from the latest catalogue (see ``ToolMentionNamesProvider``)."""
+        return self._ptc.mention_names
+
+    @property
+    def ptc_instructions(self) -> str:
+        """Resolve {{ptcInstructions}} against the current session's PTC policy."""
+        return self._ptc.batching_instruction
+
+    @property
+    def ptc_search_enabled(self) -> bool:
+        """Whether PTC may defer function definitions behind ``search_tools``.
+
+        Server instructions then omit per-server tool lists, so the system prompt neither
+        lists deferred functions nor changes when servers' tools change.
+        """
+        return self._ptc.search_enabled
+
+    def _ptc_environment_supported(self) -> bool:
+        """Do not route another environment's paths into the local PTC pass-through."""
+        return self._shell.supports_local_posix_ptc(external_runtime=self._external_runtime)
+
+    @property
+    def ptc_bindings(self) -> PtcBindings:
+        """Saved Python and listed names mapped to their original destinations."""
+        return self._ptc.bindings
+
+    async def restore_ptc_bindings(self, bindings: PtcBindings) -> frozenset[str]:
+        """Apply the saved assignments and return unresolved Python names."""
+        return await self._ptc.restore_bindings(
+            bindings,
+            reconcile_tools=lambda: self._list_tools(discover_mcp=False),
+        )
+
+    @property
+    def ptc_store(self) -> SandboxStore | None:
+        """Values PTC code kept with ``store()``; sessions save and restore them."""
+        return self._ptc.store
+
+    def _resolve_namespaced_mcp_tool_name(self, name: str) -> str | None:
+        tool = self._aggregator.tool_catalog().resolve_tool(name)
+        return tool.namespaced_tool_name if tool is not None else None
+
+    def _model_call_blocked(self, name: str) -> bool:
+        """Check the final MCP destination without restricting trusted host calls."""
+        if self._handles_tool_locally(name) or self._ptc.has_alias(name):
+            return False
+        tool = self._aggregator.tool_catalog().resolve_tool(name)
+        return tool is not None and not self._tool_matches_filter(tool.namespaced_tool_name)
+
+    def _unavailable_tool_hint(self, name: str) -> str | None:
+        return self._ptc.unavailable_tool_hint(
+            name,
+            handles_locally=self._handles_tool_locally(name),
+            resolve_namespaced_mcp_name=self._resolve_namespaced_mcp_tool_name,
+        )
+
     async def _call_local_tool(
         self,
         name: str,
@@ -1675,14 +1343,14 @@ class McpAgent(ABC, ToolAgent):
         tool_use_id: str | None = None,
         *,
         request_params: RequestParams | None = None,
+        builtin_only: bool = False,
     ) -> CallToolResult | None:
         if self._external_runtime is not None and name == self._external_runtime.tool.name:
             return await self._external_runtime.execute(arguments or {}, tool_use_id)
 
-        if self._filesystem_runtime and any(
-            tool.name == name for tool in self._filesystem_runtime.tools
-        ):
-            return await self._filesystem_runtime.call_tool(
+        filesystem_runtime = self._shell.filesystem_runtime
+        if filesystem_runtime and self._shell.is_filesystem_runtime_tool(name):
+            return await filesystem_runtime.call_tool(
                 name,
                 arguments,
                 tool_use_id,
@@ -1690,10 +1358,13 @@ class McpAgent(ABC, ToolAgent):
             )
 
         if self._skill_reader and name == READ_SKILL_TOOL_NAME:
+            if builtin_only and self._skill_reader_fallback_tool() is None:
+                return None
             return await self._skill_reader.execute(arguments)
 
-        if self._shell_runtime and self._shell_runtime.owns_tool(name):
-            return await self._shell_runtime.call_tool(
+        shell_runtime = self._shell.shell_runtime
+        if shell_runtime and shell_runtime.owns_tool(name):
+            return await shell_runtime.call_tool(
                 name,
                 arguments,
                 tool_use_id,
@@ -1701,25 +1372,25 @@ class McpAgent(ABC, ToolAgent):
                 defer_display_to_tool_result=self._defer_shell_display_to_tool_result,
             )
 
-        return await self._call_builtin_tool(
-            name,
-            arguments,
-            tool_use_id,
-            request_params=request_params,
-        )
+        if self._image_gen_runtime and self._image_gen_runtime.owns_tool(name):
+            return await self._image_gen_runtime.call_tool(
+                name,
+                arguments,
+                tool_use_id=tool_use_id,
+                tool_handler=self.tool_handler_for(request_params),
+            )
 
-    async def _call_builtin_tool(
-        self,
-        name: str,
-        arguments: dict[str, Any] | None = None,
-        tool_use_id: str | None = None,
-        *,
-        request_params: RequestParams | None = None,
-    ) -> CallToolResult | None:
+        for runtime in self._extension_tool_runtimes():
+            if runtime.owns_tool(name) and (builtin_only or name not in self._execution_tools):
+                return await runtime.call_tool(name, arguments)
+
         if name == HUMAN_INPUT_TOOL_NAME:
+            if builtin_only and self._human_input_runtime_tool() is None:
+                return None
             return await self._call_human_input_tool(arguments)
 
-        if name in self._execution_tools:
+        tool = self._execution_tools.get(name)
+        if tool is not None and (not builtin_only or is_builtin_function_metadata(tool.meta)):
             return await super().call_tool(
                 name,
                 arguments,
@@ -1775,9 +1446,7 @@ class McpAgent(ABC, ToolAgent):
                 ],
             )
         except Exception as e:
-            import traceback
-
-            print(f"Error in _call_human_input_tool: {traceback.format_exc()}")
+            self.logger.error("Error in _call_human_input_tool", exc_info=True)
             return CallToolResult(
                 is_error=True,
                 content=[TextContent(type="text", text=f"Error requesting human input: {e!s}")],
@@ -1920,6 +1589,36 @@ class McpAgent(ABC, ToolAgent):
         result: ReadResourceResult = await self._aggregator.get_resource(resource_uri, target)
         return result
 
+    def _resource_matches_filter(self, server_name: str, resource_uri: str) -> bool:
+        """Apply the listing filter: server-keyed globs matched against the resource URI."""
+        return matches_server_filter(
+            self.config.resources, self._aggregator.server_display_name(server_name), resource_uri
+        )
+
+    async def get_model_resource(
+        self, resource_uri: str, server_name: str | None = None
+    ) -> ReadResourceResult:
+        """Read a resource for the model; unlike host get_resource, apply resources:."""
+        if not self.config.resources:
+            return await self.get_resource(resource_uri, namespace=server_name)
+        # Check and dispatch the canonical URI the server receives, so dot segments
+        # or backslashes cannot move an allowed-looking URI onto a denied one.
+        try:
+            uri = canonical_resource_uri(resource_uri)
+        except ValueError as exc:
+            raise ValueError(f"Invalid resource URI: {resource_uri}. Error: {exc}") from exc
+        servers = [server_name] if server_name is not None else self._aggregator.server_names
+        allowed = [name for name in servers if self._resource_matches_filter(name, uri)]
+        if allowed == servers:
+            return await self.get_resource(uri, namespace=server_name)
+        # Search only servers whose filter allows this URI, so a denied server is never read.
+        for name in allowed:
+            try:
+                return await self.get_resource(uri, namespace=name)
+            except Exception:
+                continue
+        raise ValueError(f"Resource '{resource_uri}' is not available")
+
     async def with_resource(
         self,
         prompt_content: str | PromptMessage | PromptMessageExtended,
@@ -1992,19 +1691,16 @@ class McpAgent(ABC, ToolAgent):
         tool_timings: dict[str, ToolTimingInfo] = {}
         tool_metadata: dict[str, dict[str, Any]] = {}
 
-        available_tools = await self._available_tool_names_for_run_tools()
-        tool_catalog = self._aggregator.tool_catalog()
+        available_tools, tool_catalog, known_tool_names = await self._run_tool_names()
 
         tool_call_items = list(request.tool_calls.items())
         should_parallel = should_parallelize_tool_calls(len(tool_call_items))
-        self._maybe_close_display_for_parallel_subagent_tools(tool_call_items, should_parallel)
+        self._close_streaming_for_parallel_subagents(
+            tool_call_items, should_parallel=should_parallel
+        )
         resolved_calls = self._plan_tool_calls(
             tool_call_items,
-            known_tool_names={
-                HUMAN_INPUT_TOOL_NAME,
-                *available_tools,
-                *tool_catalog.routable_tool_names(),
-            },
+            known_tool_names=known_tool_names,
             case_insensitive_tool_names=available_tools,
             available_tools=available_tools,
             should_parallel=should_parallel,
@@ -2018,6 +1714,16 @@ class McpAgent(ABC, ToolAgent):
             )
             for call in resolved_calls
         ]
+        allowed_ids = {
+            call.correlation_id
+            for call in await self._review_planned_tool_calls(
+                request,
+                [self._reviewed_tool_call(call, tool_catalog) for call in planned_calls],
+                should_parallel=should_parallel,
+                tool_results=tool_results,
+            )
+        }
+        planned_calls = [call for call in planned_calls if call.correlation_id in allowed_ids]
         for call in planned_calls:
             if call.metadata:
                 tool_metadata[call.correlation_id] = call.metadata
@@ -2073,28 +1779,84 @@ class McpAgent(ABC, ToolAgent):
         )
 
     async def _available_tool_names_for_run_tools(self) -> list[str]:
+        if (
+            has_prepared_tool_catalog(self)
+            and self._aggregator.initialized
+            and self._uses_default_mcp_tool_listing()
+        ):
+            # Listing for the model step already applied the refresh policy. Read
+            # current routes and local tools, not the potentially stale advertised
+            # schemas: tools can disappear, attach, or change via notifications.
+            return listed_tool_names(await self._list_cached_tools())
         return listed_tool_names(await self.list_tools())
 
-    def _maybe_close_display_for_parallel_subagent_tools(
-        self,
-        tool_call_items: list[tuple[str, Any]],
-        should_parallel: bool,
-    ) -> None:
-        if not should_parallel or not tool_call_items:
-            return
+    async def _run_tool_names(self) -> tuple[list[str], MCPToolCatalog, set[str]]:
+        """Return advertised tools and filter-allowed routes, including MCP aliases."""
+        available_tools = await self._available_tool_names_for_run_tools()
+        tool_catalog = self._aggregator.tool_catalog()
+        # Check the alias's actual destination, not whether some server exposes that name.
+        # Keep allowed code-only tools here so the PTC direct-call guard can explain them.
+        routable_tools = tool_catalog.routable_tool_names(
+            self._tool_matches_filter if self.config.tools else None
+        )
+        known_tool_names = {
+            HUMAN_INPUT_TOOL_NAME,
+            *available_tools,
+            *routable_tools,
+        }
+        return available_tools, tool_catalog, known_tool_names
 
-        subagent_calls = self._count_agent_tool_calls(tool_call_items)
-        if subagent_calls <= 1:
-            return
-
-        did_close = self.close_active_streaming_display(reason="parallel subagent tool calls")
-        if did_close:
-            self.logger.info(
-                "Closing streaming display due to parallel subagent tool calls",
-                agent_name=self._name,
-                tool_call_count=len(tool_call_items),
-                subagent_call_count=subagent_calls,
+    async def _resolve_tool_calls_for_review(
+        self, tool_call_items: list[tuple[str, Any]]
+    ) -> list[PlannedToolCall]:
+        """Resolve calls as ``run_tools`` would, leaving unavailable calls out."""
+        available_tools, tool_catalog, known_tool_names = await self._run_tool_names()
+        resolved_calls = plan_tool_calls(
+            tool_call_items,
+            known_tool_names=known_tool_names,
+            case_insensitive_tool_names=available_tools,
+        ).planned_calls
+        return [
+            self._reviewed_tool_call(
+                self._plan_mcp_tool_call(
+                    call, tool_catalog=tool_catalog, available_tools=available_tools
+                ),
+                tool_catalog,
             )
+            for call in resolved_calls
+        ]
+
+    def _reviewed_tool_call(
+        self, call: PlannedMcpToolCall, tool_catalog: MCPToolCatalog
+    ) -> PlannedToolCall:
+        """Name a call for review by the tool that will run, so aliases share one identity.
+
+        Unprefixed MCP aliases (``delete_file`` for ``docs__delete_file``) are resolved by
+        the aggregator at call time; reviewers see the advertised namespaced name instead.
+        """
+        name = call.execution_tool_name
+        if not self._handles_tool_locally(name) and (mcp_tool := tool_catalog.resolve_tool(name)):
+            name = mcp_tool.namespaced_tool_name
+        return PlannedToolCall(call.correlation_id, name, call.tool_args)
+
+    def _handles_tool_locally(self, name: str) -> bool:
+        """Whether ``call_tool`` serves ``name`` itself rather than through the aggregator.
+
+        Mirrors the dispatch order in ``call_tool`` and ``_call_local_tool``.
+        """
+        return (
+            self._ptc.owns_tool(name)
+            or self._is_external_runtime_tool(name)
+            or self._shell.is_filesystem_runtime_tool(name)
+            or (self._skill_reader is not None and name == READ_SKILL_TOOL_NAME)
+            or self._shell.owns_shell_tool(name)
+            or any(runtime.owns_tool(name) for runtime in self._extension_tool_runtimes())
+            or name == HUMAN_INPUT_TOOL_NAME
+            or name in self._execution_tools
+        )
+
+    def _parallel_subagent_log_context(self) -> tuple[Logger, str]:
+        return self.logger, self._name
 
     async def _run_parallel_planned_tool_calls(
         self,
@@ -2119,11 +1881,14 @@ class McpAgent(ABC, ToolAgent):
             ToolResultDisplayRequest | None,
             Exception | None,
         ]:
-            correlation_id, result, duration_ms = await self._execute_mcp_planned_tool_call(
+            correlation_id = call.correlation_id
+            result, duration_ms, rejected = await self._execute_mcp_planned_tool_call(
                 call,
                 request_params=request_params,
             )
-            result, display_metadata = await self._prepare_planned_tool_result(call, result)
+            result, display_metadata = await self._prepare_planned_tool_result(
+                call, result, rejected=rejected
+            )
             try:
                 display_request = await self._planned_tool_result_display_request(
                     call,
@@ -2193,13 +1958,14 @@ class McpAgent(ABC, ToolAgent):
     ) -> None:
         for call in planned_calls:
             try:
-                _, result, duration_ms = await self._execute_mcp_planned_tool_call(
+                result, duration_ms, rejected = await self._execute_mcp_planned_tool_call(
                     call,
                     request_params=request_params,
                 )
                 display_request = await self._record_planned_tool_result(
                     call,
                     result,
+                    rejected=rejected,
                     duration_ms=duration_ms,
                     tool_results=tool_results,
                     tool_timings=tool_timings,
@@ -2228,16 +1994,44 @@ class McpAgent(ABC, ToolAgent):
         call: PlannedMcpToolCall,
         *,
         request_params: RequestParams | None,
-    ) -> tuple[str, CallToolResult, float]:
+    ) -> tuple[CallToolResult, float, bool]:
         start_time = time.perf_counter()
-        result = await self.call_tool(
-            call.execution_tool_name,
-            call.tool_args,
-            call.correlation_id,
-            request_params=request_params,
-        )
-        end_time = time.perf_counter()
-        return call.correlation_id, result, round((end_time - start_time) * 1000, 2)
+        # Only model-originated calls are constrained by tools: and the PTC surface.
+        # run_tools refreshed both; host calls stay unrestricted and PTC builds its
+        # nested functions from the filtered tool list.
+        if self._model_call_blocked(call.execution_tool_name):
+            hint = f"Tool '{call.tool_name}' is not available."
+        else:
+            hint = self._unavailable_tool_hint(call.execution_tool_name)
+
+        if hint:
+            result = CallToolResult(content=[TextContent(type="text", text=hint)], is_error=True)
+            end_time = time.perf_counter()
+        else:
+            with (
+                trace.action(
+                    call.correlation_id,
+                    call.execution_tool_name,
+                    local=trace.enabled() and self._handles_tool_locally(call.execution_tool_name),
+                ) as receipt,
+                model_output_budget(call.correlation_id, self._model_tool_output_byte_limit())
+                if self._is_local_process_call(call)
+                else nullcontext(),
+            ):
+                start_time = time.perf_counter()
+                token = self._planned_tool_start.set((call.correlation_id, start_time))
+                try:
+                    result = await self.call_tool(
+                        call.execution_tool_name,
+                        call.tool_args,
+                        call.correlation_id,
+                        request_params=request_params,
+                    )
+                    end_time = time.perf_counter()
+                finally:
+                    self._planned_tool_start.reset(token)
+                receipt(result)
+        return result, round((end_time - start_time) * 1000, 2), bool(hint)
 
     async def _record_planned_tool_result(
         self,
@@ -2247,8 +2041,11 @@ class McpAgent(ABC, ToolAgent):
         duration_ms: float,
         tool_results: dict[str, CallToolResult],
         tool_timings: dict[str, ToolTimingInfo],
+        rejected: bool = False,
     ) -> ToolResultDisplayRequest | None:
-        result, display_metadata = await self._prepare_planned_tool_result(call, result)
+        result, display_metadata = await self._prepare_planned_tool_result(
+            call, result, rejected=rejected
+        )
         self._store_planned_tool_result(
             call,
             result,
@@ -2268,13 +2065,53 @@ class McpAgent(ABC, ToolAgent):
         self,
         call: PlannedMcpToolCall,
         result: CallToolResult,
+        *,
+        rejected: bool,
     ) -> tuple[CallToolResult, ToolResultDisplayMetadata]:
-        if not call.is_local_shell:
-            result = await bound_tool_result_for_llm(
-                result,
-                byte_limit=self._model_tool_output_byte_limit(),
-                retain=lambda: self._retain_full_tool_result(call, result),
+        is_process_preview = isinstance(
+            result, ProcessPreviewResult
+        ) and self._is_local_process_call(call)
+        if not call.is_local_shell and not is_process_preview:
+            byte_limit = (
+                self._ptc.output_byte_limit()
+                if self._is_ptc_tool_call(call)
+                else self._model_tool_output_byte_limit()
             )
+            paged = (
+                page_read_text_file_result(result, tool_args=call.tool_args, byte_limit=byte_limit)
+                if self._is_runtime_read_text_file_call(call)
+                else None
+            )
+            original = result
+            recovery: dict[str, str] = {}
+
+            async def retain() -> str | None:
+                guidance = await self._retain_full_tool_result(call, original)
+                if guidance:
+                    recovery["recovery_kind"] = "retained_result"
+                return guidance
+
+            if paged is not None:
+                result = paged
+                recovery["recovery_kind"] = "file_line"
+            else:
+                result = await bound_tool_result_for_llm(
+                    original, byte_limit=byte_limit, retain=retain
+                )
+
+            if result is not original and trace.enabled():
+                trace.note(
+                    "model.input_transform",
+                    stage="tool_result",
+                    call_id=call.correlation_id,
+                    reason="file_paging" if paged is not None else "text_truncation",
+                    before_bytes=self._canonical_tool_result_text_bytes(original),
+                    after_bytes=self._canonical_tool_result_text_bytes(result),
+                    **recovery,
+                )
+        if rejected:
+            # Record the actual feedback, including any output-budget adjustment above.
+            trace.reject_action(call.correlation_id, call.tool_name, result, reason="unavailable")
         attach_read_text_file_display_metadata(
             result,
             display_tool_name=call.display_tool_name,
@@ -2282,22 +2119,50 @@ class McpAgent(ABC, ToolAgent):
         )
         return result, tool_result_display_metadata(result)
 
+    @staticmethod
+    def _canonical_tool_result_text_bytes(result: CallToolResult) -> int:
+        canonical = canonicalize_tool_result_content_for_llm(result)
+        text = "\n".join(
+            text for block in canonical if (text := tool_result_budget_text(block)) is not None
+        )
+        return len(text.encode("utf-8"))
+
+    def _is_local_process_call(self, call: PlannedMcpToolCall) -> bool:
+        # Primary execution already owns its per-command budget. Lifecycle tools
+        # may be reading output from a command launched under a different limit.
+        return (
+            not call.is_local_shell
+            and call.namespaced_tool is None
+            and self._shell.owns_shell_tool(call.execution_tool_name)
+        )
+
+    def _is_ptc_tool_call(self, call: PlannedMcpToolCall) -> bool:
+        return call.namespaced_tool is None and self._ptc.owns_tool(call.tool_name)
+
+    def _is_runtime_read_text_file_call(self, call: PlannedMcpToolCall) -> bool:
+        return (
+            call.namespaced_tool is None
+            and is_read_text_file_tool_name(call.tool_name)
+            and self._shell.is_filesystem_runtime_tool(call.tool_name)
+        )
+
     async def _retain_full_tool_result(
         self,
         call: PlannedMcpToolCall,
         result: CallToolResult,
     ) -> str | None:
         store = self.transient_artifact_store()
-        if store is None:
-            return None
-        try:
-            return await spool_tool_result(store, result, tool_name=call.display_tool_name)
-        except Exception as exc:
-            self.logger.warning(
-                "Failed to retain full tool result",
-                data={"tool_name": call.display_tool_name, "error": str(exc)},
-            )
-            return None
+        if store is not None:
+            try:
+                return await spool_tool_result(store, result, tool_name=call.display_tool_name)
+            except Exception as exc:
+                self.logger.warning(
+                    "Failed to retain full tool result",
+                    data={"tool_name": call.display_tool_name, "error": str(exc)},
+                )
+                return None
+
+        return self._ptc.retain_tool_result(result, display_tool_name=call.display_tool_name)
 
     @staticmethod
     def _store_planned_tool_result(
@@ -2325,7 +2190,9 @@ class McpAgent(ABC, ToolAgent):
     ) -> ToolResultDisplayRequest | None:
         if display_metadata.get("suppress_display", False):
             return None
-        if self._is_builtin_subagent_tool(call.metadata):
+        if self._is_builtin_subagent_tool(call.metadata) and not getattr(
+            self.display, "manages_terminal_viewport", False
+        ):
             await self._show_subagent_result(result)
             return None
 
@@ -2379,12 +2246,13 @@ class McpAgent(ABC, ToolAgent):
         tool_args = call.arguments
         local_tool = self._execution_tools.get(tool_name)
         is_external_runtime_tool = self._is_external_runtime_tool(tool_name)
-        is_filesystem_runtime_tool = self._is_filesystem_runtime_tool(tool_name)
+        is_filesystem_runtime_tool = self._shell.is_filesystem_runtime_tool(tool_name)
         route = build_mcp_tool_route(
             requested_name=tool_name,
             catalog=tool_catalog,
             local_tool_exists=local_tool is not None,
             is_filesystem_runtime_tool=is_filesystem_runtime_tool,
+            tool_matches_filter=self._tool_matches_filter,
         )
 
         metadata = self._metadata_for_planned_tool(
@@ -2416,21 +2284,13 @@ class McpAgent(ABC, ToolAgent):
             ),
             server_name=active_namespaced.server_name if active_namespaced is not None else None,
             is_local_shell=(
-                self._bash_tool is not None
-                and tool_name == self._bash_tool.name
-                and route.namespaced_tool is None
+                self._shell.is_primary_shell_tool(tool_name) and route.namespaced_tool is None
             ),
             metadata=metadata,
         )
 
     def _is_external_runtime_tool(self, tool_name: str) -> bool:
         return self._external_runtime is not None and tool_name == self._external_runtime.tool.name
-
-    def _is_filesystem_runtime_tool(self, tool_name: str) -> bool:
-        return bool(
-            self._filesystem_runtime
-            and any(tool.name == tool_name for tool in self._filesystem_runtime.tools)
-        )
 
     def _metadata_for_planned_tool(
         self,
@@ -2442,19 +2302,15 @@ class McpAgent(ABC, ToolAgent):
         is_filesystem_runtime_tool: bool,
         route_to_namespaced_candidate: bool,
     ) -> dict[str, Any] | None:
-        if self._shell_runtime_enabled and self._shell_runtime:
-            if self._shell_runtime.tool and tool_name == self._shell_runtime.tool.name:
-                return self._shell_runtime.metadata(tool_args)
-            if self._shell_runtime.owns_tool(tool_name):
-                return self._shell_runtime.process_tool_metadata(tool_name, tool_args)
+        if (ptc_metadata := self._ptc.tool_metadata(tool_name)) is not None:
+            return ptc_metadata
+        if (shell_metadata := self._shell.shell_tool_metadata(tool_name, tool_args)) is not None:
+            return shell_metadata
         if is_external_runtime_tool and self._external_runtime is not None:
             return self._external_runtime.metadata()
-        if (
-            is_filesystem_runtime_tool
-            and self._filesystem_runtime
-            and not route_to_namespaced_candidate
-        ):
-            return self._filesystem_runtime.metadata()
+        filesystem_runtime = self._shell.filesystem_runtime
+        if is_filesystem_runtime_tool and filesystem_runtime and not route_to_namespaced_candidate:
+            return filesystem_runtime.metadata()
         if local_tool is not None:
             return self._jsonable_tool_metadata(self._tool_display_metadata(tool_name))
         return None
@@ -2463,9 +2319,13 @@ class McpAgent(ABC, ToolAgent):
         self,
         call: PlannedMcpToolCall,
     ) -> ToolCallDisplayRequest | None:
-        if is_read_text_file_tool_name(call.display_tool_name):
+        if is_read_text_file_tool_name(call.display_tool_name) and not getattr(
+            self.display, "manages_terminal_viewport", False
+        ):
             return None
-        if self._is_builtin_subagent_tool(call.metadata):
+        if self._is_builtin_subagent_tool(call.metadata) and not getattr(
+            self.display, "manages_terminal_viewport", False
+        ):
             self._show_subagent_message(call.tool_args)
             return None
         return ToolCallDisplayRequest(
@@ -2490,14 +2350,10 @@ class McpAgent(ABC, ToolAgent):
         lookup_name = tool_name.strip()
         if not lookup_name:
             return None
-        if (
-            self._shell_runtime_enabled
-            and self._shell_runtime
-            and self._shell_runtime.owns_tool(lookup_name)
-        ):
-            if self._shell_runtime.tool and lookup_name == self._shell_runtime.tool.name:
-                return self._shell_runtime.metadata({})
-            return self._shell_runtime.process_tool_metadata(lookup_name, {})
+        if (ptc_metadata := self._ptc.tool_metadata(lookup_name)) is not None:
+            return ptc_metadata
+        if (shell_metadata := self._shell.shell_tool_metadata(lookup_name, {})) is not None:
+            return shell_metadata
 
         if not is_namespaced_name(lookup_name) and "/" in lookup_name:
             server_name, base_tool_name = lookup_name.split("/", 1)
@@ -2611,17 +2467,111 @@ class McpAgent(ABC, ToolAgent):
 
         return filtered_result
 
+    async def _with_turn_context_notices(
+        self,
+        messages: list[PromptMessageExtended],
+        request_params: RequestParams | None,
+        *,
+        tools: list[Tool] | None,
+        allow_tool_results: bool = False,
+    ) -> list[PromptMessageExtended]:
+        ptc_runtime = self._ptc.runtime()
+        if (
+            ptc_runtime is not None
+            and tools is not None
+            and any(tool.name == ptc_runtime.tool_name for tool in tools)
+        ):
+            messages = self._ptc.with_tool_sources_notice(
+                ptc_runtime,
+                messages,
+                request_params,
+                history=self.message_history,
+                allow_tool_results=allow_tool_results,
+            )
+        if self._mcp_skills_enabled():
+            await self._aggregator.mcp_skills.ensure_fresh_registries()
+            registries = self._aggregator.mcp_skills.runtime_skill_registries()
+            server_display_names = {
+                registry.server_name: self._aggregator.server_display_name(registry.server_name)
+                for registry in registries
+            }
+            messages = with_mcp_skills_notice(
+                messages,
+                request_params,
+                history=self.message_history,
+                registries=registries,
+                server_display_names=server_display_names,
+                local_manifests=self.config.skill_manifests,
+                default_use_history=self.config.use_history,
+                allow_tool_results=allow_tool_results,
+            )
+        return messages
+
     async def _generate_tool_turn_impl(
         self,
         messages: list[PromptMessageExtended],
         request_params: RequestParams | None = None,
         tools: list[Tool] | None = None,
+        *,
+        refresh_tools: bool = False,
+        prepared_tool_tags: Mapping[str, PreparedToolTagContext] | None = None,
     ) -> PromptMessageExtended:
-        with self._codex_web_search.turn(request_params):
-            return await super()._generate_tool_turn_impl(messages, request_params, tools)
+        with (
+            self._codex_web_search.turn(request_params),
+            self._aggregator.model_catalog_turn()
+            if tools is None or refresh_tools
+            else nullcontext(),
+        ):
+            ptc_runtime = self._ptc.runtime()
+            refresh_tools = refresh_tools or tools is None
+            if ptc_runtime is not None and tools is None:
+                # Refresh the catalogue so the source roster reflects this turn's tools,
+                # and keep the matching prepared-tag sidecar from the same read.
+                list_result, prepared_tool_tags = await self.list_tools_with_prepared_tags()
+                tools = list_result.tools
+            messages = await self._with_turn_context_notices(
+                messages,
+                request_params,
+                tools=tools,
+                allow_tool_results=False,
+            )
+            return await super()._generate_tool_turn_impl(
+                messages,
+                request_params,
+                tools,
+                refresh_tools=refresh_tools,
+                prepared_tool_tags=prepared_tool_tags,
+            )
+
+    async def _tool_runner_llm_step(
+        self,
+        messages: list[PromptMessageExtended],
+        request_params: RequestParams | None = None,
+        tools: list[Tool] | None = None,
+    ) -> PromptMessageExtended:
+        messages = await self._with_turn_context_notices(
+            messages,
+            request_params,
+            tools=tools,
+            allow_tool_results=True,
+        )
+        ptc_runtime = self._ptc.runtime()
+        if (
+            ptc_runtime is not None
+            and tools is not None
+            and any(tool.name == ptc_runtime.tool_name for tool in tools)
+        ):
+            self._ptc.mark_description_sent()
+        return await super()._tool_runner_llm_step(
+            messages,
+            request_params=request_params,
+            tools=tools,
+        )
 
     def clear(self, *, clear_prompts: bool = False) -> None:
         super().clear(clear_prompts=clear_prompts)
+        self._ptc.reset_conversation()
+        self._aggregator.mcp_skills.clear_active_windows()
         self._codex_web_search.history_loaded(None)
 
     def load_message_history(
@@ -2630,28 +2580,195 @@ class McpAgent(ABC, ToolAgent):
         if clear_state:
             # Reset provider/agent state without overwriting persisted search identity.
             super().clear(clear_prompts=True)
+            self._ptc.reset_conversation()
+            self._aggregator.mcp_skills.clear_active_windows()
         super().load_message_history(messages)
         self._codex_web_search.history_loaded(messages)
 
     async def list_tools(self) -> ListToolsResult:
-        """
-        List all tools available to this agent, filtered by configuration.
+        """List all tools available to this agent, filtered by configuration."""
+        result, _ = await self._list_tools_with_prepared_tags(discover_mcp=True)
+        return result
 
-        Returns:
-            ListToolsResult with available tools
-        """
-        self._codex_web_search.sync()
-        # Start with filtered aggregator tools and merge in subclass/local tools
-        merged_tools: list[Tool] = await self._get_filtered_mcp_tools()
-        existing_names = {tool.name for tool in merged_tools}
+    async def list_tools_with_prepared_tags(
+        self,
+    ) -> tuple[ListToolsResult, Mapping[str, PreparedToolTagContext]]:
+        """List tools and capture an immutable prepared-tag sidecar from the same catalog read."""
+        return await self._list_tools_with_prepared_tags(discover_mcp=True)
 
-        self._append_unique_tools(
-            merged_tools,
-            existing_names,
-            await self._additional_runtime_tools(),
+    async def _list_tools(self, *, discover_mcp: bool, refresh_mcp: bool = True) -> ListToolsResult:
+        result, _ = await self._list_tools_with_prepared_tags(
+            discover_mcp=discover_mcp,
+            refresh_mcp=refresh_mcp,
+        )
+        return result
+
+    def _uses_default_mcp_tool_listing(self) -> bool:
+        return (
+            "_get_filtered_mcp_tools" not in self.__dict__
+            and type(self)._get_filtered_mcp_tools is McpAgent._get_filtered_mcp_tools
+            and "list_tools" not in self._aggregator.__dict__
+            and type(self._aggregator).list_tools is MCPAggregator.list_tools
         )
 
-        return ListToolsResult(tools=merged_tools)
+    async def _list_tools_with_prepared_tags(
+        self,
+        *,
+        discover_mcp: bool,
+        refresh_mcp: bool = True,
+    ) -> tuple[ListToolsResult, Mapping[str, PreparedToolTagContext]]:
+        self._codex_web_search.sync()
+        ptc_runtime = self._ptc.runtime()
+        use_aggregator_prepared_tags = self._uses_default_mcp_tool_listing()
+        if not refresh_mcp:
+            if use_aggregator_prepared_tags:
+                (
+                    aggregator_result,
+                    raw_prepared_tags,
+                ) = await self._aggregator.list_tools_with_prepared_tags(refresh=False)
+                mcp_tools = self._filter_namespaced_tools(aggregator_result.tools)
+            else:
+                raw_prepared_tags = MappingProxyType({})
+                mcp_tools = []
+        elif discover_mcp or self._aggregator.initialized:
+            if use_aggregator_prepared_tags:
+                (
+                    aggregator_result,
+                    raw_prepared_tags,
+                ) = await self._aggregator.list_tools_with_prepared_tags()
+                mcp_tools = self._filter_namespaced_tools(aggregator_result.tools)
+            else:
+                raw_prepared_tags = MappingProxyType({})
+                mcp_tools = await self._get_filtered_mcp_tools()
+        else:
+            raw_prepared_tags = MappingProxyType({})
+            mcp_tools = []
+        # Resolve listed names to destinations and prepared tags before any await lets a refresh replace them.
+        mcp_catalog = self._aggregator.tool_catalog()
+        mcp_routes = [
+            ToolRoute(
+                "mcp",
+                tool.name,
+                entry.destination if (entry := mcp_catalog.namespaced_tool(tool.name)) else None,
+            )
+            for tool in mcp_tools
+        ]
+        prepared_tags: dict[str, PreparedToolTagContext] = {
+            tool.name: raw_prepared_tags[tool.name]
+            for tool in mcp_tools
+            if tool.name in raw_prepared_tags
+        }
+        local_tools = await self._additional_runtime_tools()
+        if ptc_runtime is None:
+            builtin_by_name = {tool.name: tool for tool in local_tools if is_builtin_tool(tool)}
+            effective_local_tools = [builtin_by_name.get(tool.name, tool) for tool in local_tools]
+            merged_tools = list(mcp_tools)
+            self._append_unique_tools(
+                merged_tools, {tool.name for tool in merged_tools}, effective_local_tools
+            )
+            return ListToolsResult(tools=merged_tools), MappingProxyType(prepared_tags)
+
+        tools = self._ptc.build_model_tools(
+            ptc_runtime,
+            mcp_tools=mcp_tools,
+            mcp_routes=mcp_routes,
+            local_tools=local_tools,
+            aggregator=self._aggregator,
+            card_tool_names=self.card_tool_names,
+            agent_tool_names=self.agent_backed_tools.keys(),
+            events_sources=self.events_capable_servers(),
+            skills_sources=self.skills_capable_servers(),
+            plugin_tool_sources=self._plugin_tool_sources,
+            model_params=self._shell.resolve_shell_model_params(self._llm),
+            shell_runtime_enabled=self._shell.shell_runtime_enabled,
+            filesystem_tools=self._shell.filesystem_tool_names(),
+            has_read_text_file_tool=self.has_filesystem_read_text_file_tool,
+        )
+        for tool in tools:
+            route = self._ptc.alias_route(tool.name)
+            if route is not None and route.origin == "mcp" and route.name in raw_prepared_tags:
+                prepared_tags[tool.name] = raw_prepared_tags[route.name]
+        return ListToolsResult(tools=tools), MappingProxyType(prepared_tags)
+
+    async def _list_cached_tools(self) -> ListToolsResult:
+        return await self._list_tools(discover_mcp=False, refresh_mcp=False)
+
+    async def tool_surface(self) -> ToolSurface:
+        """Describe every tool the model can reach, including those only callable from PTC code."""
+        model_tools = (await self.list_tools()).tools
+        return self._ptc.tool_surface(model_tools, history=self.message_history)
+
+    async def cached_tool_surface(self) -> ToolSurface:
+        """Describe reachable tools from the in-memory catalog without triggering MCP refreshes."""
+        model_tools = (await self._list_cached_tools()).tools
+        return self._ptc.tool_surface(model_tools, history=self.message_history)
+
+    async def cached_mcp_tool_surfaces(self) -> dict[str, ToolSurface]:
+        """Group reachable MCP tools by registry key, resolving aliases without discovery."""
+        surface = await self.cached_tool_surface()
+        catalog = self._aggregator.tool_catalog()
+        runtime = self._ptc.runtime()
+        routes = runtime.catalog.routes if runtime is not None else {}
+        grouped: dict[str, list[SurfaceTool]] = {}
+        for item in surface.tools:
+            name = item.tool.name
+            route = routes.get(name) or self._ptc.alias_route(name)
+            if route is not None and route.origin != "mcp":
+                continue
+            entry = catalog.namespaced_tool(route.name if route else name)
+            if entry is None:
+                continue
+            grouped.setdefault(entry.server_name, []).append(item)
+        return {
+            key: ToolSurface(tools=tuple(items), programmatic=surface.programmatic)
+            for key, items in grouped.items()
+        }
+
+    async def cached_mcp_tool_context(self) -> dict[str, ToolContextCounts]:
+        """Summarize the local model surface by registry key without advancing disclosure."""
+        surfaces = await self.cached_mcp_tool_surfaces()
+        counts = {
+            state.server_name: ToolContextCounts()
+            for state in self._aggregator.get_tool_cache_states()
+        }
+        for key, surface in surfaces.items():
+            context = counts.setdefault(key, ToolContextCounts())
+            # Count shared tools once, preferring the function's disclosure information.
+            tools = {item.tool.name: item for item in surface.tools}
+            for item in tools.values():
+                if item.changed:
+                    context.changed += 1
+                elif item.seen:
+                    context.current += 1
+                elif item.deferred or item.late:
+                    context.unseen += 1
+                else:
+                    context.upfront += 1
+        return counts
+
+    def _displace_local_tool(self, original_name: str, displaced: FunctionTool) -> None:
+        card_tool = original_name in self._card_tool_names
+        plugin_source = self._plugin_tool_sources.pop(original_name, None)
+        declared_name = next(
+            (
+                declared
+                for declared, (installed_name, _tool) in self._owned_plugin_tools.items()
+                if installed_name == original_name
+            ),
+            None,
+        )
+        self.remove_tool(original_name)
+        self.add_tool(displaced)
+        if card_tool:
+            self._card_tool_names.add(displaced.name)
+        if plugin_source is not None:
+            self._plugin_tool_sources[displaced.name] = plugin_source
+        if declared_name is not None:
+            self._owned_plugin_tools[declared_name] = (displaced.name, displaced)
+
+    def reserve_ptc_builtin_name(self, name: str) -> bool:
+        """Move an installed user function aside before installing a canonical PTC built-in."""
+        return self._ptc.reserve_builtin_name(name)
 
     @staticmethod
     def _append_unique_tools(
@@ -2665,38 +2782,401 @@ class McpAgent(ABC, ToolAgent):
             merged_tools.append(tool)
             existing_names.add(tool.name)
 
+    def set_plugin_tools(
+        self,
+        specs: Sequence[PluginToolSpec],
+        *,
+        config: Mapping[str, Mapping[str, Any]] | None = None,
+        force_reload: bool = False,
+    ) -> None:
+        """Update the active plugin tool specifications and config snapshot for this agent."""
+        self._plugin_tools_override = tuple(specs)
+        if config is not None:
+            self._plugin_config_override = {
+                plugin_name: dict(values) for plugin_name, values in config.items()
+            }
+        self._sync_runtime_tools(force_reload=force_reload)
+
+    def _active_plugin_tool_specs(self) -> tuple[PluginToolSpec, ...]:
+        if self._plugin_tools_override is not None:
+            return self._plugin_tools_override
+        settings = self.context.config if self.context is not None else None
+        if settings is None:
+            return ()
+        return settings._plugin_tools
+
+    def _active_plugin_config(self) -> dict[str, dict[str, Any]]:
+        if self._plugin_config_override is not None:
+            return {k: dict(v) for k, v in self._plugin_config_override.items()}
+        settings = self.context.config if self.context is not None else None
+        if settings is None:
+            return {}
+        return {k: dict(v) for k, v in settings.plugins.config.items()}
+
+    def _plugin_tool_session_cwd(self) -> Path:
+        if (
+            self._context is not None
+            and self._context.acp is not None
+            and self._context.acp.session_cwd
+        ):
+            return Path(self._context.acp.session_cwd).expanduser().resolve()
+        if self._shell.shell_environment is not None:
+            from fast_agent.tools.local_shell_executor import LocalEnvironment
+
+            if isinstance(self._shell.shell_environment, LocalEnvironment):
+                return self._shell.shell_environment.working_directory()
+        return (self.config.cwd or Path.cwd()).resolve()
+
+    def _ensure_plugin_runtime_target(self, target_agent_name: str) -> None:
+        if target_agent_name != self.name:
+            raise RuntimeError(
+                f"Plugin tool runtime is scoped to agent '{self.name}' "
+                f"and cannot target '{target_agent_name}'."
+            )
+
+    def _build_plugin_tool_runtime(self) -> PluginRuntime:
+        from fast_agent.core.instruction_refresh import rebuild_agent_instruction
+
+        async def _attach(
+            target_agent_name: str,
+            server_name: str,
+            server_config: MCPServerSettings | None,
+            options: MCPAttachOptions | None,
+        ) -> MCPAttachResult:
+            self._ensure_plugin_runtime_target(target_agent_name)
+            result = await self.attach_mcp_server(
+                server_name=server_name,
+                server_config=server_config,
+                options=options,
+            )
+            await rebuild_agent_instruction(self)
+            return result
+
+        async def _detach(target_agent_name: str, server_name: str) -> MCPDetachResult:
+            self._ensure_plugin_runtime_target(target_agent_name)
+            result = await self.detach_mcp_server(server_name)
+            await rebuild_agent_instruction(self)
+            return result
+
+        async def _list_attached(target_agent_name: str) -> list[str]:
+            self._ensure_plugin_runtime_target(target_agent_name)
+            return self.list_attached_mcp_servers()
+
+        async def _list_detached(target_agent_name: str) -> list[str]:
+            self._ensure_plugin_runtime_target(target_agent_name)
+            return self._aggregator.list_configured_detached_servers()
+
+        return PluginRuntimeFacade(
+            current_agent_name=self.name,
+            attach_mcp_server_callback=_attach,
+            detach_mcp_server_callback=_detach,
+            list_attached_mcp_servers_callback=_list_attached,
+            list_configured_detached_mcp_servers_callback=_list_detached,
+        )
+
+    def _make_plugin_tool_context_factory(
+        self, plugin_name: str
+    ) -> Callable[[], PluginToolContext]:
+        def _factory() -> PluginToolContext:
+            from fast_agent.config import get_settings
+
+            settings = (
+                self.context.config
+                if self.context is not None and self.context.config is not None
+                else get_settings()
+            )
+            plugin_config = self._active_plugin_config().get(plugin_name, {})
+            return PluginToolContext(
+                plugin_name=plugin_name,
+                agent_name=self.name,
+                settings=settings,
+                config=plugin_config,
+                session_cwd=self._plugin_tool_session_cwd(),
+                runtime=self._plugin_tool_runtime,
+                local_shell_enabled=self.shell_runtime_enabled
+                and self._shell.shell_targets_host(external_runtime=self._external_runtime),
+            )
+
+        return _factory
+
+    @property
+    def herdr_role(self) -> Literal["off", "worker", "coordinator"]:
+        """Resolve the current host capability for instructions, tools and live calls."""
+        settings = self.context.config if self.context is not None else None
+        if (
+            settings is None
+            or self.config.tool_only
+            or self.config.subagent_child
+            or self.config.herdr is False
+            or settings._herdr_override is False
+            or not self.shell_runtime_enabled
+            or not self._shell.shell_targets_host(external_runtime=self._external_runtime)
+        ):
+            return "off"
+
+        # A spawned worker can report back but never acquires coordinator tools.
+        worker = settings._herdr_worker_parent is not None
+        if not worker and settings._herdr_override is None and self.config.herdr is None:
+            enabled = settings.herdr.enabled
+            if enabled == "auto":
+                enabled = (
+                    settings._herdr_interactive
+                    and settings.plugins.tools_enabled.get("herdr") is not False
+                )
+            if not enabled:
+                return "off"
+
+        from fast_agent.integrations.hc_children import hc_environment
+
+        if hc_environment() is None:
+            return "off"
+        return "worker" if worker else "coordinator"
+
+    def _herdr_runtime_tools(self) -> tuple[FunctionTool, ...]:
+        role = self.herdr_role
+        if role == "off":
+            return ()
+        if self._herdr_tools_cache is None:
+            from fast_agent.tools.herdr_tool import build_herdr_tools
+
+            self._herdr_tools_cache = build_herdr_tools(self)
+        if role == "worker":
+            return tuple(tool for tool in self._herdr_tools_cache if tool.name == "herdr_send")
+        return self._herdr_tools_cache
+
+    @property
+    def discovery_tools_enabled(self) -> bool:
+        from fast_agent.config.discovery import resolve_effective_discovery_settings
+
+        if self._discovery_tools_override is not None:
+            return self._discovery_tools_override
+        settings = self.context.config if self.context is not None else None
+        return settings is not None and resolve_effective_discovery_settings(settings).tools_enabled
+
+    def set_discovery_tools_enabled(self, enabled: bool) -> None:
+        self._discovery_tools_override = enabled
+        self._sync_runtime_tools()
+
+    def _discovery_runtime_tools(self) -> tuple[FunctionTool, ...]:
+        if not self.discovery_tools_enabled:
+            return ()
+        if self._discovery_tools_cache is None:
+            from fast_agent.discovery import build_discovery_tools
+
+            self._discovery_tools_cache = build_discovery_tools(self)
+        return self._discovery_tools_cache
+
+    def _sync_runtime_tools(self, *, force_reload: bool = False) -> None:
+        # Reserve native names before plugin loading, then register FunctionTools
+        # for both direct schemas and PTC dispatch. Only remove our own instances.
+        herdr = self._herdr_runtime_tools()
+        enabled = (*self._discovery_runtime_tools(), *herdr)
+        names = {tool.name for tool in enabled}
+        cached = (self._discovery_tools_cache or ()) + (self._herdr_tools_cache or ())
+        for tool in cached:
+            if tool.name not in names and self._execution_tools.get(tool.name) is tool:
+                self.remove_tool(tool.name)
+        self._sync_plugin_tools(
+            self._reserved_runtime_tool_names() | names, force_reload=force_reload
+        )
+        # Herdr instructions use the native names in every mode, including direct calls.
+        for tool in herdr:
+            existing = self._execution_tools.get(tool.name)
+            if existing is not None and existing is not tool:
+                self._ptc.displace_for_builtin(tool.name)
+        for tool in enabled:
+            if tool.name not in self._execution_tools:
+                self.add_tool(tool, replace=False)
+
+    def _reserved_runtime_tool_names(self) -> set[str]:
+        names = {
+            tool.name
+            for tool in (
+                *self._terminal_runtime_tools(),
+                *self._filesystem_runtime_tools(),
+                *self._image_gen_runtime_tools(),
+            )
+        }
+        skill_tool = self._skill_reader_fallback_tool()
+        if skill_tool is not None:
+            names.add(skill_tool.name)
+        elif self._skill_reader is not None:
+            names.add(READ_SKILL_TOOL_NAME)
+        human_tool = self._human_input_runtime_tool()
+        if human_tool is not None:
+            names.add(human_tool.name)
+        return names
+
+    def _sync_plugin_tools(self, reserved_runtime_names: set[str], *, force_reload: bool) -> None:
+        desired: dict[str, PluginToolSpec] = {}
+        for spec in self._active_plugin_tool_specs():
+            if spec.plugin_name == "herdr":
+                self._record_warning(
+                    "Ignoring the legacy herdr plugin tools. Use herdr.enabled to configure "
+                    "native Herdr tools instead.",
+                    surface="startup_once",
+                )
+                continue
+            desired[spec.name] = spec
+
+        reloaded_aliases: dict[str, str] = {}
+
+        # Tear down only plugin tools whose declared spec was removed/changed, force-reloaded, or lost ownership.
+        for declared_name, (installed_name, owned_tool) in list(self._owned_plugin_tools.items()):
+            current_spec = self._owned_plugin_specs.get(declared_name)
+            desired_spec = desired.get(declared_name)
+            still_installed = self._execution_tools.get(installed_name) is owned_tool
+            if (
+                force_reload
+                or desired_spec is None
+                or current_spec != desired_spec
+                or not still_installed
+                or installed_name in reserved_runtime_names
+            ):
+                if (
+                    installed_name != declared_name
+                    and desired_spec is not None
+                    and declared_name in self._execution_tools
+                ):
+                    reloaded_aliases[declared_name] = installed_name
+                if still_installed:
+                    self.remove_tool(installed_name)
+                if (
+                    installed_name != declared_name
+                    and self._ptc._displaced_functions.get(declared_name) is owned_tool
+                ):
+                    self._ptc._displaced_functions.pop(declared_name, None)
+                self._owned_plugin_tools.pop(declared_name, None)
+                self._owned_plugin_specs.pop(declared_name, None)
+                self._plugin_tool_sources.pop(installed_name, None)
+
+        if not desired:
+            return
+
+        from fast_agent.plugins.tools import (
+            build_plugin_function_tool,
+            invalidate_plugin_tool_modules,
+        )
+
+        if force_reload:
+            invalidate_plugin_tool_modules(desired.values())
+
+        for spec in desired.values():
+            owned_entry = self._owned_plugin_tools.get(spec.name)
+            if owned_entry is not None:
+                installed_name, owned_tool = owned_entry
+                if (
+                    not force_reload
+                    and self._owned_plugin_specs.get(spec.name) == spec
+                    and self._execution_tools.get(installed_name) is owned_tool
+                ):
+                    continue
+            target_name = reloaded_aliases.get(spec.name, spec.name)
+            if target_name in self._execution_tools or target_name in reserved_runtime_names:
+                self.logger.warning(
+                    "Skipping plugin tool due to name collision with existing tool",
+                    plugin_name=spec.plugin_name,
+                    tool_name=target_name,
+                )
+                continue
+            try:
+                fast_tool = build_plugin_function_tool(
+                    spec,
+                    context_factory=self._make_plugin_tool_context_factory(spec.plugin_name),
+                    force_reload=False,
+                )
+            except Exception as exc:
+                self.logger.warning(
+                    "Failed to load plugin tool",
+                    plugin_name=spec.plugin_name,
+                    tool_name=spec.name,
+                    handler=spec.handler,
+                    error=str(exc),
+                )
+                continue
+            if target_name != fast_tool.name:
+                fast_tool = fast_tool.model_copy(update={"name": target_name})
+                self._ptc._displaced_functions[spec.name] = fast_tool
+            self.add_tool(fast_tool, replace=False)
+            self._owned_plugin_tools[spec.name] = (fast_tool.name, fast_tool)
+            self._owned_plugin_specs[spec.name] = spec
+            self._plugin_tool_sources[fast_tool.name] = spec.plugin_name
+
     async def _additional_runtime_tools(self) -> list[Tool]:
+        self._sync_runtime_tools()
         tools = list((await super().list_tools()).tools)
         tools.extend(self._terminal_runtime_tools())
         tools.extend(self._filesystem_runtime_tools())
+        tools.extend(self._image_gen_runtime_tools())
         skill_tool = self._skill_reader_fallback_tool()
         if skill_tool is not None:
             tools.append(skill_tool)
+        for runtime in self._extension_tool_runtimes():
+            for ext_tool in runtime.tools:
+                if all(tool.name != ext_tool.name for tool in tools):
+                    tools.append(ext_tool)
         human_tool = self._human_input_runtime_tool()
-        if human_tool is not None:
+        # ToolAgent may already install its own human input tool under the same name.
+        if human_tool is not None and all(tool.name != human_tool.name for tool in tools):
             tools.append(human_tool)
         return tools
 
     def _terminal_runtime_tools(self) -> list[Tool]:
         if self._external_runtime is not None:
             return [self._external_runtime.tool]
-        if self._shell_runtime is not None:
-            return self._shell_runtime.tools
+        if self._shell.shell_runtime is not None:
+            return self._shell.shell_runtime.tools
         return []
 
-    def _filesystem_runtime_tools(self) -> list[Tool]:
-        if not self._filesystem_runtime:
+    def _image_gen_runtime_tools(self) -> list[Tool]:
+        if self._image_gen_runtime is None:
             return []
-        return [tool for tool in self._filesystem_runtime.tools if tool is not None]
+        return self._image_gen_runtime.tools
+
+    def _filesystem_runtime_tools(self) -> list[Tool]:
+        # Sandbox open() replaces read_text_file; decided live, like the guidance naming it.
+        sandbox_reads = (
+            self._ptc.sandbox_file_reads(shell_runtime_enabled=self._shell.shell_runtime_enabled)
+            is not None
+        )
+        return self._shell.filesystem_runtime_tools(sandbox_reads=sandbox_reads)
 
     def _skill_reader_fallback_tool(self) -> Tool | None:
         if (
             self._skill_reader
             and self._skill_reader.enabled
-            and self.skill_read_tool_name == READ_SKILL_TOOL_NAME
+            and self.skill_read_access == SKILL_READER_FILE_READS
         ):
             return self._skill_reader.tool
         return None
+
+    def _mcp_skills_enabled(self) -> bool:
+        if not self.config.mcp_skills or self.config.tool_only:
+            return False
+        if self.context is not None and self.context.config is not None:
+            return self.context.config.skills.mcp.enabled
+        return True
+
+    def _extension_tool_runtimes(
+        self,
+    ) -> tuple[EventsToolRuntime | TasksToolRuntime | McpSkillsToolRuntime, ...]:
+        runtimes: list[EventsToolRuntime | TasksToolRuntime | McpSkillsToolRuntime] = [
+            EventsToolRuntime(self._aggregator),
+            TasksToolRuntime(self._aggregator),
+        ]
+        if self._mcp_skills_enabled():
+            runtimes.append(McpSkillsToolRuntime(self._aggregator))
+        return tuple(runtimes)
+
+    def events_capable_servers(self) -> frozenset[str]:
+        """Return attached server display names that declared MCP Events support (cached only)."""
+        return self._aggregator.events_capable_servers()
+
+    def skills_capable_servers(self) -> frozenset[str]:
+        """Return attached server display names that declared MCP Skills support (cached only)."""
+        if not self._mcp_skills_enabled():
+            return frozenset()
+        return self._aggregator.skills_capable_servers()
 
     def _human_input_runtime_tool(self) -> Tool | None:
         if not self.config.human_input:
@@ -2777,17 +3257,11 @@ class McpAgent(ABC, ToolAgent):
             list(self.list_attached_mcp_servers()) if bottom_items is None else list(bottom_items)
         )
         server_names = unique_preserving_order(server_names)
-        server_names = self._with_shell_label_first(server_names)
+        server_names = self._shell.with_shell_label_first(server_names)
         self._append_optional_server_label(server_names, self._skills_tool_label())
         self._append_card_tools_label(server_names)
         self._append_agent_tool_labels(server_names)
         return server_names
-
-    def _with_shell_label_first(self, server_names: list[str]) -> list[str]:
-        shell_label = self._shell_server_label()
-        if not shell_label:
-            return server_names
-        return [shell_label, *(name for name in server_names if name != shell_label)]
 
     @staticmethod
     def _append_optional_server_label(server_names: list[str], label: str | None) -> None:
@@ -2854,8 +3328,8 @@ class McpAgent(ABC, ToolAgent):
     def _server_label_for_tool_call(self, tool_name: str) -> str | None:
         if tool_name in self.agent_backed_tools:
             return tool_name.removeprefix("agent__")
-        if self._shell_runtime and self._shell_runtime.owns_tool(tool_name):
-            return self._shell_server_label()
+        if self._shell.owns_shell_tool(tool_name):
+            return self._shell.server_label()
         if self._skill_reader_tool_called(tool_name):
             return self._skills_tool_label()
         namespaced_tool = self._aggregator.tool_catalog().namespaced_tool(tool_name)
@@ -2868,21 +3342,8 @@ class McpAgent(ABC, ToolAgent):
             and tool_name == self._skill_reader.tool.name
         )
 
-    def _shell_server_label(self) -> str | None:
-        """Return the display label for the local shell runtime."""
-        shell_runtime = self._shell_runtime
-        if not self._shell_runtime_enabled or not shell_runtime or not shell_runtime.tool:
-            return None
-
-        runtime_info = shell_runtime.runtime_info()
-        runtime_name = runtime_info.name
-        return runtime_name or "shell"
-
     def _shell_tool_name_for_display(self) -> str | None:
-        shell_runtime = self._shell_runtime
-        if not self._shell_runtime_enabled or not shell_runtime or not shell_runtime.tool:
-            return None
-        return shell_runtime.tool.name
+        return self._shell.tool_name_for_display()
 
     def _skills_tool_label(self) -> str | None:
         if self._skill_reader and self._skill_reader.enabled:

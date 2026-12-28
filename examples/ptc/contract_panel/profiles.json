@@ -1,0 +1,10 @@
+{
+  "terra": "codexresponses.gpt-6.1-terra?reasoning=high",
+  "luna": "codexresponses.gpt-6-luna?reasoning=high",
+  "sol": "codexresponses.gpt-6.2-sol?reasoning=high",
+  "helium": "copilot.gemini-4-helium",
+  "sonnet": "copilot.claude-sonnet-5.5",
+  "deepseek": "hf.deepseek-ai/DeepSeek-V4.1-Flash-1214:fireworks-ai?reasoning=max",
+  "muse": "hf.meta-models/Muse-Glimmer-1.5-30B?reasoning=high&temperature=1.0&top_p=0.95&top_k=64",
+  "qwen": "hf.Qwen/Qwen4-35B-A3B-FP8?reasoning=high&temperature=1.0"
+}

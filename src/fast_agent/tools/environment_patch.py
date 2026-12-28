@@ -99,7 +99,8 @@ async def _sync_patch_outputs(
         remote_path = path_map.to_remote(local_path)
         staged_path = base / local_path
         if staged_path.exists():
-            content = staged_path.read_text(encoding="utf-8")
+            with staged_path.open("r", encoding="utf-8", newline="") as handle:
+                content = handle.read()
             await filesystem.write_text(str(remote_path), content)
         else:
             deleted.append(remote_path)

@@ -8,37 +8,34 @@ import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Literal, cast
 
 from rich.text import Text
 
-from fast_agent.commands.command_catalog import (
-    format_unknown_command_action,
-    normalize_command_action,
-)
 from fast_agent.commands.handlers import skills_registry as skills_registry_handlers
 from fast_agent.commands.handlers._marketplace_argument_parsing import (
     parse_add_argument,
     parse_update_argument,
 )
+from fast_agent.commands.handlers._marketplace_common import (
+    dispatch_marketplace_command,
+    format_marketplace_updates,
+)
 from fast_agent.commands.handlers._text_formatting import (
-    append_detail_line,
     append_heading,
     append_indexed_name_line,
-    append_revision_line,
-    append_status_line,
-    append_warning_line,
     append_wrapped_text,
     format_display_path,
-    update_status_text,
 )
 from fast_agent.commands.handlers.shared import (
+    SelectionOption,
     add_info_messages,
     prompt_selection_after_message,
     unique_selection_options,
 )
 from fast_agent.commands.results import CommandOutcome
 from fast_agent.core.instruction_refresh import rebuild_agent_instruction
+from fast_agent.interfaces import ShellRuntimeInfoProvider, ShellRuntimeProvider
 from fast_agent.marketplace.formatting import (
     format_installed_revision_display,
     format_source_provenance,
@@ -76,7 +73,6 @@ from fast_agent.skills.scope import (
     resolve_skills_management_scope,
 )
 from fast_agent.skills.source_resolver import SkillSourceResolver, mcp_registry_source
-from fast_agent.utils.action_normalization import is_help_flag
 from fast_agent.utils.collections import unique_preserve_order
 from fast_agent.utils.commandline import join_commandline
 from fast_agent.utils.text import strip_casefold, strip_to_none
@@ -85,9 +81,9 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from fast_agent.commands.context import CommandContext
+    from fast_agent.config import Settings
     from fast_agent.interfaces import AgentProtocol
     from fast_agent.skills.sources import SkillCatalogEntry, SkillInstallSource
-    from fast_agent.tools.execution_environment import ShellRuntimeInfo
 
 
 REMOTE_ENVIRONMENT_SKILLS_WARNING = (
@@ -118,22 +114,11 @@ class _SkillCatalogPage:
         return self.page + 1 if self.result_end < self.total else None
 
 
-@runtime_checkable
-class _ShellRuntimeProvider(Protocol):
-    @property
-    def shell_runtime(self) -> object | None: ...
-
-
-@runtime_checkable
-class _ShellRuntimeInfoProvider(Protocol):
-    def runtime_info(self) -> "ShellRuntimeInfo": ...
-
-
 def _uses_remote_shell_environment(agent: object) -> bool:
-    if not isinstance(agent, _ShellRuntimeProvider):
+    if not isinstance(agent, ShellRuntimeProvider):
         return False
     shell_runtime = agent.shell_runtime
-    if not isinstance(shell_runtime, _ShellRuntimeInfoProvider):
+    if not isinstance(shell_runtime, ShellRuntimeInfoProvider):
         return False
     return shell_runtime.runtime_info().kind != "local"
 
@@ -296,6 +281,12 @@ def _format_install_result(
             "that the skill is safe",
             style="dim yellow",
         )
+        content.append("\n")
+        content.append(
+            "note: local copy installed (advanced · not recommended — MCP skills are usable live "
+            "at runtime without installing locally)",
+            style="dim yellow",
+        )
     return content
 
 
@@ -326,6 +317,12 @@ def _format_skill_source_list(
         )
     )
     if source.ref.kind == "mcp":
+        content.append(
+            "Note: MCP skills are usable live at runtime without installing. Installing a local "
+            "copy via `/skills add` is advanced and not recommended.",
+            style="dim yellow",
+        )
+        content.append("\n")
         content.append(
             "Integrity checks compare downloaded files with server-supplied digests. "
             "They do not verify the server or publisher; review skills and use only "
@@ -451,7 +448,10 @@ def _format_compact_skill_catalog(
         content.append(f"Next: {next_command}", style="dim")
         content.append("\n")
     content.append("\n")
-    content.append(f"Install: {_skills_install_command(registry)}", style="dim")
+    install_line = f"Install: {_skills_install_command(registry)}"
+    if source.ref.kind == "mcp":
+        install_line += " (advanced · local copy; not recommended — MCP skills are usable live without installing)"
+    content.append(install_line, style="dim")
     return content
 
 
@@ -610,6 +610,15 @@ async def _select_skill_for_add(
         prompt="Install skill by number or name (empty to cancel): ",
         options=unique_selection_options(source.selection_options(entries)),
         allow_cancel=True,
+        sheet_title="install skill",
+        sheet_options=[
+            SelectionOption(
+                value=entry.name,
+                label=entry.name,
+                meta=entry.description or "",
+            )
+            for entry in entries
+        ],
     )
 
 
@@ -628,66 +637,54 @@ def _add_skill_not_found_message(
     )
 
 
+def _skill_update_provenance(update: SkillUpdateInfo) -> tuple[str | None, str | None]:
+    if update.managed_source is not None:
+        source = update.managed_source
+        return (
+            format_source_provenance(source.repo_url, source.repo_ref, source.repo_path),
+            format_installed_revision_display(source.installed_at, source.installed_revision),
+        )
+    return format_skill_provenance_details(update.skill_dir)
+
+
 def _format_update_results(updates: Sequence[SkillUpdateInfo], *, title: str) -> Text:
-    content = Text()
-    append_heading(content, title)
-    if not updates:
-        append_warning_line(content, "No managed skills found.")
-        return content
-
-    for update in updates:
-        append_indexed_name_line(content, update.index, update.name)
-
-        append_detail_line(
-            content,
-            "source",
-            format_display_path(update.skill_dir),
-            value_style="dim green",
-        )
-
-        if update.managed_source is not None:
-            source = update.managed_source
-            provenance_text = format_source_provenance(
-                source.repo_url,
-                source.repo_ref,
-                source.repo_path,
-            )
-            installed_text = format_installed_revision_display(
-                source.installed_at,
-                source.installed_revision,
-            )
-        else:
-            provenance_text, installed_text = format_skill_provenance_details(update.skill_dir)
-
-        append_detail_line(content, "provenance", provenance_text, value_style="dim")
-        if installed_text:
-            append_detail_line(content, "installed", installed_text, value_style="dim")
-
-        append_revision_line(
-            content,
-            update.current_revision,
-            update.available_revision,
-            format_revision=format_revision_short,
-        )
-
-        status = update_status_text(
-            update.status,
-            detail=update.detail,
-        )
-        append_status_line(content, status)
-
-        content.append("\n")
-
-    return content
+    return format_marketplace_updates(
+        updates,
+        title=title,
+        empty_message="No managed skills found.",
+        dir_attr="skill_dir",
+        format_revision=format_revision_short,
+        provenance_fn=_skill_update_provenance,
+    )
 
 
-def _get_agent_skill_override_sources(manifests: list[SkillManifest]) -> list[str]:
+def get_agent_skill_override_sources(manifests: Sequence[SkillManifest]) -> list[str]:
     sources: list[str] = []
     for manifest in manifests:
         path = Path(manifest.path)
         source_path = path.parent if path.is_file() else path
         sources.append(format_display_path(source_path))
     return unique_preserve_order(sources)
+
+
+def load_local_skills_by_directory(
+    settings: Settings,
+    *,
+    managed_directory_override: str | Path | None = None,
+) -> dict[Path, list[SkillManifest]]:
+    management_scope = resolve_skills_management_scope(
+        settings,
+        managed_directory_override=managed_directory_override,
+    )
+    discovered_directories = order_skill_directories_for_display(
+        management_scope.discovered_directories,
+        settings=settings,
+        managed_directory_override=managed_directory_override,
+    )
+    return {
+        directory: SkillRegistry.load_directory(directory) if directory.exists() else []
+        for directory in discovered_directories
+    }
 
 
 async def _refresh_agent_skills(
@@ -722,21 +719,10 @@ async def handle_list_skills(
 ) -> CommandOutcome:
     outcome = CommandOutcome()
 
-    settings = ctx.resolve_settings()
-    management_scope = resolve_skills_management_scope(
-        settings,
+    manifests_by_dir = load_local_skills_by_directory(
+        ctx.resolve_settings(),
         managed_directory_override=managed_directory_override,
     )
-    discovered_directories = order_skill_directories_for_display(
-        management_scope.discovered_directories,
-        settings=settings,
-        managed_directory_override=managed_directory_override,
-    )
-    manifests_by_dir: dict[Path, list[SkillManifest]] = {}
-    for directory in discovered_directories:
-        manifests_by_dir[directory] = (
-            SkillRegistry.load_directory(directory) if directory.exists() else []
-        )
 
     agent_obj = ctx.agent_provider._agent(agent_name)
     warn_for_remote_environment = _uses_remote_shell_environment(agent_obj)
@@ -747,11 +733,39 @@ async def handle_list_skills(
         agent_name=agent_name,
     )
 
+    mcp_registries = []
+    try:
+        resolver = SkillSourceResolver(ctx, agent_name=agent_name)
+        mcp_registries = [
+            reg for reg in await resolver.mcp_registries() if getattr(reg, "skills", None)
+        ]
+    except Exception:
+        mcp_registries = []
+    if mcp_registries:
+        mcp_text = Text()
+        mcp_text.append("Live MCP skills (via read_mcp_skill):\n", style="bold")
+        for reg_idx, reg in enumerate(mcp_registries):
+            if reg_idx > 0:
+                mcp_text.append("\n")
+            mcp_text.append(f"  mcp:{reg.server_name}\n", style="bold cyan")
+            ordered = sorted(reg.skills, key=lambda s: (s.name.casefold(), s.uri))
+            for idx, skill in enumerate(ordered, 1):
+                mcp_text.append(f"    [{idx}] ", style="dim")
+                mcp_text.append(skill.name, style="bold")
+                if skill.description:
+                    mcp_text.append(f" — {skill.description}")
+                mcp_text.append(f"\n        {skill.uri}\n", style="dim")
+        outcome.add_message(
+            mcp_text,
+            right_info="skills",
+            agent_name=agent_name,
+        )
+
     agent_obj = cast("AgentProtocol", agent_obj)
     config = agent_obj.config
     if config.skills is not SKILLS_DEFAULT:
         manifests = list(config.skill_manifests or [])
-        sources = _get_agent_skill_override_sources(manifests)
+        sources = get_agent_skill_override_sources(manifests)
         outcome.add_message(
             _format_agent_skills_override(manifests, source_paths=sources),
             right_info="skills",
@@ -1105,6 +1119,15 @@ async def handle_remove_skill(
             prompt="Remove skill by number or name (empty to cancel): ",
             options=[manifest.name for manifest in manifests],
             allow_cancel=True,
+            sheet_title="remove skill",
+            sheet_options=[
+                SelectionOption(
+                    value=manifest.name,
+                    label=manifest.name,
+                    meta=manifest.description or "",
+                )
+                for manifest in manifests
+            ],
         )
         if selection is None:
             return outcome
@@ -1187,34 +1210,31 @@ async def handle_update_skill(
     updates = check_skill_updates(destination_root=managed_skills_dir)
     updates = await _check_skill_update_sources(ctx, agent_name=agent_name, updates=updates)
 
-    if parsed.selector is None:
+    if parsed.selector is not None and parsed.selector.strip().lower() != "all":
+        selected = select_skill_updates(updates, parsed.selector)
+        if not selected:
+            outcome.add_message(f"Skill not found: {parsed.selector}", channel="error")
+            return outcome
+    else:
+        selected = updates
+
+    if parsed.check:
         outcome.add_message(
-            _format_update_results(updates, title="Skill update check:"),
+            _format_update_results(selected, title="Skill update check:"),
             right_info="skills",
             agent_name=agent_name,
         )
         outcome.add_message(
-            "Apply with `/skills update <number|name|all> [--force] [--yes]`.",
+            "Apply with `/skills update [<number|name|all>] [--force]`.",
             channel="info",
             right_info="skills",
             agent_name=agent_name,
         )
         return outcome
 
-    selected = select_skill_updates(updates, parsed.selector)
     if not selected:
-        outcome.add_message(f"Skill not found: {parsed.selector}", channel="error")
-        return outcome
-
-    if len(selected) > 1 and not parsed.yes:
         outcome.add_message(
-            _format_update_results(selected, title="Update plan:"),
-            right_info="skills",
-            agent_name=agent_name,
-        )
-        outcome.add_message(
-            "Multiple skills selected. Re-run with `--yes` to apply updates.",
-            channel="warning",
+            _format_update_results([], title="Skill update results:"),
             right_info="skills",
             agent_name=agent_name,
         )
@@ -1248,86 +1268,41 @@ type _SkillsActionHandler = Callable[
 ]
 
 
-async def _handle_skills_list_action(
+async def _handle_skills_catalog_action(
     ctx: "CommandContext",
-    agent_name: str,
-    _argument: str | None,
-    _interactive: bool,
-) -> CommandOutcome:
-    return await handle_list_skills(ctx, agent_name=agent_name)
-
-
-async def _handle_skills_available_action(
-    ctx: "CommandContext",
+    *,
     agent_name: str,
     argument: str | None,
     interactive: bool,
-) -> CommandOutcome:
-    parsed = parse_skills_catalog_options(argument)
-    if parsed.error is not None:
-        if parsed.output == "json":
-            return _skill_catalog_error(parsed.error)
-        outcome = CommandOutcome()
-        outcome.add_message(parsed.error, channel="warning", right_info="skills")
-        return outcome
-    if strip_to_none(parsed.argument) is not None:
-        message = (
-            "Usage: /skills available [--registry source] [--page N] [--limit N] "
-            "[--compact|--full|--json]"
-        )
-        if parsed.output == "json":
-            return _skill_catalog_error(message)
-        outcome = CommandOutcome()
-        outcome.add_message(
-            message,
-            channel="warning",
-            right_info="skills",
-        )
-        return outcome
-    if not interactive and parsed.output == "full":
-        return _skill_catalog_error(
-            "Full skills listings are unavailable to model-facing commands; "
-            "use compact or paginated JSON output."
-        )
-    output: SkillsCatalogFormat = (
-        "compact" if parsed.output == "auto" and not interactive else parsed.output
-    )
-    if output == "auto":
-        output = "full"
-    return await handle_list_marketplace_skills(
-        ctx,
-        agent_name=agent_name,
-        query=None,
-        marketplace_url_override=parsed.registry,
-        page=parsed.page,
-        paginate=parsed.page_explicit,
-        limit=parsed.limit,
-        output=output,
-        action="available",
-    )
-
-
-async def _handle_skills_search_action(
-    ctx: "CommandContext",
-    agent_name: str,
-    argument: str | None,
-    interactive: bool,
+    action: Literal["available", "search"],
 ) -> CommandOutcome:
     parsed = parse_skills_catalog_options(argument)
     query = strip_to_none(parsed.argument)
-    if parsed.error is not None or query is None:
-        message = parsed.error or (
-            "Usage: /skills search <query> [--registry source] [--page N] [--limit N] "
+    error = parsed.error
+    is_live_sheet = bool(getattr(ctx.io, "has_sheet_host", False))
+    if error is None and action == "available" and query is not None:
+        error = (
+            "Usage: /skills available [--registry source]"
+            if is_live_sheet
+            else "Usage: /skills available [--registry source] [--page N] [--limit N] "
             "[--compact|--full|--json]"
         )
+    elif error is None and action == "search" and query is None:
+        error = (
+            "Usage: /skills search <query> [--registry source]"
+            if is_live_sheet
+            else "Usage: /skills search <query> [--registry source] [--page N] [--limit N] "
+            "[--compact|--full|--json]"
+        )
+    if error is not None:
         if parsed.output == "json":
-            return _skill_catalog_error(message)
+            return _skill_catalog_error(error)
         outcome = CommandOutcome()
         outcome.add_message(
-            message,
+            error,
             channel="warning",
             right_info="skills",
-            agent_name=agent_name,
+            agent_name=agent_name if action == "search" else None,
         )
         return outcome
     if not interactive and parsed.output == "full":
@@ -1343,71 +1318,33 @@ async def _handle_skills_search_action(
     return await handle_list_marketplace_skills(
         ctx,
         agent_name=agent_name,
-        query=query,
+        query=query if action == "search" else None,
         marketplace_url_override=parsed.registry,
         page=parsed.page,
         paginate=parsed.page_explicit,
         limit=parsed.limit,
         output=output,
-        action="search",
+        action=action,
     )
 
 
-async def _handle_skills_add_action(
-    ctx: "CommandContext",
+async def _handle_skills_discover(
+    ctx: CommandContext,
+    *,
     agent_name: str,
     argument: str | None,
-    interactive: bool,
 ) -> CommandOutcome:
-    return await handle_add_skill(
+    from fast_agent.commands.handlers import discover as discover_handlers
+
+    return await discover_handlers.handle_discover_command(
         ctx,
         agent_name=agent_name,
         argument=argument,
-        interactive=interactive,
+        preset_kind="skill",
+        # Terminal discovery uses DiscoverCommand directly. This fallback is
+        # also called by ACP and the command harness, never grant it overrides.
+        authority="configured_only",
     )
-
-
-async def _handle_skills_registry_action(
-    ctx: "CommandContext",
-    agent_name: str,
-    argument: str | None,
-    _interactive: bool,
-) -> CommandOutcome:
-    return await handle_set_skills_registry(ctx, agent_name=agent_name, argument=argument)
-
-
-async def _handle_skills_remove_action(
-    ctx: "CommandContext",
-    agent_name: str,
-    argument: str | None,
-    interactive: bool,
-) -> CommandOutcome:
-    return await handle_remove_skill(
-        ctx,
-        agent_name=agent_name,
-        argument=argument,
-        interactive=interactive,
-    )
-
-
-async def _handle_skills_update_action(
-    ctx: "CommandContext",
-    agent_name: str,
-    argument: str | None,
-    _interactive: bool,
-) -> CommandOutcome:
-    return await handle_update_skill(ctx, agent_name=agent_name, argument=argument)
-
-
-_SKILLS_ACTION_HANDLERS: dict[str, _SkillsActionHandler] = {
-    "list": _handle_skills_list_action,
-    "available": _handle_skills_available_action,
-    "search": _handle_skills_search_action,
-    "add": _handle_skills_add_action,
-    "registry": _handle_skills_registry_action,
-    "remove": _handle_skills_remove_action,
-    "update": _handle_skills_update_action,
-}
 
 
 async def handle_skills_command(
@@ -1418,26 +1355,41 @@ async def handle_skills_command(
     argument: str | None,
     interactive: bool = True,
 ) -> CommandOutcome:
-    normalized = normalize_command_action("skills", action)
-
-    if is_help_flag(action) or is_help_flag(argument):
-        return handle_skills_help(agent_name=agent_name)
-
-    handler = _SKILLS_ACTION_HANDLERS.get(normalized)
-    if handler is not None:
-        return await handler(ctx, agent_name, argument, interactive)
-
-    outcome = CommandOutcome()
-    outcome.add_message(
-        format_unknown_command_action("skills", normalized),
-        channel="warning",
-        right_info="skills",
+    return await dispatch_marketplace_command(
+        ctx,
+        command_name="skills",
+        action=action,
+        argument=argument,
+        help_handler=lambda: handle_skills_help(agent_name=agent_name),
         agent_name=agent_name,
+        handlers={
+            "list": lambda: handle_list_skills(ctx, agent_name=agent_name),
+            "available": lambda: _handle_skills_catalog_action(
+                ctx,
+                agent_name=agent_name,
+                argument=argument,
+                interactive=interactive,
+                action="available",
+            ),
+            "search": lambda: _handle_skills_catalog_action(
+                ctx,
+                agent_name=agent_name,
+                argument=argument,
+                interactive=interactive,
+                action="search",
+            ),
+            "discover": lambda: _handle_skills_discover(
+                ctx, agent_name=agent_name, argument=argument
+            ),
+            "add": lambda: handle_add_skill(
+                ctx, agent_name=agent_name, argument=argument, interactive=interactive
+            ),
+            "registry": lambda: handle_set_skills_registry(
+                ctx, agent_name=agent_name, argument=argument
+            ),
+            "remove": lambda: handle_remove_skill(
+                ctx, agent_name=agent_name, argument=argument, interactive=interactive
+            ),
+            "update": lambda: handle_update_skill(ctx, agent_name=agent_name, argument=argument),
+        },
     )
-    outcome.add_message(
-        "\n".join(skills_usage_lines()),
-        channel="info",
-        right_info="skills",
-        agent_name=agent_name,
-    )
-    return outcome

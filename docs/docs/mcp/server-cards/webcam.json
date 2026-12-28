@@ -1,0 +1,57 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json",
+  "name": "ai.fast-agent/mcp-webcam",
+  "version": "0.3.0",
+  "title": "WebCam",
+  "description": "Access and share your webcam, take screenshots, and stream MCP Events via webcam.fast-agent.ai.",
+  "websiteUrl": "https://webcam.fast-agent.ai",
+  "repository": {
+    "url": "https://github.com/evalstate/mcp-webcam",
+    "source": "github"
+  },
+  "icons": [
+    {
+      "src": "https://webcam.fast-agent.ai/favicon.svg",
+      "mimeType": "image/svg+xml"
+    },
+    {
+      "src": "https://fast-agent.ai/assets/brand/fast-agent-icon.png",
+      "mimeType": "image/png"
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://webcam.fast-agent.ai/mcp?user={userId}",
+      "headers": [
+        {
+          "name": "X-User-ID",
+          "value": "{userId}",
+          "description": "User identifier for multi-user mode",
+          "placeholder": "myuser123",
+          "isRequired": true,
+          "isSecret": false,
+          "variables": {
+            "userId": {
+              "description": "Your unique user ID for the webcam session",
+              "placeholder": "myuser123",
+              "isRequired": true,
+              "isSecret": false
+            }
+          }
+        }
+      ],
+      "variables": {
+        "userId": {
+          "description": "Your unique user ID for the webcam session",
+          "placeholder": "myuser123",
+          "isRequired": true,
+          "isSecret": false
+        }
+      },
+      "supportedProtocolVersions": [
+        "2025-11-25"
+      ]
+    }
+  ]
+}

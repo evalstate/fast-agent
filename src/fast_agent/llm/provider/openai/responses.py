@@ -1,22 +1,29 @@
 import asyncio
 import json
+import os
 import time
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import partial
 from typing import Any, ClassVar, Literal
 from uuid import uuid4
 
-from mcp import Tool
-from mcp_types import ContentBlock, TextContent
+from mcp_types import ContentBlock, TextContent, Tool
 from openai import APIError, AsyncOpenAI, AuthenticationError, DefaultAioHttpClient, Omit
 
+import fast_agent.trace as trace
+from fast_agent.config import NATIVE_COMPACTION_DEFAULT, ResponsesProviderSettingsBase
 from fast_agent.constants import (
     ANTHROPIC_CITATIONS_CHANNEL,
     ANTHROPIC_SERVER_TOOLS_CHANNEL,
+    FAST_AGENT_PROVIDER_CHECKPOINT,
     OPENAI_ASSISTANT_MESSAGE_ITEMS,
+    OPENAI_COMPACTION_ITEMS,
+    OPENAI_COMPACTION_TRIGGER,
     OPENAI_MCP_LIST_TOOLS_ITEMS,
     OPENAI_REASONING_ENCRYPTED,
+    OPENAI_TOOL_CALL_METADATA,
     REASONING,
 )
 from fast_agent.core.exceptions import (
@@ -24,18 +31,59 @@ from fast_agent.core.exceptions import (
     ProviderKeyError,
 )
 from fast_agent.core.logging.logger import get_logger
+from fast_agent.llm.compaction_support import (
+    CompactionStrategy,
+    CompactionSupport,
+    NativeCompaction,
+    provider_checkpoint_marker,
+)
 from fast_agent.llm.fastagent_llm import FastAgentLLM
-from fast_agent.llm.provider.error_utils import build_stream_failure_response
+from fast_agent.llm.model_mime_support import RESPONSES_AUDIO_MIME_TYPES
+from fast_agent.llm.prompt_cache import (
+    CODEX_OBSERVED_CACHE_TTL_SECONDS,
+    OPENAI_MINIMUM_CACHE_TTL_SECONDS,
+    PromptCacheWarmError,
+    uses_openai_minimum_cache_ttl,
+)
+from fast_agent.llm.provider.error_utils import (
+    EmptyCompletionDiagnostics,
+    EmptyCompletionError,
+    attach_empty_completion_diagnostics,
+    build_stream_failure_response,
+    empty_completion_diagnostics,
+    is_empty_completion,
+    provider_policy_code,
+)
+from fast_agent.llm.provider.image_observations import align_responses_fit, responses_image_rewrites
 from fast_agent.llm.provider.openai._stream_capture import (
     save_stream_request as _save_stream_request,
 )
 from fast_agent.llm.provider.openai._stream_capture import (
     stream_capture_filename as _stream_capture_filename,
 )
-from fast_agent.llm.provider.openai.responses_cache import prepare_cached_request
-from fast_agent.llm.provider.openai.responses_content import ResponsesContentMixin
+from fast_agent.llm.provider.openai.provider_profiles import (
+    ProfiledOpenAIProvider,
+    ResponsesProviderProfile,
+    resolve_openai_reasoning_effort,
+    resolve_profile_base_url,
+)
+from fast_agent.llm.provider.openai.responses_cache import (
+    ASTRA_MODEL,
+    prepare_cached_input,
+    prepare_cached_request,
+    requested_astra_effort,
+    requested_model,
+)
+from fast_agent.llm.provider.openai.responses_content import (
+    ResponsesContentMixin,
+    developer_message_item,
+)
 from fast_agent.llm.provider.openai.responses_files import ResponsesFileMixin
-from fast_agent.llm.provider.openai.responses_output import ResponsesOutputMixin
+from fast_agent.llm.provider.openai.responses_guard import guarded_arguments
+from fast_agent.llm.provider.openai.responses_output import (
+    ResponsesOutputMixin,
+    raw_response_output_text,
+)
 from fast_agent.llm.provider.openai.responses_streaming import ResponsesStreamingMixin
 from fast_agent.llm.provider.openai.responses_websocket import (
     ManagedWebSocketConnection,
@@ -52,6 +100,7 @@ from fast_agent.llm.provider.openai.responses_websocket import (
     send_response_request,
     websocket_reuse_key,
 )
+from fast_agent.llm.provider.openai.runtime_context_window import is_custom_openai_base_url
 from fast_agent.llm.provider.openai.schema_sanitizer import (
     sanitize_tool_input_schema,
     should_strip_tool_schema_defaults,
@@ -63,13 +112,27 @@ from fast_agent.llm.provider.openai.web_tools import (
     resolve_web_search,
 )
 from fast_agent.llm.provider.reasoning_config import reasoning_setting_from_config
+from fast_agent.llm.provider.request_images import (
+    ImageBudget,
+    ImageFitReport,
+    ResponsesRequestImageFitter,
+    has_responses_images,
+    image_slots,
+    request_bytes,
+)
 from fast_agent.llm.provider.streaming_timeouts import (
+    apply_extended_stream_idle_timeout,
     enter_stream_with_timeout,
+    resolve_extended_stream_start_timeout,
     with_stream_idle_timeout,
 )
+from fast_agent.llm.provider.tls_errors import ProviderTLSError, is_tls_verification_error
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import format_reasoning_setting, parse_reasoning_setting
+from fast_agent.llm.repetition import RepetitionDetected, RepetitionError, repetition_replay_allowed
 from fast_agent.llm.request_params import RequestParams
+from fast_agent.llm.retry_telemetry import append_retry_channel
+from fast_agent.llm.stream_types import StreamChunk
 from fast_agent.llm.text_verbosity import parse_text_verbosity
 from fast_agent.llm.upload_progress import run_with_upload_progress
 from fast_agent.llm.usage_tracking import TurnUsage
@@ -85,16 +148,21 @@ _logger = get_logger(__name__)
 
 DEFAULT_RESPONSES_MODEL = "gpt-5.2"
 DEFAULT_REASONING_EFFORT = "medium"
+# Routes whose compaction checkpoints are only readable on the same route.
+_ROUTE_BOUND_CHECKPOINT_ORIGINS = frozenset(
+    {Provider.COPILOT.config_name, Provider.XAI.config_name}
+)
 MIN_RESPONSES_MAX_TOKENS = 16
 DEFAULT_RESPONSES_BASE_URL = "https://api.openai.com/v1"
 RESPONSES_DIAGNOSTICS_CHANNEL = "fast-agent-provider-diagnostics"
+_RESPONSE_STARTUP_EVENTS = {"response.created", "response.in_progress", "response.queued"}
 RESPONSE_INCLUDE_REASONING = "reasoning.encrypted_content"
 RESPONSE_INCLUDE_WEB_SEARCH_SOURCES = "web_search_call.action.sources"
 OPENAI_TOOL_SEARCH_TOOL = {"type": "tool_search", "execution": "server"}
 
 ResponsesTransport = Literal["sse", "websocket", "auto"]
 ResponsesActiveTransport = Literal["sse", "websocket"]
-ResponsesServiceTier = Literal["fast", "flex"]
+ResponsesServiceTier = Literal["fast", "flex", "ultrafast"]
 ResponsesWsTurnOutcome = Literal["fresh", "reused", "reconnected"]
 
 RESPONSES_TRANSPORT_SSE: ResponsesActiveTransport = "sse"
@@ -130,6 +198,15 @@ class _ResponsesCompletionContext:
 
 
 @dataclass(slots=True)
+class _ResponsesSseRequest:
+    arguments: dict[str, Any]
+    timeout_seconds: float | None
+    capture_filename: Any
+    image_report: ImageFitReport | None
+    image_trigger: str
+
+
+@dataclass(slots=True)
 class _ResponsesWsContext:
     model_name: str
     normalized_input: list[dict[str, Any]]
@@ -140,6 +217,7 @@ class _ResponsesWsContext:
     timeout: float | None
     started_at: float
     phase_timings: dict[str, float]
+    image_report: ImageFitReport | None = None
 
 
 @dataclass(slots=True)
@@ -168,11 +246,55 @@ class _ResponsesWsFailureDiagnostic:
     call: int
     attempt: int
     max_attempts: int
-    schema: Literal["fast-agent.responses-websocket-failure/v1"] = (
-        "fast-agent.responses-websocket-failure/v1"
+    schema: Literal["fast-agent.responses-websocket-failure/v2"] = (
+        "fast-agent.responses-websocket-failure/v2"
     )
     transport: Literal["websocket"] = "websocket"
     websocket_max_attempts: Literal[2] = 2
+    # v2: how a stream ended without a completion event. Protocol-shaped values only:
+    # close_kind is a fixed vocabulary, close_code an int, event types are allowlisted
+    # Responses event names (others become "other"; Copilot header frames "headers").
+    close_kind: str | None = None
+    close_code: int | None = None
+    events_seen: int | None = None
+    last_event_types: list[str] | None = None
+    seconds_since_request: float | None = None
+    seconds_since_last_frame: float | None = None
+
+
+_CLOSE_KINDS = frozenset(
+    {"close_frame_received", "no_close_frame", "close_code", "no_close_code", "unknown"}
+)
+
+
+def _strip_omit_values(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {
+            key: _strip_omit_values(item)
+            for key, item in value.items()
+            if not isinstance(item, Omit)
+        }
+    if isinstance(value, list):
+        return [_strip_omit_values(item) for item in value if not isinstance(item, Omit)]
+    return value
+
+
+def _close_snapshot_fields(
+    ws_error: ResponsesWebSocketError | None, stream: Any | None
+) -> dict[str, Any]:
+    snapshot = ws_error.close_snapshot if ws_error is not None else None
+    if snapshot is None and stream is not None:
+        snapshot = getattr(stream, "close_snapshot", None)
+    if not isinstance(snapshot, dict) or snapshot.get("close_kind") not in _CLOSE_KINDS:
+        return {}
+    return {
+        "close_kind": snapshot["close_kind"],
+        "close_code": snapshot.get("close_code"),
+        "events_seen": snapshot.get("events_seen"),
+        "last_event_types": list(snapshot.get("last_event_types") or []),
+        "seconds_since_request": snapshot.get("seconds_since_request"),
+        "seconds_since_last_frame": snapshot.get("seconds_since_last_frame"),
+    }
 
 
 def _safe_websocket_error_code(code: str | None) -> str | None:
@@ -196,6 +318,7 @@ def _safe_websocket_error_code(code: str | None) -> str | None:
 
 
 class ResponsesLLM(
+    ProfiledOpenAIProvider,
     OpenAIStructuredOutputMixin,
     ResponsesContentMixin,
     ResponsesFileMixin,
@@ -205,7 +328,15 @@ class ResponsesLLM(
 ):
     """LLM implementation for OpenAI's Responses models."""
 
+    _supports_repetition_guard: ClassVar[bool] = True
+
     config_section: str | None = None
+    provider_profile: ClassVar[ResponsesProviderProfile | None] = None
+
+    NATIVE_COMPACTION_VENDOR: ClassVar[str] = "OpenAI"
+    NATIVE_COMPACTION_REQUEST: ClassVar[str] = (
+        "Responses request ending in a compaction_trigger input item"
+    )
 
     RESPONSES_EXCLUDE_FIELDS: ClassVar[set[str]] = {
         FastAgentLLM.PARAM_MESSAGES,
@@ -225,7 +356,7 @@ class ResponsesLLM(
         self,
         turn_usage: TurnUsage | None = None,
         *,
-        requested_service_tier: Literal["fast", "flex"] | None = None,
+        requested_service_tier: Literal["fast", "flex", "ultrafast"] | None = None,
         usage: TurnUsage | None = None,
     ) -> None:
         turn_usage = usage if usage is not None else turn_usage
@@ -237,11 +368,17 @@ class ResponsesLLM(
             requested_service_tier=requested_service_tier,
         )
 
-    def __init__(self, provider: Provider = Provider.RESPONSES, **kwargs) -> None:
+    def __init__(self, provider: Provider | None = None, **kwargs) -> None:
+        profile = self.provider_profile
+        resolved_provider = (
+            provider
+            if provider is not None
+            else (profile.provider if profile is not None else Provider.RESPONSES)
+        )
         long_context_requested = kwargs.pop("long_context", False)
         web_search_override = kwargs.pop("web_search", None)
         kwargs.pop("provider", None)
-        super().__init__(provider=provider, **kwargs)
+        super().__init__(provider=resolved_provider, **kwargs)
         self.logger = get_logger(f"{__name__}.{self.name}" if self.name else __name__)
         settings = self._get_provider_config()
 
@@ -269,9 +406,10 @@ class ResponsesLLM(
         self._responses_prompt_cache_key = uuid4().hex
         self._tool_call_id_map: dict[str, str] = {}
         self._tool_name_map: dict[str, str] = {}
-        self._tool_kind_map: dict[str, Literal["function", "custom"]] = {}
+        self._tool_kind_map: dict[str, str] = {}
         self._seen_tool_call_ids: set[str] = set()
         self._tool_call_diagnostics: dict[str, Any] | None = None
+        self._keep_warm_request = False
         self._last_ws_request_type: str | None = None
         self._last_ws_request_mode: Literal["create", "continuation"] | None = None
         self._last_ws_turn_outcome: ResponsesWsTurnOutcome | None = None
@@ -283,6 +421,7 @@ class ResponsesLLM(
             RESPONSES_WS_RECONNECT_OUTCOME: 0,
         }
         self._file_id_cache: dict[str, str] = {}
+        self._image_fitter = ResponsesRequestImageFitter()
         self._transport: ResponsesTransport = self._default_transport_setting()
         self._last_transport_used: ResponsesActiveTransport | None = None
         self._ws_connections = WebSocketConnectionManager(
@@ -368,6 +507,51 @@ class ResponsesLLM(
         return self._transport
 
     @property
+    def cache_retention_seconds(self) -> int | None:
+        model = self.default_request_params.model
+        if not model or not uses_openai_minimum_cache_ttl(model):
+            return None
+        if self.provider is Provider.CODEX_RESPONSES:
+            return CODEX_OBSERVED_CACHE_TTL_SECONDS
+        return OPENAI_MINIMUM_CACHE_TTL_SECONDS if self.provider is Provider.RESPONSES else None
+
+    @property
+    def warm_cache_reports_cache_use(self) -> bool:
+        # A request that generates nothing reports zero cached tokens either way.
+        return False
+
+    @property
+    def warms_cache_mid_turn(self) -> bool:
+        # Over a websocket the provider continues only from its latest response.
+        # A warmup can follow one whose tool calls are still running, but the
+        # tool results then cannot follow the warmup, and re-sending the whole
+        # conversation instead is a full cache miss.
+        return self._last_transport_used != RESPONSES_TRANSPORT_WEBSOCKET
+
+    async def _warm_cache_request(
+        self,
+        messages: list[PromptMessageExtended],
+        request_params: RequestParams,
+        tools: list[Tool] | None,
+    ) -> None:
+        """Re-send the conversation without generating.
+
+        Over a websocket this is a ``generate: false`` warmup chained from the
+        latest response, which the next real request then continues from. Over
+        SSE it is the same request with ``prompt_cache_options.prewarm``.
+        """
+        conversation = list(messages)
+        while conversation and conversation[-1].role == "assistant" and conversation[-1].tool_calls:
+            conversation.pop()
+        if not conversation:
+            raise PromptCacheWarmError("Nothing to keep warm: the conversation is empty.")
+        self._keep_warm_request = True
+        try:
+            await self._apply_prompt_provider_specific(conversation, request_params, tools)
+        finally:
+            self._keep_warm_request = False
+
+    @property
     def websocket_turn_indicator(self) -> str | None:
         """Small glyph representing the websocket outcome for the last turn."""
         if self._last_ws_turn_outcome is None:
@@ -413,6 +597,8 @@ class ResponsesLLM(
             return "fast"
         if normalized == "flex":
             return "flex"
+        if normalized == "ultrafast":
+            return "ultrafast"
 
         self.logger.warning(f"Invalid service tier setting: {raw_value}")
         return None
@@ -425,7 +611,9 @@ class ResponsesLLM(
             self._get_model_response_service_tiers(model_name) if model_name else None
         )
         if self.provider == Provider.CODEX_RESPONSES:
-            return ("fast",) if configured_tiers and "fast" in configured_tiers else ()
+            if not configured_tiers:
+                return ()
+            return tuple(tier for tier in configured_tiers if tier in ("fast", "ultrafast"))
         if configured_tiers is not None:
             return configured_tiers
         return ("fast", "flex")
@@ -481,9 +669,12 @@ class ResponsesLLM(
     def _map_service_tier_to_wire_value(service_tier: ResponsesServiceTier) -> str:
         if service_tier == "fast":
             return "priority"
-        return "flex"
+        return service_tier
 
     def _default_transport_setting(self) -> ResponsesTransport:
+        profile = self.provider_profile
+        if profile is not None and profile.default_transport is not None:
+            return profile.default_transport
         if self.provider in {Provider.RESPONSES, Provider.CODEX_RESPONSES}:
             return RESPONSES_TRANSPORT_AUTO
         return RESPONSES_TRANSPORT_SSE
@@ -560,6 +751,23 @@ class ResponsesLLM(
     def _base_responses_url(self) -> str:
         return self._base_url() or DEFAULT_RESPONSES_BASE_URL
 
+    def _uses_extended_stream_timeouts(self) -> bool:
+        if self.provider != Provider.RESPONSES:
+            return False
+        effective_url = self._base_url() or (os.getenv("OPENAI_BASE_URL") or "").strip() or None
+        return is_custom_openai_base_url(effective_url)
+
+    def get_request_params(self, request_params: RequestParams | None = None) -> RequestParams:
+        resolved = super().get_request_params(request_params)
+        if self._uses_extended_stream_timeouts():
+            return apply_extended_stream_idle_timeout(resolved)
+        return resolved
+
+    def _stream_start_timeout(self, request_params: RequestParams) -> float | None:
+        if self._uses_extended_stream_timeouts():
+            return resolve_extended_stream_start_timeout(request_params)
+        return request_params.streaming_timeout
+
     def _build_websocket_headers(self) -> dict[str, str]:
         return build_ws_headers(api_key=self._api_key(), default_headers=self._default_headers())
 
@@ -584,6 +792,7 @@ class ResponsesLLM(
             headers=headers,
             timeout_seconds=timeout_seconds,
             keepalive_options=self._websocket_keepalive_options(),
+            ssl_context=self._provider_ssl_context if url.lower().startswith("wss://") else None,
         )
 
     def _new_ws_request_planner(self) -> ResponsesWsRequestPlanner:
@@ -700,22 +909,32 @@ class ResponsesLLM(
             pass
 
     def _resolve_reasoning_effort(self) -> str | None:
-        setting = self.reasoning_effort
-        if setting is None:
-            return DEFAULT_REASONING_EFFORT
-        if setting.kind == "effort":
-            return str(setting.value)
-        if setting.kind == "toggle":
-            return None if setting.value is False else DEFAULT_REASONING_EFFORT
-        if setting.kind == "budget":
-            self.logger.warning("Ignoring budget reasoning setting for Responses models.")
-            return DEFAULT_REASONING_EFFORT
+        return resolve_openai_reasoning_effort(
+            self, self.reasoning_effort, self._default_reasoning_effort(), "Responses"
+        )
+
+    def _default_reasoning_effort(self) -> str:
+        """The model's route-specific default effort (shown by /model), else ``medium``."""
+        spec = self.reasoning_effort_spec
+        if spec is not None and spec.default is not None and spec.default.kind == "effort":
+            return str(spec.default.value)
         return DEFAULT_REASONING_EFFORT
 
     def _initialize_default_params(self, kwargs: dict[str, Any]) -> RequestParams:
-        return self._initialize_default_params_with_model_fallback(kwargs, DEFAULT_RESPONSES_MODEL)
+        profile = self.provider_profile
+        default_model = profile.default_model if profile is not None else DEFAULT_RESPONSES_MODEL
+        return self._initialize_default_params_with_model_fallback(kwargs, default_model)
+
+    def _initialize_base_default_params(self, kwargs: dict[str, Any]) -> RequestParams:
+        params = super()._initialize_base_default_params(kwargs)
+        # The catalog ceiling goes on the wire, but isn't a caller-supplied limit.
+        params.model_fields_set.discard("max_tokens")
+        return params
 
     def _provider_config_fallback_sections(self) -> tuple[str, ...]:
+        profile = self.provider_profile
+        if profile is not None:
+            return profile.config_fallback_sections
         return ("openai",)
 
     def _openai_settings(self):
@@ -724,6 +943,9 @@ class ResponsesLLM(
     @property
     def web_search_supported(self) -> bool:
         """Responses-family models currently expose the web_search server tool."""
+        profile = self.provider_profile
+        if profile is not None:
+            return profile.web_search_supported
         return True
 
     @property
@@ -754,6 +976,9 @@ class ResponsesLLM(
     @property
     def service_tier_supported(self) -> bool:
         """Responses-family models expose service tier selection."""
+        profile = self.provider_profile
+        if profile is not None and profile.service_tier_supported is not None:
+            return profile.service_tier_supported
         return bool(self.available_service_tiers)
 
     @property
@@ -776,35 +1001,37 @@ class ResponsesLLM(
         self.default_request_params.service_tier = parsed_value
 
     def _provider_base_url(self) -> str | None:
+        profile = self.provider_profile
+        if profile is not None:
+            return resolve_profile_base_url(
+                self._get_provider_config(),
+                default_base_url=profile.default_base_url,
+                base_url_env=profile.base_url_env,
+            )
         settings = self._openai_settings()
         return settings.base_url if settings else None
 
     def _provider_default_headers(self) -> dict[str, str] | None:
         settings = self._openai_settings()
-        return settings.default_headers if settings else None
+        return getattr(settings, "default_headers", None) if settings else None
 
     async def _prepare_responses_client(
         self, model: str, transport: ResponsesActiveTransport
     ) -> None:
         """Resolve request-scoped provider routing before constructing a client."""
 
+    @property
+    def _classify_provider_tls_errors(self) -> bool:
+        return True
+
+    def _responses_http_client(self, **kwargs: Any) -> DefaultAioHttpClient:
+        base_url = self._base_url() or os.getenv("OPENAI_BASE_URL")
+        return DefaultAioHttpClient(**self._provider_http_options(base_url), **kwargs)
+
     def _responses_client(self) -> AsyncOpenAI:
-        try:
-            kwargs: dict[str, Any] = {
-                "api_key": self._api_key(),
-                "base_url": self._base_url(),
-                "http_client": DefaultAioHttpClient(),
-            }
-            default_headers = self._default_headers()
-            if default_headers:
-                kwargs["default_headers"] = default_headers
-            return AsyncOpenAI(**kwargs)
-        except AuthenticationError as e:
-            raise ProviderKeyError(
-                "Invalid OpenAI API key",
-                "The configured OpenAI API key was rejected.\n"
-                "Please check that your API key is valid and not expired.",
-            ) from e
+        from fast_agent.llm.provider.openai.llm_openai import _build_provider_client
+
+        return _build_provider_client(self, self._responses_http_client, AsyncOpenAI)
 
     def _adjust_schema(self, input_schema: dict[str, Any], model_name: str) -> dict[str, Any]:
         result = (
@@ -828,16 +1055,41 @@ class ResponsesLLM(
         req_params = self.get_request_params(request_params)
 
         last_message = multipart_messages[-1]
-        if last_message.role == "assistant" and last_message.stop_reason != LlmStopReason.CONTINUE:
+        if (
+            last_message.role == "assistant"
+            and last_message.stop_reason != LlmStopReason.CONTINUE
+            and not self._keep_warm_request
+        ):
             return last_message
 
         cache_state = None
-        if self.provider in {Provider.RESPONSES, Provider.CODEX_RESPONSES}:
+        model = requested_model(req_params)
+        if self._manages_responses_cache(model):
             input_items, cache_state, req_params = prepare_cached_request(
                 multipart_messages,
                 req_params,
                 key=self._responses_prompt_cache_key,
                 default_effort=self._resolve_reasoning_effort(),
+                convert=partial(
+                    self._convert_message_to_items, native_audio=self._supports_native_audio(model)
+                ),
+                text_format=self._normalize_text_format(req_params.response_format)
+                if req_params.response_format
+                else None,
+            )
+            input_items = self._dedupe_input_items(input_items)
+        elif (
+            self._resends_astra_effort_after_checkpoint()
+            and requested_model(req_params) == ASTRA_MODEL
+        ):
+            # Copilot sends effort per request (no configuration updates) but must
+            # still re-send the request's effort after a checkpoint, before the next
+            # user message.
+            input_items, _, _ = prepare_cached_input(
+                multipart_messages,
+                model=ASTRA_MODEL,
+                key=self._responses_prompt_cache_key,
+                effort=requested_astra_effort(req_params, self._resolve_reasoning_effort()),
                 convert=self._convert_message_to_items,
             )
             input_items = self._dedupe_input_items(input_items)
@@ -856,6 +1108,100 @@ class ResponsesLLM(
         if cache_state is not None:
             cache_state.attach(response)
         return response
+
+    @property
+    def compaction_support(self) -> CompactionSupport:
+        return (
+            CompactionSupport.ON_DEMAND
+            if self._native_compaction_enabled()
+            else CompactionSupport.CLIENT
+        )
+
+    def _supports_native_audio(self, model: object = None) -> bool:
+        if self.provider not in {Provider.RESPONSES, Provider.CODEX_RESPONSES, Provider.COPILOT}:
+            return False
+        params = (
+            self._get_model_params(model)
+            if isinstance(model, str) and model != self.model_name
+            else self.resolved_model.model_params
+        )
+        return params is not None and any(
+            mime in params.tokenizes for mime in RESPONSES_AUDIO_MIME_TYPES
+        )
+
+    def _replays_native_compaction(self) -> bool:
+        # Other providers also instantiate this base class directly.
+        return self.provider is Provider.RESPONSES
+
+    def _accepts_checkpoint_origin(self, origin: str | None) -> bool:
+        # Verified live: Copilot's and xAI's compaction items use route-bound ids and
+        # encryption that OpenAI's routes reject; Responses and Codex Responses items
+        # are readable on all three OpenAI routes.
+        if origin in _ROUTE_BOUND_CHECKPOINT_ORIGINS:
+            return origin == self.provider.config_name
+        return True
+
+    def _manages_responses_cache(self, model: object) -> bool:
+        """Routes sending a prompt cache key and configuration updates for ``model``."""
+        del model
+        return self.provider in {Provider.RESPONSES, Provider.CODEX_RESPONSES}
+
+    def _resends_astra_effort_after_checkpoint(self) -> bool:
+        """Routes that re-send effort without the OpenAI cache configuration contract."""
+        return False
+
+    def _native_compaction_enabled(self) -> bool:
+        """Only routes verified to accept ``compaction_trigger``.
+
+        The model string's ``compaction=`` wins over the route's ``native_compaction``
+        setting, which defaults on even when the route has no config section.
+        """
+        if not self._replays_native_compaction():
+            return False
+        if self.compaction_mode is not None:
+            return self.compaction_mode == "native"
+        return self._native_compaction_setting()
+
+    def _native_compaction_setting(self) -> bool:
+        settings = self._get_provider_config()
+        if isinstance(settings, ResponsesProviderSettingsBase):
+            return settings.native_compaction
+        return NATIVE_COMPACTION_DEFAULT
+
+    async def native_compaction(self, messages: list[PromptMessageExtended]) -> NativeCompaction:
+        """Compact ``messages`` with a final ``compaction_trigger`` input item.
+
+        Runs through ``generate`` (retries, timing, usage channels, transport) with no
+        tools; the API returns only opaque ``compaction`` items, no reply.
+        """
+        trigger = PromptMessageExtended(
+            role="user",
+            content=[],
+            channels={
+                OPENAI_COMPACTION_TRIGGER: [TextContent(type="text", text="compaction_trigger")]
+            },
+        )
+        response = await self.generate([*messages, trigger], None, tools=None)
+        items = (response.channels or {}).get(OPENAI_COMPACTION_ITEMS)
+        if not items:
+            raise RuntimeError(
+                f"{self.NATIVE_COMPACTION_VENDOR} compaction returned no compaction item"
+                + (f" (stop reason: {response.stop_reason})" if response.stop_reason else "")
+            )
+        parsed_items = self._compaction_input_items({OPENAI_COMPACTION_ITEMS: items})
+        opaque_bytes = sum(len(item["encrypted_content"]) for item in parsed_items)
+        return NativeCompaction(
+            strategy=CompactionStrategy.OPENAI_COMPACTION,
+            opaque_bytes=opaque_bytes,
+            request=self.NATIVE_COMPACTION_REQUEST,
+            response=response,
+            checkpoint_channels={OPENAI_COMPACTION_ITEMS: list(items)},
+            description=(
+                f"{self.NATIVE_COMPACTION_VENDOR} compaction checkpoint ({len(items)} encrypted item"
+                f"{'s' if len(items) != 1 else ''}). The provider restores the compacted "
+                "context from it; it is not human-readable."
+            ),
+        )
 
     def _build_web_search_tool(
         self,
@@ -999,6 +1345,10 @@ class ResponsesLLM(
         if service_tier is not None:
             base_args["service_tier"] = self._map_service_tier_to_wire_value(service_tier)
 
+    def _turn_scoped_instructions(self, model: str) -> bool:
+        params = self._get_model_params(model)
+        return params is not None and params.responses_turn_scoped_instructions
+
     def _build_response_args(
         self,
         input_items: list[dict[str, Any]],
@@ -1017,7 +1367,9 @@ class ResponsesLLM(
             base_args["prompt_cache_key"] = self._responses_prompt_cache_key
 
         system_prompt = self.instruction or request_params.system_prompt
-        if system_prompt:
+        if system_prompt and self._turn_scoped_instructions(model):
+            base_args["input"] = [developer_message_item(system_prompt), *input_items]
+        elif system_prompt:
             base_args["instructions"] = system_prompt
 
         tools_payload = self._build_declared_tools_payload(tools, model)
@@ -1093,7 +1445,12 @@ class ResponsesLLM(
             self._last_transport_used = RESPONSES_TRANSPORT_WEBSOCKET
             return _ResponsesCompletionResult(response, streamed_summary, normalized_input)
         except ResponsesWebSocketError as error:
-            if context.transport != RESPONSES_TRANSPORT_AUTO or error.stream_started:
+            if (
+                context.transport != RESPONSES_TRANSPORT_AUTO
+                or self._responses_replacement_pending()
+                or error.stream_started
+                or provider_policy_code(error)
+            ):
                 raise
             return await self._run_responses_sse_fallback(
                 input_items=input_items,
@@ -1122,6 +1479,7 @@ class ResponsesLLM(
             },
         )
         self._show_responses_sse_fallback_status()
+        self._record_provider_retry(error)
         response, streamed_summary, normalized_input = await self._responses_completion_sse(
             input_items=input_items,
             request_params=request_params,
@@ -1165,9 +1523,18 @@ class ResponsesLLM(
         channels = self._add_response_channel(
             channels, REASONING, self._extract_reasoning_summary(response, streamed_summary)
         )
-        return self._add_response_channel(
+        channels = self._add_response_channel(
             channels, OPENAI_REASONING_ENCRYPTED, self._extract_encrypted_reasoning(response)
         )
+        compaction_blocks = self._capture_compaction_blocks(
+            response, origin=self.provider.config_name
+        )
+        channels = self._add_response_channel(channels, OPENAI_COMPACTION_ITEMS, compaction_blocks)
+        if compaction_blocks:
+            channels = self._add_response_channel(
+                channels, FAST_AGENT_PROVIDER_CHECKPOINT, provider_checkpoint_marker("openai")
+            )
+        return channels
 
     def _responses_raw_item_channels(
         self,
@@ -1251,7 +1618,7 @@ class ResponsesLLM(
             )
 
         if not response_content_blocks:
-            output_text = getattr(response, "output_text", None)
+            output_text = raw_response_output_text(response)
             if output_text:
                 response_content_blocks.append(TextContent(type="text", text=output_text))
         return response_content_blocks
@@ -1269,8 +1636,14 @@ class ResponsesLLM(
         self._log_chat_finished(model=context.model_name)
         channels = self._responses_reasoning_channels(response, result.streamed_summary)
         stop_reason = self._map_response_stop_reason(response)
+        tool_call_metadata: list[ContentBlock] = []
         tool_calls = (
-            None if stop_reason == LlmStopReason.SAFETY else self._extract_tool_calls(response)
+            None
+            if stop_reason == LlmStopReason.SAFETY
+            else self._extract_tool_calls(response, replay_metadata=tool_call_metadata)
+        )
+        channels = self._add_response_channel(
+            channels, OPENAI_TOOL_CALL_METADATA, tool_call_metadata
         )
         channels, message_phase = self._responses_raw_item_channels(response, channels)
         # end_turn is a provider extension, not a typed SDK Response field.
@@ -1289,7 +1662,7 @@ class ResponsesLLM(
             )
         self.history.set(result.input_items)
 
-        return PromptMessageExtended(
+        message = PromptMessageExtended(
             role="assistant",
             content=self._responses_content_blocks(response),
             tool_calls=tool_calls,
@@ -1298,28 +1671,50 @@ class ResponsesLLM(
             phase=message_phase,
         )
 
+        if is_empty_completion(message):
+            usage = response.usage
+            attach_empty_completion_diagnostics(
+                message,
+                EmptyCompletionDiagnostics(
+                    finish_reason=(
+                        response.incomplete_details.reason
+                        if response.status == "incomplete"
+                        and response.incomplete_details is not None
+                        else response.status
+                    ),
+                    completion_tokens=usage.output_tokens if usage is not None else None,
+                    reasoning_tokens=(
+                        usage.output_tokens_details.reasoning_tokens
+                        if usage is not None and usage.output_tokens_details is not None
+                        else None
+                    ),
+                    reasoning_chars=(
+                        sum(len(part) for part in result.streamed_summary)
+                        if result.streamed_summary
+                        else sum(
+                            len(block.text)
+                            for block in (channels or {}).get(REASONING, ())
+                            if isinstance(block, TextContent)
+                        )
+                    ),
+                    streamed=True,
+                ),
+            )
+        return message
+
     @staticmethod
     def _is_empty_responses_completion(message: PromptMessageExtended) -> bool:
-        has_content = any(
-            not isinstance(block, TextContent) or bool(block.text.strip())
-            for block in message.content
-        )
-        return (
-            message.stop_reason == LlmStopReason.END_TURN
-            and not has_content
-            and not message.tool_calls
-        )
+        return is_empty_completion(message)
 
     def _empty_responses_error(
         self,
         *,
         context: _ResponsesCompletionContext,
+        attempts: tuple[EmptyCompletionDiagnostics, ...] = (),
         retry_error: Exception | None = None,
     ) -> PromptMessageExtended:
         if retry_error is None:
-            error = RuntimeError(
-                "OpenAI Responses returned no assistant content or tool calls after one retry."
-            )
+            error: Exception = EmptyCompletionError(attempts)
         else:
             error = RuntimeError(
                 f"OpenAI Responses retry after an empty response failed: {retry_error}"
@@ -1329,6 +1724,7 @@ class ResponsesLLM(
             data={
                 "model": context.model_name,
                 "transport": self._last_transport_used or "unknown",
+                "empty_completion_attempts": [asdict(a) for a in attempts],
             },
         )
         return build_stream_failure_response(self.provider, error, context.model_name)
@@ -1355,14 +1751,21 @@ class ResponsesLLM(
                 stop_reason=LlmStopReason.CANCELLED,
             )
         message = self._finalize_responses_completion(result=result, context=context)
-        if not self._is_empty_responses_completion(message):
+        if self._keep_warm_request or not self._is_empty_responses_completion(message):
             return message
 
+        if self._responses_replacement_pending():
+            return self._empty_responses_error(
+                context=context, attempts=(empty_completion_diagnostics(message),)
+            )
+        self._record_retried_completion(Prompt.assistant("", stop_reason=LlmStopReason.END_TURN))
+        diagnostics = empty_completion_diagnostics(message)
         self.logger.warning(
             "OpenAI Responses returned no assistant content or tool calls; retrying once",
             data={
                 "model": context.model_name,
                 "transport": self._last_transport_used or "unknown",
+                "empty_completion": asdict(diagnostics),
             },
         )
         self._reset_responses_transport_diagnostics()
@@ -1384,8 +1787,32 @@ class ResponsesLLM(
             context=context,
         )
         if self._is_empty_responses_completion(retry_message):
-            return self._empty_responses_error(context=context)
+            retry_message = self._empty_responses_error(
+                context=context,
+                attempts=(diagnostics, empty_completion_diagnostics(retry_message)),
+            )
+        append_retry_channel(retry_message, [self._empty_completion_retry(diagnostics)])
         return retry_message
+
+    def _responses_image_budget(self, *, overhead_bytes: int = 0) -> ImageBudget | None:
+        del overhead_bytes
+        return None
+
+    def _responses_body_overhead(
+        self,
+        input_items: list[dict[str, Any]],
+        request_params: RequestParams | None,
+        tools: list[Tool] | None,
+    ) -> int:
+        if request_params is None or not has_responses_images(input_items):
+            return 0
+        shell_args = self._build_response_args([], request_params, tools)
+        shell_args.pop("extra_headers", None)
+        extra_body = shell_args.pop("extra_body", None)
+        if isinstance(extra_body, Mapping):
+            shell_args.update(extra_body)
+        wire_shell = _strip_omit_values(shell_args)
+        return max(0, request_bytes(wire_shell) - request_bytes({"input": []}))
 
     async def _normalize_request_files(
         self,
@@ -1393,7 +1820,9 @@ class ResponsesLLM(
         input_items: list[dict[str, Any]],
         *,
         display_model: str,
-    ) -> list[dict[str, Any]]:
+        request_params: RequestParams | None = None,
+        tools: list[Tool] | None = None,
+    ) -> tuple[list[dict[str, Any]], ImageFitReport | None]:
         normalized, uploaded = await run_with_upload_progress(
             lambda: self._normalize_input_files(client, input_items),
             partial(self._log_upload_progress, model=display_model),
@@ -1401,7 +1830,147 @@ class ResponsesLLM(
         if uploaded:
             # Uploads run after the Sending event here; restore it for the request.
             self._log_chat_progress(self.chat_turn(), model=display_model)
-        return normalized
+        report = None
+        if self._responses_image_budget() is not None:
+            overhead = self._responses_body_overhead(normalized, request_params, tools)
+            budget = self._responses_image_budget(overhead_bytes=overhead)
+            assert budget is not None
+            fitted, report = self._image_fitter.fit({"input": normalized}, budget)
+            if report.changed:
+                self.logger.info(
+                    "Fitted inline images to Responses request budget",
+                    data={
+                        "model": display_model,
+                        "images": report.images,
+                        "resized": report.resized,
+                        "reencoded": report.reencoded,
+                        "omitted": report.omitted,
+                        "request_bytes_before": report.request_bytes_before,
+                        "request_bytes_after": report.request_bytes_after,
+                        "dimensions": report.dimensions,
+                    },
+                )
+                normalized = fitted["input"]
+        return normalized, report
+
+    def _open_responses_sse_request(self, client: AsyncOpenAI, request: _ResponsesSseRequest):
+        self.logger.debug("Responses request", data=request.arguments)
+        _save_stream_request(request.capture_filename, request.arguments)
+        self._record_image_fit(
+            request.image_report,
+            wire_format="responses",
+            trigger=request.image_trigger,
+        )
+        return self._response_sse_stream(
+            client=client,
+            arguments=guarded_arguments(
+                request.arguments, self.usage_accumulator.current_request()
+            ),
+            timeout_seconds=request.timeout_seconds,
+        )
+
+    async def _read_responses_attempt(
+        self,
+        stream: Any,
+        model: str,
+        capture_filename: Any,
+        timeout: float | None,
+        transport: ResponsesActiveTransport,
+    ) -> tuple[Any, list[str]]:
+        try:
+            result = await self._process_stream(stream, model, capture_filename)
+        except RepetitionDetected as hit:
+            # Seal the attempt before awaiting stream shutdown. A cleanup exception
+            # must not turn an intervention into a retryable transport error.
+            usage = self.usage_accumulator.current_request()
+            assert usage and usage.guard and usage.response_id
+            rejected_id = usage.response_id
+            self._close_failed_attempt(hit)
+            usage.guard.last_rejected_id = rejected_id
+            self._notify_stream_listeners(StreamChunk(event="rollback"))
+            raise
+        except Exception as error:
+            self._record_stream_outcome(
+                stream.timing,
+                error=error,
+                model=model,
+                timeout_seconds=timeout,
+                transport=transport,
+            )
+            raise
+        self._record_stream_outcome(
+            stream.timing, error=None, model=model, timeout_seconds=timeout, transport=transport
+        )
+        return result
+
+    def _responses_replacement_pending(self) -> bool:
+        usage = self.usage_accumulator.current_request()
+        return bool(usage and usage.guard and usage.guard.last_rejected_id)
+
+    async def _guarded_responses(
+        self,
+        send: Callable[[], Awaitable[tuple[Any, list[str]]]],
+        params: RequestParams,
+        model: str,
+    ) -> tuple[Any, list[str]]:
+        """Reuse normalized input. Each send exits its stream/connection scope before replay."""
+        usage = self.usage_accumulator.current_request()
+        if not usage or not (guard := usage.guard):
+            return await send()
+
+        # WebSockets flatten extra_body, so check the original overrides too.
+        metadata = params.metadata or {}
+        guard.catalog_output_limit = (
+            params.max_tokens
+            if "max_tokens" not in params.model_fields_set
+            and "max_output_tokens" not in metadata
+            and "max_output_tokens" not in (metadata.get("extra_body") or {})
+            else None
+        )
+        while True:
+            try:
+                response, summary = await send()
+            except Exception as error:
+                if not isinstance(usage.failure, RepetitionDetected):
+                    raise
+                closed = error is usage.failure
+                trace.note(
+                    "repetition.cleanup",
+                    response_id=guard.last_rejected_id,
+                    outcome="closed" if closed else "failed",
+                )
+                if not closed:
+                    raise RepetitionError(
+                        "repetition_unsafe_replay", "stream cleanup unconfirmed"
+                    ) from error
+                if guard.exhaustion_recovery or guard.generation > guard.max_replacements:
+                    raise RepetitionError(
+                        "repetition_exhausted", "replacement limit reached"
+                    ) from None
+                if guard.unsafe_replay or not repetition_replay_allowed():
+                    raise RepetitionError(
+                        "repetition_unsafe_replay", "unsafe Responses request"
+                    ) from None
+                guard.generation += 1
+                guard.prevent_transport_retry = True
+                usage.begin_attempt(cause="repetition")
+                continue
+
+            if self._map_response_stop_reason(response) == LlmStopReason.MAX_TOKENS:
+                skip = guard.length_request_skip
+                if guard.unsafe_replay or not repetition_replay_allowed():
+                    skip = "unsafe_replay"
+                elif params.max_tokens is not None and "max_tokens" in params.model_fields_set:
+                    skip = "explicit_limit"
+                elif getattr(response, "usage", None) is None:
+                    skip = "incomplete_receipt"
+                guard.length_recovery_skip = guard.length_exclusion(usage, request_skip=skip)
+                if not guard.length_recovery_skip and self._discard_reasoning_exhaustion(
+                    usage, requested_service_tier=self._resolve_service_tier(params, model)
+                ):
+                    usage.begin_attempt(cause="reasoning_exhaustion")
+                    continue
+            return response, summary
 
     async def _responses_completion_sse(
         self,
@@ -1414,44 +1983,63 @@ class ResponsesLLM(
         try:
             await self._prepare_responses_client(model_name, "sse")
             async with self._responses_client() as client:
-                normalized_input = await self._normalize_request_files(
-                    client, input_items, display_model=model_name
+                normalized_input, image_report = await self._normalize_request_files(
+                    client,
+                    input_items,
+                    display_model=model_name,
+                    request_params=request_params,
+                    tools=tools,
                 )
                 arguments = self._build_response_args(normalized_input, request_params, tools)
-                self.logger.debug("Responses request", data=arguments)
+                if self._keep_warm_request:
+                    if self.provider is Provider.CODEX_RESPONSES:
+                        raise PromptCacheWarmError(
+                            "Codex accepts keep-warm requests over websocket only."
+                        )
+                    arguments["prompt_cache_options"] = {
+                        **arguments.get("prompt_cache_options", {}),
+                        "prewarm": True,
+                    }
                 capture_filename = _stream_capture_filename(self.chat_turn())
-                _save_stream_request(capture_filename, arguments)
                 timeout = request_params.streaming_timeout
-                async with self._response_sse_stream(
-                    client=client,
+                start_timeout = self._stream_start_timeout(request_params)
+                if image_report is not None:
+                    image_report = align_responses_fit(
+                        image_report, normalized_input, arguments["input"]
+                    )
+                else:
+                    # A metadata override replaces the input, not a rewrite of prior slots.
+                    source = (request_params.metadata or {}).get("input", input_items)
+                    if isinstance(source, list):
+                        image_report = responses_image_rewrites(source, arguments["input"])
+                request = _ResponsesSseRequest(
                     arguments=arguments,
-                    timeout_seconds=timeout,
-                ) as stream:
-                    timed_stream = with_stream_idle_timeout(
-                        stream,
-                        idle_timeout_seconds=timeout,
-                    )
-                    try:
-                        response, streamed_summary = await self._process_stream(
-                            timed_stream, model_name, capture_filename
+                    timeout_seconds=start_timeout,
+                    capture_filename=capture_filename,
+                    image_report=image_report,
+                    image_trigger="budget"
+                    if image_report is not None and image_report.over_budget is not None
+                    else "provider",
+                )
+
+                async def send() -> tuple[Any, list[str]]:
+                    async with self._open_responses_sse_request(client, request) as stream:
+                        timed_stream = with_stream_idle_timeout(
+                            stream,
+                            idle_timeout_seconds=timeout,
+                            first_event_timeout_seconds=start_timeout,
+                            is_startup_event=lambda event: event.type in _RESPONSE_STARTUP_EVENTS,
                         )
-                    except Exception as error:
-                        self._record_stream_outcome(
-                            timed_stream.timing,
-                            error=error,
-                            model=model_name,
-                            timeout_seconds=timeout,
-                            transport=RESPONSES_TRANSPORT_SSE,
+                        return await self._read_responses_attempt(
+                            timed_stream,
+                            model_name,
+                            capture_filename,
+                            timeout,
+                            RESPONSES_TRANSPORT_SSE,
                         )
-                        raise
-                    self._record_stream_outcome(
-                        timed_stream.timing,
-                        error=None,
-                        model=model_name,
-                        timeout_seconds=timeout,
-                        transport=RESPONSES_TRANSPORT_SSE,
-                    )
-                return response, streamed_summary, normalized_input
+
+                response, summary = await self._guarded_responses(send, request_params, model_name)
+                return response, summary, normalized_input
         except AuthenticationError as e:
             raise ProviderKeyError(
                 "Invalid OpenAI API key",
@@ -1459,7 +2047,8 @@ class ResponsesLLM(
                 "Please check that your API key is valid and not expired.",
             ) from e
         except APIError as error:
-            self.logger.error("Streaming APIError during Responses completion", exc_info=error)
+            if not is_tls_verification_error(error):
+                self.logger.error("Streaming APIError during Responses completion", exc_info=error)
             raise
 
     @asynccontextmanager
@@ -1470,8 +2059,10 @@ class ResponsesLLM(
         arguments: dict[str, Any],
         timeout_seconds: float | None = None,
     ):
+        from fast_agent.llm.provider.openai.llm_openai import _openai_streaming_timeout
+
         async with enter_stream_with_timeout(
-            client.responses.stream(**arguments),
+            client.responses.stream(**arguments, timeout=_openai_streaming_timeout()),
             timeout_seconds=timeout_seconds,
             timeout_message=f"Responses stream did not start within {timeout_seconds} seconds.",
         ) as stream:
@@ -1500,8 +2091,12 @@ class ResponsesLLM(
         await self._prepare_responses_client(model_name, "websocket")
         async with self._responses_client() as client:
             phase_started_at = time.perf_counter()
-            normalized_input = await self._normalize_request_files(
-                client, input_items, display_model=f"{model_name} [ws]"
+            normalized_input, image_report = await self._normalize_request_files(
+                client,
+                input_items,
+                display_model=f"{model_name} [ws]",
+                request_params=request_params,
+                tools=tools,
             )
             self._record_ws_phase(phase_timings, "normalize_input", phase_started_at)
 
@@ -1535,6 +2130,9 @@ class ResponsesLLM(
             timeout=request_params.streaming_timeout,
             started_at=started_at,
             phase_timings=phase_timings,
+            image_report=align_responses_fit(image_report, normalized_input, arguments["input"])
+            if image_report is not None
+            else responses_image_rewrites(input_items, arguments["input"]),
         )
 
     async def _acquire_responses_ws_attempt(
@@ -1582,7 +2180,9 @@ class ResponsesLLM(
             data={"model": context.model_name, "url": context.ws_url},
         )
         phase_started_at = time.perf_counter()
-        planned_request = attempt_state.planner.plan(context.arguments)
+        planned_request = attempt_state.planner.plan(
+            context.arguments, warmup=self._keep_warm_request
+        )
         self._record_ws_phase(context.phase_timings, "plan_request", phase_started_at)
         self._last_ws_request_type = planned_request.event_type
         self._report_ws_request_plan(
@@ -1594,14 +2194,56 @@ class ResponsesLLM(
         )
 
         phase_started_at = time.perf_counter()
+        usage = self.usage_accumulator.current_request()
+        if trace.enabled() and (
+            context.image_report is not None or (usage and usage.converter_image_losses)
+        ):
+            wire_input = planned_request.arguments.get("input")
+            full_input = context.arguments.get("input")
+            wire_items = wire_input if isinstance(wire_input, list) else []
+            # The stateful planner only removes a leading prefix, including replayed
+            # assistant items. Use its item offset, not a digest match or image count.
+            skipped_items = len(full_input) - len(wire_items) if isinstance(full_input, list) else 0
+            self._record_image_fit(
+                context.image_report,
+                wire_format="responses",
+                trigger="reconnect"
+                if reconnected
+                else (
+                    "budget"
+                    if context.image_report is not None
+                    and context.image_report.over_budget is not None
+                    else "provider"
+                ),
+                transmitted=image_slots(wire_items, "responses"),
+                skipped_items=skipped_items,
+            )
+        planned_request = replace(
+            planned_request, arguments=guarded_arguments(planned_request.arguments, usage)
+        )
         await send_response_request(attempt_state.connection.websocket, planned_request)
         self._record_ws_phase(context.phase_timings, "send_request", phase_started_at)
-        attempt_state.stream = WebSocketResponsesStream(attempt_state.connection.websocket)
+        attempt_state.stream = WebSocketResponsesStream(
+            attempt_state.connection.websocket,
+            on_failure_event=partial(
+                self._observe_responses_stream_event_usage, model=context.model_name
+            ),
+        )
         response, streamed_summary = await self._process_responses_ws_stream(
             context, attempt_state.stream
         )
-        attempt_state.planner.commit(context.arguments, planned_request, response)
-        attempt_state.keep_connection = True
+        # A temporary note must never become a server-side continuation prefix.
+        # Retire incomplete turns before deciding whether to replay the original.
+        if not (
+            usage
+            and usage.guard
+            and (
+                usage.guard.hint
+                or self._map_response_stop_reason(response) == LlmStopReason.MAX_TOKENS
+            )
+        ):
+            attempt_state.planner.commit(context.arguments, planned_request, response)
+            attempt_state.keep_connection = True
         self._record_responses_ws_success(attempt_state, reconnected, context)
         return _ResponsesCompletionResult(
             response=response,
@@ -1619,25 +2261,12 @@ class ResponsesLLM(
             stream,
             idle_timeout_seconds=context.timeout,
         )
-        try:
-            response, streamed_summary = await self._process_stream(
-                timed_stream, context.model_name, context.capture_filename
-            )
-        except Exception as error:
-            self._record_stream_outcome(
-                timed_stream.timing,
-                error=error,
-                model=context.model_name,
-                timeout_seconds=context.timeout,
-                transport=RESPONSES_TRANSPORT_WEBSOCKET,
-            )
-            raise
-        self._record_stream_outcome(
-            timed_stream.timing,
-            error=None,
-            model=context.model_name,
-            timeout_seconds=context.timeout,
-            transport=RESPONSES_TRANSPORT_WEBSOCKET,
+        response, streamed_summary = await self._read_responses_attempt(
+            timed_stream,
+            context.model_name,
+            context.capture_filename,
+            context.timeout,
+            RESPONSES_TRANSPORT_WEBSOCKET,
         )
         self._record_ws_phase(context.phase_timings, "stream_total", stream_started_at)
         if stream.first_event_monotonic is not None:
@@ -1674,6 +2303,8 @@ class ResponsesLLM(
         attempt_state.retry_after_release = (
             attempt_state.attempt == 0
             and not error.stream_started
+            and not error.response_failed
+            and not provider_policy_code(error)
             and (
                 attempt_state.reused_existing_connection
                 or error.error_code
@@ -1726,6 +2357,12 @@ class ResponsesLLM(
             reusable=attempt_state.is_reusable,
             keep=attempt_state.keep_connection,
         )
+        if attempt_state.connection.close_failed:
+            usage = self.usage_accumulator.current_request()
+            if usage and usage.guard:
+                usage.guard.unsafe_replay = True
+                if isinstance(usage.failure, RepetitionDetected):
+                    raise RepetitionError("repetition_unsafe_replay", "WebSocket cleanup failed")
 
     def _log_responses_ws_retry(
         self,
@@ -1783,6 +2420,7 @@ class ResponsesLLM(
             call=call,
             attempt=provider_attempt,
             max_attempts=max_attempts,
+            **_close_snapshot_fields(ws_error, stream),
         )
         # Match the shared stream-failure path's severity: info retry notices are
         # filtered out by error-level telemetry configurations.
@@ -1802,6 +2440,12 @@ class ResponsesLLM(
             tools=tools,
             model_name=model_name,
         )
+        response, summary = await self._guarded_responses(
+            partial(self._send_responses_ws, context), request_params, model_name
+        )
+        return response, summary, context.normalized_input
+
+    async def _send_responses_ws(self, context: _ResponsesWsContext) -> tuple[Any, list[str]]:
         last_error: ResponsesWebSocketError | None = None
         reconnected = False
         for attempt in range(2):
@@ -1819,7 +2463,11 @@ class ResponsesLLM(
                     attempt_state=attempt_state,
                     reconnected=reconnected,
                 )
-                return result.response, result.streamed_summary, result.input_items
+                return result.response, result.streamed_summary
+            except (RepetitionDetected, RepetitionError):
+                # A policy decision is not a dropped connection. The finally block
+                # retires the socket and its planner before recovery can dispatch.
+                raise
             except ResponsesWebSocketError as error:
                 failure = error
                 last_error = self._handle_responses_ws_error(
@@ -1846,9 +2494,14 @@ class ResponsesLLM(
                     self._record_responses_ws_failure(
                         failure, attempt=attempt, attempt_state=attempt_state
                     )
+                    self._close_failed_attempt(failure)
                 await self._release_responses_ws_attempt(attempt_state)
 
             if attempt_state.retry_after_release:
+                if self._responses_replacement_pending():
+                    assert last_error is not None
+                    raise last_error
+                self._record_provider_retry(failure)
                 reconnected = True
                 self._log_responses_ws_retry(
                     context=context,
@@ -1866,8 +2519,8 @@ class ResponsesLLM(
         )
 
     def _handle_retry_failure(self, error: Exception) -> PromptMessageExtended | None:
-        """Return the legacy error-channel response when retries are exhausted."""
-        if isinstance(error, APIError):
+        """Persist exhausted provider failures, without hiding programming/config errors."""
+        if isinstance(error, (APIError, ResponsesWebSocketError, TimeoutError, ProviderTLSError)):
             model_name = self.default_request_params.model or DEFAULT_RESPONSES_MODEL
             return build_stream_failure_response(self.provider, error, model_name)
         return None
@@ -1879,6 +2532,7 @@ class ResponsesLLM(
 
     def clear(self, *, clear_prompts: bool = False) -> None:
         super().clear(clear_prompts=clear_prompts)
+        self._image_fitter.reset_watermark()
         self._responses_prompt_cache_key = uuid4().hex
         self._tool_call_id_map.clear()
         self._tool_kind_map.clear()

@@ -51,9 +51,11 @@ def _make_llm(model: str):
 @pytest.mark.parametrize(
     ("model", "expected"),
     [
-        ("codexplan?reasoning=high", "gpt-6-astra"),
-        ("sonnet", "claude-sonnet-5-5"),
-        ("glm", "GLM-5.2"),
+        ("codexplan?reasoning=high", "gpt-6.3-astra"),
+        ("sonnet", "claude-sonnet-5-6"),
+        ("glm", "GLM-5.4"),
+        ("glm53", "GLM-5.3"),
+        ("glm53flash", "GLM-5.3-Flash"),
         ("hf.moonshotai/Kimi-K2-Instruct-0905:groq", "Kimi-K2-Instruct-0905"),
     ],
 )
@@ -75,6 +77,14 @@ def test_resolve_model_display_name_formats_raw_model_strings() -> None:
         resolve_model_display_name("anthropic-vertex.claude-sonnet-4-6")
         == "claude-sonnet-4-6 · Vertex"
     )
+
+
+def test_google_vertex_display_is_distinguished_from_google() -> None:
+    spec = "google-vertex.gemini-helium"
+    llm = _StubLLM(ModelFactory.resolve_model_spec(spec))
+    assert llm.resolved_model.display_name == "gemini-helium · Vertex"
+    assert resolve_model_display_name("google-vertex/gemini-helium") == "gemini-helium · Vertex"
+    assert resolve_model_display_name("google.gemini-helium") == "gemini-helium"
 
 
 def test_resolve_model_display_name_strips_raw_model_strings() -> None:

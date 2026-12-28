@@ -66,6 +66,15 @@ def test_format_marketplace_display_url_preserves_distinct_github_registry_paths
     assert format_marketplace_display_url(nested) == nested
 
 
+def test_format_marketplace_display_url_redacts_credentials_query_and_fragment() -> None:
+    rendered = format_marketplace_display_url(
+        "https://token:secret@registry.example.com:8443/packs/marketplace.json?sig=abc#top"
+    )
+    assert "registry.example.com:8443/packs/marketplace.json" in rendered
+    for secret in ("token", "secret", "abc", "top"):
+        assert secret not in rendered
+
+
 def test_resolve_registry_urls_dedupes_only_equivalent_sources() -> None:
     resolved = resolve_registry_urls(
         [

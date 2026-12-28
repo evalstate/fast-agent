@@ -103,6 +103,7 @@ class AgentConfig:
     resources: dict[str, list[str]] = field(default_factory=dict)  # MCP resource filters by server
     prompts: dict[str, list[str]] = field(default_factory=dict)  # MCP prompt filters by server
     skills: SkillConfig = SKILLS_DEFAULT
+    mcp_skills: bool = True
     skill_manifests: list[SkillManifest] = field(default_factory=list, repr=False)
     skills_resolved_for_run: bool = field(default=False, repr=False)
     model: str | None = None
@@ -115,6 +116,7 @@ class AgentConfig:
     tool_only: bool = False
     subagents: bool | None = None
     subagent_model: str | None = None
+    image_gen: bool | str | None = None
     harness_tools: bool = False
     subagent_activation_source: SubagentActivationSource | None = field(
         default=None,
@@ -133,6 +135,7 @@ class AgentConfig:
     mcp_connect: list[MCPConnectTarget] = field(default_factory=list)
     mcp_connect_source_form: MCPConnectSourceForm = field(default="list", repr=False)
     source_path: Path | None = field(default=None, repr=False)
+    herdr: bool | None = None
 
     def __post_init__(self):
         """Ensure default_request_params exists with proper history setting"""

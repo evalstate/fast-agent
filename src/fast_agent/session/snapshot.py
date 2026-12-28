@@ -1,27 +1,43 @@
-"""Typed persisted session snapshot models and compatibility helpers."""
+"""Typed persisted session snapshot models and capture helpers."""
 
 from __future__ import annotations
 
 import json
+import os
 import warnings
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
-from urllib.parse import parse_qsl, urlencode
+from pathlib import Path, PureWindowsPath
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol, runtime_checkable
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
+from fast_agent.interfaces import AgentBackedToolProvider
+from fast_agent.llm.pricing import aggregate_priced_attempts
 from fast_agent.llm.usage_tracking import UsageAccumulator
+from fast_agent.ptc.catalog import PtcBindings  # noqa: TC001 - Pydantic validates the snapshot field
 
 if TYPE_CHECKING:
+    from fast_agent.config import CompactionSettings
     from fast_agent.interfaces import AgentProtocol, FastAgentLLMProtocol
     from fast_agent.llm.request_params import RequestParams
+    from fast_agent.llm.usage_tracking import TurnUsage
+    from fast_agent.ptc.store import SandboxStore
     from fast_agent.session.identity import SessionSaveIdentity
-    from fast_agent.session.session_manager import Session, SessionInfo
 
-SESSION_SNAPSHOT_SCHEMA_VERSION = 5
+SESSION_SNAPSHOT_SCHEMA_VERSION = 8
+
+
+def normalize_utc_datetime(value: datetime) -> datetime:
+    """Normalize a naive (local-time) or aware datetime to timezone-aware UTC."""
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.astimezone(timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+UtcDatetime = Annotated[datetime, AfterValidator(normalize_utc_datetime)]
 
 type JsonScalar = None | bool | int | float | str
 type JsonValue = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
@@ -80,12 +96,12 @@ class SessionLineageSnapshot(BaseModel):
 class SessionGitSnapshot(BaseModel):
     """Git repository provenance captured for a session cwd."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     cwd: str
     repository_root: str
     commit: str
-    captured_at: datetime
+    captured_at: UtcDatetime
     remote_url: str | None = None
     github_repository: str | None = None
     branch: str | None = None
@@ -119,7 +135,9 @@ class SessionRequestSettingsSnapshot(BaseModel):
     max_iterations: int | None = None
     tool_result_mode: Literal["postprocess", "passthrough", "selectable"] | None = None
     streaming_timeout: float | None = None
-    service_tier: Literal["fast", "flex"] | None = None
+    streaming_timeout_configured: bool | None = None
+    """False keeps reasoning-dependent defaults; None preserves legacy snapshot values."""
+    service_tier: Literal["fast", "flex", "ultrafast"] | None = None
 
 
 class SessionCardProvenanceRef(BaseModel):
@@ -144,6 +162,67 @@ class SessionModelOverlayRef(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     ref: str
+    endpoint_url: str | None = None
+    requires_auth: bool = False
+
+    @property
+    def ephemeral_source(self) -> str | None:
+        # Older snapshots store the pseudo-path relative to the original cwd.
+        marker = PureWindowsPath(self.ref).name
+        return marker if marker in {"<local>", "<model-url>"} else None
+
+
+class SessionHttpMcpServerSnapshot(BaseModel):
+    """Credential-free connection metadata for a persisted HTTP/SSE MCP server."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    url: str
+    transport: Literal["http", "sse"] = "http"
+    protocol_mode: Literal["auto", "legacy", "modern"] = "auto"
+
+
+class SessionEventSubscriptionSnapshot(BaseModel):
+    """Persisted state for an active MCP event subscription."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    server: str
+    name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    wake: bool = False
+    once: bool = False
+    min_poll_ms: int | None = None
+    origin: Literal["user", "declared", "model"] = "user"
+    cursor: str | None = None
+    delivery: Literal["poll", "push"] | None = None
+
+
+class SessionMcpTaskSnapshot(BaseModel):
+    """Persisted state for an in-flight or unconsumed SEP-2663 MCP task."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    handle: str
+    remote_task_id: str
+    server: str
+    server_identity: str | None = None
+    tool_name: str
+    status: Literal["working", "input_required", "completed", "failed", "cancelled"] = "working"
+    status_message: str | None = None
+    created_at: str
+    last_updated_at: str
+    ttl_ms: int | None = None
+    poll_interval_ms: int | None = None
+    wake: bool = True
+    answered_input_keys: list[str] = Field(default_factory=list)
+    expired: bool = False
+    terminal_detail: str | None = None
+    terminal_is_error: bool = False
+    terminal_result: dict[str, Any] | None = None
+    terminal_error: dict[str, Any] | None = None
+    pending_wake: bool = False
 
 
 class SessionAgentSnapshot(BaseModel):
@@ -153,6 +232,13 @@ class SessionAgentSnapshot(BaseModel):
 
     shell_enabled: bool | None = None
     history_file: str | None = None
+    # Values programmatic tool calling code kept with store(), written beside the history.
+    ptc_store_file: str | None = None
+    ptc_bindings: PtcBindings | None = None
+    # Whether the session used programmatic tool calling; resumed sessions keep it.
+    ptc_enabled: bool | None = None
+    # Image generation chosen at runtime (/image-gen): a model spec or "off"; None if never changed.
+    image_gen: str | None = None
     resolved_prompt: str | None = None
     model: str | None = None
     model_spec: str | None = None
@@ -161,6 +247,10 @@ class SessionAgentSnapshot(BaseModel):
     request_settings: SessionRequestSettingsSnapshot | None = None
     card_provenance: list[SessionCardProvenanceRef] = Field(default_factory=list)
     attachment_refs: list[SessionAttachmentRef] = Field(default_factory=list)
+    http_mcp_servers: list[SessionHttpMcpServerSnapshot] = Field(default_factory=list)
+    event_subscriptions: list[SessionEventSubscriptionSnapshot] = Field(default_factory=list)
+    mcp_tasks: list[SessionMcpTaskSnapshot] = Field(default_factory=list)
+    mcp_task_next_handle: int = 1
     model_overlay_refs: list[SessionModelOverlayRef] = Field(default_factory=list)
 
 
@@ -177,13 +267,18 @@ class SessionContinuationSnapshot(BaseModel):
 
 
 class SessionUsageSummarySnapshot(BaseModel):
-    """Small persisted usage summary for inspection."""
+    """Small persisted usage summary for inspection and child rollup."""
 
     model_config = ConfigDict(extra="forbid")
 
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     total_tokens: int | None = None
+    cache_read_tokens: int | None = None
+    provider_attempts: int | None = None
+    tool_calls: int | None = None
+    model: str | None = None
+    cost_usd: float | None = None
 
 
 class SessionTimingSummarySnapshot(BaseModel):
@@ -203,12 +298,27 @@ class SessionDiagnosticSnapshot(BaseModel):
     details: dict[str, JsonValue] = Field(default_factory=dict)
 
 
+class SessionAgentContextSnapshot(BaseModel):
+    """One agent's context-window occupancy when the snapshot was captured."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    context_tokens: int | None = None
+    context_window: int | None = None
+    compaction_trigger_tokens: int | None = None
+    compaction_auto: bool = True
+
+
 class SessionAnalysisSnapshot(BaseModel):
     """Persisted analysis and diagnostics that are not live runtime truth."""
 
     model_config = ConfigDict(extra="forbid")
 
     usage_summary: SessionUsageSummarySnapshot | None = None
+    context_state: dict[str, SessionAgentContextSnapshot] = Field(default_factory=dict)
+    receipt_watermark: dict[str, int] = Field(default_factory=dict)
+    """``hc`` child session ID -> provider attempts already attributed to a sealed
+    turn receipt, so resumed sessions do not bill a child's usage twice."""
     timing_summary: SessionTimingSummarySnapshot | None = None
     provider_diagnostics: list[SessionDiagnosticSnapshot] = Field(default_factory=list)
     transport_diagnostics: list[SessionDiagnosticSnapshot] = Field(default_factory=list)
@@ -222,70 +332,161 @@ class SessionChildLinkSnapshot(BaseModel):
     parent_session_id: str
     parent_agent_name: str
     parent_tool_call_id: str | None = None
-    tool_name: Literal["subagent"] = "subagent"
+    tool_name: Literal["subagent", "hc"] = "subagent"
+    hc_terminal_id: str | None = None
+    hc_name: str | None = None
 
 
 type SessionExecutionStatus = Literal["running", "completed", "failed", "cancelled"]
 
 
+class SessionTerminalAttachmentSnapshot(BaseModel):
+    """Interactive terminal binding (e.g. herdr-core) for crash/reboot recovery."""
+
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
+
+    core_id: str | None = None
+    terminal_id: str
+    active: bool = True
+    updated_at: UtcDatetime | None = None
+
+
 class SessionExecutionSnapshot(BaseModel):
     """Execution lifecycle metadata for a persisted session."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     resumable: bool = True
     child_link: SessionChildLinkSnapshot | None = None
     status: SessionExecutionStatus = "completed"
-    started_at: datetime | None = None
-    completed_at: datetime | None = None
+    started_at: UtcDatetime | None = None
+    completed_at: UtcDatetime | None = None
+    terminal_attachment: SessionTerminalAttachmentSnapshot | None = None
 
 
 class SessionSnapshot(BaseModel):
-    """Versioned persisted session snapshot.
+    """Versioned persisted session snapshot owning ``session.json`` serialization."""
 
-    Phase 1 keeps SessionInfo as the public compatibility view while this model
-    becomes the typed owner of ``session.json`` parsing and serialization.
-    """
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
-    model_config = ConfigDict(extra="forbid")
-
-    schema_version: Literal[5] = SESSION_SNAPSHOT_SCHEMA_VERSION
+    schema_version: Literal[8] = SESSION_SNAPSHOT_SCHEMA_VERSION
     session_id: str
-    created_at: datetime
-    last_activity: datetime
+    created_at: UtcDatetime
+    last_activity: UtcDatetime
     metadata: SessionMetadataSnapshot = Field(default_factory=SessionMetadataSnapshot)
     continuation: SessionContinuationSnapshot = Field(default_factory=SessionContinuationSnapshot)
     analysis: SessionAnalysisSnapshot = Field(default_factory=SessionAnalysisSnapshot)
     execution: SessionExecutionSnapshot = Field(default_factory=SessionExecutionSnapshot)
 
-
-@runtime_checkable
-class _ShellStateProvider(Protocol):
     @property
-    def shell_runtime_enabled(self) -> bool: ...
+    def display_title(self) -> str | None:
+        """Return the first non-empty whitespace-normalized title/label/preview."""
+        candidates: tuple[object, ...] = (
+            self.metadata.title,
+            self.metadata.label,
+            self.metadata.extras.get("label"),
+            self.metadata.first_user_preview,
+        )
+        for value in candidates:
+            if isinstance(value, str):
+                normalized = " ".join(value.split())
+                if normalized:
+                    return normalized
+        return None
 
-
-@runtime_checkable
-class _AttachedMcpServerProvider(Protocol):
-    def list_attached_mcp_servers(self) -> list[str]: ...
-
-
-@runtime_checkable
-class _AgentBackedToolRefProvider(Protocol):
     @property
-    def agent_backed_tools(self) -> Mapping[str, object]: ...
+    def is_pinned(self) -> bool:
+        """Return True when the session is pinned."""
+        return bool(self.metadata.pinned)
+
+    @property
+    def requires_endpoint_options(self) -> bool:
+        """Whether reconnecting requires an explicit URL or credentials."""
+        return any(
+            ref.requires_auth or (ref.ephemeral_source == "<model-url>" and not ref.endpoint_url)
+            for agent in self.continuation.agents.values()
+            for ref in agent.model_overlay_refs
+        )
+
+    @property
+    def history_files(self) -> list[str]:
+        """Return deduplicated non-empty history filenames across agents in order."""
+        files: list[str] = []
+        seen: set[str] = set()
+        for agent_snapshot in self.continuation.agents.values():
+            history_file = agent_snapshot.history_file
+            if isinstance(history_file, str) and history_file and history_file not in seen:
+                seen.add(history_file)
+                files.append(history_file)
+        return files
+
+    @property
+    def is_empty(self) -> bool:
+        """Return True when the session has no pin, title/preview, or history files."""
+        return not self.is_pinned and self.display_title is None and not self.history_files
+
+
+@dataclass(frozen=True, slots=True)
+class StoredSession:
+    """Immutable read-only view of a persisted session on disk."""
+
+    directory: Path
+    snapshot: SessionSnapshot
+
+    @property
+    def session_id(self) -> str:
+        return self.snapshot.session_id
 
 
 @runtime_checkable
-class _NamedAgentProvider(Protocol):
+class PtcSettingProvider(Protocol):
+    """An agent whose programmatic tool calling setting is saved with its session."""
+
     @property
-    def name(self) -> str: ...
+    def ptc_enabled(self) -> bool | None: ...
 
 
 @runtime_checkable
-class _SelectedModelNameProvider(Protocol):
+class ImageGenSettingProvider(Protocol):
+    """An agent whose runtime image generation choice is saved with its session."""
+
     @property
-    def selected_model_name(self) -> str: ...
+    def image_gen_override(self) -> str | None: ...
+
+
+@runtime_checkable
+class ImageGenSessionAgent(ImageGenSettingProvider, Protocol):
+    """An agent that resumes a session's runtime image generation choice."""
+
+    def set_image_gen(self, spec: str | None) -> object: ...
+
+
+@runtime_checkable
+class PtcSessionAgent(PtcSettingProvider, Protocol):
+    """An agent that resumes a session's programmatic tool calling setting."""
+
+    def restore_ptc(self, enabled: bool) -> None: ...
+
+    async def clear_session_ptc(self, *, refresh_instruction: bool) -> None: ...
+
+
+@runtime_checkable
+class PtcBindingsProvider(Protocol):
+    @property
+    def ptc_bindings(self) -> PtcBindings | None: ...
+
+
+@runtime_checkable
+class PtcBindingsRestorer(Protocol):
+    async def restore_ptc_bindings(self, bindings: PtcBindings) -> frozenset[str]: ...
+
+
+@runtime_checkable
+class PtcStoreProvider(Protocol):
+    """An agent whose programmatic tool calling store is saved and restored with its session."""
+
+    @property
+    def ptc_store(self) -> SandboxStore | None: ...
 
 
 def load_session_snapshot(payload: object) -> SessionSnapshot:
@@ -295,255 +496,472 @@ def load_session_snapshot(payload: object) -> SessionSnapshot:
         raise ValueError("Session snapshot payload must be a JSON object")
 
     raw_schema_version = payload_mapping.get("schema_version")
-    if raw_schema_version is None:
-        return synthesize_legacy_session_snapshot(payload_mapping)
-    if raw_schema_version == 2:
-        payload_mapping = _migrate_v2_session_snapshot(payload_mapping)
-        raw_schema_version = 3
-    if raw_schema_version == 3:
-        payload_mapping = _migrate_v3_session_snapshot(payload_mapping)
-        raw_schema_version = 4
-    if raw_schema_version == 4:
-        payload_mapping = _migrate_v4_session_snapshot(payload_mapping)
+    if (
+        isinstance(raw_schema_version, int)
+        and not isinstance(raw_schema_version, bool)
+        and 4 <= raw_schema_version < SESSION_SNAPSHOT_SCHEMA_VERSION
+    ):
+        payload_mapping = {**payload_mapping, "schema_version": SESSION_SNAPSHOT_SCHEMA_VERSION}
         raw_schema_version = SESSION_SNAPSHOT_SCHEMA_VERSION
     if raw_schema_version != SESSION_SNAPSHOT_SCHEMA_VERSION:
         raise ValueError(f"Unsupported session snapshot schema version: {raw_schema_version!r}")
-    snapshot = SessionSnapshot.model_validate(payload_mapping)
-    snapshot.created_at = _normalize_session_timestamp(snapshot.created_at)
-    snapshot.last_activity = _normalize_session_timestamp(snapshot.last_activity)
-    return snapshot
+    return SessionSnapshot.model_validate(payload_mapping)
 
 
-def _migrate_v2_session_snapshot(payload: Mapping[str, object]) -> dict[str, object]:
-    """Import the v2 usage-summary names into the current snapshot shape."""
-
-    migrated = dict(payload)
-    analysis = _as_object_mapping(migrated.get("analysis"))
-    if analysis is not None:
-        migrated_analysis = dict(analysis)
-        usage_summary = _as_object_mapping(migrated_analysis.get("usage_summary"))
-        if usage_summary is not None:
-            migrated_summary = dict(usage_summary)
-            if "input_tokens" in migrated_summary:
-                migrated_summary["prompt_tokens"] = migrated_summary.pop("input_tokens")
-            if "output_tokens" in migrated_summary:
-                migrated_summary["completion_tokens"] = migrated_summary.pop("output_tokens")
-            migrated_analysis["usage_summary"] = migrated_summary
-        migrated["analysis"] = migrated_analysis
-    migrated["schema_version"] = 3
-    return migrated
-
-
-def _migrate_v3_session_snapshot(payload: Mapping[str, object]) -> dict[str, object]:
-    """Add execution metadata introduced with the v4 session snapshot."""
-
-    migrated = dict(payload)
-    migrated["execution"] = {
-        "resumable": True,
-        "child_link": None,
-        "status": "completed",
-        "started_at": None,
-        "completed_at": None,
-    }
-    migrated["schema_version"] = 4
-    return migrated
-
-
-def _migrate_v4_session_snapshot(payload: Mapping[str, object]) -> dict[str, object]:
-    """Add per-agent capability mode introduced with the v5 snapshot."""
-
-    migrated = dict(payload)
-    migrated["schema_version"] = SESSION_SNAPSHOT_SCHEMA_VERSION
-    return migrated
-
-
-def synthesize_legacy_session_snapshot(payload: Mapping[str, object]) -> SessionSnapshot:
-    """Synthesize a current snapshot from a legacy unversioned v1 payload."""
-    session_id = _legacy_session_id(payload)
-    now = datetime.now()
-
-    raw_metadata = payload.get("metadata")
-    metadata_mapping = _as_object_mapping(raw_metadata)
-    if raw_metadata is not None and metadata_mapping is None:
-        _warn_legacy_issue(
-            session_id,
-            "legacy session metadata must be an object; ignoring malformed metadata",
-        )
-
-    metadata = SessionMetadataSnapshot(
-        title=_optional_str(metadata_mapping, "title", session_id),
-        label=_optional_str(metadata_mapping, "label", session_id),
-        first_user_preview=_optional_str(metadata_mapping, "first_user_preview", session_id),
-        last_user_prompt=_optional_str(metadata_mapping, "last_user_prompt", session_id),
-        pinned=_optional_bool(metadata_mapping, "pinned", session_id, default=False),
-        extras=_legacy_metadata_extras(metadata_mapping, session_id),
+def seed_session_snapshot(
+    *,
+    session_id: str,
+    created_at: datetime | None = None,
+    metadata: Mapping[str, object] | None = None,
+    execution: SessionExecutionSnapshot | None = None,
+) -> SessionSnapshot:
+    """Initialize a new ``SessionSnapshot`` from optional seed metadata."""
+    timestamp = (
+        normalize_utc_datetime(created_at) if created_at is not None else datetime.now(timezone.utc)
     )
-
+    meta = dict(metadata) if metadata is not None else {}
+    snapshot_metadata = SessionMetadataSnapshot(
+        title=_typed_str(meta.get("title")),
+        label=_typed_str(meta.get("label")),
+        first_user_preview=_typed_str(meta.get("first_user_preview")),
+        last_user_prompt=_typed_str(meta.get("last_user_prompt")),
+        pinned=meta.get("pinned") is True,
+        extras=_seed_metadata_extras(meta, session_id),
+    )
     continuation = SessionContinuationSnapshot(
-        active_agent=_optional_str(metadata_mapping, "agent_name", session_id),
-        cwd=_optional_str(metadata_mapping, "cwd", session_id),
-        git=_optional_git_state(metadata_mapping, session_id),
+        active_agent=_typed_str(meta.get("agent_name")),
+        cwd=_typed_str(meta.get("cwd")),
+        git=_metadata_git_state(meta),
         lineage=SessionLineageSnapshot(
-            forked_from=_optional_str(metadata_mapping, "forked_from", session_id),
-            acp_session_id=_optional_str(metadata_mapping, "acp_session_id", session_id),
+            forked_from=_typed_str(meta.get("forked_from")),
+            acp_session_id=_typed_str(meta.get("acp_session_id")),
         ),
-        agents=_legacy_agents(payload, metadata_mapping, session_id),
     )
-
     return SessionSnapshot(
         session_id=session_id,
-        created_at=_legacy_timestamp(payload.get("created_at"), "created_at", session_id, now),
-        last_activity=_legacy_timestamp(
-            payload.get("last_activity"), "last_activity", session_id, now
-        ),
-        metadata=metadata,
-        continuation=continuation,
-    )
-
-
-def snapshot_from_session_info(info: "SessionInfo") -> SessionSnapshot:
-    """Build a typed snapshot from the compatibility-facing SessionInfo view."""
-    metadata_dict = info.metadata if isinstance(info.metadata, dict) else {}
-    metadata = SessionMetadataSnapshot(
-        title=_typed_str(metadata_dict.get("title")),
-        label=_typed_str(metadata_dict.get("label")),
-        first_user_preview=_typed_str(metadata_dict.get("first_user_preview")),
-        last_user_prompt=_typed_str(metadata_dict.get("last_user_prompt")),
-        pinned=metadata_dict.get("pinned") is True,
-        extras=_session_info_metadata_extras(metadata_dict, info.name),
-    )
-
-    agents = _agents_from_session_info(info)
-    continuation = SessionContinuationSnapshot(
-        active_agent=_typed_str(metadata_dict.get("agent_name")),
-        cwd=_typed_str(metadata_dict.get("cwd")),
-        git=_metadata_git_state(metadata_dict),
-        lineage=SessionLineageSnapshot(
-            forked_from=_typed_str(metadata_dict.get("forked_from")),
-            acp_session_id=_typed_str(metadata_dict.get("acp_session_id")),
-        ),
-        agents=agents,
-    )
-
-    return SessionSnapshot(
-        session_id=info.name,
-        created_at=info.created_at,
-        last_activity=info.last_activity,
-        metadata=metadata,
+        created_at=timestamp,
+        last_activity=timestamp,
+        metadata=snapshot_metadata,
         continuation=continuation,
         analysis=SessionAnalysisSnapshot(),
+        execution=(
+            execution.model_copy(deep=True) if execution is not None else SessionExecutionSnapshot()
+        ),
     )
 
 
-def capture_session_snapshot(
+def _normalize_path_in_memory(path: Path | str) -> Path:
+    """Normalize a path using pure string/env math with zero filesystem syscalls (INV-4)."""
+    return Path(os.path.abspath(os.path.expanduser(str(path))))
+
+
+@dataclass(frozen=True, slots=True)
+class CapturedSaveStage1:
+    """Pure in-memory snapshot data captured synchronously in Stage 1."""
+
+    saved_agent_name: str
+    saved_agent_snapshot: SessionAgentSnapshot
+    sibling_agent_snapshots: dict[str, SessionAgentSnapshot]
+    explicit_resolved_prompts: dict[str, str]
+    analysis_usage_summary: SessionUsageSummarySnapshot | None
+    analysis_context_state: dict[str, SessionAgentContextSnapshot]
+    receipt_watermark: dict[str, int] | None
+    session_cwd: str | None
+    git_capture_cwd: Path | None
+    acp_session_id: str | None
+    refresh_git: bool
+    has_handle_baseline: bool = False
+    prev_handle_cwd: str | None = None
+    prev_handle_acp_session_id: str | None = None
+    prev_handle_receipt_watermark: dict[str, int] | None = None
+
+
+def capture_save_stage1(
     *,
-    session: "Session",
+    session: Any,
     active_agent: "AgentProtocol",
     agent_registry: Mapping[str, "AgentProtocol"] | None,
     identity: "SessionSaveIdentity",
     resolved_prompts: Mapping[str, str] | None = None,
     refresh_git: bool = True,
+) -> CapturedSaveStage1:
+    """Capture pure in-memory agent and session state for Stage 1 (zero disk I/O, zero git)."""
+    explicit_prompts = (
+        {str(agent_name): prompt for agent_name, prompt in resolved_prompts.items()}
+        if resolved_prompts is not None
+        else {}
+    )
+    saved_agent_name = active_agent.name
+    saved_agent_snapshot = _capture_agent_snapshot_in_memory(
+        agent=active_agent,
+        resolved_prompt=explicit_prompts.get(saved_agent_name),
+    )
+
+    sibling_agent_snapshots: dict[str, SessionAgentSnapshot] = {}
+    if agent_registry:
+        for other_name, other_agent in agent_registry.items():
+            if other_name == saved_agent_name:
+                continue
+            sibling_agent_snapshots[other_name] = _capture_agent_snapshot_in_memory(
+                agent=other_agent,
+                resolved_prompt=explicit_prompts.get(other_name),
+            )
+
+    in_memory_snapshot = getattr(session, "snapshot", None)
+    has_baseline = isinstance(in_memory_snapshot, SessionSnapshot)
+    fallback_cwd = in_memory_snapshot.continuation.cwd if has_baseline else None
+    prev_handle_acp_session_id = (
+        in_memory_snapshot.continuation.lineage.acp_session_id if has_baseline else None
+    )
+    prev_handle_receipt_watermark = (
+        dict(in_memory_snapshot.analysis.receipt_watermark) if has_baseline else None
+    )
+    session_cwd = str(identity.session_cwd) if identity.session_cwd is not None else fallback_cwd
+
+    git_capture_cwd: Path | None
+    if session_cwd is not None:
+        git_capture_cwd = _normalize_path_in_memory(session_cwd)
+    elif identity.session_cwd is not None:
+        git_capture_cwd = _normalize_path_in_memory(identity.session_cwd)
+    else:
+        manager = getattr(identity, "manager", None)
+        workspace_dir = getattr(manager, "workspace_dir", None)
+        git_capture_cwd = workspace_dir if isinstance(workspace_dir, Path) else None
+
+    return CapturedSaveStage1(
+        saved_agent_name=saved_agent_name,
+        saved_agent_snapshot=saved_agent_snapshot,
+        sibling_agent_snapshots=sibling_agent_snapshots,
+        explicit_resolved_prompts=explicit_prompts,
+        analysis_usage_summary=_capture_usage_summary(active_agent, agent_registry=agent_registry),
+        analysis_context_state=_capture_context_state(active_agent, agent_registry=agent_registry),
+        receipt_watermark=session_receipt_watermark(session),
+        session_cwd=session_cwd,
+        git_capture_cwd=git_capture_cwd,
+        acp_session_id=identity.acp_session_id,
+        refresh_git=refresh_git,
+        has_handle_baseline=has_baseline,
+        prev_handle_cwd=fallback_cwd,
+        prev_handle_acp_session_id=prev_handle_acp_session_id,
+        prev_handle_receipt_watermark=prev_handle_receipt_watermark,
+    )
+
+
+def capture_git_snapshot_for_cwd(
+    cwd: Path | None,
+    *,
+    refresh: bool,
+) -> SessionGitSnapshot | None:
+    """Capture current git metadata for Stage 2; returns ``None`` when ``refresh`` is False."""
+    if not refresh or cwd is None or not _git_aware_enabled():
+        return None
+
+    import fast_agent.session.git_metadata as git_metadata_module
+
+    captured = git_metadata_module.capture_git_metadata(cwd.expanduser().resolve())
+    if captured is None:
+        return None
+    return SessionGitSnapshot(
+        cwd=captured.cwd,
+        repository_root=captured.repository_root,
+        commit=captured.commit,
+        captured_at=captured.captured_at,
+        remote_url=captured.remote_url,
+        github_repository=captured.github_repository,
+        branch=captured.branch,
+        dirty=captured.dirty,
+    )
+
+
+def merge_save_stage3_snapshot(
+    *,
+    existing_snapshot: SessionSnapshot,
+    stage1: CapturedSaveStage1,
+    staged_git: SessionGitSnapshot | None,
+    committed_at: datetime,
+    history_filename: str | None,
+    ptc_store_file: str | None,
+    first_user_preview: str | None,
+    last_user_prompt: str | None,
+    prev_handle_last_user_prompt: str | None,
+    checkpoint: bool,
+    live_receipt_watermark: Mapping[str, int] | None = None,
+) -> SessionSnapshot:
+    """Pure Stage-3 merge onto an authoritative ``existing_snapshot``."""
+    merged = existing_snapshot.model_copy(deep=True)
+    last_activity = normalize_utc_datetime(committed_at)
+    merged.created_at = existing_snapshot.created_at
+    merged.last_activity = last_activity
+
+    if merged.metadata.first_user_preview is None and first_user_preview:
+        merged.metadata.first_user_preview = first_user_preview
+
+    external_prompt_changed = (
+        existing_snapshot.metadata.last_user_prompt != prev_handle_last_user_prompt
+    )
+    if not external_prompt_changed and last_user_prompt is not None:
+        merged.metadata.last_user_prompt = last_user_prompt
+
+    saved_agent_name = stage1.saved_agent_name
+    merged.continuation.active_agent = saved_agent_name
+    external_cwd_changed = (
+        stage1.has_handle_baseline and existing_snapshot.continuation.cwd != stage1.prev_handle_cwd
+    )
+    merged.continuation.cwd = (
+        existing_snapshot.continuation.cwd
+        if external_cwd_changed
+        else (stage1.session_cwd or existing_snapshot.continuation.cwd)
+    )
+    external_acp_changed = (
+        stage1.has_handle_baseline
+        and existing_snapshot.continuation.lineage.acp_session_id
+        != stage1.prev_handle_acp_session_id
+    )
+    merged.continuation.lineage = SessionLineageSnapshot(
+        forked_from=existing_snapshot.continuation.lineage.forked_from,
+        acp_session_id=(
+            existing_snapshot.continuation.lineage.acp_session_id
+            if external_acp_changed
+            else (stage1.acp_session_id or existing_snapshot.continuation.lineage.acp_session_id)
+        ),
+    )
+
+    if staged_git is not None:
+        existing_git = existing_snapshot.continuation.git
+        merged.continuation.git = SessionGitStateSnapshot(
+            started=(
+                existing_git.started
+                if existing_git is not None and existing_git.started is not None
+                else staged_git
+            ),
+            current=staged_git,
+        )
+
+    merged_agents: dict[str, SessionAgentSnapshot] = {
+        name: agent_snap.model_copy(deep=True)
+        for name, agent_snap in existing_snapshot.continuation.agents.items()
+    }
+    existing_saved = existing_snapshot.continuation.agents.get(saved_agent_name)
+    saved_agent = stage1.saved_agent_snapshot.model_copy(deep=True)
+    saved_agent.history_file = (
+        history_filename
+        if history_filename is not None
+        else (existing_saved.history_file if existing_saved is not None else None)
+    )
+    saved_agent.ptc_store_file = ptc_store_file
+    if existing_saved is not None:
+        if saved_agent.resolved_prompt is None:
+            saved_agent.resolved_prompt = existing_saved.resolved_prompt
+        if saved_agent.shell_enabled is None:
+            saved_agent.shell_enabled = existing_saved.shell_enabled
+        if saved_agent.ptc_bindings is None:
+            saved_agent.ptc_bindings = existing_saved.ptc_bindings
+        if saved_agent.ptc_enabled is None:
+            saved_agent.ptc_enabled = existing_saved.ptc_enabled
+        if saved_agent.image_gen is None:
+            saved_agent.image_gen = existing_saved.image_gen
+        if saved_agent.model is None:
+            saved_agent.model = existing_saved.model
+        if saved_agent.model_spec is None:
+            saved_agent.model_spec = existing_saved.model_spec or existing_saved.model
+        if saved_agent.provider is None:
+            saved_agent.provider = existing_saved.provider
+        if saved_agent.request_settings is None:
+            saved_agent.request_settings = existing_saved.request_settings
+        saved_agent.mcp_task_next_handle = max(
+            saved_agent.mcp_task_next_handle,
+            existing_saved.mcp_task_next_handle,
+        )
+    merged_agents[saved_agent_name] = saved_agent
+
+    for other_name, other_snap in stage1.sibling_agent_snapshots.items():
+        if other_name == saved_agent_name:
+            continue
+        if other_name not in merged_agents:
+            sibling_copy = other_snap.model_copy(deep=True)
+            sibling_copy.history_file = None
+            sibling_copy.ptc_store_file = None
+            merged_agents[other_name] = sibling_copy
+
+    merged.continuation.agents = merged_agents
+
+    live_wm = dict(live_receipt_watermark) if live_receipt_watermark is not None else None
+    if live_wm is not None and live_wm != stage1.receipt_watermark:
+        watermark = live_wm
+    elif (
+        stage1.has_handle_baseline
+        and stage1.prev_handle_receipt_watermark is not None
+        and existing_snapshot.analysis.receipt_watermark != stage1.prev_handle_receipt_watermark
+    ):
+        watermark = dict(existing_snapshot.analysis.receipt_watermark)
+    elif live_wm is not None:
+        watermark = live_wm
+    elif stage1.receipt_watermark is not None:
+        watermark = dict(stage1.receipt_watermark)
+    else:
+        watermark = dict(existing_snapshot.analysis.receipt_watermark)
+    merged.analysis = SessionAnalysisSnapshot(
+        usage_summary=(
+            stage1.analysis_usage_summary.model_copy(deep=True)
+            if stage1.analysis_usage_summary is not None
+            else None
+        ),
+        context_state={
+            name: ctx.model_copy(deep=True) for name, ctx in stage1.analysis_context_state.items()
+        },
+        receipt_watermark=watermark,
+        timing_summary=(
+            existing_snapshot.analysis.timing_summary.model_copy(deep=True)
+            if existing_snapshot.analysis.timing_summary is not None
+            else None
+        ),
+        provider_diagnostics=[
+            diag.model_copy(deep=True) for diag in existing_snapshot.analysis.provider_diagnostics
+        ],
+        transport_diagnostics=[
+            diag.model_copy(deep=True) for diag in existing_snapshot.analysis.transport_diagnostics
+        ],
+    )
+
+    execution = existing_snapshot.execution.model_copy(deep=True)
+    if (
+        not checkpoint
+        and execution.child_link is not None
+        and execution.child_link.tool_name == "hc"
+        and execution.status == "running"
+    ):
+        execution.status = "completed"
+        execution.completed_at = last_activity
+    merged.execution = execution
+    return merged
+
+
+def capture_session_snapshot(
+    *,
+    session: Any,
+    active_agent: "AgentProtocol",
+    agent_registry: Mapping[str, "AgentProtocol"] | None,
+    identity: "SessionSaveIdentity",
+    resolved_prompts: Mapping[str, str] | None = None,
+    refresh_git: bool = True,
+    receipt_watermark: Mapping[str, int] | None = None,
 ) -> SessionSnapshot:
     """Capture the authoritative persisted snapshot for the current runtime state.
 
     Set ``refresh_git=False`` on frequent mid-turn checkpoints to reuse the
     previously captured git state instead of shelling out to git on every save;
     turn boundaries refresh it.
-    """
-    snapshot = snapshot_from_session_info(session.info)
-    existing_snapshot = _load_existing_session_snapshot(session)
-    if existing_snapshot is not None:
-        snapshot.execution = existing_snapshot.execution.model_copy(deep=True)
 
-    snapshot.continuation.active_agent = active_agent.name
-    snapshot.continuation.cwd = _capture_continuation_cwd(
-        compatibility_snapshot=snapshot,
-        existing_snapshot=existing_snapshot,
-        identity=identity,
-    )
-    snapshot.continuation.git = _capture_git_state_snapshot(
-        snapshot=snapshot,
-        existing_snapshot=existing_snapshot,
-        identity=identity,
-        refresh=refresh_git,
-    )
-    snapshot.continuation.lineage = _capture_lineage_snapshot(
-        compatibility_snapshot=snapshot,
-        existing_snapshot=existing_snapshot,
-        identity=identity,
-    )
-    snapshot.continuation.agents = _capture_agent_snapshots(
+    ``receipt_watermark`` defaults to the one attached to ``session`` (see
+    ``set_session_receipt_watermark``), else the previously persisted one.
+    """
+    stage1 = capture_save_stage1(
         session=session,
         active_agent=active_agent,
         agent_registry=agent_registry,
-        compatibility_snapshot=snapshot,
-        existing_snapshot=existing_snapshot,
+        identity=identity,
         resolved_prompts=resolved_prompts,
+        refresh_git=refresh_git,
     )
-    snapshot.analysis = SessionAnalysisSnapshot(
-        usage_summary=_capture_usage_summary(active_agent),
+    if receipt_watermark is not None:
+        stage1 = replace(stage1, receipt_watermark=dict(receipt_watermark))
+
+    existing_snapshot = _load_existing_session_snapshot(session)
+    if existing_snapshot is None:
+        in_memory_snapshot = getattr(session, "snapshot", None)
+        if isinstance(in_memory_snapshot, SessionSnapshot):
+            existing_snapshot = in_memory_snapshot
+        else:
+            existing_snapshot = seed_session_snapshot(
+                session_id=str(getattr(session, "session_id", "session")),
+            )
+
+    staged_git = capture_git_snapshot_for_cwd(stage1.git_capture_cwd, refresh=refresh_git)
+    session_dir = getattr(session, "directory", None)
+    ptc_store_file = _capture_ptc_store_file(
+        session_dir=session_dir if isinstance(session_dir, Path) else None,
+        agent_name=active_agent.name,
     )
-    return snapshot
-
-
-def session_info_from_snapshot(snapshot: SessionSnapshot) -> "SessionInfo":
-    """Project a typed snapshot into the existing SessionInfo compatibility view."""
-    from fast_agent.session.session_manager import SessionInfo
-
-    history_files, history_map = _history_files_from_snapshot(snapshot)
-    metadata = snapshot.metadata.extras.copy()
-    metadata.update(_metadata_fields_from_snapshot(snapshot))
-    if history_map:
-        metadata["last_history_by_agent"] = history_map
-
-    return SessionInfo(
-        name=snapshot.session_id,
-        created_at=snapshot.created_at,
-        last_activity=snapshot.last_activity,
-        history_files=history_files,
-        metadata=metadata,
+    return merge_save_stage3_snapshot(
+        existing_snapshot=existing_snapshot,
+        stage1=stage1,
+        staged_git=staged_git,
+        committed_at=existing_snapshot.last_activity,
+        history_filename=None,
+        ptc_store_file=ptc_store_file,
+        first_user_preview=None,
+        last_user_prompt=None,
+        prev_handle_last_user_prompt=existing_snapshot.metadata.last_user_prompt,
+        checkpoint=not refresh_git,
     )
 
 
-def _metadata_fields_from_snapshot(snapshot: SessionSnapshot) -> dict[str, JsonValue]:
-    metadata: dict[str, JsonValue] = {}
-    if snapshot.metadata.title is not None:
-        metadata["title"] = snapshot.metadata.title
-    if snapshot.metadata.label is not None:
-        metadata["label"] = snapshot.metadata.label
-    if snapshot.metadata.first_user_preview is not None:
-        metadata["first_user_preview"] = snapshot.metadata.first_user_preview
-    if snapshot.metadata.last_user_prompt is not None:
-        metadata["last_user_prompt"] = snapshot.metadata.last_user_prompt
-    if snapshot.metadata.pinned:
-        metadata["pinned"] = True
-    if snapshot.continuation.active_agent is not None:
-        metadata["agent_name"] = snapshot.continuation.active_agent
-    if snapshot.continuation.cwd is not None:
-        metadata["cwd"] = snapshot.continuation.cwd
-    if snapshot.continuation.git is not None:
-        metadata["git"] = snapshot.continuation.git.model_dump(mode="json", exclude_none=True)
-    if snapshot.continuation.lineage.forked_from is not None:
-        metadata["forked_from"] = snapshot.continuation.lineage.forked_from
-    if snapshot.continuation.lineage.acp_session_id is not None:
-        metadata["acp_session_id"] = snapshot.continuation.lineage.acp_session_id
-    return metadata
+_RECEIPT_WATERMARK_ATTR = "receipt_watermark"
 
 
-def _history_files_from_snapshot(
-    snapshot: SessionSnapshot,
-) -> tuple[list[str], dict[str, JsonValue]]:
-    history_files: list[str] = []
-    history_map: dict[str, JsonValue] = {}
-    for agent_name, agent_snapshot in snapshot.continuation.agents.items():
-        history_file = agent_snapshot.history_file
-        if history_file is None:
+def session_receipt_watermark(session: Any) -> dict[str, int] | None:
+    """The receipt watermark attached to a live session, or ``None`` if never set."""
+    value = getattr(session, _RECEIPT_WATERMARK_ATTR, None)
+    if not isinstance(value, Mapping):
+        return None
+    return {
+        str(child_id): count
+        for child_id, count in value.items()
+        if isinstance(count, int) and not isinstance(count, bool) and count >= 0
+    }
+
+
+def set_session_receipt_watermark(session: Any, watermark: Mapping[str, int]) -> None:
+    """Attach the receipt watermark so the next snapshot capture persists it."""
+    setattr(session, _RECEIPT_WATERMARK_ATTR, dict(watermark))
+
+
+def _capture_context_state(
+    agent: "AgentProtocol",
+    *,
+    agent_registry: Mapping[str, "AgentProtocol"] | None = None,
+) -> dict[str, SessionAgentContextSnapshot]:
+    agents = dict(agent_registry or {})
+    agents[agent.name] = agent
+    compaction = _compaction_settings()
+    state: dict[str, SessionAgentContextSnapshot] = {}
+    for agent_name, candidate in agents.items():
+        usage = candidate.usage_accumulator
+        if not isinstance(usage, UsageAccumulator):
             continue
-        history_map[agent_name] = history_file
-        if history_file not in history_files:
-            history_files.append(history_file)
+        window = usage.context_window_size
+        state[agent_name] = SessionAgentContextSnapshot(
+            context_tokens=usage.current_context_tokens,
+            context_window=window,
+            compaction_trigger_tokens=_compaction_trigger(candidate, compaction, window),
+            compaction_auto=compaction.auto if compaction is not None else True,
+        )
+    return state
 
-    return history_files, history_map
+
+def _compaction_settings() -> "CompactionSettings | None":
+    try:
+        from fast_agent.config import get_settings
+
+        return get_settings().compaction
+    except Exception:
+        return None
+
+
+def _compaction_trigger(
+    agent: "AgentProtocol",
+    compaction: "CompactionSettings | None",
+    context_window: int | None,
+) -> int | None:
+    if compaction is None:
+        return None
+    from fast_agent.llm.compaction_support import compaction_trigger_tokens
+
+    try:
+        return compaction_trigger_tokens(agent.llm, compaction, context_window)
+    except Exception:
+        # Inspection-only data: a partially constructed LLM must not block a save.
+        return None
 
 
 def clone_session_snapshot_for_fork(
@@ -555,10 +973,11 @@ def clone_session_snapshot_for_fork(
     title: str | None = None,
 ) -> SessionSnapshot:
     """Clone a persisted snapshot for a forked local session."""
+    normalized_cloned_at = normalize_utc_datetime(cloned_at)
     cloned = snapshot.model_copy(deep=True)
     cloned.session_id = new_session_id
-    cloned.created_at = cloned_at
-    cloned.last_activity = cloned_at
+    cloned.created_at = normalized_cloned_at
+    cloned.last_activity = normalized_cloned_at
 
     if title is not None:
         cloned.metadata.title = title
@@ -567,177 +986,18 @@ def clone_session_snapshot_for_fork(
         forked_from=snapshot.session_id,
         acp_session_id=None,
     )
+    cloned.analysis.receipt_watermark = {}
+    cloned.execution = SessionExecutionSnapshot()
 
     for agent_snapshot in cloned.continuation.agents.values():
+        # Never share live bearer MCP task IDs across forked sessions.
+        agent_snapshot.mcp_tasks = []
         history_file = agent_snapshot.history_file
         if history_file is None:
             continue
         agent_snapshot.history_file = copied_history_files.get(history_file)
 
     return cloned
-
-
-def _legacy_session_id(payload: Mapping[str, object]) -> str:
-    for key in ("name", "session_id"):
-        value = payload.get(key)
-        if isinstance(value, str) and value:
-            return value
-    raise ValueError("Legacy session payload is missing a usable session id")
-
-
-def _legacy_timestamp(
-    value: object,
-    field_name: str,
-    session_id: str,
-    fallback: datetime,
-) -> datetime:
-    if isinstance(value, datetime):
-        return _normalize_session_timestamp(value)
-    if isinstance(value, str):
-        try:
-            return _normalize_session_timestamp(datetime.fromisoformat(value))
-        except ValueError:
-            _warn_legacy_issue(
-                session_id,
-                f"legacy session {field_name!r} is not a valid ISO timestamp; using current time",
-            )
-            return fallback
-    if value is not None:
-        _warn_legacy_issue(
-            session_id,
-            f"legacy session {field_name!r} must be a string timestamp; using current time",
-        )
-    return fallback
-
-
-def _normalize_session_timestamp(value: datetime) -> datetime:
-    if value.tzinfo is None or value.utcoffset() is None:
-        return value
-    return value.astimezone(timezone.utc).replace(tzinfo=None)
-
-
-def _legacy_metadata_extras(
-    metadata: Mapping[str, object] | None,
-    session_id: str,
-) -> dict[str, JsonValue]:
-    if metadata is None:
-        return {}
-
-    extras: dict[str, JsonValue] = {}
-    for key, value in metadata.items():
-        if key in _LEGACY_METADATA_KEYS:
-            continue
-        normalized = _normalize_json_value(value, session_id, f"metadata.{key}")
-        if normalized.keep:
-            extras[key] = normalized.value
-    return extras
-
-
-def _legacy_agents(
-    payload: Mapping[str, object],
-    metadata: Mapping[str, object] | None,
-    session_id: str,
-) -> dict[str, SessionAgentSnapshot]:
-    agents: dict[str, SessionAgentSnapshot] = {}
-
-    raw_history_map = metadata.get("last_history_by_agent") if metadata is not None else None
-    history_mapping = _as_object_mapping(raw_history_map)
-    if history_mapping is not None:
-        for agent_name, history_file in history_mapping.items():
-            if not isinstance(history_file, str):
-                _warn_legacy_issue(
-                    session_id,
-                    f"legacy last_history_by_agent[{agent_name!r}] must be a string; skipping entry",
-                )
-                continue
-            agents[agent_name] = SessionAgentSnapshot(history_file=history_file)
-        return agents
-
-    if raw_history_map is not None:
-        _warn_legacy_issue(
-            session_id,
-            "legacy last_history_by_agent must be an object; falling back to history_files",
-        )
-
-    raw_history_files = payload.get("history_files")
-    if not isinstance(raw_history_files, list):
-        if raw_history_files is not None:
-            _warn_legacy_issue(
-                session_id,
-                "legacy history_files must be a list when present; ignoring malformed history_files",
-            )
-        return agents
-
-    for history_file in raw_history_files:
-        if not isinstance(history_file, str):
-            _warn_legacy_issue(
-                session_id,
-                "legacy history_files contains a non-string entry; skipping entry",
-            )
-            continue
-        if history_file.endswith("_previous.json"):
-            continue
-        agent_name = _history_agent_name(history_file)
-        agents[agent_name] = SessionAgentSnapshot(history_file=history_file)
-
-    return agents
-
-
-def _optional_str(
-    mapping: Mapping[str, object] | None,
-    key: str,
-    session_id: str,
-) -> str | None:
-    if mapping is None or key not in mapping:
-        return None
-    value = mapping[key]
-    if value is None:
-        return None
-    if isinstance(value, str):
-        return value
-    _warn_legacy_issue(session_id, f"legacy metadata.{key} must be a string; ignoring value")
-    return None
-
-
-def _optional_bool(
-    mapping: Mapping[str, object] | None,
-    key: str,
-    session_id: str,
-    *,
-    default: bool,
-) -> bool:
-    if mapping is None or key not in mapping:
-        return default
-    value = mapping[key]
-    if isinstance(value, bool):
-        return value
-    if value is not None:
-        _warn_legacy_issue(session_id, f"legacy metadata.{key} must be a boolean; using default")
-    return default
-
-
-def _optional_git_state(
-    mapping: Mapping[str, object] | None,
-    session_id: str,
-) -> SessionGitStateSnapshot | None:
-    if mapping is None:
-        return None
-    raw_git = mapping.get("git")
-    if raw_git is None:
-        return None
-    if not isinstance(raw_git, Mapping):
-        _warn_legacy_issue(session_id, "legacy metadata.git must be an object; ignoring value")
-        return None
-    git_mapping: dict[str, object] = {}
-    for key, value in raw_git.items():
-        if not isinstance(key, str):
-            _warn_legacy_issue(
-                session_id,
-                "legacy metadata.git keys must be strings; ignoring value",
-            )
-            return None
-        git_mapping[key] = value
-    return _metadata_git_state(git_mapping)
 
 
 def _metadata_git_state(metadata: Mapping[str, object]) -> SessionGitStateSnapshot | None:
@@ -753,7 +1013,7 @@ def _metadata_git_state(metadata: Mapping[str, object]) -> SessionGitStateSnapsh
     return git
 
 
-def _session_info_metadata_extras(
+def _seed_metadata_extras(
     metadata: Mapping[str, object],
     session_id: str,
 ) -> dict[str, JsonValue]:
@@ -767,97 +1027,8 @@ def _session_info_metadata_extras(
     return extras
 
 
-def _agents_from_session_info(info: "SessionInfo") -> dict[str, SessionAgentSnapshot]:
-    metadata = info.metadata if isinstance(info.metadata, dict) else {}
-    agents: dict[str, SessionAgentSnapshot] = {}
-
-    history_map = metadata.get("last_history_by_agent")
-    if isinstance(history_map, Mapping):
-        for agent_name, history_file in history_map.items():
-            if isinstance(agent_name, str) and isinstance(history_file, str):
-                agents[agent_name] = SessionAgentSnapshot(history_file=history_file)
-
-    for history_file in info.history_files:
-        if history_file.endswith("_previous.json"):
-            continue
-        agent_name = _history_agent_name(history_file)
-        agents[agent_name] = SessionAgentSnapshot(history_file=history_file)
-
-    return agents
-
-
-def _history_agent_name(filename: str) -> str:
-    path = Path(filename)
-    stem = path.stem
-    stem = stem.removeprefix("history_")
-    stem = stem.removesuffix("_previous")
-    return stem or "agent"
-
-
 def _typed_str(value: object) -> str | None:
     return value if isinstance(value, str) else None
-
-
-def _capture_continuation_cwd(
-    *,
-    compatibility_snapshot: SessionSnapshot,
-    existing_snapshot: SessionSnapshot | None,
-    identity: "SessionSaveIdentity",
-) -> str | None:
-    if identity.session_cwd is not None:
-        return str(identity.session_cwd)
-    if compatibility_snapshot.continuation.cwd is not None:
-        return compatibility_snapshot.continuation.cwd
-    if existing_snapshot is not None:
-        return existing_snapshot.continuation.cwd
-    return None
-
-
-def _capture_git_state_snapshot(
-    *,
-    snapshot: SessionSnapshot,
-    existing_snapshot: SessionSnapshot | None,
-    identity: "SessionSaveIdentity",
-    refresh: bool = True,
-) -> SessionGitStateSnapshot | None:
-    existing_git = existing_snapshot.continuation.git if existing_snapshot is not None else None
-    if not refresh and (snapshot.continuation.git or existing_git):
-        # Checkpoint saves reuse the captured state; a session's very first
-        # save still captures so provenance survives a mid-turn crash. Prefer
-        # session.json because SessionInfo may retain older compatibility data
-        # after a full save refreshes the persisted snapshot.
-        return existing_git or snapshot.continuation.git
-    if not _git_aware_enabled():
-        return snapshot.continuation.git or existing_git
-
-    cwd = _git_capture_cwd(snapshot=snapshot, identity=identity)
-    if cwd is None:
-        return snapshot.continuation.git or existing_git
-
-    from fast_agent.session.git_metadata import capture_git_metadata
-
-    captured = capture_git_metadata(cwd)
-    if captured is None:
-        return snapshot.continuation.git or existing_git
-
-    current = SessionGitSnapshot(
-        cwd=captured.cwd,
-        repository_root=captured.repository_root,
-        commit=captured.commit,
-        captured_at=captured.captured_at,
-        remote_url=captured.remote_url,
-        github_repository=captured.github_repository,
-        branch=captured.branch,
-        dirty=captured.dirty,
-    )
-    return SessionGitStateSnapshot(
-        started=(
-            existing_git.started
-            if existing_git is not None and existing_git.started is not None
-            else current
-        ),
-        current=current,
-    )
 
 
 def _git_aware_enabled() -> bool:
@@ -869,74 +1040,9 @@ def _git_aware_enabled() -> bool:
         return False
 
 
-def _git_capture_cwd(
+def _capture_agent_snapshot_in_memory(
     *,
-    snapshot: SessionSnapshot,
-    identity: "SessionSaveIdentity",
-) -> Path | None:
-    if snapshot.continuation.cwd is not None:
-        return Path(snapshot.continuation.cwd).expanduser().resolve()
-    if identity.session_cwd is not None:
-        return identity.session_cwd.expanduser().resolve()
-    return identity.manager.workspace_dir
-
-
-def _capture_lineage_snapshot(
-    *,
-    compatibility_snapshot: SessionSnapshot,
-    existing_snapshot: SessionSnapshot | None,
-    identity: "SessionSaveIdentity",
-) -> SessionLineageSnapshot:
-    compatibility_lineage = compatibility_snapshot.continuation.lineage
-    existing_lineage = (
-        existing_snapshot.continuation.lineage
-        if existing_snapshot is not None
-        else SessionLineageSnapshot()
-    )
-    return SessionLineageSnapshot(
-        forked_from=compatibility_lineage.forked_from or existing_lineage.forked_from,
-        acp_session_id=identity.acp_session_id or existing_lineage.acp_session_id,
-    )
-
-
-def _capture_agent_snapshots(
-    *,
-    session: "Session",
-    active_agent: "AgentProtocol",
-    agent_registry: Mapping[str, "AgentProtocol"] | None,
-    compatibility_snapshot: SessionSnapshot,
-    existing_snapshot: SessionSnapshot | None,
-    resolved_prompts: Mapping[str, str] | None,
-) -> dict[str, SessionAgentSnapshot]:
-    agents = dict(agent_registry or {})
-    agents[active_agent.name] = active_agent
-
-    compatibility_agents = compatibility_snapshot.continuation.agents
-    existing_agents = existing_snapshot.continuation.agents if existing_snapshot is not None else {}
-
-    snapshots = dict(existing_agents)
-    for agent_name, agent_snapshot in compatibility_agents.items():
-        snapshots.setdefault(agent_name, agent_snapshot)
-
-    for agent_name, agent in agents.items():
-        snapshots[agent_name] = _capture_agent_snapshot(
-            session=session,
-            agent=agent,
-            compatibility_snapshot=compatibility_agents.get(agent_name),
-            existing_snapshot=existing_agents.get(agent_name),
-            resolved_prompt=resolved_prompts.get(agent_name)
-            if resolved_prompts is not None
-            else None,
-        )
-    return snapshots
-
-
-def _capture_agent_snapshot(
-    *,
-    session: "Session",
     agent: "AgentProtocol",
-    compatibility_snapshot: SessionAgentSnapshot | None,
-    existing_snapshot: SessionAgentSnapshot | None,
     resolved_prompt: str | None,
 ) -> SessionAgentSnapshot:
     llm = agent.llm
@@ -944,46 +1050,49 @@ def _capture_agent_snapshot(
     model_spec = _capture_model_spec(
         agent=agent,
         request_settings=request_settings,
-        existing_snapshot=existing_snapshot,
+        existing_snapshot=None,
     )
+    shell_runtime_enabled = getattr(agent, "shell_runtime_enabled", None)
     return SessionAgentSnapshot(
-        shell_enabled=(
-            agent.shell_runtime_enabled
-            if isinstance(agent, _ShellStateProvider)
-            else (existing_snapshot.shell_enabled if existing_snapshot is not None else None)
-        ),
-        history_file=_capture_history_file(
-            session=session,
-            agent_name=agent.name,
-            compatibility_snapshot=compatibility_snapshot,
-            existing_snapshot=existing_snapshot,
+        shell_enabled=(shell_runtime_enabled if isinstance(shell_runtime_enabled, bool) else None),
+        history_file=None,
+        ptc_store_file=None,
+        ptc_bindings=(agent.ptc_bindings if isinstance(agent, PtcBindingsProvider) else None),
+        ptc_enabled=(agent.ptc_enabled if isinstance(agent, PtcSettingProvider) else None),
+        image_gen=(
+            agent.image_gen_override
+            if isinstance(agent, ImageGenSettingProvider) and agent.image_gen_override is not None
+            else None
         ),
         resolved_prompt=resolved_prompt if resolved_prompt is not None else agent.instruction,
         model=(
-            llm.model_name
-            if llm is not None and llm.model_name is not None
-            else (
-                agent.config.model
-                if agent.config.model is not None
-                else (existing_snapshot.model if existing_snapshot is not None else None)
-            )
+            llm.model_name if llm is not None and llm.model_name is not None else agent.config.model
         ),
         model_spec=model_spec,
-        provider=(
-            llm.provider.config_name
-            if llm is not None
-            else (existing_snapshot.provider if existing_snapshot is not None else None)
-        ),
+        provider=(llm.provider.config_name if llm is not None else None),
         capability_mode=_capture_agent_capability_mode(agent),
-        request_settings=(
-            request_settings
-            if request_settings is not None
-            else (existing_snapshot.request_settings if existing_snapshot is not None else None)
-        ),
+        request_settings=request_settings,
         card_provenance=_capture_card_provenance(agent),
         attachment_refs=_capture_attachment_refs(agent),
+        http_mcp_servers=_capture_http_mcp_servers(agent),
+        event_subscriptions=_capture_event_subscriptions(agent),
+        mcp_tasks=_capture_mcp_tasks(agent),
+        mcp_task_next_handle=_capture_mcp_task_next_handle(agent, existing_snapshot=None),
         model_overlay_refs=_capture_model_overlay_refs(agent),
     )
+
+
+def _ptc_store_filename(agent_name: str) -> str:
+    sanitized = agent_name.replace(" ", "_").replace("/", "_").replace("\\", "_")
+    sanitized = "".join(c for c in sanitized if c.isalnum() or c in "_-.")
+    return f"ptc_store_{sanitized[:100] or 'agent'}.json"
+
+
+def _capture_ptc_store_file(*, session_dir: Path | None, agent_name: str) -> str | None:
+    if session_dir is None:
+        return None
+    filename = _ptc_store_filename(agent_name)
+    return filename if (session_dir / filename).is_file() else None
 
 
 def _capture_model_spec(
@@ -996,8 +1105,9 @@ def _capture_model_spec(
     base_model_spec: str | None = None
     if llm is not None:
         resolved_model = llm.resolved_model
-        if isinstance(resolved_model, _SelectedModelNameProvider):
-            selected_model_name = resolved_model.selected_model_name.strip()
+        selected_model = getattr(resolved_model, "selected_model_name", None)
+        if isinstance(selected_model, str):
+            selected_model_name = selected_model.strip()
             if selected_model_name:
                 base_model_spec = selected_model_name
         if base_model_spec is None and llm.model_name is not None:
@@ -1020,26 +1130,6 @@ def _capture_agent_capability_mode(
     if not agent_capability_mode_supported(agent):
         return None
     return resolve_agent_capability_mode(agent).value
-
-
-def _capture_history_file(
-    *,
-    session: "Session",
-    agent_name: str,
-    compatibility_snapshot: SessionAgentSnapshot | None,
-    existing_snapshot: SessionAgentSnapshot | None,
-) -> str | None:
-    metadata = session.info.metadata
-    history_map = metadata.get("last_history_by_agent") if isinstance(metadata, dict) else None
-    if isinstance(history_map, Mapping):
-        history_file = history_map.get(agent_name)
-        if isinstance(history_file, str):
-            return history_file
-    if compatibility_snapshot is not None and compatibility_snapshot.history_file is not None:
-        return compatibility_snapshot.history_file
-    if existing_snapshot is not None:
-        return existing_snapshot.history_file
-    return None
 
 
 def _capture_request_settings_snapshot(
@@ -1071,6 +1161,7 @@ def _request_settings_snapshot_from_params(
         max_iterations=params.max_iterations,
         tool_result_mode=params.tool_result_mode,
         streaming_timeout=params.streaming_timeout,
+        streaming_timeout_configured="streaming_timeout" in params.model_fields_set,
         service_tier=params.service_tier,
     )
     return snapshot if snapshot.model_dump(exclude_none=True) else None
@@ -1093,6 +1184,9 @@ def _apply_request_settings_to_model_spec(
     if request_settings is not None and request_settings.service_tier is not None:
         query_params["service_tier"] = request_settings.service_tier
     if llm is not None:
+        explicit_context_window = getattr(llm, "_explicit_context_window", None)
+        if isinstance(explicit_context_window, int) and "context_window" not in query_params:
+            query_params["context_window"] = str(explicit_context_window)
         if llm.web_search_supported:
             query_params["web_search"] = "on" if llm.web_search_enabled else "off"
         if llm.x_search_supported:
@@ -1109,29 +1203,195 @@ def _capture_card_provenance(agent: "AgentProtocol") -> list[SessionCardProvenan
     source_path = agent.config.source_path
     if source_path is None:
         return []
-    return [SessionCardProvenanceRef(ref=str(source_path.expanduser().resolve()))]
+    return [SessionCardProvenanceRef(ref=str(_normalize_path_in_memory(source_path)))]
 
 
 def _capture_attachment_refs(agent: "AgentProtocol") -> list[SessionAttachmentRef]:
     refs: list[SessionAttachmentRef] = []
-    if isinstance(agent, _AttachedMcpServerProvider):
-        refs.extend(
-            SessionAttachmentRef(ref=f"mcp_server:{server_name}")
-            for server_name in sorted(agent.list_attached_mcp_servers())
-        )
-    if isinstance(agent, _AgentBackedToolRefProvider):
-        refs.extend(
-            SessionAttachmentRef(ref=f"agent_tool:{child.name}")
-            for child in sorted(
-                (
-                    child_agent
-                    for child_agent in agent.agent_backed_tools.values()
-                    if isinstance(child_agent, _NamedAgentProvider)
-                ),
-                key=lambda child: child.name,
+    list_servers = getattr(agent, "list_attached_mcp_servers", None)
+    if callable(list_servers):
+        servers = list_servers()
+        if isinstance(servers, Sequence) and not isinstance(servers, (str, bytes)):
+            refs.extend(
+                SessionAttachmentRef(ref=f"mcp_server:{server_name}")
+                for server_name in sorted(server for server in servers if isinstance(server, str))
             )
+    if isinstance(agent, AgentBackedToolProvider):
+        child_names = sorted(
+            child_name
+            for child_agent in agent.agent_backed_tools.values()
+            if isinstance(child_name := getattr(child_agent, "name", None), str)
+        )
+        refs.extend(
+            SessionAttachmentRef(ref=f"agent_tool:{child_name}") for child_name in child_names
         )
     return refs
+
+
+def is_credential_free_http_mcp_url(url: str) -> bool:
+    """Return True when *url* is a valid http(s) URL without embedded userinfo."""
+    stripped = url.strip()
+    if not stripped:
+        return False
+    try:
+        parsed = urlsplit(stripped)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return False
+    if not parsed.netloc or not parsed.hostname:
+        return False
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return False
+    return True
+
+
+def _has_non_ambient_headers(url: str, headers: Mapping[str, str] | None) -> bool:
+    if not headers:
+        return False
+    from fast_agent.mcp.hf_auth import add_hf_auth_header
+
+    ambient = add_hf_auth_header(url, None)
+    return ambient is None or dict(headers) != ambient
+
+
+def _unwrap_history_agent(agent: "AgentProtocol") -> "AgentProtocol":
+    from fast_agent.session.history_agent import HistoryAgent
+
+    return agent.agent if isinstance(agent, HistoryAgent) else agent
+
+
+def _capture_http_mcp_servers(agent: "AgentProtocol") -> list[SessionHttpMcpServerSnapshot]:
+    source_agent = _unwrap_history_agent(agent)
+    list_configs = getattr(source_agent, "list_attached_mcp_server_configs", None)
+    if not callable(list_configs):
+        return []
+    configs = list_configs()
+    if not isinstance(configs, Mapping):
+        return []
+
+    snapshots: list[SessionHttpMcpServerSnapshot] = []
+    for server_name, config in sorted(configs.items()):
+        if not isinstance(server_name, str):
+            continue
+        if config.management != "client":
+            continue
+        if config.transport not in ("http", "sse"):
+            continue
+        if config.access_token:
+            continue
+        if not config.url or not is_credential_free_http_mcp_url(config.url):
+            continue
+        if _has_non_ambient_headers(config.url, config.headers):
+            continue
+        snapshots.append(
+            SessionHttpMcpServerSnapshot(
+                name=server_name,
+                url=config.url.strip(),
+                transport=config.transport,
+                protocol_mode=config.protocol_mode,
+            )
+        )
+    return snapshots
+
+
+def _capture_event_subscriptions(
+    agent: "AgentProtocol",
+) -> list[SessionEventSubscriptionSnapshot]:
+    from fast_agent.mcp.types import McpAgentProtocol
+
+    source_agent = _unwrap_history_agent(agent)
+    if not isinstance(source_agent, McpAgentProtocol):
+        return []
+    subscriptions = source_agent.aggregator.list_active_event_subscriptions()
+
+    snapshots: list[SessionEventSubscriptionSnapshot] = []
+    for subscription in subscriptions:
+        snapshots.append(
+            SessionEventSubscriptionSnapshot(
+                server=subscription.server_name,
+                name=subscription.name,
+                arguments=dict(subscription.arguments),
+                wake=subscription.wake,
+                once=subscription.once,
+                min_poll_ms=subscription.min_poll_ms,
+                origin=subscription.origin,
+                cursor=subscription.consumed_cursor,
+                delivery=subscription.delivery,
+            )
+        )
+    return snapshots
+
+
+def _capture_mcp_task_next_handle(
+    agent: "AgentProtocol",
+    *,
+    existing_snapshot: SessionAgentSnapshot | None = None,
+) -> int:
+    from fast_agent.mcp.types import McpAgentProtocol
+
+    existing = existing_snapshot.mcp_task_next_handle if existing_snapshot is not None else 1
+    source_agent = _unwrap_history_agent(agent)
+    if not isinstance(source_agent, McpAgentProtocol):
+        return existing
+    return max(existing, source_agent.aggregator.task_next_handle_num())
+
+
+def _capture_mcp_tasks(
+    agent: "AgentProtocol",
+) -> list[SessionMcpTaskSnapshot]:
+    from fast_agent.mcp.types import McpAgentProtocol
+
+    source_agent = _unwrap_history_agent(agent)
+    if not isinstance(source_agent, McpAgentProtocol):
+        return []
+    if not source_agent.aggregator.has_tracked_tasks():
+        return []
+
+    manager = source_agent.aggregator.tasks
+    snapshots: list[SessionMcpTaskSnapshot] = []
+    for entry in manager.persistable_entries():
+        pending_item = manager.pending_inbox_item(entry.handle)
+        is_pending_terminal = entry.is_terminal and pending_item is not None
+        snapshots.append(
+            SessionMcpTaskSnapshot(
+                handle=entry.handle,
+                remote_task_id=entry.remote_task_id,
+                server=source_agent.aggregator.server_display_name(entry.server_name),
+                server_identity=entry.server_identity
+                or source_agent.aggregator.server_identity(entry.server_name),
+                tool_name=entry.tool_name,
+                status=entry.status,
+                status_message=entry.status_message,
+                created_at=entry.created_at,
+                last_updated_at=entry.last_updated_at,
+                ttl_ms=entry.ttl_ms,
+                poll_interval_ms=entry.poll_interval_ms,
+                wake=entry.wake,
+                answered_input_keys=sorted(entry.answered_input_keys),
+                expired=entry.expired if is_pending_terminal else False,
+                terminal_detail=pending_item.detail
+                if is_pending_terminal and pending_item is not None
+                else None,
+                terminal_is_error=(
+                    bool(entry.result.is_error)
+                    if is_pending_terminal and entry.result is not None
+                    else False
+                ),
+                terminal_result=(
+                    entry.result.model_dump(mode="json", by_alias=True, exclude_none=True)
+                    if is_pending_terminal and entry.result is not None
+                    else None
+                ),
+                terminal_error=(
+                    entry.error.model_dump(mode="json", by_alias=True, exclude_none=True)
+                    if is_pending_terminal and entry.error is not None
+                    else None
+                ),
+                pending_wake=is_pending_terminal,
+            )
+        )
+    return snapshots
 
 
 def _capture_model_overlay_refs(agent: "AgentProtocol") -> list[SessionModelOverlayRef]:
@@ -1141,26 +1401,118 @@ def _capture_model_overlay_refs(agent: "AgentProtocol") -> list[SessionModelOver
     overlay = llm.resolved_model.overlay
     if overlay is None:
         return []
-    return [SessionModelOverlayRef(ref=str(overlay.manifest_path.expanduser().resolve()))]
+    ref = SessionModelOverlayRef(ref=str(_normalize_path_in_memory(overlay.manifest_path)))
+    if ref.ephemeral_source:
+        connection = overlay.manifest.connection
+        url = connection.base_url
+        if url and is_credential_free_http_mcp_url(url):
+            ref.endpoint_url = urlsplit(url)._replace(query="", fragment="").geturl()
+        ref.requires_auth = (
+            connection.auth in {"env", "secret_ref"}
+            or overlay.override_api_key is not None
+            or ref.endpoint_url is None
+        )
+    return [ref]
 
 
-def _capture_usage_summary(agent: "AgentProtocol") -> SessionUsageSummarySnapshot | None:
-    usage_accumulator = agent.usage_accumulator
-    if not isinstance(usage_accumulator, UsageAccumulator):
+def _capture_usage_summary(
+    agent: "AgentProtocol",
+    *,
+    agent_registry: Mapping[str, "AgentProtocol"] | None = None,
+) -> SessionUsageSummarySnapshot | None:
+    candidates: list[AgentProtocol] = list(agent_registry.values()) if agent_registry else [agent]
+    if agent not in candidates:
+        candidates.insert(0, agent)
+
+    accumulators: list[UsageAccumulator] = []
+    seen_ids: set[int] = set()
+    for candidate in candidates:
+        acc = candidate.usage_accumulator
+        if isinstance(acc, UsageAccumulator) and id(acc) not in seen_ids:
+            seen_ids.add(id(acc))
+            accumulators.append(acc)
+
+    if not accumulators:
         return None
 
-    summary = usage_accumulator.summary
+    prompt_total = 0
+    prompt_complete = True
+    completion_total = 0
+    completion_complete = True
+    cache_read_total = 0
+    cache_read_complete = True
+    provider_attempts = 0
+    tool_calls = 0
+    models: set[str] = set()
+    cost_total = 0.0
+    cost_complete = True
+    any_turns = False
+    all_turns: list[TurnUsage] = []
 
+    for acc in accumulators:
+        summary = acc.summary
+        if summary.provider_attempts <= 0:
+            continue
+        any_turns = True
+        provider_attempts += summary.provider_attempts
+        tool_calls += summary.tool_calls
+        if summary.prompt.total is None:
+            prompt_complete = False
+        else:
+            prompt_total += summary.prompt.total
+        if summary.completion.total is None:
+            completion_complete = False
+        else:
+            completion_total += summary.completion.total
+        if summary.prompt.cache_read is None:
+            cache_read_complete = False
+        else:
+            cache_read_total += summary.prompt.cache_read
+        all_turns.extend(acc.turns)
+        for turn in acc.turns:
+            if turn.model:
+                models.add(turn.model)
+            if turn.cost_usd is None:
+                cost_complete = False
+            else:
+                cost_total += turn.cost_usd
+
+    if not any_turns:
+        return None
+
+    resolved_prompt = prompt_total if prompt_complete else None
+    resolved_completion = completion_total if completion_complete else None
+    resolved_total = (
+        resolved_prompt + resolved_completion
+        if resolved_prompt is not None and resolved_completion is not None
+        else None
+    )
+    resolved_model = (
+        next(iter(models)) if len(models) == 1 else ("multiple" if len(models) > 1 else None)
+    )
+    resolved_cost = cost_total if cost_complete else None
+    if resolved_cost is None:
+        # Providers that do not report cost are priced from the catalog; a partial
+        # rollup is a lower bound across the calls that could be priced.
+        resolved_cost = aggregate_priced_attempts(all_turns).cost_usd
     snapshot = SessionUsageSummarySnapshot(
-        prompt_tokens=summary.prompt.total,
-        completion_tokens=summary.completion.total,
-        total_tokens=summary.total,
+        prompt_tokens=resolved_prompt,
+        completion_tokens=resolved_completion,
+        total_tokens=resolved_total,
+        cache_read_tokens=cache_read_total if cache_read_complete else None,
+        provider_attempts=provider_attempts,
+        tool_calls=tool_calls,
+        model=resolved_model,
+        cost_usd=resolved_cost,
     )
     return snapshot if snapshot.model_dump(exclude_none=True) else None
 
 
-def _load_existing_session_snapshot(session: "Session") -> SessionSnapshot | None:
-    metadata_file = session.directory / "session.json"
+def _load_existing_session_snapshot(session: Any) -> SessionSnapshot | None:
+    session_dir = getattr(session, "directory", None)
+    if not isinstance(session_dir, Path):
+        return None
+    metadata_file = session_dir / "session.json"
     if not metadata_file.exists():
         return None
     try:

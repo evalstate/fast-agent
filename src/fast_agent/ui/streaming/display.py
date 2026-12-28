@@ -13,10 +13,8 @@ from rich.console import Console, Group
 from rich.control import Control
 from rich.file_proxy import FileProxy
 from rich.live import Live
-from rich.markdown import Markdown
 from rich.segment import ControlType, Segment
 from rich.style import Style
-from rich.syntax import Syntax
 from rich.text import Text
 
 from fast_agent.core.logging.logger import get_logger
@@ -27,15 +25,28 @@ from fast_agent.ui.apply_patch_preview import style_apply_patch_preview_text
 from fast_agent.ui.context_usage_display import format_compact_context_usage_percent
 from fast_agent.ui.markdown.content import prepare_markdown_content
 from fast_agent.ui.markdown.renderables import (
+    CursorSyntax,
     build_markdown_renderable,
-    close_incomplete_code_blocks,
+    build_rich_markdown,
 )
 from fast_agent.ui.markdown.truncation import MarkdownTruncator
+from fast_agent.ui.message_styles import build_code_rule, format_code_tool_pill_label
+from fast_agent.ui.prompt.turn_input import (
+    active_turn_input_snapshot,
+    add_turn_input_listener,
+    queued_input_count,
+)
+from fast_agent.ui.prompt.turn_input_dock import (
+    RenderedTurnInputDock,
+    TurnInputSnapshot,
+    render_turn_input_dock,
+)
 from fast_agent.ui.streaming.plain_text import PlainTextTruncator
 from fast_agent.ui.streaming.segments import StreamSegmentAssembler
 from fast_agent.ui.streaming.viewport import StreamViewport
-from fast_agent.ui.syntax_highlighting import shell_syntax_blocks
+from fast_agent.ui.syntax_highlighting import shell_syntax_blocks, shell_syntax_lexer
 from fast_agent.utils.env import env_flag
+from fast_agent.utils.path_display import fit_path_for_display
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -72,6 +83,8 @@ SCROLL_INDICATOR_DEBOUNCE_SECONDS = 0.2
 # Markdown renderable).
 _STREAM_HEADER_AND_MARGIN_LINES = 3
 _MISSING_CONSOLE_WIDTH = object()
+_DEC_SYNC_START = "\x1b[?2026h"
+_DEC_SYNC_END = "\x1b[?2026l"
 
 
 @runtime_checkable
@@ -225,59 +238,63 @@ class StreamContextBaseline:
 
 
 @dataclass(frozen=True)
-class _CursorStyledRenderable:
+class _CachedStaticRenderable:
     renderable: "RenderableType"
+    _segment_cache: dict[tuple[int, int, bool], tuple[Segment, ...]]
 
     def __rich_console__(
         self,
         console: Console,
         options: "ConsoleOptions",
     ) -> "RenderResult":
-        segments = tuple(console.render(self.renderable, options))
-        yield from _style_terminal_stream_cursor(segments)
+        cache_key = (id(console), options.max_width, bool(options.no_wrap))
+        segments = self._segment_cache.get(cache_key)
+        if segments is None:
+            segments = tuple(console.render(self.renderable, options))
+            self._segment_cache[cache_key] = segments
+        yield from segments
 
 
-class _CursorSyntax(Syntax):
-    """Append the stream cursor after lexing so it cannot become an error token."""
+@dataclass(frozen=True)
+class _CursorStyledRenderable:
+    renderable: "RenderableType"
+    visible: bool = True
+    _segment_cache: dict[tuple[int, int, bool], tuple[Segment, ...]] | None = None
 
-    def __init__(
-        self,
-        code: str,
-        lexer: str,
-        *,
-        theme: str,
-        word_wrap: bool,
-        cursor_suffix: str,
-    ) -> None:
-        self._cursor_suffix = cursor_suffix
-        super().__init__(
-            code,
-            lexer,
-            theme=theme,
-            line_numbers=False,
-            word_wrap=word_wrap,
+    def with_visibility(self, visible: bool) -> "_CursorStyledRenderable":
+        cache = self._segment_cache if self._segment_cache is not None else {}
+        return _CursorStyledRenderable(
+            renderable=self.renderable,
+            visible=visible,
+            _segment_cache=cache,
         )
 
-    def highlight(
+    def __rich_console__(
         self,
-        code: str,
-        line_range: tuple[int | None, int | None] | None = None,
-    ) -> Text:
-        highlighted = super().highlight(code, line_range)
-        if self._cursor_suffix and code.endswith("\n") and not self.code.endswith("\n"):
-            highlighted.remove_suffix("\n")
-            highlighted.append(self._cursor_suffix)
-            highlighted.append("\n")
-        else:
-            highlighted.append(self._cursor_suffix)
-        return highlighted
+        console: Console,
+        options: "ConsoleOptions",
+    ) -> "RenderResult":
+        cache_key = (id(console), options.max_width, bool(options.no_wrap))
+        segments = self._segment_cache.get(cache_key) if self._segment_cache is not None else None
+        if segments is None:
+            segments = tuple(console.render(self.renderable, options))
+            if self._segment_cache is not None:
+                self._segment_cache[cache_key] = segments
+        yield from _style_terminal_stream_cursor(segments, visible=self.visible)
 
 
-def _style_terminal_stream_cursor(segments: tuple[Segment, ...]) -> tuple[Segment, ...]:
-    visible = "".join(segment.text for segment in segments if not segment.control)
-    terminal = visible.rstrip()
-    has_cursor = terminal.endswith(STREAM_CURSOR_BLOCK)
-    cursor_offset = len(terminal) - len(STREAM_CURSOR_BLOCK) if has_cursor else len(terminal)
+_CursorSyntax = CursorSyntax
+
+
+def _style_terminal_stream_cursor(
+    segments: tuple[Segment, ...],
+    visible: bool = True,
+) -> tuple[Segment, ...]:
+    visible_text = "".join(segment.text for segment in segments if not segment.control)
+    trimmed = visible_text.rstrip()
+    cursor_probe = trimmed.rstrip(" \t\r\n─")
+    has_cursor = cursor_probe.endswith(STREAM_CURSOR_BLOCK)
+    cursor_offset = len(cursor_probe) - len(STREAM_CURSOR_BLOCK) if has_cursor else len(trimmed)
     output: list[Segment] = []
     offset = 0
     inserted = False
@@ -299,14 +316,20 @@ def _style_terminal_stream_cursor(segments: tuple[Segment, ...]) -> tuple[Segmen
         after = segment.text[cursor_end:]
         if before:
             output.append(Segment(before, segment.style))
-        cursor_style = (segment.style or Style()) + STREAM_CURSOR_STYLE
-        output.append(Segment(STREAM_CURSOR_BLOCK, cursor_style))
+        if visible:
+            cursor_style = (segment.style or Style()) + STREAM_CURSOR_STYLE
+            output.append(Segment(STREAM_CURSOR_BLOCK, cursor_style))
+        else:
+            output.append(Segment(" ", segment.style))
         inserted = True
         if after:
             output.append(Segment(after, segment.style))
 
     if not inserted:
-        output.append(Segment(STREAM_CURSOR_BLOCK, STREAM_CURSOR_STYLE))
+        if visible:
+            output.append(Segment(STREAM_CURSOR_BLOCK, STREAM_CURSOR_STYLE))
+        else:
+            output.append(Segment(" "))
     return tuple(output)
 
 
@@ -411,10 +434,10 @@ class _DiffLive(Live):
         )
         del screen, auto_refresh, refresh_per_second, vertical_overflow
         self._lines: list[_RenderedLine] = []
+        self._last_size: tuple[int, int] | None = None
         self._is_interactive = self.console.is_terminal
         self._console_state_active = False
         self._cursor_below_frame = False
-        self._frame_truncated = False
 
     def __enter__(self) -> "_DiffLive":
         if not self._started:
@@ -441,6 +464,12 @@ class _DiffLive(Live):
         renderable = self.get_renderable()
         if not self._is_interactive or self._nested:
             return
+        current_size = (self.console.size.width, self.console.size.height)
+        width_changed = (
+            bool(self._lines)
+            and self._last_size is not None
+            and current_size[0] != self._last_size[0]
+        )
         lines = self._render_lines(renderable)
 
         # Safety: clamp both the new frame and the stored old frame to the
@@ -451,20 +480,28 @@ class _DiffLive(Live):
         # mis-position the cursor and duplicate or overwrite rows.  Keeping
         # both old and new within bounds guarantees that cursor-up commands
         # can always reach the first stored line.
-        max_visible = self.console.size.height
-        self._frame_truncated = False
+        max_visible = current_size[1]
         if max_visible > 0:
             if len(lines) > max_visible:
-                self._frame_truncated = True
                 lines = lines[-max_visible:]
-            if len(self._lines) > max_visible:
+            if not width_changed and len(self._lines) > max_visible:
                 self._lines = self._lines[-max_visible:]
 
-        if not self._lines:
+        if width_changed:
+            clear_height = self._reflowed_physical_height(
+                new_width=current_size[0],
+                max_visible=max_visible,
+            )
+            clear_payload = self._build_clear_region_payload(clear_height)
+            initial_payload = self._build_initial_payload(lines)
+            self._write(f"{clear_payload}{initial_payload}")
+            self._cursor_below_frame = False
+        elif not self._lines:
             self._write_initial(lines)
         else:
             self._write_diff(lines)
         self._lines = lines
+        self._last_size = current_size
 
     def stop(self) -> None:
         if not self._started:
@@ -478,11 +515,11 @@ class _DiffLive(Live):
         finally:
             self._restore_console_state()
             self._nested = False
-            self._frame_truncated = False
+            self._last_size = None
 
     def _print_current_renderable(self) -> None:
         renderable = self.get_renderable()
-        self.console.print(renderable)
+        self.console.print(renderable, soft_wrap=True)
 
     def _stop_interactive(self) -> None:
         if self._nested:
@@ -503,13 +540,10 @@ class _DiffLive(Live):
         if self.transient:
             self._clear_region()
             return
-        if self._frame_truncated:
-            self._clear_region()
-            renderable = self.get_renderable()
-            self.console.print(renderable)
+        if self._cursor_below_frame:
             return
-        if not self._cursor_below_frame:
-            self._write("\n")
+        self._clear_region()
+        self._print_current_renderable()
 
     def _restore_console_state(self) -> None:
         if not self._is_interactive or not self._console_state_active:
@@ -546,16 +580,21 @@ class _DiffLive(Live):
             for line in rendered_lines
         ]
 
-    def _write_initial(self, lines: list[_RenderedLine]) -> None:
+    def _build_initial_payload(self, lines: list[_RenderedLine]) -> str:
         if not lines:
-            return
+            return ""
         payload_parts: list[str] = []
         for index, line in enumerate(lines):
             if index:
                 payload_parts.append(self._scroll_newline())
             payload_parts.append(line.text)
         payload_parts.append(str(Control.move_to_column(0)))
-        payload = "".join(payload_parts)
+        return "".join(payload_parts)
+
+    def _write_initial(self, lines: list[_RenderedLine]) -> None:
+        payload = self._build_initial_payload(lines)
+        if not payload:
+            return
         self._write(payload)
         self._cursor_below_frame = False
 
@@ -568,7 +607,7 @@ class _DiffLive(Live):
             self._write_appended_lines(lines[first_diff:])
             return
         if _should_rewrite_growing_last_line(old_lines, lines, first_diff):
-            self._rewrite_growing_last_line(old_lines[-1], lines[first_diff:])
+            self._rewrite_growing_last_line(lines[first_diff:])
             return
 
         max_height = max(len(old_lines), len(lines))
@@ -578,8 +617,7 @@ class _DiffLive(Live):
 
         for row in range(first_diff, max_height):
             new_line = lines[row] if row < len(lines) else None
-            old_line = old_lines[row] if row < len(old_lines) else None
-            self._append_diff_row(payload, new_line, old_line)
+            self._append_diff_row(payload, new_line)
 
             if row < max_height - 1:
                 self._append_diff_row_transition(payload, row, last_old_row)
@@ -595,17 +633,19 @@ class _DiffLive(Live):
             return current_row + 1
         return current_row
 
-    @staticmethod
     def _append_diff_row(
+        self,
         payload: list[str],
         new_line: _RenderedLine | None,
-        old_line: _RenderedLine | None,
     ) -> None:
         if new_line is None:
             payload.append(str(Control((ControlType.ERASE_IN_LINE, 2))))
             return
         payload.append(new_line.text)
-        if old_line is not None and old_line.cell_length > new_line.cell_length:
+        # Erase to end-of-line for any line short of the right margin:
+        # reflow-safe renderables omit right-edge space padding, and skipping
+        # EL(0) at the right margin avoids erasing the final cell in pending-wrap.
+        if new_line.cell_length < self.console.size.width:
             payload.append(str(Control((ControlType.ERASE_IN_LINE, 0))))
 
     def _append_diff_row_transition(
@@ -623,16 +663,22 @@ class _DiffLive(Live):
     def _write_appended_lines(self, lines: list[_RenderedLine]) -> None:
         if not lines:
             return
+        width = self.console.size.width
+        erase_eol = str(Control((ControlType.ERASE_IN_LINE, 0)))
         payload_parts: list[str] = []
         if self._cursor_below_frame:
             payload_parts.append(str(Control.move_to_column(0)))
             payload_parts.append(lines[0].text)
+            if lines[0].cell_length < width:
+                payload_parts.append(erase_eol)
             remaining_lines = lines[1:]
         else:
             remaining_lines = lines
         for line in remaining_lines:
             payload_parts.append(self._scroll_newline())
             payload_parts.append(line.text)
+            if line.cell_length < width:
+                payload_parts.append(erase_eol)
         payload_parts.append(str(Control.move_to_column(0)))
         payload = "".join(payload_parts)
         self._write(payload)
@@ -640,26 +686,37 @@ class _DiffLive(Live):
 
     def _rewrite_growing_last_line(
         self,
-        old_last_line: _RenderedLine,
         new_lines: list[_RenderedLine],
     ) -> None:
         if not new_lines:
             return
+        width = self.console.size.width
+        erase_eol = str(Control((ControlType.ERASE_IN_LINE, 0)))
         row_delta = -1 if self._cursor_below_frame else 0
         payload = [self._move_to_line_start(row_delta), new_lines[0].text]
-        if old_last_line.cell_length > new_lines[0].cell_length:
-            payload.append(str(Control((ControlType.ERASE_IN_LINE, 0))))
+        if new_lines[0].cell_length < width:
+            payload.append(erase_eol)
         for line in new_lines[1:]:
             payload.append(self._scroll_newline())
             payload.append(line.text)
+            if line.cell_length < width:
+                payload.append(erase_eol)
         payload.append(str(Control.move_to_column(0)))
         self._write("".join(payload))
         self._cursor_below_frame = False
 
-    def _clear_region(self) -> None:
-        height = len(self._lines)
+    def _reflowed_physical_height(self, *, new_width: int, max_visible: int) -> int:
+        if not self._lines:
+            return 0
+        width = max(1, new_width)
+        height = sum(max(1, math.ceil(line.cell_length / width)) for line in self._lines)
+        if max_visible > 0:
+            return min(height, max_visible)
+        return height
+
+    def _build_clear_region_payload(self, height: int) -> str:
         if height <= 0:
-            return
+            return ""
         cursor_row = height - 1
         if self._cursor_below_frame:
             cursor_row += 1
@@ -669,7 +726,13 @@ class _DiffLive(Live):
             if row < height - 1:
                 payload.append(self._move_to_line_start(1))
         payload.append(self._move_to_line_start(-(height - 1)))
-        self._write("".join(payload))
+        return "".join(payload)
+
+    def _clear_region(self) -> None:
+        payload = self._build_clear_region_payload(len(self._lines))
+        if not payload:
+            return
+        self._write(payload)
         self._lines = []
         self._cursor_below_frame = False
 
@@ -696,8 +759,9 @@ class _DiffLive(Live):
     def _write(self, text: str) -> None:
         if not text:
             return
+        payload = f"{_DEC_SYNC_START}{text}{_DEC_SYNC_END}" if self._is_interactive else text
         with self.console._lock:
-            self.console.file.write(text)
+            self.console.file.write(payload)
             self.console.file.flush()
 
     def _enable_redirect_io(self) -> None:
@@ -816,6 +880,7 @@ class StreamingMessageHandle:
             target_height_ratio=1.0,
             code_word_wrap=self._display.code_word_wrap,
             render_fences_with_syntax=self._display.render_fences_with_syntax,
+            escape_xml=self._display._escape_xml,
         )
         self._plain_truncator = PlainTextTruncator(target_height_ratio=1.0)
         self._viewport = StreamViewport(
@@ -854,7 +919,7 @@ class StreamingMessageHandle:
         self._pre_scroll_throttle_started = False
         self._scroll_indicator_visible = False
         self._scroll_indicator_pending_since: float | None = None
-        self._header_cache: dict[tuple[int, bool, str], Text] = {}
+        self._header_cache: dict[tuple[int, bool, str, int], Text] = {}
         self._next_render_deadline: float | None = None
 
     def _setup_async_worker(self) -> None:
@@ -865,6 +930,8 @@ class StreamingMessageHandle:
         self._async_mode = self._loop is not None
         self._queue: asyncio.Queue[object] | None = asyncio.Queue() if self._async_mode else None
         self._stop_sentinel: object = object()
+        self._dock_refresh_pending = False
+        self._unsubscribe_turn_input: Callable[[], None] | None = None
         self._worker_task: asyncio.Task[None] | None = None
 
     def _build_live_renderer(self, *, refresh_rate: int) -> Any:
@@ -901,6 +968,10 @@ class StreamingMessageHandle:
         self._max_render_height = 0
         self._preserve_final_frame = False
         self._suppress_tail_padding_for_final_frame = False
+        self._content_version = 0
+        self._cached_frame_state: tuple[tuple[object, ...], Text, list[RenderableType]] | None = (
+            None
+        )
 
     def _set_tool_header_prefix(self, tool_header_name: str | None) -> None:
         from fast_agent.ui.message_primitives import MESSAGE_CONFIGS, MessageType
@@ -971,25 +1042,79 @@ class StreamingMessageHandle:
             parts.append(rate)
         return " ".join(parts)
 
-    def _build_header(self) -> Text:
+    def _build_header(self, *, dock_active: bool = False) -> Text:
         width = console.console.size.width
         live = self._rendered_live = self._live_label()
-        cache_key = (width, self._scroll_indicator_visible, live)
+        # Like the live label, omitted from the final (possibly preserved) frame
+        # and hidden when the inline dock is already displaying queued messages.
+        queued = queued_input_count() if self._show_stream_cursor and not dock_active else 0
+        cache_key = (width, self._scroll_indicator_visible, live, queued)
         cached = self._header_cache.get(cache_key)
         if cached is not None:
             return cached
 
-        right_content = self._header_right.strip()
+        base_right = self._header_right.strip()
+        suffix_parts: list[str] = []
         if live:
-            right_content = f"{right_content} [dim]{live}[/dim]".strip()
+            suffix_parts.append(f"[dim]{live}[/dim]")
+        if queued:
+            # Typed-ahead / hc-sent messages; transient, like the rest of the header.
+            suffix_parts.append(f"[yellow]⧗ {queued} queued[/yellow]")
         if self._scroll_indicator_visible:
-            indicator = "[black on blue]scrolling[/black on blue]"
-            right_content = f"{right_content} {indicator}" if right_content else indicator
+            suffix_parts.append("[black on blue]scrolling[/black on blue]")
+        suffix_content = " ".join(suffix_parts)
+        right_content = f"{base_right} {suffix_content}".strip() if suffix_content else base_right
 
         combined = self._display._format_header_line(self._header_left, right_content)
+        if width > 0 and combined.cell_len > width:
+            combined = self._fit_header_to_width(
+                left_markup=self._header_left,
+                base_right_markup=base_right,
+                suffix_markup=suffix_content,
+                width=width,
+            )
+        combined.no_wrap = True
+        combined.overflow = "ellipsis"
         self._header_cache[cache_key] = combined
         if len(self._header_cache) > 8:
             self._header_cache.clear()
+        return combined
+
+    @staticmethod
+    def _fit_header_to_width(
+        *,
+        left_markup: str,
+        base_right_markup: str,
+        suffix_markup: str,
+        width: int,
+    ) -> Text:
+        left_text = Text.from_markup(left_markup)
+        suffix_text = Text.from_markup(suffix_markup) if suffix_markup else Text()
+        if suffix_text.plain:
+            suffix_text.stylize("dim")
+
+        base_right_text = Text.from_markup(base_right_markup) if base_right_markup else Text()
+        if base_right_text.plain:
+            base_right_text.stylize("dim")
+            reserved = left_text.cell_len + 1
+            if suffix_text.cell_len:
+                reserved += suffix_text.cell_len + 1
+            budget = width - reserved
+            if budget >= 4:
+                base_right_text.truncate(budget, overflow="ellipsis")
+            else:
+                base_right_text = Text()
+
+        combined = Text()
+        combined.append_text(left_text)
+        if base_right_text.cell_len:
+            combined.append(" ", style="default")
+            combined.append_text(base_right_text)
+        if suffix_text.cell_len:
+            combined.append(" ", style="default")
+            combined.append_text(suffix_text)
+        if combined.cell_len > width:
+            combined.truncate(width, overflow="ellipsis")
         return combined
 
     def update_model(self, model: str | None) -> None:
@@ -1034,6 +1159,12 @@ class StreamingMessageHandle:
         if self._live and not self._live_started:
             self._live.__enter__()
             self._live_started = True
+            if (
+                self._unsubscribe_turn_input is None
+                and self._async_mode
+                and not self._alt_screen_streaming
+            ):
+                self._unsubscribe_turn_input = add_turn_input_listener(self._on_turn_input_changed)
 
     def _set_scroll_indicator_visible(self, visible: bool) -> None:
         if self._scroll_indicator_visible == visible:
@@ -1247,16 +1378,28 @@ class StreamingMessageHandle:
     def _handle_stream_chunk(self, chunk: StreamChunk) -> bool:
         """Process a typed stream chunk with explicit reasoning flag."""
         self._token_rate.record(len(chunk.text), time.monotonic())
-        return self._segment_assembler.handle_stream_chunk(chunk)
+        changed = self._segment_assembler.handle_stream_chunk(chunk)
+        if changed:
+            self._content_version += 1
+            self._cached_frame_state = None
+        return changed
 
     def _handle_chunk(self, chunk: str) -> bool:
         self._token_rate.record(len(chunk), time.monotonic())
-        return self._segment_assembler.handle_text(chunk)
+        changed = self._segment_assembler.handle_text(chunk)
+        if changed:
+            self._content_version += 1
+            self._cached_frame_state = None
+        return changed
 
     def _handle_tool_stream_event(self, event_type: str, info: dict[str, Any] | None) -> bool:
         if event_type == "delta" and info:
             self._token_rate.record(len(str(info.get("chunk") or "")), time.monotonic())
-        return self._segment_assembler.handle_tool_event(event_type, info)
+        changed = self._segment_assembler.handle_tool_event(event_type, info)
+        if changed:
+            self._content_version += 1
+            self._cached_frame_state = None
+        return changed
 
     def _cursor_suffix(self, *, segment_index: int, total_segments: int) -> str:
         if not self._show_stream_cursor:
@@ -1265,7 +1408,7 @@ class StreamingMessageHandle:
             return ""
         if segment_index != total_segments - 1:
             return ""
-        return STREAM_CURSOR_BLOCK if self._stream_cursor_visible else " "
+        return STREAM_CURSOR_BLOCK
 
     def _record_stream_cursor_activity(self, *, now: float) -> None:
         self._stream_cursor_blink.reset(now)
@@ -1310,6 +1453,33 @@ class StreamingMessageHandle:
             return
         await self._queue.join()
 
+    def _active_dock_snapshot(self) -> TurnInputSnapshot | None:
+        if not self._show_stream_cursor or self._alt_screen_streaming:
+            return None
+        return active_turn_input_snapshot()
+
+    def _on_turn_input_changed(self) -> None:
+        if (
+            not self._async_mode
+            or self._loop is None
+            or not self._active
+            or not self._live_started
+            or not self._show_stream_cursor
+        ):
+            return
+        if self._dock_refresh_pending:
+            return
+        self._dock_refresh_pending = True
+        try:
+            self._loop.call_soon_threadsafe(self._refresh_dock)
+        except RuntimeError:
+            self._dock_refresh_pending = False
+
+    def _refresh_dock(self) -> None:
+        self._dock_refresh_pending = False
+        if self._active and self._live_started and self._show_stream_cursor:
+            self._render_current_buffer()
+
     def _render_current_buffer(self) -> None:
         if not self._active:
             return
@@ -1325,15 +1495,26 @@ class StreamingMessageHandle:
         width_override = self._effective_stream_width()
         original_width_attr = _apply_console_width_override(console.console, width_override)
         try:
-            header = self._build_header()
-            # Reserve lines for the header (text + spacing newline) and a
-            # safety margin that absorbs height differences introduced when
-            # consecutive markdown segments are coalesced into one Markdown
-            # renderable (Rich adds inter-paragraph spacing that the
-            # per-segment height estimates do not account for).
-            max_allowed_height = max(
-                1, console.console.size.height - _STREAM_HEADER_AND_MARGIN_LINES
+            dock_snapshot = self._active_dock_snapshot()
+            rendered_dock: RenderedTurnInputDock | None = (
+                render_turn_input_dock(
+                    dock_snapshot,
+                    width=console.console.size.width,
+                    terminal_height=console.console.size.height,
+                )
+                if dock_snapshot is not None
+                else None
             )
+            dock_height = rendered_dock.height if rendered_dock is not None else 0
+            dock_active = rendered_dock is not None
+            if self._try_render_cached_frame(rendered_dock=rendered_dock):
+                return
+            # Reserve lines for the header (text + spacing newline), the live
+            # turn-input dock (if active), and a safety margin that absorbs
+            # height differences introduced when consecutive markdown segments
+            # are coalesced into one Markdown renderable.
+            base_max_height = max(1, console.console.size.height - _STREAM_HEADER_AND_MARGIN_LINES)
+            max_allowed_height = max(1, base_max_height - dock_height)
             viewport_window = self._viewport.slice_segments_with_heights(
                 segments,
                 terminal_height=max_allowed_height,
@@ -1348,7 +1529,21 @@ class StreamingMessageHandle:
             )
             now = time.monotonic()
             self._update_scroll_status(is_truncated=is_truncated, now=now)
-            self._segment_assembler.compact(window_segments)
+            header = self._build_header(dock_active=dock_active)
+            # Only compact when truncated, and anchor compaction to the full
+            # stream budget so growing the dock never discards live lines.
+            if is_truncated:
+                if dock_height == 0:
+                    self._segment_assembler.compact(window_segments)
+                else:
+                    compact_window = self._viewport.slice_segments_with_heights(
+                        segments,
+                        terminal_height=base_max_height,
+                        console=console.console,
+                        target_ratio=self._stream_target_ratio,
+                    )
+                    if compact_window.segments:
+                        self._segment_assembler.compact(compact_window.segments)
 
             content_height = sum(viewport_window.heights)
             self._update_pre_scroll_throttle(
@@ -1371,17 +1566,34 @@ class StreamingMessageHandle:
                 content_height=content_height,
                 max_allowed_height=max_allowed_height,
             )
+            cached_renderables: list[RenderableType] = [
+                item
+                if isinstance(item, _CursorStyledRenderable)
+                else _CachedStaticRenderable(item, _segment_cache={})
+                for item in renderables
+            ]
 
             content = (
-                Group(*renderables)
-                if len(renderables) > 1
-                else (renderables[0] if renderables else Text(""))
+                Group(*cached_renderables)
+                if len(cached_renderables) > 1
+                else (cached_renderables[0] if cached_renderables else Text(""))
             )
 
             header_with_spacing = header.copy()
             header_with_spacing.append("\n", style="default")
+            self._cached_frame_state = (
+                self._current_frame_cache_key(
+                    live_label=self._rendered_live,
+                    dock_height=dock_height,
+                ),
+                header_with_spacing,
+                cached_renderables,
+            )
 
-            combined = Group(header_with_spacing, content)
+            if rendered_dock is not None:
+                combined = Group(header_with_spacing, content, rendered_dock.renderable)
+            else:
+                combined = Group(header_with_spacing, content)
             render_interval_ms = (
                 (now - self._last_render_time) * 1000 if self._last_render_time else None
             )
@@ -1430,31 +1642,109 @@ class StreamingMessageHandle:
             for segment_index, segment in enumerate(display_segments)
         ]
 
+    def _current_frame_cache_key(
+        self,
+        *,
+        live_label: str,
+        dock_height: int = 0,
+    ) -> tuple[object, ...]:
+        segments = self._segment_assembler.segments
+        last_segment = segments[-1] if segments else None
+        queued = queued_input_count() if self._show_stream_cursor and dock_height == 0 else 0
+        return (
+            self._content_version,
+            len(segments),
+            id(last_segment),
+            last_segment.text if last_segment is not None else "",
+            console.console.size.width,
+            console.console.size.height,
+            self._scroll_indicator_visible,
+            live_label,
+            queued,
+            dock_height,
+            self._header_right,
+            self._show_stream_cursor,
+            self._max_render_height,
+            self._suppress_tail_padding_for_final_frame,
+        )
+
+    def _try_render_cached_frame(
+        self,
+        *,
+        rendered_dock: RenderedTurnInputDock | None = None,
+    ) -> bool:
+        if self._cached_frame_state is None or not self._live:
+            return False
+        if self._scroll_indicator_pending_since is not None:
+            return False
+        cached_key, cached_header_with_spacing, cached_renderables = self._cached_frame_state
+        live_label = self._live_label()
+        dock_height = rendered_dock.height if rendered_dock is not None else 0
+        if cached_key != self._current_frame_cache_key(
+            live_label=live_label,
+            dock_height=dock_height,
+        ):
+            return False
+        self._rendered_live = live_label
+
+        updated_renderables: list[RenderableType] = [
+            item.with_visibility(self._stream_cursor_visible)
+            if isinstance(item, _CursorStyledRenderable)
+            else item
+            for item in cached_renderables
+        ]
+        self._cached_frame_state = (cached_key, cached_header_with_spacing, updated_renderables)
+        content = (
+            Group(*updated_renderables)
+            if len(updated_renderables) > 1
+            else (updated_renderables[0] if updated_renderables else Text(""))
+        )
+        if rendered_dock is not None:
+            combined = Group(cached_header_with_spacing, content, rendered_dock.renderable)
+        else:
+            combined = Group(cached_header_with_spacing, content)
+        try:
+            self._live.update(combined, refresh=True)
+            self._last_render_time = time.monotonic()
+        except Exception as exc:
+            logger.warning(
+                "Error updating live display during streaming",
+                exc_info=True,
+                data={"error": str(exc)},
+            )
+        return True
+
     def _render_display_segment(
         self,
         segment: "StreamSegment",
         *,
         cursor_suffix: str,
     ) -> "RenderableType":
+        layout_cursor = STREAM_CURSOR_BLOCK if cursor_suffix else ""
         if segment.kind == "markdown":
             renderable = build_markdown_renderable(
                 segment.text,
                 code_theme=self._display.code_style,
                 escape_xml=self._display._escape_xml,
-                cursor_suffix=cursor_suffix,
+                cursor_suffix=layout_cursor,
                 close_incomplete_fences=True,
                 render_fences_with_syntax=self._display.render_fences_with_syntax,
                 code_word_wrap=self._display.code_word_wrap,
             )
         elif segment.kind == "reasoning":
-            renderable = self._render_reasoning_segment(segment, cursor_suffix=cursor_suffix)
+            renderable = self._render_reasoning_segment(segment, cursor_suffix=layout_cursor)
         elif segment.kind == "tool":
-            renderable = self._render_tool_segment(segment, cursor_suffix=cursor_suffix)
+            renderable = self._render_tool_segment(segment, cursor_suffix=layout_cursor)
         else:
-            renderable = Text(f"{segment.text}{cursor_suffix}")
+            renderable = Text(f"{segment.text}{layout_cursor}")
 
-        if cursor_suffix == STREAM_CURSOR_BLOCK:
-            return _CursorStyledRenderable(renderable)
+        if layout_cursor:
+            visible = self._stream_cursor_visible if cursor_suffix == STREAM_CURSOR_BLOCK else False
+            return _CursorStyledRenderable(
+                renderable,
+                visible=visible,
+                _segment_cache={},
+            )
         return renderable
 
     def _render_reasoning_segment(
@@ -1467,13 +1757,14 @@ class StreamingMessageHandle:
             return Text(f"{segment.text}{cursor_suffix}", style="dim italic")
 
         prepared = prepare_markdown_content(segment.text, self._display._escape_xml)
-        prepared_for_display = close_incomplete_code_blocks(prepared)
-        if cursor_suffix:
-            prepared_for_display += cursor_suffix
-        return Markdown(
-            prepared_for_display,
+        if not prepared:
+            return Text(cursor_suffix, style="dim italic")
+        return build_rich_markdown(
+            prepared,
             code_theme=self._display.code_style,
             style="dim italic",
+            live_incomplete_fences=True,
+            cursor_suffix=cursor_suffix,
         )
 
     def _update_max_render_height(
@@ -1577,6 +1868,15 @@ class StreamingMessageHandle:
             self._tool_header_prefix.copy() if self._tool_header_prefix is not None else Text()
         )
         tool_name = segment.tool_name or "tool"
+        preview = segment.code_preview
+        if preview is not None and preview.variant == "code":
+            if header_text.plain:
+                header_text.append(" ")
+            return build_code_rule(
+                format_code_tool_pill_label(tool_name, preview.language),
+                max_width=console.console.size.width,
+                prefix=header_text,
+            )
         if tool_name:
             if header_text.plain:
                 header_text.append(" ")
@@ -1590,36 +1890,56 @@ class StreamingMessageHandle:
         cursor_suffix: str,
     ) -> "RenderableType":
         preview = segment.code_preview
-        if preview is not None and preview.code.strip():
-            if preview.variant == "shell":
-                blocks = shell_syntax_blocks(
-                    preview.code,
-                    shell_language=preview.language,
-                    include_incomplete=not preview.complete,
-                )
-                renderables: list[RenderableType] = [self._tool_header_text(segment)]
-                for index, block in enumerate(blocks):
-                    renderables.append(
-                        _CursorSyntax(
-                            block.code,
-                            block.language,
-                            theme=self._display.code_style,
-                            word_wrap=self._display.code_word_wrap,
-                            cursor_suffix=cursor_suffix if index == len(blocks) - 1 else "",
-                        )
+        if preview is not None and preview.variant == "shell" and preview.code.strip():
+            blocks = shell_syntax_blocks(
+                preview.code,
+                shell_language=preview.language,
+                include_incomplete=not preview.complete,
+            )
+            renderables: list[RenderableType] = [self._tool_header_text(segment)]
+            for index, block in enumerate(blocks):
+                renderables.append(
+                    _CursorSyntax(
+                        block.code,
+                        shell_syntax_lexer(block.language),
+                        theme=self._display.code_style,
+                        word_wrap=self._display.code_word_wrap,
+                        cursor_suffix=cursor_suffix if index == len(blocks) - 1 else "",
                     )
-                return Group(*renderables)
+                )
+            return Group(*renderables)
 
-            return Group(
-                self._tool_header_text(segment),
+        if (
+            preview is not None
+            and preview.variant == "code"
+            and (preview.path is not None or preview.code != "")
+        ):
+            code_renderables: list[RenderableType] = [self._tool_header_text(segment)]
+            if preview.path:
+                path_label = Text("path: ", style="dim")
+                path_label.append(
+                    fit_path_for_display(
+                        preview.path,
+                        max(1, console.console.size.width - len("path: ")),
+                    ),
+                    style="cyan",
+                )
+                code_renderables.append(path_label)
+            body_cursor = cursor_suffix if not segment.tool_completed else ""
+            code_renderables.append(
                 _CursorSyntax(
                     preview.code,
                     preview.language,
                     theme=self._display.code_style,
                     word_wrap=self._display.code_word_wrap,
-                    cursor_suffix=cursor_suffix,
-                ),
+                    cursor_suffix=body_cursor,
+                )
             )
+            if segment.tool_completed:
+                code_renderables.append(build_code_rule(max_width=console.console.size.width))
+                if cursor_suffix:
+                    code_renderables.append(Text(cursor_suffix, style="dim"))
+            return Group(*code_renderables)
 
         header_text = self._tool_header_text(segment)
         tool_text = header_text
@@ -1818,6 +2138,10 @@ class StreamingMessageHandle:
             self._queue.task_done()
 
     def _shutdown_live_resources(self) -> None:
+        if self._unsubscribe_turn_input is not None:
+            self._unsubscribe_turn_input()
+            self._unsubscribe_turn_input = None
+        self._dock_refresh_pending = False
         if self._live and self._live_started:
             if self._preserve_final_frame:
                 with suppress(Exception):

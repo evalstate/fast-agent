@@ -109,8 +109,17 @@ def test_execution_environment_internal_resource_matches_generator() -> None:
 
     generator = module.generate_execution_environments_internal_resource
     generated = generator()
-    checked_in = (repo_root / "resources" / "shared" / "execution_environments.md").read_text(
-        encoding="utf-8"
-    )
+    checked_in = (
+        repo_root / "src" / "fast_agent" / "resources" / "shared" / "execution_environments.md"
+    ).read_text(encoding="utf-8")
 
     assert checked_in == generated
+
+
+def test_herdr_internal_resource_points_to_live_manual() -> None:
+    content = read_internal_resource("internal://fast-agent/herdr")
+
+    assert "hc --skill" in content
+    assert "hc --core" not in content
+    assert "subagent" in content
+    assert len(content.split()) < 450

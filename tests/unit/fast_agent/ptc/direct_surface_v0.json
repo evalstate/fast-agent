@@ -1,0 +1,366 @@
+{
+  "captured_from": "146a72df8",
+  "refreshed_for": "process read_output wording; GPT-5.6+ process poll wait (refresh with surface_fixtures.py)",
+  "rows": [
+    {
+      "model": "passthrough",
+      "profile": "auto",
+      "extras": false,
+      "sha256": "c2d521614641890c12ebaedbbb51c127a37c6c645b9d740165eafea61b5563a4"
+    },
+    {
+      "model": "passthrough",
+      "profile": "auto",
+      "extras": true,
+      "sha256": "1e2bb0379adbd15a56cf9b9d044abf4b58224bc1cb0150b9970b42f2f3897e39"
+    },
+    {
+      "model": "passthrough",
+      "profile": "minimal_process",
+      "extras": false,
+      "sha256": "c2d521614641890c12ebaedbbb51c127a37c6c645b9d740165eafea61b5563a4"
+    },
+    {
+      "model": "passthrough",
+      "profile": "minimal_process",
+      "extras": true,
+      "sha256": "1e2bb0379adbd15a56cf9b9d044abf4b58224bc1cb0150b9970b42f2f3897e39"
+    },
+    {
+      "model": "passthrough",
+      "profile": "grok_shell",
+      "extras": false,
+      "sha256": "c85f4e3bd0cc113fd5d000c9a2f182b424af7e28b8d7e9d72f26ed551b2d0d88"
+    },
+    {
+      "model": "passthrough",
+      "profile": "grok_shell",
+      "extras": true,
+      "sha256": "910c3ddb06e6bda966c2e4a2cda0a5edd6b6fa648547a362fb67592d879b9ea2"
+    },
+    {
+      "model": "passthrough",
+      "profile": "luna_exec",
+      "extras": false,
+      "sha256": "1ec0e75ad4bb9c4e358fff579b2e54e40c1bf566746c8fb27507e6419be52b0d"
+    },
+    {
+      "model": "passthrough",
+      "profile": "luna_exec",
+      "extras": true,
+      "sha256": "656c77db2f0171b9f68c3433332f2db3a57e10a08e542ba7ba925dae5c6d632a"
+    },
+    {
+      "model": "passthrough",
+      "profile": "freeform_shell",
+      "extras": false,
+      "sha256": "3d96560a1f388334e6805d15e31122010c7de5401dd56b3b70bcca667b30b728"
+    },
+    {
+      "model": "passthrough",
+      "profile": "freeform_shell",
+      "extras": true,
+      "sha256": "9f847a860f36194769e7aeaa149c3929b692d0b9c04f48ac1c0815ce5721e42f"
+    },
+    {
+      "model": "passthrough",
+      "profile": "native",
+      "extras": false,
+      "sha256": "25b1d98c850660bfd173b06942d761889d40af3a6445186318d49e21f49a949b"
+    },
+    {
+      "model": "passthrough",
+      "profile": "native",
+      "extras": true,
+      "sha256": "6a09aa8465c9184f527d2a89ec6dc91fd87a985a22028586866bf57e258f33d7"
+    },
+    {
+      "model": "opus55",
+      "profile": "auto",
+      "extras": false,
+      "sha256": "9a3ef1001e434d0eec6d2167c6569eef52bcaf7852f8b1d25c667be27fd51aa6"
+    },
+    {
+      "model": "opus55",
+      "profile": "auto",
+      "extras": true,
+      "sha256": "1b59a58e50e6f80c9320b9c234e99fc921bab00b958c70adb5be5b78e80a6463"
+    },
+    {
+      "model": "opus55",
+      "profile": "minimal_process",
+      "extras": false,
+      "sha256": "9a3ef1001e434d0eec6d2167c6569eef52bcaf7852f8b1d25c667be27fd51aa6"
+    },
+    {
+      "model": "opus55",
+      "profile": "minimal_process",
+      "extras": true,
+      "sha256": "1b59a58e50e6f80c9320b9c234e99fc921bab00b958c70adb5be5b78e80a6463"
+    },
+    {
+      "model": "opus55",
+      "profile": "grok_shell",
+      "extras": false,
+      "sha256": "3ec440f96ad2e3e8d2f5b48d112e6ffe292e60b7ea523605c0bf50a2433df7ae"
+    },
+    {
+      "model": "opus55",
+      "profile": "grok_shell",
+      "extras": true,
+      "sha256": "b02be75911d999798d59a6c648c13e54f44e2d922f7f263dba9c662d90d9573e"
+    },
+    {
+      "model": "opus55",
+      "profile": "luna_exec",
+      "extras": false,
+      "sha256": "fa880c0e0f848680cd3e038dbc8833adb70dd73f74c82fdfb0f2d69d4a9da310"
+    },
+    {
+      "model": "opus55",
+      "profile": "luna_exec",
+      "extras": true,
+      "sha256": "8d1f7d5a19559171a39f86b0bf11cc4e3894b33c4b79eaac45138ae6d15ceb4e"
+    },
+    {
+      "model": "opus55",
+      "profile": "freeform_shell",
+      "extras": false,
+      "sha256": "a11ed0e3499be83e56843cf8ed402a0e5aaa83499613b9694543ee7378b3c2e9"
+    },
+    {
+      "model": "opus55",
+      "profile": "freeform_shell",
+      "extras": true,
+      "sha256": "ccea05fca3a2b700bd52072f33525166efca65e60197da5f75ef660c37b4e242"
+    },
+    {
+      "model": "opus55",
+      "profile": "native",
+      "extras": false,
+      "sha256": "f12bfab9cebb9e5ff32a1f86351cc16d1994bd8385abb9ec5094ec3f88258e0a"
+    },
+    {
+      "model": "opus55",
+      "profile": "native",
+      "extras": true,
+      "sha256": "972bcb2d5c23be27271de4f9c3bbe516556e7770913adca16500bc255ccb69f5"
+    },
+    {
+      "model": "gpt-6-astra",
+      "profile": "auto",
+      "extras": false,
+      "sha256": "4626688fcba650992f1d4951e9f1ee6c16096454b9945174b9ea8c904faea292"
+    },
+    {
+      "model": "gpt-6-astra",
+      "profile": "auto",
+      "extras": true,
+      "sha256": "d03e9faef4761ce220604f1c4051598c111bba28cdee1e849e32f22ae30397af"
+    },
+    {
+      "model": "gpt-6-astra",
+      "profile": "minimal_process",
+      "extras": false,
+      "sha256": "e288f8637d7242d72371e2bac308d186403d432f47f01a48fcc846b02e199785"
+    },
+    {
+      "model": "gpt-6-astra",
+      "profile": "minimal_process",
+      "extras": true,
+      "sha256": "10d3374f4b29b829d3a681e56fa0f84aeb6eebfe2b39066e5203797527526605"
+    },
+    {
+      "model": "gpt-6-astra",
+      "profile": "grok_shell",
+      "extras": false,
+      "sha256": "329a65394bfc7fc6f4b85dad807823566647b357d1862ce4481ed9e7d625facf"
+    },
+    {
+      "model": "gpt-6-astra",
+      "profile": "grok_shell",
+      "extras": true,
+      "sha256": "e654f5a539eaf681560f6764fc8071a13677fb7d1f6645bc17d3e90867efc02d"
+    },
+    {
+      "model": "gpt-6-astra",
+      "profile": "luna_exec",
+      "extras": false,
+      "sha256": "93e9e14ebac25a4ed56df736fe5baee7afcb88ce45eacfcd96a43b2132b41427"
+    },
+    {
+      "model": "gpt-6-astra",
+      "profile": "luna_exec",
+      "extras": true,
+      "sha256": "9b7f816003c5a2245c18f8259689e6415d5a612f4bfb0c7fd3ef0fbc78e79438"
+    },
+    {
+      "model": "gpt-6-astra",
+      "profile": "freeform_shell",
+      "extras": false,
+      "sha256": "4626688fcba650992f1d4951e9f1ee6c16096454b9945174b9ea8c904faea292"
+    },
+    {
+      "model": "gpt-6-astra",
+      "profile": "freeform_shell",
+      "extras": true,
+      "sha256": "d03e9faef4761ce220604f1c4051598c111bba28cdee1e849e32f22ae30397af"
+    },
+    {
+      "model": "gpt-6-astra",
+      "profile": "native",
+      "extras": false,
+      "sha256": "7d827aef4cca5bc7230bda73f79e948997d09fb27a6adb410745923f8afdac69"
+    },
+    {
+      "model": "gpt-6-astra",
+      "profile": "native",
+      "extras": true,
+      "sha256": "a6bbd7f2b750b38fe3693187e14d9d39fe9ca8fc9a9c9cf95ec437cf68c3a1e6"
+    },
+    {
+      "model": "codexresponses.gpt-5.6-luna",
+      "profile": "auto",
+      "extras": false,
+      "sha256": "6dba9649948680914330e33eeb4ee0974a6e483051ddfc3170ec8a5496e13a65"
+    },
+    {
+      "model": "codexresponses.gpt-5.6-luna",
+      "profile": "auto",
+      "extras": true,
+      "sha256": "eee762b8a25c9de9a1ebda29124d4166a70a3802de9909ac338c8f4c0e796673"
+    },
+    {
+      "model": "codexresponses.gpt-5.6-luna",
+      "profile": "minimal_process",
+      "extras": false,
+      "sha256": "ecf0acfe66d6ab2d698bca333ac8c99fded7727cf6259e8ba6e3d4076eb98f6c"
+    },
+    {
+      "model": "codexresponses.gpt-5.6-luna",
+      "profile": "minimal_process",
+      "extras": true,
+      "sha256": "facfba9b23663b5b133d1431bbf20fbe2728725e8a98459356f970c5f6d51663"
+    },
+    {
+      "model": "codexresponses.gpt-5.6-luna",
+      "profile": "grok_shell",
+      "extras": false,
+      "sha256": "329a65394bfc7fc6f4b85dad807823566647b357d1862ce4481ed9e7d625facf"
+    },
+    {
+      "model": "codexresponses.gpt-5.6-luna",
+      "profile": "grok_shell",
+      "extras": true,
+      "sha256": "e654f5a539eaf681560f6764fc8071a13677fb7d1f6645bc17d3e90867efc02d"
+    },
+    {
+      "model": "codexresponses.gpt-5.6-luna",
+      "profile": "luna_exec",
+      "extras": false,
+      "sha256": "6dba9649948680914330e33eeb4ee0974a6e483051ddfc3170ec8a5496e13a65"
+    },
+    {
+      "model": "codexresponses.gpt-5.6-luna",
+      "profile": "luna_exec",
+      "extras": true,
+      "sha256": "eee762b8a25c9de9a1ebda29124d4166a70a3802de9909ac338c8f4c0e796673"
+    },
+    {
+      "model": "codexresponses.gpt-5.6-luna",
+      "profile": "freeform_shell",
+      "extras": false,
+      "sha256": "c3eb232f7442ead9c17f29d8b7f2f7d4a4c1f14787050a93b5875136e2703412"
+    },
+    {
+      "model": "codexresponses.gpt-5.6-luna",
+      "profile": "freeform_shell",
+      "extras": true,
+      "sha256": "78f9ec42530dbdc8fe3dbde43b346edbde87bcb7c6979b20da016b925e31b40d"
+    },
+    {
+      "model": "codexresponses.gpt-5.6-luna",
+      "profile": "native",
+      "extras": false,
+      "sha256": "7d827aef4cca5bc7230bda73f79e948997d09fb27a6adb410745923f8afdac69"
+    },
+    {
+      "model": "codexresponses.gpt-5.6-luna",
+      "profile": "native",
+      "extras": true,
+      "sha256": "a6bbd7f2b750b38fe3693187e14d9d39fe9ca8fc9a9c9cf95ec437cf68c3a1e6"
+    },
+    {
+      "model": "grok",
+      "profile": "auto",
+      "extras": false,
+      "sha256": "0d0c4c2602c77d05e3839e77ea7b679badac60143c2e62aa086ab067bde8e973"
+    },
+    {
+      "model": "grok",
+      "profile": "auto",
+      "extras": true,
+      "sha256": "f59f1516ce579af62b56ff78326e1d12d55852b133318e1b62dadf3dbeb1795d"
+    },
+    {
+      "model": "grok",
+      "profile": "minimal_process",
+      "extras": false,
+      "sha256": "bbaf3ada5265042d765c49e539c1111edfd03d9b96303f73245dbdee2c205d88"
+    },
+    {
+      "model": "grok",
+      "profile": "minimal_process",
+      "extras": true,
+      "sha256": "41925d453180c5e8aa817ffd6e73c408a3a72db43303c98c077f549f21a1400a"
+    },
+    {
+      "model": "grok",
+      "profile": "grok_shell",
+      "extras": false,
+      "sha256": "0d0c4c2602c77d05e3839e77ea7b679badac60143c2e62aa086ab067bde8e973"
+    },
+    {
+      "model": "grok",
+      "profile": "grok_shell",
+      "extras": true,
+      "sha256": "f59f1516ce579af62b56ff78326e1d12d55852b133318e1b62dadf3dbeb1795d"
+    },
+    {
+      "model": "grok",
+      "profile": "luna_exec",
+      "extras": false,
+      "sha256": "4c66028f5099a1e5d7c574c871f6a43f692697c680ede76042cf151dedc18aa3"
+    },
+    {
+      "model": "grok",
+      "profile": "luna_exec",
+      "extras": true,
+      "sha256": "16c50c04ea639dac8f1b26f5f9ab1c7b6617b6125fe50cc9424225feb84321cc"
+    },
+    {
+      "model": "grok",
+      "profile": "freeform_shell",
+      "extras": false,
+      "sha256": "aa65049e15cc3b694b6e00fb9d659c3a9e2dbab173f4e7e56829fb7d7e0b353f"
+    },
+    {
+      "model": "grok",
+      "profile": "freeform_shell",
+      "extras": true,
+      "sha256": "b1c1cba9221545c00607ba784f55450339fd6ee0961f0df85c0827a2b59a2b05"
+    },
+    {
+      "model": "grok",
+      "profile": "native",
+      "extras": false,
+      "sha256": "15084fba8a0f2cb0a1c4d513ddcdc444db409210e25874e6bb82bf89d3f17ce8"
+    },
+    {
+      "model": "grok",
+      "profile": "native",
+      "extras": true,
+      "sha256": "8c0042cbf48bbb9e1836abbcd8a0c4b69dc132922a8c8eaccda6baaf72fd0bdc"
+    }
+  ]
+}

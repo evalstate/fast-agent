@@ -7,7 +7,6 @@ import pytest
 from mcp_types import (
     CompleteResult,
     Completion,
-    ListResourcesResult,
     ResourceTemplate,
     ServerCapabilities,
 )
@@ -17,7 +16,12 @@ from fast_agent.context import Context
 from fast_agent.event_progress import ProgressAction
 from fast_agent.mcp.app_integrations import AppServerConfig
 from fast_agent.mcp.mcp_aggregator import MCPAggregator
-from fast_agent.mcp.skills_extension import GetSkillResult, ListSkillsResult, SkillEntry
+from fast_agent.mcp.skills_extension import (
+    GetSkillResult,
+    ListSkillsResult,
+    ReadResourceDirectoryResult,
+    SkillEntry,
+)
 
 if TYPE_CHECKING:
     from mcp.client import CacheMode
@@ -48,6 +52,7 @@ async def test_list_resource_templates_uses_server_execution() -> None:
             method_args=None,
             error_factory=None,
             progress_callback=None,
+            prepared_tags=None,
         ):
             del operation_type, operation_name, method_args, error_factory, progress_callback
             assert method_name == "list_resource_templates"
@@ -106,6 +111,7 @@ async def test_complete_resource_argument_passes_through_completion_values() -> 
             method_args=None,
             error_factory=None,
             progress_callback=None,
+            prepared_tags=None,
         ):
             del (
                 server_name,
@@ -151,6 +157,7 @@ async def test_failed_resource_read_emits_error_completion(monkeypatch, result) 
             method_args=None,
             error_factory=None,
             progress_callback=None,
+            prepared_tags=None,
         ):
             del (
                 server_name,
@@ -212,6 +219,7 @@ async def test_skills_extension_routes_requests_to_the_named_server() -> None:
             method_args=None,
             error_factory=None,
             progress_callback=None,
+            prepared_tags=None,
         ):
             del error_factory, progress_callback
             calls.append((server_name, operation_type, method_name, method_args))
@@ -306,7 +314,9 @@ async def test_extension_guards_reject_before_dispatch(method: str, capabilities
     aggregator = _GuardAggregator(
         server_names=["demo"], connection_persistence=False, context=Context()
     )
-    with pytest.raises(ValueError, match="does not support"):
+    unavailable = capabilities is None and method != "read_directory"
+    expected = "is unavailable" if unavailable else "does not support"
+    with pytest.raises(ValueError, match=expected):
         if method == "list_skills":
             await aggregator.list_skills("demo")
         elif method == "get_skill":
@@ -345,6 +355,7 @@ async def test_directory_requires_explicit_true_and_preserves_cursor(settings) -
             method_args=None,
             error_factory=None,
             progress_callback=None,
+            prepared_tags=None,
         ):
             assert settings.get("directoryRead") is True
             assert server_name == "demo"
@@ -352,7 +363,9 @@ async def test_directory_requires_explicit_true_and_preserves_cursor(settings) -
             assert method_name == "read_directory"
             assert isinstance(method_args, dict)
             calls.append(method_args)
-            return ListResourcesResult(resources=[], next_cursor="next")
+            return ReadResourceDirectoryResult(
+                resources=[], next_cursor="next", ttl_ms=30_000, cache_scope="public"
+            )
 
     aggregator = _DirectoryAggregator(
         server_names=["demo"], connection_persistence=False, context=Context()
@@ -360,6 +373,8 @@ async def test_directory_requires_explicit_true_and_preserves_cursor(settings) -
     if settings.get("directoryRead") is True:
         result = await aggregator.read_directory("skill://demo", server_name="demo", cursor="page")
         assert result.next_cursor == "next"
+        assert result.ttl_ms == 30_000
+        assert result.cache_scope == "public"
         assert calls == [{"uri": "skill://demo", "cursor": "page"}]
     else:
         with pytest.raises(ValueError, match="directoryRead"):

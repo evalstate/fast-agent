@@ -59,6 +59,12 @@ class Context(BaseModel):
     skill_registry: SkillRegistry | None = None
     runtime_mcp_server_names: dict[str, tuple[str, ...]] = Field(default_factory=dict)
     no_shell: bool = False
+    ptc_enabled: bool | None = None
+    """CLI override for PTC, ahead of model-string and configuration settings."""
+    ptc_search: bool | None = None
+    """CLI override for PTC tool search (`--ptc-all` sets False, `--ptc-search` sets True)."""
+    ptc_search_forced: bool = False
+    """When True (`--ptc-search`), defer extra functions even below the stub byte budget."""
 
     tracer: trace.Tracer | None = None
     _connection_manager: "MCPConnectionManager | None" = None
@@ -137,6 +143,7 @@ async def configure_otel(config: "Settings") -> None:
     trace.set_tracer_provider(tracer_provider)
     _otel_tracer_provider = tracer_provider
 
+    # The Anthropic SDK emits its own spans via the global tracer provider set above.
     # OpenLLMetry (verified through 0.62.4) still uses asyncio.iscoroutinefunction while
     # importing its instrumentations. Keep that Python 3.14 deprecation local to
     # the third-party import; importing fast-agent with telemetry disabled stays clean.
@@ -153,13 +160,11 @@ async def configure_otel(config: "Settings") -> None:
             category=DeprecationWarning,
             module=r"opentelemetry\.instrumentation\.openai\..*",
         )
-        from opentelemetry.instrumentation.anthropic import AnthropicInstrumentor
         from opentelemetry.instrumentation.google_genai import GoogleGenAiSdkInstrumentor
         from opentelemetry.instrumentation.openai import OpenAIInstrumentor
 
         OpenAIInstrumentor().instrument(tracer_provider=tracer_provider)
         GoogleGenAiSdkInstrumentor().instrument(tracer_provider=tracer_provider)
-        AnthropicInstrumentor().instrument(tracer_provider=tracer_provider)
 
 
 async def configure_logger(config: "Settings") -> None:
@@ -234,7 +239,8 @@ async def initialize_context(
             home_override=config.home,
             surface="runtime",
         )
-        set_session_manager(context.session_manager)
+        if store_globally:
+            set_session_manager(context.session_manager)
 
     override_directories = None
     if config.skills.directories:

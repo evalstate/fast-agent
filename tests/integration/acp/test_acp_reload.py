@@ -6,9 +6,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from acp.helpers import text_block
-from acp.schema import ClientCapabilities, FileSystemCapabilities, Implementation
+from acp.schema import ClientCapabilities, FileSystemCapabilities, Implementation, TextContentBlock
 from acp.stdio import spawn_agent_process
+
+from tests.support.acp_helpers import (
+    get_session_update_type as _get_session_update_type,
+)
+from tests.support.acp_helpers import (
+    get_stop_reason as _get_stop_reason,
+)
 
 TEST_DIR = Path(__file__).parent
 if str(TEST_DIR) not in sys.path:
@@ -26,14 +32,6 @@ def _write_card(path: Path, instruction: str) -> None:
     path.write_text(content, encoding="utf-8")
 
 
-def _get_session_update_type(update: Any) -> str | None:
-    if hasattr(update, "sessionUpdate"):
-        return update.sessionUpdate
-    if isinstance(update, dict):
-        return update.get("sessionUpdate")
-    return None
-
-
 def _get_update_text(update: Any) -> str | None:
     if hasattr(update, "content"):
         content = update.content
@@ -44,10 +42,6 @@ def _get_update_text(update: Any) -> str | None:
     if not content:
         return None
     return getattr(content, "text", None)
-
-
-def _get_stop_reason(response: object) -> str | None:
-    return getattr(response, "stop_reason", None) or getattr(response, "stopReason", None)
 
 
 async def _wait_for_message_text(
@@ -114,7 +108,9 @@ async def test_acp_reload_agent_cards(tmp_path: Path) -> None:
         session_id = session_response.session_id
 
         start_index = len(client.notifications)
-        response = await connection.prompt(session_id=session_id, prompt=[text_block("/reload")])
+        response = await connection.prompt(
+            session_id=session_id, prompt=[TextContentBlock(text="/reload")]
+        )
         assert _get_stop_reason(response) == "end_turn"
         await _wait_for_message_text(
             client,
@@ -127,7 +123,9 @@ async def test_acp_reload_agent_cards(tmp_path: Path) -> None:
         await asyncio.sleep(0.05)
 
         start_index = len(client.notifications)
-        response = await connection.prompt(session_id=session_id, prompt=[text_block("/reload")])
+        response = await connection.prompt(
+            session_id=session_id, prompt=[TextContentBlock(text="/reload")]
+        )
         assert _get_stop_reason(response) == "end_turn"
         await _wait_for_message_text(
             client,

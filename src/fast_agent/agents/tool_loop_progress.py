@@ -10,6 +10,19 @@ if TYPE_CHECKING:
     from fast_agent.mcp.tool_execution_handler import ToolExecutionHandler
 
 
+async def notify_tool_start(
+    handler: ToolExecutionHandler,
+    name: str,
+    server: str,
+    arguments: dict | None,
+    tool_use_id: str | None,
+) -> str | None:
+    try:
+        return await handler.on_tool_start(name, server, arguments, tool_use_id)
+    except Exception:
+        return None
+
+
 class ToolLoopProgressEmitter:
     def __init__(self, handler: ToolExecutionHandler, agent_name: str) -> None:
         self._handler = handler

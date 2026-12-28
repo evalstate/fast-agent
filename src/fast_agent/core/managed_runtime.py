@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from fast_agent import config
-from fast_agent.agents.subagent_tool import install_subagent_tool
+from fast_agent.agents.subagent_directive import SUBAGENT_DIRECTIVE
 from fast_agent.core.agent_app import AgentApp, AgentCardLoadResult, AgentRefreshResult
 from fast_agent.core.card_tool_attachment import load_and_attach_card_tool_agents
 from fast_agent.core.default_agent import agent_is_default, resolve_default_agent_name
@@ -17,7 +18,6 @@ from fast_agent.core.direct_factory import (
     create_agents_in_dependency_order,
 )
 from fast_agent.core.exceptions import AgentConfigError
-from fast_agent.core.harness_tools import set_harness_tools
 from fast_agent.core.instruction_refresh import rebuild_agent_instruction
 from fast_agent.core.instruction_utils import apply_instruction_context
 from fast_agent.core.logging.logger import get_logger
@@ -59,12 +59,31 @@ logger = get_logger(__name__)
 _DEFAULT_CLI_AGENT_PLACEHOLDER = "agent"
 
 
+def _sync_subagent_tool(agent: "AgentProtocol") -> None:
+    if (
+        (agent.config.tool_only or agent.config.subagents is False)
+        and SUBAGENT_DIRECTIVE not in agent.instruction
+        and "fast_agent.agents.subagent_tool" not in sys.modules
+    ):
+        return
+    from fast_agent.agents.subagent_tool import install_subagent_tool
+
+    install_subagent_tool(agent)
+
+
+def _sync_harness_tools(agent: "AgentProtocol") -> None:
+    if not agent.config.harness_tools and "fast_agent.core.harness_tools" not in sys.modules:
+        return
+    from fast_agent.core.harness_tools import set_harness_tools
+
+    set_harness_tools(agent)
+
+
 class ManagedRuntimeMixin:
     name: str
     args: Any
     app: Any
     agents: dict[str, "AgentCardData"]
-    context: "Context"
     _agent_card_histories: dict[str, list[Path]]
     _agent_card_history_len: dict[str, int]
     _agent_card_history_mtime: dict[str, float]
@@ -78,8 +97,12 @@ class ManagedRuntimeMixin:
     _card_collision_warnings: list[str]
     _registered_tools: list["FunctionTool"]
     _server_instance_dispose: "Callable[[AgentInstance], Awaitable[None]] | None"
-    _server_managed_instances: list["AgentInstance"] | None
+    _server_managed_instances: list["AgentInstance"]
     _skills_directory_override: Any
+
+    @property
+    def context(self) -> "Context":
+        raise NotImplementedError
 
     def _build_model_factory_func(
         self,
@@ -271,8 +294,8 @@ class ManagedRuntimeMixin:
 
         for agent in instance.agents.values():
             apply_subagent_runtime_policy(agent.config, runtime.subagent_policy)
-            install_subagent_tool(agent)
-            set_harness_tools(agent)
+            _sync_subagent_tool(agent)
+            _sync_harness_tools(agent)
 
         restore_result = None
         if runtime.resume_requested:
@@ -401,8 +424,8 @@ class ManagedRuntimeMixin:
 
         for agent in updated_agents.values():
             apply_subagent_runtime_policy(agent.config, runtime.subagent_policy)
-            install_subagent_tool(agent)
-            set_harness_tools(agent)
+            _sync_subagent_tool(agent)
+            _sync_harness_tools(agent)
 
         if not runtime.is_acp_server_mode:
             validate_final_provider_state(updated_agents)
@@ -564,27 +587,19 @@ class ManagedRuntimeMixin:
             await self._refresh_shared_instance(state)
         return AgentCardLoadResult(loaded_names=loaded_names, attached_names=attached_names)
 
-    async def _attach_agent_tools_and_refresh(
+    async def _update_agent_tools(
         self,
-        state: "ManagedRunState",
+        state: ManagedRunState | None,
         parent_name: str,
-        child_names: "Sequence[str]",
+        child_names: Sequence[str],
+        *,
+        attach: bool,
     ) -> list[str]:
-        added = self.attach_agent_tools(parent_name, child_names)
-        if added:
+        update = self.attach_agent_tools if attach else self.detach_agent_tools
+        changed = update(parent_name, child_names)
+        if state is not None and changed:
             await self._refresh_shared_instance(state)
-        return added
-
-    async def _detach_agent_tools_and_refresh(
-        self,
-        state: "ManagedRunState",
-        parent_name: str,
-        child_names: "Sequence[str]",
-    ) -> list[str]:
-        removed = self.detach_agent_tools(parent_name, child_names)
-        if removed:
-            await self._refresh_shared_instance(state)
-        return removed
+        return changed
 
     @staticmethod
     def _resolve_runtime_mcp_agent(
@@ -667,16 +682,10 @@ class ManagedRuntimeMixin:
             reload_source=self.reload_agents if settings.reload_enabled else None,
             load_card_and_refresh=partial(self._load_card_core, state, should_refresh=True),
             load_card_source=partial(self._load_card_core, state, should_refresh=False),
-            attach_agent_tools_and_refresh=partial(
-                self._attach_agent_tools_and_refresh,
-                state,
-            ),
-            detach_agent_tools_and_refresh=partial(
-                self._detach_agent_tools_and_refresh,
-                state,
-            ),
-            attach_agent_tools_source=self._attach_agent_tools_source,
-            detach_agent_tools_source=self._detach_agent_tools_source,
+            attach_agent_tools_and_refresh=partial(self._update_agent_tools, state, attach=True),
+            detach_agent_tools_and_refresh=partial(self._update_agent_tools, state, attach=False),
+            attach_agent_tools_source=partial(self._update_agent_tools, None, attach=True),
+            detach_agent_tools_source=partial(self._update_agent_tools, None, attach=False),
             attach_mcp_server=partial(
                 self._attach_mcp_server_and_refresh,
                 state.active_agents,
@@ -695,20 +704,6 @@ class ManagedRuntimeMixin:
             ),
             dump_agent_card=self._dump_agent_card_callback,
         )
-
-    async def _attach_agent_tools_source(
-        self,
-        parent_name: str,
-        child_names: "Sequence[str]",
-    ) -> list[str]:
-        return self.attach_agent_tools(parent_name, child_names)
-
-    async def _detach_agent_tools_source(
-        self,
-        parent_name: str,
-        child_names: "Sequence[str]",
-    ) -> list[str]:
-        return self.detach_agent_tools(parent_name, child_names)
 
     def _configure_runtime_mcp_callbacks(self, app: AgentApp) -> None:
         def active_agents() -> dict[str, AgentProtocol]:

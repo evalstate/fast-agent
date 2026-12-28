@@ -12,22 +12,20 @@ from fast_agent.acp.slash.handlers import skills as skills_handler_module
 from fast_agent.acp.slash.handlers.skills import (
     handle_skills,
     handle_skills_add,
-    handle_skills_available,
     handle_skills_registry,
     handle_skills_remove,
     send_skills_update,
 )
-from fast_agent.acp.slash_commands import SlashCommandHandler
 from fast_agent.commands.command_catalog import command_action_names
 from fast_agent.config import get_settings
-from fast_agent.core.fastagent import AgentInstance
 from fast_agent.skills.models import MarketplaceSkill
 from fast_agent.skills.registry import SkillManifest
+from tests.support.acp_slash import make_slash_handler
 
 if TYPE_CHECKING:
     from fast_agent.acp.acp_aware_mixin import ACPCommand, ACPModeInfo
     from fast_agent.acp.acp_context import ACPContext
-    from fast_agent.core.agent_app import AgentApp
+    from fast_agent.acp.slash_commands import SlashCommandHandler
     from fast_agent.interfaces import AgentProtocol
 
 
@@ -75,15 +73,7 @@ class _App:
 
 
 def _slash_handler() -> SlashCommandHandler:
-    return SlashCommandHandler(
-        session_id="s1",
-        instance=AgentInstance(
-            app=cast("AgentApp", _App()),
-            agents={},
-            registry_version=0,
-        ),
-        primary_agent_name="main",
-    )
+    return make_slash_handler(_App())
 
 
 class _SkillsOverrideHandler:
@@ -128,7 +118,9 @@ def test_skills_override_section_preserves_first_source_order(tmp_path: Path) ->
 async def test_handle_skills_accepts_help_alias() -> None:
     message = await handle_skills(cast("SlashCommandHandler", None), "--help")
 
-    assert "Usage: /skills [list|available|search|add|remove|update|registry|help]" in message
+    assert (
+        "Usage: /skills [list|available|search|discover|add|remove|update|registry|help]" in message
+    )
     assert "- /skills registry" in message
 
 
@@ -153,33 +145,38 @@ async def test_handle_skills_unknown_action_uses_catalog_message() -> None:
     message = await handle_skills(cast("SlashCommandHandler", None), "availabl value")
 
     assert message.startswith("Unknown /skills action: availabl. Use ")
-    assert "list/available/search/add/remove/update/registry/help" in message
+    assert "list/available/search/discover/add/remove/update/registry/help" in message
     assert "Did you mean: `available`" in message
 
 
 @pytest.mark.asyncio
-async def test_handle_skills_search_escapes_backticks_in_no_match_query(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_handle_skills_search_no_match_delegates_to_shared_handler(
+    tmp_path: Path,
 ) -> None:
-    async def fetch_marketplace(_url: str) -> list[MarketplaceSkill]:
-        return [
-            MarketplaceSkill(
-                name="alpha",
-                description=None,
-                repo_url="https://github.com/example/skills",
-                repo_ref="main",
-                repo_path="skills/alpha",
-            )
-        ]
-
-    monkeypatch.setattr(skills_handler_module, "fetch_marketplace_skills", fetch_marketplace)
-
-    message = await handle_skills_available(
-        cast("SlashCommandHandler", None),
-        query="missing`query",
+    marketplace_path = tmp_path / "marketplace.json"
+    marketplace_path.write_text(
+        json.dumps(
+            {
+                "plugins": [
+                    {
+                        "name": "alpha",
+                        "repo_url": "https://github.com/example/skills",
+                        "repo_ref": "main",
+                        "repo_path": "skills/alpha",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
     )
 
-    assert "No skills matched query `` missing`query ``." in message
+    message = await handle_skills(
+        _slash_handler(),
+        f"search missing_query --registry {marketplace_path}",
+    )
+
+    assert message.startswith("# skills search")
+    assert "No skills found" in message
 
 
 @pytest.mark.asyncio
@@ -334,3 +331,53 @@ async def test_send_skills_update_emits_start_and_progress() -> None:
     assert progress.status == "completed"
     assert progress.content is not None
     assert "Installed alpha" in str(progress.content)
+
+
+@pytest.mark.asyncio
+async def test_skills_remove_and_update_preserve_acp_slash_options(tmp_path: Path) -> None:
+    empty_dir = tmp_path / "no-such-folder"
+    handler = _slash_handler()
+
+    remove_message = await handle_skills(handler, f"remove missing --skills {empty_dir}")
+    assert remove_message.startswith("# skills remove")
+    assert "Unknown option" not in remove_message
+    assert "No local skills to remove." in remove_message
+
+    update_message = await handle_skills(handler, f"update --skills {empty_dir} --check")
+    assert update_message.startswith("# skills update")
+    assert "Unknown option" not in update_message
+    assert "Skill update check:" in update_message
+
+    parse_error = await handle_skills(handler, "update --skills-dir")
+    assert parse_error == "# skills update\n\nMissing value for --skills-dir"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "argument", "kind"),
+    [
+        ("discover", "example.test weather", None),
+        ("skills", "discover example.test weather", "skill"),
+        ("mcp", "discover example.test weather", "mcp"),
+    ],
+)
+async def test_acp_discovery_routes_use_configured_authority(
+    monkeypatch: pytest.MonkeyPatch, command: str, argument: str, kind: str | None
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from fast_agent.commands.handlers import discover
+    from fast_agent.commands.results import CommandOutcome
+
+    result = CommandOutcome()
+    result.add_message("discovery response")
+    handle = AsyncMock(return_value=result)
+    monkeypatch.setattr(discover, "handle_discover_command", handle)
+    output = await _slash_handler().execute_command(command, argument)
+    assert "discovery response" in output
+    handle.assert_awaited_once()
+    assert handle.await_args is not None
+    kwargs = handle.await_args.kwargs
+    assert kwargs["authority"] == "configured_only"
+    assert kwargs["argument"] == "example.test weather"
+    assert kwargs.get("preset_kind") == kind

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 import time
 import uuid
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
+from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
@@ -22,16 +24,16 @@ from fast_agent.core.exceptions import (
     ServerInitializationError,
     walk_exception_chain,
 )
+from fast_agent.core.exit_status import block_fast_exit, exit_status, mark_exit_ready
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.llm.reasoning_effort import reasoning_setting_telemetry_value
 from fast_agent.mcp.connect_targets import redact_mcp_url
-from fast_agent.mcp.failures import MCPFailure, classify_mcp_failure, render_mcp_failure
 from fast_agent.session.locking import SessionCheckpointBusyError
 from fast_agent.types.llm_stop_reason import LlmStopReason
 from fast_agent.ui.interactive_diagnostics import write_interactive_trace
+from fast_agent.ui.startup_screen import restore_startup_screen, startup_screen
 from fast_agent.utils.commandline import join_commandline
-from fast_agent.utils.filename import sanitize_filename_suffix
-from fast_agent.utils.text import strip_casefold, strip_to_none
+from fast_agent.utils.text import strip_casefold
 from fast_agent.utils.transports import uses_mcp_remote_transport, uses_protocol_stdio
 
 from .harness_startup import (
@@ -74,8 +76,17 @@ from .model_bootstrap import (
 from .model_bootstrap import (
     system_default_reference_is_missing as _system_default_reference_is_missing,
 )
+from .one_shot import cli_runtime_quiet, run_fanout_one_shot_payload
 from .one_shot import run_one_shot_payload as _run_one_shot_payload
+from .output_paths import (
+    build_fan_out_result_paths as _build_fan_out_result_paths,
+)
+from .output_paths import (
+    build_result_file_with_suffix as _build_result_file_with_suffix,
+)
+from .output_paths import split_requested_models
 from .request_builders import resolve_default_instruction
+from .runner import consume_runner_ctrl_c_cancel
 from .session_resume import (
     find_last_assistant_text as _find_last_assistant_text,
 )
@@ -97,8 +108,11 @@ if TYPE_CHECKING:
 
     from mcp_types import ContentBlock
 
+    from fast_agent.config import Settings
     from fast_agent.core.agent_app import AgentApp
     from fast_agent.core.harness import HarnessSession
+    from fast_agent.mcp.failures import MCPFailure
+    from fast_agent.mcp_server_registry import ServerRegistry
     from fast_agent.session.session_manager import SessionManager
     from fast_agent.types import PromptMessageExtended
 
@@ -108,6 +122,7 @@ logger = get_logger(__name__)
 
 __all__ = [
     "_agent_config_defines_startup_model",
+    "_build_result_file_with_suffix",
     "_find_last_assistant_text",
     "_generic_model_prompt_default",
     "_last_used_model_reference",
@@ -196,30 +211,6 @@ def _set_cli_server_overlay_for_selected_agent(
             runtime_mcp_server_names[config.name] = tuple(request.server_list)
 
 
-def _build_result_file_with_suffix(base_file: Path, suffix: str) -> Path:
-    if base_file.suffix:
-        return base_file.with_name(f"{base_file.stem}-{suffix}{base_file.suffix}")
-    return base_file.with_name(f"{base_file.name}-{suffix}")
-
-
-def _build_fan_out_result_paths(
-    result_file: str,
-    fan_out_agent_names: list[str],
-) -> list[tuple[str, Path]]:
-    base_path = Path(result_file)
-    suffix_counts: dict[str, int] = {}
-    exports: list[tuple[str, Path]] = []
-
-    for agent_name in fan_out_agent_names:
-        suffix = sanitize_filename_suffix(agent_name)
-        suffix_counts[suffix] = suffix_counts.get(suffix, 0) + 1
-        if suffix_counts[suffix] > 1:
-            suffix = f"{suffix}-{suffix_counts[suffix]}"
-        exports.append((agent_name, _build_result_file_with_suffix(base_path, suffix)))
-
-    return exports
-
-
 def _build_transient_result_messages(
     request_messages: str | "PromptMessageExtended" | list["PromptMessageExtended"],
     response: "PromptMessageExtended",
@@ -263,23 +254,37 @@ async def _resolve_cli_attachment_blocks(
     return resolved.resources
 
 
+async def _expand_cli_tool_mentions(
+    agent_obj: Any,
+    messages: list["PromptMessageExtended"],
+) -> None:
+    from fast_agent.ptc.mentions import ToolMentionError, expand_agent_tool_mentions
+
+    try:
+        for message in messages:
+            if message.role == "user":
+                await expand_agent_tool_mentions(agent_obj, message)
+    except ToolMentionError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+
 async def _build_cli_message_payload(
     agent_obj: Any,
     message: str,
     attachments: list[str] | None,
 ) -> str | "PromptMessageExtended":
-    blocks = await _resolve_cli_attachment_blocks(agent_obj, attachments)
-    if not blocks:
-        return message
-
     from mcp_types import TextContent
 
     from fast_agent.types import PromptMessageExtended
 
-    return PromptMessageExtended(
+    blocks = await _resolve_cli_attachment_blocks(agent_obj, attachments)
+    payload = PromptMessageExtended(
         role="user",
         content=[TextContent(type="text", text=message), *blocks],
     )
+    await _expand_cli_tool_mentions(agent_obj, [payload])
+    return payload if len(payload.content) > 1 else message
 
 
 async def _build_cli_prompt_file_payload(
@@ -288,10 +293,11 @@ async def _build_cli_prompt_file_payload(
     attachments: list[str] | None,
 ) -> list["PromptMessageExtended"]:
     blocks = await _resolve_cli_attachment_blocks(agent_obj, attachments)
-    if not blocks:
-        return prompt
-
     prompt_with_attachments = [message.model_copy(deep=True) for message in prompt]
+    await _expand_cli_tool_mentions(agent_obj, prompt_with_attachments)
+    if not blocks:
+        return prompt_with_attachments
+
     for message in reversed(prompt_with_attachments):
         if message.role == "user":
             message.content.extend(blocks)
@@ -328,14 +334,37 @@ async def _save_result_history(
     messages_override: list["PromptMessageExtended"] | None = None,
 ) -> None:
     from fast_agent.history.history_exporter import HistoryExporter
-    from fast_agent.mcp.prompt_serialization import save_messages
+    from fast_agent.mcp.prompt_serialization import save_messages, to_json_bytes
+    from fast_agent.ptc.vocabulary import PTC_VOCABULARY_META
+    from fast_agent.tools.tool_surface import ToolExposure, ToolSurfaceProvider
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    agent_obj = agent_app._agent(agent_name)
+    if output_path.suffix.casefold() == ".json" and isinstance(agent_obj, ToolSurfaceProvider):
+        surface = await agent_obj.tool_surface()
+        if surface.programmatic is not None:
+            # Record the actual surface even when the model never calls the code tool.
+            messages = (
+                messages_override if messages_override is not None else agent_obj.message_history
+            )
+            payload = to_json_bytes(
+                messages,
+                metadata={
+                    PTC_VOCABULARY_META: surface.programmatic.vocabulary,
+                    "ptc_functions": [
+                        tool.python_name for tool in surface.exposed(ToolExposure.PROGRAMMATIC)
+                    ],
+                    "ptc_deferred_functions": [
+                        tool.python_name for tool in surface.programmatic_functions(deferred=True)
+                    ],
+                },
+            )
+            await asyncio.to_thread(output_path.write_bytes, payload)
+            return
     if messages_override is not None:
         save_messages(messages_override, str(output_path))
         return
 
-    agent_obj = agent_app._agent(agent_name)
     await HistoryExporter.save(agent_obj, str(output_path))
 
 
@@ -395,15 +424,22 @@ def _enable_atif_child_capture(agent_app: Any, request: AgentRunRequest) -> None
                 agent.config.save_trajectory = True
 
 
+def _current_session_id(
+    session_manager: SessionManager | None,
+    harness_session: HarnessSession | None,
+) -> str | None:
+    if harness_session is not None:
+        return harness_session.id
+    if session_manager is not None and session_manager.current_session is not None:
+        return session_manager.current_session.session_id
+    return None
+
+
 def _live_atif_session_id(
     session_manager: SessionManager | None,
     harness_session: HarnessSession | None,
 ) -> str:
-    if harness_session is not None:
-        return harness_session.id
-    if session_manager is not None and session_manager.current_session is not None:
-        return session_manager.current_session.info.name
-    return f"run_{uuid.uuid4().hex}"
+    return _current_session_id(session_manager, harness_session) or f"run_{uuid.uuid4().hex}"
 
 
 def _live_atif_model_metadata(
@@ -428,7 +464,14 @@ def _live_atif_session_dir(
 
 
 async def _live_atif_tool_definitions(agent_obj: Any) -> list[dict[str, object]] | None:
-    listed = await agent_obj.list_tools()
+    from fast_agent.agents.llm_decorator import LlmDecorator
+
+    # Export the in-memory model tool catalog without recontacting attached MCP servers.
+    # The cached listing also composes local/runtime tools and workflow child tools.
+    if isinstance(agent_obj, LlmDecorator):
+        listed = await agent_obj._list_cached_tools()
+    else:
+        listed = await agent_obj.list_tools()
     definitions: list[dict[str, object]] = [
         {
             "type": "function",
@@ -443,6 +486,52 @@ async def _live_atif_tool_definitions(agent_obj: Any) -> list[dict[str, object]]
     return definitions or None
 
 
+async def _build_live_atif_source(
+    agent_obj: Any,
+    agent_name: str,
+    request: AgentRunRequest,
+    *,
+    session_id: str | Callable[[], str],
+    session_dir: Path | None,
+    transient_messages: list[PromptMessageExtended] | None,
+    extra: dict[str, Any] | Callable[[], dict[str, Any] | None] | None = None,
+    include_child_trajectories: bool = False,
+) -> Any | None:
+    from fast_agent.agents.llm_agent import LlmAgent
+    from fast_agent.session.trace_export_atif import AtifRunSource, live_export_history
+
+    messages = live_export_history(
+        list(agent_obj.message_history),
+        transient_messages,
+        session_dir,
+        agent_name,
+    )
+    if not messages:
+        return None
+    resolved_session_id = session_id if isinstance(session_id, str) else session_id()
+    resolved_extra = extra if extra is None or isinstance(extra, dict) else extra()
+    model_name, provider = _live_atif_model_metadata(agent_obj, request)
+    reasoning = resolve_reasoning_effort(agent_obj.llm)
+    return AtifRunSource(
+        session_id=resolved_session_id,
+        agent_name=agent_name,
+        model_name=model_name,
+        provider=provider,
+        history=messages,
+        message_timestamps=tuple(message.timestamp for message in messages),
+        parent_session_dir=session_dir,
+        tool_definitions=await _live_atif_tool_definitions(agent_obj),
+        extra=resolved_extra,
+        system_prompt=agent_obj.instruction,
+        reasoning_effort=reasoning_setting_telemetry_value(reasoning),
+        transient_child_trajectories=(
+            agent_obj.subagent_trajectory_records
+            if include_child_trajectories and isinstance(agent_obj, LlmAgent)
+            else ()
+        ),
+    )
+
+
 async def _export_live_atif_trajectory(
     agent_app: Any,
     request: AgentRunRequest,
@@ -451,67 +540,63 @@ async def _export_live_atif_trajectory(
     session_manager: SessionManager | None,
     harness_session: HarnessSession | None,
     termination_error: BaseException | None = None,
+    fan_out_agent_names: list[str] | None = None,
 ) -> None:
     if request.trajectory_output is None:
         return
 
-    from fast_agent.agents.llm_agent import LlmAgent
-    from fast_agent.session.trace_export_atif import (
-        AtifRunSource,
-        build_atif_trajectory,
-        live_export_history,
-        write_atif_trajectory,
-    )
+    if fan_out_agent_names is not None:
+        await _export_parallel_atif_trajectory(
+            agent_app,
+            request,
+            fan_out_agent_names,
+            transient_messages_by_agent=transient_messages_by_agent,
+            session_manager=session_manager,
+            harness_session=harness_session,
+        )
+        return
+
+    from fast_agent.session.trace_export_atif import build_atif_trajectory, write_atif_trajectory
 
     agent_obj = agent_app._agent(request.target_agent_name)
-    messages = live_export_history(
-        list(agent_obj.message_history),
-        transient_messages_by_agent.get(agent_obj.name)
-        if transient_messages_by_agent is not None
-        else None,
-        _live_atif_session_dir(session_manager, harness_session),
+
+    def _build_extra() -> dict[str, Any] | None:
+        if termination_error is None:
+            return None
+        return {
+            "termination": {
+                "status": (
+                    "cancelled"
+                    if isinstance(termination_error, (asyncio.CancelledError, KeyboardInterrupt))
+                    else "error"
+                ),
+                "error_type": type(termination_error).__name__,
+                "message": str(termination_error),
+            }
+        }
+
+    source = await _build_live_atif_source(
+        agent_obj,
         agent_obj.name,
+        request,
+        session_id=lambda: (
+            request.atif_session_id or _live_atif_session_id(session_manager, harness_session)
+        ),
+        session_dir=_live_atif_session_dir(session_manager, harness_session),
+        transient_messages=(
+            transient_messages_by_agent.get(agent_obj.name)
+            if transient_messages_by_agent is not None
+            else None
+        ),
+        extra=_build_extra,
+        include_child_trajectories=True,
     )
-    if not messages:
+    if source is None:
         return
-    model_name, provider = _live_atif_model_metadata(agent_obj, request)
-    reasoning = resolve_reasoning_effort(agent_obj.llm)
-    trajectory = build_atif_trajectory(
-        AtifRunSource(
-            session_id=_live_atif_session_id(session_manager, harness_session),
-            agent_name=agent_obj.name,
-            model_name=model_name,
-            provider=provider,
-            history=messages,
-            message_timestamps=tuple(message.timestamp for message in messages),
-            parent_session_dir=_live_atif_session_dir(session_manager, harness_session),
-            tool_definitions=await _live_atif_tool_definitions(agent_obj),
-            extra=(
-                {
-                    "termination": {
-                        "status": (
-                            "cancelled"
-                            if isinstance(
-                                termination_error,
-                                (asyncio.CancelledError, KeyboardInterrupt),
-                            )
-                            else "error"
-                        ),
-                        "error_type": type(termination_error).__name__,
-                        "message": str(termination_error),
-                    }
-                }
-                if termination_error is not None
-                else None
-            ),
-            system_prompt=agent_obj.instruction,
-            reasoning_effort=(reasoning_setting_telemetry_value(reasoning)),
-            transient_child_trajectories=(
-                agent_obj.subagent_trajectory_records if isinstance(agent_obj, LlmAgent) else ()
-            ),
-        )
+    write_atif_trajectory(
+        build_atif_trajectory(source),
+        request.trajectory_output.expanduser().resolve(),
     )
-    write_atif_trajectory(trajectory, request.trajectory_output.expanduser().resolve())
 
 
 async def _export_parallel_atif_trajectory(
@@ -526,42 +611,28 @@ async def _export_parallel_atif_trajectory(
     if request.trajectory_output is None:
         return
     from fast_agent.session.trace_export_atif import (
-        AtifRunSource,
         build_atif_fanout_trajectory,
-        live_export_history,
         write_atif_trajectory,
     )
 
-    session_id = _live_atif_session_id(session_manager, harness_session)
-    sources: list[AtifRunSource] = []
+    session_id = request.atif_session_id or _live_atif_session_id(session_manager, harness_session)
+    session_dir = _live_atif_session_dir(session_manager, harness_session)
+    sources = []
     for agent_name in fan_out_agent_names:
-        agent_obj = agent_app._agent(agent_name)
-        messages = live_export_history(
-            list(agent_obj.message_history),
-            transient_messages_by_agent.get(agent_name)
-            if transient_messages_by_agent is not None
-            else None,
-            _live_atif_session_dir(session_manager, harness_session),
+        source = await _build_live_atif_source(
+            agent_app._agent(agent_name),
             agent_name,
+            request,
+            session_id=session_id,
+            session_dir=session_dir,
+            transient_messages=(
+                transient_messages_by_agent.get(agent_name)
+                if transient_messages_by_agent is not None
+                else None
+            ),
         )
-        if not messages:
-            continue
-        model_name, provider = _live_atif_model_metadata(agent_obj, request)
-        reasoning = resolve_reasoning_effort(agent_obj.llm)
-        sources.append(
-            AtifRunSource(
-                session_id=session_id,
-                agent_name=agent_name,
-                model_name=model_name,
-                provider=provider,
-                history=messages,
-                message_timestamps=tuple(message.timestamp for message in messages),
-                parent_session_dir=_live_atif_session_dir(session_manager, harness_session),
-                tool_definitions=await _live_atif_tool_definitions(agent_obj),
-                system_prompt=agent_obj.instruction,
-                reasoning_effort=(reasoning_setting_telemetry_value(reasoning)),
-            )
-        )
+        if source is not None:
+            sources.append(source)
     if not sources:
         return
     trajectory = build_atif_fanout_trajectory(session_id=session_id, sources=sources)
@@ -632,6 +703,7 @@ async def _run_one_shot_with_failed_atif(
             prompt_payload,
             request,
             structured_source,
+            agent_app=agent_app,
             harness_session=harness_session,
         )
     except BaseException as exc:
@@ -649,7 +721,7 @@ async def _run_one_shot_with_failed_atif(
         except Exception as export_exc:
             logger.warning(
                 "Failed-run ATIF export failed",
-                data={"error_type": type(export_exc).__name__},
+                data={"error_type": type(export_exc).__name__, "error": str(export_exc)},
             )
         raise
 
@@ -661,6 +733,8 @@ async def _export_requested_outputs(
     transient_messages_by_agent: Mapping[str, list[PromptMessageExtended]] | None,
     session_manager: SessionManager | None,
     harness_session: HarnessSession | None,
+    fan_out_agent_names: list[str] | None = None,
+    trace_failure: Exception | None = None,
 ) -> None:
     """Export result history and ATIF independently.
 
@@ -672,6 +746,7 @@ async def _export_requested_outputs(
         await _export_result_histories(
             agent_app,
             request,
+            fan_out_agent_names=fan_out_agent_names,
             transient_messages_by_agent=transient_messages_by_agent,
         )
 
@@ -682,9 +757,10 @@ async def _export_requested_outputs(
             transient_messages_by_agent=transient_messages_by_agent,
             session_manager=session_manager,
             harness_session=harness_session,
+            fan_out_agent_names=fan_out_agent_names,
         )
 
-    failures: list[Exception] = []
+    failures: list[Exception] = [trace_failure] if trace_failure is not None else []
     exporters = (
         ("result_history", export_result_history),
         ("atif", export_atif),
@@ -703,6 +779,7 @@ async def _export_requested_outputs(
                 data={
                     "artifact": artifact,
                     "error_type": type(exc).__name__,
+                    "error": str(exc),
                 },
             )
         else:
@@ -714,14 +791,56 @@ async def _export_requested_outputs(
         raise failures[0]
 
 
+async def _build_one_shot_prompt_payload(
+    agent_obj: Any, request: AgentRunRequest
+) -> str | PromptMessageExtended | list[PromptMessageExtended]:
+    if request.message is not None:
+        return await _build_cli_message_payload(agent_obj, request.message, request.attachments)
+
+    from fast_agent.mcp.prompts.prompt_load import load_prompt
+
+    assert request.prompt_file is not None
+    return await _build_cli_prompt_file_payload(
+        agent_obj, load_prompt(request.prompt_file), request.attachments
+    )
+
+
+async def _run_single_one_shot(
+    agent_app: Any,
+    request: AgentRunRequest,
+    structured_source: Any,
+    *,
+    session_manager: SessionManager | None,
+    harness_session: HarnessSession | None,
+) -> tuple[PromptMessageExtended, dict[str, list[PromptMessageExtended]] | None]:
+    agent_obj = agent_app._agent(request.target_agent_name)
+    history_before = [message.model_copy(deep=True) for message in agent_obj.message_history]
+    prompt_payload = await _build_one_shot_prompt_payload(agent_obj, request)
+    response = await _run_one_shot_with_failed_atif(
+        agent_app,
+        agent_obj,
+        prompt_payload,
+        request,
+        structured_source,
+        history_before=history_before,
+        session_manager=session_manager,
+        harness_session=harness_session,
+    )
+    return response, _transient_result_messages_if_needed(
+        agent_obj, request, history_before, prompt_payload, response
+    )
+
+
 async def _run_cli_flow(
     agent_app: Any,
     request: AgentRunRequest,
+    fan_out_agent_names: list[str] | None = None,
     *,
-    session_manager: "SessionManager | None" = None,
-    harness_session: "HarnessSession | None" = None,
+    session_manager: SessionManager | None = None,
+    harness_session: HarnessSession | None = None,
 ) -> None:
-    from fast_agent.mcp.prompts.prompt_load import load_prompt
+    from fast_agent.session.session_manager import SessionManager as ConcreteSessionManager
+    from fast_agent.trace import TraceError, capture_run
 
     _enable_atif_child_capture(agent_app, request)
 
@@ -739,77 +858,84 @@ async def _run_cli_flow(
             else None
         )
     except ValueError as exc:
+        restore_startup_screen()
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
 
     if harness_session is None:
         await _resume_session_if_requested(agent_app, request)
-    transient_messages_by_agent: dict[str, list[PromptMessageExtended]] | None = None
-    one_shot_response: PromptMessageExtended | None = None
-    interactive_exit = False
-    if request.execution_mode == "one_shot_message":
-        assert request.message is not None
-        agent_obj = agent_app._agent(request.target_agent_name)
-        history_before = [message.model_copy(deep=True) for message in agent_obj.message_history]
-        prompt_payload = await _build_cli_message_payload(
-            agent_obj,
-            request.message,
-            request.attachments,
-        )
-        response = await _run_one_shot_with_failed_atif(
-            agent_app,
-            agent_obj,
-            prompt_payload,
-            request,
-            structured_source,
-            history_before=history_before,
-            session_manager=session_manager,
-            harness_session=harness_session,
-        )
-        one_shot_response = response
-        transient_messages_by_agent = _transient_result_messages_if_needed(
-            agent_obj,
-            request,
-            history_before,
-            prompt_payload,
-            response,
-        )
-    elif request.execution_mode == "one_shot_prompt_file":
-        assert request.prompt_file is not None
-        prompt = load_prompt(request.prompt_file)
-        agent_obj = agent_app._agent(request.target_agent_name)
-        history_before = [message.model_copy(deep=True) for message in agent_obj.message_history]
-        prompt_payload = await _build_cli_prompt_file_payload(
-            agent_obj,
-            prompt,
-            request.attachments,
-        )
-        response = await _run_one_shot_with_failed_atif(
-            agent_app,
-            agent_obj,
-            prompt_payload,
-            request,
-            structured_source,
-            history_before=history_before,
-            session_manager=session_manager,
-            harness_session=harness_session,
-        )
-        one_shot_response = response
-        transient_messages_by_agent = _transient_result_messages_if_needed(
-            agent_obj,
-            request,
-            history_before,
-            prompt_payload,
-            response,
-        )
-    else:
-        await _run_interactive_with_interrupt_recovery(
-            agent_app,
-            request,
-            session_manager=session_manager,
-            harness_session=harness_session,
-        )
-        interactive_exit = True
+
+    default_name = "parallel" if fan_out_agent_names is not None else request.agent_name or "agent"
+    transient_messages_by_agent = None
+    one_shot_response = None
+    completed = False
+    trace_failure = None
+    if request.atif2_output is not None:
+        request.atif_session_id = _live_atif_session_id(session_manager, harness_session)
+    try:
+        async with (
+            capture_run(
+                request.atif2_output,
+                agent_name=request.target_agent_name or default_name,
+                session_id=request.atif_session_id,
+                exclude_tool_errors=request.atif2_exclude_tool_errors,
+                parent=request.atif_parent,
+            ) as capture,
+            AsyncExitStack() as stack,
+        ):
+            if capture is not None:
+                from fast_agent.session.subagent_runs import trace_active_hc_worker
+
+                manager = session_manager or (
+                    harness_session.session_manager if harness_session is not None else None
+                )
+                trace_active_hc_worker(manager)
+                if isinstance(manager, ConcreteSessionManager):
+                    stack.enter_context(manager.advertise_trace(capture.context))
+            if request.is_repl:
+                # A normal UI exit must not mark the run failed or mask a writer error.
+                with suppress(PromptExitError):
+                    await _run_interactive_with_interrupt_recovery(
+                        agent_app,
+                        request,
+                        session_manager=session_manager,
+                        harness_session=harness_session,
+                        parallel=fan_out_agent_names is not None,
+                    )
+            elif fan_out_agent_names is not None:
+                transient_messages_by_agent = await _run_parallel_one_shot(agent_app, request)
+            else:
+                one_shot_response, transient_messages_by_agent = await _run_single_one_shot(
+                    agent_app,
+                    request,
+                    structured_source,
+                    session_manager=session_manager,
+                    harness_session=harness_session,
+                )
+            completed = True
+    except TraceError as exc:
+        if not completed:
+            raise
+        # Finalization failed after execution. Still attempt both independent exports.
+        trace_failure = exc
+    except BaseException as exc:
+        # Single one-shots already attempted v1 with their transient prompt.
+        if request.trajectory_output and (request.is_repl or fan_out_agent_names is not None):
+            try:
+                await _export_live_atif_trajectory(
+                    agent_app,
+                    request,
+                    transient_messages_by_agent=None,
+                    session_manager=session_manager,
+                    harness_session=harness_session,
+                    fan_out_agent_names=fan_out_agent_names,
+                    termination_error=exc,
+                )
+            except Exception as export_exc:
+                logger.warning(
+                    "Failed-run ATIF export failed", data={"error_type": type(export_exc).__name__}
+                )
+        raise
 
     await _export_requested_outputs(
         agent_app,
@@ -817,10 +943,13 @@ async def _run_cli_flow(
         transient_messages_by_agent=transient_messages_by_agent,
         session_manager=session_manager,
         harness_session=harness_session,
+        fan_out_agent_names=fan_out_agent_names,
+        trace_failure=trace_failure,
     )
     if one_shot_response is not None and one_shot_response.stop_reason == LlmStopReason.ERROR:
         raise typer.Exit(1)
-    if interactive_exit:
+    mark_exit_ready("outputs")
+    if request.is_repl:
         raise PromptExitError("User requested to exit fast-agent session")
 
 
@@ -830,6 +959,7 @@ async def _run_interactive_with_interrupt_recovery(
     *,
     session_manager: "SessionManager | None" = None,
     harness_session: "HarnessSession | None" = None,
+    parallel: bool = False,
 ) -> None:
     ctrl_c_exit_window_seconds = 2.0
     ctrl_c_deadline: float | None = None
@@ -837,22 +967,34 @@ async def _run_interactive_with_interrupt_recovery(
     while True:
         try:
             write_interactive_trace("cli.interactive.enter", agent=request.target_agent_name)
+            live_kwargs: dict[str, Any] = {}
+            if parallel:
+                live_kwargs["pretty_print_parallel"] = True
+            if request.quiet:
+                live_kwargs["live"] = False
+            elif request.live is not None:
+                live_kwargs["live"] = request.live
+            if request.live_mode is not None:
+                live_kwargs["live_mode"] = request.live_mode
             await agent_app.interactive(
                 agent_name=request.target_agent_name,
                 session_manager=session_manager,
                 harness_session=harness_session,
+                **live_kwargs,
             )
+            task = asyncio.current_task()
+            if task is not None and task.cancelling() > 0:
+                raise asyncio.CancelledError
             write_interactive_trace("cli.interactive.return", agent=request.target_agent_name)
             return
         except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if not consume_runner_ctrl_c_cancel(task):
+                raise
             write_interactive_trace(
                 "cli.interactive.cancelled_error",
                 agent=request.target_agent_name,
             )
-            task = asyncio.current_task()
-            if task is not None:
-                while task.uncancel() > 0:
-                    pass
             await asyncio.sleep(0)
         except KeyboardInterrupt:
             now = time.monotonic()
@@ -897,12 +1039,50 @@ def _transient_result_messages_if_needed(
     return {agent_obj.name: _build_transient_result_messages(prompt_payload, response)}
 
 
+async def _pick_startup_model(request: AgentRunRequest, settings: Settings) -> str:
+    from fast_agent.ui.model_picker_state import StartupSession
+
+    initial = _resolve_model_picker_initial_selection(settings=settings)
+    choice = await _select_model_from_picker(
+        request,
+        config_payload=settings.model_dump(),
+        initial_provider=initial.provider,
+        initial_model_spec=initial.model_spec,
+    )
+    if isinstance(choice, StartupSession):
+        # Resume exactly what was shown, even if a newer session has appeared.
+        request.force_model_picker = False
+        request.resume = choice.session_id
+        request.model = await _resume_bootstrap_model(request)
+        return "session resumption"
+
+    request.model = choice
+    _persist_model_picker_last_used_selection(request, settings=settings, model_spec=choice)
+    return "model picker"
+
+
 async def _select_startup_model_if_needed(request: AgentRunRequest) -> str | None:
-    if request.model is not None:
+    if request.force_model_picker:
+        settings = _load_request_settings(request)
+        can_prompt_for_model = _should_prompt_for_model_picker(
+            request,
+            stdin_is_tty=sys.stdin.isatty(),
+            stdout_is_tty=sys.stdout.isatty(),
+        )
+        if not can_prompt_for_model:
+            raise AgentConfigError(
+                "Interactive model picker requires a terminal.",
+                "Pass an explicit model with --model <model> when running non-interactively.",
+            )
+        return await _pick_startup_model(request, settings)
+
+    if request.model is not None and (request.resume is None or "," in request.model):
         return None
 
     if request.resume is not None:
-        request.model = _resume_bootstrap_model(request)
+        request.model = await _resume_bootstrap_model(request)
+        if request.resume_model_override:
+            return None  # The CLI supplied the replacement, not the snapshot.
         # Resuming a session: the persisted session snapshot owns the model
         # (restored by session hydration during run). Showing the startup
         # picker here is both misleading and ineffective -- its selection is
@@ -914,17 +1094,24 @@ async def _select_startup_model_if_needed(request: AgentRunRequest) -> str | Non
         # mirroring the notices shown for other model sources.
         return "session resumption"
 
+    from fast_agent.integrations.hc_children import is_hc_child_terminal
+
     settings = _load_request_settings(request)
-    can_prompt_for_model = _should_prompt_for_model_picker(
-        request,
-        stdin_is_tty=sys.stdin.isatty(),
-        stdout_is_tty=sys.stdout.isatty(),
+    hc_child = await asyncio.to_thread(is_hc_child_terminal)
+    can_prompt_for_model = (
+        False
+        if hc_child
+        else _should_prompt_for_model_picker(
+            request,
+            stdin_is_tty=sys.stdin.isatty(),
+            stdout_is_tty=sys.stdout.isatty(),
+        )
     )
     startup_model_defined_by_card = _explicit_agent_cards_define_startup_model(
         request,
         model_references=settings.model_references,
         system_default_requires_explicit=(
-            can_prompt_for_model
+            (can_prompt_for_model or hc_child)
             and _system_default_reference_is_missing(_settings_model_references(settings))
         ),
     )
@@ -938,42 +1125,52 @@ async def _select_startup_model_if_needed(request: AgentRunRequest) -> str | Non
         model_references=settings.model_references,
     )
 
-    if not startup_model_defined_by_card and _should_prompt_for_unpinned_system_default(
-        settings, can_prompt=can_prompt_for_model
+    needs_unpinned_default = not startup_model_defined_by_card and (
+        _should_prompt_for_unpinned_system_default(settings, can_prompt=True)
+    )
+
+    if (
+        hc_child
+        and not startup_model_defined_by_card
+        and (needs_unpinned_default or resolved_model.source is None)
     ):
-        initial_selection = _resolve_model_picker_initial_selection(settings=settings)
-        request.model = await _select_model_from_picker(
-            request,
-            config_payload=settings.model_dump(),
-            initial_provider=initial_selection.provider,
-            initial_model_spec=initial_selection.model_spec,
-        )
-        _persist_model_picker_last_used_selection(
-            request,
-            settings=settings,
-            model_spec=request.model,
-        )
-        return "model picker"
+        return await _resolve_hc_child_fallback_model(request, settings=settings)
+
+    if can_prompt_for_model and needs_unpinned_default:
+        return await _pick_startup_model(request, settings)
 
     if resolved_model.source is not None or startup_model_defined_by_card:
         return None
 
     if can_prompt_for_model:
-        initial_selection = _resolve_model_picker_initial_selection(settings=settings)
-        request.model = await _select_model_from_picker(
-            request,
-            config_payload=settings.model_dump(),
-            initial_provider=initial_selection.provider,
-            initial_model_spec=initial_selection.model_spec,
-        )
-        _persist_model_picker_last_used_selection(
-            request,
-            settings=settings,
-            model_spec=request.model,
-        )
-        return "model picker"
+        return await _pick_startup_model(request, settings)
 
     return None
+
+
+async def _resolve_hc_child_fallback_model(
+    request: AgentRunRequest,
+    *,
+    settings: Any,
+) -> str:
+    """Resolve a startup model for a headless ``hc`` child without opening a TUI picker."""
+    from fast_agent.cli.runtime.hc_recovery import resolve_hc_parent_session
+
+    hc_parent = await asyncio.to_thread(resolve_hc_parent_session, request)
+    if hc_parent is not None and hc_parent.parent_model:
+        request.model = hc_parent.parent_model
+        return "hc parent session"
+
+    last_used = _last_used_model_reference(_settings_model_references(settings))
+    if last_used is not None:
+        request.model = last_used
+        return "last used model"
+
+    raise AgentConfigError(
+        "No model configured for headless hc child startup.",
+        "Pass --model <provider.model> when launching fast-agent via hc run "
+        "(or configure default_model).",
+    )
 
 
 def _serve_permissions_enabled(request: AgentRunRequest) -> bool:
@@ -1019,21 +1216,72 @@ def _apply_cli_subagent_overrides(fast: Any, request: AgentRunRequest) -> None:
         )
 
 
+def _apply_cli_image_gen_overrides(fast: Any, request: AgentRunRequest) -> None:
+    """Apply CLI --image-gen / --image-gen-model overrides to registered agents."""
+    from fast_agent.agents.agent_types import AgentConfig
+
+    if request.image_gen is None and request.image_gen_model is None:
+        return
+
+    override: bool | str = (
+        request.image_gen_model if request.image_gen_model is not None else bool(request.image_gen)
+    )
+    fast._cli_image_gen_override = override
+    for agent_data in fast.agents.values():
+        config = agent_data.get("config")
+        if not isinstance(config, AgentConfig):
+            continue
+        if bool(agent_data.get("tool_only", False)):
+            continue
+        config.image_gen = override
+
+
 def _build_fast_agent(request: AgentRunRequest):
     from fast_agent import FastAgent
+    from fast_agent.constants import NONINTERACTIVE_ENVIRONMENT_INSTRUCTION
 
-    return FastAgent(
+    runtime_quiet = request.mode == "serve" or cli_runtime_quiet(request)
+    fast = FastAgent(
         name=request.name,
         config_path=request.config_path,
         ignore_unknown_args=True,
         parse_cli_args=False,
-        quiet=request.mode == "serve" or request.quiet,
+        quiet=runtime_quiet,
         skills_directory=request.skills_directory,
         home=request.home,
         workspace=request.workspace,
         no_home=request.no_home,
         isolated=request.isolated,
     )
+    if request.mode == "serve" or request.isolated:
+        fast._settings._herdr_override = False
+    else:
+        fast._settings._herdr_interactive = request.is_repl
+        # One-shot runs require an explicit --herdr even when a card or config opts in.
+        fast._settings._herdr_override = request.herdr if request.is_repl else bool(request.herdr)
+        fast._settings._herdr_worker_parent = request.herdr_worker_parent
+
+    fast._settings._parallel_stdio_startup = request.mode == "interactive" and not request.is_repl
+    if not request.is_repl and not runtime_quiet and fast._settings.logger.show_chat:
+        # Scrollback installs its own event-bus listener. Prevent the Rich dock
+        # from painting during Core.initialize before scrollback owns stdout.
+        fast._settings.logger.progress_display = False
+
+    # --resume and explicit models skip the picker. Resolve the display before
+    # Core.initialize starts Rich progress, using the instance's actual config.
+    screen = startup_screen.get()
+    if (
+        screen is not None
+        and request.repl_live_mode(fast._settings.tui) == "fullscreen"
+        and sys.stdin.isatty()
+        and sys.stdout.isatty()
+        and os.environ.get("TERM", "").lower() != "dumb"
+    ):
+        screen.expecting_workbench = True
+
+    if request.execution_mode in {"one_shot_message", "one_shot_prompt_file"}:
+        fast.set_prompt_context({"env:noninteractive": NONINTERACTIVE_ENVIRONMENT_INSTRUCTION})
+    return fast
 
 
 def _apply_fast_args(
@@ -1056,12 +1304,21 @@ def _apply_fast_args(
     fast.args.card_tools = request.card_tools
     fast.args.subagents = request.subagents
     fast.args.subagent_model = request.subagent_model
+    fast.args.image_gen = request.image_gen
+    fast.args.image_gen_model = request.image_gen_model
     fast.args.agent = request.target_agent_name or request.agent_name or "agent"
 
 
 async def _apply_runtime_context_overrides(fast: Any, request: AgentRunRequest) -> None:
     if not (
-        request.no_home or request.shell_runtime or request.no_shell or request.prefer_local_shell
+        request.no_home
+        or request.shell_runtime
+        or request.no_shell
+        or request.prefer_local_shell
+        or request.acp_client_tools is not None
+        or request.ptc is not None
+        or request.ptc_search is not None
+        or request.ptc_search_forced
     ):
         return
 
@@ -1076,6 +1333,14 @@ async def _apply_runtime_context_overrides(fast: Any, request: AgentRunRequest) 
         context.no_shell = True
     if request.prefer_local_shell and config is not None:
         config.shell_execution.prefer_local_shell = True
+    if request.acp_client_tools is not None and config is not None:
+        config.acp.use_client_tools = request.acp_client_tools
+    if request.ptc is not None:
+        context.ptc_enabled = request.ptc
+    if request.ptc_search is not None:
+        context.ptc_search = request.ptc_search
+    if request.ptc_search_forced:
+        context.ptc_search_forced = True
 
 
 async def _add_cli_servers(fast: Any, request: AgentRunRequest) -> None:
@@ -1197,14 +1462,6 @@ def _build_card_cli_agent(
     return cli_agent
 
 
-def _split_requested_models(model: str) -> list[str]:
-    return [
-        model_name
-        for raw_model_name in model.split(",")
-        if (model_name := strip_to_none(raw_model_name)) is not None
-    ]
-
-
 def _define_model_fanout_agents(
     fast: Any,
     models: list[str],
@@ -1261,13 +1518,15 @@ def _define_parallel_agent(fast: Any, fan_out_agents: list[str]) -> None:
 
 
 async def _run_parallel_target_one_shot(
+    agent_app: Any,
     agent_obj: Any,
     request: AgentRunRequest,
     prompt_payload: Any,
 ) -> dict[str, list["PromptMessageExtended"]] | None:
     history_before = [message.model_copy(deep=True) for message in agent_obj.message_history]
-    response = await agent_obj.generate(prompt_payload)
-    print(response.last_text() or "")
+    response = await _run_one_shot_payload(
+        agent_obj, prompt_payload, request, None, agent_app=agent_app
+    )
     if request.result_file and not _response_was_persisted(
         history_before,
         agent_obj.message_history,
@@ -1282,99 +1541,19 @@ async def _run_parallel_target_one_shot(
     return None
 
 
-async def _run_parallel_message(
+async def _run_parallel_one_shot(
     agent_app: Any,
     request: AgentRunRequest,
 ) -> dict[str, list["PromptMessageExtended"]] | None:
-    assert request.message is not None
     if request.target_agent_name:
         agent_obj = agent_app._agent(request.target_agent_name)
-        prompt_payload = await _build_cli_message_payload(
-            agent_obj,
-            request.message,
-            request.attachments,
-        )
-        return await _run_parallel_target_one_shot(agent_obj, request, prompt_payload)
+        prompt_payload = await _build_one_shot_prompt_payload(agent_obj, request)
+        return await _run_parallel_target_one_shot(agent_app, agent_obj, request, prompt_payload)
 
-    from fast_agent.ui.console_display import ConsoleDisplay
-
-    prompt_payload = await _build_cli_message_payload(
-        agent_app.parallel,
-        request.message,
-        request.attachments,
-    )
-    await agent_app.parallel.send(prompt_payload)
-    ConsoleDisplay(config=None).show_parallel_results(agent_app.parallel)
+    parallel_agent = agent_app.parallel
+    prompt_payload = await _build_one_shot_prompt_payload(parallel_agent, request)
+    await run_fanout_one_shot_payload(agent_app, parallel_agent, prompt_payload, request)
     return None
-
-
-async def _run_parallel_prompt_file(
-    agent_app: Any,
-    request: AgentRunRequest,
-) -> dict[str, list["PromptMessageExtended"]] | None:
-    assert request.prompt_file is not None
-    from fast_agent.mcp.prompts.prompt_load import load_prompt
-
-    prompt = load_prompt(request.prompt_file)
-    if request.target_agent_name:
-        agent_obj = agent_app._agent(request.target_agent_name)
-        prompt_payload = await _build_cli_prompt_file_payload(
-            agent_obj,
-            prompt,
-            request.attachments,
-        )
-        return await _run_parallel_target_one_shot(agent_obj, request, prompt_payload)
-
-    from fast_agent.ui.console_display import ConsoleDisplay
-
-    prompt_payload = await _build_cli_prompt_file_payload(
-        agent_app.parallel,
-        prompt,
-        request.attachments,
-    )
-    await agent_app.parallel.generate(prompt_payload)
-    ConsoleDisplay(config=None).show_parallel_results(agent_app.parallel)
-    return None
-
-
-async def _run_parallel_cli_flow(
-    agent_app: Any,
-    request: AgentRunRequest,
-    fan_out_agent_names: list[str],
-    *,
-    session_manager: "SessionManager | None" = None,
-    harness_session: "HarnessSession | None" = None,
-) -> None:
-    _enable_atif_child_capture(agent_app, request)
-    if harness_session is None:
-        await _resume_session_if_requested(agent_app, request)
-    transient_messages_by_agent: dict[str, list["PromptMessageExtended"]] | None = None
-    if request.execution_mode == "one_shot_message":
-        transient_messages_by_agent = await _run_parallel_message(agent_app, request)
-    elif request.execution_mode == "one_shot_prompt_file":
-        transient_messages_by_agent = await _run_parallel_prompt_file(agent_app, request)
-    else:
-        await agent_app.interactive(
-            agent_name=request.target_agent_name,
-            pretty_print_parallel=True,
-            session_manager=session_manager,
-            harness_session=harness_session,
-        )
-
-    await _export_result_histories(
-        agent_app,
-        request,
-        fan_out_agent_names=fan_out_agent_names,
-        transient_messages_by_agent=transient_messages_by_agent,
-    )
-    await _export_parallel_atif_trajectory(
-        agent_app,
-        request,
-        fan_out_agent_names,
-        transient_messages_by_agent=transient_messages_by_agent,
-        session_manager=session_manager,
-        harness_session=harness_session,
-    )
 
 
 def _build_multi_model_cli_agent(
@@ -1385,7 +1564,7 @@ def _build_multi_model_cli_agent(
     assert request.model is not None
     fan_out_agents = _define_model_fanout_agents(
         fast,
-        _split_requested_models(request.model),
+        split_requested_models(request.model),
         request,
         instruction,
     )
@@ -1398,7 +1577,7 @@ def _build_multi_model_cli_agent(
             fast,
             request,
             fan_out_agents,
-            flow=_run_parallel_cli_flow,
+            flow=_run_cli_flow,
         )
 
     return cli_agent
@@ -1444,6 +1623,7 @@ async def _run_initialized_agent_request(
         _validate_target_agent_name(fast, request)
 
     _apply_cli_subagent_overrides(fast, request)
+    _apply_cli_image_gen_overrides(fast, request)
 
     if request.mode == "serve":
         await fast.app.initialize()
@@ -1460,17 +1640,70 @@ async def _run_initialized_agent_request(
             port=request.port,
             instance_scope=request.instance_scope,
             permissions_enabled=serve_permissions_enabled,
+            use_client_tools=request.acp_client_tools,
             managed_mcp_agent_names=request.managed_mcp_agent_names,
         )
+    elif status := _early_workbench_status(fast, request):
+        from fast_agent.ui.live.startup_workbench import startup_workbench
+
+        model = request.model
+        if not model and not request.agent_cards:
+            model = fast.config.get("default_model")
+        async with startup_workbench(
+            default_agent=fast.args.agent, status=status, model=model, settings=fast._settings
+        ) as startup:
+            # The agent imports the MCP SDK even without configured servers. Keep
+            # cold imports off the input loop, but create clients in the owning task.
+            await asyncio.to_thread(import_module, "fast_agent.agents.mcp_agent")
+            startup.capture_prompts()
+            await cli_agent()
     else:
+        # Unidentified servers may need the primary screen and ordinary stdin.
+        screen = startup_screen.get()
+        if screen is not None and screen.expecting_workbench:
+            screen.fallback()
         await cli_agent()
 
 
-async def _rollback_cli_startup(fast: Any, request: AgentRunRequest) -> None:
+def _early_workbench_status(fast: Any, request: AgentRunRequest) -> str | None:
+    """Show a composer before agent setup when startup won't need stdin.
+
+    Questions and browser authentication from MCP servers are answered inside
+    the workbench. Servers we can't identify stay on the normal startup path.
+    """
+    screen = startup_screen.get()
+    if screen is None or not screen.expecting_workbench:
+        return None
+
+    names = set(request.server_list or ())
+    for agent in fast.agents.values():
+        names.update(getattr(agent.get("config"), "servers", None) or ())
+
+    registry = _server_registry(fast)
+    configured = fast.config.get("mcp", {}).get("servers", {})
+    connecting = False
+    for name in names:
+        server = (request.startup_mcp_servers or {}).get(name)
+        if server is None and registry is not None:
+            server = registry.get_server_config(name)
+        config = server.model_dump() if server is not None else configured.get(name)
+        if config is None:
+            return None
+        if config.get("load_on_start", True) and config.get("management") != "provider":
+            connecting = True
+    return "Connecting tools" if connecting else "Starting agent"
+
+
+def _server_registry(fast: Any) -> ServerRegistry | None:
+    """The core's server registry, or None once the core is disposed or never initialized."""
     try:
-        registry = fast.app.context.server_registry
+        return fast.app.context.server_registry
     except RuntimeError:
-        registry = None
+        return None
+
+
+async def _rollback_cli_startup(fast: Any, request: AgentRunRequest) -> None:
+    registry = _server_registry(fast)
     if registry is not None:
         for server_name in request.startup_mcp_servers or ():
             registry.remove_runtime(server_name, owner=_cli_startup_owner(request))
@@ -1532,11 +1765,17 @@ def _classify_cli_mcp_failure(
         )
     else:
         surface = "harness_startup"
-        registry = fast.app.context.server_registry
-        registry_origin = registry.get_server_origin(server_name) if server_name else None
+        registry = _server_registry(fast)
+        registry_origin = (
+            registry.get_server_origin(server_name)
+            if registry is not None and server_name
+            else None
+        )
         origin = registry_origin if registry_origin in {"central", "card"} else "session"
         input_ref = request.config_path or server_name or "MCP configuration"
         explicit_auth = False
+
+    from fast_agent.mcp.failures import classify_mcp_failure
 
     return classify_mcp_failure(
         cause,
@@ -1549,11 +1788,69 @@ def _classify_cli_mcp_failure(
     )
 
 
+async def _apply_herdr_template_role(request: AgentRunRequest) -> None:
+    # Templates own their command line; hc records the worker role on the terminal.
+    from fast_agent.integrations.hc_children import hc_environment, read_hc_self_info
+
+    if hc_environment() is None:
+        return
+    info = await asyncio.to_thread(read_hc_self_info)
+    if info is None:
+        info = await asyncio.to_thread(read_hc_self_info)
+    if info is None:
+        # A failed lookup cannot distinguish a coordinator from a delegated template.
+        logger.warning("Cannot verify hc terminal role; disabling Herdr tools and subagents.")
+        request.herdr = False
+    elif info.delegated_worker:
+        request.herdr_worker_parent = info.parent
+    else:
+        return
+    request.subagents = False
+    request.subagent_model = None
+
+
 async def run_agent_request(request: AgentRunRequest) -> None:
     """Run the normalized CLI request."""
+    from fast_agent.cli.runtime.hc_recovery import (
+        resolve_hc_startup_recovery,
+        should_check_hc_recovery,
+    )
+    from fast_agent.cli.runtime.program_resume import build_cli_resume_command
+    from fast_agent.integrations.herdr_lifecycle import herdr_startup_hold
+    from fast_agent.integrations.program_resume import (
+        clear_program_resume,
+        configure_program_resume,
+    )
+
+    if request.live is True:
+        if (
+            not (sys.stdin.isatty() and sys.stdout.isatty())
+            or os.environ.get("TERM", "").lower() == "dumb"
+        ):
+            typer.echo(
+                "--live requires an interactive TTY (non-dumb TERM with TTY stdin/stdout).",
+                err=True,
+            )
+            raise SystemExit(1)
+
+    if request.mode == "interactive" and request.is_repl and not request.herdr_worker_parent:
+        await _apply_herdr_template_role(request)
+
+    if request.mode == "interactive" and request.is_repl and not request.no_home:
+        configure_program_resume(lambda session_id: build_cli_resume_command(request, session_id))
+    else:
+        configure_program_resume(None)
+
     try:
+        if should_check_hc_recovery(request):
+            with herdr_startup_hold():
+                await resolve_hc_startup_recovery(request)
         startup_model_source_override = await _select_startup_model_if_needed(request)
+        request.resume_endpoint = None  # Drop startup-only connection options, including raw auth.
+    except PromptExitError as exc:
+        raise SystemExit(0) from exc
     except SessionCheckpointBusyError as exc:
+        restore_startup_screen()
         typer.echo(str(exc), err=True)
         raise SystemExit(1) from exc
     serve_permissions_enabled = _serve_permissions_enabled(request)
@@ -1561,6 +1858,22 @@ async def run_agent_request(request: AgentRunRequest) -> None:
     _configure_stdio_server_console(request)
 
     fast = _build_fast_agent(request)
+    if (status := exit_status.get()) is not None:
+        settings = fast._settings
+        if request.schema_model:
+            block_fast_exit("python.schema")
+        if settings.otel and settings.otel.enabled:
+            block_fast_exit("telemetry")
+        if status.policy == "auto" and (
+            request.reload
+            or request.watch
+            or request.environment
+            or settings.default_environment != "local"
+            or settings._plugin_tools
+            or settings._plugin_post_user_turn
+            or settings._plugin_tool_call_review
+        ):
+            block_fast_exit("custom_configuration")
     _apply_fast_args(
         fast,
         request,
@@ -1577,7 +1890,15 @@ async def run_agent_request(request: AgentRunRequest) -> None:
             instruction=instruction,
             serve_permissions_enabled=serve_permissions_enabled,
         )
+        clear_program_resume()
+    except SystemExit as exc:
+        if exc.code in (None, 0):
+            clear_program_resume()
+        # Already reported (the harness renders startup errors before exiting).
+        await _rollback_cli_startup(fast, request)
+        raise
     except BaseException as exc:
+        restore_startup_screen()
         failure = _classify_cli_mcp_failure(
             fast,
             request,
@@ -1586,6 +1907,8 @@ async def run_agent_request(request: AgentRunRequest) -> None:
         )
         await _rollback_cli_startup(fast, request)
         if failure is not None:
+            from fast_agent.mcp.failures import render_mcp_failure
+
             typer.echo(render_mcp_failure(failure, output_format="cli"), err=True)
             raise SystemExit(1) from exc
         raise

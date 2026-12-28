@@ -97,7 +97,7 @@ def _extract_alert_flags_from_meta(blocks: Sequence[ContentBlock] | None) -> set
     return flags
 
 
-def _resolve_alert_flags_from_history(
+def resolve_alert_flags_from_history(
     message_history: "Sequence[PromptMessageExtended]",
 ) -> set[str]:
     """Resolve TDV alert flags from persisted conversation history."""
@@ -123,3 +123,6 @@ def _resolve_alert_flags_from_history(
         alert_flags.add("T")
 
     return alert_flags
+
+
+_resolve_alert_flags_from_history = resolve_alert_flags_from_history

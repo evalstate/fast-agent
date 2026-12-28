@@ -11,57 +11,113 @@ from fast_agent.core.exceptions import ModelConfigError
 @dataclass(frozen=True)
 class CopilotModelSpec:
     model_id: str
-    wire_api: Literal["messages", "responses"]
+    wire_api: Literal["messages", "responses", "chat_completions"]
     supports_named_tool_choice: bool
     transports: tuple[Literal["sse", "websocket"], ...]
     supports_web_search: bool = False
+    supports_threshold_compaction: bool = False
+    """Anthropic threshold compaction passes the gateway (on-demand compaction does not)."""
+    supports_native_compaction: bool = False
+    """OpenAI ``compaction_trigger`` checkpoints pass the gateway."""
+    max_prompt_images: int | None = None
+    max_prompt_image_bytes: int | None = None
+    max_prompt_tokens: int | None = None
 
+
+def _messages_model(
+    model_id: str, named_tool_choice: bool, *, threshold_compaction: bool = True
+) -> CopilotModelSpec:
+    """Messages-route contract with opt-out for unverified threshold compaction."""
+    return CopilotModelSpec(
+        model_id,
+        "messages",
+        named_tool_choice,
+        ("sse",),
+        supports_threshold_compaction=threshold_compaction,
+    )
+
+
+def _responses_model(
+    model_id: str,
+    *,
+    web_search: bool = True,
+    websocket: bool = True,
+    native_compaction: bool = True,
+    max_prompt_images: int | None = None,
+) -> CopilotModelSpec:
+    return CopilotModelSpec(
+        model_id,
+        "responses",
+        True,
+        ("sse", "websocket") if websocket else ("sse",),
+        supports_web_search=web_search,
+        supports_native_compaction=native_compaction,
+        max_prompt_images=max_prompt_images,
+    )
+
+
+def _gemini_model(model_id: str) -> CopilotModelSpec:
+    # Confirmed by Copilot /models; no native Google wire features implied.
+    return CopilotModelSpec(
+        model_id,
+        "chat_completions",
+        False,
+        ("sse",),
+        max_prompt_images=10,
+        max_prompt_image_bytes=3_145_728,
+        max_prompt_tokens=936_000 if model_id == "gemini-4-carbon" else 983_040,
+    )
+
+
+COPILOT_PICKER_MODELS: Final = (
+    _messages_model("claude-fable-5.2", False),
+    _messages_model("claude-opus-5.6", False, threshold_compaction=False),
+    _messages_model("claude-sonnet-5.6", False, threshold_compaction=False),
+    _messages_model("claude-opus-5.5", False),
+    _messages_model("claude-sonnet-5.5", False),
+    _messages_model("claude-haiku-5.5", True),
+    # Copilot Responses: web search and checkpoint replay verified 2026-12-12.
+    _responses_model("gpt-6.3-astra"),
+    # GPT-6.2 web search verified 2026-12-12; native compaction remains unverified.
+    _responses_model("gpt-6.2-astra", native_compaction=False),
+    _responses_model("gpt-6.2-sol", native_compaction=False),
+    _responses_model("gpt-6-astra", max_prompt_images=50),
+    *(
+        _responses_model(model_id)
+        for model_id in (
+            "gpt-6.1-sol",
+            "gpt-6.1-terra",
+            "gpt-6-luna",
+        )
+    ),
+    _gemini_model("gemini-4-carbon"),
+    _gemini_model("gemini-4-neon"),
+    _gemini_model("gemini-helium"),
+    _gemini_model("gemini-4-argon"),
+    # xAI on the Copilot gateway: SSE only, and no compaction_trigger support.
+    *(
+        _responses_model(model_id, websocket=False, native_compaction=False)
+        for model_id in ("grok-4.7", "grok-4.6")
+    ),
+)
 
 COPILOT_MODELS: Final[Mapping[str, CopilotModelSpec]] = MappingProxyType(
     {
         spec.model_id: spec
         for spec in (
-            CopilotModelSpec("claude-fable-5.1", "messages", False, ("sse",)),
-            CopilotModelSpec("claude-opus-5.5", "messages", False, ("sse",)),
-            CopilotModelSpec("claude-sonnet-5.5", "messages", False, ("sse",)),
-            CopilotModelSpec("claude-opus-4-8", "messages", True, ("sse",)),
-            CopilotModelSpec("claude-opus-5", "messages", True, ("sse",)),
-            CopilotModelSpec("claude-sonnet-5", "messages", True, ("sse",)),
-            CopilotModelSpec("claude-haiku-4.5", "messages", True, ("sse",)),
-            CopilotModelSpec("claude-haiku-5.5", "messages", True, ("sse",)),
-            CopilotModelSpec("claude-fable-5", "messages", True, ("sse",)),
-            CopilotModelSpec(
-                "gpt-6-astra",
-                "responses",
-                True,
-                ("sse", "websocket"),
-                supports_web_search=True,
-            ),
-            *(
-                CopilotModelSpec(
-                    model_id,
-                    "responses",
-                    True,
-                    ("sse", "websocket"),
-                    supports_web_search=True,
-                )
-                for model_id in ("gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna")
-            ),
-            CopilotModelSpec(
-                "gpt-5.6-sol",
-                "responses",
-                True,
-                ("sse", "websocket"),
-                supports_web_search=True,
-            ),
-            CopilotModelSpec("gpt-5.6-terra", "responses", True, ("sse", "websocket")),
-            CopilotModelSpec(
-                "gpt-5.6-luna",
-                "responses",
-                True,
-                ("sse", "websocket"),
-                supports_web_search=True,
-            ),
+            *COPILOT_PICKER_MODELS,
+            # Existing configurations and saved sessions can still select these routes.
+            _messages_model("claude-fable-5.1", False),
+            _messages_model("claude-opus-4-8", True),
+            _messages_model("claude-opus-5", True),
+            _messages_model("claude-sonnet-5", True),
+            _messages_model("claude-haiku-4.5", True, threshold_compaction=False),
+            _messages_model("claude-fable-5", True),
+            _responses_model("gpt-6-sol"),
+            _responses_model("gpt-5.6-sol"),
+            _responses_model("gpt-5.6-terra", web_search=False),
+            _responses_model("gpt-5.6-luna"),
+            _gemini_model("gemini-4-hydrogen"),
         )
     }
 )

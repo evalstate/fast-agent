@@ -34,6 +34,7 @@ from fast_agent.llm.llamacpp_discovery import (
     build_llamacpp_overlay_manifest,
     default_overlay_name_for_model,
     discover_llamacpp_models,
+    discover_local_llamacpp_catalog,
     interrogate_llamacpp_model,
     uniquify_overlay_name,
 )
@@ -43,6 +44,7 @@ from fast_agent.llm.model_overlays import (
     build_model_overlay_manifest_from_database,
     load_model_overlay_registry,
     load_model_overlay_secret_entries,
+    model_overlay_manifest_payload,
     serialize_model_overlay_manifest,
     write_model_overlay_manifest,
 )
@@ -110,80 +112,58 @@ llamacpp_app = typer.Typer(
 app.add_typer(llamacpp_app, name="llamacpp")
 
 
+def _opt_str(default: str | None, *flags: str, help_text: str) -> Any:
+    return typer.Option(default, *flags, help=help_text)
+
+
 def _llamacpp_env_option() -> str | None:
-    return cast(
-        "str | None",
-        typer.Option(
-            None,
-            "--home",
-            help="Override the base fast-agent home",
-        ),
-    )
+    return _opt_str(None, "--home", help_text="Override the base fast-agent home")
 
 
-def _llamacpp_url_option() -> str:
-    return cast(
-        "str",
-        typer.Option(
-            DEFAULT_LLAMA_CPP_URL,
-            "--url",
-            "--base-url",
-            help="llama.cpp server URL to interrogate. Root URLs are normalized to /v1 for runtime use.",
+def _llamacpp_url_option() -> str | None:
+    return _opt_str(
+        None,
+        "--url",
+        "--base-url",
+        help_text=(
+            "llama.cpp server URL to interrogate. When omitted, probes "
+            "LLAMA_ARG_HOST/LLAMA_ARG_PORT, localhost:9931, and localhost:8080. "
+            "Root URLs are normalized to /v1 for runtime use."
         ),
     )
 
 
 def _llamacpp_auth_option() -> str | None:
-    return cast(
-        "str | None",
-        typer.Option(
-            None,
-            "--auth",
-            help="Persisted overlay auth mode.",
-        ),
-    )
+    return _opt_str(None, "--auth", help_text="Persisted overlay auth mode.")
 
 
 def _llamacpp_api_key_env_option(*, discovery_only: bool = False) -> str | None:
-    return cast(
-        "str | None",
-        typer.Option(
-            None,
-            "--api-key-env",
-            help=(
-                "Environment variable to use for llama.cpp discovery."
-                if discovery_only
-                else "Environment variable to use for interrogation and/or persisted overlay auth."
-            ),
+    return _opt_str(
+        None,
+        "--api-key-env",
+        help_text=(
+            "Environment variable to use for llama.cpp discovery."
+            if discovery_only
+            else "Environment variable to use for interrogation and/or persisted overlay auth."
         ),
     )
 
 
 def _llamacpp_secret_ref_option(*, discovery_only: bool = False) -> str | None:
-    return cast(
-        "str | None",
-        typer.Option(
-            None,
-            "--secret-ref",
-            help=(
-                "Secret ref to use for discovery if no --api-key-env is supplied."
-                if discovery_only
-                else "Secret ref to persist in the overlay. If no --api-key-env is supplied, "
-                "an existing secret is used for interrogation."
-            ),
+    return _opt_str(
+        None,
+        "--secret-ref",
+        help_text=(
+            "Secret ref to use for discovery if no --api-key-env is supplied."
+            if discovery_only
+            else "Secret ref to persist in the overlay. If no --api-key-env is supplied, "
+            "an existing secret is used for interrogation."
         ),
     )
 
 
 def _llamacpp_name_option() -> str | None:
-    return cast(
-        "str | None",
-        typer.Option(
-            None,
-            "--name",
-            help="Optional overlay name.",
-        ),
-    )
+    return _opt_str(None, "--name", help_text="Optional overlay name.")
 
 
 def _build_reference_setup_argument(
@@ -733,6 +713,34 @@ async def _run_model_doctor_command(*, settings: Settings) -> None:
         await io.emit(message)
 
 
+def _run_vertex_doctor(*, settings: Settings, provider: Provider) -> None:
+    from fast_agent.llm.provider.google.vertex_config import (
+        diagnose_vertex,
+        google_vertex_diagnostic_lines,
+        vertex_diagnostic_name,
+    )
+
+    status = diagnose_vertex(settings, provider=provider, check_cli_account=True)
+    typer.echo(f"{vertex_diagnostic_name(provider)} (local configuration)")
+    for line in google_vertex_diagnostic_lines(status):
+        typer.echo(line)
+    if provider is Provider.ANTHROPIC_VERTEX:
+        from fast_agent.llm.model_selection import ModelSelectionCatalog
+
+        typer.echo("Once the model is enabled and local setup is complete, try:")
+        for index, entry in enumerate(ModelSelectionCatalog.CATALOG_ENTRIES_BY_PROVIDER[provider]):
+            label = (entry.display_label or entry.model).removesuffix(" · Vertex")
+            recommendation = " (recommended)" if index == 0 else ""
+            typer.echo(f"  {label}{recommendation}: fast-agent go --model {entry.alias}")
+        return
+
+    typer.echo("Try a model:" if status.ready else "Once configured, try a model:")
+    typer.echo(
+        "  Neon (requires verified enterprise access): fast-agent go --model google-vertex.neon"
+    )
+    typer.echo("  Hydrogen (public alternative): fast-agent go --model google-vertex.hydrogen")
+
+
 def _load_cli_settings(
     *,
     cwd: Path,
@@ -832,7 +840,7 @@ class _LlamaCppPickerImportDefaults:
 @dataclass(frozen=True, slots=True)
 class _LlamaCppGroupOptions:
     env: str | None
-    url: str
+    url: str | None
     auth: str | None
     api_key_env: str | None
     secret_ref: str | None
@@ -863,7 +871,7 @@ def _store_llamacpp_group_options(
     ctx: typer.Context,
     *,
     env: str | None,
-    url: str,
+    url: str | None,
     auth: str | None,
     api_key_env: str | None,
     secret_ref: str | None,
@@ -903,9 +911,8 @@ def _inherit_llamacpp_group_option(
     return _LLAMACPP_STRING_GROUP_OPTION_READERS[option_name](payload)
 
 
-def _inherit_llamacpp_group_url(ctx: typer.Context, *, url: str) -> str:
-    inherited = _inherit_llamacpp_group_option(ctx, option_name="url", value=url)
-    return inherited if inherited is not None else url
+def _inherit_llamacpp_group_url(ctx: typer.Context, *, url: str | None) -> str | None:
+    return _inherit_llamacpp_group_option(ctx, option_name="url", value=url)
 
 
 def _inherit_llamacpp_group_bool_option(
@@ -1073,6 +1080,7 @@ async def _select_llamacpp_model(
             catalog=catalog,
             model_id=model_id,
             api_key=interrogation_api_key,
+            autoload=False if catalog.router_mode else None,
         )
         loaded_context = LlamaCppModelPickerContext(
             runtime_context_window=discovered_model.runtime_context_window,
@@ -1168,6 +1176,16 @@ def _llamacpp_catalog_json_payload(catalog: LlamaCppDiscoveryCatalog) -> dict[st
             {
                 "id": model.model_id,
                 "owned_by": model.owned_by,
+                **(
+                    {"runtime_context_window": model.runtime_context_window}
+                    if model.runtime_context_window is not None
+                    else {}
+                ),
+                **(
+                    {"configured_context_window": model.configured_context_window}
+                    if model.configured_context_window is not None
+                    else {}
+                ),
                 "training_context_window": model.training_context_window,
             }
             for model in catalog.models
@@ -1176,11 +1194,8 @@ def _llamacpp_catalog_json_payload(catalog: LlamaCppDiscoveryCatalog) -> dict[st
 
 
 def _format_llamacpp_model_listing(model: LlamaCppModelListing) -> str:
-    context_label = (
-        f"ctx {model.training_context_window}"
-        if model.training_context_window is not None
-        else "ctx ?"
-    )
+    ctx = model.effective_context_window
+    context_label = f"ctx {ctx}" if ctx is not None else "ctx ?"
     return f"{model.model_id} ({context_label})"
 
 
@@ -1205,7 +1220,7 @@ async def _run_llamacpp_import(
     *,
     start_path: Path,
     home: str | Path | None,
-    url: str,
+    url: str | None,
     auth: LlamaCppAuthMode | None,
     api_key_env: str | None,
     secret_ref: str | None,
@@ -1225,9 +1240,16 @@ async def _run_llamacpp_import(
             api_key_env=api_key_env,
             secret_ref=secret_ref,
         )
-    catalog = await discover_llamacpp_models(
-        url=url,
-        api_key=interrogation_api_key,
+    catalog = (
+        await discover_local_llamacpp_catalog(
+            url=None,
+            api_key=interrogation_api_key,
+        )
+        if url is None
+        else await discover_llamacpp_models(
+            url=url,
+            api_key=interrogation_api_key,
+        )
     )
     selection = await _select_llamacpp_model(
         catalog=catalog,
@@ -1272,6 +1294,10 @@ async def _run_llamacpp_import(
         include_sampling_defaults=include_sampling_defaults,
     )
     manifest.connection.default_headers = dict(persisted_auth.default_headers)
+    if reused_overlay is not None:
+        previous = reused_overlay.manifest.connection
+        if "max_prompt_images" in previous.model_fields_set:
+            manifest.connection.max_prompt_images = previous.max_prompt_images
     overlay_yaml = serialize_model_overlay_manifest(manifest)
     output_path = None
     if not dry_run:
@@ -1287,7 +1313,7 @@ async def _run_llamacpp_import(
         discovered_model=discovered_model,
         action=selection.action,
         overlay_name=overlay_name,
-        manifest_payload=manifest.model_dump(mode="json", exclude_none=True),
+        manifest_payload=model_overlay_manifest_payload(manifest),
         overlay_yaml=overlay_yaml,
         output_path=output_path,
     )
@@ -1404,7 +1430,7 @@ def _run_llamacpp_noninteractive_command(
     *,
     ctx: typer.Context,
     env: str | None,
-    url: str,
+    url: str | None,
     auth: str | None,
     api_key_env: str | None,
     secret_ref: str | None,
@@ -1691,12 +1717,16 @@ def _model_presets_provider_filter(raw_provider: str | None) -> Provider | None:
     if raw_provider is None:
         return None
 
+    from fast_agent.llm.provider.google.vertex_config import vertex_provider_from_token
+
+    if (vertex_provider := vertex_provider_from_token(raw_provider)) is not None:
+        return vertex_provider
+
     normalized = normalize_action_token(raw_provider)
     aliases = {
         "codex-responses": "codexresponses",
         "codex_responses": "codexresponses",
         "huggingface": "hf",
-        "anthropicvertex": "anthropic-vertex",
     }
     provider_name = aliases.get(normalized, normalized)
     try:
@@ -1713,7 +1743,9 @@ def _model_presets_key_status(
     api_keys: dict[str, dict[str, str]],
 ) -> tuple[str, str]:
     provider_name = provider.config_name
-    if provider in {Provider.FAST_AGENT, Provider.GENERIC, Provider.ANTHROPIC_VERTEX}:
+    if provider in {Provider.GOOGLE_VERTEX, Provider.ANTHROPIC_VERTEX}:
+        return ("unchecked", "[dim]ADC (not checked)[/dim]")
+    if provider in {Provider.FAST_AGENT, Provider.GENERIC}:
         return ("available", "[green]keyless[/green]")
 
     provider_status = api_keys.get(provider_name, {})
@@ -1830,7 +1862,7 @@ def model_presets(
         help="Emit a machine-readable JSON result.",
     ),
 ) -> None:
-    """List built-in and runtime model presets with provider/key readiness."""
+    """List built-in and runtime model presets with provider and credential status."""
     resolved_home = resolve_home_option(
         ctx,
         Path(env) if env is not None else None,
@@ -1839,7 +1871,7 @@ def model_presets(
     rows = _model_preset_rows(provider_filter=provider_filter, home=resolved_home)
 
     if json_output:
-        console.print(json.dumps(rows, indent=2, sort_keys=True))
+        console.print(json.dumps(rows, indent=2, sort_keys=True), soft_wrap=True)
         return
 
     if not rows:
@@ -1899,8 +1931,25 @@ def model_setup(
 def model_doctor(
     ctx: typer.Context,
     env: str | None = CommonAgentOptions.home(),
+    provider: str | None = typer.Option(
+        None,
+        "--provider",
+        "-p",
+        help="Show a local configuration report for google-vertex or anthropic-vertex.",
+    ),
 ) -> None:
     """Inspect model onboarding readiness and reference resolution."""
+    from fast_agent.llm.provider.google.vertex_config import vertex_provider_from_token
+
+    vertex_provider = None
+    if provider is not None:
+        vertex_provider = vertex_provider_from_token(provider)
+        if vertex_provider is None:
+            raise typer.BadParameter(
+                "Only google-vertex and anthropic-vertex are supported.",
+                param_hint="--provider",
+            )
+
     resolved_home = resolve_home_option(
         ctx,
         Path(env) if env is not None else None,
@@ -1911,6 +1960,9 @@ def model_doctor(
     )
 
     try:
+        if vertex_provider is not None:
+            _run_vertex_doctor(settings=settings, provider=vertex_provider)
+            return
         run_coroutine(
             _run_model_doctor_command(
                 settings=settings,
@@ -1925,7 +1977,7 @@ def model_doctor(
 def model_llamacpp(
     ctx: typer.Context,
     env: str | None = _llamacpp_env_option(),
-    url: str = _llamacpp_url_option(),
+    url: str | None = _llamacpp_url_option(),
     auth: str | None = _llamacpp_auth_option(),
     api_key_env: str | None = _llamacpp_api_key_env_option(),
     secret_ref: str | None = _llamacpp_secret_ref_option(),
@@ -1996,7 +2048,7 @@ def model_llamacpp(
 def model_llamacpp_list(
     ctx: typer.Context,
     env: str | None = _llamacpp_env_option(),
-    url: str = _llamacpp_url_option(),
+    url: str | None = _llamacpp_url_option(),
     api_key_env: str | None = _llamacpp_api_key_env_option(discovery_only=True),
     secret_ref: str | None = _llamacpp_secret_ref_option(discovery_only=True),
     json_output: bool = typer.Option(
@@ -2019,7 +2071,12 @@ def model_llamacpp_list(
             secret_ref=secret_ref,
         )
         catalog = run_coroutine(
-            discover_llamacpp_models(
+            discover_local_llamacpp_catalog(
+                url=None,
+                api_key=command_context.interrogation_api_key,
+            )
+            if url is None
+            else discover_llamacpp_models(
                 url=url,
                 api_key=command_context.interrogation_api_key,
             )
@@ -2037,15 +2094,38 @@ def model_llamacpp_list(
     _emit_llamacpp_catalog_listing(catalog)
 
 
+def _resolve_llamacpp_import_options(
+    ctx: typer.Context,
+    *,
+    env: str | None,
+    url: str | None,
+    auth: str | None,
+    api_key_env: str | None,
+    secret_ref: str | None,
+    name: str | None,
+    include_sampling_defaults: bool,
+) -> _LlamaCppGroupOptions:
+    return _LlamaCppGroupOptions(
+        env=_inherit_llamacpp_group_option(ctx, option_name="env", value=env),
+        url=_inherit_llamacpp_group_url(ctx, url=url),
+        auth=_inherit_llamacpp_group_option(ctx, option_name="auth", value=auth),
+        api_key_env=_inherit_llamacpp_group_option(
+            ctx, option_name="api_key_env", value=api_key_env
+        ),
+        secret_ref=_inherit_llamacpp_group_option(ctx, option_name="secret_ref", value=secret_ref),
+        name=_inherit_llamacpp_group_option(ctx, option_name="name", value=name),
+        include_sampling_defaults=_inherit_llamacpp_group_bool_option(
+            ctx, option_name="include_sampling_defaults", value=include_sampling_defaults
+        ),
+    )
+
+
 @llamacpp_app.command("preview")
 def model_llamacpp_preview(
     ctx: typer.Context,
-    model_id: str = typer.Argument(
-        ...,
-        help="Model ID to preview as an overlay.",
-    ),
+    model_id: str = typer.Argument(..., help="Model ID to preview as an overlay."),
     env: str | None = _llamacpp_env_option(),
-    url: str = _llamacpp_url_option(),
+    url: str | None = _llamacpp_url_option(),
     auth: str | None = _llamacpp_auth_option(),
     api_key_env: str | None = _llamacpp_api_key_env_option(),
     secret_ref: str | None = _llamacpp_secret_ref_option(),
@@ -2054,29 +2134,28 @@ def model_llamacpp_preview(
 ) -> None:
     """Preview the generated overlay YAML for a discovered llama.cpp model."""
 
-    env = _inherit_llamacpp_group_option(ctx, option_name="env", value=env)
-    url = _inherit_llamacpp_group_url(ctx, url=url)
-    auth = _inherit_llamacpp_group_option(ctx, option_name="auth", value=auth)
-    api_key_env = _inherit_llamacpp_group_option(ctx, option_name="api_key_env", value=api_key_env)
-    secret_ref = _inherit_llamacpp_group_option(ctx, option_name="secret_ref", value=secret_ref)
-    name = _inherit_llamacpp_group_option(ctx, option_name="name", value=name)
-    include_sampling_defaults = _inherit_llamacpp_group_bool_option(
+    opts = _resolve_llamacpp_import_options(
         ctx,
-        option_name="include_sampling_defaults",
-        value=include_sampling_defaults,
-    )
-    _run_llamacpp_noninteractive_command(
-        ctx=ctx,
         env=env,
         url=url,
         auth=auth,
         api_key_env=api_key_env,
         secret_ref=secret_ref,
-        model_id=model_id,
         name=name,
+        include_sampling_defaults=include_sampling_defaults,
+    )
+    _run_llamacpp_noninteractive_command(
+        ctx=ctx,
+        env=opts.env,
+        url=opts.url,
+        auth=opts.auth,
+        api_key_env=opts.api_key_env,
+        secret_ref=opts.secret_ref,
+        model_id=model_id,
+        name=opts.name,
         dry_run=True,
         requested_action="generate_overlay",
-        include_sampling_defaults=include_sampling_defaults,
+        include_sampling_defaults=opts.include_sampling_defaults,
         print_overlay_yaml=True,
     )
 
@@ -2084,45 +2163,33 @@ def model_llamacpp_preview(
 @llamacpp_app.command("import")
 def model_llamacpp_import(
     ctx: typer.Context,
-    model_id: str = typer.Argument(
-        ...,
-        help="Model ID to import as an overlay.",
-    ),
+    model_id: str = typer.Argument(..., help="Model ID to import as an overlay."),
     env: str | None = _llamacpp_env_option(),
-    url: str = _llamacpp_url_option(),
+    url: str | None = _llamacpp_url_option(),
     auth: str | None = _llamacpp_auth_option(),
     api_key_env: str | None = _llamacpp_api_key_env_option(),
     secret_ref: str | None = _llamacpp_secret_ref_option(),
     name: str | None = _llamacpp_name_option(),
     include_sampling_defaults: bool = _llamacpp_include_sampling_defaults_option(),
-    json_output: bool = typer.Option(
-        False,
-        "--json",
-        help="Emit machine-readable import output.",
-    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable import output."),
     start_now: bool = typer.Option(
-        False,
-        "--start-now",
-        help="Immediately launch fast-agent go with the imported overlay.",
+        False, "--start-now", help="Immediately launch fast-agent go with the imported overlay."
     ),
     with_shell: bool = typer.Option(
-        False,
-        "--with-shell",
-        help="Use fast-agent go -x when launching with --start-now.",
+        False, "--with-shell", help="Use fast-agent go -x when launching with --start-now."
     ),
 ) -> None:
     """Import a discovered llama.cpp model as a local overlay."""
 
-    env = _inherit_llamacpp_group_option(ctx, option_name="env", value=env)
-    url = _inherit_llamacpp_group_url(ctx, url=url)
-    auth = _inherit_llamacpp_group_option(ctx, option_name="auth", value=auth)
-    api_key_env = _inherit_llamacpp_group_option(ctx, option_name="api_key_env", value=api_key_env)
-    secret_ref = _inherit_llamacpp_group_option(ctx, option_name="secret_ref", value=secret_ref)
-    name = _inherit_llamacpp_group_option(ctx, option_name="name", value=name)
-    include_sampling_defaults = _inherit_llamacpp_group_bool_option(
+    opts = _resolve_llamacpp_import_options(
         ctx,
-        option_name="include_sampling_defaults",
-        value=include_sampling_defaults,
+        env=env,
+        url=url,
+        auth=auth,
+        api_key_env=api_key_env,
+        secret_ref=secret_ref,
+        name=name,
+        include_sampling_defaults=include_sampling_defaults,
     )
     if with_shell and not start_now:
         raise typer.BadParameter("--with-shell requires --start-now.")
@@ -2131,26 +2198,21 @@ def model_llamacpp_import(
         _llamacpp_option_was_explicit(ctx, option_name=option_name)
         for option_name in ("auth", "api_key_env", "secret_ref")
     )
-    requested_action: _LlamaCppImportAction
-    if with_shell:
-        requested_action = "start_now_with_shell"
-    elif start_now:
-        requested_action = "start_now"
-    else:
-        requested_action = "generate_overlay"
-
+    requested_action: _LlamaCppImportAction = (
+        "start_now_with_shell" if with_shell else "start_now" if start_now else "generate_overlay"
+    )
     _run_llamacpp_noninteractive_command(
         ctx=ctx,
-        env=env,
-        url=url,
-        auth=auth,
-        api_key_env=api_key_env,
-        secret_ref=secret_ref,
+        env=opts.env,
+        url=opts.url,
+        auth=opts.auth,
+        api_key_env=opts.api_key_env,
+        secret_ref=opts.secret_ref,
         model_id=model_id,
-        name=name,
+        name=opts.name,
         dry_run=False,
         requested_action=requested_action,
-        include_sampling_defaults=include_sampling_defaults,
+        include_sampling_defaults=opts.include_sampling_defaults,
         preserve_existing_auth=preserve_existing_auth,
         json_output=json_output,
     )

@@ -29,7 +29,6 @@ from fast_agent.tools.durable_process_supervisor import (
     _raise_drain_failure,
 )
 from fast_agent.tools.durable_processes import (
-    _OUTPUT_SEARCH_CHUNK_BYTES,
     DurableProcessError,
     DurableProcessRecordError,
     DurableProcessSnapshot,
@@ -37,6 +36,8 @@ from fast_agent.tools.durable_processes import (
     DurableProcessStream,
 )
 from fast_agent.tools.local_shell_executor import LocalShellExecutor
+from fast_agent.tools.output_paging import _OUTPUT_SEARCH_CHUNK_BYTES
+from fast_agent.tools.shell_durable_bridge import DurableProcessBridge
 from fast_agent.tools.shell_process import process_result_metadata
 from fast_agent.tools.shell_runtime import ShellRuntime
 
@@ -44,6 +45,12 @@ if TYPE_CHECKING:
     from collections.abc import Buffer
 
 _SHELL = Path("/bin/sh")
+
+
+@pytest.fixture
+def immediate_background_launch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Poll tests synchronize on output themselves; launch settling has its own suite."""
+    monkeypatch.setattr(shell_runtime_module, "BACKGROUND_LAUNCH_SETTLE_SECONDS", 0)
 
 
 class _FailingWriter(io.BytesIO):
@@ -335,8 +342,36 @@ def test_invalid_utf8_record_is_skipped_as_malformed(tmp_path: Path) -> None:
 
 @pytest.mark.unit
 @pytest.mark.skipif(os.name != "posix", reason="durable local processes require POSIX")
+def test_active_discovery_skips_completed_details(tmp_path: Path, monkeypatch) -> None:
+    store = DurableProcessStore(tmp_path / "durable")
+    active = store.create(command="sleep 30", shell=_SHELL, cwd=tmp_path)
+    completed = store.create(command="exit 0", shell=_SHELL, cwd=tmp_path)
+    status_path = store.directory(completed.spec.process_id) / "status.json"
+    status = json.loads(status_path.read_text(encoding="utf-8"))
+    status.update(state="exited", exit_code=0)
+    status_path.write_text(json.dumps(status), encoding="utf-8")
+    original_get = store.get
+
+    def read_active_only(process_id: str) -> DurableProcessSnapshot:
+        assert process_id != completed.spec.process_id
+        return original_get(process_id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "get", read_active_only)
+        assert store.discover(active_only=True) == [active]
+
+    assert {item.spec.process_id for item in store.discover()} == {
+        active.spec.process_id,
+        completed.spec.process_id,
+    }
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("active_only", [False, True])
+@pytest.mark.skipif(os.name != "posix", reason="durable local processes require POSIX")
 def test_discovery_persists_unavailable_when_supervisor_and_child_disappeared(
     tmp_path: Path,
+    active_only: bool,
 ) -> None:
     root = tmp_path / "durable"
     store = DurableProcessStore(root)
@@ -352,11 +387,14 @@ def test_discovery_persists_unavailable_when_supervisor_and_child_disappeared(
     )
     status_path.write_text(json.dumps(status), encoding="utf-8")
 
-    discovered = store.discover()
+    discovered = store.discover(active_only=active_only)
     persisted = json.loads(status_path.read_text(encoding="utf-8"))
 
-    assert len(discovered) == 1
-    assert discovered[0].status.state == "unavailable"
+    if active_only:
+        assert discovered == []
+    else:
+        assert len(discovered) == 1
+        assert discovered[0].status.state == "unavailable"
     assert persisted["state"] == "unavailable"
     assert (root / created.spec.process_id).exists()
 
@@ -904,6 +942,7 @@ def test_supervisor_signal_stops_child_process_group(
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.name != "posix", reason="durable local processes require POSIX")
+@pytest.mark.usefixtures("immediate_background_launch")
 async def test_shell_runtime_can_attach_and_stop_process_after_replacement(
     tmp_path: Path,
 ) -> None:
@@ -1179,6 +1218,7 @@ async def test_durable_poll_waits_for_unread_output_to_settle(
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.name != "posix", reason="durable local processes require POSIX")
+@pytest.mark.usefixtures("immediate_background_launch")
 async def test_cancelled_durable_poll_preserves_output_debounce(
     tmp_path: Path,
     monkeypatch,
@@ -1193,9 +1233,7 @@ async def test_cancelled_durable_poll_preserves_output_debounce(
     )
     result = await runtime.execute(
         {
-            # Emit after the background launch settle window so the output is fresh
-            # (inside the debounce) when the poll below starts.
-            "command": "sleep 1.8; printf ready; sleep 30",
+            "command": "printf ready; sleep 30",
             "background": True,
         }
     )
@@ -1245,6 +1283,7 @@ async def test_cancelled_durable_poll_preserves_output_debounce(
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.name != "posix", reason="durable local processes require POSIX")
+@pytest.mark.usefixtures("immediate_background_launch")
 async def test_continuous_durable_output_waits_until_poll_deadline(tmp_path: Path) -> None:
     root = tmp_path / "processes"
     script = tmp_path / "continuous.py"
@@ -1298,8 +1337,10 @@ async def test_continuous_durable_output_waits_until_poll_deadline(tmp_path: Pat
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.name != "posix", reason="durable local processes require POSIX")
-@pytest.mark.parametrize("action", ["wait", "status"])
-@pytest.mark.parametrize("limit", [1, 999, 1000])
+@pytest.mark.usefixtures("immediate_background_launch")
+# UTF-8 limit boundaries are covered by ShellOutputBuffer tests; these cases
+# exercise each process action and boundary through the durable store.
+@pytest.mark.parametrize(("action", "limit"), [("wait", 1), ("status", 999), ("wait", 1000)])
 async def test_unified_durable_preview_limit(tmp_path: Path, action: str, limit: int) -> None:
     root = tmp_path / "processes"
     gate = tmp_path / "finish"
@@ -1400,6 +1441,7 @@ async def test_unified_durable_preview_limit(tmp_path: Path, action: str, limit:
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.name != "posix", reason="durable local processes require POSIX")
+@pytest.mark.usefixtures("immediate_background_launch")
 async def test_durable_poll_preserves_per_command_output_limit(tmp_path: Path) -> None:
     root = tmp_path / "processes"
     script = tmp_path / "output_limit.py"
@@ -1438,7 +1480,7 @@ async def test_durable_poll_preserves_per_command_output_limit(tmp_path: Path) -
         assert first_metadata is not None
         assert first_metadata["output_bytes_since_last_poll"] == 1000
         assert isinstance(first.content[0], TextContent)
-        assert "showing first 40 bytes and last 40 bytes" in first.content[0].text
+        assert "showing first 10 bytes and last 70 bytes" in first.content[0].text
 
         second = await runtime.poll_process({"process_id": process_id, "wait_sec": 0})
         assert isinstance(second.content[0], TextContent)
@@ -1451,6 +1493,45 @@ async def test_durable_poll_preserves_per_command_output_limit(tmp_path: Path) -
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.name != "posix", reason="durable local processes require POSIX")
+async def test_durable_poll_model_cap_does_not_split_utf8(tmp_path: Path) -> None:
+    bridge = DurableProcessBridge(
+        durable_process_root=tmp_path / "processes",
+        local_executor_enabled=True,
+        logger=logging.getLogger(__name__),
+        output_retention_byte_limit=1000,
+    )
+    store = bridge.store
+    assert store is not None
+    snapshot = store.create(command="exit 0", shell=_SHELL, cwd=tmp_path, output_byte_limit=100)
+    process_id = snapshot.spec.process_id
+    (store.directory(process_id) / "output.log").write_text(
+        "left😀" + "omitted" * 5 + "😀end!", encoding="utf-8"
+    )
+    bridge.register(snapshot)
+
+    result = await bridge.poll(
+        process_id,
+        wait_sec=0,
+        wake_on_output=False,
+        debounce_seconds=0,
+        running_output_byte_limit=None,
+        model_byte_limit=14,
+    )
+
+    assert isinstance(result.content[0], TextContent)
+    text = result.content[0].text
+    head, _ = text.split("[Output truncated:", 1)
+    assert head.rstrip() == "left"
+    assert "\nend!\nprocess_id:" in text
+    assert "action='read_output'" in text
+    assert "omittedomitted" not in text
+    assert "\ufffd" not in text
+    assert "😀" not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="durable local processes require POSIX")
+@pytest.mark.usefixtures("immediate_background_launch")
 async def test_durable_processes_use_independent_poll_locks(tmp_path: Path) -> None:
     root = tmp_path / "processes"
     runtime = ShellRuntime(
@@ -1511,7 +1592,7 @@ async def test_terminal_durable_launch_result_does_not_claim_process_is_running(
         durable_process_root=root,
     )
 
-    result = runtime._durable_launch_result(completed)
+    result = runtime._durable_bridge.launch_result(completed)
 
     metadata = process_result_metadata(result)
     assert metadata is not None

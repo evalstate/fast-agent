@@ -19,10 +19,20 @@ ANTHROPIC_CITATIONS_CHANNEL = "anthropic-citations"
 """Extracted citation metadata from Anthropic text blocks for source rendering."""
 ANTHROPIC_CONTAINER_CHANNEL = "anthropic-container"
 """Anthropic code-execution container metadata for multi-turn request reuse."""
+GOOGLE_SIGNED_PARTS = "google-signed-parts"
+"""Opaque Gemini signatures and part order for native Google history replay."""
 OPENAI_REASONING_ENCRYPTED = "openai-reasoning-encrypted"
 """Encrypted OpenAI reasoning items for stateless Responses API passback."""
+COPILOT_REASONING_OPAQUE = "copilot-reasoning-opaque"
+"""Opaque Copilot Chat Completions reasoning token for multi-turn passback."""
+OPENAI_COMPACTION_ITEMS = "openai-compaction-items"
+"""Opaque OpenAI Responses compaction items carried by a provider-native checkpoint."""
+OPENAI_COMPACTION_TRIGGER = "openai-compaction-trigger"
+"""Request-only marker for a final ``compaction_trigger`` item; never persist to history."""
 OPENAI_ASSISTANT_MESSAGE_ITEMS = "openai-assistant-message-items"
 """Raw OpenAI assistant message items for Responses history passback, including phase."""
+OPENAI_TOOL_CALL_METADATA = "openai-tool-call-metadata"
+"""Per-call Responses tool kind and provider IDs for durable call/result replay."""
 OPENAI_MCP_LIST_TOOLS_ITEMS = "openai-mcp-list-tools-items"
 """Raw OpenAI mcp_list_tools output items for Responses history passback."""
 FAST_AGENT_ERROR_CHANNEL = "fast-agent-error"
@@ -36,18 +46,43 @@ FAST_AGENT_TOOL_METADATA = "fast-agent-tool-metadata"
 FAST_AGENT_TOOL_TIMING = "fast-agent-tool-timing"
 BUILTIN_SUBAGENT_TOOL_NAME = "subagent"
 """Reserved name of the built-in one-shot subagent tool."""
+EVENTS_TOOL_NAME = "events"
+"""Reserved name of the built-in MCP Events subscription tool."""
+READ_MCP_SKILL_TOOL_NAME = "read_mcp_skill"
+"""Reserved name of the built-in runtime MCP Skills (SEP-2640) tool."""
+MCP_SKILLS_FINGERPRINT_META = "fast_agent_mcp_skills_fingerprint"
+IMAGE_DISPLAY_META = "fast_agent_image_display"
+"""Image block metadata for terminal display: ``{"label": str, "uri": str}`` (e.g. a saved file)."""
+"""Message metadata key fingerprinting the injected <fastagent:mcp-skills> catalog snapshot."""
 FAST_AGENT_SUBAGENT_RESULT_METADATA = "fast-agent-subagent"
 """Tool-result ``_meta`` key for built-in subagent execution details."""
+FAST_AGENT_PTC_VALUE = "fast-agent-ptc-value"
+"""Tool-result ``_meta`` key for the value sandbox code receives instead of the model text."""
+FAST_AGENT_PTC_ERROR = "fast-agent-ptc-error"
+"""Tool-result ``_meta`` key for the short message sandbox code sees when an error result raises."""
+FAST_AGENT_PTC_CALLS = "fast-agent-ptc-calls"
+"""``exec_sandbox`` result ``_meta`` key recording the nested tool calls the script made."""
 FAST_AGENT_SHELL_PROCESS_METADATA = "fast-agent-shell-process-metadata"
 FAST_AGENT_PROCESS_POLL_FOLD = "fast-agent-process-poll-fold"
 FAST_AGENT_USAGE = "fast-agent-usage"
 FAST_AGENT_RETRY = "fast-agent-retry"
+FAST_AGENT_EMPTY_COMPLETION = "fast-agent-empty-completion"
+"""Attempt-local empty response diagnostics; folded into retry/error telemetry."""
+FAST_AGENT_PROVIDER_ERROR = "fast-agent-provider-error"
+"""Failure codes and counts (`fast-agent.provider-error/v1`): exported to ATIF."""
 FAST_AGENT_SYNTHETIC_FINAL_CHANNEL = "fast-agent-synthetic-final"
 FAST_AGENT_PENDING_MEDIA_ATTACHMENTS = "fast-agent-pending-media-attachments"
 """Content blocks staged by attach_media for injection as user input on the next LLM call."""
 # Persisted provenance for user-role media staged from tool results, not a new turn.
 FAST_AGENT_TOOL_MEDIA_MESSAGE = "fast-agent-tool-media-message"
+# Persisted provenance for user-role messages added inside a tool loop, not a new turn.
+FAST_AGENT_TOOL_LOOP_MESSAGE = "fast-agent-tool-loop-message"
 FAST_AGENT_COMPACTION_CHANNEL = "fast-agent-compaction"
+# Marks a model response that carries a provider compaction checkpoint in-band
+# (e.g. an Anthropic compaction block or an OpenAI compaction item). History
+# rewrites such as process-poll folding must keep these messages: the provider
+# reads the checkpoint to know where compacted context starts.
+FAST_AGENT_PROVIDER_CHECKPOINT = "fast-agent-provider-checkpoint"
 """Metadata channel marking a compaction summary message (prompt used, counts, timestamps)."""
 
 FORCE_SEQUENTIAL_TOOL_CALLS = False
@@ -65,6 +100,15 @@ DEFAULT_MAX_ITERATIONS = 9999
 
 DEFAULT_STREAMING_TIMEOUT = 150.0
 """Default idle timeout in seconds between provider streaming events."""
+
+DEFAULT_HIGH_REASONING_STREAMING_TIMEOUT = 300.0
+"""Default stream idle timeout for high, xhigh, and max reasoning effort."""
+
+DEFAULT_GENERIC_STREAMING_TIMEOUT = 300.0
+"""Default mid-stream idle timeout floor in seconds for Provider.GENERIC."""
+
+DEFAULT_GENERIC_STREAM_START_TIMEOUT = 600.0
+"""Default stream-start / TTFT timeout floor in seconds for Provider.GENERIC."""
 
 MIN_PROCESS_POLL_WAIT_SECONDS = 10
 """Minimum positive managed-process wait exposed to models."""
@@ -100,6 +144,9 @@ MAX_FOREGROUND_AUTO_AWAIT_SECONDS = 3600
 DEFAULT_TERMINAL_OUTPUT_BYTE_LIMIT = 16_000
 """Baseline byte limit for ACP terminal output when no model info exists."""
 
+DEFAULT_PTC_OUTPUT_BYTE_LIMIT = 16_000
+"""Default model-facing byte limit for PTC ``exec_sandbox`` tool results."""
+
 DEFAULT_DURABLE_PROCESS_OUTPUT_RETENTION_BYTES = 2 * 1024 * 1024
 """Maximum bytes retained in each durable process output log by default."""
 
@@ -122,16 +169,26 @@ MAX_TERMINAL_OUTPUT_BYTE_LIMIT = int(MAX_TERMINAL_OUTPUT_TOKEN_LIMIT * TERMINAL_
 MAX_MANAGED_SHELL_PROCESSES = 32
 """Maximum number of retained managed shell process records per runtime."""
 
+NONINTERACTIVE_ENVIRONMENT_INSTRUCTION = (
+    "You are running in non-interactive mode with no user available for follow-up "
+    "questions. Complete the task to the best of your ability, making reasonable "
+    "choices where anything is unspecified and documenting your assumptions in your "
+    "final response."
+)
+
 DEFAULT_AGENT_INSTRUCTION = """You are a helpful AI Agent.
 
 {{serverInstructions}}
 {{agentSkills}}
 {{file_silent:AGENTS.md}}
 {{env}}
+{{env:noninteractive}}
+{{herdrInstructions}}
 
 Mermaid diagrams between code fences are supported.
 
 {{model_specific}}
+{{ptcInstructions}}
 
 The current date is {{currentDate}}."""
 
@@ -188,3 +245,6 @@ DOCUMENTED_ENV_VARS = (
 )
 
 SHELL_NOTICE_PREFIX = "[yellow][bold]Agents have shell[/bold][/yellow]"
+
+MCP_EVENTS_BLOCK_META = "fast-agent-mcp-events"
+MCP_TASKS_BLOCK_META = "fast-agent-mcp-tasks"

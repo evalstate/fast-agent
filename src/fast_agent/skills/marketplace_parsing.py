@@ -6,18 +6,18 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import ValidationInfo, model_validator
 
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.marketplace import fetch as marketplace_fetch
 from fast_agent.marketplace import provenance_io as marketplace_provenance_io
 from fast_agent.marketplace import source_urls as marketplace_source_urls
-from fast_agent.marketplace.models import MarketplaceEntryFieldsModel
+from fast_agent.marketplace.models import MarketplaceEntryFieldsModel, MarketplacePayloadBaseModel
 from fast_agent.skills.models import SKILL_MANIFEST_FILENAME_LOWER, MarketplaceSkill
 from fast_agent.utils.text import strip_str_to_none, strip_to_none
 
 if TYPE_CHECKING:
-    from pydantic import ValidationInfo
+    from collections.abc import Mapping
 
 logger = get_logger(__name__)
 _ENTRY_REPO_PATH_KEYS = ("path", "skill_path", "directory", "dir", "location", "repo_path")
@@ -33,131 +33,15 @@ class _ParsedPluginSource:
     invalid_path: bool = False
 
 
-class MarketplaceEntryModel(MarketplaceEntryFieldsModel):
-    bundle_description: str | None = None
-
-    @model_validator(mode="before")
-    @classmethod
-    def _normalize_entry(cls, data: Any, info: ValidationInfo) -> Any:
-        if not isinstance(data, dict):
-            return data
-
-        context = info.context or {}
-        default_repo_url = context.get("repo_url")
-        default_repo_ref = context.get("repo_ref")
-        default_source_url = context.get("source_url")
-
-        repo_fields = marketplace_source_urls.marketplace_repo_fields(
-            data,
-            repo_path_keys=_ENTRY_REPO_PATH_KEYS,
-        )
-        repo_url = repo_fields.repo_url
-        repo_ref = repo_fields.repo_ref
-        repo_path = repo_fields.repo_path
-        source_value = marketplace_source_urls.first_nonempty_str(
-            data,
-            "url",
-            "skill_url",
-            "source",
-            "skill_source",
-        )
-        source_value_is_url = marketplace_source_urls.is_git_source_url(source_value)
-        source_url = source_value if source_value_is_url else None
-        source_url_value = marketplace_source_urls.explicit_entry_source_url(
-            data,
-            "source_url",
-            default_source_url=default_source_url,
-        )
-        if source_url is None and source_url_value:
-            source_url = source_url_value
-
-        resolved_fields = marketplace_source_urls.repo_fields_from_source_url(
-            repo_url=repo_url,
-            repo_ref=repo_ref,
-            repo_path=repo_path,
-            source_url=source_url,
-            default_repo_url=default_repo_url,
-        )
-        repo_url = resolved_fields.repo_url
-        repo_ref = resolved_fields.repo_ref
-        repo_path = resolved_fields.repo_path
-        if source_value and not source_value_is_url and not repo_path:
-            repo_path = _normalize_source_path(source_value, data)
-
-        name = marketplace_source_urls.first_nonempty_str(data, "name", "id", "slug", "title")
-        description = marketplace_source_urls.first_nonempty_str(data, "description", "summary")
-        bundle_name = marketplace_source_urls.first_nonempty_str(data, "bundle_name")
-        bundle_description = marketplace_source_urls.first_nonempty_str(
-            data,
-            "bundle_description",
-        )
-        if not name and repo_path:
-            name = _skill_name_from_plugin_skill_path(repo_path)
-
-        repo_url = repo_url or default_repo_url
-        repo_ref = repo_ref or default_repo_ref
-
-        return {
-            "name": name,
-            "description": description,
-            "repo_url": repo_url,
-            "repo_ref": repo_ref,
-            "repo_path": repo_path,
-            "source_url": source_url or default_source_url,
-            "bundle_name": bundle_name,
-            "bundle_description": bundle_description,
-        }
-
-
-class MarketplacePayloadModel(BaseModel):
-    entries: list[MarketplaceEntryModel] = Field(default_factory=list)
-
-    model_config = ConfigDict(extra="ignore")
-
-    @model_validator(mode="before")
-    @classmethod
-    def _normalize_payload(cls, data: Any, info: ValidationInfo) -> Any:
-        return marketplace_fetch.normalize_marketplace_payload(
-            data,
-            info,
-            extract_entries=_extract_marketplace_entries,
-        )
-
-
-def parse_marketplace_payload(
-    payload: Any,
-    *,
-    source_url: str | None = None,
-) -> list[MarketplaceSkill]:
-    source_context = marketplace_fetch.marketplace_source_context(source_url)
-    try:
-        model = MarketplacePayloadModel.model_validate(
-            payload,
-            context=source_context.as_validation_context(),
-        )
-    except ValidationError as exc:
-        logger.warning(
-            "Failed to parse marketplace payload",
-            data={"error": str(exc)},
-        )
-        return []
-
-    skills: list[MarketplaceSkill] = []
-    for entry in model.entries:
-        skill = _skill_from_entry_model(entry)
-        if skill:
-            skills.append(skill)
-    return skills
-
-
-def normalize_repo_path(path: str) -> str | None:
-    return marketplace_provenance_io.normalize_relative_repo_path(path, allow_current_dir=True)
-
-
 def _extract_marketplace_entries(payload: Any) -> list[dict[str, Any]]:
     plugins = payload.get("plugins") if isinstance(payload, dict) else None
     if isinstance(payload, dict) and isinstance(plugins, list):
-        entries = _extract_optional_dict_entries(payload, _EXPLICIT_MARKETPLACE_ENTRY_KEYS)
+        entries = marketplace_fetch.extract_dict_entries(
+            payload,
+            _EXPLICIT_MARKETPLACE_ENTRY_KEYS,
+            allow_mapping_values=True,
+            default=[],
+        )
         plugin_root = None
         metadata = payload.get("metadata")
         if isinstance(metadata, dict):
@@ -174,15 +58,55 @@ def _extract_marketplace_entries(payload: Any) -> list[dict[str, Any]]:
     )
 
 
-def _extract_optional_dict_entries(payload: Any, keys: tuple[str, ...]) -> list[dict[str, Any]]:
-    try:
-        return marketplace_fetch.extract_dict_entries(
-            payload,
-            keys,
-            allow_mapping_values=True,
+class MarketplaceEntryModel(MarketplaceEntryFieldsModel):
+    bundle_description: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_entry(cls, data: Any, info: ValidationInfo) -> Any:
+        if not isinstance(data, dict):
+            return data
+        normalized = marketplace_source_urls.normalize_marketplace_entry_fields(
+            data,
+            info.context,
+            repo_path_keys=_ENTRY_REPO_PATH_KEYS,
+            url_keys=("source_url",),
+            source_or_path_keys=("url", "skill_url", "source", "skill_source"),
+            kind_keys=(),
+            allow_non_git_source_url=True,
+            fallback_name=_skill_name_from_plugin_skill_path,
+            normalize_source_path=_normalize_source_path,
         )
-    except ValueError:
-        return []
+        normalized["bundle_description"] = marketplace_source_urls.first_nonempty_str(
+            data,
+            "bundle_description",
+        )
+        return normalized
+
+
+class MarketplacePayloadModel(MarketplacePayloadBaseModel[MarketplaceEntryModel]):
+    @staticmethod
+    def extract_entries(payload: Any) -> list[dict[str, Any]]:
+        return _extract_marketplace_entries(payload)
+
+
+def parse_marketplace_payload(
+    payload: Any,
+    *,
+    source_url: str | None = None,
+) -> list[MarketplaceSkill]:
+    return marketplace_fetch.parse_marketplace_entries(
+        payload,
+        payload_model=MarketplacePayloadModel,
+        source_url=source_url,
+        convert_entry=_skill_from_entry_model,
+        warning_logger=logger,
+        warning_message="Failed to parse marketplace payload",
+    )
+
+
+def normalize_repo_path(path: str) -> str | None:
+    return marketplace_provenance_io.normalize_relative_repo_path(path, allow_current_dir=True)
 
 
 def _skill_from_entry_model(model: MarketplaceEntryModel) -> MarketplaceSkill | None:
@@ -385,7 +309,7 @@ def _skill_scoped_source_path(source_path: str, name: str | None) -> str:
     return f"{source_path}/skills/{name}"
 
 
-def _normalize_source_path(source: str, entry: dict[str, Any]) -> str | None:
+def _normalize_source_path(source: str, entry: Mapping[str, Any]) -> str | None:
     if not source:
         return None
     source_path = _clean_relative_path(source)

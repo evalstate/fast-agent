@@ -1,8 +1,8 @@
 import asyncio
 import io
 import json
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -35,8 +35,12 @@ from fast_agent.agents.subagent_tool import (
 )
 from fast_agent.agents.tool_agent import ToolAgent
 from fast_agent.agents.tool_runner import ToolRunner, ToolRunnerHooks
-from fast_agent.config import MCPServerSettings
-from fast_agent.constants import FAST_AGENT_SUBAGENT_RESULT_METADATA, FAST_AGENT_TOOL_METADATA
+from fast_agent.config import MCPServerSettings, ProgrammaticToolCallingSettings, Settings
+from fast_agent.constants import (
+    FAST_AGENT_PTC_CALLS,
+    FAST_AGENT_SUBAGENT_RESULT_METADATA,
+    FAST_AGENT_TOOL_METADATA,
+)
 from fast_agent.context import Context
 from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.core.instruction_refresh import rebuild_agent_instruction
@@ -56,6 +60,7 @@ from fast_agent.mcp.helpers.content_helpers import get_text, text_content
 from fast_agent.mcp.mcp_aggregator import MCPAttachOptions, MCPAttachResult
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.mcp_server_registry import ServerRegistry
+from fast_agent.ptc import PTC_TOOL_NAME
 from fast_agent.session import (
     Session,
     SessionChildLinkSnapshot,
@@ -66,6 +71,7 @@ from fast_agent.session import (
 )
 from fast_agent.session.trace_export_atif import AtifRunSource, build_atif_trajectory
 from fast_agent.tools.execution_environment import TemporaryArtifact
+from fast_agent.tools.invocation_context import outer_tool_call_id
 from fast_agent.tools.local_shell_executor import LocalEnvironment
 from fast_agent.types import LlmStopReason, PromptMessageExtended, RequestParams
 from fast_agent.ui.console_display import ConsoleDisplay
@@ -78,6 +84,22 @@ if TYPE_CHECKING:
     from fast_agent.mcp.app_integrations import AppServerConfig
     from fast_agent.tools.execution_environment import ShellEnvironment
     from fast_agent.ui.terminal_images.renderer import ImageRenderItem
+
+
+@contextmanager
+def _parent_session(tmp_path: Path) -> Generator[tuple[SessionManager, Session], None, None]:
+    manager = SessionManager(
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
+    )
+    parent_session = manager.create_session()
+    set_session_manager(manager)
+
+    try:
+        yield manager, parent_session
+    finally:
+        reset_session_manager()
 
 
 class SubagentDisplayRecorder(ConsoleDisplay):
@@ -98,6 +120,7 @@ class SubagentDisplayRecorder(ConsoleDisplay):
         image_previews: list["ImageRenderItem"] | None = None,
         part_count: int | None = None,
         show_hook_indicator: bool = False,
+        from_hc: bool = False,
     ) -> None:
         del (
             model,
@@ -108,6 +131,7 @@ class SubagentDisplayRecorder(ConsoleDisplay):
             image_previews,
             part_count,
             show_hook_indicator,
+            from_hc,
         )
         self.events.append(("user", {"message": message, "name": name}))
 
@@ -496,13 +520,6 @@ class RecordingAttachmentMcpAgent(McpAgent):
             prompts_added=[],
             warnings=[],
         )
-
-
-class SlowSaveSession(Session):
-    async def save_history(self, *args: Any, **kwargs: Any) -> str:
-        del args, kwargs
-        await asyncio.Event().wait()
-        raise AssertionError("unreachable")
 
 
 class FailingArtifactLocalEnvironment(LocalEnvironment):
@@ -991,7 +1008,10 @@ async def test_incomplete_isolated_clone_is_shutdown() -> None:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_finalization_timeout_still_releases_clone_and_merges_usage(tmp_path) -> None:
+async def test_finalization_timeout_still_releases_clone_and_merges_usage(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     created: list[InspectingLLM] = []
     manager = SessionManager(
         cwd=tmp_path,
@@ -1002,16 +1022,19 @@ async def test_finalization_timeout_still_releases_clone_and_merges_usage(tmp_pa
     persisted_child = manager.create_child_session(
         parent_session,
         SessionChildLinkSnapshot(
-            parent_session_id=parent_session.info.name,
+            parent_session_id=parent_session.session_id,
             parent_agent_name="parent",
             parent_tool_call_id="parent-call",
         ),
     )
-    child_session = SlowSaveSession(
-        persisted_child.info,
-        persisted_child.directory,
-        manager=manager,
-    )
+
+    async def _slow_save_history(*args: Any, **kwargs: Any) -> str:
+        del args, kwargs
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(persisted_child, "save_history", _slow_save_history)
+    child_session = persisted_child
     parent = ToolAgent(AgentConfig("parent"))
     clone = TrackingToolAgent(AgentConfig("parent[child]"))
     await parent.attach_llm(inspecting_factory(created))
@@ -1058,7 +1081,7 @@ async def test_finalization_timeout_still_releases_clone_and_merges_usage(tmp_pa
     assert parent.usage_accumulator is not None
     assert parent.usage_accumulator.summary.prompt.total == 3
     assert parent.subagent_usage_accumulator.summary.completion.total == 2
-    assert not manager.owns_session(persisted_child.info.name)
+    assert not manager.owns_session(persisted_child.session_id)
     await parent.shutdown()
 
 
@@ -1401,8 +1424,10 @@ async def test_subagent_persists_nested_child_with_call_correlation(tmp_path) ->
         assert not result.is_error, get_text(result.content[0])
         assert global_manager.current_session is None
         assert manager.current_session is parent_session
-        assert [info.name for info in global_manager.list_sessions()] == []
-        assert [info.name for info in manager.list_sessions()] == [parent_session.info.name]
+        assert [stored.session_id for stored in global_manager.list_sessions()] == []
+        assert [stored.session_id for stored in manager.list_sessions()] == [
+            parent_session.session_id
+        ]
 
         children = manager.list_child_sessions(parent_session)
         assert len(children) == 1
@@ -1413,7 +1438,7 @@ async def test_subagent_persists_nested_child_with_call_correlation(tmp_path) ->
 
         assert snapshot.execution.resumable is False
         assert snapshot.execution.child_link is not None
-        assert snapshot.execution.child_link.parent_session_id == parent_session.info.name
+        assert snapshot.execution.child_link.parent_session_id == parent_session.session_id
         assert snapshot.execution.child_link.parent_agent_name == "parent"
         assert snapshot.execution.child_link.parent_tool_call_id == "tool-123"
         assert snapshot.execution.status == "completed"
@@ -1489,7 +1514,7 @@ async def test_subagent_persists_last_turn_when_history_is_disabled(tmp_path) ->
 
     trajectory = build_atif_trajectory(
         AtifRunSource(
-            session_id=parent_session.info.name,
+            session_id=parent_session.session_id,
             agent_name="parent",
             model_name="passthrough",
             provider="fast-agent",
@@ -1617,15 +1642,7 @@ async def test_isolated_subagent_does_not_persist_to_parent_session(tmp_path) ->
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_subagent_persists_terminal_failure_and_cancellation(tmp_path) -> None:
-    manager = SessionManager(
-        cwd=tmp_path,
-        home_override=tmp_path / ".fast-agent",
-        respect_env_override=False,
-    )
-    parent_session = manager.create_session()
-    set_session_manager(manager)
-
-    try:
+    with _parent_session(tmp_path) as (manager, parent_session):
         failed_progress = RecordingProgressDisplay()
         failing_parent = ToolAgent(
             AgentConfig("failing", model="passthrough", subagents=True),
@@ -1713,8 +1730,19 @@ async def test_subagent_persists_terminal_failure_and_cancellation(tmp_path) -> 
         assert statuses == {"tool-failed": "failed", "tool-cancelled": "cancelled"}
         await blocking_parent.shutdown()
         await cancellation_environment.close()
-    finally:
-        reset_session_manager()
+
+
+async def _display_parent(
+    agent_cls: type[ToolAgent],
+    *,
+    label_generator: Callable[[], str] | None = None,
+) -> tuple[ToolAgent, SubagentDisplayRecorder]:
+    parent = agent_cls(AgentConfig("parent", model="passthrough", subagents=True))
+    await parent.attach_llm(inspecting_factory([]))
+    assert install_subagent_tool(parent, label_generator=label_generator)
+    display = SubagentDisplayRecorder()
+    parent.display = display
+    return parent, display
 
 
 @pytest.mark.unit
@@ -1722,21 +1750,8 @@ async def test_subagent_persists_terminal_failure_and_cancellation(tmp_path) -> 
 async def test_subagent_live_display_uses_chat_panels_and_preserves_result_metadata(
     tmp_path,
 ) -> None:
-    created: list[InspectingLLM] = []
-    manager = SessionManager(
-        cwd=tmp_path,
-        home_override=tmp_path / ".fast-agent",
-        respect_env_override=False,
-    )
-    parent_session = manager.create_session()
-    set_session_manager(manager)
-
-    try:
-        parent = ToolAgent(AgentConfig("parent", model="passthrough", subagents=True))
-        await parent.attach_llm(inspecting_factory(created))
-        assert install_subagent_tool(parent, label_generator=lambda: "brisk-otter")
-        display = SubagentDisplayRecorder()
-        parent.display = display
+    with _parent_session(tmp_path) as (manager, parent_session):
+        parent, display = await _display_parent(ToolAgent, label_generator=lambda: "brisk-otter")
 
         result_message = await parent.run_tools(
             Prompt.assistant(
@@ -1770,7 +1785,7 @@ async def test_subagent_live_display_uses_chat_panels_and_preserves_result_metad
 
         children = manager.list_child_sessions(parent_session)
         assert len(children) == 1
-        assert details["child_session_id"] == children[0].info.name
+        assert details["child_session_id"] == children[0].session_id
         assert display.events == [
             (
                 "user",
@@ -1782,32 +1797,17 @@ async def test_subagent_live_display_uses_chat_panels_and_preserves_result_metad
                     "message": text,
                     "name": "subagent: 01_research_pal",
                     "model": "passthrough",
-                    "bottom_items": [f"session {children[0].info.name}"],
+                    "bottom_items": [f"session {children[0].session_id}"],
                 },
             ),
         ]
-    finally:
-        reset_session_manager()
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_parallel_subagent_live_display_keeps_call_and_session_identity(tmp_path) -> None:
-    created: list[InspectingLLM] = []
-    manager = SessionManager(
-        cwd=tmp_path,
-        home_override=tmp_path / ".fast-agent",
-        respect_env_override=False,
-    )
-    parent_session = manager.create_session()
-    set_session_manager(manager)
-
-    try:
-        parent = ToolAgent(AgentConfig("parent", model="passthrough", subagents=True))
-        await parent.attach_llm(inspecting_factory(created))
-        assert install_subagent_tool(parent, label_generator=lambda: "brisk-otter")
-        display = SubagentDisplayRecorder()
-        parent.display = display
+    with _parent_session(tmp_path) as (manager, parent_session):
+        parent, display = await _display_parent(ToolAgent, label_generator=lambda: "brisk-otter")
 
         result_message = await parent.run_tools(
             Prompt.assistant(
@@ -1858,8 +1858,6 @@ async def test_parallel_subagent_live_display_keeps_call_and_session_identity(tm
             "call-a",
             "call-b",
         }
-    finally:
-        reset_session_manager()
 
 
 @pytest.mark.unit
@@ -1943,21 +1941,8 @@ async def test_parallel_subagent_result_displays_as_each_call_completes(
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_mcp_subagent_live_display_uses_chat_panels_for_supplied_label(tmp_path) -> None:
-    created: list[InspectingLLM] = []
-    manager = SessionManager(
-        cwd=tmp_path,
-        home_override=tmp_path / ".fast-agent",
-        respect_env_override=False,
-    )
-    parent_session = manager.create_session()
-    set_session_manager(manager)
-
-    try:
-        parent = McpAgent(AgentConfig("parent", model="passthrough", subagents=True))
-        await parent.attach_llm(inspecting_factory(created))
-        assert install_subagent_tool(parent)
-        display = SubagentDisplayRecorder()
-        parent.display = display
+    with _parent_session(tmp_path) as (manager, parent_session):
+        parent, display = await _display_parent(McpAgent)
 
         result_message = await parent.run_tools(
             Prompt.assistant(
@@ -1980,7 +1965,7 @@ async def test_mcp_subagent_live_display_uses_chat_panels_for_supplied_label(tmp
         }
 
         children = manager.list_child_sessions(parent_session)
-        assert [child.info.name for child in children] == [details["child_session_id"]]
+        assert [child.session_id for child in children] == [details["child_session_id"]]
         text = get_text(result.content[0])
         assert text is not None
         assert display.events == [
@@ -1996,28 +1981,13 @@ async def test_mcp_subagent_live_display_uses_chat_panels_for_supplied_label(tmp
             ),
         ]
         assert not [event for event, _ in display.events if event.startswith("tool_")]
-    finally:
-        reset_session_manager()
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_mcp_parallel_subagent_live_display_keeps_generated_call_identity(tmp_path) -> None:
-    created: list[InspectingLLM] = []
-    manager = SessionManager(
-        cwd=tmp_path,
-        home_override=tmp_path / ".fast-agent",
-        respect_env_override=False,
-    )
-    parent_session = manager.create_session()
-    set_session_manager(manager)
-
-    try:
-        parent = McpAgent(AgentConfig("parent", model="passthrough", subagents=True))
-        await parent.attach_llm(inspecting_factory(created))
-        assert install_subagent_tool(parent)
-        display = SubagentDisplayRecorder()
-        parent.display = display
+    with _parent_session(tmp_path) as (manager, parent_session):
+        parent, display = await _display_parent(McpAgent)
 
         result_message = await parent.run_tools(
             Prompt.assistant(
@@ -2047,7 +2017,7 @@ async def test_mcp_parallel_subagent_live_display_keeps_generated_call_identity(
         }
 
         children = manager.list_child_sessions(parent_session)
-        assert {child.info.name for child in children} == {
+        assert {child.session_id for child in children} == {
             generated_details["child_session_id"],
             supplied_details["child_session_id"],
         }
@@ -2055,9 +2025,11 @@ async def test_mcp_parallel_subagent_live_display_keeps_generated_call_identity(
         supplied_text = get_text(supplied.content[0])
         assert generated_text is not None
         assert supplied_text is not None
-        assert display.events == [
+        assert display.events[:2] == [
             ("user", {"message": "generated task", "name": "parent → subagent"}),
             ("user", {"message": "supplied task", "name": "parent → reviewer"}),
+        ]
+        expected_assistant_events = [
             (
                 "assistant",
                 {
@@ -2077,23 +2049,16 @@ async def test_mcp_parallel_subagent_live_display_keeps_generated_call_identity(
                 },
             ),
         ]
+        assert len(display.events[2:]) == 2
+        for expected_event in expected_assistant_events:
+            assert expected_event in display.events[2:]
         assert not [event for event, _ in display.events if event.startswith("tool_")]
-    finally:
-        reset_session_manager()
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_mcp_subagent_error_result_uses_assistant_panel(tmp_path) -> None:
-    manager = SessionManager(
-        cwd=tmp_path,
-        home_override=tmp_path / ".fast-agent",
-        respect_env_override=False,
-    )
-    parent_session = manager.create_session()
-    set_session_manager(manager)
-
-    try:
+    with _parent_session(tmp_path) as (manager, parent_session):
         parent = McpAgent(AgentConfig("parent", model="passthrough", subagents=True))
         await parent.attach_llm(lambda agent, **kwargs: FailingLLM(name=agent.name, **kwargs))
         assert install_subagent_tool(parent)
@@ -2113,7 +2078,7 @@ async def test_mcp_subagent_error_result_uses_assistant_panel(tmp_path) -> None:
         assert details["parent_tool_call_id"] == "call-error"
 
         children = manager.list_child_sessions(parent_session)
-        assert [child.info.name for child in children] == [details["child_session_id"]]
+        assert [child.session_id for child in children] == [details["child_session_id"]]
         assert display.events == [
             ("user", {"message": "fail", "name": "parent → reviewer"}),
             (
@@ -2127,8 +2092,6 @@ async def test_mcp_subagent_error_result_uses_assistant_panel(tmp_path) -> None:
             ),
         ]
         assert not [event for event, _ in display.events if event.startswith("tool_")]
-    finally:
-        reset_session_manager()
 
 
 @pytest.mark.unit
@@ -2357,3 +2320,82 @@ async def test_parallel_subagent_monitor_rows_have_distinct_identity_and_cleanup
     assert all(events[-1].action == ProgressAction.READY for events in rows_by_name.values())
     assert not [event for event in progress.events if event.agent_name == "parent"]
     assert progress._taskmap == {}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_ptc_subagents_return_program_values_and_link_to_the_code_call(tmp_path) -> None:
+    pytest.importorskip("pydantic_monty")
+    environment = LocalEnvironment(
+        logger=get_logger(__name__),
+        working_directory=tmp_path,
+    )
+    parent = McpAgent(
+        AgentConfig("parent", model="passthrough", subagents=True, shell=True),
+        shell_environment=environment,
+        context=Context(
+            config=Settings(ptc=ProgrammaticToolCallingSettings(enabled=True)),
+            server_registry=ServerRegistry(),
+        ),
+    )
+    created: list[InspectingLLM] = []
+    await parent.attach_llm(inspecting_factory(created))
+    parent.enable_subagent_trajectory_capture()
+    assert install_subagent_tool(parent)
+
+    code_tool = (await parent.list_tools()).tools[0]
+    [subagent_stub] = [
+        line for line in (code_tool.description or "").splitlines() if "def subagent(" in line
+    ]
+    assert "label: str | None = ..." in subagent_stub
+    assert subagent_stub.endswith("-> dict[str, Any]:")
+
+    code = (
+        "import asyncio\n"
+        "rs = await asyncio.gather(\n"
+        "    subagent(message='first', label='alpha'), subagent(message='second', label='beta')\n"
+        ")\n"
+        "[(r['label'], r['response'].split(' |')[0], r['transcript_path'] is not None) for r in rs]"
+    )
+    request = Prompt.assistant(
+        tool_calls={
+            "parent-call": CallToolRequest(
+                method="tools/call",
+                params=CallToolRequestParams(name=PTC_TOOL_NAME, arguments={"code": code}),
+            )
+        }
+    )
+
+    result = await parent.run_tools(request)
+
+    assert result.tool_results is not None
+    code_result = result.tool_results["parent-call"]
+    assert not code_result.is_error, get_text(code_result.content[0])
+    assert '[["alpha", "first", true], ["beta", "second", true]]' in (
+        get_text(code_result.content[0]) or ""
+    )
+    assert code_result.meta is not None
+    nested = code_result.meta[FAST_AGENT_PTC_CALLS]
+    assert len(nested) == 2
+    for call in nested:
+        assert outer_tool_call_id(call["id"]) == "parent-call"
+        assert call[FAST_AGENT_SUBAGENT_RESULT_METADATA]["parent_tool_call_id"] == call["id"]
+
+    trajectory = build_atif_trajectory(
+        AtifRunSource(
+            session_id="run-ptc",
+            agent_name=parent.name,
+            model_name="passthrough",
+            provider="fast-agent",
+            history=[request, result],
+            message_timestamps=(None, None),
+            transient_child_trajectories=parent.subagent_trajectory_records,
+        )
+    )
+    assert trajectory.subagent_trajectories is not None
+    assert len(trajectory.subagent_trajectories) == 2
+    observation = next(step.observation for step in trajectory.steps if step.observation)
+    [observed] = [item for item in observation.results if item.source_call_id == "parent-call"]
+    assert len(observed.subagent_trajectory_ref or []) == 2
+    await parent.shutdown()
+    await environment.close()

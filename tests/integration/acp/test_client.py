@@ -227,6 +227,26 @@ class TestClient(Client):
             self.terminals[terminal_id]["completed"] = True
         return KillTerminalResponse()
 
+    async def mcp_message(
+        self,
+        server_id: str,
+        request_id: str,
+        method: str,
+        params: dict[str, Any] | None = None,
+        session_id: str | None = None,
+        tool_call_id: str | None = None,
+        **kwargs: Any,
+    ) -> Never:
+        raise RequestError.method_not_found("mcp/message")
+
+    async def auth_status_update(
+        self,
+        state: str,
+        accounts: list[Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Ignore auth status update notifications in tests."""
+
     async def create_elicitation(self, message: str, mode: ElicitationMode, **kwargs: Any) -> Never:
         raise RequestError.method_not_found("elicitation/create")
 

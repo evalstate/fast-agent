@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from typing import Literal, TypeGuard
 
+from fast_agent.commands.mcp_command_intents import ToolsCacheQuery
 from fast_agent.mcp.connect_targets import (
     McpConnectMode,
     ParsedMcpConnectRequest,
@@ -9,7 +10,7 @@ from fast_agent.mcp.connect_targets import (
 
 
 class CommandBase:
-    kind: str
+    """Marker base for command payloads; each subclass declares a frozen `kind` literal."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,11 +47,41 @@ class ProcessCommand(CommandBase):
 
 
 @dataclass(frozen=True, slots=True)
+class EventsCommand(CommandBase):
+    argument: str | None = None
+    kind: Literal["events"] = "events"
+
+
+@dataclass(frozen=True, slots=True)
+class TasksCommand(CommandBase):
+    argument: str | None = None
+    kind: Literal["tasks"] = "tasks"
+
+
+@dataclass(frozen=True, slots=True)
 class A2ACommand(CommandBase):
     action: str
     argument: str | None
     error: str | None = None
     kind: Literal["a2a_command"] = "a2a_command"
+
+
+@dataclass(frozen=True, slots=True)
+class ImageGenCommand(CommandBase):
+    action: Literal["sheet", "status", "off", "set", "help"] = "sheet"
+    spec: str | None = None
+    error: str | None = None
+    kind: Literal["image_gen"] = "image_gen"
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoverCommand(CommandBase):
+    argument: str | None = None
+    preset_kind: Literal["mcp", "skill", "doc", "a2a", "plugin", "catalog", "registry"] | None = (
+        None
+    )
+    error: str | None = None
+    kind: Literal["discover"] = "discover"
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +99,12 @@ class CommandsCommand(CommandBase):
 @dataclass(frozen=True, slots=True)
 class McpListCommand(CommandBase):
     kind: Literal["mcp_list"] = "mcp_list"
+
+
+@dataclass(frozen=True, slots=True)
+class McpCacheCommand(CommandBase):
+    argument: ToolsCacheQuery = ToolsCacheQuery()
+    kind: Literal["mcp_cache"] = "mcp_cache"
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,6 +211,14 @@ class HistoryViewCommand(CommandBase):
 class ClearCommand(CommandBase):
     kind: Literal["clear_history", "clear_last"]
     agent: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class WarmCommand(CommandBase):
+    action: Literal["start", "off", "status", "ping"] = "start"
+    minutes: int | None = None
+    error: str | None = None
+    kind: Literal["warm"] = "warm"
 
 
 @dataclass(frozen=True, slots=True)
@@ -315,6 +360,8 @@ class SubagentsCommand(CommandBase):
 class ListSessionsCommand(CommandBase):
     show_help: bool = False
     kind: Literal["list_sessions"] = "list_sessions"
+    # None keeps the native list; "" opens an unfiltered browser if installed.
+    browser_arguments: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -472,6 +519,14 @@ class EOFCommand(CommandBase):
 
 
 @dataclass(frozen=True, slots=True)
+class EventWakeCommand(CommandBase):
+    """Represents an MCP event that ended an idle prompt to start a turn."""
+
+    buffer_text: str = ""
+    kind: Literal["event_wake"] = "event_wake"
+
+
+@dataclass(frozen=True, slots=True)
 class UnknownCommand(CommandBase):
     command: str
     kind: Literal["unknown_command"] = "unknown_command"
@@ -490,10 +545,15 @@ CommandPayload = (
     | ShowMcpStatusCommand
     | EnvironmentCommand
     | ProcessCommand
+    | EventsCommand
+    | TasksCommand
     | A2ACommand
+    | ImageGenCommand
+    | DiscoverCommand
     | CheckCommand
     | CommandsCommand
     | McpListCommand
+    | McpCacheCommand
     | McpAttachCommand
     | McpConnectCommand
     | McpDisconnectCommand
@@ -504,6 +564,7 @@ CommandPayload = (
     | HistoryViewCommand
     | ClearCommand
     | CompactCommand
+    | WarmCommand
     | SkillsCommand
     | PacksCommand
     | PluginsCommand
@@ -545,6 +606,7 @@ CommandPayload = (
     | ModelSwitchCommand
     | InterruptCommand
     | EOFCommand
+    | EventWakeCommand
     | CommandError
     | UnknownCommand
 )

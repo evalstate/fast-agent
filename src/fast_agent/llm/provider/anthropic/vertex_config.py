@@ -7,6 +7,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from fast_agent.llm.provider.google.vertex_config import GoogleAdcStatus, detect_google_adc
 from fast_agent.utils.text import strip_str_to_none
 
 _VERTEX_PROJECT_ENV_VARS: tuple[str, ...] = (
@@ -23,7 +24,6 @@ _VERTEX_LOCATION_ENV_VARS: tuple[str, ...] = (
     "CLOUD_ML_REGION",
     "VERTEX_REGION",
 )
-_CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,14 +32,6 @@ class AnthropicVertexConfig:
     project_id: str | None = None
     location: str | None = None
     base_url: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class GoogleAdcStatus:
-    available: bool
-    project_id: str | None = None
-    error: Exception | None = None
-    credentials: object | None = None
 
 
 def _get_value(source: Any, key: str) -> Any:
@@ -75,11 +67,11 @@ def _clean_str(value: Any) -> str | None:
     return strip_str_to_none(value)
 
 
-def _env_value(env_vars: tuple[str, ...]) -> str | None:
+def _env_setting(env_vars: tuple[str, ...]) -> tuple[str, str] | None:
     for env_var in env_vars:
         value = _clean_str(os.getenv(env_var))
         if value is not None:
-            return value
+            return value, env_var
     return None
 
 
@@ -103,24 +95,25 @@ def anthropic_vertex_intent(config: Any) -> bool:
         or cfg.project_id
         or cfg.location
         or cfg.base_url
-        or _env_value(_VERTEX_PROJECT_ENV_VARS)
-        or _env_value(_VERTEX_LOCATION_ENV_VARS)
+        or _env_setting(_VERTEX_PROJECT_ENV_VARS)
+        or _env_setting(_VERTEX_LOCATION_ENV_VARS)
     )
 
 
-def detect_google_adc() -> GoogleAdcStatus:
-    try:
-        import google.auth
+def anthropic_vertex_project_setting(config: Any) -> tuple[str | None, str | None]:
+    """Resolve the configured project and its source, without consulting ADC."""
+    cfg = anthropic_vertex_config(config)
+    if cfg.project_id is not None:
+        return cfg.project_id, "anthropic.vertex_ai.project_id"
+    return _env_setting(_VERTEX_PROJECT_ENV_VARS) or (None, None)
 
-        credentials, project_id = google.auth.default(scopes=[_CLOUD_PLATFORM_SCOPE])
-    except Exception as exc:  # pragma: no cover - exercised via callers
-        return GoogleAdcStatus(available=False, error=exc)
 
-    return GoogleAdcStatus(
-        available=True,
-        project_id=_clean_str(project_id),
-        credentials=credentials,
-    )
+def anthropic_vertex_location_setting(config: Any) -> tuple[str, str]:
+    cfg = anthropic_vertex_config(config)
+    if cfg.location is not None:
+        return cfg.location, "anthropic.vertex_ai.location"
+
+    return _env_setting(_VERTEX_LOCATION_ENV_VARS) or ("global", "default")
 
 
 def resolve_anthropic_vertex_project_id(
@@ -128,29 +121,16 @@ def resolve_anthropic_vertex_project_id(
     *,
     adc_status: GoogleAdcStatus | None = None,
 ) -> str | None:
-    cfg = anthropic_vertex_config(config)
-    if cfg.project_id is not None:
-        return cfg.project_id
-
-    env_project = _env_value(_VERTEX_PROJECT_ENV_VARS)
-    if env_project is not None:
-        return env_project
-
+    project, _ = anthropic_vertex_project_setting(config)
+    if project is not None:
+        return project
     if adc_status is None:
         adc_status = detect_google_adc()
     return adc_status.project_id
 
 
-def resolve_anthropic_vertex_location(config: Any) -> str | None:
-    cfg = anthropic_vertex_config(config)
-    if cfg.location is not None:
-        return cfg.location
-
-    env_location = _env_value(_VERTEX_LOCATION_ENV_VARS)
-    if env_location is not None:
-        return env_location
-
-    return "global"
+def resolve_anthropic_vertex_location(config: Any) -> str:
+    return anthropic_vertex_location_setting(config)[0]
 
 
 def anthropic_vertex_ready(

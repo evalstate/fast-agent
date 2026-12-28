@@ -14,14 +14,13 @@ from typing import TYPE_CHECKING, Any
 
 from mcp_types import CallToolResult, TextContent
 
-from fast_agent.mcp.mime_utils import is_image_mime_type
-from fast_agent.mcp.tool_result_metadata import set_tool_result_media_preview
-from fast_agent.patch.engine import apply_patch as run_apply_patch
+from fast_agent import trace
+from fast_agent.patch.engine import apply_hunks_to_files, print_summary
 from fast_agent.patch.errors import ApplyPatchError
-from fast_agent.tools.apply_patch_tool import extract_apply_patch_input
+from fast_agent.tools.apply_patch_tool import extract_apply_patch_input, parse_patch_hunks
 from fast_agent.tools.attach_media import (
     DEFAULT_ATTACH_MEDIA_MAX_BYTES,
-    attach_media_staging_message,
+    attach_media_tool_result,
     build_attach_media,
     parse_attach_media_arguments,
 )
@@ -39,13 +38,17 @@ from fast_agent.tools.filesystem_tool_args import (
     parse_write_text_file_arguments,
     permission_denied_message,
 )
+from fast_agent.tools.filesystem_trace import (
+    file_scope,
+    record_edit_result,
+    record_patch,
+    record_read,
+)
+from fast_agent.utils.text import split_lines
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from fast_agent.llm.model_info import ModelInfo
-    from fast_agent.mcp.tool_execution_handler import ToolExecutionHandler
-    from fast_agent.types import RequestParams
+    from fast_agent.tools.runtime_host import RuntimeHost
 
 
 class LocalFilesystemRuntime(FilesystemRuntimeBase):
@@ -63,8 +66,7 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
         enable_attach_media: str | None = "auto",
         attach_media_max_bytes: int = DEFAULT_ATTACH_MEDIA_MAX_BYTES,
         model_info: "ModelInfo | None" = None,
-        tool_handler_resolver: "Callable[[RequestParams | None], ToolExecutionHandler | None]"
-        | None = None,
+        host: "RuntimeHost | None" = None,
     ) -> None:
         self._logger = logger
         self._working_directory = working_directory
@@ -77,12 +79,17 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
             enable_attach_media=enable_attach_media,
             attach_media_max_bytes=attach_media_max_bytes,
             model_info=model_info,
-            tool_handler_resolver=tool_handler_resolver,
+            host=host,
         )
 
     def set_working_directory(self, working_directory: Path | None) -> None:
         """Update the base directory used for relative file paths."""
         self._working_directory = working_directory
+
+    @property
+    def working_directory(self) -> Path:
+        """Absolute directory used by local file operations."""
+        return self._base_directory()
 
     def _base_directory(self) -> Path:
         if self._working_directory is None:
@@ -91,11 +98,20 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
             return self._working_directory.resolve()
         return (Path.cwd() / self._working_directory).resolve()
 
-    def _resolve_path(self, raw_path: str) -> Path:
+    def _resolve_path(self, raw_path: str) -> tuple[Path, str | None]:
         candidate = Path(raw_path).expanduser()
         if candidate.is_absolute():
-            return candidate.resolve()
-        return (self._base_directory() / candidate).resolve()
+            resolved = candidate.resolve()
+            root = self._working_directory
+            if trace.enabled() and root is not None and root.is_absolute():
+                try:
+                    return resolved, file_scope(resolved, root.resolve())
+                except (OSError, RuntimeError):
+                    pass
+            return resolved, None
+        root = self._base_directory()
+        resolved = (root / candidate).resolve()
+        return resolved, file_scope(resolved, root)
 
     async def read_text_file(
         self, arguments: dict[str, Any] | None = None, tool_use_id: str | None = None
@@ -108,7 +124,8 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
         except ValueError as exc:
             return text_result(str(exc), is_error=True)
 
-        resolved_path = self._resolve_path(parsed.path)
+        resolved_path, scope = self._resolve_path(parsed.path)
+        record_read(parsed, scope)
 
         try:
             content = resolved_path.read_text(encoding="utf-8", errors="replace")
@@ -119,7 +136,7 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
             return text_result(f"Error reading file: {exc}", is_error=True)
 
         if parsed.line is not None or parsed.limit is not None:
-            lines = content.splitlines()
+            lines = split_lines(content)
             start_index = (parsed.line - 1) if parsed.line is not None else 0
             end_index = start_index + parsed.limit if parsed.limit is not None else None
             content = "\n".join(lines[start_index:end_index])
@@ -138,10 +155,11 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
         except ValueError as exc:
             return text_result(str(exc), is_error=True)
 
-        resolved_path = self._resolve_path(parsed.path)
+        resolved_path, scope = self._resolve_path(parsed.path)
+        trace.canonical("file_write", path=parsed.path, scope=scope)
         try:
             resolved_path.parent.mkdir(parents=True, exist_ok=True)
-            resolved_path.write_text(parsed.content, encoding="utf-8", errors="replace")
+            resolved_path.write_text(parsed.content, encoding="utf-8", errors="replace", newline="")
         except OSError as exc:
             self._logger.exception("Error writing file")
             if is_permission_error(exc):
@@ -158,8 +176,6 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
         self, arguments: dict[str, Any] | None = None, tool_use_id: str | None = None
     ) -> CallToolResult:
         """Stage a local file or provider-fetchable URI as model input."""
-        del tool_use_id
-
         try:
             parsed_args = parse_attach_media_arguments(arguments)
             attached = build_attach_media(
@@ -170,6 +186,7 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
                 description=parsed_args.description,
                 model_info=self._model_info,
                 max_bytes=self._attach_media_max_bytes,
+                trace_staging=True,
             )
         except Exception as exc:
             self._logger.exception("Error attaching resource")
@@ -179,18 +196,7 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
             )
 
         self._pending_media_attachments.append(attached.block)
-        result = CallToolResult(
-            content=[
-                TextContent(
-                    type="text",
-                    text=attach_media_staging_message(attached),
-                )
-            ],
-            is_error=False,
-        )
-        if is_image_mime_type(attached.mime_type):
-            set_tool_result_media_preview(result, [attached.block])
-        return result
+        return attach_media_tool_result(attached, tool_use_id=tool_use_id)
 
     async def apply_patch(
         self, arguments: dict[str, Any] | None = None, tool_use_id: str | None = None
@@ -217,18 +223,20 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
             )
 
         stdout = io.StringIO()
-        stderr = io.StringIO()
         base_directory = self._base_directory()
         try:
-            run_apply_patch(patch_text, stdout, stderr, base_directory=base_directory)
+            hunks = parse_patch_hunks(patch_text)
+            affected = apply_hunks_to_files(hunks, base_directory=base_directory)
         except ApplyPatchError as exc:
             self._logger.error(f"Error applying patch: {exc}")
-            error_text = stderr.getvalue().strip() or str(exc)
+            error_text = str(exc).strip()
             return CallToolResult(
                 content=[TextContent(type="text", text=error_text)],
                 is_error=True,
             )
 
+        record_patch(hunks, base_directory)
+        print_summary(affected, stdout)
         output = stdout.getvalue().strip()
         if not output:
             output = "Success. Updated the requested files."
@@ -260,7 +268,8 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
                 is_error=True,
             )
 
-        resolved_path = self._resolve_path(edit_input.path)
+        resolved_path, scope = self._resolve_path(edit_input.path)
+        trace.canonical("file_write", path=edit_input.path, scope=scope)
         result_payload = run_edit_file(
             resolved_path,
             display_path=edit_input.path,
@@ -268,6 +277,7 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
             new_string=edit_input.new_string,
             replace_all=edit_input.replace_all,
         )
+        record_edit_result(result_payload)
         structured_payload = serialize_edit_file_result(result_payload)
         payload_text = json.dumps(structured_payload, ensure_ascii=False, indent=2)
         is_error = structured_payload["success"] is False

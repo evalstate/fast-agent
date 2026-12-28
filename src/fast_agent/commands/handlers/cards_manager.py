@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
 from rich.text import Text
@@ -17,11 +16,6 @@ from fast_agent.cards.manager import (
     get_marketplace_url,
     resolve_card_registries,
 )
-from fast_agent.commands.command_catalog import (
-    command_usage_lines,
-    format_unknown_command_action,
-    normalize_command_action,
-)
 from fast_agent.commands.handlers._marketplace_argument_parsing import (
     optional_selector,
     parse_add_argument,
@@ -29,31 +23,35 @@ from fast_agent.commands.handlers._marketplace_argument_parsing import (
     parse_update_argument,
     resolve_registry_argument,
 )
+from fast_agent.commands.handlers._marketplace_common import (
+    dispatch_marketplace_command,
+    format_marketplace_updates,
+)
 from fast_agent.commands.handlers._text_formatting import (
     StatusText,
     append_detail_line,
     append_heading,
     append_indexed_current_line,
     append_indexed_name_line,
-    append_revision_line,
     append_status_line,
-    append_warning_line,
     append_wrapped_text,
     format_display_path,
-    update_status_text,
 )
 from fast_agent.commands.handlers.plugins import (
     _config_path_for_settings,
     _refresh_provider_plugins,
 )
-from fast_agent.commands.handlers.shared import add_info_messages, prompt_selection_after_message
+from fast_agent.commands.handlers.shared import (
+    SelectionOption,
+    add_info_messages,
+    prompt_selection_after_message,
+)
 from fast_agent.commands.results import CommandOutcome
 from fast_agent.marketplace.formatting import (
     format_installed_revision_display,
     format_source_provenance,
 )
 from fast_agent.paths import resolve_home_paths
-from fast_agent.utils.action_normalization import is_help_flag
 from fast_agent.utils.async_utils import run_in_thread
 from fast_agent.utils.count_display import format_count
 
@@ -171,54 +169,25 @@ def _format_remove_result(*, pack_name: str, skipped_paths: Sequence[str]) -> Te
     return content
 
 
+def _card_pack_update_provenance(update: CardPackUpdateInfo) -> tuple[str | None, str | None]:
+    if update.managed_source is None:
+        return None, None
+    source = update.managed_source
+    return (
+        format_source_provenance(source.repo_url, source.repo_ref, source.repo_path),
+        format_installed_revision_display(source.installed_at, source.installed_revision),
+    )
+
+
 def _format_update_results(updates: Sequence[CardPackUpdateInfo], *, title: str) -> Text:
-    content = Text()
-    append_heading(content, title)
-    if not updates:
-        append_warning_line(content, "No managed card packs found.")
-        return content
-
-    for update in updates:
-        append_indexed_name_line(content, update.index, update.name)
-
-        append_detail_line(
-            content,
-            "source",
-            format_display_path(update.pack_dir),
-            value_style="dim green",
-        )
-
-        if update.managed_source is not None:
-            source = update.managed_source
-            provenance = format_source_provenance(
-                source.repo_url,
-                source.repo_ref,
-                source.repo_path,
-            )
-            append_detail_line(content, "provenance", provenance, value_style="dim")
-            append_detail_line(
-                content,
-                "installed",
-                format_installed_revision_display(source.installed_at, source.installed_revision),
-                value_style="dim",
-            )
-
-        append_revision_line(
-            content,
-            update.current_revision,
-            update.available_revision,
-            format_revision=format_revision_short,
-        )
-
-        status = update_status_text(
-            update.status,
-            detail=update.detail,
-        )
-
-        append_status_line(content, status)
-        content.append("\n")
-
-    return content
+    return format_marketplace_updates(
+        updates,
+        title=title,
+        empty_message="No managed card packs found.",
+        dir_attr="pack_dir",
+        format_revision=format_revision_short,
+        provenance_fn=_card_pack_update_provenance,
+    )
 
 
 def _publish_status_text(result: CardPackPublishResult) -> StatusText:
@@ -396,6 +365,15 @@ async def _select_card_pack_for_add(
         prompt="Install card pack by number or name (empty to cancel): ",
         options=[entry.name for entry in packs],
         allow_cancel=True,
+        sheet_title="install card pack",
+        sheet_options=[
+            SelectionOption(
+                value=entry.name,
+                label=entry.name,
+                meta=entry.description or entry.kind,
+            )
+            for entry in packs
+        ],
     )
 
 
@@ -410,6 +388,7 @@ async def _select_local_card_pack(
     interactive: bool,
     prompt: str,
     usage_hint: str,
+    sheet_title: str | None = None,
 ) -> str | None:
     selection = optional_selector(argument)
     if selection:
@@ -436,6 +415,15 @@ async def _select_local_card_pack(
         prompt=prompt,
         options=[entry.name for entry in packs],
         allow_cancel=True,
+        sheet_title=sheet_title,
+        sheet_options=[
+            SelectionOption(
+                value=entry.name,
+                label=entry.name,
+                meta=entry.pack_dir.name if entry.pack_dir.name != entry.name else "",
+            )
+            for entry in packs
+        ],
     )
 
 
@@ -534,6 +522,7 @@ async def handle_remove_card_pack(
         interactive=interactive,
         prompt="Remove card pack by number or name (empty to cancel): ",
         usage_hint="Remove with `/packs remove <number|name>`.",
+        sheet_title="remove card pack",
     )
     if selector is None:
         return outcome
@@ -582,6 +571,7 @@ async def handle_card_pack_readme(
         interactive=interactive,
         prompt="Show README for card pack by number or name (empty to cancel): ",
         usage_hint="Show with `/packs readme <number|name>`.",
+        sheet_title="card pack readme",
     )
     if selected_name is None:
         return outcome
@@ -627,37 +617,33 @@ async def handle_update_card_pack(
         return outcome
 
     home_paths = resolve_home_paths(ctx.resolve_settings())
-    updates = card_service.check_updates(home_paths=home_paths)
+    if parsed.selector is not None and parsed.selector.strip().lower() != "all":
+        try:
+            plan = card_service.plan_updates(home_paths=home_paths, selector=parsed.selector)
+        except card_service.CardPackLookupError as exc:
+            outcome.add_message(str(exc), channel="error")
+            return outcome
+        selected = plan.selected
+    else:
+        selected = card_service.check_updates(home_paths=home_paths)
 
-    if parsed.selector is None:
+    if parsed.check:
         outcome.add_message(
-            _format_update_results(updates, title="Card pack update check:"),
+            _format_update_results(selected, title="Card pack update check:"),
             right_info="packs",
             agent_name=agent_name,
         )
         add_info_messages(
             outcome,
-            ("Apply with `/packs update <number|name|all> [--force] [--yes]`.",),
+            ("Apply with `/packs update [<number|name|all>] [--force]`.",),
             right_info="packs",
             agent_name=agent_name,
         )
         return outcome
 
-    try:
-        plan = card_service.plan_updates(home_paths=home_paths, selector=parsed.selector)
-    except card_service.CardPackLookupError as exc:
-        outcome.add_message(str(exc), channel="error")
-        return outcome
-
-    if len(plan.selected) > 1 and not parsed.yes:
+    if not selected:
         outcome.add_message(
-            _format_update_results(plan.selected, title="Update plan:"),
-            right_info="packs",
-            agent_name=agent_name,
-        )
-        outcome.add_message(
-            "Multiple card packs selected. Re-run with `--yes` to apply updates.",
-            channel="warning",
+            _format_update_results([], title="Card pack update results:"),
             right_info="packs",
             agent_name=agent_name,
         )
@@ -665,7 +651,7 @@ async def handle_update_card_pack(
 
     applied = await run_in_thread(
         card_service.apply_update_plan,
-        plan.selected,
+        selected,
         home_paths=home_paths,
         force=parsed.force,
     )
@@ -767,79 +753,6 @@ async def handle_publish_card_pack(
     return outcome
 
 
-type _CardsActionHandler = Callable[
-    ["CommandContext", str, str | None],
-    Awaitable[CommandOutcome],
-]
-
-
-async def _handle_cards_list_action(
-    ctx: "CommandContext",
-    agent_name: str,
-    _argument: str | None,
-) -> CommandOutcome:
-    return await handle_list_cards(ctx, agent_name=agent_name)
-
-
-async def _handle_cards_add_action(
-    ctx: "CommandContext",
-    agent_name: str,
-    argument: str | None,
-) -> CommandOutcome:
-    return await handle_add_card_pack(ctx, agent_name=agent_name, argument=argument)
-
-
-async def _handle_cards_registry_action(
-    ctx: "CommandContext",
-    _agent_name: str,
-    argument: str | None,
-) -> CommandOutcome:
-    return await handle_set_cards_registry(ctx, argument=argument)
-
-
-async def _handle_cards_remove_action(
-    ctx: "CommandContext",
-    agent_name: str,
-    argument: str | None,
-) -> CommandOutcome:
-    return await handle_remove_card_pack(ctx, agent_name=agent_name, argument=argument)
-
-
-async def _handle_cards_readme_action(
-    ctx: "CommandContext",
-    agent_name: str,
-    argument: str | None,
-) -> CommandOutcome:
-    return await handle_card_pack_readme(ctx, agent_name=agent_name, argument=argument)
-
-
-async def _handle_cards_update_action(
-    ctx: "CommandContext",
-    agent_name: str,
-    argument: str | None,
-) -> CommandOutcome:
-    return await handle_update_card_pack(ctx, agent_name=agent_name, argument=argument)
-
-
-async def _handle_cards_publish_action(
-    ctx: "CommandContext",
-    agent_name: str,
-    argument: str | None,
-) -> CommandOutcome:
-    return await handle_publish_card_pack(ctx, agent_name=agent_name, argument=argument)
-
-
-_CARDS_ACTION_HANDLERS: dict[str, _CardsActionHandler] = {
-    "list": _handle_cards_list_action,
-    "add": _handle_cards_add_action,
-    "registry": _handle_cards_registry_action,
-    "remove": _handle_cards_remove_action,
-    "readme": _handle_cards_readme_action,
-    "update": _handle_cards_update_action,
-    "publish": _handle_cards_publish_action,
-}
-
-
 async def handle_cards_command(
     ctx: CommandContext,
     *,
@@ -847,22 +760,26 @@ async def handle_cards_command(
     action: str | None,
     argument: str | None,
 ) -> CommandOutcome:
-    normalized = normalize_command_action("packs", action)
-
-    if is_help_flag(action) or is_help_flag(argument):
-        outcome = CommandOutcome()
-        add_info_messages(outcome, ("\n".join(command_usage_lines("packs")),), right_info="packs")
-        return outcome
-
-    handler = _CARDS_ACTION_HANDLERS.get(normalized)
-    if handler is not None:
-        return await handler(ctx, agent_name, argument)
-
-    outcome = CommandOutcome()
-    outcome.add_message(
-        format_unknown_command_action("packs", normalized),
-        channel="warning",
-        right_info="packs",
+    return await dispatch_marketplace_command(
+        ctx,
+        command_name="packs",
+        action=action,
+        argument=argument,
+        handlers={
+            "list": lambda: handle_list_cards(ctx, agent_name=agent_name),
+            "add": lambda: handle_add_card_pack(ctx, agent_name=agent_name, argument=argument),
+            "registry": lambda: handle_set_cards_registry(ctx, argument=argument),
+            "remove": lambda: handle_remove_card_pack(
+                ctx, agent_name=agent_name, argument=argument
+            ),
+            "readme": lambda: handle_card_pack_readme(
+                ctx, agent_name=agent_name, argument=argument
+            ),
+            "update": lambda: handle_update_card_pack(
+                ctx, agent_name=agent_name, argument=argument
+            ),
+            "publish": lambda: handle_publish_card_pack(
+                ctx, agent_name=agent_name, argument=argument
+            ),
+        },
     )
-    add_info_messages(outcome, ("\n".join(command_usage_lines("packs")),), right_info="packs")
-    return outcome

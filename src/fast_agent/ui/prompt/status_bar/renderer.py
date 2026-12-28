@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from html import escape as escape_html
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from prompt_toolkit.formatted_text import HTML
 
+from fast_agent.agents.llm_decorator import LlmDecorator
 from fast_agent.agents.workflow.parallel_agent import ParallelAgent
 from fast_agent.commands.model_capabilities import (
     resolve_model_info,
@@ -30,9 +31,22 @@ from fast_agent.core.agent_capabilities import (
     agent_capability_mode_supported,
     resolve_agent_capability_mode,
 )
+from fast_agent.core.cache_warmer import CacheWarmer
+from fast_agent.core.cache_warmer import format_status_summary as format_warm_summary
+from fast_agent.core.cache_warmer import status_level as warm_status_level
+from fast_agent.history.turns import total_user_turns
+from fast_agent.integrations.hc_children import (
+    HcAttachments,
+    active_background_waits,
+    current_hc_attachments,
+    format_hc_elapsed,
+    format_status_summary,
+    hc_waiting_since,
+)
 from fast_agent.llm.model_display_name import resolve_model_display_name
 from fast_agent.llm.model_info import ModelInfo
 from fast_agent.llm.provider_types import Provider
+from fast_agent.ptc.mentions import ToolMentionNamesProvider, tool_mention_token
 from fast_agent.ui import notification_tracker
 from fast_agent.ui.context_usage_display import (
     ContextUsageAccumulator,
@@ -222,6 +236,7 @@ def render_input_toolbar(
         if resolved_agent_state.llm is not None
         else None,
         cwd=shell_state.working_dir,
+        agent=resolved_agent_state.state.agent,
         cache=cache,
     )
     middle = _build_middle_segment(
@@ -229,19 +244,42 @@ def render_input_toolbar(
         shortcut_text,
         attachment_summary=attachment_summary.summary,
     )
-    notification_segment = _build_notification_segment()
+    hc_attachments = current_hc_attachments()
+    warm_segment = _build_warm_segment(agent_provider, agent_name)
+    notification_segment = (
+        _build_hc_services_segment(hc_attachments) + warm_segment + _build_notification_segment()
+    )
     copy_notice_segment = _build_copy_notice_segment(
         copy_notice,
         copy_notice_until,
         mode.style,
     )
+    event_waits, task_waits, event_wake_paused = active_background_waits(
+        resolved_agent_state.state.agent
+    )
+    if event_waits or task_waits:
+        hc_attachments = replace(
+            hc_attachments,
+            event_waits=event_waits,
+            task_waits=task_waits,
+            event_wake_paused=event_wake_paused,
+        )
+    agent_identity_segment = _with_hc_waiting_badge(
+        agent_identity_segment,
+        hc_attachments,
+        middle=middle,
+        mode=mode,
+        suffix_width=_toolbar_markup_width(f"{notification_segment}{copy_notice_segment.html}"),
+    )
+    # Keep the version visible on startup, but yield its space once cache warmth is shown.
+    version_segment = "" if warm_segment else f"fast-agent {app_version}"
     toolbar_identity_segment = _resolve_toolbar_identity_segment(
         shell_state=shell_state,
         middle=middle,
         agent_identity_segment=agent_identity_segment,
         mode_style=mode.style,
         mode_text=mode.text,
-        version_segment=f"fast-agent {app_version}",
+        version_segment=version_segment,
         notification_segment=notification_segment,
         copy_notice_segment=copy_notice_segment.html,
         shell_path_switch_delay_seconds=shell_path_switch_delay_seconds,
@@ -272,15 +310,20 @@ def _resolve_attachment_summary(
     provider: Provider | None,
     cwd: Path | None,
     cache: ToolbarRenderCache | None,
+    agent: object | None = None,
 ) -> ResolvedAttachmentSummary:
     if not _should_resolve_attachment_summary(current_input_text):
         return ResolvedAttachmentSummary(summary=None, skipped=True)
 
+    tool_names = (
+        _tool_mention_names(agent) if tool_mention_token("") in current_input_text else None
+    )
     cache_key = _build_attachment_summary_cache_key(
         current_input_text=current_input_text,
         model_name=model_name,
         provider=provider,
         cwd=cwd,
+        tool_names=tool_names,
     )
     if cache is not None and cache.attachment_summary_key == cache_key:
         return ResolvedAttachmentSummary(summary=cache.attachment_summary, cache_hit=True)
@@ -290,11 +333,16 @@ def _resolve_attachment_summary(
         model_name=model_name,
         provider=provider,
         cwd=cwd,
+        tool_names=tool_names,
     )
     if cache is not None:
         cache.attachment_summary_key = cache_key
         cache.attachment_summary = attachment_summary
     return ResolvedAttachmentSummary(summary=attachment_summary)
+
+
+def _tool_mention_names(agent: object | None) -> frozenset[str] | None:
+    return agent.ptc_mention_names if isinstance(agent, ToolMentionNamesProvider) else None
 
 
 def _build_attachment_summary_cache_key(
@@ -303,12 +351,14 @@ def _build_attachment_summary_cache_key(
     model_name: str | None,
     provider: Provider | None,
     cwd: Path | None,
+    tool_names: frozenset[str] | None = None,
 ) -> tuple[object, ...]:
     return (
         current_input_text,
         model_name,
         provider,
         cwd,
+        tool_names,
         _attachment_resource_cache_snapshot(current_input_text, cwd=cwd),
     )
 
@@ -355,7 +405,9 @@ def _snapshot_local_attachment_path(path: Path) -> AttachmentResourceSnapshot:
 
 
 def _should_resolve_attachment_summary(current_input_text: str) -> bool:
-    return "^file:" in current_input_text or "^url:" in current_input_text
+    return any(
+        prefix in current_input_text for prefix in ("^file:", "^url:", tool_mention_token(""))
+    )
 
 
 def _resolve_toolbar_mode(multiline_mode: bool) -> ToolbarMode:
@@ -498,6 +550,17 @@ def _resolve_current_agent(
         return None
 
 
+def resolve_cache_warmer(agent_provider: "AgentApp | None", agent_name: str) -> CacheWarmer | None:
+    """The cache warmer of the named agent, when it talks to a model."""
+    agent = _resolve_current_agent(agent_provider, agent_name)
+    return agent.cache_warmer if isinstance(agent, LlmDecorator) else None
+
+
+def active_process_count(agent_provider: "AgentApp | None", agent_name: str) -> int:
+    """Managed background processes still running for the named agent."""
+    return _active_process_count_for_agent(_resolve_current_agent(agent_provider, agent_name))
+
+
 def _active_process_count_for_agent(agent: object) -> int:
     shell_runtime = getattr(agent, "shell_runtime", None)
     active_count = getattr(shell_runtime, "active_process_count", 0)
@@ -505,7 +568,7 @@ def _active_process_count_for_agent(agent: object) -> int:
 
 
 def _turn_count_for_agent(agent: AgentProtocol) -> int:
-    return sum(1 for message in agent.message_history if message.role == "user")
+    return total_user_turns(agent.message_history)
 
 
 def _usage_context_for_agent(agent: AgentProtocol) -> AgentUsageContext:
@@ -755,6 +818,96 @@ def _build_middle_segment(
     return " | ".join(middle_segments)
 
 
+def _build_hc_services_segment(attachments: HcAttachments) -> str:
+    """Services this session still owns, when no child will wake it (that is the badge)."""
+    if attachments.resuming or not attachments.services:
+        return ""
+    summary = format_status_summary(attachments, 0)
+    # bottom-toolbar renders with reverse video, so fg=black/bg=cyan is quiet cyan text.
+    return f" | {_toolbar_style_segment(f'hc: {summary}', foreground='ansiblack', background='ansicyan')}"
+
+
+def _hc_waiting_badge(
+    attachments: HcAttachments,
+    *,
+    compact: bool,
+) -> str:
+    """Who will wake this idle session, and for how long it has waited."""
+    resuming = attachments.resuming
+    event_waits = attachments.event_waits
+    task_waits = attachments.task_waits
+    if not resuming and not event_waits and not task_waits:
+        return ""
+    parts: list[str] = []
+    if resuming:
+        if compact:
+            parts.append(str(len(resuming)))
+        else:
+            names = ", ".join(child.name or child.address for child in resuming[:2])
+            more = f" +{len(resuming) - 2}" if len(resuming) > 2 else ""
+            parts.append(f"{names}{more}")
+    mcp_parts: list[str] = []
+    if event_waits:
+        mcp_parts.append(f"{len(event_waits)} ev")
+    if task_waits:
+        noun = "task" if len(task_waits) == 1 else "tasks"
+        mcp_parts.append(f"{len(task_waits)} {noun}")
+    if mcp_parts:
+        paused = " ⏸" if attachments.event_wake_paused else ""
+        parts.append(f"{', '.join(mcp_parts)}{paused}")
+    label = f"⧗ {', '.join(parts)}"
+    waiting_since = hc_waiting_since()
+    if (
+        resuming
+        and waiting_since is not None
+        and (elapsed := format_hc_elapsed(time.monotonic() - waiting_since))
+    ):
+        label = f"{label} · {elapsed}"
+    # bottom-toolbar renders with reverse video, so fg=cyan/bg=black is a crisp cyan pill.
+    return _toolbar_style_segment(label, foreground="ansicyan", background="ansiblack", padded=True)
+
+
+def _with_hc_waiting_badge(
+    agent_identity_segment: str,
+    attachments: HcAttachments,
+    *,
+    middle: str,
+    mode: ToolbarMode,
+    suffix_width: int,
+) -> str:
+    """Place the waiting badge on the left, where narrow panes do not clip it."""
+    badge = _hc_waiting_badge(attachments, compact=False)
+    if not badge:
+        return agent_identity_segment
+    joined = f"{agent_identity_segment} {badge}" if agent_identity_segment else badge
+    prefix = _format_toolbar_prefix(
+        agent_identity_segment=joined,
+        middle=middle,
+        mode_style=mode.style,
+        mode_text=mode.text,
+    )
+    if _toolbar_markup_width(prefix) + suffix_width > _resolve_toolbar_width():
+        badge = _hc_waiting_badge(attachments, compact=True)
+        joined = f"{agent_identity_segment} {badge}" if agent_identity_segment else badge
+    return joined
+
+
+_WARM_COLOURS = {"ok": "ansigreen", "warning": "ansiyellow", "error": "ansired"}
+
+
+def _build_warm_segment(agent_provider: "AgentApp | None", agent_name: str) -> str:
+    """Keep-warm progress, or how long the agent's prompt cache is expected to last."""
+    warmer = resolve_cache_warmer(agent_provider, agent_name)
+    if warmer is None:
+        return ""
+    status = warmer.status()
+    summary = format_warm_summary(status)
+    if summary is None:
+        return ""
+    colour = _WARM_COLOURS[warm_status_level(status)]
+    return f" | {_toolbar_style_segment(summary, foreground=colour)}"
+
+
 def _build_notification_segment() -> str:
     active_status = notification_tracker.get_active_status()
     if active_status:
@@ -802,13 +955,6 @@ def _resolve_toolbar_identity_segment(
     copy_notice_segment: str,
     shell_path_switch_delay_seconds: float,
 ) -> ToolbarIdentitySegment:
-    if not shell_state.enabled:
-        return ToolbarIdentitySegment(
-            html=version_segment,
-            show_shell_path_segment=shell_state.show_path_segment,
-        )
-
-    working_dir = shell_state.working_dir or Path.cwd()
     left_prefix = _format_toolbar_prefix(
         agent_identity_segment=agent_identity_segment,
         middle=middle,
@@ -821,9 +967,25 @@ def _resolve_toolbar_identity_segment(
         - _toolbar_markup_width(left_prefix)
         - _toolbar_markup_width(right_suffix)
     )
-    if _can_fit_shell_path_and_version(working_dir, version_segment, available_width):
+    # Narrow split panes drop the version rather than clip the toolbar.
+    fitted_version = version_segment if available_width >= len(version_segment) else ""
+    if not shell_state.enabled:
+        return ToolbarIdentitySegment(
+            html=fitted_version,
+            show_shell_path_segment=shell_state.show_path_segment,
+        )
+
+    working_dir = shell_state.working_dir or Path.cwd()
+    if version_segment and _can_fit_shell_path_and_version(
+        working_dir, version_segment, available_width
+    ):
         return ToolbarIdentitySegment(
             html=_fit_shell_identity_for_toolbar(working_dir, version_segment, available_width),
+            show_shell_path_segment=True,
+        )
+    if not version_segment:
+        return ToolbarIdentitySegment(
+            html=_fit_shell_path_for_toolbar(working_dir, available_width),
             show_shell_path_segment=True,
         )
 
@@ -838,7 +1000,7 @@ def _resolve_toolbar_identity_segment(
             html=_fit_shell_path_for_toolbar(working_dir, available_width),
             show_shell_path_segment=True,
         )
-    return ToolbarIdentitySegment(html=version_segment, show_shell_path_segment=False)
+    return ToolbarIdentitySegment(html=fitted_version, show_shell_path_segment=False)
 
 
 def _format_toolbar_prefix(
@@ -864,6 +1026,9 @@ def _build_toolbar_html(
     notification_segment: str,
     copy_notice_segment: str,
 ) -> HTML:
+    suffix = f"{notification_segment}{copy_notice_segment}"
+    if not toolbar_identity_segment and suffix.startswith(" | "):
+        suffix = suffix[3:]
     return HTML(
         (
             _format_toolbar_prefix(
@@ -872,6 +1037,6 @@ def _build_toolbar_html(
                 mode_style=mode_style,
                 mode_text=mode_text,
             )
-            + f"{toolbar_identity_segment}{notification_segment}{copy_notice_segment}"
+            + f"{toolbar_identity_segment}{suffix}"
         )
     )

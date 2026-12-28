@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal, TypeAlias
+from collections.abc import Mapping, Set  # noqa: TC003 - runtime type hints
+from dataclasses import dataclass
+from typing import Final, Generic, Literal, TypeAlias, TypeVar
 
 from fast_agent.marketplace.source_models import SourceUpdateDecision
 
-if TYPE_CHECKING:
-    from collections.abc import Mapping, Set
+EvalStatusT = TypeVar("EvalStatusT", covariant=True)
 
 CommonMarketplaceUpdateStatus: TypeAlias = Literal[
     "up_to_date",
@@ -146,3 +147,20 @@ def decide_source_update_status(
         status="up_to_date",
         detail="already up to date",
     )
+
+
+SKIPPED_DIRTY_DETAIL: Final = "local modifications detected; rerun with --force"
+
+
+def format_applied_update_detail(*, is_dirty: bool, force: bool) -> str:
+    if is_dirty and force:
+        return "updated with --force (local changes overwritten)"
+    return "updated"
+
+
+@dataclass(frozen=True, slots=True)
+class InstalledSourceUpdateEvaluation(Generic[EvalStatusT]):
+    status: EvalStatusT
+    detail: str | None
+    current_revision: str
+    available_revision: str | None = None

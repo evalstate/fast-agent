@@ -7,6 +7,8 @@ from typing import Any, Literal, TypeAlias, cast
 from mcp_types import Tool
 
 from fast_agent.constants import MAX_PROCESS_OUTPUT_QUERY_CHARS, MAX_TERMINAL_OUTPUT_BYTE_LIMIT
+from fast_agent.ptc.builtin_docs import SHELL_NAME_META
+from fast_agent.ptc.vocabulary import PTC_SHELL_FUNCTION
 from fast_agent.tools.apply_patch_tool import APPLY_PATCH_INPUT_FIELD as FREEFORM_TOOL_INPUT_FIELD
 from fast_agent.tools.apply_patch_tool import OPENAI_RESPONSES_CUSTOM_TOOL_META_KEY
 from fast_agent.tools.filesystem_tool_args import (
@@ -317,10 +319,11 @@ def build_minimal_bash_tool(
         name=tool_name,
         description=(
             f"Run one shell command in {shell_name}. Set "
-            "`run_in_background=true` for a server, service, or other "
-            "long-running command; it returns a managed process ID and keeps "
-            "running after the session ends. Do not use shell `&`, `nohup`, or `disown` "
-            f"to detach services. {process_guidance}"
+            "`run_in_background=true` for a server, daemon, VM, or service "
+            "that must remain running; it returns a managed process ID and keeps "
+            "running after the session ends, whereas foreground (`run_in_background=false`) "
+            "commands still running when the session ends are terminated. Do not use shell "
+            f"`&`, `nohup`, or `disown` to detach services. {process_guidance}"
         ),
         input_schema={
             "type": "object",
@@ -351,8 +354,7 @@ def build_minimal_process_tool(
             "ID; `status` returns immediately; `wait` defaults to "
             f"{default_wait_seconds} seconds; parallel waits on one process do not extend "
             f"it, so wait again after it returns.{completion_guidance} `stop` terminates "
-            "the process group. `read_output` reads only that process's bounded "
-            "retained output, not arbitrary files."
+            "the process group. `read_output` reads kept process output, if any, not files."
         ),
         input_schema={
             "type": "object",
@@ -373,7 +375,8 @@ def build_minimal_process_tool(
                     "type": "integer",
                     "description": (
                         "Optional wait in seconds for action='wait', from 0 through "
-                        f"{max_wait_seconds}. Values below 10 are clamped to 10."
+                        f"{max_wait_seconds}. Values below 10 are clamped to 10. "
+                        "Giving wait_sec without action means wait."
                     ),
                     "minimum": 0,
                     "maximum": max_wait_seconds,
@@ -467,9 +470,13 @@ def build_luna_exec_tool(*, shell_name: str, tool_name: str = LUNA_EXEC_TOOL_NAM
             "ordinary commands, including builds, tests, installs, downloads, "
             "compilation, training, and scripts, even when they may be slow; the "
             "runtime auto-awaits them up to a bounded total-runtime cap and returns a "
-            "managed process ID only if they remain active at that cap. Set "
-            "`background=true` only for a server or service that "
-            "must remain running. Use `timeout` only when the user explicitly "
+            "managed process ID only if they remain active at that cap; those "
+            "auto-yielded foreground (`background=false`) processes are session-scoped "
+            "and terminated when the agent session exits. Set `background=true` "
+            "for any server, daemon, VM, or service that must remain running: it runs in a "
+            "detached persistent session that survives when the agent session exits (stop it "
+            "with `process(action='stop', ...)` when no longer needed). Use `timeout` "
+            "only when the user explicitly "
             "requests a hard deadline or when intentionally bounding disposable "
             "exploratory work whose termination is acceptable. Timeout expiry "
             "terminates the process group; inspect useful partial output or "
@@ -490,7 +497,9 @@ def build_luna_exec_tool(*, shell_name: str, tool_name: str = LUNA_EXEC_TOOL_NAM
                 "background": {
                     "type": "boolean",
                     "description": (
-                        "Only for a server or service that must remain running. "
+                        "Only for a server or service (including daemons and VMs) that must "
+                        "remain running. Runs in a detached persistent session that survives "
+                        "when the agent session exits; stop with process(action='stop', ...). "
                         "Do not combine with timeout."
                     ),
                 },
@@ -508,6 +517,19 @@ def build_luna_exec_tool(*, shell_name: str, tool_name: str = LUNA_EXEC_TOOL_NAM
             "additionalProperties": False,
         },
     )
+
+
+def build_ptc_shell_tool(*, shell_name: str) -> Tool:
+    """Canonical PTC command contract, independent of direct-mode model profiles."""
+    tool = build_luna_exec_tool(shell_name=shell_name, tool_name=PTC_SHELL_FUNCTION)
+    tool.meta = {SHELL_NAME_META: shell_name}
+    tool.description = (
+        f"{tool.description} For longer work, omit timeout and follow the returned process ID "
+        "with process(action='wait') (session-scoped; terminated on exit); use "
+        "background=true for servers or services (including daemons and VMs) that must survive "
+        "session exit."
+    )
+    return tool
 
 
 FREEFORM_SHELL_PRAGMA = "# @shell:"
@@ -535,15 +557,15 @@ def build_freeform_shell_tool(*, shell_name: str, tool_name: str) -> Tool:
             "downloads, compilation, training, and scripts, even when they may be slow; the "
             "runtime auto-awaits them up to a bounded total-runtime cap and returns a managed "
             "process ID only if they remain active at that cap. Options go on an optional "
-            f'first line: `{FREEFORM_SHELL_PRAGMA} {{"background": true}}` only for a server '
-            "or service that must remain running; "
+            f'first line: `{FREEFORM_SHELL_PRAGMA} {{"background": true}}` for a server, '
+            "daemon, VM, or service that must remain running; "
             f'`{FREEFORM_SHELL_PRAGMA} {{"timeout": 300}}` only when a hard deadline is '
             "explicitly wanted (expiry terminates the process group); "
             f'`{FREEFORM_SHELL_PRAGMA} {{"workdir": "/path"}}` to run in another '
             "directory. Do not use shell `&`, `nohup`, or `disown`. Commands started "
             "without the background option are stopped when the session ends, including "
-            "any still running when they return a process ID. Start servers and services "
-            "that must keep running afterwards with a first line "
+            "any still running when they return a process ID. Start servers, daemons, VMs, "
+            "and services that must keep running afterwards with a first line "
             f'`{FREEFORM_SHELL_PRAGMA} {{"background": true}}`.'
         ),
         input_schema={
@@ -637,6 +659,24 @@ def set_poll_process_tool_default_wait_seconds(
         wait_schema["default"] = default_wait_seconds
 
 
+def _string_arg(payload: dict[str, Any], name: str) -> str:
+    return coerce_required_string_argument(payload.get(name), name, strip=True)
+
+
+def _bool_arg(payload: dict[str, Any], name: str) -> bool:
+    value = payload.get(name, False)
+    if type(value) is not bool:
+        raise ValueError(f"Error: '{name}' argument must be a boolean")
+    return value
+
+
+def _non_negative_int_arg(payload: dict[str, Any], name: str, default: Any) -> Any:
+    value = payload.get(name, default)
+    if type(value) is not int or value < 0:
+        raise ValueError(f"Error: '{name}' argument must be a non-negative integer")
+    return value
+
+
 def _reject_unknown_arguments(
     payload: dict[str, Any],
     allowed: frozenset[str],
@@ -673,9 +713,7 @@ def parse_execute_arguments(
         raise ValueError(
             f"Error: 'yield_after_idle_sec' argument must be at most {MAX_IDLE_YIELD_SECONDS}"
         )
-    background = payload.get("background", False)
-    if type(background) is not bool:
-        raise ValueError("Error: 'background' argument must be a boolean")
+    background = _bool_arg(payload, "background")
     lifecycle = payload.get(
         "lifecycle",
         "persistent" if background else "session",
@@ -696,11 +734,7 @@ def parse_execute_arguments(
         )
 
     return ShellExecuteArguments(
-        command=coerce_required_string_argument(
-            payload.get("command"),
-            "command",
-            strip=True,
-        ),
+        command=_string_arg(payload, "command"),
         cwd=coerce_optional_string_argument(
             payload.get("cwd"),
             "cwd",
@@ -721,25 +755,13 @@ def parse_poll_process_arguments(
     max_wait_seconds: int,
 ) -> PollProcessArguments:
     payload = coerce_tool_arguments(arguments)
-    _reject_unknown_arguments(
-        payload,
-        _POLL_PROCESS_ARGUMENTS,
-        tool_name="poll_process",
-    )
-    wait_sec = payload.get("wait_sec", default_wait_seconds)
-    if type(wait_sec) is not int or wait_sec < 0:
-        raise ValueError("Error: 'wait_sec' argument must be a non-negative integer")
+    _reject_unknown_arguments(payload, _POLL_PROCESS_ARGUMENTS, tool_name="poll_process")
+    wait_sec = _non_negative_int_arg(payload, "wait_sec", default_wait_seconds)
     # Requests above the ceiling are clamped: a wait always returns by the ceiling.
     wait_sec = min(wait_sec, max_wait_seconds)
-    wake_on_output = payload.get("wake_on_output", False)
-    if type(wake_on_output) is not bool:
-        raise ValueError("Error: 'wake_on_output' argument must be a boolean")
+    wake_on_output = _bool_arg(payload, "wake_on_output")
     return PollProcessArguments(
-        process_id=coerce_required_string_argument(
-            payload.get("process_id"),
-            "process_id",
-            strip=True,
-        ),
+        process_id=_string_arg(payload, "process_id"),
         wait_sec=wait_sec,
         wake_on_output=wake_on_output,
     )
@@ -752,31 +774,11 @@ def parse_minimal_bash_arguments(
     require_description: bool = False,
 ) -> ShellExecuteArguments:
     payload = coerce_tool_arguments(arguments)
-    _reject_unknown_arguments(
-        payload,
-        _MINIMAL_BASH_ARGUMENTS,
-        tool_name=tool_name,
-    )
-    if require_description:
-        coerce_required_string_argument(
-            payload.get("description"),
-            "description",
-            strip=True,
-        )
-    elif "description" in payload:
-        coerce_required_string_argument(
-            payload.get("description"),
-            "description",
-            strip=True,
-        )
-    run_in_background = payload.get("run_in_background", False)
-    if type(run_in_background) is not bool:
-        raise ValueError("Error: 'run_in_background' argument must be a boolean")
-    command = coerce_required_string_argument(
-        payload.get("command"),
-        "command",
-        strip=True,
-    )
+    _reject_unknown_arguments(payload, _MINIMAL_BASH_ARGUMENTS, tool_name=tool_name)
+    if require_description or "description" in payload:
+        _string_arg(payload, "description")
+    run_in_background = _bool_arg(payload, "run_in_background")
+    command = _string_arg(payload, "command")
     if (
         classify_shell_detachment(
             command,
@@ -829,26 +831,24 @@ def _parse_aligned_shell_arguments(
     allowed_arguments: frozenset[str],
 ) -> ShellExecuteArguments:
     payload = coerce_tool_arguments(arguments)
-    _reject_unknown_arguments(
-        payload,
-        allowed_arguments,
-        tool_name=tool_name,
-    )
-    background = payload.get("background", False)
-    if type(background) is not bool:
-        raise ValueError("Error: 'background' argument must be a boolean")
+    _reject_unknown_arguments(payload, allowed_arguments, tool_name=tool_name)
+    background = _bool_arg(payload, "background")
     timeout = coerce_positive_int_argument(payload.get("timeout"), "timeout")
+    if background and timeout is not None:
+        raise ValueError(
+            "Error: Command not started. 'background=true' cannot be combined with 'timeout'. "
+            "For a persistent service, omit timeout. For a finite job, omit background "
+            f"and use timeout only for a hard deadline up to {MAX_ALIGNED_SHELL_TIMEOUT_SECONDS}s."
+        )
     if timeout is not None and timeout > MAX_ALIGNED_SHELL_TIMEOUT_SECONDS:
         raise ValueError(
-            f"Error: 'timeout' argument must be at most {MAX_ALIGNED_SHELL_TIMEOUT_SECONDS}"
+            f"Error: Command not started. 'timeout' must be at most "
+            f"{MAX_ALIGNED_SHELL_TIMEOUT_SECONDS} seconds. "
+            "For a long job without a hard deadline, omit timeout and keep it in the "
+            "foreground. If still running, use process(action='wait', process_id=...) "
+            "until done. Use background only for services that must survive session exit."
         )
-    if background and timeout is not None:
-        raise ValueError("Error: 'background=true' cannot be combined with 'timeout'")
-    command = coerce_required_string_argument(
-        payload.get("command"),
-        "command",
-        strip=True,
-    )
+    command = _string_arg(payload, "command")
     if classify_shell_detachment(command, run_in_background=background) != "none":
         raise ValueError(
             "Shell-level backgrounding was not executed.\n"
@@ -878,12 +878,9 @@ def parse_minimal_process_arguments(
     max_wait_seconds: int,
 ) -> MinimalProcessArguments:
     payload = coerce_tool_arguments(arguments)
-    _reject_unknown_arguments(
-        payload,
-        _MINIMAL_PROCESS_ARGUMENTS,
-        tool_name="process",
-    )
-    action = payload.get("action", "status")
+    _reject_unknown_arguments(payload, _MINIMAL_PROCESS_ARGUMENTS, tool_name="process")
+    # A wait_sec without an action is a request to wait, not an immediate status poll.
+    action = payload.get("action", "wait" if "wait_sec" in payload else "status")
     valid_actions = {"list", "status", "wait", "stop", "read_output"}
     if action not in valid_actions:
         raise ValueError(
@@ -900,11 +897,7 @@ def parse_minimal_process_arguments(
             )
         return MinimalProcessListArguments(action="list")
 
-    process_id = coerce_required_string_argument(
-        payload.get("process_id"),
-        "process_id",
-        strip=True,
-    )
+    process_id = _string_arg(payload, "process_id")
     limit = payload.get("limit")
     if limit is not None:
         if type(limit) is not int or limit <= 0:
@@ -916,18 +909,8 @@ def parse_minimal_process_arguments(
     if action == "read_output":
         if "wait_sec" in payload:
             raise ValueError("Error: 'wait_sec' must be omitted for action='read_output'")
-        offset = payload.get("offset", 0)
-        if type(offset) is not int or offset < 0:
-            raise ValueError("Error: 'offset' argument must be a non-negative integer")
-        query = (
-            coerce_required_string_argument(
-                payload.get("query"),
-                "query",
-                strip=True,
-            )
-            if "query" in payload
-            else None
-        )
+        offset = _non_negative_int_arg(payload, "offset", 0)
+        query = _string_arg(payload, "query") if "query" in payload else None
         if query is not None and len(query) > MAX_PROCESS_OUTPUT_QUERY_CHARS:
             raise ValueError(
                 f"Error: 'query' argument must be at most {MAX_PROCESS_OUTPUT_QUERY_CHARS} "
@@ -947,8 +930,7 @@ def parse_minimal_process_arguments(
         raise ValueError("Error: 'limit' must be omitted for action='stop'")
     wait_sec = payload.get("wait_sec")
     if action == "wait" and wait_sec is not None:
-        if type(wait_sec) is not int or wait_sec < 0:
-            raise ValueError("Error: 'wait_sec' argument must be a non-negative integer")
+        wait_sec = _non_negative_int_arg(payload, "wait_sec", None)
         # Requests above the ceiling are clamped: a wait always returns by the ceiling.
         wait_sec = min(max(wait_sec, min_wait_seconds), max_wait_seconds)
     elif action != "wait":
@@ -965,13 +947,5 @@ def parse_terminate_process_arguments(
     arguments: dict[str, Any] | None,
 ) -> str:
     payload = coerce_tool_arguments(arguments)
-    _reject_unknown_arguments(
-        payload,
-        _TERMINATE_PROCESS_ARGUMENTS,
-        tool_name="terminate_process",
-    )
-    return coerce_required_string_argument(
-        payload.get("process_id"),
-        "process_id",
-        strip=True,
-    )
+    _reject_unknown_arguments(payload, _TERMINATE_PROCESS_ARGUMENTS, tool_name="terminate_process")
+    return _string_arg(payload, "process_id")

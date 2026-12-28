@@ -1,15 +1,20 @@
 from __future__ import annotations
 
 import base64
+import io
 from importlib.metadata import version
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
-from openai import AsyncOpenAI, AuthenticationError, DefaultAioHttpClient
+from openai import AsyncOpenAI, AuthenticationError
+from PIL import Image, UnidentifiedImageError
 
 from fast_agent.core.exceptions import ModelConfigError, ProviderKeyError
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.llm.provider.openai.codex_oauth import parse_chatgpt_account_id
 from fast_agent.llm.provider.openai.responses import ResponsesLLM
+from fast_agent.llm.provider.openai.responses_cache import is_tool_continuation
+from fast_agent.llm.provider.openai.responses_content import developer_message_item
+from fast_agent.llm.provider.openai.responses_files import read_local_response_image
 from fast_agent.llm.provider.openai.responses_websocket import (
     ManagedWebSocketConnection,
     ResponsesWebSocketError,
@@ -18,20 +23,38 @@ from fast_agent.llm.provider.openai.responses_websocket import (
     header_value,
     merge_headers_case_insensitive,
 )
+from fast_agent.llm.provider.request_images import ImageBudget
 from fast_agent.llm.provider_types import Provider
+from fast_agent.llm.repetition import prevent_repetition_replay
 from fast_agent.mcp.mime_utils import guess_mime_type
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Mapping
+
+    import httpx2
     from mcp import Tool
 
     from fast_agent.llm.request_params import RequestParams
+    from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
     from fast_agent.tools.web_search import SearchResponse
 
 CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex"
 CODEX_RESPONSES_LITE_HEADER = "x-openai-internal-codex-responses-lite"
 CODEX_RESPONSES_LITE_WS_METADATA_KEY = "ws_request_header_x_openai_internal_codex_responses_lite"
 CODEX_ROUTING_HINT_HEADER = "x-codex-routing-hint"
-CODEX_PROTOCOL_VERSION = "0.153.0"
+# ChatGPT derives cache affinity from the session-id header, not prompt_cache_key; the
+# Codex CLI sends its cache key there, with thread-id and x-client-request-id alongside.
+CODEX_SESSION_HEADERS = ("session-id", "thread-id", "x-client-request-id")
+# Sticky-routing token from the first response of a turn, replayed for the rest of that
+# turn (tool continuations and retries) and never into the next turn.
+CODEX_TURN_STATE_HEADER = "x-codex-turn-state"
+# The live ChatGPT backend rejects 6.3 Astra with the bundled catalog minimum (0.177.0).
+CODEX_PROTOCOL_VERSION = "0.177.1"
+_CODEX_IMAGE_MAX_DIMENSION: Final = 2048
+_CODEX_IMAGE_REENCODE_MIN_BYTES: Final = 200_000
+_CODEX_MAX_IMAGE_BYTES: Final = 20 * 1024 * 1024
+_CODEX_MAX_REQUEST_BYTES: Final = 56 * 1024 * 1024
+_CODEX_LOW_WATER_REQUEST_BYTES: Final = 32 * 1024 * 1024
 
 
 class CodexResponsesLLM(ResponsesLLM):
@@ -39,14 +62,76 @@ class CodexResponsesLLM(ResponsesLLM):
 
     config_section: str | None = "codexresponses"
 
+    def _replays_native_compaction(self) -> bool:
+        return True
+
     def __init__(self, provider: Provider = Provider.CODEX_RESPONSES, **kwargs: Any) -> None:
         kwargs.pop("provider", None)
         # Responses Lite is opt-in (`?lite=on`); the standard contract keeps hosted
         # tools and parallel tool calls.
         self._responses_lite: bool = kwargs.pop("lite", False)
+        self._turn_state: str | None = None
         super().__init__(provider=provider, **kwargs)
         self.logger = get_logger(f"{__name__}.{self.name}" if self.name else __name__)
         self._validate_codex_max_tokens(self.default_request_params)
+
+    async def _apply_prompt_provider_specific(
+        self,
+        multipart_messages: list[PromptMessageExtended],
+        request_params: RequestParams | None = None,
+        tools: list[Tool] | None = None,
+        is_template: bool = False,
+    ) -> PromptMessageExtended:
+        if not is_tool_continuation(multipart_messages[-1]):
+            self._turn_state = None
+        return await super()._apply_prompt_provider_specific(
+            multipart_messages, request_params, tools, is_template
+        )
+
+    async def _guarded_responses(
+        self,
+        send: Callable[[], Awaitable[tuple[Any, list[str]]]],
+        params: RequestParams,
+        model: str,
+    ) -> tuple[Any, list[str]]:
+        if self._turn_state is not None:
+            # A tool continuation already pinned to a server turn is not stateless.
+            with prevent_repetition_replay():
+                return await super()._guarded_responses(send, params, model)
+
+        async def fresh_attempt() -> tuple[Any, list[str]]:
+            # Both HTTP headers and WS metadata can establish routing state.
+            # A rejected response must not establish it for a replacement.
+            self._turn_state = None
+            return await send()
+
+        return await super()._guarded_responses(fresh_attempt, params, model)
+
+    def _observe_response_headers(self, headers: Mapping[str, str]) -> None:
+        if self._turn_state is None:
+            self._turn_state = header_value(headers, CODEX_TURN_STATE_HEADER)
+
+    async def _observe_http_response(self, response: httpx2.Response) -> None:
+        self._observe_response_headers(response.headers)
+
+    def _response_sse_stream(
+        self,
+        *,
+        client: AsyncOpenAI,
+        arguments: dict[str, Any],
+        timeout_seconds: float | None = None,
+    ):
+        if self._turn_state is not None:
+            arguments = {
+                **arguments,
+                "extra_headers": merge_headers_case_insensitive(
+                    arguments.get("extra_headers"),
+                    {CODEX_TURN_STATE_HEADER: self._turn_state},
+                ),
+            }
+        return super()._response_sse_stream(
+            client=client, arguments=arguments, timeout_seconds=timeout_seconds
+        )
 
     def _initialize_default_params(self, kwargs: dict[str, Any]) -> RequestParams:
         params = super()._initialize_default_params(kwargs)
@@ -166,31 +251,40 @@ class CodexResponsesLLM(ResponsesLLM):
             return settings.base_url
         return CODEX_BASE_URL
 
+    def _codex_credentials_and_headers(self) -> tuple[str, dict[str, str]]:
+        token = self._api_key()
+        account_id = parse_chatgpt_account_id(token)
+        if not account_id:
+            raise ProviderKeyError(
+                "Codex OAuth token invalid",
+                "The Codex access token did not contain a chatgpt_account_id. "
+                "Run `fast-agent auth provider login codex` to refresh your token.",
+            )
+        try:
+            app_version = version("fast-agent-mcp")
+        except Exception:
+            app_version = "unknown"
+        default_headers = merge_headers_case_insensitive(
+            {
+                "version": CODEX_PROTOCOL_VERSION,
+                "User-Agent": f"codex_cli_rs/{CODEX_PROTOCOL_VERSION} fast-agent/{app_version}",
+                "originator": "codex_cli_rs",
+            },
+            self._default_headers(),
+            {"chatgpt-account-id": account_id},
+        )
+        return token, default_headers
+
     def _responses_client(self) -> AsyncOpenAI:
         try:
-            token = self._api_key()
-            account_id = parse_chatgpt_account_id(token)
-            if not account_id:
-                raise ProviderKeyError(
-                    "Codex OAuth token invalid",
-                    "The Codex access token did not contain a chatgpt_account_id. "
-                    "Run `fast-agent auth provider login codex` to refresh your token.",
-                )
-            default_headers = dict(self._default_headers() or {})
-            default_headers["chatgpt-account-id"] = account_id
-            default_headers.setdefault("originator", "codex_cli_rs")
-            try:
-                app_version = version("fast-agent-mcp")
-            except Exception:
-                app_version = "unknown"
-            default_headers.setdefault(
-                "User-Agent",
-                f"codex_cli_rs/{CODEX_PROTOCOL_VERSION} fast-agent/{app_version}",
-            )
+            token, default_headers = self._codex_credentials_and_headers()
             return AsyncOpenAI(
                 api_key=token,
                 base_url=self._base_url(),
-                http_client=DefaultAioHttpClient(),
+                max_retries=0,
+                http_client=self._responses_http_client(
+                    event_hooks={"response": [self._observe_http_response]}
+                ),
                 default_headers=default_headers,
             )
         except AuthenticationError as e:
@@ -208,12 +302,53 @@ class CodexResponsesLLM(ResponsesLLM):
         return StatefulContinuationResponsesWsPlanner()
 
     def _prepare_websocket_arguments(self, arguments: dict[str, Any]) -> None:
+        # WebSockets carry per-request headers as client metadata; connection headers
+        # stay stable so the socket is reused across turns.
+        metadata: dict[str, str] = {}
         model = arguments.get("model")
-        if not isinstance(model, str) or not self._uses_codex_responses_lite(model):
-            return
-        client_metadata = arguments.setdefault("client_metadata", {})
-        if isinstance(client_metadata, dict):
-            client_metadata[CODEX_RESPONSES_LITE_WS_METADATA_KEY] = "true"
+        if isinstance(model, str) and self._uses_codex_responses_lite(model):
+            metadata[CODEX_RESPONSES_LITE_WS_METADATA_KEY] = "true"
+        if self._turn_state is not None:
+            metadata[CODEX_TURN_STATE_HEADER] = self._turn_state
+        if metadata:
+            client_metadata = arguments.setdefault("client_metadata", {})
+            if isinstance(client_metadata, dict):
+                client_metadata.update(metadata)
+
+    def _responses_image_budget(self, *, overhead_bytes: int = 0) -> ImageBudget:
+        # Codex accepts ~65 MiB WebSocket frames before server keepalive timeouts
+        # and ~95 MiB SSE bodies; batch-rotate inline images safely below both.
+        return ImageBudget(
+            max_dimension=_CODEX_IMAGE_MAX_DIMENSION,
+            reencode_min_bytes=_CODEX_IMAGE_REENCODE_MIN_BYTES,
+            max_request_bytes=max(0, _CODEX_MAX_REQUEST_BYTES - overhead_bytes),
+            low_water_request_bytes=max(0, _CODEX_LOW_WATER_REQUEST_BYTES - overhead_bytes),
+            max_image_bytes=_CODEX_MAX_IMAGE_BYTES,
+        )
+
+    async def _normalize_input_image_part(
+        self,
+        client: AsyncOpenAI,
+        part: dict[str, Any],
+    ) -> tuple[dict[str, Any], bool]:
+        del client
+        local_image = read_local_response_image(part.get("image_url"))
+        if local_image is None:
+            return part, False
+        raw_bytes, _, mime_type = local_image
+        if not mime_type.startswith("image/"):
+            try:
+                with Image.open(io.BytesIO(raw_bytes)) as opened:
+                    fmt = (opened.format or "").upper()
+            except (UnidentifiedImageError, OSError):
+                fmt = ""
+            mime_type = Image.MIME.get(fmt) or (f"image/{fmt.lower()}" if fmt else "image/png")
+        encoded_data = base64.b64encode(raw_bytes).decode("ascii")
+        return {
+            **part,
+            "type": "input_image",
+            "image_url": f"data:{mime_type};base64,{encoded_data}",
+        }, True
 
     async def _normalize_input_file_part(
         self,
@@ -254,25 +389,7 @@ class CodexResponsesLLM(ResponsesLLM):
         return inline_part, True
 
     def _build_websocket_headers(self) -> dict[str, str]:
-        token = self._api_key()
-        account_id = parse_chatgpt_account_id(token)
-        if not account_id:
-            raise ProviderKeyError(
-                "Codex OAuth token invalid",
-                "The Codex access token did not contain a chatgpt_account_id. "
-                "Run `fast-agent auth provider login codex` to refresh your token.",
-            )
-        default_headers = dict(self._default_headers() or {})
-        default_headers["chatgpt-account-id"] = account_id
-        default_headers.setdefault("originator", "codex_cli_rs")
-        try:
-            app_version = version("fast-agent-mcp")
-        except Exception:
-            app_version = "unknown"
-        default_headers.setdefault(
-            "User-Agent",
-            f"codex_cli_rs/{CODEX_PROTOCOL_VERSION} fast-agent/{app_version}",
-        )
+        _, default_headers = self._codex_credentials_and_headers()
         return merge_headers_case_insensitive(
             default_headers,
             super()._build_websocket_headers(),
@@ -324,13 +441,21 @@ class CodexResponsesLLM(ResponsesLLM):
         request_params: RequestParams,
         tools: list[Tool] | None,
     ) -> dict[str, Any]:
+        if (
+            request_params.sampling_tool_choice is not None
+            and request_params.max_tokens is not None
+        ):
+            # MCP sampling/createMessage requires maxTokens on the wire; Codex ignores it.
+            request_params = request_params.model_copy(update={"max_tokens": None})
         self._validate_codex_max_tokens(request_params)
         args = super()._build_response_args(input_items, request_params, tools)
         model = args["model"]
         routing_hint = f"model={model}"
-        if args.get("service_tier") == "priority":
-            routing_hint = f"{routing_hint};tier=priority"
+        if isinstance(service_tier := args.get("service_tier"), str) and service_tier:
+            routing_hint = f"{routing_hint};tier={service_tier}"
         generated_headers = {CODEX_ROUTING_HINT_HEADER: routing_hint}
+        if isinstance(cache_key := args.get("prompt_cache_key"), str):
+            generated_headers.update(dict.fromkeys(CODEX_SESSION_HEADERS, cache_key))
         if self._uses_codex_responses_lite(model):
             generated_headers[CODEX_RESPONSES_LITE_HEADER] = "true"
             lite_input: list[dict[str, Any]] = [
@@ -341,13 +466,7 @@ class CodexResponsesLLM(ResponsesLLM):
                 }
             ]
             if instructions := args.pop("instructions", None):
-                lite_input.append(
-                    {
-                        "type": "message",
-                        "role": "developer",
-                        "content": [{"type": "input_text", "text": instructions}],
-                    }
-                )
+                lite_input.append(developer_message_item(instructions))
             lite_input.extend(args["input"])
             args["input"] = lite_input
             args["parallel_tool_calls"] = False

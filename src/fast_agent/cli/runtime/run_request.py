@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from fast_agent.config import MCPServerSettings
+    from fast_agent.config import MCPServerSettings, TUISettings
+    from fast_agent.config.logging import LiveUIMode
     from fast_agent.llm.request_params import StructuredToolPolicy
+    from fast_agent.trace.propagation import TraceContext
 
 Mode = Literal["interactive", "serve"]
 ExecutionMode = Literal["repl", "one_shot_message", "one_shot_prompt_file"]
@@ -27,6 +29,19 @@ def resolve_execution_mode(
     if prompt_file is not None:
         return "one_shot_prompt_file"
     return "repl"
+
+
+@dataclass(frozen=True, slots=True)
+class ResumeEndpoint:
+    """Original connection options, including launches resumed through hc recovery."""
+
+    requested_model: str | None = None
+    local: bool = False
+    base_url: str | None = None
+    model_url: str | None = None
+    model_api: Literal["chat", "responses"] | None = None
+    model_auth: str | None = field(default=None, repr=False)
+    model_api_key_env: str | None = None
 
 
 @dataclass(slots=True)
@@ -71,22 +86,44 @@ class AgentRunRequest:
     timeout_seconds: int | None = None
     missing_shell_cwd_policy: Literal["ask", "create", "warn", "error"] | None = None
     prefer_local_shell: bool = False
+    acp_client_tools: bool | None = None
     attachments: list[str] | None = None
     managed_mcp_agent_names: list[str] | None = None
     environment: str | None = None
     workspace: Path | None = None
     trajectory_output: Path | None = None
+    atif2_output: Path | None = None
+    atif2_exclude_tool_errors: bool = False
+    atif_parent: TraceContext | None = field(default=None, init=False, repr=False, compare=False)
+    # Execution-only correlation for dual output, including isolated runs.
+    atif_session_id: str | None = field(default=None, init=False, repr=False, compare=False)
     trajectory_format: Literal["atif"] = "atif"
     subagents: bool | None = None
     subagent_model: str | None = None
+    herdr: bool | None = None
+    herdr_worker_parent: str | None = None
+    image_gen: bool | None = None
+    image_gen_model: str | None = None
     model_base_url: str | None = None
+    resume_endpoint: ResumeEndpoint | None = None
+    resume_model_override: str | None = None
     isolated: bool = False
+    ptc: bool | None = None
+    ptc_search: bool | None = None
+    force_model_picker: bool = False
+    ptc_search_forced: bool = False
+    live: bool | None = None
+    live_mode: Literal["fullscreen", "scrollback"] | None = None
 
     def __post_init__(self) -> None:
         self._validate_environment_options()
         self._validate_timeout()
         self._validate_model_base_url()
         self._resolve_execution_mode()
+        self._validate_force_model_picker()
+        self._validate_live_options()
+        if self.atif2_output is not None and self.mode != "interactive":
+            raise ValueError("--atif2-output is only supported by go")
         self._validate_structured_options()
 
     def _validate_environment_options(self) -> None:
@@ -100,6 +137,10 @@ class AgentRunRequest:
             raise ValueError("--subagent-model cannot be combined with --no-subagents")
         if self.subagent_model is not None:
             self.subagents = True
+        if self.image_gen is False and self.image_gen_model is not None:
+            raise ValueError("--image-gen-model cannot be combined with --no-image-gen")
+        if self.image_gen_model is not None:
+            self.image_gen = True
 
     def _validate_timeout(self) -> None:
         if self.timeout_seconds is not None and self.timeout_seconds < 1:
@@ -127,6 +168,40 @@ class AgentRunRequest:
             raise ValueError(
                 f"execution_mode {self.execution_mode!r} does not match request inputs"
             )
+
+    def _validate_live_options(self) -> None:
+        if self.live_mode is not None:
+            normalized_mode = self.live_mode.strip().casefold()
+            if normalized_mode in ("workbench", "screen", "reflow"):
+                normalized_mode = "fullscreen"
+            elif normalized_mode == "stream":
+                normalized_mode = "scrollback"
+            if normalized_mode not in ("fullscreen", "scrollback"):
+                raise ValueError(
+                    "--live-mode must be 'fullscreen', 'scrollback', 'workbench', 'screen', or 'stream'"
+                )
+            self.live_mode = normalized_mode  # type: ignore[assignment]
+            if self.live is False:
+                raise ValueError("--live-mode cannot be combined with --no-live")
+            if self.live is None:
+                self.live = True
+        if self.live is True:
+            if self.mode != "interactive" or not self.is_repl:
+                raise ValueError(
+                    "--live requires interactive mode (cannot combine with --message, --prompt-file, or serve)"
+                )
+            if self.quiet:
+                raise ValueError("--live cannot be combined with --quiet")
+
+    def _validate_force_model_picker(self) -> None:
+        if not self.force_model_picker:
+            return
+        if self.model is not None:
+            raise ValueError("force_model_picker cannot be combined with an explicit model")
+        if self.resume is not None:
+            raise ValueError("--model without a value cannot be combined with --resume")
+        if self.mode != "interactive" or not self.is_repl:
+            raise ValueError("--model without a value requires interactive mode")
 
     def _validate_structured_options(self) -> None:
         if self.json_schema is not None and self.schema_model is not None:
@@ -165,6 +240,14 @@ class AgentRunRequest:
     def is_repl(self) -> bool:
         return self.execution_mode == "repl"
 
+    def repl_live_mode(self, tui: TUISettings) -> LiveUIMode | None:
+        """Choose the configured REPL layout before checking terminal capabilities."""
+        if self.mode != "interactive" or not self.is_repl or self.quiet:
+            return None
+        if not (tui.live if self.live is None else self.live):
+            return None
+        return self.live_mode or tui.live_mode
+
     def to_agent_setup_kwargs(self) -> dict[str, Any]:
         """Convert to the legacy kwargs shape used by `_run_agent` wrappers."""
         return {
@@ -183,6 +266,8 @@ class AgentRunRequest:
             "structured_tool_policy": self.structured_tool_policy,
             "result_file": self.result_file,
             "trajectory_output": self.trajectory_output,
+            "atif2_output": self.atif2_output,
+            "atif2_exclude_tool_errors": self.atif2_exclude_tool_errors,
             "trajectory_format": self.trajectory_format,
             "resume": self.resume,
             "startup_mcp_servers": self.startup_mcp_servers,
@@ -199,8 +284,13 @@ class AgentRunRequest:
             "no_shell": self.no_shell,
             "subagents": self.subagents,
             "subagent_model": self.subagent_model,
+            "herdr": self.herdr,
+            "herdr_worker_parent": self.herdr_worker_parent,
+            "image_gen": self.image_gen,
+            "image_gen_model": self.image_gen_model,
             "model_base_url": self.model_base_url,
             "prefer_local_shell": self.prefer_local_shell,
+            "acp_client_tools": self.acp_client_tools,
             "mode": self.mode,
             "transport": self.transport,
             "host": self.host,
@@ -216,4 +306,10 @@ class AgentRunRequest:
             "timeout_seconds": self.timeout_seconds,
             "missing_shell_cwd_policy": self.missing_shell_cwd_policy,
             "managed_mcp_agent_names": self.managed_mcp_agent_names,
+            "ptc": self.ptc,
+            "ptc_search": self.ptc_search,
+            "force_model_picker": self.force_model_picker,
+            "ptc_search_forced": self.ptc_search_forced,
+            "live": self.live,
+            "live_mode": self.live_mode,
         }

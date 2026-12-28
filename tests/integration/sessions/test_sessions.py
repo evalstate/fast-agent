@@ -290,10 +290,10 @@ async def test_session_fork_copies_latest_histories(tmp_path, monkeypatch):
         assert source is not None
         forked = manager.fork_current_session(title="Forked")
         assert forked is not None
-        assert forked.info.name != source.info.name
-        assert forked.info.metadata["forked_from"] == source.info.name
-        history_map = forked.info.metadata.get("last_history_by_agent")
-        assert isinstance(history_map, dict)
-        assert set(history_map.keys()) == {"foo", "bar"}
-        for filename in history_map.values():
-            assert (forked.directory / filename).exists()
+        assert forked.session_id != source.session_id
+        continuation = forked.snapshot.continuation
+        assert continuation.lineage.forked_from == source.session_id
+        assert set(continuation.agents) == {"foo", "bar"}
+        for agent_snapshot in continuation.agents.values():
+            assert agent_snapshot.history_file is not None
+            assert (forked.directory / agent_snapshot.history_file).is_file()

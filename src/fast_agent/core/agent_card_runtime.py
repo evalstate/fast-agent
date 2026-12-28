@@ -13,7 +13,11 @@ from typing import TYPE_CHECKING, Any
 from fast_agent import config
 from fast_agent.agents.agent_types import AgentConfig, MCPConnectTarget
 from fast_agent.core.agent_app import AgentRefreshResult
-from fast_agent.core.agent_card_paths import is_agent_card_path, is_markdown_agent_card_path
+from fast_agent.core.agent_card_paths import (
+    has_frontmatter_marker,
+    is_agent_card_path,
+    is_markdown_agent_card_path,
+)
 from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.tools.function_tool_config import function_tool_entrypoint
@@ -368,14 +372,7 @@ class AgentCardRuntimeMixin:
                 raw_text = path.read_text(encoding="utf-8")
             except Exception:
                 return False
-            if raw_text.startswith("\ufeff"):
-                raw_text = raw_text.lstrip("\ufeff")
-            for line in raw_text.splitlines():
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                return stripped in ("---", "+++")
-            return False
+            return has_frontmatter_marker(raw_text)
 
         if root.is_dir():
             return {
@@ -536,8 +533,17 @@ class AgentCardRuntimeMixin:
             self._agent_card_name_by_path.pop(path_entry, None)
             self._agent_card_file_cache.pop(path_entry, None)
 
+    _cli_image_gen_override: bool | str | None = None
+
     def _register_changed_agent_cards(self, changed_cards: list["LoadedAgentCard"]) -> None:
+        override = self._cli_image_gen_override
         for card in changed_cards:
+            if override is not None:
+                card_config = card.agent_data.get("config")
+                if isinstance(card_config, AgentConfig) and not bool(
+                    card.agent_data.get("tool_only", False)
+                ):
+                    card_config.image_gen = override
             self.agents[card.name] = card.agent_data
             self._agent_card_sources[card.name] = card.path
             self._agent_card_name_by_path[card.path] = card.name

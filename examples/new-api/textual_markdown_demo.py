@@ -8,7 +8,7 @@ import json
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Sequence
+from typing import TYPE_CHECKING, ClassVar
 
 from rich.console import Group
 from rich.markdown import Markdown
@@ -25,6 +25,8 @@ from fast_agent.ui.markdown import prepare_markdown_content
 from fast_agent.ui.message_primitives import MESSAGE_CONFIGS, MessageType
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from mcp_types import CallToolResult
 
     from fast_agent.interfaces import AgentProtocol

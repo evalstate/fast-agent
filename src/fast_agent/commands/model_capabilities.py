@@ -15,8 +15,8 @@ if TYPE_CHECKING:
     from fast_agent.llm.text_verbosity import TextVerbosityLevel, TextVerbositySpec
 
 
-ServiceTierValue = Literal["fast", "flex"]
-SERVICE_TIER_VALUES: tuple[ServiceTierValue, ...] = ("fast", "flex")
+ServiceTierValue = Literal["fast", "flex", "ultrafast"]
+SERVICE_TIER_VALUES: tuple[ServiceTierValue, ...] = ("fast", "ultrafast", "flex")
 
 
 def _llm_attr(llm: object | None, name: str) -> object | None:
@@ -174,6 +174,8 @@ def service_tier_command_values(llm: "FastAgentLLMProtocol | None") -> tuple[str
     values: list[str] = []
     if "fast" in available:
         values.append("on")
+    if "ultrafast" in available:
+        values.append("ultrafast")
     values.append("off")
     if "flex" in available:
         values.append("flex")

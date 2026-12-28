@@ -10,12 +10,11 @@ This class extends LlmDecorator with LLM-specific interaction behaviors includin
 
 import json
 import os
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
-from mcp import Tool
-from mcp_types import ContentBlock
+from mcp_types import ContentBlock, Tool
 from rich.text import Text
 
 from fast_agent.agents.agent_types import AgentConfig
@@ -53,6 +52,7 @@ from fast_agent.ui.message_display_helpers import (
     build_tool_use_additional_message,
     build_user_message_display,
     build_user_message_image_previews,
+    group_user_messages_by_sender,
     resolve_highlight_indexes,
     tool_use_requests_file_read_access,
     tool_use_requests_process_poll,
@@ -152,6 +152,9 @@ class LlmAgent(LlmDecorator):
     @display.setter
     def display(self, value: ConsoleDisplay) -> None:
         self._display = value
+        aggregator = getattr(self, "_aggregator", None)
+        if aggregator is not None and hasattr(aggregator, "display"):
+            aggregator.display = value
 
     @property
     def has_external_hooks(self) -> bool:
@@ -211,7 +214,7 @@ class LlmAgent(LlmDecorator):
         self._last_turn_history_state = None
 
     @contextmanager
-    def _turn_indicator_scope(self) -> Iterator[None]:
+    def _turn_indicator_scope(self) -> Generator[None]:
         if self._turn_indicator_scope_depth == 0:
             self._websocket_turn_indicators.clear()
         self._turn_indicator_scope_depth += 1
@@ -221,7 +224,7 @@ class LlmAgent(LlmDecorator):
             self._turn_indicator_scope_depth -= 1
 
     @contextmanager
-    def defer_hook_status_messages(self, bucket: str = "default") -> Iterator[None]:
+    def defer_hook_status_messages(self, bucket: str = "default") -> Generator[None]:
         """Buffer hook status lines until the current hook boundary finishes."""
         self._deferred_hook_status_bucket_stack.append(bucket)
         try:
@@ -252,6 +255,11 @@ class LlmAgent(LlmDecorator):
             self._deferred_hook_status_lines_by_bucket.clear()
         for line in lines:
             self.display.show_status_message(line)
+
+    def show_cache_warm_status(self, line: str | None) -> None:
+        """Print a keep-warm diagnostic produced while this agent's turn waits on tools."""
+        if line is not None:
+            self.display.show_status_message(Text(line, style="dim"))
 
     def clear_deferred_hook_status_messages(self, bucket: str | None = None) -> None:
         """Drop buffered hook status lines without rendering them."""
@@ -373,6 +381,8 @@ class LlmAgent(LlmDecorator):
         if stop_reason in (None, LlmStopReason.END_TURN, LlmStopReason.CONTINUE):
             return segments
         if stop_reason == LlmStopReason.TOOL_USE:
+            if getattr(self.display, "manages_terminal_viewport", False):
+                return segments
             tool_use_message = build_tool_use_additional_message(
                 message,
                 shell_access=shell_only_tool_use,
@@ -453,9 +463,14 @@ class LlmAgent(LlmDecorator):
             additional_segments.append(sources_text)
 
         if badge_items:
-            additional_segments.append(
-                Text(f"\n\nWeb activity: {', '.join(badge_items)}", style="bright_cyan")
-            )
+            if getattr(self.display, "manages_terminal_viewport", False):
+                attach_chips = getattr(self.display, "attach_assistant_footer_chips", None)
+                if callable(attach_chips):
+                    attach_chips(badge_items, agent_name=self._name)
+            else:
+                additional_segments.append(
+                    Text(f"\n\nWeb activity: {', '.join(badge_items)}", style="bright_cyan")
+                )
             merged_bottom = list(bottom_items or [])
             for badge in badge_items:
                 if badge not in merged_bottom:
@@ -714,33 +729,27 @@ class LlmAgent(LlmDecorator):
                 )
 
         if issues:
-            if elicitations:
-                console.console.print(
-                    "[yellow]"
-                    f"MCP server {server_name} returned non-compliant URL elicitation payload:"
-                    "[/yellow]"
-                )
-            else:
-                console.console.print(
-                    "[yellow]"
-                    f"MCP server {server_name} returned malformed URL elicitation error.data:"
-                    "[/yellow]"
-                )
-
-            for issue in issues[:3]:
-                console.console.print(f"[dim yellow]  - {issue}[/dim yellow]")
-
+            header_text = (
+                f"MCP server {server_name} returned non-compliant URL elicitation payload:"
+                if elicitations
+                else f"MCP server {server_name} returned malformed URL elicitation error.data:"
+            )
+            detail_lines = [f"  - {issue}" for issue in issues[:3]]
             hidden_issue_count = len(issues) - 3
             if hidden_issue_count > 0:
                 hidden_label = format_count(hidden_issue_count, "more issue")
-                console.console.print(f"[dim yellow]  - ... and {hidden_label}[/dim yellow]")
-
+                detail_lines.append(f"  - ... and {hidden_label}")
             if not elicitations:
-                console.console.print(
-                    "[dim yellow]"
-                    "No valid URL elicitations could be extracted from error.data."
-                    "[/dim yellow]"
-                )
+                detail_lines.append("No valid URL elicitations could be extracted from error.data.")
+
+            if getattr(self.display, "manages_terminal_viewport", False):
+                self.display.show_status_message(Text(header_text, style="yellow"))
+                for detail_line in detail_lines:
+                    self.display.show_status_message(Text(detail_line, style="dim yellow"))
+            else:
+                console.console.print(f"[yellow]{header_text}[/yellow]")
+                for detail_line in detail_lines:
+                    console.console.print(f"[dim yellow]{detail_line}[/dim yellow]")
 
     @staticmethod
     def _url_elicitation_payload_from_json(
@@ -786,19 +795,28 @@ class LlmAgent(LlmDecorator):
             return
 
         _ = request_params
+        for heading, group in group_user_messages_by_sender(display_messages):
+            self._display_user_message_group(group, heading=heading)
+
+    def _display_user_message_group(
+        self, display_messages: list[PromptMessageExtended], *, heading: str | None
+    ) -> None:
         part_count = len(display_messages)
 
-        message_text, attachments = build_user_message_display(display_messages)
+        message_text, attachments = build_user_message_display(
+            display_messages, unwrap_hc=heading is not None
+        )
         image_previews = build_user_message_image_previews(display_messages)
 
         self.display.show_user_message(
             message_text,
             chat_turn=0,
-            name=self.name,
+            name=heading or self.name,
             attachments=attachments if attachments else None,
             image_previews=image_previews or None,
             part_count=part_count if part_count > 1 else None,
             show_hook_indicator=self.has_before_llm_call_hook,
+            from_hc=heading is not None,
         )
 
     def show_user_message(self, message: PromptMessageExtended) -> None:
@@ -881,6 +899,18 @@ class LlmAgent(LlmDecorator):
 
         self._display_trailing_user_messages(messages, request_params=request_params)
 
+        return await self._with_reactive_compaction(
+            messages,
+            request_params,
+            lambda: self._run_generate_once(messages, request_params, tools),
+        )
+
+    async def _run_generate_once(
+        self,
+        messages: list[PromptMessageExtended],
+        request_params: RequestParams | None = None,
+        tools: list[Tool] | None = None,
+    ) -> PromptMessageExtended:
         # TODO - manage error catch, recovery, pause
         summary_text: Text | None = None
 
@@ -937,7 +967,9 @@ class LlmAgent(LlmDecorator):
                     stream_handle.update_model(completed_display_model)
                     self._maybe_close_streaming_for_tool_calls(result)
                     stream_scrolled = stream_handle.has_scrolled()
-                    preserve_streamed_frame = (
+                    preserve_streamed_frame = getattr(
+                        self.display, "consumes_streamed_assistant_message", False
+                    ) or (
                         self._can_preserve_streamed_final_frame(
                             message=result,
                             summary_text=summary_text,
@@ -1029,8 +1061,10 @@ class LlmAgent(LlmDecorator):
     ) -> tuple[ModelT | None, PromptMessageExtended]:
         self._display_trailing_user_messages(messages, request_params=request_params)
 
-        (result, message), summary = await self._structured_with_summary(
-            messages, model, request_params
+        (result, message), summary = await self._with_reactive_compaction(
+            messages,
+            request_params,
+            lambda: self._structured_with_summary(messages, model, request_params),
         )
         summary_text = self._summary_text_for_result(message, summary)
         await self.show_assistant_message(message=message, additional_message=summary_text)
@@ -1044,8 +1078,12 @@ class LlmAgent(LlmDecorator):
     ) -> tuple[Any | None, PromptMessageExtended]:
         self._display_trailing_user_messages(messages, request_params=request_params)
 
-        (result, message), summary = await self._structured_schema_via_generate_with_summary(
-            messages, schema, request_params
+        (result, message), summary = await self._with_reactive_compaction(
+            messages,
+            request_params,
+            lambda: self._structured_schema_via_generate_with_summary(
+                messages, schema, request_params
+            ),
         )
         summary_text = self._summary_text_for_result(message, summary)
         await self.show_assistant_message(message=message, additional_message=summary_text)

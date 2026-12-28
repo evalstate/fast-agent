@@ -1,17 +1,13 @@
 """Shared models for session trace export."""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from datetime import datetime
+from pathlib import Path
+from typing import Literal
 
-if TYPE_CHECKING:
-    from datetime import datetime
-    from pathlib import Path
-
-    from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
-    from fast_agent.privacy.sanitizer import RedactionSummary
-    from fast_agent.session.snapshot import SessionSnapshot
+from fast_agent.privacy.sanitizer import RedactionSummary
+from fast_agent.session.snapshot import SessionSnapshot
+from fast_agent.types import PromptMessageExtended
 
 ExportFormat = Literal["codex", "atif"]
 

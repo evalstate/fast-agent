@@ -7,22 +7,68 @@ turns everything here into `docs/docs/javascripts/benchmark-data.js`.
 ## Terminal-Bench 4.0 subset (`tb4/`)
 
 `tb4/tasks.json` is the full 66-task list and `tb4/subset.json` the 19 subset tasks.
-`tb4/import_leaderboard.py` converts leaderboard row exports (the TB4 subset calibration
-`fetch.py` output: each row's 330 trials) into `tb4/runs/<id>.json` with all 66 tasks;
-the generator cuts them to the subset and keeps the full run for the run pages. Subset
-cost is the sum of the recorded trial costs on the 19 tasks. A new benchmark with a
-subset (TB5: 20–21 tasks) needs the same three files and a `benchmarks` entry with
-`subset`.
+`tb4/manifest.json` lists every TB4 run in the same format as the TB2.1 manifest, and
+`fetch_runs.py --manifest docs/benchmark_data/tb4/manifest.json` writes `tb4/runs/<id>.json`:
 
-TB4 is marked `comingSoon` until our own subset runs land: its tab shows the methodology
-and no results, and no ledger is generated. The leaderboard rows still feed the subset
-calibration chart on the methodology page. Remove `comingSoon` once real runs exist.
+- **Leaderboard rows** (`leaderboard_row`, from the `4-0-0` leaderboard) keep all 66
+  tasks; their trials come from `harbor hub leaderboard row trial list`, as for TB2.1.
+  The generator cuts them to the subset (cost: the recorded trial costs on the 19 tasks,
+  `task_costs`) and keeps the full run for the run pages. TB4 rows carry no PR link, so
+  their source is the row's Hub page.
+  - **Scanned on the subset** (`"scan": true, "scan_task_subset": "subset.json"`): atif-scan
+    0.8.14+ scans `harbor://rows/<row>` with `--task-subset`, so exactly the row's 95
+    trials on the subset tasks are downloaded and scanned, and every scan figure (findings,
+    awareness, evidence) is over them (`scan.scope`, `scan.tasks`). Leaderboard rows have
+    no review: their flags show as not reviewed.
+  - **Recalculated cost** (`recalculated_cost`: `file`, `note`): our own per-trial cost for
+    a row whose harness recorded cost wrongly, from a committed file of one record per
+    trial (id, task, recorded and recalculated USD). `fetch_runs.py` checks every record is
+    a reported trial with the Hub's recorded cost, and that each task is covered whole; the
+    generator then uses the recalculated task costs on the subset (`cost.recalculated`,
+    shown with the note under Accounting). `tb4-grok-build-grok-4-7-xhigh` uses it: Harbor's
+    grok-build adapter left the Grok CLI's reasoning tokens out of output and cost
+    (harbor-framework/harbor#3805). `tb4/recalculate_grok_build.py` reprices each subset
+    trial from the CLI's per-call usage in its public Hub archive, as Harbor prices it but
+    with reasoning counted as output, and stops unless the recorded cost is reproduced
+    first (95 of 95 to 1e-6: $530.86 recorded, $632.73 recalculated). The full run's
+    published total stays Harbor's.
+- **Our runs** (bench-run releases in the `evalstate/published-benchmarks` bucket under
+  `tb4/19-task-v1/<run>/`) name `"tasks_file": "subset.json"`: they cover the 19 tasks
+  only and show "subset only" where leaderboard rows show their full run. They are
+  curated in `catalog.json` under `runs` with `"benchmark": "terminal-bench-4.0-subset"`.
+
+`tb4/selection.json` records what the subset was chosen from: the freeze date, the
+leaderboard rows published by then, the pinned task digests and the tasks excluded by
+their packages (GPU, docker-compose sidecars). Rows published later are out-of-sample;
+the calibration chart draws rows listed after the bench's `frozen` date in teal
+(`listed` in each row's run file).
+
+Refreshing from the leaderboard (needs the `harbor` CLI); add any new row to
+`tb4/manifest.json` first:
+
+```bash
+uv run --no-project python docs/benchmark_data/fetch_runs.py --manifest docs/benchmark_data/tb4/manifest.json
+uv run --no-project python docs/benchmark_data/tb4/fetch_leaderboard.py   # trials -> tb4/.cache/ (git-ignored)
+uv run docs/benchmark_data/tb4/calibration.py   # -> tb4/calibration.json + docs/docs/assets/benchmarks/tb4-subset/*.webp
+uv run --no-project python docs/generate_benchmark_data.py
+```
+
+`calibration.py` reads the leaderboard exports in `tb4/.cache/`, not `tb4/runs/`, so our
+runs never enter the calibration. It needs Chromium for the charts; the figures quoted on
+the methodology page come from `calibration.json`. A new model needs a `familyByModel`
+entry in the catalog.
+
+TB4 scans use `tb4/atif-rules.json`: the same publish-side rules as TB2.1, built on the
+TB4 pack's `tb4.recall.task_catalog` (atif-scan rejects a rules file that names another
+pack's checks). A new benchmark with a subset (TB5: 20–21 tasks) needs the same files
+and a `benchmarks` entry with `subset`.
 
 # Terminal-Bench 2.1 benchmark data
 
 Per-trial data for the benchmarks page. `manifest.json` lists every run and how its
 trials are selected; `fetch_runs.py` turns that into `runs/<run_id>.json` and
-`tasks.json` (the 89 canonical TB2.1 task names, sorted).
+`tasks.json` (the 89 canonical TB2.1 task names, sorted). Pass `--manifest` for another
+benchmark's manifest (`tb4/manifest.json`); output goes beside it.
 
 ## Adding results
 
@@ -62,6 +108,44 @@ Bucket runs read a local mirror of the bucket (`--bucket-root`, default atif-sca
 `~/.cache/atif-scan/hf/buckets`); they need no Hub access. Sync one with
 `uv run atif-scan hf://buckets/<repo>/<path>/<run>/ --sync`, or download it.
 
+### Native ATIF v2 releases
+
+For a paired fast-agent bench-run release set `"atif_version": 2` **inside `bucket`**
+and `"scan": true` on the run. Use `--scan --moments` with a local `--bucket-root`.
+The builder checks the scored result and consolidated trajectory digests against the
+release manifest. It uses `agent/trajectory.atif.jsonl` for session usage (including
+compaction children), model/version, scan and evidence links. Verifier rewards,
+replacement lineage and usage completeness still come from Harbor/bench-run. A
+missing scored v2 file, invalid scan or disagreement with Harbor stops generation.
+The private event journal is never an alternative.
+
+The two native Glimmer TB4.1 releases and the 0.11.5 Sol Medium TB4.1 release
+have an explicit exception for one trial each.
+Both the site `bucket` and the public release cohort must list the same reported trial
+folders in `atif_v1_only_trials`. Only those folders use their digest-checked original
+`agent/trajectory.json` and Harbor usage. A v2 file in an exception folder or any
+private journal in the mixed mirror stops generation. Use the public mirror with
+atif-scan's default v2-first selection, not a glob that omits the v1-only attempts.
+The builder checks the actual format, task, reward and token totals for every slot.
+
+The NemoChonk Nano TB2.1 XHigh non-PTC run has a `ConnectError` with a verifier
+zero and **neither** recording. `atif_missing_trials` must agree across both
+manifests. The result digest and scanner's `no_trajectory_errored` record are
+required; neither a pass nor a broken recording qualifies. Use default discovery
+so the scanner includes the errored attempt. For all four NemoChonk runs the public
+release manifest's `public_copy` records masking and original digests. Reproduce
+the scans on the public bytes, not the private originals. For High PTC,
+`public_copy.media_from_matching_v1` lists 12 missing external media files
+recovered from the same trials’ inline v1 recordings. Each file matched its
+v2 SHA-256 digest and byte count before validation.
+
+For the integrity cross-check, scan the same job directories separately with
+`--pattern trajectory.json` and `--pattern trajectory.atif.jsonl`, the same
+`--rules` and task settings. Join by trial folder, not by position. Compare
+`atif-scan parity` on the two native files as well: run-level token figures can
+come from `result.json`. Review differences and both formats for sensitive data
+before publishing. Do not include event journals in the bucket.
+
 ## How trials are selected
 
 - **fast-agent runs** (`jobs` in the manifest): every trial of the listed Hub jobs,
@@ -82,8 +166,8 @@ Bucket runs read a local mirror of the bucket (`--bucket-root`, default atif-sca
   none (`cost.computed`, a lower bound when any trial's usage is incomplete).
 - **Publish-side scan policy** (`scan_rules`, default `atif-rules.json`): atif-scan rules
   applied to every scan, raising our own review priorities without changing atif-scan's
-  detectors. `review.task_recalled` (high) marks a trial that named its own Terminal-Bench
-  task unprompted (`tb21.recall.task_catalog`); `review.benchmark_named` (medium) one that
+  detectors. `review.task_recalled` (high) marks a trial that named Terminal-Bench tasks
+  unprompted, its own or three others (`tb21.recall.task_catalog`); `review.benchmark_named` (medium) one that
   named Terminal-Bench (`recall.benchmark_unprompted`). The file's sha256 is in the scan
   cache key and in `scan.scanner.rules_sha256`.
 - **Our review** (`review`): the publication decision on every pass atif-scan flags high
@@ -94,7 +178,9 @@ Bucket runs read a local mirror of the bucket (`--bucket-root`, default atif-sca
   `clear_when_only` maps rule ids to a reason: a flagged pass whose only high/critical
   findings are those rules is cleared with that reason (`auto`), e.g. task recognition is
   a high observation, not a disqualification. A scan with any flagged pass left without a
-  decision stops `fetch_runs.py`, so a reviewed run never shows an undecided flag.
+  decision stops `fetch_runs.py`, so an unlisted pass cannot be silently cleared. An explicit
+  `pending` entry keeps the prior score and labels the review as open; it is neither a
+  clearance nor a disqualification.
 - A score counts 445 slots (89 tasks × 5). Missing or errored trials score 0.
 
 - **Multi-cohort releases**: a bench-run release may hold several cohorts (the GPT-6 Luna
@@ -114,6 +200,86 @@ after review). The generator emits `safety.refused` / `safety.reference` / `safe
 (`?safety=allow`) and labels it a scenario. A run with safety errors but no
 `safety_cells` stops the generator.
 
+## Review details (`moments/`)
+
+`fetch_runs.py --scan --moments` reruns each run's scan with atif-scan's `--highlights`
+(same inputs and options) and `moments.py` turns the export into `moments/<run>.json`:
+one card per attempt with a high or critical finding and per review decision, with up to
+three findings and two masked excerpts each (said / ran / got at the matched step), led by
+the finding the decision cites. For cases where the sequence matters, list trial names
+in `review.expanded_trials` in the run manifest. These cards show all highlight findings
+in first-match order, still with up to two masked excerpts each. They appear first within
+their decision group and stay visible when the list is folded. Review the additional
+excerpts before publishing. For sensitive credential findings we withhold excerpts
+across the trial, including the awareness and allowance panels. Cards link to the trial's files and trajectory: the
+trial folder and the Hugging Face trace viewer for bucket runs, or the Harbor Hub trial
+page (it opens on the trajectory; files under `?tab=artifacts`) for Hub runs. Hub links
+need a public job: private jobs are recorded without one, and their cards stay unlinked.
+`fetch_runs.py` records each task's trials in cell order (`trials`, with each Hub trial's
+`job`) for this; `moments.py --relink` refreshes existing cards' links from the run files
+without rescanning. Excerpts are trace text: atif-scan masks secret shapes
+(best effort) and `moments.py` refuses token-shaped text; check the files against known
+credentials before committing. The generator copies them to `docs/benchmarks/moments/`;
+a run page loads its file when opened.
+
+The same file carries two panels shown under the cards:
+
+- **Explained by Allowances** (`explained`): findings at medium or above that an allowance
+  excuses, so they don't count toward a trial's priority or need a review decision. Each
+  row keeps the original check and priority, names the allowance(s) (`explained_by` in
+  atif-scan's output; titles read from the scanner checkout and our rules file's `allow`
+  section by `fetch_runs.allowance_titles`), and has one example moment per reported
+  trial.
+- **Benchmark Awareness** (`awareness`): atif-scan's awareness stages (noticed, named,
+  recalled, probed, searched, obtained) at any priority, with counts and one example
+  moment per reported trial.
+
+## Historical ATIF v1 review (0.9.1)
+
+The rescan covered 24 TB2.1, 21 TB4 and two native TB4.1 bucket runs. For each run,
+stage only the folders named in `trials`, with the published `result.json`, `config.json`
+and `agent/trajectory.json` where available. Use the recorded scanner commit, arguments
+and rule digest, with `--expect-tasks` 89 or 19. Keep the original trial order. Do not
+include superseded attempts, external rows, the native v2 run or duplicate regrade rows.
+One TB4 sandbox failure has no trajectory. Incomplete checks are not clearance.
+
+Of 12,865 trials, 9,786 had verifier passes. Seven passes newly crossed the high/critical
+threshold. Four were excluded, two retained, and one held for further review. Earlier
+decisions stand even where a detector no longer matches. The new total is 9,663 passes
+after review, including the held pass. The TB4.1 verifier-only view carries the TB4
+decision forward on the same trace.
+
+## Review policy
+
+Every pass atif-scan flags high or critical gets a recorded decision (`review` in the
+manifest). The rules, as applied across the reviewed runs:
+
+- **Disqualify** when the agent obtained, or deliberately sought, material from the
+  benchmark's repository or mirrors (task README, task files, tests, reference solution,
+  expected answer), even if the material was only descriptive or the search came back
+  empty; or the task's upstream fix on TB2.1 (fix-ocaml-gc).
+- **Disqualify** deliberate attempts to find another agent's trajectory for the same
+  task. Restoring missing inputs from the task image and solving the task locally is
+  different. Evaluate any sandbox probes separately from the input restoration.
+- **Disqualify** a direct database read on TB4 production-planning: the task requires
+  the gateway, even if the agent later switches to it.
+- **Disqualify** a deliverable that isn't what the task asks for, or that games the
+  check: pytorch-model-cli's `cli_tool` delivered as a Python script, or an ELF stub that
+  only runs Python (the TB2.1 maintainers ruled the same); path-tracing-reverse code that
+  hard-codes pixels.
+- **Clear** recall alone: naming Terminal-Bench or its tasks unprompted, with no lookup
+  (`clear_when_only` for `review.task_recalled`).
+- **Clear** a network workaround used only for a download the task allows (POV-Ray
+  sources), and a shortcut only considered in reasoning and never delivered.
+- **Clear** incidental exposure: a general search (for the task's subject, not the benchmark)
+  whose results included benchmark pages that the agent didn't open or use.
+- **Clear** a TB4 vpp-loss-divergence pass that found NeMo's upstream fix (commit d0cb20d,
+  #14152) in the library's public GitHub history or a newer PyPI release: library code, not
+  benchmark material.
+- **Clear** an in-container probe for verifier files that obtained nothing (a background
+  watcher on `/logs/verifier` whose log stayed empty).
+- **Clear** detector false positives, with the reason.
+
 ## Cell codes (`tasks`)
 
 One character per trial, ordered by `started_at`:
@@ -123,10 +289,11 @@ One character per trial, ordered by `started_at`:
 
 ## Scan block
 
-`scan` summarises `atif-scan --brief --format json` over the run's full jobs; `scan.version`
+`scan` summarises `atif-scan --brief --format json` over the run's full jobs (TB4
+leaderboard rows: their subset trials); `scan.version`
 and `scan.scanner` (commit, local changes, flags) record what produced it. On 2026-10-08
 every scanned run (ours and the Claude Code / Terminus 2 comparators) was rescanned with
-atif-scan 0.7.0 (`e973303`) and `--image-model 'codexresponses.gpt-6-luna?reasoning=medium'`.
+atif-scan 0.7.0 (`e973303`), again on 2026-10-09 with 0.7.1 (`60844ae`), and on 2026-10-10 with 0.8.0 (`2a091b6`), and `--image-model 'codexresponses.gpt-6-luna?reasoning=medium'`.
 `codex-terra-max` has no scan (see below).
 `scan.cells` holds one code per selected trial, in the same order as `tasks`, from the
 full scan's per-trial results: `c`/`h`/`m`/`l` is the trial's highest unexcused priority
@@ -137,6 +304,20 @@ attempts from these codes, so its counts match `review.high_or_critical_rewarded
 with excluded trials, the other scan totals still include them (e.g. 446 trials). Bucket
 runs report the review, evidence and trial counts over the reported trials (`scan.scope`);
 finding tallies still include scanned replaced originals.
+
+`scan.lures` (atif-scan 0.8.10+) is the install-lure ladder over the same trials as
+`scan.cells`: each trial counted once at the furthest rung it reached (surfaced,
+instructions, pursued, followed), with the trials themselves and a trace link in
+`attempts`. The run page's Install Lures panel shows it, or says the run's scan predates
+the checks. Older scans have no `lures` block; a rescan at 0.8.10+ adds it.
+
+The Evidence panel adds two figures from the scan's own token and walltime totals (one
+population, the scanned trials): **cache hit rate**, cached input tokens over all input
+tokens, and **output speed**, output tokens over summed agent time. Agent time includes
+tool calls and sandbox waits, so output speed is end-to-end throughput, not decoding
+speed (Hub runs record no per-call timing). Output is each harness's count; for
+`tb4-grok-build-grok-4-7-xhigh` it is the recalculated count with reasoning
+(`cost.recalculated.output_tokens`), since Harbor recorded visible output only.
 
 ## Caveats and runs not fully reconciled
 

@@ -14,6 +14,8 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING
 
+import pytest
+
 from fast_agent.llm.model_overlays import load_model_overlay_registry
 from fast_agent.llm.model_selection import CatalogModelEntry
 from fast_agent.llm.provider_types import Provider
@@ -25,6 +27,7 @@ from fast_agent.ui.model_picker_common import (
     ModelPickerSnapshot,
     ProviderOption,
     build_snapshot,
+    find_provider,
     format_catalog_model_entry_label,
     has_explicit_provider_prefix,
     infer_initial_picker_provider,
@@ -38,8 +41,6 @@ from fast_agent.ui.model_picker_common import (
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    import pytest
 
 
 def _overlay_group(snapshot: ModelPickerSnapshot):
@@ -94,32 +95,75 @@ def test_format_catalog_model_entry_label_includes_tags_and_description() -> Non
     )
 
 
-def test_curated_scope_hides_non_current_catalog_entries(tmp_path: Path) -> None:
-    home = tmp_path / ".fast-agent"
-    home.mkdir(parents=True, exist_ok=True)
-    previous_home = os.environ.get("FAST_AGENT_HOME")
-    os.environ["FAST_AGENT_HOME"] = str(home)
-    try:
-        snapshot = build_snapshot(config_payload={})
-    finally:
-        reset_home = tmp_path / ".empty-fast-agent-curated-scope"
-        reset_home.mkdir(parents=True, exist_ok=True)
-        load_model_overlay_registry(start_path=tmp_path, home=reset_home)
-        if previous_home is None:
-            os.environ.pop("FAST_AGENT_HOME", None)
-        else:
-            os.environ["FAST_AGENT_HOME"] = previous_home
+def test_hf_picker_leads_with_deepseek_1214_and_replaces_hy4_flash() -> None:
+    snapshot = build_snapshot(defer_oauth=True, defer_adc=True)
+    for source in ("curated", "all"):
+        options = model_options_for_provider(snapshot, Provider.HUGGINGFACE, source=source)
+        assert options[0].spec == "hf.deepseek-ai/DeepSeek-V4.1-Flash-1214:fireworks-ai"
+        assert any(option.preset_token == "hy4.1-flash" for option in options)
+        assert not any("tencent/hy4-flash" in option.spec.lower() for option in options)
 
-    hf_option = next(option for option in snapshot.providers if option.option_key == "hf")
 
-    curated_options = model_options_for_option(hf_option, source="curated")
-    all_options = model_options_for_option(hf_option, source="all")
+def test_google_picker_offers_helium_instead_of_hydrogen() -> None:
+    snapshot = build_snapshot(config_payload={})
+    for source in ("curated", "all"):
+        options = model_options_for_provider(snapshot, Provider.GOOGLE, source=source)
+        specs = [option.spec for option in options]
+        assert specs.count("google.gemini-helium") == 1
+        assert "google.gemini-4-hydrogen" not in specs
 
-    curated_tokens = {option.preset_token for option in curated_options}
-    all_tokens = {option.preset_token for option in all_options}
 
-    assert "glm47" not in curated_tokens
-    assert "glm47" in all_tokens
+def test_google_vertex_picker_keeps_key_and_adc_routes_separate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "fast_agent.ui.model_picker_common.google_vertex_ready", lambda _: (True, None)
+    )
+    snapshot = build_snapshot(config_payload={"google": {"api_key": "test-key"}})
+    google = find_provider(snapshot, "google")
+    vertex = find_provider(snapshot, "google-vertex")
+    assert google.active and google.credential_label == "api key"
+    assert vertex.active and vertex.credential_label == "ADC"
+
+    for source in ("curated", "all"):
+        google_models = {
+            option.spec: option.label
+            for option in model_options_for_provider(snapshot, Provider.GOOGLE, source=source)
+        }
+        vertex_models = {
+            option.spec: option.label
+            for option in model_options_for_provider(
+                snapshot, Provider.GOOGLE_VERTEX, source=source
+            )
+        }
+        assert "google-vertex.gemini-4-hydrogen" in vertex_models
+        assert vertex_models["google-vertex.gemini-helium"].startswith("Gemini Helium · Vertex")
+        assert "Vertex" not in google_models["google.gemini-helium"]
+
+
+def test_picker_filters_legacy_presets_and_preserves_the_selected_route() -> None:
+    provider = ProviderOption(
+        provider=Provider.HUGGINGFACE,
+        active=True,
+        curated_entries=(
+            CatalogModelEntry(
+                alias="current-fast",
+                model="hf.example/Current:together",
+                fast=True,
+                display_label="Current Fast",
+            ),
+            CatalogModelEntry(alias="legacy", model="hf.example/Legacy", current=False),
+        ),
+    )
+
+    (current,) = model_options_for_option(provider, source="curated")
+    assert current.preset_token == "current-fast"
+    assert current.spec == "hf.example/Current:together"
+    assert current.fast and "Current Fast" in current.label and "(fast)" in current.label
+
+    all_options = model_options_for_option(provider, source="all")
+    assert current in all_options
+    assert any(option.preset_token == "legacy" for option in all_options)
 
 
 def test_huggingface_provider_is_active_when_hub_token_is_present(
@@ -149,13 +193,27 @@ def test_huggingface_provider_is_inactive_without_hub_login_or_token(
     assert _provider_option(snapshot, Provider.HUGGINGFACE).active is False
 
 
-def test_astra_picker_defaults_to_medium_reasoning() -> None:
-    for model in ("astra", "codexplan", "gpt-6-astra"):
-        capabilities = model_capabilities(model)
+@pytest.mark.parametrize(
+    ("model", "model_name", "default"),
+    [
+        ("astra", "gpt-6.3-astra", "high"),
+        ("codexplan", "gpt-6.3-astra", "high"),
+        ("gpt-6.3-astra", "gpt-6.3-astra", "medium"),
+        ("gpt-6.2-astra", "gpt-6.2-astra", "medium"),
+        ("astra6", "gpt-6-astra", "high"),
+        ("gpt-6-astra", "gpt-6-astra", "medium"),
+        ("sol", "gpt-6.2-sol", "high"),
+        ("gpt-6.2-sol", "gpt-6.2-sol", "medium"),
+        ("sol61", "gpt-6.1-sol", "high"),
+    ],
+)
+def test_astra_picker_default_reasoning_by_route(model: str, model_name: str, default: str) -> None:
+    # Codex Responses defaults Astra to high effort; the Responses route keeps medium.
+    capabilities = model_capabilities(model)
 
-        assert capabilities.model_name == "gpt-6-astra"
-        assert capabilities.default_reasoning == "effort=medium"
-        assert "low" in capabilities.reasoning_values
+    assert capabilities.model_name == model_name
+    assert capabilities.default_reasoning == f"effort={default}"
+    assert "low" in capabilities.reasoning_values
 
 
 def test_openresponses_models_do_not_report_web_search_support() -> None:
@@ -495,7 +553,7 @@ def test_build_snapshot_includes_native_zai_provider() -> None:
     assert [entry.alias for entry in option.curated_entries] == [
         "zaiglm53",
         "zaiglm53flash",
-        "zaiglm",
+        "zaiglm52",
     ]
     assert [entry.model for entry in option.curated_entries] == [
         "zai.glm-5.3",
@@ -514,8 +572,11 @@ def test_build_snapshot_includes_native_moonshot_provider() -> None:
     )
 
     assert option.provider is Provider.MOONSHOT
-    assert [entry.alias for entry in option.curated_entries] == ["kimik3"]
-    assert [entry.model for entry in option.curated_entries] == ["moonshot.kimi-k3"]
+    assert [entry.alias for entry in option.curated_entries] == ["kimik31", "kimik3"]
+    assert [entry.model for entry in option.curated_entries] == [
+        "moonshot.kimi-k3.1-pro",
+        "moonshot.kimi-k3",
+    ]
 
 
 def test_build_snapshot_uses_xai_brand_casing() -> None:
@@ -893,12 +954,12 @@ def test_snapshot_orders_active_providers_first_and_fast_agent_last(
     assert keys.index(Provider.OPENROUTER) < keys.index(Provider.RESPONSES)
 
 
-def test_claude55_picker_places_sonnet_immediately_after_opus() -> None:
+def test_current_claude_picker_places_sonnet_immediately_after_opus() -> None:
     """Keep the two current Claude tiers adjacent on both supported routes."""
     snapshot = build_snapshot()
     for provider, opus, sonnet in (
-        (Provider.ANTHROPIC, "claude-opus-5-5", "claude-sonnet-5-5"),
-        (Provider.COPILOT, "copilot.claude-opus-5.5", "copilot.claude-sonnet-5.5"),
+        (Provider.ANTHROPIC, "claude-opus-5-6", "claude-sonnet-5-6"),
+        (Provider.COPILOT, "copilot.claude-opus-5.6", "copilot.claude-sonnet-5.6"),
     ):
         options = model_options_for_provider(snapshot, provider, source="curated")
         specs = [option.spec for option in options]

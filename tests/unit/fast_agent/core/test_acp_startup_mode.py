@@ -4,7 +4,6 @@ import argparse
 import asyncio
 import sys
 from contextlib import asynccontextmanager
-from datetime import datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
@@ -21,7 +20,7 @@ from fast_agent.core.fastagent import (
 )
 from fast_agent.core.server_runtime import ServerRuntimeContext, run_mcp_server
 from fast_agent.mcp.mcp_aggregator import MCPAttachResult, MCPDetachResult
-from fast_agent.session.session_manager import ResumeSessionAgentsResult, Session, SessionInfo
+from fast_agent.session.session_manager import ResumeSessionAgentsResult, SessionManager
 from fast_agent.tools.execution_environment import (
     ShellExecution,
     ShellExecutionCallbacks,
@@ -116,15 +115,8 @@ def _run_runtime(
 
 
 def _resume_result(tmp_path: Path, *, active_agent: str | None = None) -> ResumeSessionAgentsResult:
-    now = datetime.now()
-    session = Session(
-        SessionInfo(
-            name="session-1",
-            created_at=now,
-            last_activity=now,
-        ),
-        tmp_path,
-    )
+    manager = SessionManager(home_override=tmp_path, respect_env_override=False)
+    session = manager.create_session_with_id("session-1")
     return ResumeSessionAgentsResult(
         session=session,
         loaded={},

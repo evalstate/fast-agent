@@ -37,12 +37,16 @@ def build_session_list_summary(
     *,
     manager: "SessionManager | None" = None,
     show_help: bool = False,
+    current_session_id: str | None = None,
 ) -> SessionListSummary:
     manager = manager or get_session_manager()
     sessions = apply_session_window(manager.list_sessions(include_empty=False))
 
-    current = manager.current_session
-    current_name = current.info.name if current else None
+    if current_session_id is not None:
+        current_name: str | None = current_session_id
+    else:
+        current = manager.current_session
+        current_name = current.session_id if current else None
     entries = format_session_entries(
         sessions,
         current_name,

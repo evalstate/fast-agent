@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Protocol
 
 from mcp_types import TextContent
@@ -9,7 +12,7 @@ from mcp_types import TextContent
 from fast_agent.constants import FAST_AGENT_TIMING, FAST_AGENT_USAGE
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Generator
 
     from fast_agent.llm.stream_types import StreamChunk
     from fast_agent.llm.usage_tracking import UsageAccumulator
@@ -72,6 +75,24 @@ class RequestTimingCapture:
         return self._elapsed_ms(self.first_response_time)
 
 
+type RequestObserver = Callable[[RequestTimingCapture | None], None]
+_request_observer: ContextVar[tuple[TimingListenerSource, RequestObserver] | None] = ContextVar(
+    "request_observer", default=None
+)
+
+
+@contextmanager
+def observe_requests(
+    source: TimingListenerSource | None, observer: RequestObserver
+) -> Generator[None]:
+    """Observe this model's requests in the current task, excluding delegated models."""
+    token = _request_observer.set((source, observer) if source is not None else None)
+    try:
+        yield
+    finally:
+        _request_observer.reset(token)
+
+
 def start_request_timing_capture(
     source: TimingListenerSource,
 ) -> tuple[RequestTimingCapture, "Callable[[], None]"]:
@@ -79,9 +100,16 @@ def start_request_timing_capture(
     remove_stream_listener = source.add_stream_listener(capture.observe_stream_chunk)
     remove_tool_stream_listener = source.add_tool_stream_listener(capture.observe_tool_event)
 
+    binding = _request_observer.get()
+    observer = binding[1] if binding is not None and binding[0] is source else None
+    if observer is not None:
+        observer(capture)
+
     def cleanup() -> None:
         remove_tool_stream_listener()
         remove_stream_listener()
+        if observer is not None:
+            observer(None)
 
     return capture, cleanup
 

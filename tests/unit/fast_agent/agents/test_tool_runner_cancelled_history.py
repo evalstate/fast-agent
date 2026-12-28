@@ -1,5 +1,6 @@
 import asyncio
 import os
+from unittest.mock import AsyncMock
 
 import pytest
 from mcp import CallToolRequest
@@ -10,6 +11,7 @@ from fast_agent.agents.tool_agent import ToolAgent
 from fast_agent.agents.tool_runner import ToolRunner, ToolRunnerHooks
 from fast_agent.config import get_settings, update_global_settings
 from fast_agent.constants import FAST_AGENT_RUNTIME_HOME
+from fast_agent.core.queued_input import queued_input_source
 from fast_agent.llm.internal.passthrough import PassthroughLLM
 from fast_agent.llm.request_params import RequestParams
 from fast_agent.mcp.helpers.content_helpers import get_text, text_content
@@ -36,9 +38,32 @@ def _register_session_manager(home) -> SessionManager:
     return manager
 
 
-class ExternalCancelledToolUseLlm(PassthroughLLM):
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
+def _tool_use(call_id: str, name: str) -> PromptMessageExtended:
+    return Prompt.assistant(
+        "use tool",
+        stop_reason=LlmStopReason.TOOL_USE,
+        tool_calls={
+            call_id: CallToolRequest(
+                method="tools/call", params=CallToolRequestParams(name=name, arguments={})
+            )
+        },
+    )
+
+
+class ToolUseThenReplyLlm(PassthroughLLM):
+    def __init__(
+        self,
+        call_id: str,
+        tool: str,
+        *,
+        text: str = "done",
+        stop_reason: LlmStopReason = LlmStopReason.END_TURN,
+    ):
+        super().__init__()
+        self._call_id = call_id
+        self._tool = tool
+        self._text = text
+        self._stop_reason = stop_reason
         self._turn = 0
 
     async def _apply_prompt_provider_specific(
@@ -50,77 +75,14 @@ class ExternalCancelledToolUseLlm(PassthroughLLM):
     ) -> PromptMessageExtended:
         self._turn += 1
         if self._turn == 1:
-            tool_calls = {
-                "slow_call": CallToolRequest(
-                    method="tools/call",
-                    params=CallToolRequestParams(name="slow_tool", arguments={}),
-                )
-            }
-            return Prompt.assistant(
-                "use tool",
-                stop_reason=LlmStopReason.TOOL_USE,
-                tool_calls=tool_calls,
-            )
-
-        return Prompt.assistant("done", stop_reason=LlmStopReason.END_TURN)
+            return _tool_use(self._call_id, self._tool)
+        return Prompt.assistant(self._text, stop_reason=self._stop_reason)
 
 
-class CancelledToolUseLlm(PassthroughLLM):
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self._turn = 0
-
-    async def _apply_prompt_provider_specific(
-        self,
-        multipart_messages: list[PromptMessageExtended],
-        request_params: RequestParams | None = None,
-        tools: list[Tool] | None = None,
-        is_template: bool = False,
-    ) -> PromptMessageExtended:
-        self._turn += 1
-        if self._turn == 1:
-            tool_calls = {
-                "cancel_call": CallToolRequest(
-                    method="tools/call",
-                    params=CallToolRequestParams(name="cancel_tool", arguments={}),
-                )
-            }
-            return Prompt.assistant(
-                "use tool",
-                stop_reason=LlmStopReason.TOOL_USE,
-                tool_calls=tool_calls,
-            )
-
-        return Prompt.assistant("done", stop_reason=LlmStopReason.END_TURN)
-
-
-class CancelledStopReasonLlm(PassthroughLLM):
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self._turn = 0
-
-    async def _apply_prompt_provider_specific(
-        self,
-        multipart_messages: list[PromptMessageExtended],
-        request_params: RequestParams | None = None,
-        tools: list[Tool] | None = None,
-        is_template: bool = False,
-    ) -> PromptMessageExtended:
-        self._turn += 1
-        if self._turn == 1:
-            tool_calls = {
-                "cancel_call": CallToolRequest(
-                    method="tools/call",
-                    params=CallToolRequestParams(name="ok_tool", arguments={}),
-                )
-            }
-            return Prompt.assistant(
-                "use tool",
-                stop_reason=LlmStopReason.TOOL_USE,
-                tool_calls=tool_calls,
-            )
-
-        return Prompt.assistant("", stop_reason=LlmStopReason.CANCELLED)
+def _cancelled_reply_llm() -> ToolUseThenReplyLlm:
+    return ToolUseThenReplyLlm(
+        "cancel_call", "ok_tool", text="", stop_reason=LlmStopReason.CANCELLED
+    )
 
 
 class ExplodingSecondTurnLlm(PassthroughLLM):
@@ -139,17 +101,7 @@ class ExplodingSecondTurnLlm(PassthroughLLM):
     ) -> PromptMessageExtended:
         self._turn += 1
         if self._turn == 1:
-            tool_calls = {
-                "explode_call": CallToolRequest(
-                    method="tools/call",
-                    params=CallToolRequestParams(name="ok_tool", arguments={}),
-                )
-            }
-            return Prompt.assistant(
-                "use tool",
-                stop_reason=LlmStopReason.TOOL_USE,
-                tool_calls=tool_calls,
-            )
+            return _tool_use("explode_call", "ok_tool")
 
         raise RuntimeError("llm boom")
 
@@ -169,16 +121,7 @@ class BlockingSecondTurnLlm(PassthroughLLM):
     ) -> PromptMessageExtended:
         self._turn += 1
         if self._turn == 1:
-            return Prompt.assistant(
-                "use tool",
-                stop_reason=LlmStopReason.TOOL_USE,
-                tool_calls={
-                    "ok_call": CallToolRequest(
-                        method="tools/call",
-                        params=CallToolRequestParams(name="ok_tool", arguments={}),
-                    )
-                },
-            )
+            return _tool_use("ok_call", "ok_tool")
 
         self.followup_started.set()
         await asyncio.Event().wait()
@@ -215,7 +158,7 @@ class ContinuedToolResultLlm(PassthroughLLM):
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_cancelled_tool_loop_resets_history() -> None:
-    llm = CancelledToolUseLlm()
+    llm = ToolUseThenReplyLlm("cancel_call", "cancel_tool")
     agent = ToolAgent(AgentConfig("cancelled"), [cancel_tool])
     agent._llm = llm
 
@@ -250,7 +193,7 @@ async def test_cancelled_tool_loop_resets_history() -> None:
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_cancelled_stop_reason_preserves_history_and_skips_after_turn_hooks() -> None:
-    llm = CancelledStopReasonLlm()
+    llm = _cancelled_reply_llm()
     agent = ToolAgent(AgentConfig("cancelled-stop"), [ok_tool])
     agent._llm = llm
 
@@ -316,7 +259,7 @@ async def test_external_cancel_after_completed_tool_preserves_real_result() -> N
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_cancelled_tool_loop_with_use_history_false_keeps_history_unchanged() -> None:
-    llm = CancelledStopReasonLlm()
+    llm = _cancelled_reply_llm()
     agent = ToolAgent(AgentConfig("cancelled-no-history", use_history=False), [ok_tool])
     agent._llm = llm
 
@@ -468,7 +411,7 @@ async def test_cancelled_turn_is_persisted_to_session_history(tmp_path) -> None:
 
     try:
         manager = _register_session_manager(tmp_path / "env")
-        llm = CancelledToolUseLlm()
+        llm = ToolUseThenReplyLlm("cancel_call", "cancel_tool")
         agent = ToolAgent(AgentConfig("cancelled-persist"), [cancel_tool])
         agent._llm = llm
 
@@ -518,7 +461,7 @@ async def test_externally_cancelled_turn_is_persisted_to_session_history(tmp_pat
 
     try:
         manager = _register_session_manager(tmp_path / "env")
-        llm = ExternalCancelledToolUseLlm()
+        llm = ToolUseThenReplyLlm("slow_call", "slow_tool")
         agent = ToolAgent(AgentConfig("cancelled-persist-external"), [slow_tool])
         agent._llm = llm
 
@@ -557,7 +500,15 @@ async def test_externally_cancelled_turn_is_persisted_to_session_history(tmp_pat
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_unhandled_after_llm_hook_error_persists_tool_loop_history(tmp_path) -> None:
+@pytest.mark.parametrize(("failing_round", "reuse_call_id"), [(1, False), (2, False), (2, True)])
+async def test_unhandled_after_llm_hook_error_persists_tool_loop_history(
+    tmp_path, monkeypatch, failing_round: int, reuse_call_id: bool
+) -> None:
+    # Some providers reuse call IDs across rounds; a completed result must never
+    # be attached to a later request just because the IDs match.
+    def call_id(round_number: int) -> str:
+        return "call" if reuse_call_id else f"call{round_number}"
+
     old_settings = get_settings()
     override = old_settings.model_copy(update={"home": str(tmp_path / "env")})
     update_global_settings(override)
@@ -565,12 +516,30 @@ async def test_unhandled_after_llm_hook_error_persists_tool_loop_history(tmp_pat
 
     try:
         manager = _register_session_manager(tmp_path / "env")
-        llm = CancelledStopReasonLlm()
+        manager.create_session(metadata={"agent_name": "after-llm-hook-persist"})
+        llm = _cancelled_reply_llm()
+        responses = [
+            Prompt.assistant(
+                "use tool",
+                stop_reason=LlmStopReason.TOOL_USE,
+                tool_calls={
+                    call_id(round_number): CallToolRequest(
+                        method="tools/call",
+                        params=CallToolRequestParams(name="ok_tool", arguments={}),
+                    )
+                },
+            )
+            for round_number in range(1, failing_round + 1)
+        ]
+        monkeypatch.setattr(
+            llm, "_apply_prompt_provider_specific", AsyncMock(side_effect=responses)
+        )
         agent = ToolAgent(AgentConfig("after-llm-hook-persist"), [ok_tool])
         agent._llm = llm
 
-        async def after_llm_call(_runner, _message) -> None:
-            raise RuntimeError("after llm boom")
+        async def after_llm_call(runner, _message) -> None:
+            if runner.iteration == failing_round - 1:
+                raise RuntimeError("after llm boom")
 
         agent.tool_runner_hooks = ToolRunnerHooks(after_llm_call=after_llm_call)
 
@@ -585,9 +554,18 @@ async def test_unhandled_after_llm_hook_error_persists_tool_loop_history(tmp_pat
         assert history_path.exists()
 
         saved_messages = load_prompt(history_path)
-        assert saved_messages
-        assert saved_messages[-1].role == "assistant"
-        assert saved_messages[-1].stop_reason == LlmStopReason.TOOL_USE
+        for history in (saved_messages, agent.message_history):
+            assert history[-1].role == "assistant"
+            assert history[-1].stop_reason == LlmStopReason.TOOL_USE
+            assert set(history[-1].tool_calls or {}) == {call_id(failing_round)}
+            assert sum(bool(message.tool_results) for message in history) == failing_round - 1
+
+        rollback = ToolRunner.reconcile_interrupted_history(agent, use_history=True)
+        assert rollback.status == "appended_interrupted_tool_result"
+        results = agent.message_history[-1].tool_results
+        assert results is not None
+        assert set(results) == {call_id(failing_round)}
+        assert all(result.is_error for result in results.values())
     finally:
         update_global_settings(old_settings)
         reset_session_manager()
@@ -679,6 +657,68 @@ async def test_resumed_tool_result_history_does_not_rerun_completed_tool(tmp_pat
         assert resumed_llm.seen_last_message.tool_results is not None
         assert "explode_call" in resumed_llm.seen_last_message.tool_results
         assert resumed_llm.seen_last_message.all_text() == "after resume"
+    finally:
+        update_global_settings(old_settings)
+        reset_session_manager()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_phase", ["before_llm_hook", "llm"])
+async def test_failed_continuation_preserves_consumed_input_in_live_and_saved_history(
+    tmp_path, failure_phase
+) -> None:
+    old_settings = get_settings()
+    update_global_settings(old_settings.model_copy(update={"home": str(tmp_path / "env")}))
+    reset_session_manager()
+
+    try:
+        manager = _register_session_manager(tmp_path / "env")
+        manager.create_session(metadata={"agent_name": "queued-failure"})
+        agent = ToolAgent(AgentConfig("queued-failure"), [ok_tool])
+        agent._llm = ExplodingSecondTurnLlm()
+
+        async def before_llm(runner, messages):
+            if runner.iteration > 0:
+                raise RuntimeError("hook boom")
+
+        if failure_phase == "before_llm_hook":
+            agent.tool_runner_hooks = ToolRunnerHooks(before_llm_call=before_llm)
+
+        pending = ["important report", "important report"]
+
+        def take_messages():
+            result = list(pending)
+            pending.clear()
+            return result
+
+        with queued_input_source(agent, take_messages):
+            with pytest.raises(RuntimeError, match="boom"):
+                await agent.generate("trigger")
+        assert not pending
+
+        session = manager.current_session
+        assert session is not None
+        path = session.latest_history_path(agent.name)
+        assert path is not None
+        saved = load_prompt(path)
+        for history in (saved, agent.message_history):
+            assert history[-3].tool_results
+            assert [message.first_text() for message in history[-2:]] == [
+                "important report",
+                "important report",
+            ]
+
+        # Continuing in this same agent must retain the input, without replaying tools
+        # or overwriting the checkpoint with the pre-failure history.
+        agent.tool_runner_hooks = None
+        agent._llm = PassthroughLLM()
+        await agent.generate("continue")
+        await manager.save_current_session(agent)
+        path = session.latest_history_path(agent.name)
+        assert path is not None
+        for history in (agent.message_history, load_prompt(path)):
+            assert sum(message.first_text() == "important report" for message in history) == 2
+            assert sum(bool(message.tool_results) for message in history) == 1
     finally:
         update_global_settings(old_settings)
         reset_session_manager()

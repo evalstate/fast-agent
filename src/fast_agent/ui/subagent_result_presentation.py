@@ -18,6 +18,8 @@ class SubagentResultPresentation:
     model: str | None
     bottom_items: list[str] | None
     highlight_indexes: list[int] | None
+    parent_tool_call_id: str | None = None
+    child_session_id: str | None = None
 
 
 def build_subagent_result_presentation(
@@ -30,6 +32,9 @@ def build_subagent_result_presentation(
     child_name = details.get("child_agent_name") if isinstance(details, Mapping) else None
     model_spec = details.get("model_spec") if isinstance(details, Mapping) else None
     child_session_id = details.get("child_session_id") if isinstance(details, Mapping) else None
+    parent_tool_call_id = (
+        details.get("parent_tool_call_id") if isinstance(details, Mapping) else None
+    )
     display_label = (
         alias if isinstance(alias, str) else label if isinstance(label, str) else child_name
     )
@@ -40,4 +45,6 @@ def build_subagent_result_presentation(
         model=model_spec if isinstance(model_spec, str) else None,
         bottom_items=bottom_items,
         highlight_indexes=[0] if bottom_items else None,
+        parent_tool_call_id=parent_tool_call_id if isinstance(parent_tool_call_id, str) else None,
+        child_session_id=child_session_id if isinstance(child_session_id, str) else None,
     )

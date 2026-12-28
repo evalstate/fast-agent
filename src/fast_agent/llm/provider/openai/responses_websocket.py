@@ -4,9 +4,10 @@ import asyncio
 import copy
 import hashlib
 import json
+import re
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict, cast
 from urllib.parse import urlparse, urlunparse
@@ -15,7 +16,8 @@ from aiohttp import WSMsgType
 from openai import AsyncOpenAI
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from fast_agent.core.shutdown import write_shutdown_trace
+from fast_agent.core.exit_status import block_fast_exit
+from fast_agent.core.shutdown import suppress_shutdown_error, write_shutdown_trace
 from fast_agent.llm.provider.openai.responses_events import (
     is_responses_failure_event,
     is_responses_terminal_event,
@@ -27,6 +29,7 @@ from fast_agent.utils.numeric import int_or_none
 from fast_agent.utils.text import collapse_whitespace, strip_str_to_none
 
 if TYPE_CHECKING:
+    from ssl import SSLContext
     from types import TracebackType
 
     from openai.types.websocket_connection_options import WebSocketConnectionOptions
@@ -60,6 +63,7 @@ class _SdkWebSocketConnectionOptions(ResponsesWebSocketKeepaliveOptions, total=F
     close_timeout: float | None
     max_size: int | None
     open_timeout: float | None
+    ssl: SSLContext
 
 
 class ResponsesWebSocketError(RuntimeError):
@@ -76,6 +80,7 @@ class ResponsesWebSocketError(RuntimeError):
         stream_started: bool = False,
         error_code: str | None = None,
         diagnostic_error_code: str | None = None,
+        response_failed: bool = False,
         status: int | None = None,
         error_param: str | None = None,
         headers: dict[str, str] | None = None,
@@ -85,10 +90,21 @@ class ResponsesWebSocketError(RuntimeError):
         self.stream_started = stream_started
         self.error_code = error_code
         self._diagnostic_error_code = diagnostic_error_code
+        # A terminal response failure is not a transport reconnect hint.
+        self.response_failed = response_failed
         self.status = status
         self.error_param = error_param
         self.headers = headers
         self.stream_id = stream_id
+        # Set for streams that end without a completion event. ``last_frame`` is raw
+        # provider data (bounded); it is for programmatic inspection and is never logged.
+        self.close_snapshot: dict[str, Any] | None = None
+        self.last_frame: str | None = None
+
+    @property
+    def status_code(self) -> int | None:
+        """Expose the provider status like HTTP SDK errors for retry and trace classification."""
+        return self.status
 
     @property
     def diagnostic_error_code(self) -> str | None:
@@ -134,6 +150,16 @@ def _to_attr_object(value: Any) -> Any:
     return value
 
 
+def is_responses_websocket_headers_frame(event: object) -> bool:
+    """Recognize Copilot's untyped metadata without ignoring other untyped frames."""
+    if not isinstance(event, _AttrObjectView) or event._data.keys() != {"headers"}:
+        return False
+    headers = event._data["headers"]
+    return isinstance(headers, _AttrObjectView) and all(
+        isinstance(value, str) for value in headers._data.values()
+    )
+
+
 def _stream_event_started(event_type: str | None) -> bool:
     if not event_type:
         return False
@@ -148,7 +174,7 @@ def _non_empty_string(value: Any) -> str | None:
     return strip_str_to_none(value)
 
 
-def _websocket_handshake_error_detail(body: bytes) -> str:
+def _websocket_handshake_error_detail(body: bytes | bytearray) -> str:
     text = body.decode("utf-8", errors="replace")
     try:
         payload = json.loads(text)
@@ -387,7 +413,9 @@ class PlannedWsRequest:
 class ResponsesWsRequestPlanner(Protocol):
     """Policy object for choosing websocket request type/payload."""
 
-    def plan(self, full_arguments: Mapping[str, Any]) -> PlannedWsRequest: ...
+    def plan(
+        self, full_arguments: Mapping[str, Any], *, warmup: bool = False
+    ) -> PlannedWsRequest: ...
 
     def commit(
         self,
@@ -404,11 +432,11 @@ class ResponsesWsRequestPlanner(Protocol):
 class StatelessResponsesWsPlanner:
     """Always emits ``response.create`` and does not retain state."""
 
-    def plan(self, full_arguments: Mapping[str, Any]) -> PlannedWsRequest:
-        return PlannedWsRequest(
-            event_type=RESPONSES_CREATE_EVENT_TYPE,
-            arguments=_copy_arguments(full_arguments),
-        )
+    def plan(self, full_arguments: Mapping[str, Any], *, warmup: bool = False) -> PlannedWsRequest:
+        arguments = _copy_arguments(full_arguments)
+        if warmup:
+            arguments["generate"] = False
+        return PlannedWsRequest(event_type=RESPONSES_CREATE_EVENT_TYPE, arguments=arguments)
 
     def commit(
         self,
@@ -433,7 +461,14 @@ class StatefulContinuationResponsesWsPlanner:
         self._last_input_fingerprints: list[str] | None = None
         self._last_response_id: str | None = None
 
-    def plan(self, full_arguments: Mapping[str, Any]) -> PlannedWsRequest:
+    def plan(self, full_arguments: Mapping[str, Any], *, warmup: bool = False) -> PlannedWsRequest:
+        """Plan the next request; ``warmup`` prepares its state without generating."""
+        planned = self._plan(full_arguments, warmup=warmup)
+        if warmup:
+            planned.arguments["generate"] = False
+        return planned
+
+    def _plan(self, full_arguments: Mapping[str, Any], *, warmup: bool) -> PlannedWsRequest:
         signature = _sanitize_request_signature(full_arguments)
         input_items = _extract_input_items(full_arguments)
         input_fingerprints = _fingerprint_input_items(input_items)
@@ -449,16 +484,17 @@ class StatefulContinuationResponsesWsPlanner:
             return self._planned_create(full_arguments)
 
         prior_input = self._last_input_fingerprints
+        # A warmup may add nothing: it re-reads what the latest response already holds.
         if (
             signature != self._last_signature
-            or len(input_fingerprints) <= len(prior_input)
+            or len(input_fingerprints) < len(prior_input) + (0 if warmup else 1)
             or input_fingerprints[: len(prior_input)] != prior_input
         ):
             return self._planned_create(full_arguments)
 
         incremental_items = copy.deepcopy(input_items[len(prior_input) :])
         incremental_items = _strip_replayed_response_items(incremental_items)
-        if not incremental_items:
+        if not incremental_items and not warmup:
             return self._planned_create(full_arguments)
 
         continuation_arguments = _copy_arguments(full_arguments)
@@ -525,6 +561,7 @@ class ManagedWebSocketConnection:
     last_used_monotonic: float = 0.0
     reuse_key: str | None = field(default=None, repr=False)
     session_state: WebSocketSessionState = field(default_factory=WebSocketSessionState)
+    close_failed: bool = False
 
 
 async def connect_websocket(
@@ -533,6 +570,7 @@ async def connect_websocket(
     headers: Mapping[str, str],
     timeout_seconds: float | None = None,
     keepalive_options: ResponsesWebSocketKeepaliveOptions | None = None,
+    ssl_context: SSLContext | None = None,
     client: AsyncOpenAI | None = None,
 ) -> ManagedWebSocketConnection:
     """Dial with an optional dedicated client, transferring ownership to this helper.
@@ -558,6 +596,8 @@ async def connect_websocket(
         # two-second total shutdown budget.
         "close_timeout": RESPONSES_WEBSOCKET_CLOSE_TIMEOUT_SECONDS,
     }
+    if ssl_context is not None:
+        websocket_options["ssl"] = ssl_context
     if keepalive_options is not None:
         if "ping_interval" in keepalive_options:
             websocket_options["ping_interval"] = keepalive_options["ping_interval"]
@@ -566,7 +606,7 @@ async def connect_websocket(
     manager = client.responses.connect(
         extra_headers=dict(headers),
         # The SDK forwards these options to websockets.connect but its generated
-        # TypedDict doesn't yet include open_timeout or Ping keepalive options.
+        # TypedDict omits ssl, open_timeout and Ping keepalive options.
         websocket_connection_options=cast("WebSocketConnectionOptions", websocket_options),
         # Keep SDK reconnect disabled. Fast-agent owns response-aware replay and
         # resets connection-local continuation state before retrying.
@@ -610,6 +650,8 @@ async def close_websocket_connection(connection: ManagedWebSocketConnection) -> 
             try:
                 await connection.websocket.close()
             except Exception:
+                connection.close_failed = True
+                block_fast_exit("websocket.close.failed")
                 websocket_outcome = "failed"
         if not connection.session.closed:
             try:
@@ -641,9 +683,9 @@ async def _close_connection_attempt(
     client: AsyncOpenAI,
     manager: ResponsesConnectionManagerLike,
 ) -> None:
-    with suppress(Exception):
+    with suppress_shutdown_error("websocket.manager_cleanup"):
         await manager.__aexit__(None, None, None)
-    with suppress(Exception):
+    with suppress_shutdown_error("websocket.client_cleanup"):
         await client.close()
 
 
@@ -676,6 +718,9 @@ def _sanitize_request_signature(arguments: Mapping[str, Any]) -> dict[str, Any] 
     comparable.pop("input", None)
     comparable.pop("type", None)
     comparable.pop("stream", None)
+    # Per-request routing metadata (e.g. Codex turn state) does not change the model
+    # context, so it must not force a full re-send.
+    comparable.pop("client_metadata", None)
     return comparable
 
 
@@ -785,8 +830,14 @@ def _merge_completed_output_into_response(
 class WebSocketResponsesStream:
     """Adapter exposing websocket payloads through the Responses stream interface."""
 
-    def __init__(self, websocket: WebSocketLike) -> None:
+    def __init__(
+        self,
+        websocket: WebSocketLike,
+        *,
+        on_failure_event: Callable[[Any], None] | None = None,
+    ) -> None:
         self._websocket = websocket
+        self._on_failure_event = on_failure_event
         self._stream_started = False
         self._saw_terminal_event = False
         self._stop_after_next = False
@@ -795,6 +846,11 @@ class WebSocketResponsesStream:
         self._completed_output_items: list[tuple[int | None, int, Any]] = []
         self._events_seen = 0
         self._last_frame_preview: str | None = None
+        self._request_started_monotonic = time.perf_counter()
+        self._last_frame_monotonic: float | None = None
+        self._frames: deque[tuple[str, str]] = deque(maxlen=_FRAME_HISTORY_LIMIT)
+        self.last_frame_raw: str | None = None
+        self.close_snapshot: dict[str, Any] | None = None
 
     @property
     def stream_started(self) -> bool:
@@ -821,13 +877,17 @@ class WebSocketResponsesStream:
 
         raw_data = self._raw_message_data(message)
         payload = self._payload_from_raw_data(raw_data)
+        self._record_frame(payload)
         event_type = payload.get("type")
         self._raise_top_level_payload_error(payload, event_type)
         self._record_completed_output_item(payload, event_type)
         payload = self._merge_response_payload(payload)
         event = _to_attr_object(payload)
         self._record_event_state(payload, event_type)
-        self._raise_event_error(payload, event_type)
+        if is_responses_failure_event(event_type):
+            if self._on_failure_event is not None:
+                self._on_failure_event(event)
+            self._raise_payload_error(payload)
         return True, event
 
     def _raise_if_closed_message(self, message: Any) -> None:
@@ -846,10 +906,13 @@ class WebSocketResponsesStream:
             self._websocket.exception(),
         )
         detail = "; ".join(diagnostics)
-        raise ResponsesWebSocketError(
+        error = ResponsesWebSocketError(
             "WebSocket stream closed before completion event" + (f" ({detail})" if detail else ""),
             stream_started=self._stream_started,
         )
+        error.close_snapshot = self.close_snapshot
+        error.last_frame = self.last_frame_raw
+        raise error
 
     def _close_diagnostics(
         self,
@@ -859,14 +922,21 @@ class WebSocketResponsesStream:
     ) -> list[str]:
         diagnostics = []
         received_close_code: int | None = None
+        close_kind = "unknown"
         if isinstance(websocket_error, ConnectionClosed):
             received = websocket_error.rcvd
             sent = websocket_error.sent
             if received is not None:
+                close_kind = "close_frame_received"
                 received_close_code = received.code
                 diagnostics.append(f"received_close_code={received.code}")
                 if received.reason:
                     diagnostics.append(f"received_close_reason={received.reason}")
+            else:
+                # The peer dropped the connection without a WebSocket close frame
+                # (for example a TCP reset or an intermediary closing the socket).
+                close_kind = "no_close_frame"
+                diagnostics.append("received_close=none")
             if sent is not None:
                 diagnostics.append(f"sent_close_code={sent.code}")
                 if sent.reason:
@@ -876,20 +946,54 @@ class WebSocketResponsesStream:
                     "received_then_sent" if websocket_error.rcvd_then_sent else "sent_then_received"
                 )
                 diagnostics.append(f"close_order={order}")
+            diagnostics.append(f"ws_exception={type(websocket_error).__name__}")
         else:
             if close_code is not None:
+                close_kind = "close_code"
                 diagnostics.append(f"close_code={close_code}")
+            else:
+                close_kind = "no_close_code"
+                diagnostics.append("close_code=none")
             if close_reason:
                 diagnostics.append(f"reason={close_reason}")
+            if websocket_error is not None:
+                diagnostics.append(f"ws_exception={type(websocket_error).__name__}")
         diagnostics.append(f"events_seen={self._events_seen}")
-        if self._last_frame_preview:
-            diagnostics.append(f"last_frame={self._last_frame_preview}")
+        now = time.perf_counter()
+        since_request = round(now - self._request_started_monotonic, 3)
+        since_last_frame = (
+            round(now - self._last_frame_monotonic, 3)
+            if self._last_frame_monotonic is not None
+            else None
+        )
+        diagnostics.append(f"seconds_since_request={since_request}")
+        if since_last_frame is not None:
+            diagnostics.append(f"seconds_since_last_frame={since_last_frame}")
+        if self._frames:
+            diagnostics.append(
+                "frames=[" + " | ".join(summary for _, summary in self._frames) + "]"
+            )
         if received_close_code == 1008 or (
             not isinstance(websocket_error, ConnectionClosed) and close_code == 1008
         ):
             diagnostics.append(
                 "hint=policy_violation (account/feature may not permit Responses websocket beta)"
             )
+        numeric_close_code = (
+            received_close_code
+            if received_close_code is not None
+            else close_code
+            if isinstance(close_code, int) and not isinstance(close_code, bool)
+            else None
+        )
+        self.close_snapshot = {
+            "close_kind": close_kind,
+            "close_code": numeric_close_code,
+            "events_seen": self._events_seen,
+            "last_event_types": [kind for kind, _ in self._frames],
+            "seconds_since_request": since_request,
+            "seconds_since_last_frame": since_last_frame,
+        }
         return diagnostics
 
     def _raise_if_error_message(self, message: Any) -> None:
@@ -908,8 +1012,14 @@ class WebSocketResponsesStream:
             return message.data.decode("utf-8", errors="replace")
         return str(message.data)
 
+    def _record_frame(self, payload: Mapping[str, Any]) -> None:
+        kind = _frame_kind(payload)
+        self._frames.append((kind, _frame_summary(payload, kind)))
+        self._last_frame_monotonic = time.perf_counter()
+
     def _payload_from_raw_data(self, raw_data: str) -> dict[str, Any]:
         self._last_frame_preview = _preview_text(raw_data)
+        self.last_frame_raw = raw_data[:_LAST_FRAME_RAW_LIMIT]
         try:
             payload = json.loads(raw_data)
         except json.JSONDecodeError as exc:
@@ -983,15 +1093,6 @@ class WebSocketResponsesStream:
             self.first_event_monotonic = time.perf_counter()
         self._events_seen += 1
 
-    def _raise_event_error(
-        self,
-        payload: Mapping[str, Any],
-        event_type: Any,
-    ) -> None:
-        if not is_responses_failure_event(event_type):
-            return
-        self._raise_payload_error(payload)
-
     def _raise_payload_error(self, payload: Mapping[str, Any]) -> None:
         (
             error_message,
@@ -1001,18 +1102,11 @@ class WebSocketResponsesStream:
             error_headers,
             stream_id,
         ) = self._extract_error_details(payload)
-        diagnostic_error_code: str | None = None
-        if payload.get("type") == "response.failed":
-            response = payload.get("response")
-            if isinstance(response, Mapping):
-                error = response.get("error")
-                if isinstance(error, Mapping):
-                    diagnostic_error_code = _non_empty_string(error.get("code"))
         raise ResponsesWebSocketError(
             error_message,
             stream_started=self._stream_started,
             error_code=error_code,
-            diagnostic_error_code=diagnostic_error_code,
+            response_failed=payload.get("type") == "response.failed",
             status=error_status,
             error_param=error_param,
             headers=error_headers,
@@ -1048,6 +1142,10 @@ class WebSocketResponsesStream:
         top_level_message = _non_empty_string(message)
 
         error = payload.get("error")
+        if error is None and payload.get("type") == "response.failed":
+            response = payload.get("response")
+            if isinstance(response, Mapping):
+                error = response.get("error")
         if (error_text := _non_empty_string(error)) is not None:
             return error_text, None, error_status, None, None, stream_id
         if isinstance(error, Mapping):
@@ -1107,6 +1205,50 @@ def _preview_text(raw_data: str, *, limit: int = 240) -> str:
     if len(compact) <= limit:
         return compact
     return f"{compact[:limit]}..."
+
+
+# Frame diagnostics for streams that end without a completion event.
+# Persisted fields are protocol-shaped only; provider-controlled strings (header
+# values, unknown event names) appear only in the exception message, never in logs.
+_FRAME_HISTORY_LIMIT = 5
+_LAST_FRAME_RAW_LIMIT = 16 * 1024
+_EVENT_TYPE_PATTERN = re.compile(r"(?:response(?:\.[a-z0-9_]{1,40}){1,4}|error)")
+_REQUEST_ID_HEADER_PATTERN = re.compile(r"[A-Za-z0-9-]{0,60}request-id", re.IGNORECASE)
+_REQUEST_ID_VALUE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9:._-]{0,127}")
+_HEADER_NAME_PATTERN = re.compile(r"[A-Za-z0-9-]{1,80}")
+
+
+def _frame_kind(payload: Mapping[str, Any]) -> str:
+    """Protocol-shaped frame label that is safe to persist."""
+    event_type = payload.get("type")
+    if isinstance(event_type, str):
+        return event_type if _EVENT_TYPE_PATTERN.fullmatch(event_type) else "other"
+    if isinstance(payload.get("headers"), Mapping):
+        # Copilot sends an untyped {"headers": {...}} frame before response events.
+        return "headers"
+    return "untyped"
+
+
+def _frame_summary(payload: Mapping[str, Any], kind: str) -> str:
+    """Readable frame label for the exception message (not persisted)."""
+    if kind != "headers":
+        return kind
+    headers = cast("Mapping[Any, Any]", payload["headers"])
+    names = sorted(
+        name for name in headers if isinstance(name, str) and _HEADER_NAME_PATTERN.fullmatch(name)
+    )
+    request_ids = [
+        f"{name}={value}"
+        for name, value in sorted(
+            (item for item in headers.items() if isinstance(item[0], str)),
+            key=lambda item: item[0],
+        )
+        if _REQUEST_ID_HEADER_PATTERN.fullmatch(name)
+        and isinstance(value, str)
+        and _REQUEST_ID_VALUE_PATTERN.fullmatch(value)
+    ]
+    summary = f"headers[{','.join(names)}]"
+    return f"{summary} {' '.join(request_ids)}" if request_ids else summary
 
 
 class WebSocketConnectionManager:

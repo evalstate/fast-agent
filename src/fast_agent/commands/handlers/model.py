@@ -6,9 +6,9 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, cast
 
+from fast_agent.agents.llm_decorator import LlmDecorator
 from fast_agent.commands import model_capabilities as _model_capabilities
 from fast_agent.commands.handlers import sessions as sessions_handlers
-from fast_agent.commands.handlers.shared import clear_agent_histories
 from fast_agent.commands.model_capabilities import (
     SERVICE_TIER_VALUES,
     ServiceTierValue,
@@ -42,6 +42,7 @@ from fast_agent.commands.model_details import (
     add_model_details,
     enabled_label,
     format_model_switch_value,
+    format_reasoning_allowed_values,
     styled_model_line,
     styled_selected_with_allowed,
     styled_set_line,
@@ -49,12 +50,15 @@ from fast_agent.commands.model_details import (
 )
 from fast_agent.commands.results import CommandOutcome
 from fast_agent.constants import REASONING_LABEL
-from fast_agent.core.exceptions import ModelConfigError, format_fast_agent_error
+from fast_agent.core.exceptions import (
+    AgentConfigError,
+    ModelConfigError,
+    format_fast_agent_error,
+)
 from fast_agent.llm.reasoning_effort import (
     ReasoningEffortLevel,
     ReasoningEffortSetting,
     ReasoningEffortSpec,
-    available_reasoning_values,
     format_reasoning_setting,
     parse_reasoning_setting,
     validate_reasoning_setting,
@@ -86,7 +90,7 @@ model_supports_service_tier = _model_capabilities.model_supports_service_tier
 model_supports_task_budget = _model_capabilities.model_supports_task_budget
 model_supports_text_verbosity = _model_capabilities.model_supports_text_verbosity
 
-ServiceTierCommandValue = Literal["status", "toggle", "on", "off", "flex"]
+ServiceTierCommandValue = Literal["status", "toggle", "on", "off", "flex", "ultrafast"]
 ModelActionHandler = Callable[..., Awaitable[CommandOutcome]]
 _DIRECT_SERVICE_TIER_COMMAND_VALUES: tuple[ServiceTierValue, ...] = tuple(
     tier for tier in SERVICE_TIER_VALUES if tier != "fast"
@@ -171,8 +175,8 @@ def _resolve_service_tier_command_selection(
         selection = _FIXED_SERVICE_TIER_SELECTIONS[command_value]
         if selection is None or selection in available_tiers:
             return selection
-    if command_value == "flex" and command_value in available_tiers:
-        return "flex"
+    if command_value in _DIRECT_SERVICE_TIER_COMMAND_VALUES and command_value in available_tiers:
+        return cast("ServiceTierValue", command_value)
     raise ValueError
 
 
@@ -355,40 +359,13 @@ def _resolve_toggle_to_default(
     return ReasoningEffortSetting(kind="toggle", value=True)
 
 
-def _reasoning_allowed_values_text(spec: ReasoningEffortSpec) -> str:
-    allowed = ", ".join(available_reasoning_values(spec))
-    if spec.kind != "budget" or not spec.budget_presets:
-        return allowed
-    return (
-        f"{allowed} (presets; any value between {spec.min_budget_tokens} "
-        f"and {spec.max_budget_tokens} is allowed)"
-    )
-
-
-def _add_reasoning_status(
-    outcome: CommandOutcome,
-    llm: "FastAgentLLMProtocol",
-    spec: ReasoningEffortSpec,
-) -> None:
-    current = format_reasoning_setting(resolve_reasoning_effort(llm) or spec.default)
-    outcome.add_message(
-        styled_selected_with_allowed(
-            REASONING_LABEL,
-            current,
-            _reasoning_allowed_values_text(spec),
-        ),
-        channel="system",
-        right_info="model",
-    )
-
-
 def _add_reasoning_validation_error(
     outcome: CommandOutcome,
     message: str,
     spec: ReasoningEffortSpec,
 ) -> None:
     outcome.add_message(
-        f"{message} Allowed values: {_reasoning_allowed_values_text(spec)}.",
+        f"{message} Allowed values: {format_reasoning_allowed_values(spec)}.",
         channel="error",
         right_info="model",
     )
@@ -416,7 +393,7 @@ def _add_invalid_reasoning_message(
 ) -> None:
     outcome.add_message(
         f"Invalid reasoning value '{value}'. "
-        f"Allowed values: {_reasoning_allowed_values_text(spec)}.",
+        f"Allowed values: {format_reasoning_allowed_values(spec)}.",
         channel="error",
         right_info="model",
     )
@@ -436,19 +413,6 @@ def _resolve_reasoning_command_setting(
     if parsed.kind != "toggle":
         return parsed
 
-    if (
-        spec.kind == "effort"
-        and parsed.value is False
-        and "none" not in (spec.allowed_efforts or [])
-        and not spec.allow_toggle_disable
-    ):
-        outcome.add_message(
-            f"{REASONING_LABEL} disable is not supported for this model. "
-            f"Allowed values: {_reasoning_allowed_values_text(spec)}.",
-            channel="error",
-            right_info="model",
-        )
-        return None
     return _resolve_toggle_to_default(spec, bool(parsed.value))
 
 
@@ -459,7 +423,10 @@ def _set_reasoning_command_setting(
     setting: ReasoningEffortSetting,
     spec: ReasoningEffortSpec,
 ) -> None:
-    if setting.kind == "effort" and spec.kind == "budget":
+    from fast_agent.llm.provider.openai.llm_huggingface import HuggingFaceLLM
+
+    # HF owns route-specific disable normalization; budget providers own effort mapping.
+    if isinstance(llm, HuggingFaceLLM) or (setting.kind == "effort" and spec.kind == "budget"):
         try:
             set_reasoning_effort(llm, setting)
         except ValueError as exc:
@@ -492,10 +459,16 @@ async def _set_agent_model_for_switch(
     outcome: CommandOutcome,
     agent: "LlmAgentProtocol",
     selected_model: str,
+    *,
+    start_session: Callable[[], Awaitable[None]],
 ) -> bool:
     try:
-        await agent.set_model(selected_model)
-    except ModelConfigError as exc:
+        if isinstance(agent, LlmDecorator):
+            await agent.set_model_for_new_session(selected_model, start_session=start_session)
+        else:
+            await agent.set_model(selected_model)
+            await start_session()
+    except (AgentConfigError, ModelConfigError) as exc:
         outcome.add_message(
             format_fast_agent_error(exc),
             channel="error",
@@ -531,12 +504,7 @@ async def _start_model_switch_session(ctx: CommandContext, outcome: CommandOutco
             channel="info",
         )
 
-    cleared = clear_agent_histories(ctx.agent_provider.registered_agents())
-    if cleared:
-        outcome.add_message(
-            f"Cleared agent history: {', '.join(sorted(cleared))}",
-            channel="info",
-        )
+    await sessions_handlers.apply_session_new_history_reset(ctx, outcome)
 
 
 async def handle_model_switch(
@@ -595,9 +563,12 @@ async def handle_model_switch(
         )
         return outcome
 
-    await _start_model_switch_session(ctx, outcome)
+    async def start_session() -> None:
+        await _start_model_switch_session(ctx, outcome)
 
-    if not await _set_agent_model_for_switch(outcome, agent, selected_model):
+    if not await _set_agent_model_for_switch(
+        outcome, agent, selected_model, start_session=start_session
+    ):
         return outcome
 
     updated_llm = agent.llm
@@ -650,6 +621,7 @@ async def handle_model_reasoning(
         llm=llm,
         include_shell_budget=value is None,
         include_runtime_settings=value is None,
+        include_reasoning=value is None,
     )
 
     spec = resolve_reasoning_effort_spec(llm)
@@ -662,7 +634,6 @@ async def handle_model_reasoning(
         return outcome
 
     if value is None:
-        _add_reasoning_status(outcome, llm, spec)
         return outcome
 
     setting = _resolve_reasoning_command_setting(outcome, value=value, spec=spec)
@@ -761,7 +732,6 @@ async def handle_model_task_budget(
         agent=agent,
         llm=llm,
         include_shell_budget=value is None,
-        include_runtime_settings=value is None,
     )
 
     if not resolve_task_budget_supported(llm):
@@ -814,44 +784,26 @@ async def handle_model_task_budget(
 
 
 async def handle_model_web_search(
-    ctx: CommandContext,
-    *,
-    agent_name: str,
-    value: str | None,
+    ctx: CommandContext, *, agent_name: str, value: str | None
 ) -> CommandOutcome:
     return await _handle_model_web_tool(
-        ctx,
-        agent_name=agent_name,
-        value=value,
-        setting=WEB_SEARCH_SETTING,
+        ctx, agent_name=agent_name, value=value, setting=WEB_SEARCH_SETTING
     )
 
 
 async def handle_model_x_search(
-    ctx: CommandContext,
-    *,
-    agent_name: str,
-    value: str | None,
+    ctx: CommandContext, *, agent_name: str, value: str | None
 ) -> CommandOutcome:
     return await _handle_model_web_tool(
-        ctx,
-        agent_name=agent_name,
-        value=value,
-        setting=X_SEARCH_SETTING,
+        ctx, agent_name=agent_name, value=value, setting=X_SEARCH_SETTING
     )
 
 
 async def handle_model_web_fetch(
-    ctx: CommandContext,
-    *,
-    agent_name: str,
-    value: str | None,
+    ctx: CommandContext, *, agent_name: str, value: str | None
 ) -> CommandOutcome:
     return await _handle_model_web_tool(
-        ctx,
-        agent_name=agent_name,
-        value=value,
-        setting=WEB_FETCH_SETTING,
+        ctx, agent_name=agent_name, value=value, setting=WEB_FETCH_SETTING
     )
 
 
@@ -906,7 +858,20 @@ async def handle_model_status(
     value: str | None = None,
 ) -> CommandOutcome:
     del value
-    return await handle_model_reasoning(ctx, agent_name=agent_name, value=None)
+    outcome = CommandOutcome()
+    resolved = _resolve_agent_llm(ctx, agent_name=agent_name, outcome=outcome)
+    if resolved is None:
+        return outcome
+    add_model_details(
+        outcome,
+        ctx=ctx,
+        agent=resolved.agent,
+        llm=resolved.llm,
+        include_shell_budget=True,
+        include_runtime_settings=True,
+        include_reasoning=True,
+    )
+    return outcome
 
 
 MODEL_ACTION_HANDLERS: dict[str, ModelActionHandler] = {

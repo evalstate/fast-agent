@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import os
-import queue
 import shutil
 import sys
 import threading
 import time
+import weakref
+from contextlib import suppress
+from contextvars import Context
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
@@ -22,6 +24,10 @@ _DISK_LOW_RATIO = 0.20
 _DISK_RECOVERED_RATIO = 0.25
 _DISK_LOW_BYTES = 2 * _GIB
 _DISK_RECOVERED_BYTES = 3 * _GIB
+# Ample absolute headroom: never report disk pressure or declines at or above it.
+# Shared multi-terabyte hosts (e.g. HF sandboxes) sit under the ratio threshold and
+# see other tenants' gigabyte-scale writes while hundreds of GiB remain free.
+_DISK_AMPLE_FREE_BYTES = 20 * _GIB
 _MEMORY_HIGH_RATIO = 0.80
 _MEMORY_RECOVERED_RATIO = 0.75
 _CPU_HIGH_RATIO = 0.90
@@ -280,36 +286,20 @@ def _collect_process_resource_snapshot(
     )
 
 
-@dataclass(frozen=True, slots=True)
-class _SampleRequest:
-    working_directory: str
-    pid: int | None
-    loop: asyncio.AbstractEventLoop
-    future: asyncio.Future[ProcessResourceSnapshot | None]
-
-
 class _ProcessResourceSampler:
-    """Run observations on one daemon worker so a blocked syscall cannot block exit."""
+    """One best-effort observation at a time, with no idle worker.
+
+    A filesystem syscall can outlive the caller's deadline. Keep that work
+    off the loop's executor (which must join on shutdown), and skip samples
+    while it is busy rather than queuing stale observations.
+    """
 
     def __init__(
         self,
         collector: Callable[[str, int | None], ProcessResourceSnapshot] | None = None,
     ) -> None:
         self._collector = collector or _collect_process_resource_snapshot
-        self._requests: queue.Queue[_SampleRequest] = queue.Queue(maxsize=1)
-        self._thread: threading.Thread | None = None
-        self._thread_lock = threading.Lock()
-
-    def _ensure_started(self) -> None:
-        with self._thread_lock:
-            if self._thread is not None:
-                return
-            self._thread = threading.Thread(
-                target=self._run,
-                name="fast-agent-resource-observer",
-                daemon=True,
-            )
-            self._thread.start()
+        self._busy = threading.Lock()
 
     @staticmethod
     def _deliver(
@@ -319,21 +309,24 @@ class _ProcessResourceSampler:
         if not future.done():
             future.set_result(snapshot)
 
-    def _run(self) -> None:
-        while True:
-            request = self._requests.get()
-            try:
-                snapshot = self._collector(request.working_directory, request.pid)
-            except Exception:
-                snapshot = None
-            try:
-                request.loop.call_soon_threadsafe(
-                    self._deliver,
-                    request.future,
-                    snapshot,
-                )
-            except RuntimeError:
-                continue
+    def _collect(
+        self,
+        working_directory: str,
+        pid: int | None,
+        recipient: weakref.ReferenceType[asyncio.Future[ProcessResourceSnapshot | None]],
+    ) -> None:
+        try:
+            snapshot = self._collector(working_directory, pid)
+        except Exception:
+            snapshot = None
+        finally:
+            # Cancellation of the waiter cannot interrupt the syscall.
+            self._busy.release()
+
+        # Don't keep a timed-out caller's event loop alive on this thread.
+        if (future := recipient()) is not None:
+            with suppress(RuntimeError):  # Loop closed before delivery.
+                future.get_loop().call_soon_threadsafe(self._deliver, future, snapshot)
 
     async def sample(
         self,
@@ -342,20 +335,24 @@ class _ProcessResourceSampler:
         *,
         timeout_seconds: float = _SAMPLE_TIMEOUT_SECONDS,
     ) -> ProcessResourceSnapshot | None:
-        self._ensure_started()
         loop = asyncio.get_running_loop()
         future: asyncio.Future[ProcessResourceSnapshot | None] = loop.create_future()
-        try:
-            self._requests.put_nowait(
-                _SampleRequest(
-                    working_directory=working_directory,
-                    pid=pid,
-                    loop=loop,
-                    future=future,
-                )
-            )
-        except queue.Full:
+        if not self._busy.acquire(blocking=False):
             return None
+        try:
+            worker = threading.Thread(
+                target=self._collect,
+                args=(working_directory, pid, weakref.ref(future)),
+                name="fast-agent-resource-observer",
+                daemon=True,
+            )
+            # Even on interpreters with thread context inheritance enabled,
+            # a blocked observation must not retain the caller's resources.
+            Context().run(worker.start)
+        except BaseException:
+            self._busy.release()
+            raise
+
         try:
             async with asyncio.timeout(timeout_seconds):
                 return await future
@@ -388,16 +385,19 @@ def _disk_observation(
     if total is None or free is None or total <= 0:
         return None
     ratio = free / total
-    pressure = ratio <= _DISK_LOW_RATIO or free <= _DISK_LOW_BYTES
+    ample = free >= _DISK_AMPLE_FREE_BYTES
+    pressure = free <= _DISK_LOW_BYTES or (ratio <= _DISK_LOW_RATIO and not ample)
     newly_low = pressure and "disk" not in state.active_warnings
     if pressure:
         state.active_warnings.add("disk")
-    elif ratio >= _DISK_RECOVERED_RATIO and free >= _DISK_RECOVERED_BYTES:
+    elif ample or (ratio >= _DISK_RECOVERED_RATIO and free >= _DISK_RECOVERED_BYTES):
         state.active_warnings.discard("disk")
 
     prior_free = comparison.disk_free_bytes
     decline = max(prior_free - free, 0) if prior_free is not None else 0
-    large_decline = decline >= _LARGE_BYTE_CHANGE or decline / total >= _LARGE_DISK_RATIO_CHANGE
+    large_decline = not ample and (
+        decline >= _LARGE_BYTE_CHANGE or decline / total >= _LARGE_DISK_RATIO_CHANGE
+    )
     if not newly_low and not large_decline:
         return None
     detail = f"disk free {_gib(free)}/{_gib(total)} ({ratio:.0%}"

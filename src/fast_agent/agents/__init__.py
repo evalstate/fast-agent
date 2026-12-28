@@ -9,6 +9,7 @@ dependencies during package initialization while preserving a clean API:
 
 from typing import TYPE_CHECKING
 
+from fast_agent import _lazy_export
 from fast_agent.agents.agent_types import AgentConfig
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
@@ -28,28 +29,21 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 
 
 def __getattr__(name: str):
-    """Lazily resolve agent classes to avoid import cycles."""
-    try:
-        module_name, attr_name = _LAZY_EXPORTS[name]
-    except KeyError as exc:
-        raise AttributeError(f"module '{__name__}' has no attribute '{name}'") from exc
-    from importlib import import_module
-
-    return getattr(import_module(module_name, __name__), attr_name)
+    return _lazy_export(__name__, _LAZY_EXPORTS, name)
 
 
 if TYPE_CHECKING:  # pragma: no cover - type checking only
-    from .llm_agent import LlmAgent as LlmAgent
-    from .llm_decorator import LlmDecorator as LlmDecorator
-    from .mcp_agent import McpAgent as McpAgent
-    from .tool_agent import ToolAgent as ToolAgent
-    from .workflow.chain_agent import ChainAgent as ChainAgent
+    from .llm_agent import LlmAgent
+    from .llm_decorator import LlmDecorator
+    from .mcp_agent import McpAgent
+    from .tool_agent import ToolAgent
+    from .workflow.chain_agent import ChainAgent
     from .workflow.evaluator_optimizer import (
-        EvaluatorOptimizerAgent as EvaluatorOptimizerAgent,
+        EvaluatorOptimizerAgent,
     )
-    from .workflow.iterative_planner import IterativePlanner as IterativePlanner
-    from .workflow.parallel_agent import ParallelAgent as ParallelAgent
-    from .workflow.router_agent import RouterAgent as RouterAgent
+    from .workflow.iterative_planner import IterativePlanner
+    from .workflow.parallel_agent import ParallelAgent
+    from .workflow.router_agent import RouterAgent
 
 
 __all__ = [

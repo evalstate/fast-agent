@@ -1,15 +1,18 @@
 import base64
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
+from unittest.mock import AsyncMock
 
 import pytest
 from mcp_types import (
     BlobResourceContents,
     CallToolRequest,
     CallToolRequestParams,
+    CallToolResult,
     EmbeddedResource,
     ImageContent,
     ResourceLink,
@@ -19,6 +22,7 @@ from mcp_types import (
 )
 from openai import AsyncOpenAI
 from openai.types.responses import Response, ResponseFunctionToolCall, ResponseUsage
+from packaging.version import Version
 from pydantic import ValidationError
 
 from fast_agent.config import (
@@ -42,12 +46,10 @@ from fast_agent.event_progress import ProgressAction
 from fast_agent.llm.provider.openai.codex_responses import (
     CODEX_RESPONSES_LITE_HEADER,
     CODEX_ROUTING_HINT_HEADER,
+    CODEX_SESSION_HEADERS,
     CodexResponsesLLM,
 )
-from fast_agent.llm.provider.openai.openresponses import (
-    OpenResponsesLLM,
-    _OpenResponsesRawStream,
-)
+from fast_agent.llm.provider.openai.openresponses import OpenResponsesLLM
 from fast_agent.llm.provider.openai.openresponses_streaming import (
     OpenResponsesStreamingMixin,
     _OpenResponsesStreamState,
@@ -55,10 +57,13 @@ from fast_agent.llm.provider.openai.openresponses_streaming import (
 from fast_agent.llm.provider.openai.responses import (
     RESPONSE_INCLUDE_WEB_SEARCH_SOURCES,
     ResponsesLLM,
+    _ResponsesCompletionContext,
+    _ResponsesCompletionResult,
 )
 from fast_agent.llm.provider.openai.responses_content import ResponsesContentMixin
 from fast_agent.llm.provider.openai.responses_files import ResponsesFileMixin
 from fast_agent.llm.provider.openai.responses_output import ResponsesOutputMixin
+from fast_agent.llm.provider.openai.responses_raw_stream import RawResponsesStream
 from fast_agent.llm.provider.openai.responses_streaming import (
     ResponsesStreamingMixin,
     _tool_search_arguments_chunk,
@@ -69,6 +74,7 @@ from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import ReasoningEffortSetting
 from fast_agent.llm.request_params import RequestParams
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+from fast_agent.mcp.prompt_serialization import load_messages, save_messages
 from fast_agent.mcp.provider_management import (
     ProviderManagedMCPAttachment,
     ProviderManagedMCPState,
@@ -140,9 +146,9 @@ class _FileHarness(ResponsesFileMixin):
         return f"file_{len(data)}"
 
 
-class _StreamingHarness(ResponsesStreamingMixin):
-    def __init__(self) -> None:
-        self.logger = get_logger("test.responses.streaming")
+class _StreamRecorder:
+    def __init__(self, logger_name: str) -> None:
+        self.logger = get_logger(logger_name)
         self.name = "test"
         self._events: list[tuple[str, dict]] = []
 
@@ -169,29 +175,14 @@ class _StreamingHarness(ResponsesStreamingMixin):
         return self._events
 
 
-class _OpenResponsesStreamingHarness(OpenResponsesStreamingMixin):
+class _StreamingHarness(_StreamRecorder, ResponsesStreamingMixin):
     def __init__(self) -> None:
-        self.logger = get_logger("test.openresponses.streaming")
-        self.name = "test"
-        self._events: list[tuple[str, dict]] = []
+        super().__init__("test.responses.streaming")
 
-    def _notify_tool_stream_listeners(self, event_type, payload=None) -> None:
-        self._events.append((event_type, payload or {}))
 
-    def _notify_stream_listeners(self, chunk) -> None:
-        del chunk
-
-    def _update_streaming_progress(
-        self,
-        content: str,
-        model: str,
-        estimated_tokens: int,
-    ) -> int:
-        del content, model
-        return estimated_tokens
-
-    def chat_turn(self) -> int:
-        return 1
+class _OpenResponsesStreamingHarness(_StreamRecorder, OpenResponsesStreamingMixin):
+    def __init__(self) -> None:
+        super().__init__("test.openresponses.streaming")
 
     async def _emit_streaming_progress(
         self,
@@ -200,10 +191,6 @@ class _OpenResponsesStreamingHarness(OpenResponsesStreamingMixin):
         type: ProgressAction = ProgressAction.STREAMING,
     ) -> None:
         del model, new_total, type
-
-    @property
-    def events(self) -> list[tuple[str, dict]]:
-        return self._events
 
 
 def test_openresponses_tool_use_id_from_item_returns_only_clean_provider_strings() -> None:
@@ -442,9 +429,141 @@ def test_convert_tool_calls_serializes_apply_patch_as_custom_tool_call() -> None
             "type": "custom_tool_call",
             "call_id": "call_patch",
             "name": "apply_patch",
-            "input": ("*** Begin Patch\n*** Add File: hello.txt\n+hello\n*** End Patch"),
+            "input": ("*** Begin Patch\n*** Add File: hello.txt\n+hello\n*** End Patch\n"),
         }
     ]
+
+
+@pytest.mark.parametrize("call_prefix", ["call_", "opaque-"])
+@pytest.mark.parametrize("provider", [Provider.RESPONSES, Provider.CODEX_RESPONSES])
+@pytest.mark.parametrize("raw_input", ["  def hello():\n    print('héllo')\n\n", "", " \t\n"])
+def test_custom_tool_replay_survives_history_load_into_fresh_llm(
+    tmp_path: Path, call_prefix: str, provider: Provider, raw_input: str
+) -> None:
+    original = _build_responses_family_llm(provider)
+    call_ids = [f"{call_prefix}{index}" for index in range(3)]
+    response = Response.model_validate(
+        {
+            "id": "resp_replay",
+            "object": "response",
+            "created_at": 0,
+            "model": "gpt-test",
+            "status": "completed",
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+            "output": [
+                {
+                    "type": "custom_tool_call",
+                    "id": "ctc_original",
+                    "call_id": call_ids[0],
+                    "name": "execute",
+                    "input": raw_input,
+                },
+                {
+                    "type": "function_call",
+                    "id": "fc_same_name",
+                    "call_id": call_ids[1],
+                    "name": "execute",
+                    "arguments": json.dumps({"input": raw_input}),
+                },
+                {
+                    "type": "function_call",
+                    "id": "fc_normal",
+                    "call_id": call_ids[2],
+                    "name": "echo",
+                    "arguments": json.dumps({"input": "ordinary argument"}),
+                },
+            ],
+        }
+    )
+    assistant = original._finalize_responses_completion(
+        result=_ResponsesCompletionResult(response, [], []),
+        context=_ResponsesCompletionContext("gpt-test", "sse", "gpt-test", None),
+    )
+    assert assistant.tool_calls is not None
+    assert assistant.tool_calls[call_ids[0]].params.arguments == {"input": raw_input}
+    results = PromptMessageExtended(
+        role="user",
+        tool_results={
+            call_id: CallToolResult(content=[TextContent(type="text", text=f"result {index}")])
+            for index, call_id in enumerate(call_ids)
+        },
+    )
+    history_path = str(tmp_path / "history.json")
+    save_messages([assistant, results], history_path)
+    restored = load_messages(history_path)
+
+    fresh = _build_responses_family_llm(provider)
+    assert not fresh._tool_kind_map
+    assert not fresh._tool_call_id_map
+    items = fresh._convert_extended_messages_to_provider(restored)
+
+    assert len(items) == 6
+    assert items[0] == {
+        "type": "custom_tool_call",
+        "id": "ctc_original",
+        "call_id": call_ids[0],
+        "name": "execute",
+        "input": raw_input,
+    }
+    for index, (item_id, name, arguments) in enumerate(
+        [
+            ("fc_same_name", "execute", {"input": raw_input}),
+            ("fc_normal", "echo", {"input": "ordinary argument"}),
+        ],
+        start=1,
+    ):
+        assert items[index] == {
+            "type": "function_call",
+            "id": item_id,
+            "call_id": call_ids[index],
+            "name": name,
+            "arguments": json.dumps(arguments),
+        }
+    for index, output_type in enumerate(
+        ["custom_tool_call_output", "function_call_output", "function_call_output"]
+    ):
+        assert items[index + 3] == {
+            "type": output_type,
+            "call_id": call_ids[index],
+            "output": f"result {index}",
+        }
+
+
+@pytest.mark.parametrize("tool_name", ["execute", "apply_patch", "server.apply_patch"])
+def test_legacy_tool_history_does_not_infer_custom_kind_from_input(
+    tmp_path: Path, tool_name: str
+) -> None:
+    history = [
+        PromptMessageExtended(
+            role="assistant",
+            tool_calls={
+                "call_legacy": CallToolRequest(
+                    method="tools/call",
+                    params=CallToolRequestParams(
+                        name=tool_name, arguments={"input": "*** Begin Patch\n*** End Patch"}
+                    ),
+                )
+            },
+        ),
+        PromptMessageExtended(
+            role="user",
+            tool_results={
+                "call_legacy": CallToolResult(content=[TextContent(type="text", text="ok")])
+            },
+        ),
+    ]
+    history_path = str(tmp_path / "legacy.json")
+    save_messages(history, history_path)
+    fresh = _build_responses_family_llm(Provider.RESPONSES)
+
+    items = fresh._convert_extended_messages_to_provider(load_messages(history_path))
+
+    assert [item["type"] for item in items] == ["function_call", "function_call_output"]
+    assert items[0]["name"] == tool_name
+    assert json.loads(items[0]["arguments"]) == {"input": "*** Begin Patch\n*** End Patch"}
+    assert items[1]["call_id"] == "call_legacy"
 
 
 def test_convert_tool_results_serializes_apply_patch_as_custom_tool_call_output() -> None:
@@ -598,13 +717,7 @@ def test_build_response_args_marks_function_tools_non_strict() -> None:
     )
 
     args = llm._build_response_args(
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "search"}],
-            }
-        ],
+        input_items=_user_input("search"),
         request_params=RequestParams(model="gpt-5.4"),
         tools=[tool],
     )
@@ -630,13 +743,7 @@ def test_build_response_args_serializes_apply_patch_as_custom_tool() -> None:
     llm = _build_responses_family_llm(Provider.RESPONSES, model_name="gpt-5.4")
 
     args = llm._build_response_args(
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "patch it"}],
-            }
-        ],
+        input_items=_user_input("patch it"),
         request_params=RequestParams(model="gpt-5.4"),
         tools=[build_apply_patch_tool()],
     )
@@ -678,13 +785,7 @@ def test_build_response_args_serializes_explicit_custom_tool_meta() -> None:
     )
 
     args = llm._build_response_args(
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "patch it"}],
-            }
-        ],
+        input_items=_user_input("patch it"),
         request_params=RequestParams(model="gpt-5.4"),
         tools=[tool],
     )
@@ -724,13 +825,7 @@ def test_build_response_args_ignores_non_wire_custom_tool_meta_extra() -> None:
     )
 
     args = llm._build_response_args(
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "patch it"}],
-            }
-        ],
+        input_items=_user_input("patch it"),
         request_params=RequestParams(model="gpt-5.4"),
         tools=[tool],
     )
@@ -819,6 +914,19 @@ class _FakeResponsesStream:
 
     async def get_final_response(self):
         return self._final_response
+
+
+def _completed_stream(
+    final_response: SimpleNamespace, *events: SimpleNamespace
+) -> _FakeResponsesStream:
+    return _FakeResponsesStream(
+        events=[*events, SimpleNamespace(type="response.completed", response=final_response)],
+        final_response=final_response,
+    )
+
+
+def _user_input(text: str) -> list[dict[str, Any]]:
+    return [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}]
 
 
 def _build_responses_llm_with_web_search(
@@ -924,7 +1032,8 @@ def test_codexresponses_provider_defaults_to_websocket_preferred_transport() -> 
 
 
 @pytest.mark.parametrize(
-    "model_name", ["gpt-5.6-luna", "gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna"]
+    "model_name",
+    ["gpt-5.6-luna", "gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.3-astra"],
 )
 def test_codexresponses_lite_uses_internal_request_contract(model_name: str) -> None:
     llm = _build_responses_family_llm(Provider.CODEX_RESPONSES, model_name=model_name, lite=True)
@@ -943,7 +1052,7 @@ def test_codexresponses_lite_uses_internal_request_contract(model_name: str) -> 
         [tool],
     )
 
-    assert args["extra_headers"] == {
+    assert _routing_headers(args) == {
         CODEX_RESPONSES_LITE_HEADER: "true",
         CODEX_ROUTING_HINT_HEADER: f"model={model_name}",
     }
@@ -960,6 +1069,30 @@ def test_codexresponses_lite_uses_internal_request_contract(model_name: str) -> 
     assert args["input"][1]["role"] == "developer"
 
 
+def _routing_headers(args: dict[str, Any]) -> dict[str, str]:
+    """Codex headers other than the per-conversation session headers."""
+    return {
+        name: value
+        for name, value in args["extra_headers"].items()
+        if name not in CODEX_SESSION_HEADERS
+    }
+
+
+def test_codexresponses_sends_cache_key_as_session_headers() -> None:
+    """ChatGPT routes cache affinity by session-id, so it must track prompt_cache_key."""
+    llm = _build_responses_family_llm(Provider.CODEX_RESPONSES, model_name="gpt-6.2-sol")
+    generated = llm._build_response_args([], RequestParams(model="gpt-6.2-sol"), None)
+    explicit = llm._build_response_args(
+        [], RequestParams(model="gpt-6.2-sol", metadata={"prompt_cache_key": "resumed"}), None
+    )
+
+    for args in (generated, explicit):
+        assert {args["extra_headers"][name] for name in CODEX_SESSION_HEADERS} == {
+            args["prompt_cache_key"]
+        }
+    assert explicit["prompt_cache_key"] == "resumed"
+
+
 def test_codexresponses_lite_fast_preserves_both_routing_headers() -> None:
     llm = _build_responses_family_llm(
         Provider.CODEX_RESPONSES,
@@ -974,7 +1107,7 @@ def test_codexresponses_lite_fast_preserves_both_routing_headers() -> None:
     )
 
     assert args["service_tier"] == "priority"
-    assert args["extra_headers"] == {
+    assert _routing_headers(args) == {
         CODEX_RESPONSES_LITE_HEADER: "true",
         CODEX_ROUTING_HINT_HEADER: "model=gpt-5.6-luna;tier=priority",
     }
@@ -1015,7 +1148,8 @@ def test_gpt_6_astra_uses_standard_contract_through_responses_api() -> None:
     assert "extra_headers" not in args
 
 
-def test_gpt_6_astra_codex_client_meets_minimum_version() -> None:
+@pytest.mark.asyncio
+async def test_gpt_63_astra_codex_client_meets_minimum_version() -> None:
     payload = base64.urlsafe_b64encode(
         json.dumps(
             {
@@ -1026,11 +1160,16 @@ def test_gpt_6_astra_codex_client_meets_minimum_version() -> None:
         ).encode()
     ).decode()
     token = f"header.{payload.rstrip('=')}.signature"
-    llm = CodexResponsesLLM(model="gpt-6-astra", api_key=token)
+    llm = CodexResponsesLLM(model="gpt-6.3-astra", api_key=token)
 
-    headers = llm._build_websocket_headers()
-
-    assert headers["User-Agent"].startswith("codex_cli_rs/0.153.0 ")
+    async with llm._responses_client() as client:
+        for headers in (client.default_headers, llm._build_websocket_headers()):
+            protocol_version = headers["version"]
+            user_agent = headers["User-Agent"]
+            assert isinstance(protocol_version, str)
+            assert isinstance(user_agent, str)
+            assert Version(protocol_version) >= Version("0.177.1")
+            assert user_agent.startswith(f"codex_cli_rs/{protocol_version} ")
 
 
 def test_codexresponses_lite_adds_per_request_websocket_metadata() -> None:
@@ -1047,8 +1186,11 @@ def test_codexresponses_lite_adds_per_request_websocket_metadata() -> None:
 
 
 @pytest.mark.asyncio
-async def test_codexresponses_inlines_local_pdf_without_files_api(tmp_path: Path) -> None:
-    pdf_path = tmp_path / "sample.pdf"
+@pytest.mark.parametrize("filename", ["sample.pdf", "résumé #100%.pdf", "report%20.pdf"])
+async def test_codexresponses_inlines_local_pdf_without_files_api(
+    tmp_path: Path, filename: str
+) -> None:
+    pdf_path = tmp_path / filename
     pdf_path.write_bytes(b"%PDF-1.7 sample")
     llm = _build_responses_family_llm(Provider.CODEX_RESPONSES, model_name="gpt-5.6-luna")
 
@@ -1063,8 +1205,70 @@ async def test_codexresponses_inlines_local_pdf_without_files_api(tmp_path: Path
         "file_data": (
             f"data:application/pdf;base64,{base64.b64encode(pdf_path.read_bytes()).decode('ascii')}"
         ),
-        "filename": "sample.pdf",
+        "filename": filename,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filename", ["sample.pdf", "résumé #100%.pdf", "report%20.pdf"])
+async def test_responses_uploads_local_pdf_uri(
+    tmp_path: Path, filename: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pdf_path = tmp_path / filename
+    pdf_bytes = b"%PDF-1.7 sample"
+    pdf_path.write_bytes(pdf_bytes)
+    llm = _build_responses_family_llm(Provider.RESPONSES)
+    client = AsyncOpenAI(api_key="test-key")
+    create_file = AsyncMock(return_value=SimpleNamespace(id="file-local-pdf"))
+    monkeypatch.setattr(client.files, "create", create_file)
+
+    normalized, changed = await llm._normalize_input_file_part(
+        client, {"type": "input_file", "file_url": pdf_path.as_uri()}
+    )
+
+    assert changed
+    assert normalized == {"type": "input_file", "file_id": "file-local-pdf"}
+    create_file.assert_awaited_once_with(
+        file=(filename, pdf_bytes, "application/pdf"), purpose="user_data"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "nt", reason="Native drive paths are Windows-specific")
+@pytest.mark.parametrize("forward_slashes", [False, True])
+@pytest.mark.parametrize("provider", [Provider.RESPONSES, Provider.CODEX_RESPONSES])
+async def test_responses_preserves_native_windows_file_urls(
+    tmp_path: Path,
+    forward_slashes: bool,
+    provider: Provider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pdf_path = tmp_path / "report #100%20.pdf"
+    pdf_bytes = b"%PDF-1.7 native path"
+    pdf_path.write_bytes(pdf_bytes)
+    path = pdf_path.as_posix() if forward_slashes else str(pdf_path)
+    llm = _build_responses_family_llm(provider)
+    client = AsyncOpenAI(api_key="test-key")
+    create_file = AsyncMock(return_value=SimpleNamespace(id="file-native-pdf"))
+    monkeypatch.setattr(client.files, "create", create_file)
+
+    normalized, changed = await llm._normalize_input_file_part(
+        client, {"type": "input_file", "file_url": f"file://{path}"}
+    )
+
+    assert changed
+    if provider == Provider.CODEX_RESPONSES:
+        assert normalized == {
+            "type": "input_file",
+            "file_data": f"data:application/pdf;base64,{base64.b64encode(pdf_bytes).decode('ascii')}",
+            "filename": pdf_path.name,
+        }
+        create_file.assert_not_awaited()
+    else:
+        assert normalized == {"type": "input_file", "file_id": "file-native-pdf"}
+        create_file.assert_awaited_once_with(
+            file=(pdf_path.name, pdf_bytes, "application/pdf"), purpose="user_data"
+        )
 
 
 @pytest.mark.parametrize(
@@ -1088,7 +1292,7 @@ def test_codexresponses_standard_model_omits_lite_contract(model_name: str) -> N
         None,
     )
 
-    assert args["extra_headers"] == {CODEX_ROUTING_HINT_HEADER: f"model={model_name}"}
+    assert _routing_headers(args) == {CODEX_ROUTING_HINT_HEADER: f"model={model_name}"}
     assert args["instructions"] == "instructions"
     assert args["parallel_tool_calls"] is True
     assert "client_metadata" not in args
@@ -1116,7 +1320,7 @@ async def test_openresponses_raw_stream_tracks_final_response() -> None:
             SimpleNamespace(type="response.completed", response=final_response),
         ]
     )
-    wrapped_stream = _OpenResponsesRawStream(raw_stream)
+    wrapped_stream = RawResponsesStream(raw_stream)
 
     seen_event_types = [event.type async for event in wrapped_stream]
 
@@ -1372,37 +1576,39 @@ async def test_normalize_tool_output_input_file_data_to_file_id():
     ]
 
 
-def test_tool_fallback_notifications():
+@pytest.mark.parametrize(
+    ("item", "expected_id", "expected_name"),
+    [
+        (
+            ResponseFunctionToolCall(
+                arguments="{}", call_id="call_123", name="weather", type="function_call"
+            ),
+            "call_123",
+            "weather",
+        ),
+        (
+            SimpleNamespace(call_id="call_patch", name="apply_patch", type="custom_tool_call"),
+            "call_patch",
+            "apply_patch",
+        ),
+        (SimpleNamespace(type="web_search_call", id="ws_123"), "ws_123", "web_search"),
+        (
+            SimpleNamespace(type="tool_search_call", id="tsc_123", call_id="call_123"),
+            "call_123",
+            "tool_search",
+        ),
+    ],
+    ids=["function", "custom", "web-search", "tool-search"],
+)
+def test_tool_fallback_notifications(
+    item: ResponseFunctionToolCall | SimpleNamespace, expected_id: str, expected_name: str
+) -> None:
     harness = _StreamingHarness()
-    tool_call = ResponseFunctionToolCall(
-        arguments="{}",
-        call_id="call_123",
-        name="weather",
-        type="function_call",
-    )
-
-    harness._emit_tool_notification_fallback([tool_call], set(), model="gpt-test")
-
+    harness._emit_tool_notification_fallback([item], set(), model="gpt-test")
     events = harness.events
     assert [event for event, _payload in events] == ["start", "stop"]
-    assert events[0][1]["tool_use_id"] == "call_123"
-    assert events[0][1]["tool_name"] == "weather"
-
-
-def test_tool_fallback_notifications_for_custom_tool_call() -> None:
-    harness = _StreamingHarness()
-    tool_call = SimpleNamespace(
-        call_id="call_patch",
-        name="apply_patch",
-        type="custom_tool_call",
-    )
-
-    harness._emit_tool_notification_fallback([tool_call], set(), model="gpt-test")
-
-    events = harness.events
-    assert [event for event, _payload in events] == ["start", "stop"]
-    assert events[0][1]["tool_use_id"] == "call_patch"
-    assert events[0][1]["tool_name"] == "apply_patch"
+    assert events[0][1]["tool_use_id"] == expected_id
+    assert events[0][1]["tool_name"] == expected_name
 
 
 def test_dedupes_duplicate_reasoning_ids():
@@ -1974,13 +2180,7 @@ def test_build_response_args_includes_openai_web_search_tool() -> None:
     )
 
     args = llm._build_response_args(
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "latest news"}],
-            }
-        ],
+        input_items=_user_input("latest news"),
         request_params=RequestParams(model="gpt-5-mini"),
         tools=None,
     )
@@ -2001,186 +2201,90 @@ def test_build_response_args_includes_openai_web_search_tool() -> None:
     assert RESPONSE_INCLUDE_WEB_SEARCH_SOURCES in include_payload
 
 
-def test_build_response_args_includes_provider_managed_mcp_tools() -> None:
+@pytest.mark.parametrize("deferred", [False, True])
+def test_build_response_args_includes_provider_managed_mcp_tools(deferred: bool) -> None:
     llm = _build_responses_family_llm(Provider.RESPONSES, model_name="gpt-5.4")
+    attachment = ProviderManagedMCPAttachment(
+        server_name="stripe",
+        server_description="Stripe official MCP",
+        server_url="https://mcp.stripe.com",
+        access_token="token-123",
+    )
+    if deferred:
+        attachment = replace(attachment, defer_loading=True)
     llm.set_provider_managed_mcp_state(
         ProviderManagedMCPState(
-            attachments=(
-                ProviderManagedMCPAttachment(
-                    server_name="stripe",
-                    server_description="Stripe official MCP",
-                    server_url="https://mcp.stripe.com",
-                    access_token="token-123",
-                ),
-            ),
+            attachments=(attachment,),
             tool_allowlists={"stripe": ("create_payment_link",)},
         )
     )
 
     args = llm._build_response_args(
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "create a payment link"}],
-            }
-        ],
+        input_items=_user_input("create a payment link"),
         request_params=RequestParams(model="gpt-5.4"),
         tools=None,
     )
 
     tools_payload = args.get("tools")
     assert isinstance(tools_payload, list)
-    assert tools_payload == [
-        {
-            "type": "mcp",
-            "server_label": "stripe",
-            "server_description": "Stripe official MCP",
-            "server_url": "https://mcp.stripe.com",
-            "require_approval": "never",
-            "authorization": "token-123",
-            "allowed_tools": ["create_payment_link"],
-        }
-    ]
+    expected_tool: dict[str, Any] = {
+        "type": "mcp",
+        "server_label": "stripe",
+        "server_description": "Stripe official MCP",
+        "server_url": "https://mcp.stripe.com",
+        "require_approval": "never",
+        "authorization": "token-123",
+        "allowed_tools": ["create_payment_link"],
+    }
+    expected_tools = [expected_tool]
+    if deferred:
+        expected_tool["defer_loading"] = True
+        expected_tools.append({"type": "tool_search", "execution": "server"})
+    assert tools_payload == expected_tools
 
 
-def test_build_response_args_adds_tool_search_for_deferred_provider_managed_mcp_tools() -> None:
+@pytest.mark.parametrize("deferred", [False, True])
+def test_build_response_args_includes_provider_managed_connectors(deferred: bool) -> None:
     llm = _build_responses_family_llm(Provider.RESPONSES, model_name="gpt-5.4")
+    attachment = ProviderManagedMCPAttachment(
+        server_name="dropbox",
+        server_description="Dropbox connector",
+        connector_id="connector_dropbox",
+        access_token="token-123",
+    )
+    if deferred:
+        attachment = replace(attachment, defer_loading=True)
     llm.set_provider_managed_mcp_state(
         ProviderManagedMCPState(
-            attachments=(
-                ProviderManagedMCPAttachment(
-                    server_name="stripe",
-                    server_description="Stripe official MCP",
-                    server_url="https://mcp.stripe.com",
-                    access_token="token-123",
-                    defer_loading=True,
-                ),
-            ),
-            tool_allowlists={"stripe": ("create_payment_link",)},
+            attachments=(attachment,),
+            tool_allowlists={} if deferred else {"dropbox": ("search_dropbox",)},
         )
     )
 
     args = llm._build_response_args(
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "create a payment link"}],
-            }
-        ],
+        input_items=_user_input("find the quarterly plan"),
         request_params=RequestParams(model="gpt-5.4"),
         tools=None,
     )
 
     tools_payload = args.get("tools")
     assert isinstance(tools_payload, list)
-    assert tools_payload == [
-        {
-            "type": "mcp",
-            "server_label": "stripe",
-            "server_description": "Stripe official MCP",
-            "server_url": "https://mcp.stripe.com",
-            "require_approval": "never",
-            "authorization": "token-123",
-            "allowed_tools": ["create_payment_link"],
-            "defer_loading": True,
-        },
-        {
-            "type": "tool_search",
-            "execution": "server",
-        },
-    ]
-
-
-def test_build_response_args_includes_provider_managed_connectors() -> None:
-    llm = _build_responses_family_llm(Provider.RESPONSES, model_name="gpt-5.4")
-    llm.set_provider_managed_mcp_state(
-        ProviderManagedMCPState(
-            attachments=(
-                ProviderManagedMCPAttachment(
-                    server_name="dropbox",
-                    server_description="Dropbox connector",
-                    connector_id="connector_dropbox",
-                    access_token="token-123",
-                ),
-            ),
-            tool_allowlists={"dropbox": ("search_dropbox",)},
-        )
-    )
-
-    args = llm._build_response_args(
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "find the quarterly plan"}],
-            }
-        ],
-        request_params=RequestParams(model="gpt-5.4"),
-        tools=None,
-    )
-
-    tools_payload = args.get("tools")
-    assert isinstance(tools_payload, list)
-    assert tools_payload == [
-        {
-            "type": "mcp",
-            "server_label": "dropbox",
-            "server_description": "Dropbox connector",
-            "connector_id": "connector_dropbox",
-            "require_approval": "never",
-            "authorization": "token-123",
-            "allowed_tools": ["search_dropbox"],
-        }
-    ]
-
-
-def test_build_response_args_adds_tool_search_for_deferred_provider_managed_connectors() -> None:
-    llm = _build_responses_family_llm(Provider.RESPONSES, model_name="gpt-5.4")
-    llm.set_provider_managed_mcp_state(
-        ProviderManagedMCPState(
-            attachments=(
-                ProviderManagedMCPAttachment(
-                    server_name="dropbox",
-                    server_description="Dropbox connector",
-                    connector_id="connector_dropbox",
-                    access_token="token-123",
-                    defer_loading=True,
-                ),
-            ),
-        )
-    )
-
-    args = llm._build_response_args(
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "find the quarterly plan"}],
-            }
-        ],
-        request_params=RequestParams(model="gpt-5.4"),
-        tools=None,
-    )
-
-    tools_payload = args.get("tools")
-    assert isinstance(tools_payload, list)
-    assert tools_payload == [
-        {
-            "type": "mcp",
-            "server_label": "dropbox",
-            "server_description": "Dropbox connector",
-            "connector_id": "connector_dropbox",
-            "require_approval": "never",
-            "authorization": "token-123",
-            "defer_loading": True,
-        },
-        {
-            "type": "tool_search",
-            "execution": "server",
-        },
-    ]
+    expected_tool: dict[str, Any] = {
+        "type": "mcp",
+        "server_label": "dropbox",
+        "server_description": "Dropbox connector",
+        "connector_id": "connector_dropbox",
+        "require_approval": "never",
+        "authorization": "token-123",
+        "allowed_tools": ["search_dropbox"],
+    }
+    if deferred:
+        del expected_tool["allowed_tools"]
+    expected_tools = [expected_tool]
+    if deferred:
+        expected_tool["defer_loading"] = True
+        expected_tools.append({"type": "tool_search", "execution": "server"})
+    assert tools_payload == expected_tools
 
 
 @pytest.mark.parametrize(
@@ -2194,13 +2298,7 @@ def test_build_response_args_maps_service_tier_values(
     llm = _build_responses_family_llm(Provider.RESPONSES)
 
     args = llm._build_response_args(
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "hello"}],
-            }
-        ],
+        input_items=_user_input("hello"),
         request_params=RequestParams(model="gpt-5-mini", service_tier=service_tier),
         tools=None,
     )
@@ -2209,31 +2307,35 @@ def test_build_response_args_maps_service_tier_values(
 
 
 @pytest.mark.parametrize(
-    ("service_tier", "expected_hint"),
+    ("model_name", "service_tier", "expected_wire", "expected_hint"),
     [
-        (None, "model=gpt-5.3-codex"),
-        ("fast", "model=gpt-5.3-codex;tier=priority"),
+        ("gpt-5.3-codex", None, None, "model=gpt-5.3-codex"),
+        ("gpt-5.3-codex", "fast", "priority", "model=gpt-5.3-codex;tier=priority"),
+        ("gpt-6.2-sol", "ultrafast", "ultrafast", "model=gpt-6.2-sol;tier=ultrafast"),
+        ("gpt-6.3-astra", "fast", "priority", "model=gpt-6.3-astra;tier=priority"),
     ],
 )
 def test_codexresponses_request_adds_routing_hint(
-    service_tier: Literal["fast"] | None,
+    model_name: str,
+    service_tier: Literal["fast", "ultrafast"] | None,
+    expected_wire: str | None,
     expected_hint: str,
 ) -> None:
     llm = _build_responses_family_llm(
         Provider.CODEX_RESPONSES,
-        model_name="gpt-5.3-codex",
+        model_name=model_name,
     )
-    params = RequestParams(model="gpt-5.3-codex")
+    params = RequestParams(model=model_name)
     if service_tier is not None:
         params.service_tier = service_tier
 
     args = llm._build_response_args([], params, None)
 
     assert args["extra_headers"][CODEX_ROUTING_HINT_HEADER] == expected_hint
-    if service_tier is None:
+    if expected_wire is None:
         assert "service_tier" not in args
     else:
-        assert args["service_tier"] == "priority"
+        assert args["service_tier"] == expected_wire
 
 
 def test_codexresponses_routing_hint_overrides_configured_header_case_insensitively() -> None:
@@ -2251,20 +2353,14 @@ def test_codexresponses_routing_hint_overrides_configured_header_case_insensitiv
         None,
     )
 
-    assert args["extra_headers"] == {CODEX_ROUTING_HINT_HEADER: "model=gpt-5.3-codex"}
+    assert _routing_headers(args) == {CODEX_ROUTING_HINT_HEADER: "model=gpt-5.3-codex"}
 
 
 def test_build_response_args_omits_service_tier_when_unset() -> None:
     llm = _build_responses_family_llm(Provider.RESPONSES)
 
     args = llm._build_response_args(
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "hello"}],
-            }
-        ],
+        input_items=_user_input("hello"),
         request_params=RequestParams(model="gpt-5-mini"),
         tools=None,
     )
@@ -2374,13 +2470,7 @@ def test_configured_service_tier_defaults_apply_for_responses_family(
     )
 
     args = llm._build_response_args(
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "hello"}],
-            }
-        ],
+        input_items=_user_input("hello"),
         request_params=RequestParams(model=llm.default_request_params.model),
         tools=None,
     )
@@ -2396,13 +2486,7 @@ def test_request_service_tier_overrides_configured_default() -> None:
     )
 
     args = llm._build_response_args(
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "hello"}],
-            }
-        ],
+        input_items=_user_input("hello"),
         request_params=RequestParams(model="gpt-5-mini", service_tier="flex"),
         tools=None,
     )
@@ -2468,13 +2552,7 @@ def test_codexresponses_request_service_tier_rejects_flex() -> None:
 
     with pytest.raises(ModelConfigError, match="does not support service tier 'flex'"):
         llm._build_response_args(
-            input_items=[
-                {
-                    "type": "message",
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": "hello"}],
-                }
-            ],
+            input_items=_user_input("hello"),
             request_params=RequestParams(model="gpt-5.3-codex", service_tier="flex"),
             tools=None,
         )
@@ -2488,13 +2566,7 @@ def test_responses_chatgpt_request_service_tier_rejects_flex() -> None:
 
     with pytest.raises(ModelConfigError, match="gpt-5.3-chat-latest"):
         llm._build_response_args(
-            input_items=[
-                {
-                    "type": "message",
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": "hello"}],
-                }
-            ],
+            input_items=_user_input("hello"),
             request_params=RequestParams(model="gpt-5.3-chat-latest", service_tier="flex"),
             tools=None,
         )
@@ -2507,13 +2579,7 @@ def test_web_search_override_disables_configured_web_search_tool() -> None:
     )
 
     args = llm._build_response_args(
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "latest news"}],
-            }
-        ],
+        input_items=_user_input("latest news"),
         request_params=RequestParams(model="gpt-5-mini"),
         tools=None,
     )
@@ -2547,13 +2613,7 @@ def test_openresponses_web_search_does_not_inherit_openai_settings() -> None:
     assert llm.web_search_enabled is False
 
     args = llm._build_response_args(
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "latest news"}],
-            }
-        ],
+        input_items=_user_input("latest news"),
         request_params=RequestParams(model="unsloth/Qwen3.5-9B-GGUF"),
         tools=None,
     )
@@ -2577,13 +2637,7 @@ def test_openresponses_web_search_uses_own_provider_settings() -> None:
     assert llm.web_search_enabled is True
 
     args = llm._build_response_args(
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "latest news"}],
-            }
-        ],
+        input_items=_user_input("latest news"),
         request_params=RequestParams(model="unsloth/Qwen3.5-9B-GGUF"),
         tools=None,
     )
@@ -2594,10 +2648,19 @@ def test_openresponses_web_search_uses_own_provider_settings() -> None:
     assert tools_payload[0]["type"] == "web_search"
 
 
-def test_openresponses_rejects_provider_managed_mcp_tools() -> None:
+@pytest.mark.parametrize(
+    ("provider", "model", "server_url"),
+    [
+        (Provider.OPENRESPONSES, "openai/gpt-oss-120b", "https://mcp.stripe.com"),
+        (Provider.CODEX_RESPONSES, "gpt-5.4", "https://mcp.stripe.com/mcp"),
+    ],
+)
+def test_unsupported_provider_rejects_managed_mcp_tools(
+    provider: Provider, model: str, server_url: str
+) -> None:
     llm = _build_responses_family_llm(
-        Provider.OPENRESPONSES,
-        model_name="openai/gpt-oss-120b",
+        provider,
+        model_name=model,
     )
     llm.set_provider_managed_mcp_state(
         ProviderManagedMCPState(
@@ -2605,7 +2668,7 @@ def test_openresponses_rejects_provider_managed_mcp_tools() -> None:
                 ProviderManagedMCPAttachment(
                     server_name="stripe",
                     server_description="Stripe official MCP",
-                    server_url="https://mcp.stripe.com",
+                    server_url=server_url,
                 ),
             )
         )
@@ -2613,45 +2676,8 @@ def test_openresponses_rejects_provider_managed_mcp_tools() -> None:
 
     with pytest.raises(ModelConfigError, match="Provider-managed MCP is not supported"):
         llm._build_response_args(
-            input_items=[
-                {
-                    "type": "message",
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": "hi"}],
-                }
-            ],
-            request_params=RequestParams(model="openai/gpt-oss-120b"),
-            tools=None,
-        )
-
-
-def test_codexresponses_rejects_provider_managed_mcp_tools() -> None:
-    llm = _build_responses_family_llm(
-        Provider.CODEX_RESPONSES,
-        model_name="gpt-5.4",
-    )
-    llm.set_provider_managed_mcp_state(
-        ProviderManagedMCPState(
-            attachments=(
-                ProviderManagedMCPAttachment(
-                    server_name="stripe",
-                    server_description="Stripe official MCP",
-                    server_url="https://mcp.stripe.com/mcp",
-                ),
-            )
-        )
-    )
-
-    with pytest.raises(ModelConfigError, match="Provider-managed MCP is not supported"):
-        llm._build_response_args(
-            input_items=[
-                {
-                    "type": "message",
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": "hi"}],
-                }
-            ],
-            request_params=RequestParams(model="gpt-5.4"),
+            input_items=_user_input("hi"),
+            request_params=RequestParams(model=model),
             tools=None,
         )
 
@@ -2662,13 +2688,7 @@ def test_codex_web_search_defaults_disabled() -> None:
     assert llm.web_search_enabled is False
 
     args = llm._build_response_args(
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "latest news"}],
-            }
-        ],
+        input_items=_user_input("latest news"),
         request_params=RequestParams(model="gpt-5.3-codex"),
         tools=None,
     )
@@ -2690,13 +2710,7 @@ def test_codex_web_search_enabled_adds_tool_payload() -> None:
     assert llm.web_search_enabled is True
 
     args = llm._build_response_args(
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "latest news"}],
-            }
-        ],
+        input_items=_user_input("latest news"),
         request_params=RequestParams(model="gpt-5.3-codex"),
         tools=None,
     )
@@ -3069,37 +3083,6 @@ def test_tool_search_history_replay_cleans_string_metadata() -> None:
     ]
 
 
-def test_tool_fallback_notifications_support_web_search_call() -> None:
-    harness = _StreamingHarness()
-    web_search_call = SimpleNamespace(
-        type="web_search_call",
-        id="ws_123",
-    )
-
-    harness._emit_tool_notification_fallback([web_search_call], set(), model="gpt-test")
-
-    events = harness.events
-    assert [event for event, _payload in events] == ["start", "stop"]
-    assert events[0][1]["tool_use_id"] == "ws_123"
-    assert events[0][1]["tool_name"] == "web_search"
-
-
-def test_tool_fallback_notifications_support_tool_search_call() -> None:
-    harness = _StreamingHarness()
-    tool_search_call = SimpleNamespace(
-        type="tool_search_call",
-        id="tsc_123",
-        call_id="call_123",
-    )
-
-    harness._emit_tool_notification_fallback([tool_search_call], set(), model="gpt-test")
-
-    events = harness.events
-    assert [event for event, _payload in events] == ["start", "stop"]
-    assert events[0][1]["tool_use_id"] == "call_123"
-    assert events[0][1]["tool_name"] == "tool_search"
-
-
 def test_tool_fallback_notifications_preserve_mcp_list_tools_server_label() -> None:
     harness = _StreamingHarness()
     list_tools_call = SimpleNamespace(
@@ -3155,38 +3138,35 @@ def test_openresponses_terminal_event_accepts_response_done() -> None:
 async def test_openresponses_mcp_call_status_waits_for_done_item() -> None:
     harness = _OpenResponsesStreamingHarness()
     final_response = SimpleNamespace(output=[], usage=None)
-    stream = _FakeResponsesStream(
-        events=[
-            SimpleNamespace(
-                type="response.output_item.added",
-                output_index=0,
-                item_id="mcp_call_123",
-                item=SimpleNamespace(
-                    type="mcp_call",
-                    id="mcp_call_123",
-                    server_label="stripe",
-                    name="initial_name",
-                ),
+    stream = _completed_stream(
+        final_response,
+        SimpleNamespace(
+            type="response.output_item.added",
+            output_index=0,
+            item_id="mcp_call_123",
+            item=SimpleNamespace(
+                type="mcp_call",
+                id="mcp_call_123",
+                server_label="stripe",
+                name="initial_name",
             ),
-            SimpleNamespace(
-                type="response.mcp_call.completed",
-                output_index=0,
-                item_id="mcp_call_123",
+        ),
+        SimpleNamespace(
+            type="response.mcp_call.completed",
+            output_index=0,
+            item_id="mcp_call_123",
+        ),
+        SimpleNamespace(
+            type="response.output_item.done",
+            output_index=0,
+            item_id="mcp_call_123",
+            item=SimpleNamespace(
+                type="mcp_call",
+                id="mcp_call_123",
+                server_label="stripe",
+                name="final_name",
             ),
-            SimpleNamespace(
-                type="response.output_item.done",
-                output_index=0,
-                item_id="mcp_call_123",
-                item=SimpleNamespace(
-                    type="mcp_call",
-                    id="mcp_call_123",
-                    server_label="stripe",
-                    name="final_name",
-                ),
-            ),
-            SimpleNamespace(type="response.completed", response=final_response),
-        ],
-        final_response=final_response,
+        ),
     )
 
     await harness._process_stream(stream, model="gpt-test", capture_filename=None)
@@ -3210,33 +3190,30 @@ async def test_stream_process_emits_tool_search_events() -> None:
         output=[SimpleNamespace(type="tool_search_call", id="tsc_123", call_id="call_123")],
         usage=None,
     )
-    stream = _FakeResponsesStream(
-        events=[
-            SimpleNamespace(
-                type="response.output_item.added",
-                output_index=0,
-                item=SimpleNamespace(
-                    type="tool_search_call",
-                    id="tsc_123",
-                    call_id="call_123",
-                    arguments={"q": "stripe"},
-                ),
-                item_id="tsc_123",
+    stream = _completed_stream(
+        final_response,
+        SimpleNamespace(
+            type="response.output_item.added",
+            output_index=0,
+            item=SimpleNamespace(
+                type="tool_search_call",
+                id="tsc_123",
+                call_id="call_123",
+                arguments={"q": "stripe"},
             ),
-            SimpleNamespace(
-                type="response.output_item.done",
-                output_index=0,
-                item=SimpleNamespace(
-                    type="tool_search_call",
-                    id="tsc_123",
-                    call_id="call_123",
-                    status="completed",
-                ),
-                item_id="tsc_123",
+            item_id="tsc_123",
+        ),
+        SimpleNamespace(
+            type="response.output_item.done",
+            output_index=0,
+            item=SimpleNamespace(
+                type="tool_search_call",
+                id="tsc_123",
+                call_id="call_123",
+                status="completed",
             ),
-            SimpleNamespace(type="response.completed", response=final_response),
-        ],
-        final_response=final_response,
+            item_id="tsc_123",
+        ),
     )
 
     await harness._process_stream(stream, model="gpt-test", capture_filename=None)
@@ -3271,34 +3248,31 @@ async def test_stream_process_emits_tool_search_status_when_arguments_are_empty(
         output=[SimpleNamespace(type="tool_search_call", id="tsc_123", call_id="call_123")],
         usage=None,
     )
-    stream = _FakeResponsesStream(
-        events=[
-            SimpleNamespace(
-                type="response.output_item.added",
-                output_index=0,
-                item=SimpleNamespace(
-                    type="tool_search_call",
-                    id="tsc_123",
-                    call_id="call_123",
-                    arguments={},
-                ),
-                item_id="tsc_123",
+    stream = _completed_stream(
+        final_response,
+        SimpleNamespace(
+            type="response.output_item.added",
+            output_index=0,
+            item=SimpleNamespace(
+                type="tool_search_call",
+                id="tsc_123",
+                call_id="call_123",
+                arguments={},
             ),
-            SimpleNamespace(
-                type="response.output_item.done",
-                output_index=0,
-                item=SimpleNamespace(
-                    type="tool_search_call",
-                    id="tsc_123",
-                    call_id="call_123",
-                    status="completed",
-                    arguments={},
-                ),
-                item_id="tsc_123",
+            item_id="tsc_123",
+        ),
+        SimpleNamespace(
+            type="response.output_item.done",
+            output_index=0,
+            item=SimpleNamespace(
+                type="tool_search_call",
+                id="tsc_123",
+                call_id="call_123",
+                status="completed",
+                arguments={},
             ),
-            SimpleNamespace(type="response.completed", response=final_response),
-        ],
-        final_response=final_response,
+            item_id="tsc_123",
+        ),
     )
 
     await harness._process_stream(stream, model="gpt-test", capture_filename=None)
@@ -3314,27 +3288,24 @@ async def test_stream_process_emits_web_search_status_events() -> None:
         output=[SimpleNamespace(type="web_search_call", id="ws_123")],
         usage=None,
     )
-    stream = _FakeResponsesStream(
-        events=[
-            SimpleNamespace(
-                type="response.output_item.added",
-                output_index=0,
-                item=SimpleNamespace(type="web_search_call", id="ws_123"),
-                item_id="ws_123",
-            ),
-            SimpleNamespace(
-                type="response.web_search_call.searching",
-                output_index=0,
-                item_id="ws_123",
-            ),
-            SimpleNamespace(
-                type="response.web_search_call.completed",
-                output_index=0,
-                item_id="ws_123",
-            ),
-            SimpleNamespace(type="response.completed", response=final_response),
-        ],
-        final_response=final_response,
+    stream = _completed_stream(
+        final_response,
+        SimpleNamespace(
+            type="response.output_item.added",
+            output_index=0,
+            item=SimpleNamespace(type="web_search_call", id="ws_123"),
+            item_id="ws_123",
+        ),
+        SimpleNamespace(
+            type="response.web_search_call.searching",
+            output_index=0,
+            item_id="ws_123",
+        ),
+        SimpleNamespace(
+            type="response.web_search_call.completed",
+            output_index=0,
+            item_id="ws_123",
+        ),
     )
 
     await harness._process_stream(stream, model="gpt-test", capture_filename=None)
@@ -3360,27 +3331,24 @@ async def test_stream_process_emits_mcp_status_events_with_mcp_copy() -> None:
         output=[SimpleNamespace(type="mcp_list_tools", id="mcp_123")],
         usage=None,
     )
-    stream = _FakeResponsesStream(
-        events=[
-            SimpleNamespace(
-                type="response.output_item.added",
-                output_index=0,
-                item=SimpleNamespace(type="mcp_list_tools", id="mcp_123"),
-                item_id="mcp_123",
-            ),
-            SimpleNamespace(
-                type="response.mcp_list_tools.in_progress",
-                output_index=0,
-                item_id="mcp_123",
-            ),
-            SimpleNamespace(
-                type="response.mcp_list_tools.completed",
-                output_index=0,
-                item_id="mcp_123",
-            ),
-            SimpleNamespace(type="response.completed", response=final_response),
-        ],
-        final_response=final_response,
+    stream = _completed_stream(
+        final_response,
+        SimpleNamespace(
+            type="response.output_item.added",
+            output_index=0,
+            item=SimpleNamespace(type="mcp_list_tools", id="mcp_123"),
+            item_id="mcp_123",
+        ),
+        SimpleNamespace(
+            type="response.mcp_list_tools.in_progress",
+            output_index=0,
+            item_id="mcp_123",
+        ),
+        SimpleNamespace(
+            type="response.mcp_list_tools.completed",
+            output_index=0,
+            item_id="mcp_123",
+        ),
     )
 
     await harness._process_stream(stream, model="gpt-test", capture_filename=None)
@@ -3405,39 +3373,36 @@ async def test_stream_process_emits_named_mcp_call_result_events() -> None:
         output='{"url":"https://pay.stripe.com/test"}',
     )
     final_response = SimpleNamespace(output=[final_item], usage=None)
-    stream = _FakeResponsesStream(
-        events=[
-            SimpleNamespace(
-                type="response.output_item.added",
-                output_index=0,
-                item=SimpleNamespace(
-                    type="mcp_call",
-                    id="mcp_call_123",
-                    server_label="stripe",
-                    name="create_payment_link",
-                ),
-                item_id="mcp_call_123",
+    stream = _completed_stream(
+        final_response,
+        SimpleNamespace(
+            type="response.output_item.added",
+            output_index=0,
+            item=SimpleNamespace(
+                type="mcp_call",
+                id="mcp_call_123",
+                server_label="stripe",
+                name="create_payment_link",
             ),
-            SimpleNamespace(
-                type="response.mcp_call_arguments.delta",
-                output_index=0,
-                item_id="mcp_call_123",
-                delta='{"amount":42}',
-            ),
-            SimpleNamespace(
-                type="response.mcp_call.completed",
-                output_index=0,
-                item_id="mcp_call_123",
-            ),
-            SimpleNamespace(
-                type="response.output_item.done",
-                output_index=0,
-                item=final_item,
-                item_id="mcp_call_123",
-            ),
-            SimpleNamespace(type="response.completed", response=final_response),
-        ],
-        final_response=final_response,
+            item_id="mcp_call_123",
+        ),
+        SimpleNamespace(
+            type="response.mcp_call_arguments.delta",
+            output_index=0,
+            item_id="mcp_call_123",
+            delta='{"amount":42}',
+        ),
+        SimpleNamespace(
+            type="response.mcp_call.completed",
+            output_index=0,
+            item_id="mcp_call_123",
+        ),
+        SimpleNamespace(
+            type="response.output_item.done",
+            output_index=0,
+            item=final_item,
+            item_id="mcp_call_123",
+        ),
     )
 
     await harness._process_stream(stream, model="gpt-test", capture_filename=None)
@@ -3479,40 +3444,37 @@ async def test_stream_process_preserves_initial_mcp_call_arguments_before_deltas
         output='{"url":"https://pay.stripe.com/test"}',
     )
     final_response = SimpleNamespace(output=[final_item], usage=None)
-    stream = _FakeResponsesStream(
-        events=[
-            SimpleNamespace(
-                type="response.output_item.added",
-                output_index=0,
-                item=SimpleNamespace(
-                    type="mcp_call",
-                    id="mcp_call_123",
-                    server_label="stripe",
-                    name="create_payment_link",
-                    arguments='{"amount":',
-                ),
-                item_id="mcp_call_123",
+    stream = _completed_stream(
+        final_response,
+        SimpleNamespace(
+            type="response.output_item.added",
+            output_index=0,
+            item=SimpleNamespace(
+                type="mcp_call",
+                id="mcp_call_123",
+                server_label="stripe",
+                name="create_payment_link",
+                arguments='{"amount":',
             ),
-            SimpleNamespace(
-                type="response.mcp_call_arguments.delta",
-                output_index=0,
-                item_id="mcp_call_123",
-                delta="42}",
-            ),
-            SimpleNamespace(
-                type="response.mcp_call.completed",
-                output_index=0,
-                item_id="mcp_call_123",
-            ),
-            SimpleNamespace(
-                type="response.output_item.done",
-                output_index=0,
-                item=final_item,
-                item_id="mcp_call_123",
-            ),
-            SimpleNamespace(type="response.completed", response=final_response),
-        ],
-        final_response=final_response,
+            item_id="mcp_call_123",
+        ),
+        SimpleNamespace(
+            type="response.mcp_call_arguments.delta",
+            output_index=0,
+            item_id="mcp_call_123",
+            delta="42}",
+        ),
+        SimpleNamespace(
+            type="response.mcp_call.completed",
+            output_index=0,
+            item_id="mcp_call_123",
+        ),
+        SimpleNamespace(
+            type="response.output_item.done",
+            output_index=0,
+            item=final_item,
+            item_id="mcp_call_123",
+        ),
     )
 
     await harness._process_stream(stream, model="gpt-test", capture_filename=None)
@@ -3539,27 +3501,24 @@ async def test_stream_process_finalizes_mcp_call_when_done_event_is_missing() ->
         output='{"url":"https://pay.stripe.com/test"}',
     )
     final_response = SimpleNamespace(output=[final_item], usage=None, status="completed")
-    stream = _FakeResponsesStream(
-        events=[
-            SimpleNamespace(
-                type="response.output_item.added",
-                output_index=0,
-                item=SimpleNamespace(
-                    type="mcp_call",
-                    id="mcp_call_123",
-                    server_label="stripe",
-                    name="create_payment_link",
-                ),
-                item_id="mcp_call_123",
+    stream = _completed_stream(
+        final_response,
+        SimpleNamespace(
+            type="response.output_item.added",
+            output_index=0,
+            item=SimpleNamespace(
+                type="mcp_call",
+                id="mcp_call_123",
+                server_label="stripe",
+                name="create_payment_link",
             ),
-            SimpleNamespace(
-                type="response.mcp_call.completed",
-                output_index=0,
-                item_id="mcp_call_123",
-            ),
-            SimpleNamespace(type="response.completed", response=final_response),
-        ],
-        final_response=final_response,
+            item_id="mcp_call_123",
+        ),
+        SimpleNamespace(
+            type="response.mcp_call.completed",
+            output_index=0,
+            item_id="mcp_call_123",
+        ),
     )
 
     result, reasoning = await harness._process_stream(

@@ -59,6 +59,7 @@ class CommandOutcome:
     requires_refresh: bool = False
     halt_loop: bool = False
     direct_response: str | None = None
+    reset_session: bool = True
 
     def add_message(
         self,

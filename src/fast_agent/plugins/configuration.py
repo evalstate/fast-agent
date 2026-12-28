@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from fast_agent.marketplace import registry_urls
-from fast_agent.marketplace.source_urls import normalize_marketplace_url
 from fast_agent.plugins.models import DEFAULT_PLUGIN_MARKETPLACE_URL, DEFAULT_PLUGIN_REGISTRIES
 
 if TYPE_CHECKING:
@@ -17,10 +16,12 @@ if TYPE_CHECKING:
 
 
 def get_marketplace_url(settings: "Settings | None" = None) -> str:
-    url = settings.plugins.marketplace_url if settings is not None else None
-    if not url and settings is not None and settings.plugins.marketplace_urls:
-        url = settings.plugins.marketplace_urls[0]
-    return normalize_marketplace_url(url or DEFAULT_PLUGIN_MARKETPLACE_URL)
+    plugins_settings = settings.plugins if settings is not None else None
+    return registry_urls.resolve_active_registry_url(
+        plugins_settings.marketplace_url if plugins_settings is not None else None,
+        plugins_settings.marketplace_urls if plugins_settings is not None else None,
+        default_url=DEFAULT_PLUGIN_MARKETPLACE_URL,
+    )
 
 
 def get_manager_directory(settings: "Settings | None" = None, *, cwd: Path | None = None) -> Path:
@@ -105,6 +106,29 @@ def disable_plugin_in_config(path: Path, name: str) -> None:
     enabled = plugins.get("enabled")
     if isinstance(enabled, list):
         plugins["enabled"] = [entry for entry in enabled if entry != name]
+    data["plugins"] = plugins
+    _write_config(path, data)
+
+
+def has_plugin_tools_enabled_override_in_config(path: Path, name: str) -> bool:
+    data = _read_config(path)
+    plugins = data.get("plugins")
+    if not isinstance(plugins, dict):
+        return False
+    tools_enabled = plugins.get("tools_enabled")
+    return isinstance(tools_enabled, dict) and name in tools_enabled
+
+
+def set_plugin_tools_enabled_in_config(path: Path, name: str, enabled: bool) -> None:
+    data = _read_config(path)
+    plugins = data.get("plugins")
+    if not isinstance(plugins, dict):
+        plugins = {}
+    tools_enabled = plugins.get("tools_enabled")
+    if not isinstance(tools_enabled, dict):
+        tools_enabled = {}
+    tools_enabled[name] = bool(enabled)
+    plugins["tools_enabled"] = tools_enabled
     data["plugins"] = plugins
     _write_config(path, data)
 

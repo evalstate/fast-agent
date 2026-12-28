@@ -119,4 +119,16 @@ async def register_runtime_servers(
     if not servers:
         return
     await fast_app.app.initialize()
-    fast_app.app.context.server_registry.register_runtime_batch(servers, owner=owner)
+    effective_servers = servers
+    app_config = fast_app.app.context.config
+    if app_config is not None and app_config.mcp is not None:
+        cache_defaults = app_config.mcp.defaults.model_dump(
+            include={"definition_cache", "zero_ttl_policy"}
+        )
+        effective_servers = {
+            name: cfg.model_copy(
+                update={k: v for k, v in cache_defaults.items() if k not in cfg.model_fields_set}
+            )
+            for name, cfg in servers.items()
+        }
+    fast_app.app.context.server_registry.register_runtime_batch(effective_servers, owner=owner)
