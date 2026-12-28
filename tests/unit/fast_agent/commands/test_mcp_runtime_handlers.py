@@ -770,6 +770,37 @@ async def test_handle_mcp_connect_hf_url_adds_hf_auth_from_env(monkeypatch) -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["/connect", "/mcp connect"])
+async def test_live_connect_keeps_oauth_prompt_for_attach_and_step_up(command: str) -> None:
+    from unittest.mock import AsyncMock
+
+    from fast_agent.mcp.oauth_prompt import use_live_oauth_callback_prompt
+    from fast_agent.ui.live.command_io import LiveCommandIO, dispatch_live_slash_command
+    from fast_agent.ui.live.model import SessionActivityStore
+
+    class Provider(_Provider, _Manager):
+        pass
+
+    provider = Provider(emit_oauth_events=True)
+    store = SessionActivityStore()
+    io = LiveCommandIO(store=store)
+    with use_live_oauth_callback_prompt(AsyncMock()):
+        result = await dispatch_live_slash_command(
+            f"{command} https://example.test/mcp",
+            prompt_provider=provider,
+            current_agent="main",
+            available_agents=["main"],
+            io=io,
+            store=store,
+        )
+
+    assert result.handled
+    assert provider.last_options is not None
+    assert provider.last_options.allow_oauth_paste_fallback
+    assert not any("auth.example.com" in msg.plain_text() for msg in io.emitted_messages)
+
+
+@pytest.mark.asyncio
 async def test_handle_mcp_connect_emits_oauth_progress_and_final_link() -> None:
     manager = _Manager(emit_oauth_events=True)
     ctx = _ctx()
