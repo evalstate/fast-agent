@@ -1475,6 +1475,7 @@ async def _handle_live_mcp_connect(
         return outcome
 
     from fast_agent.mcp.connect_targets import infer_server_name
+    from fast_agent.mcp.oauth_prompt import resolve_live_oauth_callback_prompt
 
     request = payload.request
     label = request.target.server_name or infer_server_name(request.target)
@@ -1512,7 +1513,9 @@ async def _handle_live_mcp_connect(
             agent_name=current_agent,
             request=request,
             resolve_configured_name=payload.resolve_configured_name,
-            on_progress=_on_progress,
+            # The progress hook takes over OAuth with a URL-only handler for the
+            # lifetime of the connection. Prefer the live sheet, including on step-up.
+            on_progress=None if resolve_live_oauth_callback_prompt() else _on_progress,
         )
     except asyncio.CancelledError:
         if label and label not in attached_before:
