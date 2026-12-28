@@ -38,6 +38,7 @@ from fast_agent.mcp.skills_extension import (
 from fast_agent.skills.models import (
     SKILL_NAME_PATTERN,
     SKILL_SOURCE_FILENAME,
+    WINDOWS_RESERVED_NAMES,
     McpSkillResource,
 )
 from fast_agent.skills.provenance import (
@@ -90,11 +91,7 @@ MAX_SERVER_SKILL_BYTES = 200 * 1_048_576
 MAX_RESOURCE_PATH_LENGTH = 1_024
 _ENCODED_SEPARATOR_RE = re.compile(r"%(?:2f|5c)", re.IGNORECASE)
 _WINDOWS_INVALID_CHARS = frozenset('<>:"|?*')
-_WINDOWS_RESERVED_NAMES = frozenset(
-    {"con", "prn", "aux", "nul"}
-    | {f"com{index}" for index in range(1, 10)}
-    | {f"lpt{index}" for index in range(1, 10)}
-)
+_WINDOWS_RESERVED_NAMES = WINDOWS_RESERVED_NAMES
 
 
 @dataclass(frozen=True)

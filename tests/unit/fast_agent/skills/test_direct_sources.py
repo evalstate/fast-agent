@@ -72,6 +72,30 @@ async def test_direct_source_rejects_skill_names_outside_agent_skills_spec(tmp_p
         await resolve_direct_skill_source(source_dir.as_posix())
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "nul",
+        "con",
+        "aux",
+        "prn",
+        "com1",
+        "lpt9",
+    ],
+)
+@pytest.mark.asyncio
+async def test_direct_source_rejects_filesystem_reserved_skill_names(tmp_path, name):
+    source_dir = tmp_path / "skill"
+    source_dir.mkdir()
+    source_dir.joinpath("SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: Test skill\n---\n\nBody.\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(DirectSkillSourceError, match="reserved by the local filesystem"):
+        await resolve_direct_skill_source(source_dir.as_posix())
+
+
 @pytest.mark.asyncio
 async def test_direct_source_rejects_missing_frontmatter(tmp_path):
     source_dir = tmp_path / "skill"
@@ -165,6 +189,22 @@ async def test_github_skill_url_with_slash_branch_resolves_direct_source(monkeyp
     assert requested_urls == [
         "https://raw.githubusercontent.com/org/repo/feature/demo/skills/example/SKILL.md"
     ]
+
+
+def test_install_direct_skill_rejects_reserved_names_before_installing(tmp_path):
+    """Reserved names fail validation instead of an OS-level install error."""
+    source_dir = tmp_path / "source-name"
+    source_dir.mkdir()
+    source_dir.joinpath("SKILL.md").write_text(
+        "---\nname: nul\ndescription: Test skill\n---\n\nBody.\n",
+        encoding="utf-8",
+    )
+    managed_dir = tmp_path / "managed"
+
+    with pytest.raises(DirectSkillSourceError, match="reserved by the local filesystem"):
+        install_direct_skill_sync(source_dir.as_posix(), destination_root=managed_dir)
+
+    assert not managed_dir.exists() or not any(managed_dir.iterdir())
 
 
 def test_install_direct_skill_installs_under_manifest_name_with_assets(tmp_path):
