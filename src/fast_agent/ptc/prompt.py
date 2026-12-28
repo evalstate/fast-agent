@@ -136,7 +136,8 @@ _TYPE_CHECK_NOTE = " Type-check failures prevent execution."
 # Each run gets a fresh sandbox; the store is the only state that carries between runs.
 _STORE_NOTE = (
     "Each run starts in a fresh sandbox; variables, functions and imports reset. "
-    'Persist data with `await store("rows", rows)` then `rows = await load("rows")`.'
+    'Persist data with `await store("rows", rows)` then `rows = await load("rows")`. '
+    "`store` preserves `RuntimeError` from `settle`; for display use `json.dumps(rows, default=str)`."
 )
 # ptc-vocab-v0: keep the profile comparison arm unchanged.
 _PROFILE_STORE_NOTE = (

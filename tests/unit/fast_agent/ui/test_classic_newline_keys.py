@@ -11,6 +11,9 @@ from fast_agent.ui.prompt import input as prompt_input
 from fast_agent.ui.prompt.keybindings import create_keybindings
 from fast_agent.ui.prompt.turn_input import TurnInputReader
 
+# Guard against hangs, allowing for prompt_toolkit task cleanup after submission on busy CI.
+_PROMPT_TIMEOUT = 5
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("multiline", [False, True])
@@ -41,7 +44,7 @@ async def test_classic_newline_and_submission(
     with create_pipe_input() as pipe:
         prompt = PromptSession(input=pipe, output=DummyOutput(), key_bindings=create_keybindings())
         pipe.send_bytes(keys)
-        assert await asyncio.wait_for(prompt.prompt_async(), timeout=1) == expected
+        assert await asyncio.wait_for(prompt.prompt_async(), timeout=_PROMPT_TIMEOUT) == expected
 
     with create_pipe_input() as pipe:
         reader = TurnInputReader(
@@ -64,7 +67,7 @@ async def test_bracketed_paste_keeps_literal_modified_keys(monkeypatch) -> None:
     with create_pipe_input() as pipe:
         prompt = PromptSession(input=pipe, output=DummyOutput(), key_bindings=create_keybindings())
         pipe.send_text(keys)
-        assert await asyncio.wait_for(prompt.prompt_async(), timeout=1) == text
+        assert await asyncio.wait_for(prompt.prompt_async(), timeout=_PROMPT_TIMEOUT) == text
     with create_pipe_input() as pipe:
         reader = TurnInputReader(input=pipe)
         pipe.send_text(keys)

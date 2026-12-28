@@ -293,6 +293,55 @@ async def test_settle_gathers_every_result_and_survives_conversation_reset(runti
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("type_check", [True, False])
+async def test_settled_batch_survives_json_failure_and_resume(type_check: bool) -> None:
+    settings = ProgrammaticToolCallingSettings(enabled=True, type_check=type_check)
+    dispatch = RecordingDispatcher()
+    runtime = ProgrammaticToolRuntime(settings)
+    runtime.model_tools(TOOLS)
+    try:
+        failed = await runtime.execute(
+            {
+                "code": """
+rows = await asyncio.gather(settle(orders__get_orders(customer_id="a")),
+                            settle(delete_everything()),
+                            settle(orders__get_orders(customer_id="b")))
+await store("batch", rows)
+json.dumps(rows)
+"""
+            },
+            dispatch,
+        )
+        assert failed.is_error
+        assert "RuntimeError is not JSON serializable" in _text(failed)
+        assert "orders__get_orders ×2" in _text(failed)
+        assert len((failed.meta or {})[FAST_AGENT_PTC_CALLS]) == 3
+        state = runtime.store.to_state()
+    finally:
+        await runtime.close()
+
+    resumed = ProgrammaticToolRuntime(settings)
+    resumed.model_tools(TOOLS)
+    try:
+        resumed.store.restore(state)
+        recovered = await resumed.execute(
+            {
+                "code": """
+a, err, b = await load("batch")
+[a["arguments"]["customer_id"], isinstance(err, RuntimeError),
+ json.loads(json.dumps([err], default=str))[0], b["arguments"]["customer_id"]]
+"""
+            },
+            dispatch,
+        )
+        assert not recovered.is_error, _text(recovered)
+        assert _text(recovered).endswith('Result:\n["a", true, "delete_everything: denied", "b"]')
+        assert len(dispatch.calls) == 3
+    finally:
+        await resumed.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("type_check", [True, False])
 async def test_gather_generator_hint_preserves_prior_calls(type_check: bool) -> None:
     runtime = ProgrammaticToolRuntime(
         ProgrammaticToolCallingSettings(enabled=True, type_check=type_check)
@@ -2148,6 +2197,32 @@ async def test_unserializable_arguments_do_not_block_dispatch(value: object) -> 
     assert record["arguments_error"] == "not_json_serializable"
     assert record["status"] == "completed"
     assert record["is_error"] is False
+
+
+@pytest.mark.asyncio
+async def test_unsupported_settled_error_can_be_converted_without_replay(runtime) -> None:
+    calls = []
+
+    async def dispatch(name: str, args: dict[str, Any], call_id: str) -> CallToolResult:
+        calls.append(args["customer_id"])
+        if args["customer_id"] == "b":
+            raise ValueError("transport failed")
+        return CallToolResult(content=[TextContent(type="text", text="ok")])
+
+    code = """
+rows = await asyncio.gather(*[settle(orders__get_orders(customer_id=i)) for i in ["a", "b"]])
+try:
+    await store("batch", rows)
+except TypeError as exc:
+    print(str(exc))
+    await store("batch", [str(x) if isinstance(x, Exception) else x for x in rows])
+await load("batch")
+"""
+    result = await runtime.execute({"code": code}, dispatch)
+    assert not result.is_error, _text(result)
+    assert "convert it with str(exc)" in _text(result)
+    assert _text(result).endswith('Result:\n["ok", "transport failed"]')
+    assert sorted(calls) == ["a", "b"]
 
 
 @pytest.mark.asyncio

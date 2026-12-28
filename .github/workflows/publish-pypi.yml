@@ -1,4 +1,11 @@
 name: Publish Package to PyPI
+run-name: PyPI · ${{ github.ref_name }} · ${{ github.event_name == 'push' && 'tag push' || 'manual' }}
+
+# A manual run and a tag push can target the same version via different refs.
+# Keep the lock through approval and upload, then check PyPI again in the next run.
+concurrency:
+  group: publish-pypi
+  cancel-in-progress: false
 
 on:
   push:
@@ -17,7 +24,22 @@ permissions:
   contents: read
 
 jobs:
+  preflight:
+    name: Check release availability on PyPI
+    runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.release.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check all three packages
+        id: release
+        run: python3 scripts/check_pypi_release.py >> "$GITHUB_OUTPUT"
+
   verify-checks:
+    needs: preflight
+    if: needs.preflight.outputs.publish == 'true' || inputs.force_checks
     name: Verify Main Checks for commit
     runs-on: ubuntu-latest
     permissions:
@@ -78,6 +100,8 @@ jobs:
   # Main Checks (or the fallback above) cover the primary runtime and minimum wheel.
   # A green main commit alone is not sufficient to publish.
   compatibility:
+    needs: preflight
+    if: needs.preflight.outputs.publish == 'true' || inputs.force_checks
     uses: ./.github/workflows/compatibility.yml
     with:
       complement-main: true
@@ -85,9 +109,11 @@ jobs:
   build:
     name: Build distributions
     runs-on: ubuntu-latest
-    needs: [verify-checks, checks, compatibility]
+    needs: [preflight, verify-checks, checks, compatibility]
     if: >-
       !cancelled() &&
+      needs.preflight.result == 'success' &&
+      needs.preflight.outputs.publish == 'true' &&
       needs.verify-checks.result == 'success' &&
       needs.compatibility.result == 'success' &&
       (
