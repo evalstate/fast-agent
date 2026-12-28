@@ -220,6 +220,12 @@ Full guides, configuration references, and API docs live at **[fast-agent.ai](ht
 | Benchmarks & Published Traces | [fast-agent.ai/benchmarks](https://fast-agent.ai/benchmarks/) |
 | Community & Support | [Discord](https://discord.gg/xg5cJ7ndN6) · [Issues](https://github.com/evalstate/fast-agent/issues) |
 
+## Maintainers
+
+Maintained by [@evalstate](https://github.com/evalstate) and [@olaservo](https://github.com/olaservo).
+See [maintainer responsibilities](MAINTAINERS.md), [contributing](CONTRIBUTING.md)
+and [private security reporting](SECURITY.md).
+
 ## License
 
 Apache 2.0 — see [LICENSE](LICENSE).

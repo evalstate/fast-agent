@@ -1,0 +1,14 @@
+# Routine changes can be merged by a maintainer after CI without a second review.
+# Keep this file and workflows under owner review.
+/.github/         @evalstate
+/CODEOWNERS       @evalstate
+
+# Packaging, CI scripts and publishing
+/pyproject.toml   @evalstate
+/uv.lock          @evalstate
+/publish/         @evalstate
+/scripts/         @evalstate
+
+# Project governance
+/SECURITY.md      @evalstate
+/MAINTAINERS.md   @evalstate
