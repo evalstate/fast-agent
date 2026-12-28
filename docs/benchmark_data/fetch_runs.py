@@ -402,9 +402,10 @@ def bucket_trials(
             trajectory = trial_dir / "agent" / V2_TRACE
             if trajectory.is_file():
                 agent, usage, complete = _v2_trial(trajectory, agent_result)
+                model_name = agent["model_name"]
             else:
-                # Replaced setup failures may have no trace. Scored files are required below.
-                agent, complete = {}, None
+                # A failed setup can have a configured route but no evidence of a served model.
+                agent, complete, model_name = {}, None, None
                 usage = {
                     key: agent_result.get(f"n_{key}")
                     for key in ("input_tokens", "cache_tokens", "output_tokens")
@@ -417,6 +418,7 @@ def bucket_trials(
                 if trajectory.exists()
                 else {}
             )
+            model_name = agent.get("model_name") or result["config"]["agent"]["model_name"]
         trials.append(
             {
                 "id": result["id"],
@@ -427,7 +429,7 @@ def bucket_trials(
                 "error_type": (result.get("exception_info") or {}).get("exception_type"),
                 "started_at": result.get("started_at"),
                 "agent_version": agent.get("version"),
-                "model_name": agent.get("model_name") or result["config"]["agent"]["model_name"],
+                "model_name": model_name,
                 "usage_complete": complete,
                 "cost_usd": _priced(usage, rates) if rates else agent_result.get("cost_usd"),
                 **usage,
@@ -1373,7 +1375,7 @@ def build_run(
                 "rules_sha256": file_sha256(scan_rules) if scan_rules else None,
             }
             scoped = {t: ordered[t] for t in scan_tasks} if scan_tasks else ordered
-            out["scan"]["cells"] = scan_cells(full, scoped, models[0])
+            out["scan"]["cells"] = scan_cells(full, scoped, models[0] if models else model_str)
             if v2:
                 # Keep an unfinished preview's scan marks aligned with its missing slots.
                 for task, marks in out["scan"]["cells"].items():

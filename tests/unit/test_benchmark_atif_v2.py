@@ -254,7 +254,7 @@ def test_recording_gap_is_only_for_a_manifested_errored_zero(tmp_path: Path) -> 
             {
                 "id": "trial",
                 "task_name": "t",
-                "config": {"agent": {"model_name": "model"}},
+                "config": {"agent": {"model_name": "hf/org/model:provider"}},
                 "exception_info": {"exception_type": "ConnectError"},
                 "verifier_result": {"rewards": {"reward": 0}},
             }
@@ -279,6 +279,8 @@ def test_recording_gap_is_only_for_a_manifested_errored_zero(tmp_path: Path) -> 
     bucket["atif_missing_trials"] = ["t__1"]
     selected, excluded, _, _ = fetch_runs.select_release_trials(run, tmp_path)
     assert not excluded and len(selected) == 1
+    # The configured route must not become the reference model for recorded trials.
+    assert selected[0]["model_name"] is None
     item = {
         "input_id": "t__1",
         "task": "t",
