@@ -92,7 +92,7 @@ async def test_direct_source_rejects_filesystem_reserved_skill_names(tmp_path, n
         encoding="utf-8",
     )
 
-    with pytest.raises(DirectSkillSourceError, match="reserved by the local filesystem"):
+    with pytest.raises(DirectSkillSourceError, match="reserved on Windows"):
         await resolve_direct_skill_source(source_dir.as_posix())
 
 
@@ -201,7 +201,7 @@ def test_install_direct_skill_rejects_reserved_names_before_installing(tmp_path)
     )
     managed_dir = tmp_path / "managed"
 
-    with pytest.raises(DirectSkillSourceError, match="reserved by the local filesystem"):
+    with pytest.raises(DirectSkillSourceError, match="reserved on Windows"):
         install_direct_skill_sync(source_dir.as_posix(), destination_root=managed_dir)
 
     assert not managed_dir.exists() or not any(managed_dir.iterdir())

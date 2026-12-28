@@ -179,8 +179,7 @@ def _validate_manifest_name(name: str) -> None:
         )
     if name.casefold() in WINDOWS_RESERVED_NAMES:
         raise DirectSkillSourceError(
-            f"Skill name '{name}' is reserved by the local filesystem and cannot be "
-            "installed; choose a portable name."
+            f"Skill name '{name}' is reserved on Windows. Choose a portable name."
         )
 
 
