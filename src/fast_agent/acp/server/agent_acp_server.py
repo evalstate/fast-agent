@@ -180,6 +180,7 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
 
         # Connection reference (set during run_async)
         self._connection: ACPClient | None = None
+        self._initialized = False
 
         # Client capabilities and info (set during initialize)
         self._client_supports_terminal: bool = False
@@ -379,11 +380,18 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
                 protocol_version=response.protocol_version,
             )
 
+            self._initialized = True
             return response
         except Exception as e:
             logger.error(f"Error in initialize: {e}", name="acp_initialize_error", exc_info=True)
             print(f"ERROR in initialize: {e}", file=__import__("sys").stderr)
             raise
+
+    def _require_initialized(self, method: str) -> None:
+        if not self._initialized:
+            raise RequestError.invalid_request(
+                {"details": f"ACP connection must be initialized before {method!r}"}
+            )
 
     async def authenticate(self, method_id: str, **kwargs: Any) -> AuthenticateResponse | None:
         # ACP clients use this hook to trigger a login/setup flow. Our initial implementation
@@ -647,6 +655,7 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         archived: str | None = None,
         **kwargs: Any,
     ) -> ListSessionsResponse:
+        self._require_initialized("session/list")
         _ = archived
         return await self._session_store.list_sessions(cursor=cursor, cwd=cwd, **kwargs)
 
@@ -662,6 +671,7 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         | None = None,
         **kwargs: Any,
     ) -> LoadSessionResponse | None:
+        self._require_initialized("session/load")
         _ = (additional_directories, system_prompt, config_options)
         return await self._session_store.load_session(
             cwd=cwd,
@@ -682,6 +692,7 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         | None = None,
         **kwargs: Any,
     ) -> ResumeSessionResponse:
+        self._require_initialized("session/resume")
         _ = (additional_directories, system_prompt, config_options)
         return await self._session_store.resume_session(
             cwd=cwd,
@@ -706,6 +717,7 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
 
         Creates a new ACP session with its own dedicated agent instance.
         """
+        self._require_initialized("session/new")
         _ = (additional_directories, system_prompt, config_options)
         request_cwd = cast(
             "str",
@@ -768,6 +780,7 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         Raises:
             RequestError: If session not found or mode ID is invalid
         """
+        self._require_initialized("session/set_mode")
         logger.info(
             "ACP set session mode request",
             name="acp_set_session_mode",
@@ -863,6 +876,7 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         message_id: str | None = None,
         **kwargs: Any,
     ) -> PromptResponse:
+        self._require_initialized("session/prompt")
         return await self._prompt_flow.prompt(
             prompt=prompt,
             session_id=session_id,
@@ -913,6 +927,7 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         Store connection reference for sending session_update notifications.
         """
         self._connection = conn
+        self._initialized = False  # each new connection must handshake again
         logger.info("ACP connection established via on_connect")
 
     async def run_async(self) -> None:
