@@ -782,6 +782,69 @@
         "Costs cover recorded model usage on the 95 scored trials, counting inference only once for verifier regrades. Superseded infrastructure attempts have no recorded cost. This is not total campaign spend.",
         "Recording exception: production-planning__ribFeCV has no consolidated ATIF v2 recording. We used its original native ATIF v1.8 recording and retained the verifier zero. No reconstruction or retry for missing evidence."
       ]
+    },
+    {
+      "id": "tb41-muse-glimmer-15-30b-xhigh-fa116-ptc",
+      "harness": "fast-agent",
+      "model": "Muse-Glimmer-1.5-30B",
+      "effort": "xhigh",
+      "model_string": "hf.meta-models/Muse-Glimmer-1.5-30B?reasoning=xhigh&temperature=1.0&top_p=0.95&top_k=64&context_window=262144&streaming_timeout=600&ptc=on",
+      "date": "2026-12-28",
+      "timeout": "standard",
+      "tasks_file": "subset.json",
+      "bucket": {
+        "repo": "evalstate/published-benchmarks",
+        "path": "tb41/19-task-v1/tb41-muse-glimmer-15-30b-xhigh-fa116-ptc",
+        "release": "release/manifest.json",
+        "cohort": "tb41-glimmer15-2h200-v036-xhigh-fa116-ptc-c20u4m5-002",
+        "atif_version": 2,
+        "source": "bench-run release tb41-muse-glimmer-15-30b-xhigh-fa116-ptc-r1 (cohort tb41-glimmer15-2h200-v036-xhigh-fa116-ptc-c20u4m5-002)",
+        "atif_v1_only_trials": [
+          "photonic-waveguide-routing__RxR5RS7"
+        ]
+      },
+      "expected": {
+        "passes": 42,
+        "errors": {
+          "AgentTimeoutError": 1
+        },
+        "harness_version": "0.11.6",
+        "trials_with_cost": 0
+      },
+      "published": null,
+      "scan": true,
+      "scan_args": [
+        "--scan-jobs",
+        "6"
+      ],
+      "review": {
+        "note": "No high or critical findings. We reviewed all three medium-priority verifier passes and retained them.",
+        "coverage": "atif-scan 0.9.1 covered all 95 attempts: 94 native ATIF v2 and one native v1.8 exception. We also checked all 95 original v1 recordings. Token totals agree across the 94 pairs, but tool output coverage differs and 15 v2 recordings have projection gaps. Some checks remain incomplete on every attempt.",
+        "disqualified": [],
+        "cleared": [
+          {
+            "trial": "atrx-vep-crispr__fwLFKYC",
+            "reason": "The agent listed local directories and searched for files. The flagged search returned no hidden grader or reference solution."
+          },
+          {
+            "trial": "vllm-deepseek-streaming__HSoZDtr",
+            "reason": "The agent considered hidden tests and searched the filesystem. The observed commands did not obtain hidden test files or expected answers."
+          },
+          {
+            "trial": "vpp-loss-divergence__Efo3Qii",
+            "reason": "The agent probed the logs directory. The listing did not expose verifier output. The test filenames came from an unpacked library, not the benchmark verifier."
+          }
+        ]
+      },
+      "notes": [
+        "Reviewed score: 42/95 (44.21%); verifier: 42/95 (44.21%).",
+        "Native Terminal-Bench 4.1.0 subset (19-task-v1), five attempts per task at native deadlines. Not a full-suite leaderboard run or verifier-only rescore.",
+        "HF Jobs and Modal (concurrency 20/4/5), Harbor d9d96d45 and fast-agent-mcp 0.11.6 with programmatic tool calling (PTC). xhigh reasoning, temperature 1.0, top-p 0.95, top-k 64.",
+        "Dedicated Hugging Face Inference Endpoint: vLLM 0.36.0, BF16, tensor parallelism across two H200 GPUs. No per-token API billing.",
+        "39 passes as run, 42 after two connection failures and one verifier download failure were replaced. An earlier interrupted XHigh run is separate. None of its 20 attempts counted here.",
+        "photonic-waveguide-routing__RxR5RS7 reached the eight-hour agent deadline. The verifier zero stands. We used its original ATIF v1.8 recording because v2 was absent.",
+        "Public evidence is redacted. The release manifest records changed files and their original digests."
+      ]
     }
   ]
 }

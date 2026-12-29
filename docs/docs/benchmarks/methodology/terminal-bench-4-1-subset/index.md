@@ -49,9 +49,21 @@ another inference run. Costs count the recorded agent work once. The other 284
 scored trials have both original v1.8 and v2.0 recordings. The run pages describe
 the limits of the integrity checks separately from recording coverage.
 
-## Glimmer 1.5 recording coverage
+## fast-agent 0.11.6 runs
 
-Each native Muse Glimmer 1.5 30B run has 95 original ATIF v1 recordings and 94
+The [Glimmer XHigh run](../../run/?id=tb41-muse-glimmer-15-30b-xhigh-fa116-ptc)
+replaces the 0.11.2 entry in the standings. The [two results remain comparable](../../compare/?a=tb41-muse-glimmer-15-30b-xhigh-ptc&b=tb41-muse-glimmer-15-30b-xhigh-fa116-ptc).
+An earlier partial 0.11.6 run stopped after 20 attempts, 19 of which ended with
+HTTP 503 errors. The new run started all 95 attempts independently. Replacing
+two connection failures and one verifier download failure brought the result
+from 39 to 42 passes. The agent reached the native eight-hour deadline on
+`photonic-waveguide-routing__RxR5RS7`. Its verifier zero counts, and the
+original ATIF v1.8 recording covers this attempt. The other 94 have both
+formats. Public copies mask cookies and task fixture passwords.
+
+## Glimmer 1.5 recording coverage on fast-agent 0.11.2
+
+Each of the two 0.11.2 runs has 95 original ATIF v1 recordings and 94
 consolidated ATIF v2 recordings. We used v2 where available and the original v1 for
 one trial per run: `photonic-waveguide-routing__SAiPZiR` (High, reward 0) and
 `vllm-deepseek-streaming__AeQTrcA` (XHigh, reward 1). Neither trial was rerun or
