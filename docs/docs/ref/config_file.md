@@ -1013,8 +1013,9 @@ Global plugins are layered separately from the active fast-agent home. When
 `$FAST_AGENT_HOME/fast-agent.yaml` are merged with the active project config,
 including when `--home <dir>` selects a different active fast-agent home. If
 `FAST_AGENT_HOME` is not set, `~/.fast-agent/fast-agent.yaml` is used as the
-global plugin layer when it exists. Only the global file's `plugins` block is
-layered in: global plugins load from the global `plugins/` directory, and
+global plugin layer when it exists. The same file can provide
+[on-demand MCP servers](../mcp/client-servers.md#global-shortcuts-for-connect).
+Global plugins load from the global `plugins/` directory, and
 project-enabled plugins load from the active fast-agent home's `plugins/`
 directory. Project plugin commands override global commands with the same name,
 and inline `commands:` entries override both.

@@ -201,6 +201,29 @@ In the terminal and ACP, bare `/mcp` is a shortcut for detailed status. Both
 surfaces expose `/mcp list` for inventory and top-level `/connect` for
 configured names and ad-hoc targets.
 
+### Global shortcuts for `/connect`
+
+To offer a server in every project, add it to `~/.fast-agent/fast-agent.yaml`:
+
+```yaml
+mcp:
+  servers:
+    hf:
+      target: https://huggingface.co/mcp
+    fetch:
+      target: uvx mcp-server-fetch
+```
+
+Type `/connect ` (including the space) or `/mcp attach ` to see detached
+servers marked `global`. Choose a name to connect. Global entries never start
+automatically, and a project definition with the same name replaces the entire
+entry, including credentials. Put matching headers in the global
+`fast-agent.secrets.yaml`, not in the project.
+
+`--no-home` skips these shortcuts. If set, `FAST_AGENT_HOME` replaces
+`~/.fast-agent` as the global directory. When that directory is itself the
+active config, normal local startup settings apply.
+
 ### Inspect tools by server
 
 Run `/mcp`, select a server and press **Tab** until you reach **Tools**.

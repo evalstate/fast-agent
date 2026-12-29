@@ -48,7 +48,7 @@ from fast_agent.commands.model_capabilities import (
     service_tier_command_values,
 )
 from fast_agent.commands.renderers.tools_markdown import PTC_QUERY
-from fast_agent.config import get_settings
+from fast_agent.config import MCPServerSettings, get_settings
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.llm.reasoning_effort import available_reasoning_values
 from fast_agent.llm.text_verbosity import available_text_verbosity_values
@@ -1320,7 +1320,7 @@ class CompletionEngine:
         configured: set[str] = set()
         server_targets: dict[str, str] = {}
         try:
-            settings = get_settings()
+            settings = get_settings(no_home=self.no_home_mode)
         except Exception:
             return _ConfiguredMcpServers(configured, set(), server_targets)
         if settings.mcp is None:
@@ -1343,6 +1343,10 @@ class CompletionEngine:
         for name, server_config in registry_data.items():
             server_name = str(name)
             configured.add(server_name)
+            if isinstance(server_config, MCPServerSettings) and server_config._from_global_home:
+                # A shared URL or command line may contain credentials.
+                server_targets[server_name] = "global"
+                continue
             target = self._configured_mcp_server_target(server_config)
             if target is not None:
                 server_targets[server_name] = target

@@ -311,10 +311,15 @@ def _mcp_connect_completions(
     connect_context = completer._mcp_connect_context(remainder)
 
     if connect_context.context in {"target", "new_token"} and connect_context.target_count == 0:
-        completions = [completer._mcp_connect_target_hint(connect_context.partial)]
-        if include_configured:
-            completions.extend(completer._complete_configured_mcp_servers(connect_context.partial))
-        return completions
+        partial = connect_context.partial
+        configured = (
+            list(completer._complete_configured_mcp_servers(partial)) if include_configured else []
+        )
+        # Live treats an empty insertion as a ghost hint, not a Tab candidate.
+        hint = completer._mcp_connect_target_hint(
+            "" if configured and completer.live_mode else partial
+        )
+        return [hint, *configured]
 
     if connect_context.context == "new_token" and connect_context.target_count > 0:
         return _mcp_connect_flag_completions("", start_position=0)
