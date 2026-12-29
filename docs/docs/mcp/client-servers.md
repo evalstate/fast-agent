@@ -209,15 +209,18 @@ To offer a server in every project, add it to `~/.fast-agent/fast-agent.yaml`:
 mcp:
   servers:
     hf:
+      description: Hugging Face
       target: https://huggingface.co/mcp
     fetch:
       target: uvx mcp-server-fetch
 ```
 
 Type `/connect ` (including the space) or `/mcp attach ` to see detached
-servers marked `global`. Choose a name to connect. Global entries never start
-automatically, and a project definition with the same name replaces the entire
-entry, including credentials. Put matching headers in the global
+servers marked `global`. The menu shows the optional `description` and a
+redacted URL; Tab inserts only the shortcut (for example, `hf`).
+
+Global entries never start automatically. A project definition with the same
+name replaces the entire entry, including credentials. Put matching headers in the global
 `fast-agent.secrets.yaml`, not in the project.
 
 `--no-home` skips these shortcuts. If set, `FAST_AGENT_HOME` replaces
