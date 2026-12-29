@@ -280,6 +280,20 @@ def _row_prefix_width(row: SheetRow, *, glyphs: GlyphSet) -> int:
     return w
 
 
+def _row_content_width(row: SheetRow, meta_col: int, glyphs: GlyphSet) -> int:
+    """Natural cell width before clipping or applying selection padding."""
+    width = _row_prefix_width(row, glyphs=glyphs) + cell_len(row.label)
+    if row.badge or row.meta:
+        width = max(width + 2, meta_col)
+    if row.badge:
+        width += cell_len(row.badge) + 2
+    if row.meta:
+        width += max(4, cell_len(row.meta))
+    if row.trail:
+        width += 2 + cell_len(row.trail) + sum(cell_len(t) for t, _ in row.trail_prefix)
+    return width
+
+
 def _format_sheet_row(
     row: SheetRow,
     *,
@@ -289,8 +303,9 @@ def _format_sheet_row(
     glyphs: GlyphSet,
     no_color: bool,
     right_pad: int = 0,
+    fit_width: int | None = None,
 ) -> Text:
-    safe_cols = max(4, cols)
+    safe_cols = max(4, fit_width if fit_width is not None else cols)
     content_cols = max(4, safe_cols - max(0, right_pad))
     cursor_s = resolve_style("row.cursor", no_color=no_color)
     muted_s = resolve_style("muted", no_color=no_color)
@@ -813,8 +828,13 @@ def _layout_list_body(
             line.apply_meta({"sheet_row": index, "sheet_row_key": frame.rows[index].key})
         body_lines.append((line, CARET_SENTINEL in line.plain))
 
-    shown = frame.rows[lo : hi + 1]
-    meta_col = _compute_meta_col(shown)
+    # Measure the whole completion set so scrolling doesn't move either column edge.
+    meta_col = _compute_meta_col(frame.rows if frame.fit_rows else frame.rows[lo : hi + 1])
+    fit_width = None
+    if frame.fit_rows:
+        content_width = max(_row_content_width(row, meta_col, glyphs) for row in frame.rows)
+        right_pad = min(2, max(0, width - content_width))
+        fit_width = min(width, content_width + right_pad)
     for abs_idx in range(lo, hi + 1):
         r = frame.rows[abs_idx]
         is_sel = abs_idx == sel
@@ -838,6 +858,7 @@ def _layout_list_body(
                 glyphs=glyphs,
                 no_color=no_color,
                 right_pad=right_pad,
+                fit_width=fit_width,
             )
             append_row(formatted_row, abs_idx)
             if roomy:

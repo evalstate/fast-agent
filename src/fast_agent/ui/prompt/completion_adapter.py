@@ -326,6 +326,7 @@ def completion_frame(
     return SheetFrame(
         title="",
         show_header=False,
+        fit_rows=True,
         rows=rows,
         cursor=sel,
         echo=active.text.rstrip() if active and active.is_reference else None,

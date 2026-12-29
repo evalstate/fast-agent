@@ -107,6 +107,7 @@ class SheetFrame:
     link_line: Text | None = None  # Terminal hyperlink; unlike a preview, keep on compact screens.
     preview_selectable: bool = True
     query_caret: int | None = None
+    fit_rows: bool = False  # Fit the list to its contents without narrowing the footer.
 
 
 __all__ = [

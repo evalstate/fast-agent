@@ -37,6 +37,9 @@ mcp:
     docs-attached:
       transport: stdio
       command: echo
+    research:
+      description: Research Library
+      target: "https://docs.example.test/mcp?token=private-value#private-fragment"
 """,
         encoding="utf-8",
     )
@@ -92,6 +95,22 @@ def test_configured_mcp_completion_shows_global_and_project_servers(
     candidates, _ = adapter.query(query)
     assert "docs-attached" not in {row.text.rstrip() for row in candidates}
     assert "docs-user" in {row.text.rstrip() for row in candidates}
+
+
+@pytest.mark.parametrize("command", ["/connect", "/mcp attach"])
+def test_friendly_label_and_safe_url_do_not_change_inserted_name(
+    project_with_global_mcp: Path, command: str
+) -> None:
+    adapter = CompletionAdapter(cwd=project_with_global_mcp)
+    text = f"{command} res"
+    candidates, _ = adapter.query(CompletionQuery(text, requested=True))
+    (match,) = candidates
+    assert "global" in match.meta
+    assert "Research Library" in match.meta
+    assert "https://docs.example.test/mcp" in match.meta
+    assert "private-" not in match.meta
+    completed, _ = adapter.apply_candidate(text, len(text), candidates, None)
+    assert completed == f"{command} research "
 
 
 def test_tab_inserts_matching_name_instead_of_target_hint(project_with_global_mcp: Path) -> None:
