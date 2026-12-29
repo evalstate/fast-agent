@@ -4,7 +4,7 @@ import warnings
 from typing import Any, Literal
 
 from mcp_types import Implementation
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from fast_agent.mcp.provider_management import (
     normalize_access_token,
@@ -240,6 +240,8 @@ class MCPServerSettings(BaseModel):
     """
     Represents the configuration for an individual server.
     """
+
+    _from_global_home: bool = PrivateAttr(default=False)
 
     name: str | None = None
     """The name of the server."""
