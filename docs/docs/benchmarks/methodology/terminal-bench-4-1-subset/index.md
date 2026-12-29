@@ -61,6 +61,16 @@ from 39 to 42 passes. The agent reached the native eight-hour deadline on
 original ATIF v1.8 recording covers this attempt. The other 94 have both
 formats. Public copies mask cookies and task fixture passwords.
 
+[NemoChonk Nano High](../../run/?id=tb41-nemochonk-nano-high-noptc) ran
+without PTC. Five infrastructure replacements brought the result from 47 to
+49 passes. A sixth attempt was replaced because the Hugging Face sandbox
+connection timed out while the agent was running. The verifier scored the
+interrupted attempt (`hof-topology-interpenetration__T54yH5N`) zero. Its
+replacement completed normally and also scored zero. The release records
+both results and counts only the replacement in the 95 scored attempts.
+All 95 have both ATIF formats. Recorded cost includes replaced attempts and
+is a lower bound because one scored attempt has incomplete usage.
+
 ## Glimmer 1.5 recording coverage on fast-agent 0.11.2
 
 Each of the two 0.11.2 runs has 95 original ATIF v1 recordings and 94

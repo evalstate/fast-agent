@@ -410,6 +410,10 @@
       "family": "muse",
       "status": "PTC",
       "supersedes": "tb41-muse-glimmer-15-30b-xhigh-ptc"
+    },
+    "tb41-nemochonk-nano-high-noptc": {
+      "benchmark": "terminal-bench-4.1-subset",
+      "family": "nemochonk"
     }
   },
   "claims": [

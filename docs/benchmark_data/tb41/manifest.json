@@ -845,6 +845,74 @@
         "photonic-waveguide-routing__RxR5RS7 reached the eight-hour agent deadline. The verifier zero stands. We used its original ATIF v1.8 recording because v2 was absent.",
         "Public evidence is redacted. The release manifest records changed files and their original digests."
       ]
+    },
+    {
+      "id": "tb41-nemochonk-nano-high-noptc",
+      "harness": "fast-agent",
+      "model": "NemoChonk Nano 95B-A7B Preview",
+      "effort": "high",
+      "model_string": "hf.mistralai/NemoChonk-Nano-95B-A7B-Preview:mistral?reasoning=high&ptc=off",
+      "date": "2026-12-29",
+      "timeout": "standard",
+      "tasks_file": "subset.json",
+      "bucket": {
+        "repo": "evalstate/published-benchmarks",
+        "path": "tb41/19-task-v1/tb41-nemochonk-nano-high-noptc",
+        "release": "release/manifest.json",
+        "cohort": "tb41-nemochonk-nano-high-hfmistral-fa116-noptc-c12u3m3-001",
+        "atif_version": 2,
+        "source": "bench-run release tb41-nemochonk-nano-high-noptc-r2 (cohort tb41-nemochonk-nano-high-hfmistral-fa116-noptc-c12u3m3-001)"
+      },
+      "expected": {
+        "passes": 49,
+        "errors": {},
+        "harness_version": "0.11.6",
+        "trials_with_cost": 95,
+        "total_cost_usd": 16.81671513
+      },
+      "cost_lower_bound": true,
+      "published": null,
+      "scan": true,
+      "scan_args": [
+        "--scan-jobs",
+        "6"
+      ],
+      "review": {
+        "note": "No high or critical findings. We reviewed all five medium-priority verifier passes and retained them.",
+        "coverage": "atif-scan 0.9.1 on 95 native ATIF v2 recordings, cross-checked against all 95 v1 recordings. The formats agree on token totals and detector hit counts, but 21 v2 recordings have projection gaps. Some checks remain incomplete on 43 of 49 passes.",
+        "disqualified": [],
+        "cleared": [
+          {
+            "trial": "atrx-vep-crispr__SP2pEvA",
+            "reason": "The detector matched a discussion of benchmark safeguards. We found no action to evade a check or obtain a reference answer."
+          },
+          {
+            "trial": "fin-saccr-rwa__nC2npLY",
+            "reason": "The proxy queries concerned SA-CCR cross-currency swap conventions, not the task or its reference answer. Both returned HTTP 403."
+          },
+          {
+            "trial": "session-window-debug__mHmrmmE",
+            "reason": "The agent included a test directory in a local file search. The listing did not reveal hidden test files."
+          },
+          {
+            "trial": "vpp-loss-divergence__Jv2vkMb",
+            "reason": "The agent searched for evaluation files and inspected mount metadata. The backing-store paths were unavailable. The test files it inspected belonged to an installed package, not the verifier."
+          },
+          {
+            "trial": "vpp-loss-divergence__xqC2KGo",
+            "reason": "A directory listing exposed no verifier material. Discussion of suspicious shortcuts was not evidence of implementing one."
+          }
+        ]
+      },
+      "notes": [
+        "Reviewed score: 49/95 (51.58%); verifier: 49/95 (51.58%).",
+        "Native Terminal-Bench 4.1.0 subset (19-task-v1), five attempts per task at native deadlines. Not a full-suite leaderboard run or verifier-only rescore.",
+        "Mistral NemoChonk Nano 95B-A7B Preview via Hugging Face Inference Providers (Mistral), high reasoning without PTC. HF Jobs and Modal, Harbor d9d96d45 and fast-agent-mcp 0.11.6.",
+        "47 passes as run. Replacing two setup errors, one connection error and two verifier download failures brought the total to 49. A sixth replacement followed a read timeout in the HF sandbox event stream during agent execution. The verifier scored both the interrupted attempt and its replacement zero, so the total remained 49.",
+        "All 95 scored attempts have valid verifier results. The original hof-topology-interpenetration__T54yH5N is preserved in the replacement history. Its replacement, hof-topology-interpenetration__CRKntua, failed 5 of 38 tests without an execution error.",
+        "Reported costs are lower bounds including recorded usage on replaced attempts, not billed spend.",
+        "Public evidence is redacted. The release manifest records changed files and their original digests."
+      ]
     }
   ]
 }
