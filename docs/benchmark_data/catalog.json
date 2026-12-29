@@ -1,6 +1,6 @@
 {
   "$comment": "Curated presentation layer for the benchmarks page. Per-trial facts live in runs/*.json (fetch_runs.py); this file adds families, display names, pricing adjustments, vendor claims and curated comparisons. Rebuild the page data with: uv run --no-project python docs/generate_benchmark_data.py",
-  "updated": "2026-12-28",
+  "updated": "2026-12-29",
   "families": [
     {
       "id": "gpt-6",
@@ -404,6 +404,16 @@
     "tb21-muse-glimmer-15-30b-xhigh-fa116-ptc-6h": {
       "family": "muse",
       "status": "PTC"
+    },
+    "tb41-muse-glimmer-15-30b-xhigh-fa116-ptc": {
+      "benchmark": "terminal-bench-4.1-subset",
+      "family": "muse",
+      "status": "PTC",
+      "supersedes": "tb41-muse-glimmer-15-30b-xhigh-ptc"
+    },
+    "tb41-nemochonk-nano-high-noptc": {
+      "benchmark": "terminal-bench-4.1-subset",
+      "family": "nemochonk"
     }
   },
   "claims": [
