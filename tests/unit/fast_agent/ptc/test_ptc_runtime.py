@@ -2588,6 +2588,7 @@ class Child(Base):
 print(Child.create().result)""",
             "20",
         ),
+        ("print(next(csv.reader(['\"a,b\",c']))[0])", "a,b"),
         ("print(re.sub(b'a+', b'X', b'a baaa').decode())", "X bX"),
         (r"print(b'caf\xe9'.decode('latin1'))", "café"),
         ("import io\nprint(io.StringIO('abc').read(2), io.BytesIO(b'123').read(2))", "ab b'12'"),

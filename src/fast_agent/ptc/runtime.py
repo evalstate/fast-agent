@@ -60,10 +60,10 @@ from fast_agent.ptc.output import (
     SandboxHelper,
 )
 from fast_agent.ptc.prompt import (
-    BASE_PRELUDE,
     PTC_BATCHING_INSTRUCTION_TEMPLATE,
     PTC_TOOL_NAME,
     SEARCH_EXAMPLE_CALL,
+    base_prelude,
     python_example,
     render_instructions,
     render_tool_description,
@@ -556,7 +556,8 @@ class ProgrammaticToolRuntime:
             f"    raise RuntimeError({unavailable_tool_message(name)!r})\n"
             for name in sorted(retired)
         )
-        return BASE_PRELUDE + unavailable + "".join(helper.prelude for helper in active_helpers)
+        base = base_prelude(canonical=self.vocabulary == 1)
+        return base + unavailable + "".join(helper.prelude for helper in active_helpers)
 
     def description_versions(self, *, use_history: bool = True) -> Mapping[str, str]:
         """Initial definitions, superseded by retained messages.

@@ -30,9 +30,14 @@ PTC_BATCHING_INSTRUCTION = PTC_BATCHING_INSTRUCTION_TEMPLATE.format(tool=PTC_TOO
 
 # Helpers defined in every sandbox session before model code runs. Common data/async
 # modules are pre-imported because models routinely use them without importing in fresh runs.
-_PREIMPORTS = "asyncio, collections, datetime, itertools, json, math, os, pathlib, re"
-BASE_PRELUDE = f"""\
-import {_PREIMPORTS}
+_PREIMPORTS = "asyncio, collections, csv, datetime, itertools, json, math, os, pathlib, re"
+# ptc-vocab-v0: preserve the comparison arm's prompt and runtime.
+_PROFILE_PREIMPORTS = "asyncio, collections, datetime, itertools, json, math, os, pathlib, re"
+
+
+def base_prelude(*, canonical: bool) -> str:
+    return f"""\
+import {_PREIMPORTS if canonical else _PROFILE_PREIMPORTS}
 
 
 async def settle(awaitable):
@@ -41,6 +46,7 @@ async def settle(awaitable):
     except Exception as exc:
         return exc
 """
+
 
 # The system prompt carries the batching guidance (PTC_BATCHING_INSTRUCTION); the description
 # says what the sandbox is, how to call functions and what comes back. Keep every claim here
@@ -276,7 +282,7 @@ def render_instructions(
     editor = catalog.builtin_function_name(EDIT_FILE_TOOL_NAME) if canonical else None
     return _INSTRUCTIONS.format(
         modules=", ".join(sorted(SANDBOX_MODULES | {"os.path"})),
-        preimports=_PREIMPORTS,
+        preimports=_PREIMPORTS if canonical else _PROFILE_PREIMPORTS,
         home=" and `HOME`" if file_read else "",
         final_call_note=(
             " Assign the final call's result to a variable to suppress its output."
