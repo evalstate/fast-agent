@@ -106,6 +106,16 @@ class LocalEnvironmentSpec(BaseModel):
     )
 
 
+class BubblewrapEnvironmentSpec(BaseModel):
+    """Run offline in a fresh Linux Bubblewrap sandbox per operation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["bubblewrap"]
+    cwd: str | None = None
+    read_only: bool = False
+
+
 class DockerEnvironmentSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -233,6 +243,7 @@ class CustomEnvironmentSpec(BaseModel):
 
 EnvironmentSpec = Annotated[
     LocalEnvironmentSpec
+    | BubblewrapEnvironmentSpec
     | DockerEnvironmentSpec
     | HuggingFaceEnvironmentSpec
     | CustomEnvironmentSpec,
@@ -241,6 +252,7 @@ EnvironmentSpec = Annotated[
 
 EnvironmentSpecModel = (
     LocalEnvironmentSpec
+    | BubblewrapEnvironmentSpec
     | DockerEnvironmentSpec
     | HuggingFaceEnvironmentSpec
     | CustomEnvironmentSpec
@@ -382,6 +394,7 @@ def _split_huggingface_revision(segment: str) -> tuple[str, str | None]:
 
 __all__ = [
     "CustomEnvironmentSpec",
+    "BubblewrapEnvironmentSpec",
     "DockerEnvironmentSpec",
     "EnvironmentMountSpec",
     "EnvironmentSpec",

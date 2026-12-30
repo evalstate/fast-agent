@@ -10,6 +10,7 @@ from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.paths import resolve_settings_start_path
 from fast_agent.tools.environment_config import (
+    BubblewrapEnvironmentSpec,
     CustomEnvironmentSpec,
     DockerEnvironmentSpec,
     EnvironmentSpecModel,
@@ -62,6 +63,18 @@ def _build_unwrapped_environment(
 ) -> ShellEnvironment:
     if isinstance(spec, LocalEnvironmentSpec):
         return _build_local_environment(spec, settings=settings, workspace_root=workspace_root)
+    if isinstance(spec, BubblewrapEnvironmentSpec):
+        from fast_agent.tools.bubblewrap_environment import BubblewrapEnvironment
+
+        shell = settings.shell_execution if settings is not None else None
+        return BubblewrapEnvironment(
+            workspace=_resolve_workspace_path(spec.cwd, workspace_root)
+            if spec.cwd
+            else workspace_root,
+            read_only=spec.read_only,
+            timeout_seconds=shell.timeout_seconds if shell is not None else 90,
+            warning_interval_seconds=shell.warning_interval_seconds if shell is not None else 30,
+        )
     if isinstance(spec, DockerEnvironmentSpec):
         return _build_docker_environment(spec, workspace_root=workspace_root)
     if isinstance(spec, HuggingFaceEnvironmentSpec):

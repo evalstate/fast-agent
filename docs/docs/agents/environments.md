@@ -278,6 +278,29 @@ Manual example:
 uv run python examples/docker-shell/interactive.py
 ```
 
+## Bubblewrap environments
+
+On Linux, install `bwrap` with support for `--disable-userns`, enable unprivileged
+user namespaces and ensure `/usr/bin/python3` is available. For example:
+
+```yaml
+environments:
+  offline:
+    type: bubblewrap
+    cwd: ./project
+    read_only: true
+```
+
+Each command or filesystem operation starts a fresh offline sandbox with
+read-only system binaries and libraries, a private temporary directory and a
+clean environment plus explicit request variables. Detached processes are
+unsupported. Startup fails if the sandbox cannot be created.
+
+The entire selected directory (default: workspace root) is mounted at its
+host path, including any credentials, sockets or Git data inside it. Choose
+a dedicated directory. Writes persist there unless you set `read_only: true`.
+This backend only covers operations routed through the environment.
+
 ## Docker environments
 
 fast-agent includes Docker shell adapters and a mounted environment adapter:
