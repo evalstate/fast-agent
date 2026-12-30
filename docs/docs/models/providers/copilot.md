@@ -30,6 +30,10 @@ selection screen. When signed out, pressing Enter on a Copilot model starts
 the device-code login immediately. Follow the displayed GitHub URL and code;
 fast-agent waits for approval. Press Ctrl+C to cancel.
 
+If GitHub rejects a saved refresh token, selecting a Copilot model starts a
+fresh device login. To skip the refresh check and sign in directly, run
+`fast-agent auth provider login copilot`. You don't need to log out first.
+
 NB: OAuth credentials are **not model entitlement**: your account and
 application still need access to the selected model. Routing uses the local
 curated model registry, not the remote `/models` catalog. The fast-agent public
