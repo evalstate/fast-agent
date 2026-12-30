@@ -2177,23 +2177,30 @@ class ShellRuntime:
         if process.task in completed:
             return None
         await self._terminate_managed_process_task(process)
+        termination_failed = not process.task.cancelled() and process.task.exception() is not None
+        if termination_failed:
+            process.terminated = False
+        outcome = "termination_failed" if termination_failed else "timed_out"
         result = self._managed_process_result(process)
         append_text_content(
             result,
-            f"outcome: timed_out\ntimeout_seconds: {hard_timeout_seconds}",
+            f"outcome: {outcome}\ntimeout_seconds: {hard_timeout_seconds}",
         )
         metadata = process_result_metadata(result)
         if metadata is not None:
-            metadata["process_status"] = "timed_out"
+            metadata["process_status"] = outcome
         result.is_error = True
         self._progress.emit(
             action=ProgressAction.TOOL_PROGRESS,
             tool_use_id=tool_use_id,
-            details=f"timed out after {hard_timeout_seconds}s",
+            details=(
+                f"timed out after {hard_timeout_seconds}s"
+                + ("; termination failed" if termination_failed else "")
+            ),
             tool_state="failed",
             tool_terminal=True,
             process_id=process.process_id,
-            process_status="timed_out",
+            process_status=outcome,
         )
         return result
 

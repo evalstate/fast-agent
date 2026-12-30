@@ -3491,3 +3491,20 @@ async def test_background_true_survives_full_interpreter_exit_while_foreground_t
                     os.kill(pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+
+
+@pytest.mark.asyncio
+async def test_hard_timeout_reports_environment_cancellation_failure() -> None:
+    environment = _FailedCancellationShellEnvironment()
+    runtime = _runtime(shell_environment=environment)
+    runtime.set_tool_profile("grok_shell")
+    try:
+        result = await runtime.call_tool("shell", {"command": "build", "timeout": 1})
+        metadata = shell_runtime_module.process_result_metadata(result)
+        assert result.is_error and metadata is not None
+        assert metadata["process_status"] == "termination_failed"
+        assert result.content and isinstance(result.content[0], TextContent)
+        assert "remote termination failed" in result.content[0].text
+        assert "timeout_seconds: 1" in result.content[0].text
+    finally:
+        await runtime.close()
