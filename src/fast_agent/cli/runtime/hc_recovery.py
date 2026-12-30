@@ -367,6 +367,11 @@ def resolve_hc_parent_session(request: AgentRunRequest) -> HcParentSessionTarget
     ):
         return None
 
+    return resolve_live_hc_parent()
+
+
+def resolve_live_hc_parent() -> HcParentSessionTarget | None:
+    """Bind a local worker to the verified owner at launch, not at callback time."""
     self_info = read_hc_self_info()
     if self_info is None or self_info.parent is None or "/" in self_info.parent:
         return None

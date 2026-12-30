@@ -10,7 +10,7 @@ session total.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from fast_agent.llm.pricing import PricedRollup, aggregate_priced_attempts
 from fast_agent.llm.turn_perf import DEFAULT_BURST_MS, TurnPerfSummary, compute_turn_perf
@@ -200,6 +200,7 @@ def _delegated_entry(
     *,
     running: bool = False,
     count: int = 1,
+    harness: Literal["claude", "codex"] | None = None,
 ) -> DelegatedReceiptEntry:
     from fast_agent.ui.live.model import DelegatedReceiptEntry
 
@@ -217,6 +218,7 @@ def _delegated_entry(
         output_tokens=totals.output_tokens,
         running=running,
         count=count,
+        harness=harness,
     )
 
 
@@ -260,7 +262,9 @@ def build_turn_summary(
         all_hc.extend(child.attempts)
         if delta or child.running:
             hc_entries.append(
-                _delegated_entry("hc", child.display_name, delta, running=child.running)
+                _delegated_entry(
+                    "hc", child.display_name, delta, running=child.running, harness=child.harness
+                )
             )
     hc_entries.sort(key=lambda entry: (not entry.running, -(entry.cost_usd or 0.0), entry.name))
 

@@ -79,6 +79,7 @@ class HcChildLedgerSnapshot:
     display_name: str
     running: bool
     attempts: tuple[TurnUsage, ...]
+    harness: Literal["claude", "codex"] | None = None
 
 
 def subagent_alias_slug(*, label: str | None, task: str) -> str:
@@ -505,6 +506,9 @@ def collect_hc_child_ledger_snapshots(
                 attempts=_hc_child_attempts(child, snapshot),
             )
         )
+    from fast_agent.integrations.hc_usage import harness_ledgers
+
+    ledgers.extend(harness_ledgers(target_parent.directory, parent_agent_name))
     return tuple(ledgers)
 
 

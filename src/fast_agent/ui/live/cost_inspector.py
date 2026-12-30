@@ -121,12 +121,21 @@ def render_cost(
         for index, child in enumerate(children):
             branch = glyphs.tree_last if index == len(children) - 1 else glyphs.tree_mid
             child_name = sanitize_display_text(child.name, preserve_newlines=False)
-            ledger = f"hc:{child_name}" if child.kind == "hc" else "subagents"
+            if child.harness in ("claude", "codex"):
+                label_text = Text().append(f"  {branch} ", muted)
+                hue = "#f28b50" if child.harness == "claude" else "#60a5fa"
+                label_text.append(
+                    child.harness.title(), resolve_style(f"bold {hue}", no_color=no_color)
+                )
+                label_text.append(f" · {child_name}", muted)
+            else:
+                ledger = f"hc:{child_name}" if child.kind == "hc" else "subagents"
+                label_text = Text(f"  {branch} {ledger}", muted)
             price = format_cost(child.cost_usd, child.cost_status, child.cost_is_approx)
             if child.running and not child.calls:
                 price = "pending"
             row(
-                Text(f"  {branch} {ledger}", muted),
+                label_text,
                 child.calls,
                 child.input_tokens,
                 child.cached_input_tokens,

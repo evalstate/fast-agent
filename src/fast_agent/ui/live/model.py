@@ -503,6 +503,7 @@ class DelegatedReceiptEntry:
     count: int = 1
     calls: int = 0
     cached_input_tokens: int = 0
+    harness: Literal["claude", "codex"] | None = None
 
 
 @dataclass(slots=True)

@@ -137,9 +137,13 @@ means unavailable or unmeasured, for example on SSE streams.
 
 The Cost tab shows the active agent’s session total, including its workers
 and subagents. Turns appear newest first. When a turn finishes, its total
-includes the main agent, each named `hc` worker and in-process subagents
+includes the main agent, each linked `hc` worker and in-process subagents
 grouped together. Indented rows break down that total; don't add them again.
 Workers that span turns contribute only their new calls to each turn.
+
+Linked fast-agent workers, including those using `codexresponses`, report
+automatically. Launching a standalone CLI directly doesn't report usage.
+See [Metering native workers](#metering-native-workers-experimental) below.
 
 Pricing works offline without a plugin. Fast-agent uses positive costs
 reported by the provider or looks up rates in its bundled pricing catalog.
@@ -151,6 +155,32 @@ Use **PgUp/PgDn** to scroll and **F4** or **Esc** to close the inspector.
 In scrollback mode, editing the draft leaves the inspector visible but returns
 navigation keys to the composer. Close and reopen it with **F4** to use its
 shortcuts again.
+
+### Metering native workers (experimental)
+
+From a local fast-agent session in Herdr, launch the worker through the
+metering helper. For example, from a source checkout:
+
+```sh
+hc run --bg --name review -- uv run python -m fast_agent.integrations.hc_usage claude -p "Review the diff"
+hc run --bg --name tests -- uv run python -m fast_agent.integrations.hc_usage codex "Review the tests"
+```
+
+Omit `-p` for interactive Claude Code, or use `codex exec` for a one-shot.
+**F4 → Cost** labels these workers **Claude** (orange) and **Codex** (blue).
+The label comes from the launcher, not the worker name or model. Each
+parent turn includes newly observed calls since its last receipt. Several
+worker turns can therefore appear together, or a late callback on the next
+receipt. Costs are estimates, not subscription charges.
+
+The helper binds to the parent session at launch. It adds a Claude `Stop`
+hook or sets Codex `notify` **for that process only**, replacing any existing
+Codex notification command for that run. It reads the matching local CLI
+transcript and saves usage and identifiers, not conversation text, in
+`hc-usage/` under the parent session. This requires local CLI history and
+working callbacks. Interrupted turns, auxiliary agents, ephemeral sessions
+and unsupported CLI versions can be missed. This experiment feeds Live
+receipts, not the `/stats` database.
 
 ## Tool calls and results
 
