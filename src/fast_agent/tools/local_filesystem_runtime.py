@@ -52,13 +52,19 @@ if TYPE_CHECKING:
 
 
 class LocalFilesystemRuntime(FilesystemRuntimeBase):
-    """Expose local filesystem tools with ACP-compatible signatures."""
+    """Expose local filesystem tools with ACP-compatible signatures.
+
+    Optional root_directory limits local targets including patch moves and
+    attachments. It stays fixed across working directory changes. Path checks
+    do not restrict shell commands or guard against concurrent tree changes.
+    """
 
     def __init__(
         self,
         logger,
         working_directory: Path | None = None,
         *,
+        root_directory: Path | None = None,
         enable_read: bool = True,
         enable_write: bool = True,
         enable_apply_patch: bool = False,
@@ -69,7 +75,8 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
         host: "RuntimeHost | None" = None,
     ) -> None:
         self._logger = logger
-        self._working_directory = working_directory
+        self._root_directory = root_directory.resolve() if root_directory is not None else None
+        self._working_directory = working_directory or self._root_directory
         super().__init__(
             tracking_source="local",
             enable_read=enable_read,
@@ -98,10 +105,15 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
             return self._working_directory.resolve()
         return (Path.cwd() / self._working_directory).resolve()
 
+    def _check_target(self, target: Path) -> None:
+        if self._root_directory is not None and not target.is_relative_to(self._root_directory):
+            raise ValueError("File path is outside the configured root directory")
+
     def _resolve_path(self, raw_path: str) -> tuple[Path, str | None]:
         candidate = Path(raw_path).expanduser()
         if candidate.is_absolute():
             resolved = candidate.resolve()
+            self._check_target(resolved)
             root = self._working_directory
             if trace.enabled() and root is not None and root.is_absolute():
                 try:
@@ -111,6 +123,7 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
             return resolved, None
         root = self._base_directory()
         resolved = (root / candidate).resolve()
+        self._check_target(resolved)
         return resolved, file_scope(resolved, root)
 
     async def read_text_file(
@@ -121,10 +134,10 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
 
         try:
             parsed = parse_read_text_file_arguments(arguments)
-        except ValueError as exc:
+            resolved_path, scope = self._resolve_path(parsed.path)
+        except (ValueError, OSError, RuntimeError) as exc:
             return text_result(str(exc), is_error=True)
 
-        resolved_path, scope = self._resolve_path(parsed.path)
         record_read(parsed, scope)
 
         try:
@@ -152,10 +165,10 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
 
         try:
             parsed = parse_write_text_file_arguments(arguments)
-        except ValueError as exc:
+            resolved_path, scope = self._resolve_path(parsed.path)
+        except (ValueError, OSError, RuntimeError) as exc:
             return text_result(str(exc), is_error=True)
 
-        resolved_path, scope = self._resolve_path(parsed.path)
         trace.canonical("file_write", path=parsed.path, scope=scope)
         try:
             resolved_path.parent.mkdir(parents=True, exist_ok=True)
@@ -180,6 +193,7 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
             parsed_args = parse_attach_media_arguments(arguments)
             attached = build_attach_media(
                 parsed_args.source,
+                root_directory=self._root_directory,
                 base_directory=self._base_directory(),
                 mime_type=parsed_args.mime_type,
                 name=parsed_args.name,
@@ -226,8 +240,19 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
         base_directory = self._base_directory()
         try:
             hunks = parse_patch_hunks(patch_text)
+            if self._root_directory is not None:
+                # Check every path before the first hunk mutates the tree.
+                for hunk in hunks:
+                    paths = [hunk.path]
+                    if hunk.kind == "update" and hunk.move_path is not None:
+                        paths.append(hunk.move_path)
+                    for path in paths:
+                        target = base_directory / path
+                        # Deleting a link acts on the entry, reading follows it.
+                        self._check_target(target.parent.resolve())
+                        self._check_target(target.resolve())
             affected = apply_hunks_to_files(hunks, base_directory=base_directory)
-        except ApplyPatchError as exc:
+        except (ApplyPatchError, ValueError, OSError, RuntimeError) as exc:
             self._logger.error(f"Error applying patch: {exc}")
             error_text = str(exc).strip()
             return CallToolResult(
@@ -268,7 +293,10 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
                 is_error=True,
             )
 
-        resolved_path, scope = self._resolve_path(edit_input.path)
+        try:
+            resolved_path, scope = self._resolve_path(edit_input.path)
+        except (ValueError, OSError, RuntimeError) as exc:
+            return text_result(str(exc), is_error=True)
         trace.canonical("file_write", path=edit_input.path, scope=scope)
         result_payload = run_edit_file(
             resolved_path,

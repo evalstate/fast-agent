@@ -983,3 +983,54 @@ async def test_attach_media_accepts_windows_absolute_paths(
     with Image.open(BytesIO(base64.b64decode(pending[0].data))) as staged:
         assert staged.size == (1, 1)
         assert staged.convert("RGBA").tobytes() == bytes([0, 0, 0, 255])
+
+
+@pytest.mark.asyncio
+async def test_optional_file_root_stays_fixed_across_cwd_changes(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    outside = tmp_path / "other.png"
+    outside.write_bytes(_PNG_BYTES)
+    logger = logging.getLogger("file-root")
+    runtime = LocalFilesystemRuntime(logger, root_directory=root)
+    assert not (await runtime.write_text_file({"path": "ok", "content": "yes"})).is_error
+    assert (root / "ok").read_text() == "yes"
+    assert (await runtime.read_text_file({"path": "../other.png"})).is_error
+    assert (await runtime.attach_media({"source": outside.as_uri()})).is_error
+    assert (await runtime.edit_file({"path": str(outside), "new_string": "new"})).is_error
+    runtime.set_working_directory(tmp_path)
+    assert (await runtime.write_text_file({"path": "other.png", "content": "no"})).is_error
+    assert outside.read_bytes() == _PNG_BYTES
+    unrestricted = LocalFilesystemRuntime(logger, working_directory=root)
+    assert not (await unrestricted.write_text_file({"path": "../new", "content": "ok"})).is_error
+
+
+@pytest.mark.asyncio
+async def test_root_checks_patch_moves_before_writing_any_hunk(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "old").write_text("before\n")
+    runtime = LocalFilesystemRuntime(logging.getLogger("file-root"), root_directory=root)
+    patch = (
+        "*** Begin Patch\n*** Add File: new\n+ok\n*** Update File: old\n"
+        "*** Move to: ../moved\n@@\n-before\n+after\n*** End Patch\n"
+    )
+    result = await runtime.apply_patch({"input": patch})
+    assert result.is_error and result.content and isinstance(result.content[0], TextContent)
+    assert "outside the configured root" in result.content[0].text
+    assert not (root / "new").exists()
+    assert not (tmp_path / "moved").exists()
+    assert (root / "old").read_text() == "before\n"
+
+
+@pytest.mark.asyncio
+async def test_root_checks_resolved_symlink_targets(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    try:
+        (root / "alias").symlink_to(tmp_path, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks unavailable")
+    runtime = LocalFilesystemRuntime(logging.getLogger("file-root"), root_directory=root)
+    assert (await runtime.write_text_file({"path": "alias/file", "content": "x"})).is_error
+    assert not (tmp_path / "file").exists()
