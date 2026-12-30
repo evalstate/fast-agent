@@ -294,20 +294,31 @@ def _refresh_credential(credential: OAuthCredential) -> OAuthCredential:
         raise ProviderKeyError(
             "Unable to contact GitHub to refresh Copilot OAuth token.", "Retry the request."
         ) from None
-    if not response.is_success:
-        raise ProviderKeyError(
-            f"Copilot OAuth refresh failed (HTTP {response.status_code}).", "Retry the request."
-        )
     try:
-        payload = _TOKEN_RESPONSE.validate_json(response.content)
+        if response.is_success:
+            payload = _TOKEN_RESPONSE.validate_json(response.content)
+        elif response.status_code in {400, 401}:
+            # Accept OAuth errors, never tokens, from failed HTTP responses.
+            payload = _ErrorResponse.model_validate_json(response.content)
+        else:
+            raise ProviderKeyError(
+                f"Copilot OAuth refresh failed (HTTP {response.status_code})", "Retry the request."
+            )
     except ValidationError:
-        raise ProviderKeyError("Invalid GitHub refresh response.", "Retry the request.") from None
+        raise ProviderKeyError("Invalid GitHub refresh response", "Retry the request.") from None
     if isinstance(payload, _ErrorResponse):
-        if payload.error in {"bad_refresh_token", "invalid_grant", "expired_token"}:
-            raise CopilotAuthenticationError("GitHub rejected Copilot OAuth refresh.", _LOGIN_HINT)
-        raise ProviderKeyError(
-            "GitHub could not refresh Copilot OAuth token.", "Retry the request."
-        )
+        if payload.error in {
+            "server_error",
+            "temporarily_unavailable",
+            "slow_down",
+            "rate_limited",
+        }:
+            raise ProviderKeyError(
+                "GitHub could not refresh Copilot OAuth token",
+                f"Retry later or sign in again. {_LOGIN_HINT}",
+            )
+        # An unfamiliar rejection must not trap the picker retrying the same saved token.
+        raise CopilotAuthenticationError("GitHub rejected Copilot OAuth refresh", _LOGIN_HINT)
     return _CopilotCredential(
         access_token=payload.access_token,
         refresh_token=payload.refresh_token or credential.refresh_token,
