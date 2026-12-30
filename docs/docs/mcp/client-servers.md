@@ -512,6 +512,11 @@ mcp:
 
 ## MCP Filtering
 
+To inspect a tool, use its full name, for example `/tools view docs__search`.
+If `/tools view search` has no exact match, fast-agent suggests visible tools
+with that short name, such as `docs__search` and `git__search`. Select a full
+name to see its schema. The order of suggestions does not indicate routing priority.
+
 Agents and Workflows supporting the `servers` parameter have the ability to filter the tools, resources and prompts available to the agent.  This can greatly reduce the amount of context generated for the agents - which can both increase the accuracy of the responses and reduce costs due to the lower token count of the context.
 
 The default behavior is to include all tools, prompts and resources from the configured MCP servers, but this can be overridden by the `tools`, `prompts` and `resources` parameters. These parameters accept a dict where each key is the server name to filter and each value is a list of tool, resource, or prompt names.
