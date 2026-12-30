@@ -77,6 +77,8 @@ async def test_serve_no_home_writes_only_protocol_to_stdout(cli: _Cli, transport
             stdin.close()
             assert await proc.wait() == 0, await stderr.read()
             assert not await stdout.read()
+            # A second startup banner triggers a version lookup even in a fresh home.
+            assert b"gofastmcp.com" not in await stderr.read()
     finally:
         if proc.returncode is None:
             proc.kill()

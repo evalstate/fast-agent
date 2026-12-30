@@ -167,9 +167,12 @@ class HarnessMCPAppServer:
         host: str = "127.0.0.1",
         port: int = 8000,
     ) -> None:
+        # fast-agent owns startup output. FastMCP's banner also checks PyPI
+        # and writes a version cache, even when running with --no-home.
         if transport == "http":
             await self.mcp_server.run_http_async(
                 transport="http",
+                show_banner=False,
                 host=host,
                 port=port,
                 middleware=self._http_middleware(),
@@ -177,7 +180,7 @@ class HarnessMCPAppServer:
             )
             return
         if transport == "stdio":
-            await self.mcp_server.run_stdio_async()
+            await self.mcp_server.run_stdio_async(show_banner=False)
             return
         raise ValueError(f"Unsupported MCP server transport: {transport}")
 
