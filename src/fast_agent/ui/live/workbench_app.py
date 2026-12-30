@@ -1822,7 +1822,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
             scroll.scroll_end(animate=False, immediate=True)
             self._pending_bottom_scroll = False
 
-        self.query_one("#queued-bar", QueuedInputBar).update_queue(self.store.queue_rail_items)
+        self.query_one("#queued-bar", QueuedInputBar).update_queue(
+            self.store.queue_rail_items, detail=self.disclosure == "detail"
+        )
         inspector = self.query_one("#inspector-panel", InspectorPanel)
         inspector.display = self.store.inspector_open
         if inspector.display:
@@ -3034,7 +3036,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
             if self._ui_mounted:
                 with suppress(NoMatches):
                     bar = self.query_one("#queued-bar", QueuedInputBar)
-                    bar.update_queue(self.store.queue_rail_items)
+                    bar.update_queue(
+                        self.store.queue_rail_items, detail=self.disclosure == "detail"
+                    )
             self.store.notify()
         return popped
 
@@ -3233,7 +3237,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         if self._ui_mounted:
             with suppress(NoMatches):
                 bar = self.query_one("#queued-bar", QueuedInputBar)
-                bar.update_queue(self.store.queue_rail_items)
+                bar.update_queue(self.store.queue_rail_items, detail=self.disclosure == "detail")
         if isinstance(res, QueueActionResult) and res.action == "edit" and self._ui_mounted:
             with suppress(NoMatches):
                 comp = self.query_one("#live-composer", LiveComposer)

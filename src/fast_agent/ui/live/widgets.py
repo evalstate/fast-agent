@@ -85,6 +85,7 @@ from fast_agent.ui.live.renderers import (
     build_expandable_pill,
     format_tool_progress,
     is_minimal_machinery_item,
+    notice_message,
     render_assistant_turn_header,
     render_compaction_notice_lines,
     render_composer_rule,
@@ -2822,6 +2823,7 @@ class LifecycleWhisperWidget(ExpandableCard):
             cols,
             self.item.kind,
             self.item.message,
+            self.item.compact_message,
             self.item.count,
             self.item.expanded,
             delta,
@@ -2903,7 +2905,7 @@ class LifecycleWhisperWidget(ExpandableCard):
         out = Text()
         out.append(f"{glyph} ", style=resolve_style(slot))
         out.append(
-            item.message,
+            notice_message(item, disclosure, cols - 2),
             style=resolve_style(
                 "role.system"
                 if item.kind == "compaction"
@@ -2941,8 +2943,9 @@ class LifecycleWhisperWidget(ExpandableCard):
                 "warning": (g.needs_you, "state.attention"),
                 "error": (g.fail, "state.fail"),
             }.get(self.item.kind, (g.done_dot, "muted"))
+            hang_w = depth + 3
             msg_text = Text(
-                self.item.message,
+                notice_message(self.item, self.disclosure, cols - hang_w),
                 style=resolve_style(
                     "role.system"
                     if self.item.kind == "compaction"
@@ -2952,7 +2955,6 @@ class LifecycleWhisperWidget(ExpandableCard):
             if self.item.count > 1:
                 msg_text.append(f" ×{self.item.count}", style=resolve_style("muted"))
             gutter_pad = " " * (depth + 1)
-            hang_w = depth + 3
             wrapped = _wrap_cell_text(msg_text, max(8, cols - hang_w)) or [Text()]
             out = Text()
             for idx_ln, ln in enumerate(wrapped):
@@ -4456,7 +4458,7 @@ class QueuedInputBar(ChromeStatic):
     }
     """
 
-    def update_queue(self, queued: Sequence[QueuedInputMessage]) -> None:
+    def update_queue(self, queued: Sequence[QueuedInputMessage], *, detail: bool = False) -> None:
         if not queued:
             if not self.display and self._last_queue_sig in (None, ()):
                 self._last_queue_sig = ()
@@ -4465,7 +4467,7 @@ class QueuedInputBar(ChromeStatic):
             _set_display(self, False)
             self.update("")
             return
-        previews = queue_rail_previews(queued)
+        previews = queue_rail_previews(queued, detail=detail)
         if previews == self._last_queue_sig and self.display:
             return
         self._last_queue_sig = previews
