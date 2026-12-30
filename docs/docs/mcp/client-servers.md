@@ -512,6 +512,22 @@ mcp:
 
 ## MCP Filtering
 
+Set `tools` on a client-managed server to limit the tools available to all agents using it:
+
+```yaml
+mcp:
+  servers:
+    docs:
+      command: docs-server
+      tools: ["search", "get_*"]
+```
+
+Patterns match the original tool name before fast-agent adds the server prefix.
+Omit `tools` to allow all tools or use `tools: []` to hide them all. The MCP
+aggregator also rejects direct calls to excluded tools. Prompts and resources
+are unaffected. Agent-level filters can narrow this list further. This setting
+does not grant or revoke permissions on the remote server.
+
 Agents and Workflows supporting the `servers` parameter have the ability to filter the tools, resources and prompts available to the agent.  This can greatly reduce the amount of context generated for the agents - which can both increase the accuracy of the responses and reduce costs due to the lower token count of the context.
 
 The default behavior is to include all tools, prompts and resources from the configured MCP servers, but this can be overridden by the `tools`, `prompts` and `resources` parameters. These parameters accept a dict where each key is the server name to filter and each value is a list of tool, resource, or prompt names.
