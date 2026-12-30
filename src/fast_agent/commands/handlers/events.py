@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 from mcp.client.oauth import OAuthError
 from mcp.shared.exceptions import MCPError
+from mcp_types import INVALID_PARAMS
 
 from fast_agent.commands.command_catalog import command_usage_lines
 from fast_agent.commands.results import CommandOutcome
@@ -255,7 +256,21 @@ async def handle_events(
         else:
             outcome.add_message(EVENTS_USAGE, channel="error", right_info="events")
     except (ValueError, MCPError, OAuthError) as exc:
-        outcome.add_message(str(exc), channel="error", right_info=f"events {action}")
+        if (
+            action == "subscribe"
+            and len(rest) == 2
+            and isinstance(exc, MCPError)
+            and exc.code == INVALID_PARAMS
+            and isinstance(ctx.io, EventsPickerIO)
+        ):
+            # Restore the user's own command, not server text. The trailing space
+            # opens argument completions without submitting another request.
+            outcome.buffer_prefill = f"/events {argument} "
+            outcome.add_message(
+                f"Not subscribed. {exc.message}", channel="info", right_info="events subscribe"
+            )
+        else:
+            outcome.add_message(str(exc), channel="error", right_info=f"events {action}")
     return outcome
 
 
