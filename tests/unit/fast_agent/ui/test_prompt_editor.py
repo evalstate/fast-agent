@@ -1,67 +1,72 @@
 from __future__ import annotations
 
-import subprocess
+import os
+import shlex
+import sys
 from pathlib import Path
 
-from fast_agent.ui.prompt import editor
+import pytest
+
+from fast_agent.ui.prompt.editor import edit_in_external_editor_async
 
 
-def test_get_text_from_editor_runs_configured_editor_and_cleans_temp_file(
-    monkeypatch,
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "edited,exit_code,expected,cursor",
+    [
+        ("  hello brave world\n", 0, "  hello brave world", 14),
+        ("  hello world", 0, "  hello world", 8),
+        ("\n", 0, "", 0),
+        ("corrupted", 1, "  hello world", 8),
+    ],
+)
+async def test_editor_round_trip(
+    tmp_path: Path, edited: str, exit_code: int, expected: str, cursor: int, capsys
 ) -> None:
-    monkeypatch.delenv("VISUAL", raising=False)
-    monkeypatch.setenv("EDITOR", "fake-editor --wait")
-    temp_paths: list[Path] = []
+    script = tmp_path / "test editor.py"
+    draft_path = tmp_path / "draft-path"
+    script.write_text(
+        """from pathlib import Path
+import os
+import sys
 
-    class _FakeProc:
-        def wait(self, timeout: float | None = None) -> int:
-            return 0
-
-        def poll(self) -> int:
-            return 0
-
-    def fake_popen(command: list[str], **kwargs: object) -> _FakeProc:
-        assert command[:2] == ["fake-editor", "--wait"]
-        temp_path = Path(command[-1])
-        temp_paths.append(temp_path)
-        assert temp_path.read_text(encoding="utf-8") == "original"
-        temp_path.write_text("edited\n", encoding="utf-8")
-        return _FakeProc()
-
-    monkeypatch.setattr(subprocess, "Popen", fake_popen)
-
-    result = editor.get_text_from_editor("original")
-
-    assert result == "edited"
-    assert temp_paths
-    assert not temp_paths[0].exists()
-
-
-def test_get_text_from_editor_returns_initial_text_when_editor_fails(
-    monkeypatch,
-) -> None:
-    monkeypatch.delenv("VISUAL", raising=False)
-    monkeypatch.setenv("EDITOR", "missing-editor")
-
-    def fake_run(command: list[str], check: bool) -> None:
-        raise FileNotFoundError(command[0])
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    assert editor.get_text_from_editor("original") == "original"
+draft = Path(sys.argv[-1])
+assert draft.read_text(encoding="utf-8") == "  hello world"
+Path(os.environ["DRAFT_PATH"]).write_text(str(draft), encoding="utf-8")
+draft.write_text(os.environ["EDITED"], encoding="utf-8")
+sys.exit(int(os.environ["EXIT_CODE"]))
+""",
+        encoding="utf-8",
+    )
+    initial = "  hello world"
+    outcome = await edit_in_external_editor_async(
+        initial,
+        cursor=8,
+        env={
+            **os.environ,
+            "VISUAL": shlex.join([sys.executable, str(script)]),
+            "EDITOR": "should-not-run",
+            "DRAFT_PATH": str(draft_path),
+            "EDITED": edited,
+            "EXIT_CODE": str(exit_code),
+        },
+    )
+    draft = Path(draft_path.read_text(encoding="utf-8"))
+    assert draft.suffix == ".md" and not draft.exists()
+    assert outcome.text == expected
+    assert outcome.cursor == cursor
+    assert outcome.changed == (initial != expected)
+    assert outcome.cleared == (expected == "")
+    assert outcome.aborted == (exit_code != 0)
+    assert outcome.error is None
+    assert not any(capsys.readouterr())
 
 
-def test_get_text_from_editor_prints_bracketed_editor_command_literally(
-    monkeypatch,
-    capsys,
-) -> None:
-    monkeypatch.delenv("VISUAL", raising=False)
-    monkeypatch.setenv("EDITOR", "[missing-editor]")
-
-    def fake_run(command: list[str], check: bool) -> None:
-        raise FileNotFoundError(command[0])
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    assert editor.get_text_from_editor("original") == "original"
-    assert "Editor command '[missing-editor]' not found" in capsys.readouterr().out
+@pytest.mark.asyncio
+async def test_missing_editor_reports_literal_name_without_writing_to_terminal(capsys) -> None:
+    outcome = await edit_in_external_editor_async(
+        "keep me", cursor=2, env={"EDITOR": "[missing-editor]"}
+    )
+    assert outcome.aborted and outcome.text == "keep me" and outcome.cursor == 2
+    assert outcome.error and "Editor command '[missing-editor]' not found" in outcome.error
+    assert not any(capsys.readouterr())

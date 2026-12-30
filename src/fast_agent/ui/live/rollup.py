@@ -1179,7 +1179,10 @@ def _process_rollup_tool_row(st: _MinimalRollupState, item: ToolRowItem) -> None
         _flush_rollup_tool_shells(st)
         raw_err = item.error_text.splitlines()[0].strip() if item.error_text else ""
         err_msg = _strip_error_prefix(raw_err)
-        if item.verb == "start":
+        if item.provider_hosted and item.verb in ("search", "fetch"):
+            operation = "web search" if item.verb == "search" else "web fetch"
+            headline = f"{operation} failed" + (f"{st.sep}{err_msg}" if err_msg else "")
+        elif item.verb == "start":
             raw_c = str(
                 item.args.get("command") or item.args.get("cmd") or item.subject or ""
             ).strip()

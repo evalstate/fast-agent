@@ -413,7 +413,6 @@ async def test_interactive_send_reports_program_resume_after_first_turn_saves_hi
     from fast_agent.agents.agent_types import AgentConfig
     from fast_agent.agents.llm_agent import LlmAgent
     from fast_agent.core.agent_app import AgentApp
-    from fast_agent.ui.interactive_prompt import InteractivePrompt
 
     monkeypatch.setenv(PROGRAM_RESUME_TOKEN_ENV, "secret-token-0123456789abcdef")
     program_resume.capture_program_resume_token()
@@ -444,11 +443,11 @@ async def test_interactive_send_reports_program_resume_after_first_turn_saves_hi
         agent_name,
         *,
         request_params=None,
-        show_usage=True,
+        record_turn=True,
         session_manager=None,
-        reraise_turn_failure: bool = False,
+        harness_session=None,
     ) -> str:
-        del message, agent_name, request_params, show_usage, session_manager, reraise_turn_failure
+        del message, agent_name, request_params, record_turn, session_manager, harness_session
         # Simulate harness persistence writing history during Turn 1 without invoking
         # save_session_history's report_session call.
         session.snapshot.continuation.agents["agent"] = SessionAgentSnapshot(
@@ -456,12 +455,12 @@ async def test_interactive_send_reports_program_resume_after_first_turn_saves_hi
         )
         return "ok"
 
-    async def _fake_prompt_loop(self, *, send_func, **kwargs) -> str:
-        del self, kwargs
+    async def _fake_prompt_loop(*, send_func, **kwargs) -> str:
+        del kwargs
         return await send_func("hello", "agent")
 
     monkeypatch.setattr(app, "_send_interactive_message", _fake_send_interactive_message)
-    monkeypatch.setattr(InteractivePrompt, "prompt_loop", _fake_prompt_loop)
+    monkeypatch.setattr("fast_agent.ui.live.runner.run_live_interactive", _fake_prompt_loop)
 
     await app.interactive(
         agent_name="agent",

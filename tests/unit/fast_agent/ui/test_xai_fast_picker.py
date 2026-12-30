@@ -5,17 +5,15 @@ from unittest.mock import Mock
 import pytest
 
 from fast_agent.auth.credentials import OAuthCredential
-from fast_agent.cli.runtime.model_bootstrap import activate_model_picker_provider
-from fast_agent.commands.context import AgentProvider
+from fast_agent.cli.runtime.model_bootstrap import activate_picker_selection
 from fast_agent.llm.provider_types import Provider
-from fast_agent.ui.adapters.tui_io import TuiCommandIO
-from fast_agent.ui.model_picker import _model_availability_display, _SplitListPicker
 from fast_agent.ui.model_picker_common import (
     ModelSource,
     ProviderActivation,
     build_snapshot,
     model_options_for_provider,
 )
+from fast_agent.ui.model_picker_state import ModelPickerController
 
 
 @pytest.mark.parametrize("query", ["", "?x_search=true"])
@@ -46,17 +44,18 @@ def test_fast_picker_requires_oauth(
     activation = ProviderActivation(Provider.XAI)
     assert fast.activation_action == (None if oauth_state == "ready" else activation)
     assert ordinary.activation_action == (None if api_key or oauth_state == "ready" else activation)
-    provider = next(option for option in snapshot.providers if option.provider == Provider.XAI)
-    assert _model_availability_display(fast, provider_available=provider.active).availability == (
-        "active" if oauth_state == "ready" else "attention"
-    )
-
-    picker = _SplitListPicker(config_path=None, initial_provider="xai")
-    picker.snapshot = snapshot
-    picker.state.provider_index = snapshot.providers.index(provider)
-    picker.state.source = source
-    picker.state.model_index = options.index(fast)
-    result = picker._selected_result()
+    picker = ModelPickerController(snapshot, source=source)
+    assert picker.select_tab(Provider.XAI.config_name)
+    if query:
+        # The catalog groups query variants under one route. Exact entry must
+        # retain tuning and still require the same OAuth credentials.
+        picker.toggle_exact_entry()
+        picker.set_query(fast.spec)
+    rows = picker.visible_rows()
+    index = next(i for i, row in enumerate(rows) if row.option.spec == fast.spec)
+    assert rows[index].availability == ("active" if oauth_state == "ready" else "attention")
+    picker.set_cursor(index)
+    result = picker.selected_result()
     assert result is not None
     assert result.selected_model == fast.spec
     assert result.activation_action == fast.activation_action
@@ -75,10 +74,5 @@ async def test_fast_activation_uses_existing_xai_login_routes(
     monkeypatch.setattr("fast_agent.llm.provider.openai.xai_oauth.login_xai_oauth", login)
     monkeypatch.setattr("fast_agent.ui.console.ensure_blocking_console", lambda: None)
     action = ProviderActivation(Provider.XAI)
-    assert activate_model_picker_provider(action)
-    login.assert_called_once_with()
-
-    login.reset_mock()
-    io = TuiCommandIO(Mock(spec=AgentProvider), "alpha", config_payload={})
-    assert await io._handle_model_activation(action)
+    assert await activate_picker_selection(action, {})
     login.assert_called_once_with()

@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-ToolKind = Literal["tool", "server_tool", "web_search"]
+ToolKind = Literal["tool", "server_tool"]
 
 
 def _is_generic_tool_name(value: str) -> bool:

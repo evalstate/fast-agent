@@ -783,7 +783,8 @@ async def test_live_connect_keeps_oauth_prompt_for_attach_and_step_up(command: s
 
     provider = Provider(emit_oauth_events=True)
     store = SessionActivityStore()
-    io = LiveCommandIO(store=store)
+    emitted = []
+    io = LiveCommandIO(emit_callback=emitted.append, store=store)
     with use_live_oauth_callback_prompt(AsyncMock()):
         result = await dispatch_live_slash_command(
             f"{command} https://example.test/mcp",
@@ -798,9 +799,7 @@ async def test_live_connect_keeps_oauth_prompt_for_attach_and_step_up(command: s
     assert provider.last_options is not None
     assert provider.last_options.allow_oauth_paste_fallback
     assert provider.last_options.oauth_event_handler is None
-    assert not any(
-        "Open this link to authorize:" in msg.plain_text() for msg in io.emitted_messages
-    )
+    assert not any("Open this link to authorize:" in msg.plain_text() for msg in emitted)
 
 
 @pytest.mark.asyncio

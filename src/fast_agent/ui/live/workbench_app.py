@@ -37,9 +37,7 @@ from fast_agent.ui.live.command_io import (
     _resolve_no_home,
     collect_prompt_history,
     create_queue_sheet,
-    extract_mentioned_paths,
     history_initial_query_for_draft,
-    is_leading_file_mention,
 )
 from fast_agent.ui.live.composer_sheets import (
     HistorySearchSheet,
@@ -51,17 +49,17 @@ from fast_agent.ui.live.controller import (
     LiveSessionController,
     supports_live_image_paste,
 )
+from fast_agent.ui.live.draft_tokens import extract_mentioned_paths, is_leading_file_mention
 from fast_agent.ui.live.find_file_sheet import FindFileResult, FindFileSheet
 from fast_agent.ui.live.frame_scheduler import FrameScheduler
-from fast_agent.ui.live.fullscreen import FullscreenApp
+from fast_agent.ui.live.fullscreen import FullscreenApp, fullscreen_output_stream
 from fast_agent.ui.live.host_services import (
     CompletionWarmupTracker,
     LiveHostServices,
     dispatch_plugin_shortcut,
     flush_expired_chord,
-    invoke_editor_callable,
     make_wake_queued_input,
-    normalize_editor_outcome,
+    run_host_editor,
 )
 from fast_agent.ui.live.host_services import (
     classify_queued_input as _classify_queued_input,
@@ -137,13 +135,7 @@ from fast_agent.ui.live.widgets import (
     _ComposerTextArea,
     turn_dom_node_budget,
 )
-from fast_agent.ui.prompt.editor import (
-    EditorOutcome,
-)
-from fast_agent.ui.prompt.editor import (
-    edit_text_in_editor as _REAL_EDIT_TEXT_IN_EDITOR,
-)
-from fast_agent.ui.terminal_streams import use_tty_control_writer
+from fast_agent.ui.terminal_streams import supports_interactive_scrollback, use_tty_control_writer
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine, Generator, Sequence
@@ -802,6 +794,8 @@ class WorkbenchApp(FullscreenApp[str | None]):
         if hasattr(self.reducer, "add_file_mutated_listener"):
             self.reducer.add_file_mutated_listener(self._on_file_mutated)
         self.command_io = LiveCommandIO(
+            live_mode="fullscreen",
+            settings=settings,
             store=self.store,
             prompt_text_callback=self._prompt_text_sheet,
             prompt_selection_callback=self._prompt_selection_sheet,
@@ -1420,7 +1414,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
             raise TerminalInteractionUnavailable(
                 "Workbench terminal interaction requires an active TTY"
             )
-        with terminal_app_session(sys.__stdin__, sys.__stderr__, self._suspend_terminal()):
+        with terminal_app_session(
+            sys.__stdin__, fullscreen_output_stream(), self._suspend_terminal()
+        ):
             yield
 
     @contextmanager
@@ -2220,9 +2216,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._submit_text_direct(event.text)
 
     def handle_hc_paste(self, raw_text: str) -> None:
-        """Intercept `<hc>` peer/notice paste and swallow the trailing CR sent ~200ms later."""
+        """Arm Enter suppression now, then deliver reports in composer submission order."""
         self._suppress_hc_enter_until = time.monotonic() + 1.0
-        self._enqueue_or_run(raw_text)
+        self.query_one("#live-composer", LiveComposer).post_message(LiveComposer.HcPasted(raw_text))
 
     def consume_suppressed_hc_enter(self) -> bool:
         """Return True (and clear window) if an Enter event is the trailing CR of an `<hc>` paste."""
@@ -2232,7 +2228,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         return False
 
     def on_live_composer_hc_pasted(self, event: LiveComposer.HcPasted) -> None:
-        self.handle_hc_paste(event.raw_text)
+        self._enqueue_or_run(event.raw_text)
 
     def on_paste(self, event: events.Paste) -> None:
         if is_hc_message(event.text):
@@ -2453,7 +2449,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self.controller.available_agents = list(self.available_agents)
         outcome, forwarded = await self.controller.dispatch_slash(
             raw_line,
-            mode="fullscreen",
             command_io=self.command_io,
             is_turn_active=self.is_turn_active,
             is_turn_active_fn=lambda: self.is_turn_active,
@@ -2475,7 +2470,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
             self.controller.available_agents = list(self.available_agents)
             exit_code = await self.controller.execute_turn(
                 raw_input,
-                mode="fullscreen",
                 command_io=self.command_io,
                 cancel_uncancels_task=True,
                 is_turn_active=False,
@@ -2508,78 +2502,36 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self.last_copied_text = text
         return self._host_services.copy_text(text)
 
-    async def edit_text_externally(
-        self,
-        text: str,
-        cursor: int | None = None,
-    ) -> tuple[str, int] | None:
-        """Suspend Textual and open ``$EDITOR`` on ``text`` for an open sheet."""
-        if not self._in_app_context() and self._app_context is not None:
-            return await self._await_in_app_context(
-                lambda: self.edit_text_externally(text, cursor=cursor)
-            )
-        from fast_agent.ui.prompt.editor import (
-            edit_in_external_editor_async,
-            edit_text_in_editor,
-        )
-
-        eff_cursor = len(text) if cursor is None else max(0, min(cursor, len(text)))
-        driver = getattr(self, "_driver", None)
-        can_suspend = (
+    def _can_suspend_editor(self) -> bool:
+        driver = self._driver
+        return (
             not self.is_headless
             and not self._stopping
             and driver is not None
             and bool(getattr(driver, "can_suspend", False))
             and not getattr(driver, "_hung_up", False)
         )
-        use_async_editor = (
-            self._editor_fn is None and edit_text_in_editor is _REAL_EDIT_TEXT_IN_EDITOR
-        )
-        if not can_suspend and use_async_editor:
-            return None
 
-        async def _run_editor() -> Any:
-            if use_async_editor:
-                return await edit_in_external_editor_async(text, cursor=eff_cursor)
-            editor_callable = self._editor_fn or edit_text_in_editor
-            return await invoke_editor_callable(
-                editor_callable, text, cursor=eff_cursor, pass_cursor=True
+    async def edit_text_externally(
+        self,
+        text: str,
+        cursor: int | None = None,
+        *,
+        draft: bool = False,
+    ) -> tuple[str, int] | None:
+        if not self._in_app_context() and self._app_context is not None:
+            return await self._await_in_app_context(
+                lambda: self.edit_text_externally(text, cursor=cursor, draft=draft)
             )
-
-        outcome: Any = None
-        err_msg: str | None = None
-        if can_suspend:
-            self._suspended_for_shell = True
-            self._exit_tty_control_writer()
-            reraise_exc: BaseException | None = None
-            try:
-                with self.suspend():
-                    try:
-                        outcome = await _run_editor()
-                    except Exception as exc:
-                        err_msg = f"editor error: {exc}"
-                    except BaseException as exc:
-                        reraise_exc = exc
-            except Exception as exc:
-                err_msg = f"editor error: {exc}"
-            finally:
-                self._suspended_for_shell = False
-                if not self._stopping and self.is_running:
-                    self._enter_tty_control_writer()
-                    self.sync_from_store()
-                    self._clear_and_repaint_alt_screen()
-            if reraise_exc is not None:
-                raise reraise_exc
-        else:
-            try:
-                outcome = await _run_editor()
-            except Exception as exc:
-                err_msg = f"editor error: {exc}"
-
-        if err_msg is not None:
-            self.set_toast(err_msg)
-            return None
-        return normalize_editor_outcome(outcome)
+        return await run_host_editor(
+            text,
+            cursor,
+            suspend=self._suspend_terminal() if self._can_suspend_editor() else None,
+            notify=self.set_toast,
+            editor_fn=self._editor_fn,
+            pass_cursor=True,
+            draft=draft,
+        )
 
     async def request_elicitation(
         self,
@@ -3261,79 +3213,18 @@ class WorkbenchApp(FullscreenApp[str | None]):
         except NoMatches:
             return
 
-        from fast_agent.ui.prompt.editor import edit_text_in_editor
-
-        draft, cursor_offset = comp.expand_draft_with_cursor()
-        driver = getattr(self, "_driver", None)
-        can_suspend = (
-            not self.is_headless
-            and not self._stopping
-            and driver is not None
-            and bool(getattr(driver, "can_suspend", False))
-            and not getattr(driver, "_hung_up", False)
-        )
-        editor_callable = self._editor_fn or edit_text_in_editor
-        if (
-            not can_suspend
-            and self._editor_fn is None
-            and edit_text_in_editor is _REAL_EDIT_TEXT_IN_EDITOR
-        ):
+        if self._editor_fn is None and not self._can_suspend_editor():
             ta.action_cursor_line_end()
             return
-
-        outcome: Any = None
-        err_msg: str | None = None
-        if can_suspend:
-            self._suspended_for_shell = True
-            self._exit_tty_control_writer()
-            reraise_exc: BaseException | None = None
-            try:
-                with self.suspend():
-                    try:
-                        outcome = await asyncio.to_thread(
-                            editor_callable, draft, cursor=cursor_offset
-                        )
-                    except Exception as exc:
-                        err_msg = f"editor error: {exc}"
-                    except BaseException as exc:
-                        reraise_exc = exc
-            except Exception as exc:
-                err_msg = f"editor error: {exc}"
-            finally:
-                self._suspended_for_shell = False
-                if not self._stopping and self.is_running:
-                    self._enter_tty_control_writer()
-                    self.sync_from_store()
-                    self._clear_and_repaint_alt_screen()
-            if reraise_exc is not None:
-                raise reraise_exc
-        else:
-            try:
-                outcome = await asyncio.to_thread(editor_callable, draft, cursor=cursor_offset)
-            except Exception as exc:
-                err_msg = f"editor error: {exc}"
-            if not self._stopping and self.is_running:
-                self.sync_from_store()
-
-        if err_msg is not None:
-            self.set_toast(err_msg)
-        elif isinstance(outcome, EditorOutcome):
-            if outcome.error:
-                self.set_toast(outcome.error)
-            elif outcome.aborted:
-                self.set_toast("edit cancelled · draft unchanged")
-            elif outcome.changed:
-                if comp.expanded_text == draft:
-                    comp.apply_external_edit(outcome.text, outcome.cursor)
-                    if outcome.cleared:
-                        self.set_toast("draft cleared in editor · Ctrl+Z undo")
-                    elif outcome.editor_label:
-                        self.set_toast(f"edited in {outcome.editor_label} · Ctrl+Z undo")
-                else:
-                    comp.push_history(outcome.text)
-                    self.set_toast("draft changed while editing · editor result kept in history")
-        elif isinstance(outcome, str):
-            comp.apply_external_edit(outcome, len(outcome))
+        draft, cursor_offset = comp.expand_draft_with_cursor()
+        edited = await self.edit_text_externally(draft, cursor_offset, draft=True)
+        if edited is not None:
+            text, cursor = edited
+            if comp.expanded_text == draft:
+                comp.apply_external_edit(text, cursor)
+            else:
+                comp.push_history(text)
+                self.set_toast("draft changed while editing · editor result kept in history")
 
         if not self._stopping and self._open_sheet() is None:
             comp.focus_input()
@@ -3987,6 +3878,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
             self._notify_startup_blocked()
             return
         if self.allow_mode_switch:
+            if not supports_interactive_scrollback():
+                self.set_toast("Scrollback requires a POSIX terminal")
+                return
             if self.store.active_elicitation is not None or self._open_sheet() is not None:
                 self.set_toast("finish or Esc active prompt before Ctrl+O")
                 return

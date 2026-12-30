@@ -11,6 +11,7 @@ from fast_agent.types.view_mode import (
     VIEW_MODES,
     LiveDetailLevel,
 )
+from fast_agent.ui.live_mode import LIVE_MODE_HELP, LiveUIMode, normalize_live_mode
 from fast_agent.utils.numeric import int_or_none
 
 from ._validation import (
@@ -119,7 +120,6 @@ class ToolDisplaySettings(BaseModel):
     """Aggregate safe parallel calls to the same generic tool."""
 
 
-type LiveUIMode = Literal["fullscreen", "scrollback"]
 type LiveReasoningDisplay = Literal["collapse", "show", "hide"]
 type LiveToolsExpandPolicy = Literal["failures", "never", "always"]
 type LiveGlyphMode = Literal["auto", "unicode", "ascii"]
@@ -128,31 +128,15 @@ type LiveGlyphMode = Literal["auto", "unicode", "ascii"]
 class TUISettings(BaseModel):
     """Interactive TUI settings."""
 
-    completion_menu_reserved_lines: int = Field(
-        default=6,
-        ge=0,
-        description="Prompt-toolkit lines reserved below the input for completion menus.",
-    )
-    live: bool = Field(
-        default=True,
-        description="Use the live renderer for interactive sessions. Set false to keep the legacy TUI in 0.11.x.",
-    )
     live_mode: LiveUIMode = Field(
         default="fullscreen",
-        description="Live renderer mode: 'fullscreen' (default alt-screen view; aliases: 'workbench', 'screen') or 'scrollback' (primary-screen scrollback; alias: 'stream'). Ctrl+O toggles.",
+        description=LIVE_MODE_HELP,
     )
 
     @field_validator("live_mode", mode="before")
     @classmethod
     def _normalize_live_mode(cls, value: Any) -> Any:
-        if isinstance(value, str):
-            token = value.strip().casefold()
-            if token in ("workbench", "screen", "reflow"):
-                return "fullscreen"
-            if token == "stream":
-                return "scrollback"
-            return token
-        return value
+        return normalize_live_mode(value) if isinstance(value, str) else value
 
     detail: LiveDetailLevel = Field(
         default=DEFAULT_VIEW_MODE,

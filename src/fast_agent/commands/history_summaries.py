@@ -6,11 +6,20 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import pairwise
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from fast_agent.commands.summary_utils import json_object
-from fast_agent.constants import FAST_AGENT_TIMING, FAST_AGENT_TOOL_TIMING, FAST_AGENT_USAGE
-from fast_agent.history.tool_activities import message_tool_call_count, message_tool_error_count
+from fast_agent.constants import (
+    FAST_AGENT_COMPACTION_CHANNEL,
+    FAST_AGENT_TIMING,
+    FAST_AGENT_TOOL_METADATA,
+    FAST_AGENT_TOOL_TIMING,
+    FAST_AGENT_USAGE,
+)
+from fast_agent.history.tool_activities import (
+    message_tool_counts,
+    tool_activities_for_message,
+)
 from fast_agent.history.turns import is_hc_prompt, is_user_prompt, typed_turn_starts
 from fast_agent.llm.usage_tracking import UsageReport
 from fast_agent.mcp.helpers.content_helpers import get_text
@@ -20,6 +29,9 @@ from fast_agent.utils.numeric import nonnegative_number_or_none
 from fast_agent.utils.text import collapse_whitespace
 
 if TYPE_CHECKING:
+    from mcp_types import CallToolResult
+
+    from fast_agent.history.tool_activities import ToolActivity
     from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 
 
@@ -129,6 +141,45 @@ class _ReportMetricAccumulator:
     known_tps: list[float] = field(default_factory=list)
 
 
+def history_message_text(message: PromptMessageExtended) -> str:
+    """Describe visible history without exposing generated prompt context."""
+    text = user_authored_text(message.content)
+    if message.role != "user":
+        return text
+    if FAST_AGENT_COMPACTION_CHANNEL in (message.channels or {}):
+        from fast_agent.history.compaction import SUMMARY_NOTICE
+        from fast_agent.llm.compaction_support import read_compaction_metadata
+        from fast_agent.utils.count_display import format_bytes
+
+        metadata = read_compaction_metadata(message)
+        if metadata is not None and metadata.is_native:
+            parts = [f"{metadata.strategy} checkpoint"]
+            if metadata.checkpoint_bytes is not None:
+                parts.append(f"{format_bytes(metadata.checkpoint_bytes)} encrypted")
+            archive = metadata.archive_file
+            parts.append(f"archive {archive}" if archive is not None else "no archive")
+            return " · ".join(parts)
+        return (
+            text.removeprefix("[COMPACTED HISTORY]").lstrip().removeprefix(SUMMARY_NOTICE).lstrip()
+        )
+    if is_hc_prompt(message):
+        from fast_agent.integrations.hc_children import hc_message_heading, unwrap_hc_message
+
+        heading = hc_message_heading([text])
+        return f"{heading}: {unwrap_hc_message(text)}" if heading else text
+    if not text:
+        from fast_agent.mcp.background_wake import (
+            is_mcp_wake_message,
+            mcp_wake_heading,
+            mcp_wake_summary_text,
+        )
+
+        if is_mcp_wake_message(message):
+            body = mcp_wake_summary_text(message).strip() or message.first_text()
+            return ": ".join(filter(None, (mcp_wake_heading(message), body)))
+    return text
+
+
 def _preview_text(value: str | None, *, limit: int = 60) -> str:
     normalized = collapse_whitespace(value)
     if not normalized:
@@ -213,6 +264,48 @@ def extract_message_tool_timings(
             transport_channel=None,
         )
     return timings
+
+
+@dataclass(slots=True)
+class HistoryToolStep:
+    call: ToolActivity
+    result: CallToolResult | None = None
+    timing_ms: float | None = None
+    metadata: JsonObject | None = None
+
+    @property
+    def status(self) -> Literal["pending", "failed", "completed"]:
+        if self.result is None:
+            return "pending"
+        return "failed" if self.result.is_error else "completed"
+
+
+def history_tool_steps(turn: Sequence[PromptMessageExtended]) -> list[list[HistoryToolStep]]:
+    """Associate each call with its result, retaining the original message order.
+
+    Provider-managed calls can finish in the same message. Local results and
+    timing metadata arrive on later messages, and later calls can reuse IDs.
+    """
+    by_id: dict[str, HistoryToolStep] = {}
+    steps: list[list[HistoryToolStep]] = []
+    for message in turn:
+        calls: list[HistoryToolStep] = []
+        for activity in tool_activities_for_message(message):
+            if activity.kind == "call":
+                step = HistoryToolStep(activity)
+                by_id[activity.tool_use_id] = step
+                calls.append(step)
+            elif (matched := by_id.get(activity.tool_use_id)) is not None:
+                matched.result = activity.result
+        for call_id, timing in extract_message_tool_timings(message).items():
+            if call_id in by_id:
+                by_id[call_id].timing_ms = timing.timing_ms
+        metadata = _extract_channel_payload(message, FAST_AGENT_TOOL_METADATA)
+        for call_id, value in (metadata or {}).items():
+            if call_id in by_id:
+                by_id[call_id].metadata = _json_object_or_none(value)
+        steps.append(calls)
+    return steps
 
 
 def extract_message_usage_payload(
@@ -306,7 +399,7 @@ def _summarize_turn_messages(
     assistant_parts: list[str] = []
 
     for message in turn:
-        text = user_authored_text(message.content)
+        text = history_message_text(message)
         if is_user_prompt(message):
             normalized = collapse_whitespace(text)
             # A turn is previewed by what the person asked, unless hc opened it.
@@ -340,8 +433,9 @@ def _record_message_tool_metrics(
     metrics: _TurnMetricAccumulator,
     message: "PromptMessageExtended",
 ) -> None:
-    metrics.tool_calls += message_tool_call_count(message)
-    metrics.tool_errors += message_tool_error_count(message)
+    calls, errors = message_tool_counts(message)
+    metrics.tool_calls += calls
+    metrics.tool_errors += errors
 
     if not message.tool_results:
         return
@@ -540,7 +634,7 @@ def build_history_overview(
         recent_messages.extend(
             HistoryMessageSnippet(
                 role=str(message.role),
-                snippet=_preview_text(user_authored_text(message.content)),
+                snippet=_preview_text(history_message_text(message)),
             )
             for message in messages[-recent_count:]
         )

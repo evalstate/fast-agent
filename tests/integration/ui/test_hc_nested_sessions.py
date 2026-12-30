@@ -68,7 +68,6 @@ class _IsolatedHcHarness:
             "HERDR_SOCKET_PATH",
             "HERDR_PANE_ID",
             "FAST_AGENT_DISABLE_PROGRAM_STATUS",
-            "FAST_AGENT_DISABLE_TURN_INPUT",
         ):
             self.env.pop(key, None)
         self.env.update(

@@ -8,7 +8,7 @@ from functools import cached_property
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qsl, quote, unquote_plus
 
-from fast_agent.config import get_settings
+from fast_agent.config import CompactionSettings
 from fast_agent.core.exceptions import ModelConfigError
 from fast_agent.llm.compaction_support import (
     DEFAULT_COMPACTION_THRESHOLD,
@@ -31,6 +31,8 @@ from fast_agent.ui.sheet_hints import action_hint, enter_hint, esc_hint, tab_fie
 from fast_agent.ui.sheet_primitives import SheetFrame, SheetRow
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from rich.text import Text
 
     from fast_agent.llm.resolved_model import ResolvedModelSpec
@@ -190,6 +192,7 @@ class ModelTuning(InteractiveSheet[str | None]):
         spec: str,
         caps: ModelCapabilities | None,
         *,
+        config_payload: Mapping[str, object] | None = None,
         allow_profile: bool = False,
         inherited_profile: str | None = None,
         allow_save: bool = False,
@@ -202,7 +205,11 @@ class ModelTuning(InteractiveSheet[str | None]):
         self._endpoint = provider if provider in _ENDPOINT_PROVIDERS else None
         if self._endpoint is None and (allow_profile or caps is None):
             self._endpoint = Provider.GENERIC
-        self._compaction = get_settings().compaction
+        # Setup can be repairing an invalid model reference. Use the selected
+        # project's compaction settings without reloading the rest of its config.
+        self._compaction = CompactionSettings.model_validate(
+            (config_payload or {}).get("compaction", {})
+        )
         options = _query_options(spec)
         try:
             initial = _resolve(spec, self._endpoint)
@@ -353,6 +360,7 @@ class ModelTuning(InteractiveSheet[str | None]):
             cursor=self._cursor,
             echo=sanitize_display_text(spec, preserve_newlines=False) if spec is not None else None,
             echo_label="spec",
+            echo_break="?",
             preview=(self._preview.gauge,) if self._preview.gauge is not None else (),
             preview_selectable=False,
             status=sanitize_display_text(self._preview.status, preserve_newlines=False),

@@ -1,5 +1,6 @@
 import asyncio
 import io
+from contextlib import closing
 from typing import Any, cast
 
 import pytest
@@ -229,10 +230,9 @@ def test_alt_screen_streaming_uses_rich_live(monkeypatch) -> None:
 
 def test_alt_screen_streaming_disables_preserve_final_frame(monkeypatch) -> None:
     monkeypatch.setenv("FAST_AGENT_STREAM_ALT_SCREEN", "1")
-    handle = _make_handle("markdown")
-    handle.update("hello")
-
-    assert handle.preserve_final_frame() is False
+    with closing(_make_handle("markdown")) as handle:
+        handle.update("hello")
+        assert handle.preserve_final_frame() is False
 
 
 @pytest.mark.parametrize(("mode", "expected_width"), [("markdown", 79), ("plain", None)])

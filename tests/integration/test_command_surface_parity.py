@@ -11,10 +11,9 @@ from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.session import SessionManager, reset_session_manager, set_session_manager
 from tests.support.command_surface import (
     CommandSurfaceAgent,
-    CommandSurfaceOwner,
     CommandSurfaceProvider,
     build_acp_handler,
-    dispatch_tui_command,
+    dispatch_live_command,
 )
 
 if TYPE_CHECKING:
@@ -23,7 +22,7 @@ if TYPE_CHECKING:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_tui_and_acp_share_session_pin_state_effect(tmp_path: Path) -> None:
+async def test_live_and_acp_share_session_pin_state_effect(tmp_path: Path) -> None:
     old_settings = get_settings()
     home = tmp_path / "env"
     update_global_settings(old_settings.model_copy(update={"home": str(home)}))
@@ -31,7 +30,6 @@ async def test_tui_and_acp_share_session_pin_state_effect(tmp_path: Path) -> Non
 
     try:
         provider = CommandSurfaceProvider({"main": CommandSurfaceAgent(name="main")})
-        owner = CommandSurfaceOwner(agent_types=provider.agent_types())
 
         manager = SessionManager(home_override=home)
         set_session_manager(manager)
@@ -39,9 +37,8 @@ async def test_tui_and_acp_share_session_pin_state_effect(tmp_path: Path) -> Non
         session = manager.create_session("sprint")
         session.set_pinned(False)
 
-        await dispatch_tui_command(
+        await dispatch_live_command(
             "/session pin Sprint plan",
-            owner=owner,
             prompt_provider=provider,
             session_manager=manager,
         )
@@ -71,11 +68,10 @@ async def test_tui_and_acp_share_session_pin_state_effect(tmp_path: Path) -> Non
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_tui_and_acp_share_history_detail_error_intent() -> None:
+async def test_live_and_acp_share_history_detail_error_intent() -> None:
     provider = CommandSurfaceProvider({"main": CommandSurfaceAgent(name="main")})
-    owner = CommandSurfaceOwner(agent_types=provider.agent_types())
 
-    await dispatch_tui_command("/history detail", owner=owner, prompt_provider=provider)
+    await dispatch_live_command("/history detail", prompt_provider=provider)
     emitted = "\n".join(provider._agent("main").display.messages)
     assert "Turn number required for /history detail" in emitted
 
@@ -98,16 +94,15 @@ def _four_turn_history() -> list[PromptMessageExtended]:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_tui_and_acp_review_latest_turn_after_rewind() -> None:
-    tui_provider = CommandSurfaceProvider(
+async def test_live_and_acp_review_latest_turn_after_rewind() -> None:
+    live_provider = CommandSurfaceProvider(
         {"main": CommandSurfaceAgent(name="main", message_history=_four_turn_history())}
     )
-    owner = CommandSurfaceOwner(agent_types=tui_provider.agent_types())
 
-    await dispatch_tui_command("/history rewind 4", owner=owner, prompt_provider=tui_provider)
-    await dispatch_tui_command("/history review", owner=owner, prompt_provider=tui_provider)
+    await dispatch_live_command("/history rewind 4", prompt_provider=live_provider)
+    await dispatch_live_command("/history review", prompt_provider=live_provider)
 
-    emitted = "\n".join(tui_provider._agent("main").display.messages)
+    emitted = "\n".join(live_provider._agent("main").display.messages)
     assert "History review: turn 3" in emitted
 
     acp_provider = CommandSurfaceProvider(

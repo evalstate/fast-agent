@@ -1585,14 +1585,7 @@ class ResponsesLLM(
         response: Any,
         channels: dict[str, list[ContentBlock]] | None,
     ) -> dict[str, list[ContentBlock]] | None:
-        tool_search_payloads = self._extract_tool_search_metadata(response)
-        web_tool_payloads, citation_payloads = self._extract_web_search_metadata(response)
-        provider_mcp_payloads = self._extract_provider_mcp_metadata(response)
-        server_tool_payloads = [
-            *tool_search_payloads,
-            *web_tool_payloads,
-            *provider_mcp_payloads,
-        ]
+        server_tool_payloads, citation_payloads = self._extract_server_tool_metadata(response)
         channels = self._add_response_channel(
             channels, ANTHROPIC_SERVER_TOOLS_CHANNEL, server_tool_payloads
         )

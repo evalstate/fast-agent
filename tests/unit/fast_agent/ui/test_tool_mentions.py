@@ -12,7 +12,6 @@ from mcp_types import (
     TextResourceContents,
     Tool,
 )
-from prompt_toolkit.document import Document
 
 from fast_agent.core.agent_app import AgentApp
 from fast_agent.ptc.mentions import (
@@ -31,7 +30,7 @@ from fast_agent.tools.tool_surface import (
 from fast_agent.types import PromptMessageExtended
 from fast_agent.ui.message_display_helpers import build_user_message_display
 from fast_agent.ui.prompt.attachment_tokens import strip_local_attachment_tokens
-from fast_agent.ui.prompt.completer import AgentCompleter
+from fast_agent.ui.prompt.completer import CompletionEngine
 from fast_agent.ui.prompt.resource_mentions import (
     ResourceMentionError,
     build_prompt_with_resources,
@@ -143,7 +142,7 @@ def test_unknown_tool_mentions_are_flagged_when_names_are_known() -> None:
 
 def test_tool_mention_completions_prioritize_deferred_functions() -> None:
     agent = _ToolAgent()
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["main", "direct"],
         current_agent="main",
         agent_provider=AgentApp(
@@ -151,9 +150,9 @@ def test_tool_mention_completions_prioritize_deferred_functions() -> None:
         ),
     )
 
-    candidates = {entry.text: entry for entry in completer.get_completions(Document("^to"), None)}
+    candidates = {entry.text: entry for entry in completer.complete("^to")}
     assert candidates["tool:"].display_meta_text == "PTC function definition"
-    entries = list(completer.get_completions(Document("Show me ^tool:jobs_"), None))
+    entries = list(completer.complete("Show me ^tool:jobs_"))
     assert [entry.text for entry in entries] == ["jobs_list", "jobs_status"]
     assert entries[0].start_position == -len("jobs_")
     assert all(
@@ -162,8 +161,8 @@ def test_tool_mention_completions_prioritize_deferred_functions() -> None:
     assert agent.surface_lookups == 1
 
     completer.current_agent = "direct"
-    assert not list(completer.get_completions(Document("^to"), None))
-    assert not list(completer.get_completions(Document("^tool:jobs"), None))
+    assert not list(completer.complete("^to"))
+    assert not list(completer.complete("^tool:jobs"))
 
 
 def test_chat_display_uses_original_text_and_only_definition_chips() -> None:
@@ -195,17 +194,17 @@ def test_chat_display_uses_original_text_and_only_definition_chips() -> None:
 
 
 def test_tools_add_completes_function_names() -> None:
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["main"],
         current_agent="main",
         agent_provider=AgentApp({"main": cast("AgentProtocol", _ToolAgent())}),
     )
 
-    actions = [entry.text for entry in completer.get_completions(Document("/tools "), None)]
+    actions = [entry.text for entry in completer.complete("/tools ")]
     assert actions == ["list", "view", "select", "ptc"]
-    names = [entry.text for entry in completer.get_completions(Document("/tools select "), None)]
+    names = [entry.text for entry in completer.complete("/tools select ")]
     assert names == ["jobs_list", "jobs_status"]
-    rest = completer.get_completions(Document("/tools add jobs_list jo"), None)
+    rest = completer.complete("/tools add jobs_list jo")
     assert [entry.text for entry in rest] == ["jobs_status"]
 
 
@@ -297,7 +296,7 @@ def test_mcp_server_named_tool_keeps_resource_completions_without_ptc(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     agent = _ToolAgent(programmatic=False)
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["main"],
         current_agent="main",
         agent_provider=AgentApp({"main": cast("AgentProtocol", agent)}),
@@ -318,9 +317,9 @@ def test_mcp_server_named_tool_keeps_resource_completions_without_ptc(
     monkeypatch.setattr(completer, "_list_server_resource_uris", resource_uris)
     monkeypatch.setattr(completer, "_list_server_resource_templates", no_templates)
 
-    servers = {entry.text: entry for entry in completer.get_completions(Document("^to"), None)}
+    servers = {entry.text: entry for entry in completer.complete("^to")}
     assert servers["tool:"].display_meta_text == "connected mcp server (resources)"
-    entries = completer.get_completions(Document("^tool:docs"), None)
+    entries = completer.complete("^tool:docs")
     assert [entry.text for entry in entries] == ["docs://guide"]
 
 
@@ -377,13 +376,12 @@ async def test_tool_mentions_ignore_code_spans_bare_prefix_and_placeholders() ->
 
 @pytest.mark.asyncio
 async def test_hc_messages_bypass_mention_resolution() -> None:
-    from fast_agent.ui.interactive_prompt import InteractivePrompt
+    from fast_agent.ui.live.controller import resolve_live_turn_input
 
-    prompt = InteractivePrompt()
     hc_text = '<hc from="t196">Report mentioning ^tool:nonexistent_example in prose.</hc>'
-    result = await prompt._resolve_prompt_payload(
+    result, *_ = await resolve_live_turn_input(
+        hc_text,
         prompt_provider=AgentApp({"main": cast("AgentProtocol", _ToolAgent())}),
         agent_name="main",
-        user_input=hc_text,
     )
     assert result == hc_text

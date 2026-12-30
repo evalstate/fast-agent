@@ -36,6 +36,8 @@ class _AuthAgent(_Agent):
 
 
 class _App:
+    no_home_mode = False
+
     def _agent(self, _name: str):
         return _Agent()
 

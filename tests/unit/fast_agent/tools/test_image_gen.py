@@ -626,7 +626,9 @@ def test_copilot_fallback_chain_and_startup_banner(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from fast_agent.llm.provider_key_manager import ProviderKeyManager
-    from fast_agent.ui.prompt import input_startup
+    from fast_agent.ui.live.model import SessionActivityStore
+    from fast_agent.ui.live.reducer import ActivityReducer
+    from fast_agent.ui.live.runner import _add_agent_startup_notices
 
     # Copilot main model falls back automatically: codexresponses -> openai -> xai
     for available, expected_backend, expected_model in [
@@ -648,32 +650,15 @@ def test_copilot_fallback_chain_and_startup_banner(
         assert resolved.backend == expected_backend
         assert resolved.model == expected_model
 
-    # Startup banner shows image generation status + resolved model spec
-    printed: list[str] = []
-    monkeypatch.setattr(
-        input_startup, "rich_print", lambda msg="", *_a, **_kw: printed.append(str(msg))
-    )
+    from types import SimpleNamespace
 
-    class _AgentWithImageGen:
-        image_gen_model = "codexresponses.gpt-image-2.6-flare"
-
-    class _AgentWithoutImageGen:
-        image_gen_model = None
-
-    class _Provider:
-        def __init__(self, agents: dict[str, Any]) -> None:
-            self._agents = agents
-
-        def _agent(self, name: str) -> Any:
-            return self._agents[name]
-
-    provider = cast("Any", _Provider({"on": _AgentWithImageGen(), "off": _AgentWithoutImageGen()}))
-    input_startup.show_image_gen_startup(agent_name="on", agent_provider=provider)
-    input_startup.show_image_gen_startup(agent_name="off", agent_provider=provider)
-
-    assert len(printed) == 1
-    assert "Image generation enabled" in printed[0]
-    assert "codexresponses.gpt-image-2.6-flare" in printed[0]
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    agent = SimpleNamespace(image_gen_model="codexresponses.gpt-image-2.6-flare")
+    _add_agent_startup_notices(reducer, agent, active=True)
+    _add_agent_startup_notices(reducer, SimpleNamespace(image_gen_model=None), active=True)
+    assert len(store.pre_turn_notices) == 1
+    assert agent.image_gen_model in store.pre_turn_notices[0].message
 
 
 def test_resolve_google_nano_banana_specs_and_fallbacks(

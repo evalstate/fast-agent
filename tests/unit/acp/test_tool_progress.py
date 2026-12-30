@@ -270,74 +270,84 @@ class TestACPToolProgressManager:
         assert complete.rawInput == arguments
 
     @pytest.mark.asyncio
-    async def test_on_tool_complete_forgets_by_known_tool_call_id(self) -> None:
-        """Completion cleanup uses its tool_call_id instead of a reverse-mapping scan."""
-
-        class _NoScanDict(dict[str, str]):
-            def items(self):  # type: ignore[override]
-                raise AssertionError("completion cleanup must not scan tool call ids")
-
+    async def test_completion_releases_only_the_finished_call(self) -> None:
         connection = FakeAgentSideConnection()
         manager = ACPToolProgressManager(connection, "test-session")
-        manager._tool_call_id_to_external_id = _NoScanDict()
+        old = await manager.on_tool_start("read_file", "fs", {"path": "a"}, "use-1")
+        other = await manager.on_tool_start("read_file", "fs", {"path": "b"}, "use-2")
 
-        tool_call_id = await manager.on_tool_start(
-            tool_name="read_file", server_name="fs", arguments={"path": "a"}
-        )
-        external_id = manager._tool_call_id_to_external_id[tool_call_id]
-
-        await manager.on_tool_complete(tool_call_id=tool_call_id, success=True)
-
-        assert dict(manager._tool_call_id_to_external_id) == {}
-        assert manager._raw_inputs == {}
-        assert manager._full_titles == {}
-        with pytest.raises(KeyError):
-            manager._tracker.view(external_id)
+        await manager.on_tool_complete(old, success=True)
+        assert await manager.get_tool_call_id_for_tool_use("use-1") is None
+        assert await manager.get_tool_call_id_for_tool_use("use-2") == other
+        await manager.on_tool_progress(old, 50)
+        await manager.on_tool_complete(old, success=False)
+        assert [event.status for event in connection.notifications] == [
+            "pending",
+            "pending",
+            "completed",
+        ]
 
     @pytest.mark.asyncio
     async def test_cleanup_session_tools_forgets_tracked_calls(self) -> None:
         connection = FakeAgentSideConnection()
         manager = ACPToolProgressManager(connection, "test-session")
-
-        tool_call_id = await manager.on_tool_start(
-            tool_name="read_file", server_name="fs", arguments=None, tool_use_id="use-1"
-        )
-        external_id = manager._tool_call_id_to_external_id[tool_call_id]
-        manager._tracker.view(external_id)
+        old = await manager.on_tool_start("read_file", "fs", tool_use_id="use-1")
+        anonymous = await manager.on_tool_start("list", "fs")
 
         await manager.cleanup_session_tools("test-session")
-
-        with pytest.raises(KeyError):
-            manager._tracker.view(external_id)
-        assert manager._tool_use_id_to_external_id == {}
+        assert await manager.get_tool_call_id_for_tool_use("use-1") is None
+        await manager.on_tool_complete(old, success=True)
+        await manager.on_tool_complete(anonymous, success=False)
+        assert len(connection.notifications) == 2
+        new = await manager.ensure_tool_call_exists("use-1", "read_file", "fs")
+        assert new != old
 
     @pytest.mark.asyncio
     async def test_permission_denied_clears_ensured_tool_call_state(self) -> None:
-        """Denied non-streaming calls should not leave cached raw input behind."""
         connection = FakeAgentSideConnection()
         manager = ACPToolProgressManager(connection, "test-session")
-
-        arguments = {"path": "/tmp/secret.txt", "content": "replace me"}
-        tool_call_id = await manager.ensure_tool_call_exists(
-            tool_use_id="use-a",
-            tool_name="write_text_file",
-            server_name="filesystem",
-            arguments=arguments,
+        denied = await manager.ensure_tool_call_exists(
+            "use-a",
+            "write_text_file",
+            "filesystem",
+            {"path": "/tmp/secret.txt", "content": "replace me"},
         )
+        await manager.on_tool_permission_denied("write_text_file", "filesystem", "use-a", "denied")
+        assert await manager.get_tool_call_id_for_tool_use("use-a") is None
+        new = await manager.ensure_tool_call_exists("use-a", "list", "filesystem")
+        assert new != denied
+        await manager.on_tool_complete(new, success=True)
+        start, failure, retry, finish = connection.notifications
+        assert start.tool_call_id == failure.tool_call_id == denied
+        assert failure.status == "failed"
+        assert failure.content[0].content.text == "denied"
+        assert retry.tool_call_id == finish.tool_call_id == new
+        assert retry.rawInput is finish.rawInput is None
 
-        assert manager._raw_inputs[tool_call_id] == arguments
+    @pytest.mark.asyncio
+    async def test_cancelled_permission_lookup_does_not_cancel_stream_start(self) -> None:
+        connection = DelayedAgentSideConnection()
+        manager = ACPToolProgressManager(connection, "test-session")
+        payload = {"tool_name": "read_file", "tool_use_id": "use-a"}
+        manager.handle_tool_stream_event("start", payload)
+        lookup = asyncio.create_task(manager.get_tool_call_id_for_tool_use("use-a"))
+        await asyncio.sleep(0)
+        lookup.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await lookup
 
-        await manager.on_tool_permission_denied(
-            tool_name="write_text_file",
-            server_name="filesystem",
-            tool_use_id="use-a",
-            error="denied",
-        )
-
-        assert manager._tool_call_id_to_external_id == {}
-        assert manager._simple_titles == {}
-        assert manager._full_titles == {}
-        assert manager._raw_inputs == {}
+        manager.handle_tool_stream_event("stop", payload)
+        connection.release.set()
+        pending = await manager.ensure_tool_call_exists("use-a", "read_file", "filesystem")
+        executing = await manager.on_tool_start("read_file", "filesystem", {"path": "a"}, "use-a")
+        await manager.on_tool_complete(executing, success=True)
+        assert pending == executing
+        assert {event.tool_call_id for event in connection.notifications} == {pending}
+        assert [event.status for event in connection.notifications] == [
+            "pending",
+            "in_progress",
+            "completed",
+        ]
 
     @pytest.mark.asyncio
     async def test_on_tool_complete_preserves_resource_link_metadata(self) -> None:
@@ -487,46 +497,6 @@ class TestACPToolProgressManager:
         assert len(connection.notifications) == 0
 
     @pytest.mark.asyncio
-    async def test_external_id_set_synchronously_allows_immediate_deltas(self) -> None:
-        """
-        External ID should be set synchronously in handle_tool_stream_event,
-        allowing delta events immediately after start without race condition.
-        """
-        connection = FakeAgentSideConnection()
-        manager = ACPToolProgressManager(connection, "test-session")
-
-        # Send start
-        manager.handle_tool_stream_event(
-            "start",
-            {
-                "tool_name": "server__read_file",
-                "tool_use_id": "use-123",
-            },
-        )
-
-        # external_id should be set IMMEDIATELY (synchronously)
-        assert "use-123" in manager._stream_tool_use_ids
-
-        # Send deltas immediately (no await between) - chunks are tracked even if not notified
-        for i in range(5):
-            manager.handle_tool_stream_event(
-                "delta",
-                {
-                    "tool_use_id": "use-123",
-                    "chunk": f"chunk{i}",
-                },
-            )
-
-        # Wait for all async tasks
-        await asyncio.sleep(0.1)
-
-        # Should have 1 notification (start only, deltas below threshold)
-        assert len(connection.notifications) == 1
-
-        # But chunks should still be tracked internally
-        assert manager._stream_chunk_counts.get("use-123") == 5
-
-    @pytest.mark.asyncio
     async def test_immediate_deltas_wait_for_delayed_stream_start(self) -> None:
         connection = DelayedAgentSideConnection()
         manager = ACPToolProgressManager(connection, "test-session")
@@ -562,106 +532,37 @@ class TestACPToolProgressManager:
         )
 
     @pytest.mark.asyncio
-    async def test_delta_task_does_not_replace_stream_start_task(self) -> None:
-        connection = FakeAgentSideConnection()
-        manager = ACPToolProgressManager(connection, "test-session")
-
-        manager.handle_tool_stream_event(
-            "start",
-            {
-                "tool_name": "server__read_file",
-                "tool_use_id": "use-123",
-            },
-        )
-        start_task = manager._stream_tasks["use-123"]
-
-        manager.handle_tool_stream_event(
-            "delta",
-            {
-                "tool_use_id": "use-123",
-                "chunk": "chunk",
-            },
-        )
-
-        assert manager._stream_tasks["use-123"] is start_task
-        await asyncio.sleep(0.1)
-
-    @pytest.mark.asyncio
-    async def test_cleanup_session_tools_cancels_pending_stream_start_task(self) -> None:
+    @pytest.mark.parametrize("hosted", [False, True])
+    async def test_cleanup_cancels_delayed_notifications(self, hosted: bool) -> None:
         connection = DelayedAgentSideConnection()
         manager = ACPToolProgressManager(connection, "test-session")
-
-        manager.handle_tool_stream_event(
-            "start",
-            {
-                "tool_name": "server__read_file",
-                "tool_use_id": "use-123",
-            },
-        )
+        payload = {"tool_name": "read_file", "tool_use_id": "use-123", "provider_hosted": hosted}
+        manager.handle_tool_stream_event("start", payload)
         await asyncio.sleep(0)
-        task = manager._stream_tasks["use-123"]
-
+        manager.handle_tool_stream_event("stop", payload)
         await manager.cleanup_session_tools("test-session")
         connection.release.set()
         await asyncio.sleep(0)
 
-        assert task.cancelled()
-        assert manager._stream_tasks == {}
-        assert manager._stream_tool_use_ids == {}
+        assert await manager.get_tool_call_id_for_tool_use("use-123") is None
         assert connection.notifications == []
 
     @pytest.mark.asyncio
     async def test_multiple_tools_tracked_independently(self) -> None:
-        """Multiple concurrent tool streams should be tracked independently."""
         connection = FakeAgentSideConnection()
         manager = ACPToolProgressManager(connection, "test-session")
+        for name in ("a", "b"):
+            manager.handle_tool_stream_event("start", {"tool_name": name, "tool_use_id": name})
+        for _ in range(25):
+            for name in ("a", "b"):
+                manager.handle_tool_stream_event("delta", {"tool_use_id": name, "chunk": name})
 
-        # Start two tools
-        manager.handle_tool_stream_event(
-            "start",
-            {
-                "tool_name": "server__tool_a",
-                "tool_use_id": "use-a",
-            },
-        )
-        manager.handle_tool_stream_event(
-            "start",
-            {
-                "tool_name": "server__tool_b",
-                "tool_use_id": "use-b",
-            },
-        )
-
-        # Send deltas to both (below threshold, so no notifications)
-        manager.handle_tool_stream_event(
-            "delta",
-            {
-                "tool_use_id": "use-a",
-                "chunk": "chunk-a",
-            },
-        )
-        manager.handle_tool_stream_event(
-            "delta",
-            {
-                "tool_use_id": "use-b",
-                "chunk": "chunk-b",
-            },
-        )
-
-        # Wait for async tasks
-        await asyncio.sleep(0.1)
-
-        # Should have 2 notifications: 2 starts only (deltas below threshold)
-        assert len(connection.notifications) == 2
-
-        # Verify both tools have their own external_id
-        assert "use-a" in manager._stream_tool_use_ids
-        assert "use-b" in manager._stream_tool_use_ids
-        assert manager._stream_tool_use_ids["use-a"] != manager._stream_tool_use_ids["use-b"]
-
-        # Verify chunks are tracked independently
-        assert manager._stream_chunk_counts.get("use-a") == 1
-        assert manager._stream_chunk_counts.get("use-b") == 1
+        ids = [await manager.get_tool_call_id_for_tool_use(name) for name in ("a", "b")]
+        assert ids[0] != ids[1]
+        for name, call_id in zip(("a", "b"), ids, strict=True):
+            start, update = [n for n in connection.notifications if n.tool_call_id == call_id]
+            assert start.title == name
+            assert update.content[0].content.text == name * 25
 
     @pytest.mark.asyncio
     async def test_parallel_tools_full_lifecycle(self) -> None:
@@ -739,11 +640,8 @@ class TestACPToolProgressManager:
         ]
         assert len(completion_notifications) == 2
 
-        # Verify cleanup - streaming state should be cleared
-        assert "use-a" not in manager._stream_tool_use_ids
-        assert "use-b" not in manager._stream_tool_use_ids
-        assert "use-a" not in manager._stream_chunk_counts
-        assert "use-b" not in manager._stream_chunk_counts
+        assert await manager.get_tool_call_id_for_tool_use("use-a") is None
+        assert await manager.get_tool_call_id_for_tool_use("use-b") is None
 
     @pytest.mark.asyncio
     async def test_stream_start_then_on_tool_start_updates_same_tool_call_id(self) -> None:
@@ -927,3 +825,69 @@ class TestACPToolProgressManager:
         last_progress = connection.notifications[-1]
         # Simple title without args for cleaner progress display
         assert last_progress.title == "filesystem/read_file [75/100] - Almost done..."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status, expected",
+    [
+        ("completed", "completed"),
+        ("failed", "failed"),
+        ("cancelled", "failed"),
+        ("incomplete", "failed"),
+    ],
+)
+async def test_provider_search_finishes_after_delayed_start(status: str, expected: str) -> None:
+    connection = DelayedAgentSideConnection()
+    manager = ACPToolProgressManager(connection, "test")
+    payload = {
+        "tool_name": "web_search",
+        "tool_use_id": "search",
+        "presentation_family": "web_search",
+        "tool_display_name": "Searching the web",
+    }
+    manager.handle_tool_stream_event("start", payload)
+    manager.handle_tool_stream_event("stop", {**payload, "status": status})
+    connection.release.set()
+    assert await manager.get_tool_call_id_for_tool_use("search") is None
+    start, finish = connection.notifications
+    assert start.tool_call_id == finish.tool_call_id
+    assert start.title == finish.title == "Searching the web"
+    assert start.kind == "search"
+    assert finish.status == expected
+
+
+@pytest.mark.asyncio
+async def test_local_web_search_stop_waits_for_execution() -> None:
+    connection = FakeAgentSideConnection()
+    manager = ACPToolProgressManager(connection, "test")
+    payload = {"tool_name": "web_search", "tool_use_id": "local"}
+    manager.handle_tool_stream_event("start", payload)
+    manager.handle_tool_stream_event("stop", payload)
+    call_id = await manager.get_tool_call_id_for_tool_use("local")
+    assert call_id is not None
+    assert [event.status for event in connection.notifications] == ["pending"]
+    assert await manager.on_tool_start("web_search", "tools", {"q": "here"}, "local") == call_id
+    await manager.on_tool_complete(call_id, True)
+    assert [event.status for event in connection.notifications] == [
+        "pending",
+        "in_progress",
+        "completed",
+    ]
+    assert {event.tool_call_id for event in connection.notifications} == {call_id}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "extra", [{"presentation_family": "remote_tool"}, {"provider_hosted": True}]
+)
+async def test_provider_execution_closes_when_stream_stops(extra: dict[str, Any]) -> None:
+    connection = FakeAgentSideConnection()
+    manager = ACPToolProgressManager(connection, "test")
+    payload = {"tool_name": "read_url", "tool_use_id": "hosted", **extra}
+    manager.handle_tool_stream_event("start", payload)
+    assert await manager.get_tool_call_id_for_tool_use("hosted") is not None
+    manager.handle_tool_stream_event("stop", payload)
+    manager.handle_tool_stream_event("stop", payload)
+    assert await manager.get_tool_call_id_for_tool_use("hosted") is None
+    assert [event.status for event in connection.notifications] == ["pending", "completed"]

@@ -23,19 +23,7 @@ if TYPE_CHECKING:
 
 
 class StartupNotice(Protocol):
-    def __call__(self, notice: object) -> None: ...
-
-
-class StartupMarkdownNotice(Protocol):
-    def __call__(
-        self,
-        text: str,
-        *,
-        title: str | None = None,
-        style: str | None = None,
-        right_info: str | None = None,
-        agent_name: str | None = None,
-    ) -> None: ...
+    def __call__(self, notice: str) -> None: ...
 
 
 DEFERRED_RESUME_WARNING_CODES = frozenset({"git-state-changed"})
@@ -57,7 +45,7 @@ async def resume_session_if_requested(
     if request.resume is None or request.no_home:
         return
 
-    from fast_agent.ui.enhanced_prompt import queue_startup_markdown_notice, queue_startup_notice
+    from fast_agent.ui.startup_notices import queue_startup_notice
 
     session_id = resume_session_id(request)
     default_agent = agent_app.resolve_agent()
@@ -114,13 +102,9 @@ async def resume_session_if_requested(
 
         if isinstance(result.session, Session):
             report_session(result.session, agent=preview_agent)
-    emit_resume_assistant_preview(
-        agent_app,
-        preview_agent,
-        result.loaded,
-        interactive_notice,
-        queue_startup_markdown_notice,
-    )
+    else:
+        # Live hydrates the entire transcript. Only one-shot runs need a separate preview.
+        emit_resume_assistant_preview(agent_app, preview_agent, result.loaded)
     emit_deferred_resume_warnings(result.warnings, interactive_notice, queue_startup_notice)
 
 
@@ -384,25 +368,10 @@ def emit_resume_assistant_preview(
     agent_app: AgentApp,
     preview_agent: AgentProtocol,
     loaded: Mapping[str, Path],
-    interactive_notice: bool,
-    queue_startup_markdown_notice: StartupMarkdownNotice,
 ) -> None:
-    assistant_text = None
-    assistant_agent = preview_agent
     for candidate in resume_preview_candidates(agent_app, preview_agent, loaded):
-        assistant_text = find_last_assistant_text(list(candidate.message_history))
+        assistant_text = find_last_assistant_text(candidate.message_history)
         if assistant_text:
-            assistant_agent = candidate
-            break
-
-    if assistant_text:
-        if interactive_notice:
-            queue_startup_markdown_notice(
-                assistant_text,
-                title="Last assistant message",
-                right_info="session",
-                agent_name=assistant_agent.name,
-            )
-        else:
             typer.echo("Last assistant message:", err=True)
             typer.echo(assistant_text, err=True)
+            break

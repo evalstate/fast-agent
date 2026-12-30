@@ -310,16 +310,16 @@ async def test_stream_slash_inspector_toggles_visibility_once_and_updates_focus(
     assert session.reducer is not None
     controller = LiveSessionController(store=store, reducer=session.reducer)
     controller.attach_view(session)
-    io = LiveCommandIO(store=store, reducer=session.reducer)
+    io = LiveCommandIO(live_mode="scrollback", store=store, reducer=session.reducer)
 
     session.set_buffer("draft")
-    await controller.dispatch_slash("/inspector", mode="scrollback", command_io=io)
+    await controller.dispatch_slash("/inspector", command_io=io)
     assert store.inspector_open
     await session._dispatch_input_chunk(b"2")
     assert store.inspector_tab == "cost"
     assert session.buffer == "draft"
 
-    await controller.dispatch_slash("/inspector", mode="scrollback", command_io=io)
+    await controller.dispatch_slash("/inspector", command_io=io)
     assert not store.inspector_open
     await session._dispatch_input_chunk(b"2")
     assert session.buffer == "draft2"

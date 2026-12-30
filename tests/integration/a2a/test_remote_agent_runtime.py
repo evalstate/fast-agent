@@ -340,9 +340,7 @@ async def test_a2a_remote_agent_sends_url_and_raw_parts(a2a_test_server) -> None
 @pytest.mark.asyncio
 async def test_a2a_connect_command_adds_runtime_agent(a2a_test_server) -> None:
     from fast_agent.core.agent_app import AgentApp
-    from fast_agent.ui.command_payloads import A2ACommand
-    from fast_agent.ui.interactive.command_dispatch import dispatch_command_payload
-    from fast_agent.ui.interactive_prompt import InteractivePrompt
+    from fast_agent.ui.live.command_io import LiveCommandIO, dispatch_live_slash_command
 
     initial = A2ARemoteAgent(
         config=AgentConfig(name="initial", agent_type=AgentType.A2A, use_history=False),
@@ -350,22 +348,16 @@ async def test_a2a_connect_command_adds_runtime_agent(a2a_test_server) -> None:
     )
     await initial.initialize()
     app = AgentApp({"initial": initial})
-    owner = InteractivePrompt(agent_types={"initial": AgentType.A2A})
     try:
-        result = await dispatch_command_payload(
-            owner,
-            A2ACommand(
-                action="connect",
-                argument=f"{a2a_test_server.base_url} --transport http --name connected",
-            ),
+        result = await dispatch_live_slash_command(
+            f"/a2a connect {a2a_test_server.base_url} --transport http --name connected",
             prompt_provider=app,
-            agent="initial",
+            current_agent="initial",
             available_agents=["initial"],
-            available_agents_set={"initial"},
-            merge_pinned_agents=lambda names: names,
+            io=LiveCommandIO(agent_name="initial"),
         )
-        assert result.next_agent == "connected"
-        assert result.available_agents_set == {"initial", "connected"}
+        assert result.switch_agent == "connected"
+        assert set(result.available_agents or ()) == {"initial", "connected"}
         connected = app.get_agent("connected")
         assert isinstance(connected, A2ARemoteAgent)
         response = await connected.generate_impl(

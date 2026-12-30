@@ -6,7 +6,6 @@ from mcp_types import ElicitRequestedSchema
 
 from fast_agent.human_input.form_fields import FormSchema
 from fast_agent.utils.async_utils import run_sync
-from fast_agent.utils.text import strip_str_to_none
 
 
 async def form(
@@ -38,34 +37,15 @@ async def form(
         if result:
             print(f"Name: {result['name']}, Email: {result['email']}")
     """
-    # Convert schema to ElicitRequestedSchema format
-    if isinstance(schema, FormSchema):
-        elicit_schema = schema.to_schema()
-    elif isinstance(schema, dict):
-        elicit_schema = dict(schema)
-    else:
-        elicit_schema = schema
-
-    if isinstance(elicit_schema, dict):
-        elicit_schema = dict(elicit_schema)
-        if strip_str_to_none(elicit_schema.get("title")) is None:
-            elicit_schema["title"] = title
-
-    # Import here to avoid import-time cycles via package __init__
     from fast_agent.ui.elicitation_form import show_simple_elicitation_form
 
-    # Show the form
     action, result = await show_simple_elicitation_form(
-        schema=elicit_schema,
+        schema=schema.to_schema() if isinstance(schema, FormSchema) else schema,
         message=message,
         agent_name=title,
         server_name="",
     )
-
-    # Return results based on action
-    if action == "accept":
-        return result
-    return None
+    return result if action == "accept" else None
 
 
 def form_sync(
@@ -76,6 +56,9 @@ def form_sync(
     """
     Synchronous wrapper for the form function.
 
+    Use await form(...) inside a Live callback on its host event loop.
+    A synchronous call on that thread raises RuntimeError so Live can process input.
+
     Args:
         schema: FormSchema, ElicitRequestedSchema, or dict schema
         message: Message to display to the user
@@ -84,6 +67,10 @@ def form_sync(
     Returns:
         Dict with form data if accepted, None if cancelled/declined
     """
+    from fast_agent.human_input.elicitation_handler import on_live_prompt_thread
+
+    if on_live_prompt_thread():
+        raise RuntimeError("Use await form(...) on the Live event loop so it can process input.")
     return run_sync(form, schema, message, title)
 
 

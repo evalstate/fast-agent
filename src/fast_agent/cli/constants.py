@@ -62,9 +62,6 @@ def normalize_convenience_flag_args(args: list[str], *, start_index: int = 0) ->
             if lowered in ("true", "1", "yes", "on", ""):
                 args[index] = "--live"
                 index += 1
-            elif lowered in ("false", "0", "no", "off"):
-                args[index] = "--no-live"
-                index += 1
             else:
                 args[index : index + 1] = ["--live", "--live-mode", value]
                 index += 3
@@ -189,9 +186,7 @@ GO_SPECIFIC_OPTIONS = {
     "--reload",
     "--resume",
     "--live",
-    "--no-live",
     "--live-mode",
-    "--tui",
 }
 
 _OPTIONS_WITHOUT_VALUES = frozenset(
@@ -216,8 +211,6 @@ _OPTIONS_WITHOUT_VALUES = frozenset(
         "--ptc-all",
         "--ptc-search",
         "--live",
-        "--no-live",
-        "--tui",
         "-x",
     }
 )

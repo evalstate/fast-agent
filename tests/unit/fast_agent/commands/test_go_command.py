@@ -718,11 +718,11 @@ def test_go_pack_queues_readme_notice_for_interactive_startup(
 
     monkeypatch.setattr(go_command, "run_request", lambda _request: None)
     monkeypatch.setattr(
-        "fast_agent.ui.enhanced_prompt.queue_startup_notice",
+        "fast_agent.ui.startup_notices.queue_startup_notice",
         plain_notices.append,
     )
     monkeypatch.setattr(
-        "fast_agent.ui.enhanced_prompt.queue_startup_markdown_notice",
+        "fast_agent.ui.startup_notices.queue_startup_markdown_notice",
         _capture_markdown_notice,
     )
 
@@ -746,7 +746,6 @@ def test_go_pack_queues_readme_notice_for_interactive_startup(
             "# Alpha Pack\n\nInstall notes.",
             {
                 "title": "alpha README",
-                "right_info": "card pack",
             },
         )
     ]
@@ -764,13 +763,13 @@ def test_go_pack_skips_readme_notice_for_noninteractive_runs(
 
     monkeypatch.setattr(go_command, "run_request", lambda _request: None)
     monkeypatch.setattr(
-        "fast_agent.ui.enhanced_prompt.queue_startup_notice",
+        "fast_agent.ui.startup_notices.queue_startup_notice",
         lambda *_args: (_ for _ in ()).throw(
             AssertionError("plain startup notice should not be queued")
         ),
     )
     monkeypatch.setattr(
-        "fast_agent.ui.enhanced_prompt.queue_startup_markdown_notice",
+        "fast_agent.ui.startup_notices.queue_startup_markdown_notice",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(
             AssertionError("markdown startup notice should not be queued")
         ),
@@ -809,7 +808,7 @@ def test_go_quiet_skips_update_notice(monkeypatch: pytest.MonkeyPatch) -> None:
         "fast_agent.cli.update_check.check_for_update_notice", _unexpected_update_check
     )
     monkeypatch.setattr(
-        "fast_agent.ui.enhanced_prompt.queue_startup_notice",
+        "fast_agent.ui.startup_notices.queue_startup_notice",
         lambda *_args: (_ for _ in ()).throw(
             AssertionError("startup notice should not be queued in quiet mode")
         ),

@@ -419,7 +419,6 @@ class CompletionAdapter:
             session_manager=session_manager,
             owner_loop=owner_loop,
             live_extra_commands=live_extra_commands,
-            live_mode=True,
         )
 
     @property

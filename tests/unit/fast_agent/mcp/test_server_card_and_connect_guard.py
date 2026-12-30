@@ -27,7 +27,9 @@ from fast_agent.net import (
     SafeAsyncHTTPTransport,
     compute_sha256_digest,
 )
-from fast_agent.ui.interactive import mcp_connect_flow
+from fast_agent.ui.command_payloads import McpConnectCommand
+from fast_agent.ui.live.command_io import _handle_live_mcp_connect
+from fast_agent.ui.prompt.parser import parse_special_input
 
 V1 = "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json"
 DEFAULT = OutboundNetworkPolicy()
@@ -270,14 +272,16 @@ async def test_interactive_cancel_only_detaches_new_server(previous):
     manager.list_attached_mcp_servers = AsyncMock(return_value=["example"] if previous else [])
     manager.attach_mcp_server.side_effect = asyncio.CancelledError()
     manager.detach_mcp_server = AsyncMock()
-    outcome = await mcp_connect_flow.handle_mcp_connect_settings(
+    command = parse_special_input(f"/connect {URL} --name example")
+    assert isinstance(command, McpConnectCommand)
+    outcome = await _handle_live_mcp_connect(
+        command,
         context=_context(),
         prompt_provider=manager,
-        agent="main",
-        server_name="example",
-        server_config=resolve_direct_mcp_endpoint(URL, policy=DEFAULT).settings,
+        current_agent="main",
+        store=None,
     )
-    assert outcome is None
+    assert "cancelled" in outcome.messages[0].plain_text()
     assert manager.detach_mcp_server.await_count == (0 if previous else 1)
 
 

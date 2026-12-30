@@ -1,8 +1,4 @@
-# Model string takes format:
-#   <provider>.<model_string>?reasoning=<value> (e.g. anthropic.claude-3-5-sonnet-20241022 or openai.o3-mini?reasoning=low)
-#
-# Can be overriden with a command line switch --model=<model>, or within the Agent decorator.
-# Check here for current details: https://fast-agent.ai/models/
+# The demos call local tools directly. No model provider or API key is needed.
 default_model: "passthrough"
 
 # Logging and Console Configuration
@@ -20,7 +16,7 @@ mcp:
       elicitation:
         mode: "forms"
 
-    # Modern URL elicitation; url_demo.py supplies an explicit consent handler.
+    # url_demo.py asks for explicit consent before continuing the tool call.
     url_server:
       target: "uv run url_server.py"
       protocol_mode: modern

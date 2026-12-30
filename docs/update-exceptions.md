@@ -13,46 +13,17 @@ When upgrading any dependency listed below:
 
 ---
 
-## `prompt-toolkit`
-
-- **Inline toolbar, dynamic menu height, CPR drain, and resize debounce (`src/fast_agent/ui/prompt/input_runtime.py`, `src/fast_agent/ui/prompt/keybindings.py`)**
-  - `_configure_inline_toolbar()` sets `renderer.cpr_support = CPR_Support.NOT_SUPPORTED`,
-    zeros `renderer._min_available_height`, wraps `renderer.render` in DEC Mode 2026
-    synchronized output on `Vt100_Output`, replaces the `class:bottom-toolbar`
-    `ConditionalContainer.filter` to drop `renderer_height_is_known`, and overrides
-    `session._get_default_buffer_control_height` / `current_window.height` to keep
-    one blank line below the prompt (`Dimension(min=2)`) and expand to
-    `reserve_space_for_menu` only when `complete_state.completions` is non-empty.
-  - `_install_resilient_resize_handler()` wraps `session.app._on_resize` with a
-    50 ms debounce, flushes any pending/unprocessed PTY resize synchronously on
-    `session.app.key_processor.before_key_press` (so viewer-switch resizes apply
-    before echoing the first keystroke), skips redundant resize notifications when
-    `renderer.output.get_size() == renderer._last_size`, drains
-    `renderer._waiting_for_cpr_futures`, zeros `renderer._min_available_height`,
-    and wraps `erase()` + redraw in a single DEC Mode 2026 synchronized frame.
-  - `reset_renderer_cpr_state()` drains `renderer._waiting_for_cpr_futures` and
-    optionally resets `renderer.cpr_support`; `_clear_terminal_screen()` resets
-    scroll region/SGR and scrolls the visible viewport into scrollback on
-    `Vt100_Output` before clearing.
-  - Check on upgrade: verify `Renderer._waiting_for_cpr_futures`,
-    `Renderer.cpr_support`, `Renderer._min_available_height`,
-    `Renderer._last_screen`, `Renderer._last_size`, `Renderer.render`,
-    `Application._on_resize`,
-    `PromptSession._get_default_buffer_control_height`, and the
-    `class:bottom-toolbar` `ConditionalContainer` layout structure.
-  - Tests: `tests/unit/fast_agent/ui/test_prompt_input_runtime.py`,
-    `tests/unit/fast_agent/ui/test_prompt_keybindings.py`.
-
-- **Typeahead replay (`src/fast_agent/ui/prompt/turn_input.py`)**
-  - Uses `prompt_toolkit.input.typeahead.get_typeahead`, `store_typeahead`, and
-    `prompt_toolkit.application.current.get_app_session` to capture and replay
-    buffered input into the next prompt.
-  - Check on upgrade: verify `typeahead` module helpers remain intact.
-  - Tests: `tests/unit/fast_agent/ui/test_prompt_turn_outcomes.py`.
-
----
-
 ## `rich`
+
+- **Reusing the progress display (`src/fast_agent/ui/progress/display.py`)**
+  - Rich 15 retains nesting across restarts and pops the last renderer on
+    stop. Reusing a progress display while a stream unwinds can register it
+    twice and make refresh recurse into itself. Check `Console._live_stack`
+    before starting or resuming progress. A later event retries the start.
+  - On upgrade, check for a public way to tell whether the console is busy
+    and whether it supports restarting nested displays in a different order.
+  - Tests in `tests/unit/fast_agent/ui/test_rich_progress.py` cover restarting
+    after a nested display and resuming after a stream unwinds.
 
 - **Live transcript writes (`src/fast_agent/ui/progress/display.py`)**
   - `print_transcript()` holds `Live._lock` across `Console.print()`. The Live
@@ -73,16 +44,31 @@ When upgrading any dependency listed below:
   breaks Workbench startup and shutdown. Before unifying the pins, run
   `uv run --python 3.13 pytest tests/unit/fast_agent/ui/live/test_live_nonblocking_tty_and_signatures.py`
   on Linux with the candidate version.
+- **Blocking mode for PTYs (`src/fast_agent/ui/live/stream_terminal.py`, `ui/terminal_streams.py`)**
+  - `uvloop.add_reader()` can set `O_NONBLOCK` on the file description shared by
+    stdin, stdout and stderr. Large frames then risk stopping Textual's writer.
+    `ensure_blocking_tty_outputs()` separates terminal writes before registering
+    the reader. `ScrollbackTerminal` restores the original stdin flags and TTY
+    attributes on exit and before handing the terminal to an editor or plugin.
+    Plain line input and plugin sessions use `preserve_tty_blocking()` around
+    their own readers so the shell gets its original flags even after cancellation.
+    Recheck quiet mode, chat, plugins and standalone sheets with a shared PTY.
 
 ---
 
 ## `textual`
 
 - **Fullscreen terminal driver and Workbench sticky scroll (`src/fast_agent/ui/live/fullscreen.py`, `workbench_app.py`)**
-  - `StartupModelPickerApp`, `WorkbenchApp` and `SplashPlayground` share `FullscreenApp` so the picker
-    uses the same cell-coordinate taps and PTY size as the session it launches.
-    Recheck with an attached mobile viewer and stale desktop `$COLUMNS`/`$LINES`;
-    Textual headless tests bypass this driver.
+  - `StartupModelPickerApp`, `WorkbenchApp`, `StandaloneSheetApp` and `SplashPlayground`
+    share `FullscreenApp` so the picker uses the same cell-coordinate taps and PTY
+    size as the session it launches. Textual headless tests bypass this driver.
+    Recheck with an attached mobile viewer and stale desktop `$COLUMNS`/`$LINES`.
+  - Textual's Linux driver sets `_file` to `sys.__stderr__` even when redirected.
+    `fullscreen_output_stream()` keeps stderr when it is a terminal and selects
+    a TTY stdout when stderr is redirected. Plugin handoffs use the same stream.
+    On upgrade, check that `WriterThread` still reads `_file` at startup and resume.
+    Exercise the picker, workbench and a plugin with stderr redirected to a file.
+    Windows uses Textual's native console driver.
   - `WorkbenchApp.on_event` maps Textual's internal `CursorPosition(x=1, y=0)`
     back to Shift+F3 in fullscreen. The xterm sequence `CSI 1;2R` is identical
     to a cursor report, which fullscreen does not request. Recheck on upgrade
@@ -123,10 +109,11 @@ When upgrading any dependency listed below:
     Check on upgrade that LinuxDriver still sends these separately, restores input
     independently, and the first workbench frame covers the entire screen without
     an extra post-mount clear. Picker input polls at 20 ms to bound shutdown latency.
-    `App.run_async()` installs `asyncio.eager_task_factory` on the shared loop;
-    restore the previous factory when leaving the picker and before the mounted
-    workbench releases agent startup. Recheck on Textual upgrades so MCP tasks
-    keep the caller's scheduling semantics.
+  - `App.run_async()` installs `asyncio.eager_task_factory` on the shared event loop.
+    `run_sheet_app()` in `sheets.py` restores the caller's factory when the startup
+    picker or a standalone sheet exits, including cancellation. `run_workbench()`
+    restores it before the mounted workbench releases agent startup and on exit.
+    Recheck on Textual upgrades so MCP tasks keep the caller's scheduling semantics.
   - On hangup, `close()` avoids `WriterThread.stop()` (which can block enqueueing
     its sentinel to a dead writer) and polls the driver's `_file` and standard
     output/error descriptors for `POLLHUP` / `POLLERR`. Only disconnected outputs
@@ -153,12 +140,15 @@ When upgrading any dependency listed below:
     `VerticalScroll._anchored` / `_anchor_released` behavior or migrate to public
     Textual APIs if added.
   - `suspend_application_mode()` / `resume_application_mode()` track `_suspended` so
-    `App.suspend()` (used for `!` subshells, fullscreen TTY commands and plugin pickers)
+    `App.suspend()` (used for `!` subshells, fullscreen TTY commands, editors and plugin pickers)
     suppresses hangup false-positives while `_writer_thread` is stopped and re-syncs
-    PTY dimensions upon resume. The picker handoff closes the suspension normally
-    even when the picker raises: Textual 8.2.8 resumes the driver *after* the
-    context manager's `yield`, not in a `finally`. Recheck this on upgrade.
+    PTY dimensions upon resume. The shared editor and picker handoff closes the
+    suspension normally even on error or cancellation. Textual 8.2.8 resumes the
+    driver only after a normal return from the context manager's `yield`.
+    Recheck this on upgrade.
   - Tests: `tests/integration/ui/test_live_plugin_terminal_interaction.py`, `tests/unit/fast_agent/ui/live/test_workbench_app.py`,
+    `tests/unit/fast_agent/ui/live/test_standalone_sheet.py`,
+    `tests/unit/fast_agent/ui/live/test_phase3_host_parity.py`,
     `tests/unit/fast_agent/ui/live/test_sheets_completions_and_views.py`,
     `tests/unit/fast_agent/ui/live/test_live_runner.py`.
 
@@ -196,6 +186,15 @@ When upgrading any dependency listed below:
     FIFO order with printable inserts so `_dispatch_inline_edit_key()` can be removed.
   - Tests: `tests/unit/fast_agent/ui/live/test_composer_ime_key_order.py`.
 
+- **Herdr paste and Enter ordering (`src/fast_agent/ui/live/widgets.py`)**
+  - `_ComposerTextArea._on_paste()` immediately tells the workbench to consume
+    Herdr's trailing Enter. Textual can deliver both events in one read, before
+    the report bubbles up to the app. Waiting for that message can submit a
+    draft and swallow the user's next Enter.
+  - On Textual upgrades, check that `_on_paste` still runs before `_on_key` with
+    `test_hc_paste_and_enter_in_one_read_preserve_draft_and_next_submit` in
+    `tests/unit/fast_agent/ui/live/test_workbench_app.py`.
+
 ---
 
 ## `textual-image`
@@ -204,10 +203,12 @@ When upgrading any dependency listed below:
   - Imports private module `textual_image._terminal` (`probe_terminal`,
     `get_cell_size`, `CellSize`, `TerminalCapabilities`, `TerminalError`) and
     temporarily scopes a compatibility wrapper around its batched terminal probe
-    in `probe.py`; if a live Textual `active_app` (`textual._context.active_app`)
-    or `StreamSession` already owns raw `stdin`, `probe.py` populates
+    in `probe.py`. If a live Textual `active_app` (`textual._context.active_app`)
+    or `live_stdin_owned()` in `ui/terminal_streams.py` reports an active reader,
+    `probe.py` populates
     `probe_terminal._result` passively from `get_tiocgwinsz()` and terminal env
-    variables instead of racing `fd 0` for escape replies. The early fullscreen
+    variables. This prevents a second reader from taking input during startup,
+    a standalone sheet or scrollback chat. The early fullscreen
     workbench on Linux starts with this passive cache, sends `_tgp_support_query()`,
     cell-size and primary DA queries through the driver and updates the cache via
     `_parse_probe_response()` on incoming reports without waiting for a reply.

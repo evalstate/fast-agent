@@ -128,8 +128,6 @@ async def test_handle_select_prompt_prompts_for_required_args(monkeypatch):
         "from_get_prompt_result",
         lambda result: ["converted"],
     )
-    monkeypatch.setattr(prompt_handlers.progress_display, "resume", lambda: None)
-    monkeypatch.setattr(prompt_handlers.progress_display, "pause", lambda: None)
 
     await prompt_handlers.handle_select_prompt(ctx, agent_name="test-agent", prompt_index=1)
 
@@ -222,8 +220,6 @@ async def test_handle_select_prompt_uses_structured_sheet_in_live_mode(monkeypat
         "from_get_prompt_result",
         lambda result: ["converted"],
     )
-    monkeypatch.setattr(prompt_handlers.progress_display, "resume", lambda: None)
-    monkeypatch.setattr(prompt_handlers.progress_display, "pause", lambda: None)
 
     await prompt_handlers.handle_select_prompt(ctx, agent_name="test-agent")
 
@@ -253,8 +249,6 @@ async def test_handle_select_prompt_keeps_numbered_selection_in_non_live_mode(mo
         "from_get_prompt_result",
         lambda result: ["converted"],
     )
-    monkeypatch.setattr(prompt_handlers.progress_display, "resume", lambda: None)
-    monkeypatch.setattr(prompt_handlers.progress_display, "pause", lambda: None)
 
     await prompt_handlers.handle_select_prompt(ctx, agent_name="test-agent")
 

@@ -183,13 +183,12 @@ def _maybe_queue_pack_readme_notice(
     if not readme or message is not None or prompt_file is not None:
         return
 
-    from fast_agent.ui.enhanced_prompt import queue_startup_markdown_notice, queue_startup_notice
+    from fast_agent.ui.startup_notices import queue_startup_markdown_notice, queue_startup_notice
 
     queue_startup_notice(f"[dim]Card pack README:[/dim] [cyan]{pack_name}[/cyan]")
     queue_startup_markdown_notice(
         readme,
         title=f"{pack_name} README",
-        right_info="card pack",
     )
 
 
@@ -361,7 +360,6 @@ def _resolve_local_llamacpp_model(
     explicit_profile: str | None = None,
 ) -> str:
     import asyncio
-    import sys
 
     from fast_agent.llm.llamacpp_discovery import (
         LlamaCppDiscoveryError,
@@ -379,14 +377,16 @@ def _resolve_local_llamacpp_model(
         query_suffix = raw_query.strip() if sep else ""
 
     async def _discover_and_interrogate():
-        catalog = await discover_local_llamacpp_catalog(url=base_url)
-        selected = None
-        interactive = sys.stdin.isatty() and sys.stdout.isatty()
+        from fast_agent.ui.terminal_streams import supports_interactive_live
+
+        interactive = supports_interactive_live()
         if force_model_picker and not interactive:
             raise typer.BadParameter(
                 "The local model picker requires a terminal. Pass --model <model-id>.",
                 param_hint="--model",
             )
+        catalog = await discover_local_llamacpp_catalog(url=base_url)
+        selected = None
         if (
             allow_model_picker
             and interactive
@@ -418,6 +418,7 @@ def _resolve_local_llamacpp_model(
             picker_result = await run_llamacpp_model_picker_async(
                 catalog.models,
                 runtime_context_loader=_load_ctx,
+                mode="choose",
             )
             if picker_result is None:
                 raise typer.Exit(0)
@@ -904,8 +905,6 @@ def go(
     watch: bool = CommonAgentOptions.watch(),
     live: bool = CommonAgentOptions.live(),
     live_mode: str | None = CommonAgentOptions.live_mode(),
-    tui: bool = CommonAgentOptions.tui(),
-    no_live: bool = typer.Option(False, "--no-live", hidden=True),
     quiet: bool = typer.Option(
         False,
         "--quiet",
@@ -930,18 +929,6 @@ def go(
         raise typer.Exit(1)
 
     one_shot = message is not None or prompt_file is not None
-    if tui:
-        if live or live_mode is not None:
-            raise typer.BadParameter(
-                "Cannot combine --tui with --live or --live-mode.", param_hint="--tui"
-            )
-        if one_shot:
-            raise typer.BadParameter(
-                "Cannot combine --tui with --message or --prompt-file.", param_hint="--tui"
-            )
-    if live and no_live:
-        raise typer.BadParameter("Cannot combine --no-live with --live.", param_hint="--no-live")
-
     if herdr_worker_parent is not None:
         herdr_worker_parent = herdr_worker_parent.strip()
         if not herdr_worker_parent:
@@ -1213,7 +1200,7 @@ def go(
         watch=watch,
         quiet=quiet,
         timeout_seconds=timeout,
-        live=False if tui or no_live else (True if live else None),
+        live=live,
         live_mode=live_mode,
     )
 
@@ -1233,7 +1220,7 @@ def go(
         home=effective_home,
     )
     if update_notice and not request.quiet:
-        from fast_agent.ui.enhanced_prompt import queue_startup_notice
+        from fast_agent.ui.startup_notices import queue_startup_notice
 
         queue_startup_notice(update_notice)
 

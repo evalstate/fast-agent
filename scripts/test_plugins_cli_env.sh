@@ -13,6 +13,8 @@ GLOBAL_HOME="$WORK_DIR/global-home"
 
 # The test cases choose their own home; ignore overrides from the caller.
 unset FAST_AGENT_HOME FAST_AGENT_RUNTIME_HOME
+# Keep the caller's global plugins from changing the project list and column widths.
+export HOME="$WORK_DIR"
 
 if [ -n "${FAST_AGENT_BIN:-}" ]; then
   # Use the console script's interpreter unless explicitly overridden.

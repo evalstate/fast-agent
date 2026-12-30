@@ -1200,9 +1200,8 @@ async def _capture_pasted_oauth_callback(
         else:
             if context.emit_console_output:
                 _safe_stderr_write("Paste the full callback URL after authorization:")
-            from fast_agent.ui.prompt.turn_input import suspend_turn_input
 
-            with herdr_blocked(kind="auth"), suspend_turn_input():
+            with herdr_blocked(kind="auth"):
                 callback_url = (
                     await run_in_thread(
                         _read_callback_url_with_abort,

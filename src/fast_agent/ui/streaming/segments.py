@@ -1266,13 +1266,13 @@ class StreamSegmentAssembler:
     ) -> ToolEventContext:
         raw_tool_name = info.get("tool_name") if info else None
         lookup_tool_name = str(raw_tool_name) if raw_tool_name else ""
-        presentation_tool_name = lookup_tool_name or "tool"
-        presentation_family = self._resolve_presentation_family(lookup_tool_name, info)
+        raw_family = info.get("presentation_family") if info else None
         presentation = build_tool_activity_presentation(
-            tool_name=presentation_tool_name,
-            family=presentation_family,
+            tool_name=lookup_tool_name or "tool",
+            family=raw_family if is_tool_activity_family(raw_family) else None,
             phase="call",
         )
+        presentation_family = presentation.family
         raw_display_name = info.get("tool_display_name") if info else None
         provided_identity = bool(raw_display_name or raw_tool_name)
         tool_name = str(raw_display_name or presentation.display_name)
@@ -1302,10 +1302,9 @@ class StreamSegmentAssembler:
         tool_metadata = self._resolve_tool_metadata(lookup_tool_name, info)
         if state is not None and tool_metadata is not None:
             state.tool_metadata = tool_metadata
-        preserve_details = self._should_preserve_tool_details(
-            presentation_family=presentation_family,
-            info=info,
-        )
+        preserve_details = info.get("preserve_details") if info else None
+        if not isinstance(preserve_details, bool):
+            preserve_details = tool_activity_family_preserves_sections(presentation_family)
         if state is not None and preserve_details:
             state.preserve_details = True
 
@@ -1499,29 +1498,6 @@ class StreamSegmentAssembler:
             return
         cls._reset_tool_body(state)
         state.append(chunk)
-
-    @staticmethod
-    def _resolve_presentation_family(
-        tool_name: str,
-        info: Mapping[str, Any] | None,
-    ) -> ToolActivityFamily:
-        if info:
-            raw_family = info.get("presentation_family")
-            if is_tool_activity_family(raw_family):
-                return raw_family
-        return build_tool_activity_presentation(tool_name=tool_name, phase="call").family
-
-    @staticmethod
-    def _should_preserve_tool_details(
-        *,
-        presentation_family: ToolActivityFamily,
-        info: Mapping[str, Any] | None,
-    ) -> bool:
-        if info:
-            preserve_details = info.get("preserve_details")
-            if isinstance(preserve_details, bool):
-                return preserve_details
-        return tool_activity_family_preserves_sections(presentation_family)
 
     def _resolve_tool_metadata(
         self,

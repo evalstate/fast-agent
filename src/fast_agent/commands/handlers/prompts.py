@@ -24,7 +24,6 @@ from fast_agent.mcp.helpers.content_helpers import get_text
 from fast_agent.mcp.mcp_aggregator import SEP
 from fast_agent.mcp.prompts.prompt_load import prompt_file_template_variables
 from fast_agent.types import PromptMessageExtended
-from fast_agent.ui.progress_display import progress_display
 from fast_agent.utils.count_display import format_count, plural_label
 from fast_agent.utils.text import strip_to_none
 
@@ -106,11 +105,6 @@ class _PromptLike(Protocol):
 
     @property
     def arguments(self) -> object: ...
-
-
-@runtime_checkable
-class _TurnUsageDisplayProvider(Protocol):
-    def _show_turn_usage(self, agent_name: str) -> None: ...
 
 
 def _format_prompt_args(prompt: PromptSummary) -> str:
@@ -860,13 +854,5 @@ async def handle_select_prompt(
 
     multipart_messages = PromptMessageExtended.from_get_prompt_result(prompt_result)
 
-    progress_display.resume()
-    try:
-        await agent.generate(multipart_messages, None)
-    finally:
-        progress_display.pause()
-
-    if isinstance(ctx.agent_provider, _TurnUsageDisplayProvider):
-        ctx.agent_provider._show_turn_usage(agent_name)
-
+    await agent.generate(multipart_messages, None)
     return outcome

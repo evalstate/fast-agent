@@ -1048,16 +1048,19 @@ metadata:
 
 
 @pytest.mark.parametrize(
-    "configured_home", [".fast-agent", None], ids=["explicit-home", "default-home"]
+    ("configured_home", "config_in_home"),
+    [(".fast-agent", False), (None, False), ("profiles/local", True)],
+    ids=["explicit-home", "default-home", "config-inside-custom-home"],
 )
 def test_overlay_resolution_uses_config_relative_home_when_cwd_differs(
     configured_home: str | None,
+    config_in_home: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     project_dir = tmp_path / "project"
     project_dir.mkdir()
-    home = project_dir / ".fast-agent"
+    home = project_dir / (configured_home or ".fast-agent")
     _write_overlay(
         home,
         "picker-overlay.yaml",
@@ -1076,7 +1079,7 @@ metadata:
 
     previous_settings = get_settings()
     settings = Settings(home=configured_home)
-    settings._config_file = str(project_dir / "fastagent.config.yaml")
+    settings._config_file = str((home if config_in_home else project_dir) / "fastagent.config.yaml")
     update_global_settings(settings)
 
     work_dir = tmp_path / "work"

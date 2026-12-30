@@ -219,18 +219,16 @@ async def test_idle_slash_waits_but_immediate_control_can_run_while_warm_drains(
     store = SessionActivityStore()
     reducer = ActivityReducer(store)
     live = controller.LiveSessionController(store=store, reducer=reducer)
-    command_io = LiveCommandIO(store=store, reducer=reducer, agent_name=live.current_agent)
+    command_io = LiveCommandIO(
+        live_mode="scrollback", store=store, reducer=reducer, agent_name=live.current_agent
+    )
     stop = asyncio.Event()
     async with asyncio.timeout(2), asyncio.TaskGroup() as group:
         async with live.idle_cache_warming.idle(stop):
-            group.create_task(
-                live.dispatch_slash("/warm ping", mode="scrollback", command_io=command_io)
-            )
+            group.create_task(live.dispatch_slash("/warm ping", command_io=command_io))
             await stop.wait()
             assert not dispatched
-            await live.dispatch_mid_turn_slash(
-                "/interrupt", mode="scrollback", command_io=command_io
-            )
+            await live.dispatch_mid_turn_slash("/interrupt", command_io=command_io)
             assert dispatched == ["/interrupt"]
 
     assert dispatched == ["/interrupt", "/warm ping"]

@@ -1,3 +1,5 @@
+import json
+
 from mcp_types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent
 
 from fast_agent.constants import (
@@ -7,6 +9,7 @@ from fast_agent.constants import (
 )
 from fast_agent.history.tool_activities import (
     message_tool_call_count,
+    message_tool_counts,
     message_tool_error_count,
     remote_tool_activities,
     tool_activities_for_message,
@@ -208,3 +211,27 @@ def test_mixed_tool_activities_have_contiguous_order_without_mutating_message() 
     assert message.model_dump() == original
     assert tool_activities_for_message(message, tool_name_lookup={"local": "lookup"}) == activities
     assert [activity.order for activity in remote_tool_activities(message)] == [1, 2]
+
+
+def test_count_hosted_tool_search_once_and_preserve_a_single_mcp_failure() -> None:
+    blocks = [
+        {
+            "type": "server_tool_use",
+            "provider_tool_type": "tool_search_call",
+            "name": "tool_search",
+        },
+        {
+            "type": "server_tool_use",
+            "provider_tool_type": "tool_search_output",
+            "name": "tool_search",
+        },
+        {"type": "mcp_tool_use", "name": "lookup", "id": "c", "status": "failed"},
+        {"type": "mcp_tool_result", "tool_use_id": "c", "is_error": True},
+    ]
+    message = PromptMessageExtended(
+        role="assistant",
+        channels={
+            ANTHROPIC_SERVER_TOOLS_CHANNEL: [TextContent(type="text", text=json.dumps(blocks))]
+        },
+    )
+    assert message_tool_counts(message) == (2, 1)

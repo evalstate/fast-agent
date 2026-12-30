@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from fast_agent.command_actions.runtime import PluginRuntime
+    from fast_agent.commands.context import ModelReferenceSelection
 
 
 def _first_text(result: Any) -> str:
@@ -707,6 +708,7 @@ async def test_acp_plugins_command_add_and_remove_end_to_end(
             self,
             *,
             initial_provider: str | None = None,
+            reference: ModelReferenceSelection | None = None,
             default_model: str | None = None,
         ) -> str | None:
             del initial_provider, default_model

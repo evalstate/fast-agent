@@ -95,26 +95,6 @@ def _current_app_context() -> "Context | None":
         return None
 
 
-def _start_sampling_notification(server_name: str) -> None:
-    try:
-        from fast_agent.ui import notification_tracker
-
-        notification_tracker.start_sampling(server_name)
-    except Exception:
-        # Don't let notification tracking break sampling
-        pass
-
-
-def _end_sampling_notification(server_name: str) -> None:
-    try:
-        from fast_agent.ui import notification_tracker
-
-        notification_tracker.end_sampling(server_name)
-    except Exception:
-        # Don't let notification tracking break sampling
-        pass
-
-
 def resolve_auto_sampling_enabled(app_context: "Context | None") -> bool:
     if app_context is None or app_context.config is None or app_context.config.mcp is None:
         return True
@@ -240,9 +220,6 @@ async def sample(
         CreateMessageResult for final answers, or
         CreateMessageResultWithTools when the LLM wants to use tools
     """
-    # Get server name for notification tracking
-    _start_sampling_notification(server_name)
-
     try:
         selection = _select_sampling_model(
             server_config=server_config,
@@ -299,8 +276,6 @@ async def sample(
             code=INTERNAL_ERROR,
             message=f"Error in sampling: {e!s}",
         )
-    finally:
-        _end_sampling_notification(server_name)
 
 
 def sampling_agent_config(

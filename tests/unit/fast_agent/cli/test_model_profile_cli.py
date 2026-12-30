@@ -186,6 +186,9 @@ def _patch_local_llamacpp_discovery(
     models = (listing,)
     if with_multiple_tty_models:
         models = (listing, replace(listing, model_id="other.gguf"))
+        monkeypatch.setattr(
+            "fast_agent.ui.terminal_streams.supports_interactive_live", lambda: True
+        )
     catalog = LlamaCppDiscoveryCatalog(
         endpoints=endpoints,
         models=models,
@@ -207,9 +210,6 @@ def _patch_local_llamacpp_discovery(
     )
 
     async def _fake_discover(*, url: str | None = None):
-        if with_multiple_tty_models:
-            monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
-            monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
         return catalog
 
     async def _fake_interrogate(*, catalog, model_id: str, autoload=None):

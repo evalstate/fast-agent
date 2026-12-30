@@ -7,7 +7,6 @@ from typing import Any, Literal
 from fast_agent.event_progress import ProgressAction
 from fast_agent.tool_activity_presentation import (
     ToolActivityFamily,
-    build_tool_activity_presentation,
     classify_tool_activity_family,
 )
 
@@ -195,53 +194,6 @@ def tool_family_for_item_type(item_type: str | None) -> ToolActivityFamily:
     return classify_tool_activity_family(tool_name="", provider_tool_type=item_type)
 
 
-def tool_presentation_payload(
-    *,
-    tool_name: str,
-    family: ToolActivityFamily,
-    phase: Literal["call", "result"],
-) -> dict[str, Any]:
-    presentation = build_tool_activity_presentation(
-        tool_name=tool_name,
-        family=family,
-        phase=phase,
-    )
-    return {
-        "presentation_family": presentation.family,
-        "preserve_details": presentation.preserve_sections,
-        "tool_display_name": presentation.display_name,
-    }
-
-
-def tool_event_payload(
-    *,
-    tool_name: str,
-    tool_use_id: str | None,
-    index: int,
-    family: ToolActivityFamily,
-    phase: Literal["call", "result"],
-    status: str | None = None,
-    chunk: str | None = None,
-) -> dict[str, Any]:
-    payload = {
-        "tool_name": tool_name,
-        "tool_use_id": tool_use_id,
-        "index": index,
-    }
-    payload.update(
-        tool_presentation_payload(
-            tool_name=tool_name,
-            family=family,
-            phase=phase,
-        )
-    )
-    if status is not None:
-        payload["status"] = status
-    if chunk is not None:
-        payload["chunk"] = chunk
-    return payload
-
-
 def tool_stream_log_record(
     *,
     agent_name: str | None,
@@ -269,10 +221,21 @@ def tool_stream_log_record(
     return message, data
 
 
-def fallback_tool_spec(item: Any, index: int) -> tuple[str, str, ToolActivityFamily]:
-    item_type = responses_item_type(item)
-    return (
-        responses_tool_name(item),
-        responses_tool_use_id(item, index),
-        tool_family_for_item_type(item_type),
-    )
+def responses_tool_status(
+    item: Any, family: ToolActivityFamily, *, deferred: str | None = None
+) -> str | None:
+    """Resolve a final hosted item for both stream listeners and retained history."""
+    if family == "tool":
+        return None  # Only the local function's arguments have finished streaming.
+    # MCP can return an error object without a status. Keep its details private.
+    if _raw_item_value(item, "error"):
+        return "failed"
+    status = _string_item_value(item, "status")
+    if status in _TOOL_STOP_STATUSES:
+        return status
+    if deferred:
+        return deferred
+    # A final McpListTools item has tools and an optional error, but no status.
+    if family == "remote_tool_listing" and status is None:
+        return "completed"
+    return status

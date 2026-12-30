@@ -505,28 +505,6 @@ class ModelSwitchCommand(CommandBase):
 
 
 @dataclass(frozen=True, slots=True)
-class InterruptCommand(CommandBase):
-    """Represents a Ctrl+C user interrupt captured by the prompt layer."""
-
-    kind: Literal["interrupt"] = "interrupt"
-
-
-@dataclass(frozen=True, slots=True)
-class EOFCommand(CommandBase):
-    """Represents a Ctrl+D end-of-file event captured by the prompt layer."""
-
-    kind: Literal["eof"] = "eof"
-
-
-@dataclass(frozen=True, slots=True)
-class EventWakeCommand(CommandBase):
-    """Represents an MCP event that ended an idle prompt to start a turn."""
-
-    buffer_text: str = ""
-    kind: Literal["event_wake"] = "event_wake"
-
-
-@dataclass(frozen=True, slots=True)
 class UnknownCommand(CommandBase):
     command: str
     kind: Literal["unknown_command"] = "unknown_command"
@@ -604,9 +582,6 @@ CommandPayload = (
     | ModelXSearchCommand
     | ModelWebFetchCommand
     | ModelSwitchCommand
-    | InterruptCommand
-    | EOFCommand
-    | EventWakeCommand
     | CommandError
     | UnknownCommand
 )

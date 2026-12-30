@@ -19,6 +19,7 @@ from fast_agent.mcp.helpers.content_helpers import get_text
 from fast_agent.tool_activity_presentation import (
     ToolActivityFamily,
     build_tool_activity_presentation,
+    hosted_tool_outcome,
 )
 
 if TYPE_CHECKING:
@@ -93,32 +94,19 @@ def tool_activities_for_message(
         )
         order += 1
 
-    for remote_activity in remote_tool_activities(message):
-        remote_activity.order = order
-        activities.append(remote_activity)
-        order += 1
+    calls, results = _history_tool_payloads(message)
+    for activity in _provider_activities([*calls, *results.values()]):
+        activity.order = len(activities)
+        activities.append(activity)
 
     return activities
 
 
 def remote_tool_activities(message: "PromptMessageExtended") -> list[ToolActivity]:
-    payloads = _remote_tool_payloads(message)
-    if not payloads:
-        return []
-
-    activities: list[ToolActivity] = []
-    tool_names_by_id: dict[str, str] = {}
-
-    for order, payload in enumerate(payloads):
-        activity = _activity_from_remote_payload(
-            payload,
-            order=order,
-            tool_names_by_id=tool_names_by_id,
-        )
-        if activity is not None:
-            activities.append(activity)
-
-    return activities
+    """Runtime cards for remote tools. Web calls already have a dedicated renderer."""
+    return _provider_activities(
+        [p for p in _provider_tool_payloads(message) if _is_remote_activity_payload(p)]
+    )
 
 
 def tool_invocation_counts(messages: Sequence[PromptMessageExtended]) -> Counter[str]:
@@ -166,20 +154,107 @@ def tool_invocation_counts(messages: Sequence[PromptMessageExtended]) -> Counter
     return counts
 
 
-def message_tool_call_count(message: "PromptMessageExtended") -> int:
-    return sum(1 for activity in tool_activities_for_message(message) if activity.kind == "call")
+def _history_tool_payloads(
+    message: PromptMessageExtended,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Pair terminal outcomes with calls, even when a provider omits a result block."""
+    calls: list[dict[str, Any]] = []
+    results: dict[str, dict[str, Any]] = {}
+    for block in _provider_tool_payloads(message):
+        if block.get("provider_tool_type") == "tool_search_output":
+            tool_id = block.get("call_id")
+            block = {
+                "type": "tool_search_output",
+                "tool_use_id": tool_id,
+                "status": block.get("status"),
+            }
+        elif block["type"] in ("server_tool_use", "mcp_tool_use"):
+            if isinstance(block.get("name"), str) and block["name"]:
+                calls.append(block)
+            continue
+        else:
+            tool_id = block.get("tool_use_id")
+        if isinstance(tool_id, str):
+            results[tool_id] = block
+
+    # These are decoded copies. Never rewrite the original provider replay channel.
+    for order, call in enumerate(calls):
+        tool_id = _provider_call_id(call, order)
+        result = results.get(tool_id)
+        outcome = hosted_tool_outcome(call)
+        if result is not None and outcome != "failed":
+            outcome = hosted_tool_outcome(result)
+        elif result is None and outcome == "completed" and call.get("status") != "completed":
+            continue  # A call without a result or terminal status is still pending.
+        if result is None:
+            result = results[tool_id] = {"type": "tool_result", "tool_use_id": tool_id}
+        call["status"] = result["status"] = outcome
+    return calls, results
 
 
-def message_tool_error_count(
-    message: "PromptMessageExtended",
-    *,
-    tool_name_lookup: Mapping[str, str] | None = None,
-) -> int:
-    return sum(
-        1
-        for activity in tool_activities_for_message(message, tool_name_lookup=tool_name_lookup)
-        if activity.kind == "result" and activity.is_error
-    )
+def _provider_call_id(call: dict[str, Any], order: int) -> str:
+    tool_id = call.get("id")
+    if call.get("provider_tool_type") == "tool_search_call":
+        tool_id = call.get("call_id") or tool_id
+    return tool_id if isinstance(tool_id, str) and tool_id else f"provider-{call['name']}-{order}"
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderToolUse:
+    """One hosted step, including any result returned in the same response."""
+
+    name: str
+    tool_use_id: str | None
+    status: str | None
+    arguments: dict[str, Any]
+    result: CallToolResult | None
+
+
+def provider_tool_uses(message: PromptMessageExtended) -> list[ProviderToolUse]:
+    calls, results = _history_tool_payloads(message)
+    uses = []
+    for order, call in enumerate(calls):
+        name, _ = _remote_tool_name(call)
+        assert name is not None
+        key = _provider_call_id(call, order)
+        result = results.get(key)
+        arguments = _arguments_from_payload(call)
+        queries = call.get("queries")
+        if isinstance(queries, list):
+            query = "\n".join(q for q in queries if isinstance(q, str))
+            if query:
+                arguments["query"] = query
+        uses.append(
+            ProviderToolUse(
+                name=name,
+                tool_use_id=key if call.get("id") or call.get("call_id") else None,
+                status=call.get("status"),
+                arguments=arguments,
+                result=_result_from_payload(result) if result else None,
+            )
+        )
+    return uses
+
+
+def provider_tool_usage(message: PromptMessageExtended) -> tuple[list[dict[str, Any]], int]:
+    """Count each hosted call and failed result once, including trimmed history."""
+    calls, results = _history_tool_payloads(message)
+    return calls, sum(hosted_tool_outcome(result) != "completed" for result in results.values())
+
+
+def message_tool_counts(message: PromptMessageExtended) -> tuple[int, int]:
+    """Count both local and provider calls, including failed results in trimmed history."""
+    hosted, errors = provider_tool_usage(message)
+    errors += sum(bool(result.is_error) for result in (message.tool_results or {}).values())
+    return len(message.tool_calls or {}) + len(hosted), errors
+
+
+def message_tool_call_count(message: PromptMessageExtended) -> int:
+    return message_tool_counts(message)[0]
+
+
+def message_tool_error_count(message: PromptMessageExtended) -> int:
+    return message_tool_counts(message)[1]
 
 
 def display_remote_tool_activities(
@@ -189,6 +264,9 @@ def display_remote_tool_activities(
     name: str | None = None,
     truncate_content: bool = True,
 ) -> bool:
+    # Live projects all hosted activities together in provider order with the message.
+    if getattr(display, "consumes_streamed_assistant_message", False):
+        return False
     activities = remote_tool_activities(message)
     if not activities:
         return False
@@ -228,149 +306,81 @@ def _remote_tool_name(payload: Mapping[str, Any]) -> tuple[str | None, str | Non
     return raw_name, None
 
 
-def _activity_from_remote_payload(
-    payload: Mapping[str, Any],
-    *,
-    order: int,
-    tool_names_by_id: dict[str, str],
-) -> ToolActivity | None:
-    block_type = payload.get("type")
-    if block_type == "mcp_tool_use":
-        return _mcp_tool_use_activity(
-            payload,
-            order=order,
-            tool_names_by_id=tool_names_by_id,
+def _provider_activities(payloads: list[dict[str, Any]]) -> list[ToolActivity]:
+    activities: list[ToolActivity] = []
+    names: dict[str, str] = {}
+    for order, payload in enumerate(payloads):
+        is_call = payload["type"] in ("mcp_tool_use", "server_tool_use")
+        if is_call:
+            tool_name, server_name = _remote_tool_name(payload)
+            if tool_name is None:
+                continue
+            tool_use_id = _provider_call_id(payload, order)
+            names[tool_use_id] = tool_name
+        else:
+            tool_use_id = payload.get("tool_use_id")
+            if not isinstance(tool_use_id, str):
+                continue
+            tool_name = names.get(tool_use_id, tool_use_id)
+            server_name = tool_name.split("/", 1)[0] if "/" in tool_name else None
+        activities.append(
+            ToolActivity(
+                kind="call" if is_call else "result",
+                tool_use_id=tool_use_id,
+                tool_name=tool_name,
+                order=order,
+                arguments=_arguments_from_payload(payload) if is_call else None,
+                result=None if is_call else _result_from_payload(payload),
+                is_remote=True,
+                family="remote_tool",
+                server_name=server_name,
+            )
         )
-    if block_type == "mcp_tool_result":
-        return _mcp_tool_result_activity(
-            payload,
-            order=order,
-            tool_names_by_id=tool_names_by_id,
-        )
-    if block_type == "server_tool_use":
-        return _server_tool_use_activity(payload, order=order)
-    return None
+    return activities
 
 
-def _mcp_tool_use_activity(
-    payload: Mapping[str, Any],
-    *,
-    order: int,
-    tool_names_by_id: dict[str, str],
-) -> ToolActivity | None:
-    tool_use_id = payload.get("id")
-    tool_name, server_name = _remote_tool_name(payload)
-    if not isinstance(tool_use_id, str) or tool_name is None:
-        return None
-
-    arguments = payload.get("input")
-    if not isinstance(arguments, Mapping):
-        arguments = {}
-
-    tool_names_by_id[tool_use_id] = tool_name
-    return ToolActivity(
-        kind="call",
-        tool_use_id=tool_use_id,
-        tool_name=tool_name,
-        order=order,
-        arguments=dict(arguments),
-        is_remote=True,
-        family="remote_tool",
-        server_name=server_name,
+def is_server_tool_trace_payload(payload: Mapping[str, Any] | None) -> bool:
+    """Recognize provider calls and their result blocks for replay and display."""
+    kind = payload.get("type") if payload else None
+    return kind in ("server_tool_use", "mcp_tool_use") or (
+        isinstance(kind, str) and kind.endswith("_tool_result")
     )
 
 
-def _mcp_tool_result_activity(
-    payload: Mapping[str, Any],
-    *,
-    order: int,
-    tool_names_by_id: Mapping[str, str],
-) -> ToolActivity | None:
-    tool_use_id = payload.get("tool_use_id")
-    if not isinstance(tool_use_id, str):
-        return None
-
-    tool_name = tool_names_by_id.get(tool_use_id, tool_use_id)
-    server_name = tool_name.split("/", 1)[0] if "/" in tool_name else None
-    return ToolActivity(
-        kind="result",
-        tool_use_id=tool_use_id,
-        tool_name=tool_name,
-        order=order,
-        result=_result_from_payload(payload),
-        is_remote=True,
-        family="remote_tool",
-        server_name=server_name,
-    )
-
-
-def _server_tool_use_activity(
-    payload: Mapping[str, Any],
-    *,
-    order: int,
-) -> ToolActivity | None:
-    if payload.get("provider_tool_type") != "x_search_call":
-        return None
-
-    tool_use_id = payload.get("id")
-    raw_name = payload.get("name")
-    if not isinstance(tool_use_id, str) or not isinstance(raw_name, str):
-        return None
-
-    return ToolActivity(
-        kind="call",
-        tool_use_id=tool_use_id,
-        tool_name=raw_name,
-        order=order,
-        arguments=_arguments_from_payload(payload),
-        is_remote=True,
-        family="remote_tool",
-    )
-
-
-def _remote_tool_payloads(message: "PromptMessageExtended") -> list[dict[str, Any]]:
+def _provider_tool_payloads(message: PromptMessageExtended) -> list[dict[str, Any]]:
+    """Pick one representation of each response, preferring the original block order."""
     channels = message.channels
-    if channels is None:
+    if not channels:
         return []
-
-    raw_payloads = _decode_channel_payloads(channels.get(ANTHROPIC_ASSISTANT_RAW_CONTENT))
-    raw_remote_payloads = [
-        payload for payload in raw_payloads if _is_remote_activity_payload(payload)
-    ]
-    if raw_remote_payloads:
-        return raw_remote_payloads
-
-    fallback_payloads = _decode_channel_payloads(channels.get(ANTHROPIC_SERVER_TOOLS_CHANNEL))
-    return [payload for payload in fallback_payloads if _is_remote_activity_payload(payload)]
+    for name in (ANTHROPIC_ASSISTANT_RAW_CONTENT, ANTHROPIC_SERVER_TOOLS_CHANNEL):
+        blocks = [
+            p for p in channel_payloads(channels.get(name)) if is_server_tool_trace_payload(p)
+        ]
+        if blocks:
+            return blocks
+    return []
 
 
-def _decode_channel_payloads(blocks: Sequence[Any] | None) -> list[dict[str, Any]]:
-    if not blocks:
-        return []
-
+def channel_payloads(blocks: Sequence[object] | None) -> list[dict[str, Any]]:
+    """Read JSON objects or arrays of objects from provider metadata blocks."""
     payloads: list[dict[str, Any]] = []
-    for block in blocks:
-        raw_text = get_text(block)
-        if not raw_text:
+    for block in blocks or ():
+        raw_text = getattr(block, "text", None) or get_text(block)
+        if not isinstance(raw_text, str):
             continue
         try:
             payload = json.loads(raw_text)
-        except Exception:
+        except json.JSONDecodeError:
             continue
         if isinstance(payload, dict):
             payloads.append(payload)
+        elif isinstance(payload, list):
+            payloads.extend(item for item in payload if isinstance(item, dict))
     return payloads
 
 
-def _is_mcp_payload(payload: Mapping[str, Any]) -> bool:
-    block_type = payload.get("type")
-    return block_type in ("mcp_tool_use", "mcp_tool_result")
-
-
 def _is_remote_activity_payload(payload: Mapping[str, Any]) -> bool:
-    if _is_mcp_payload(payload):
-        return True
-    return (
+    return payload.get("type") in ("mcp_tool_use", "mcp_tool_result") or (
         payload.get("type") == "server_tool_use"
         and payload.get("provider_tool_type") == "x_search_call"
     )
@@ -392,17 +402,14 @@ def _arguments_from_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     return {}
 
 
-def _result_from_payload(payload: Mapping[str, Any]) -> CallToolResult:
-    raw_content = payload.get("content")
+def _result_from_payload(payload: dict[str, Any]) -> CallToolResult:
+    # Web and code execution result blocks can contain encrypted provider state.
+    raw_content = payload.get("content") if payload.get("type") == "mcp_tool_result" else None
     content: list[ContentBlock] = []
     if isinstance(raw_content, Sequence) and not isinstance(raw_content, (str, bytes)):
         content.extend(_content_from_payload(item) for item in raw_content)
 
-    raw_is_error = payload.get("isError")
-    if not isinstance(raw_is_error, bool):
-        raw_is_error = payload.get("is_error")
-
-    return CallToolResult(content=content, is_error=bool(raw_is_error))
+    return CallToolResult(content=content, is_error=hosted_tool_outcome(payload) != "completed")
 
 
 def _content_from_payload(payload: object) -> ContentBlock:

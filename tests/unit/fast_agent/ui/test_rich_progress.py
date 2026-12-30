@@ -270,6 +270,32 @@ class TestStopPreventsResume:
         display.start()
         assert display._stopped is False
         assert display._paused is False
+        display.stop()
+
+    @pytest.mark.parametrize(
+        "progress_first", [False, True], ids=["stream-first", "progress-first"]
+    )
+    def test_progress_restarts_after_an_overlapping_stream(self, progress_first: bool) -> None:
+        buffer = io.StringIO()
+        console = Console(file=buffer, force_terminal=True, width=96)
+        display = RichProgressDisplay(console=console)
+        try:
+            if progress_first:
+                display.start()
+            with Live("streaming", console=console, auto_refresh=False):
+                if not progress_first:
+                    display.start()
+                display.stop()
+                if progress_first:
+                    display.start()
+                    display.update(_make_event(target="overlap"))
+            if not progress_first:
+                display.start()
+            display.update(_make_event(target="next-agent"))
+            display.print_transcript(console, Text("transcript"))
+            assert "next-agent" in buffer.getvalue()
+        finally:
+            display.stop()
 
     def test_stop_before_start_does_not_emit_blank_line(self) -> None:
         display, buffer = _make_buffered_display()
@@ -279,6 +305,50 @@ class TestStopPreventsResume:
         assert display._stopped is True
         assert display._paused is True
         assert buffer.getvalue() == ""
+
+
+@pytest.mark.parametrize("pause_first", [False, True], ids=["stop", "pause"])
+def test_hiding_active_progress_keeps_redirected_output_empty(pause_first: bool) -> None:
+    display, output = _make_buffered_display()
+    display.start()
+    try:
+        display.update(_make_event())
+        if pause_first:
+            display.pause()
+    finally:
+        display.stop()
+
+    assert output.getvalue() == ""
+
+
+@pytest.mark.parametrize("state", ["unused", "started", "paused", "deferred", "stopped"])
+def test_modal_prompt_restores_only_previously_active_progress(state: str) -> None:
+    display, output = _make_buffered_display()
+    if state != "unused":
+        display.start()
+    if state in {"paused", "deferred"}:
+        display.pause()
+    if state == "deferred":
+        display.resume(debounce_seconds=30)
+    if state == "stopped":
+        display.stop()
+
+    try:
+        with pytest.raises(ValueError, match="prompt failed"):
+            with display.paused():
+                with display.paused():
+                    assert display.is_modal_paused
+                    display.update(_make_event())
+                    assert not display._progress.live.is_started
+                assert display.is_modal_paused
+                assert not display._progress.live.is_started
+                raise ValueError("prompt failed")
+        assert not display.is_modal_paused
+        assert display._progress.live.is_started == (state in {"started", "deferred"})
+        if state == "unused":
+            assert output.getvalue() == ""
+    finally:
+        display.stop()
 
 
 class TestPauseResumeOrdering:
@@ -2111,26 +2181,6 @@ class TestThreadSafety:
 
         display.stop()
         assert errors == [], f"Concurrent operations raised: {errors}"
-
-
-def test_queued_input_line_is_shown_only_beside_visible_rows(monkeypatch) -> None:
-    from fast_agent.ui.progress import display as progress_module
-
-    display = _make_display()
-    monkeypatch.setattr(progress_module, "queued_input_count", lambda: 1)
-
-    def rendered() -> str:
-        console = Console(file=io.StringIO(), width=100)
-        for renderable in display._progress.get_renderables():
-            console.print(renderable)
-        return console.file.getvalue()  # ty: ignore[missing-attribute]
-
-    assert "queued" not in rendered()  # no rows yet
-    display.update(_make_event())
-    assert "⧗ 1 queued" in rendered()
-    for task in display._progress.tasks:  # what pause() does before stopping
-        task.visible = False
-    assert "queued" not in rendered()
 
 
 def test_progress_rows_do_not_pad_trailing_spaces_to_console_width() -> None:

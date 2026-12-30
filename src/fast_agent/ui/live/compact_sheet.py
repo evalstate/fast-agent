@@ -45,7 +45,14 @@ def _buttons(frame: SheetFrame) -> SheetFrame:
     nav.extend(h for h in frame.hints if h.key == "enter")
     if not nav:
         nav, actions = actions, []
-    return replace(frame, compact_controls=True, hints=tuple(nav), compact_actions=tuple(actions))
+    # Two-line tap targets must highlight the full width of both rows.
+    return replace(
+        frame,
+        compact_controls=True,
+        fit_rows=False,
+        hints=tuple(nav),
+        compact_actions=tuple(actions),
+    )
 
 
 @dataclass(slots=True)

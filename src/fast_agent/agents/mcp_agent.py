@@ -740,7 +740,7 @@ class McpAgent(ABC, ToolAgent):
             )
             if formatted_skills and formatted_skills not in new_instruction:
                 warning_message = f"[dim]Agent '{self._name}' skills are configured but no {{{{agentSkills}}}} in system prompt.[/dim]"
-                self._record_warning(warning_message, surface="startup_once")
+                self._record_warning(warning_message)
 
         self.logger.debug(f"Applied instruction templates for agent {self._name}")
 
@@ -951,23 +951,12 @@ class McpAgent(ABC, ToolAgent):
     def _filesystem_runtime(self, runtime: FilesystemRuntime | None) -> None:
         self._shell.filesystem_runtime = runtime
 
-    def _record_warning(
-        self,
-        message: str,
-        *,
-        surface: Literal["runtime_toolbar", "startup_once"] = "runtime_toolbar",
-    ) -> None:
+    def _record_warning(self, message: str) -> None:
         if message in self._warning_messages_seen:
             return
         self._warning_messages_seen.add(message)
         self._warnings.append(message)
         self.logger.warning(message)
-        try:
-            from fast_agent.ui import notification_tracker
-
-            notification_tracker.add_warning(message, surface=surface)
-        except Exception:
-            pass
 
     @property
     def warnings(self) -> list[str]:
@@ -3014,7 +3003,6 @@ class McpAgent(ABC, ToolAgent):
                 self._record_warning(
                     "Ignoring the legacy herdr plugin tools. Use herdr.enabled to configure "
                     "native Herdr tools instead.",
-                    surface="startup_once",
                 )
                 continue
             desired[spec.name] = spec

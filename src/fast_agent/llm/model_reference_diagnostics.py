@@ -274,7 +274,7 @@ def _collect_reference(
                 priority=priority,
                 status="missing",
                 current_value=None,
-                summary="Referenced model reference is not configured.",
+                summary="Choose a model for this reference.",
                 reference=detail,
             )
         return

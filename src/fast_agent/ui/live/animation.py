@@ -7,12 +7,11 @@ import math
 import random
 import time
 
-# Exact 110ms per-frame cadence matching classic fast-agent `_BRAILLE_DENSE["interval"] = 110`.
 SPINNER_FRAME_SECONDS: float = 0.110
 
 
 def current_spinner_tick(now: float | None = None) -> int:
-    """Return the monotonic 110ms spinner frame index matching classic fast-agent."""
+    """Return the monotonic 110ms spinner frame index."""
     ts = time.monotonic() if now is None else now
     return int(ts / SPINNER_FRAME_SECONDS)
 

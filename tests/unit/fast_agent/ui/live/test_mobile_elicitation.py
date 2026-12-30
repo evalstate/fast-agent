@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import pytest
 from rich.cells import cell_len
 
-from fast_agent.ui.live.command_io import parse_elicitation_schema
+from fast_agent.human_input.elicitation_validation import parse_elicitation_field_specs
 from fast_agent.ui.live.model import ElicitationSheetRequest, SessionActivityStore
 from fast_agent.ui.live.sheets import WorkbenchSheetWidget
 from fast_agent.ui.live.workbench_app import WorkbenchApp
@@ -56,7 +56,7 @@ async def test_mobile_form_taps_focus_and_explicit_controls_edit_and_submit() ->
         server_name="files",
         agent_name="dev",
         message=message,
-        fields=parse_elicitation_schema(schema, default_prompt=message),
+        fields=parse_elicitation_field_specs(schema, default_prompt=message),
     )
     app = WorkbenchApp(store=SessionActivityStore(), default_agent="dev")
     async with app.run_test(size=(45, 18)) as pilot:
@@ -117,7 +117,7 @@ async def test_mobile_multiline_focus_and_decline_at_nonfinal_caret() -> None:
         server_name="files",
         agent_name="dev",
         message=message,
-        fields=parse_elicitation_schema(schema, default_prompt=message),
+        fields=parse_elicitation_field_specs(schema, default_prompt=message),
     )
     app = WorkbenchApp(store=SessionActivityStore(), default_agent="dev")
     async with app.run_test(size=(45, 18)) as pilot:
@@ -184,3 +184,27 @@ async def test_mobile_url_consent_link_copy_review_accept_or_cancel(size: tuple[
         await _tap(app, pilot, "cancel")
         assert (await asyncio.wait_for(task, timeout=2)).action == "cancel"
         assert copied == [url]
+
+
+@pytest.mark.asyncio
+async def test_mobile_long_form_question_pages_preserve_input() -> None:
+    request = ElicitationSheetRequest(
+        request_id="long",
+        server_name="files",
+        agent_name="dev",
+        message="\n".join(f"Permission {i:02}" for i in range(22)),
+        fields=parse_elicitation_field_specs(None),
+    )
+    app = WorkbenchApp(store=SessionActivityStore(), default_agent="dev")
+    async with app.run_test(size=(45, 18)) as pilot:
+        task = asyncio.create_task(app.request_elicitation(request))
+        await pilot.pause()
+        first = _target(app, "Permission 00")
+        await pilot.press(*"ready")
+        await _tap(app, pilot, "PgUp")
+        _target(app, "Permission 21")
+        await _tap(app, pilot, "PgDn")
+        assert _target(app, "Permission 00") == first
+        await _tap(app, pilot, "submit")
+        answer = await asyncio.wait_for(task, timeout=2)
+        assert answer.data == {"response": "ready"}

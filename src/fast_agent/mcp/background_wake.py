@@ -18,7 +18,7 @@ from mcp_types import TextContent
 from fast_agent.constants import MCP_EVENTS_BLOCK_META, MCP_TASKS_BLOCK_META
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Sequence
 
     from fast_agent.types import PromptMessageExtended
 
@@ -35,18 +35,6 @@ DEFAULT_MAX_CONSECUTIVE_WAKES = 100
 
 # Pure-data owner-keyed pending MCP event count store (import-order-independent, zero UI imports).
 _mcp_event_counts: dict[tuple[str | None, str | None], int] = {}
-_mcp_event_invalidation_hook: Callable[[], None] | None = None
-
-
-def set_mcp_event_invalidation_hook(hook: Callable[[], None] | None) -> None:
-    """Register an optional UI invalidation callback when pending event counts change."""
-    global _mcp_event_invalidation_hook
-    _mcp_event_invalidation_hook = hook
-
-
-def _notify_invalidation() -> None:
-    if _mcp_event_invalidation_hook is not None:
-        _mcp_event_invalidation_hook()
 
 
 def record_mcp_event_count(
@@ -65,14 +53,6 @@ def record_mcp_event_count(
         _mcp_event_counts[key] = normalized
     else:
         _mcp_event_counts.pop(key, None)
-    _notify_invalidation()
-
-
-def increment_mcp_event_count(server_name: str, *, owner: str | None = None) -> None:
-    """Increment the pending MCP event count for a server waiting for the next model call."""
-    key = (owner, server_name)
-    _mcp_event_counts[key] = _mcp_event_counts.get(key, 0) + 1
-    _notify_invalidation()
 
 
 def clear_mcp_event_counts(
@@ -89,8 +69,6 @@ def clear_mcp_event_counts(
     removed = 0
     for key in matching:
         removed += _mcp_event_counts.pop(key, 0)
-    if removed:
-        _notify_invalidation()
     return removed
 
 

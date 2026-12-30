@@ -16,7 +16,7 @@ from fast_agent.ui.interactive_shell import (
     _PtyCleanupState,
     _update_alt_screen_state,
     _windows_shell_token,
-    run_interactive_shell_command,
+    run_interactive_shell_with_meta,
 )
 
 
@@ -34,10 +34,10 @@ def test_interactive_shell_prefers_pty_reads_typed_shell_setting(monkeypatch) ->
     assert not _interactive_shell_prefers_pty()
 
 
-def test_run_interactive_shell_command_captures_output() -> None:
+def test_run_interactive_shell_with_meta_captures_output() -> None:
     command = _python_shell_command("print('hello from shell')")
 
-    result = run_interactive_shell_command(command, show_output=False)
+    result = run_interactive_shell_with_meta(command, show_output=False).result
 
     assert result.exit_code == 0
     assert "hello from shell" in result.stdout
@@ -51,7 +51,7 @@ def test_pipe_output_that_is_not_utf8_decodes_with_the_locale_encoding(monkeypat
         "import sys; sys.stdout.buffer.write(b'caf\\xe9\\n' + 'café\\n'.encode())"
     )
 
-    result = run_interactive_shell_command(command, show_output=False)
+    result = run_interactive_shell_with_meta(command, show_output=False).result
 
     assert result.stdout.splitlines() == ["café", "café"]
 
@@ -74,7 +74,7 @@ def test_pipe_output_left_after_the_shell_exits_is_not_dropped(monkeypatch) -> N
     monkeypatch.setattr(_CapturedShellOutput, "append", slow_append)
     command = _python_shell_command("print('one'); print('two'); print('three')")
 
-    result = run_interactive_shell_command(command, show_output=False)
+    result = run_interactive_shell_with_meta(command, show_output=False).result
 
     assert result.stdout.splitlines() == ["one", "two", "three"]
 
@@ -84,9 +84,9 @@ def test_pipe_returns_when_a_background_job_keeps_the_pipe_open(monkeypatch) -> 
     _use_pipe(monkeypatch)
     started = time.monotonic()
 
-    result = run_interactive_shell_command(
+    result = run_interactive_shell_with_meta(
         "echo start; sleep 30 & echo $!; echo end", show_output=False
-    )
+    ).result
     elapsed = time.monotonic() - started
     start, pid, end = result.stdout.splitlines()
     os.kill(int(pid), signal.SIGTERM)  # closes the pipe and ends the reader
@@ -96,14 +96,14 @@ def test_pipe_returns_when_a_background_job_keeps_the_pipe_open(monkeypatch) -> 
     assert (start, end) == ("start", "end")
 
 
-def test_run_interactive_shell_command_truncates_captured_output() -> None:
+def test_run_interactive_shell_with_meta_truncates_captured_output() -> None:
     command = _python_shell_command("print('x' * 32)")
 
-    result = run_interactive_shell_command(
+    result = run_interactive_shell_with_meta(
         command,
         max_output_chars=8,
         show_output=False,
-    )
+    ).result
 
     assert result.exit_code == 0
     assert len(result.stdout) == 8
@@ -156,12 +156,12 @@ def test_run_interactive_shell_restores_requested_scroll_region(
 
     pid, master_fd = pty.fork()
     if pid == 0:
-        result = run_interactive_shell_command(
+        result = run_interactive_shell_with_meta(
             _python_shell_command("pass"),
             show_output=False,
             echo_command=False,
             restore_scroll_region=restore_scroll_region,
-        )
+        ).result
         os._exit(result.exit_code)
 
     output = b""

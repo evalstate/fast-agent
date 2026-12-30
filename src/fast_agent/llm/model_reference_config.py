@@ -203,7 +203,9 @@ def resolve_model_reference_start_path(
     fallback_path: Path | None = None,
 ) -> Path:
     """Resolve the deterministic base path for model reference config discovery."""
-    return resolve_settings_start_path(settings, fallback_path=fallback_path)
+    return resolve_settings_start_path(
+        settings, fallback_path=fallback_path, relative_home=settings.home if settings else None
+    )
 
 
 def _discover_paths(

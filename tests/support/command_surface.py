@@ -7,12 +7,13 @@ from fast_agent.acp.slash_commands import SlashCommandHandler
 from fast_agent.agents.agent_types import AgentType
 from fast_agent.commands.context import StaticAgentProvider
 from fast_agent.core.fastagent import AgentInstance
-from fast_agent.ui.command_payloads import is_command_payload
-from fast_agent.ui.interactive.command_dispatch import DispatchResult, dispatch_command_payload
-from fast_agent.ui.prompt import parse_special_input
+from fast_agent.ui.live.command_io import (
+    LiveCommandIO,
+    LiveSlashOutcome,
+    dispatch_live_slash_command,
+)
 
 if TYPE_CHECKING:
-    from fast_agent.commands.protocols import HistoryEditableAgent
     from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 
 
@@ -160,56 +161,27 @@ class CommandSurfaceProvider(StaticAgentProvider):
         return list(self._detached_mcp_servers)
 
 
-@dataclass
-class CommandSurfaceOwner:
-    agent_types: dict[str, AgentType] = field(default_factory=dict)
-
-    def _get_agent_or_warn(
-        self,
-        prompt_provider: CommandSurfaceProvider,
-        agent_name: str,
-    ) -> CommandSurfaceAgent | None:
-        try:
-            return prompt_provider._agent(agent_name)
-        except KeyError:
-            return None
-
-    def _get_history_agent_or_warn(
-        self,
-        prompt_provider: CommandSurfaceProvider,
-        agent_name: str,
-    ) -> HistoryEditableAgent | None:
-        agent = self._get_agent_or_warn(prompt_provider, agent_name)
-        if agent is None:
-            return None
-        return cast("HistoryEditableAgent", agent)
-
-
-def merge_pinned_agents(agent_names: list[str]) -> list[str]:
-    return agent_names
-
-
-async def dispatch_tui_command(
+async def dispatch_live_command(
     raw_input: str,
     *,
-    owner: CommandSurfaceOwner,
     prompt_provider: CommandSurfaceProvider,
     agent_name: str = "main",
-    buffer_prefill: str = "",
     session_manager: Any | None = None,
-) -> DispatchResult:
-    parsed = parse_special_input(raw_input)
-    assert is_command_payload(parsed)
-    return await dispatch_command_payload(
-        cast("Any", owner),
-        parsed,
-        prompt_provider=cast("Any", prompt_provider),
-        agent=agent_name,
+    quiet_send_func: Any | None = None,
+) -> LiveSlashOutcome:
+    display = prompt_provider._agent(agent_name).display
+    io = LiveCommandIO(
+        agent_name=agent_name,
+        emit_callback=lambda message: display.messages.append(message.plain_text()),
+    )
+    return await dispatch_live_slash_command(
+        raw_input,
+        prompt_provider=prompt_provider,
+        current_agent=agent_name,
         available_agents=prompt_provider.agent_names(),
-        available_agents_set=set(prompt_provider.agent_names()),
-        merge_pinned_agents=merge_pinned_agents,
-        buffer_prefill=buffer_prefill,
+        io=io,
         session_manager=session_manager,
+        quiet_send_func=quiet_send_func,
     )
 
 

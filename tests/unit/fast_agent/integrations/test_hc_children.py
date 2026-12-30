@@ -19,12 +19,10 @@ from fast_agent.integrations.hc_children import (
     read_hc_attachments,
     unwrap_hc_message,
 )
-from fast_agent.ui.interactive_prompt import _turn_end_line_text
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from fast_agent.core.agent_app import AgentApp
     from fast_agent.types import PromptMessageExtended
 
 # A stand-in for the hc CLI: answers `wait <parent> --children` and `get <t>` from a JSON file.
@@ -155,21 +153,6 @@ def test_only_input_delivered_by_hc_gets_an_hc_heading(
     assert hc_message_heading(texts) == heading
 
 
-def test_turn_end_lines_weight_the_state_nothing_will_resume() -> None:
-    lines = format_turn_end_lines(
-        HcAttachments(resuming=(HcChild("t2"),), services=1), background_processes=2
-    )
-    waiting, trap = (_turn_end_line_text(line) for line in lines)
-
-    assert waiting.plain == lines[0]
-    assert [(waiting.plain[span.start : span.end], span.style) for span in waiting.spans] == [
-        ("⧗", "cyan"),
-        (lines[0].removeprefix("⧗"), "dim"),
-    ]
-    assert trap.style == "yellow"
-    assert _turn_end_line_text("hc · 1 service running").style == "dim"
-
-
 def test_wait_clock_runs_while_children_will_resume_the_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -280,69 +263,9 @@ def test_turn_end_lines_and_status_summary_include_event_waits() -> None:
     )
 
 
-@pytest.mark.asyncio
-async def test_refresh_session_attachments_reports_event_waits_outside_hc(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from typing import cast
-
-    from fast_agent.commands.context import StaticAgentProvider
-    from fast_agent.ui.prompt import input as prompt_input
-
-    monkeypatch.delenv("HC_TERMINAL_ID", raising=False)
-    monkeypatch.delenv("HC_TERMINAL_SOCKET", raising=False)
-    reported: list[str | None] = []
-    monkeypatch.setattr(prompt_input, "report_session_attached", reported.append)
-
-    from fast_agent.mcp.background_wake import BackgroundWaitItem, BackgroundWake
-
-    class _StaticWaitSource:
-        def __init__(self, items: tuple[BackgroundWaitItem, ...]) -> None:
-            self._items = items
-
-        def has_wake_ready(self) -> bool:
-            return False
-
-        async def wait_for_wake_ready(self) -> None:
-            return None
-
-        def take_wake_messages(self) -> list[PromptMessageExtended]:
-            return []
-
-        def active_wait_items(self) -> tuple[BackgroundWaitItem, ...]:
-            return self._items
-
-        async def start_configured(self) -> None:
-            return None
-
-    class _WakeAgent:
-        def __init__(self, items: tuple[BackgroundWaitItem, ...], paused: bool = False) -> None:
-            self._wake = BackgroundWake(max_consecutive_wakes=1)
-            if paused:
-                self._wake.record_wake_turn()
-            self._wake.register_source(_StaticWaitSource(items))
-
-        @property
-        def background_wake(self) -> BackgroundWake:
-            return self._wake
-
-    item = BackgroundWaitItem(kind="event", label="jobs/job.status_changed (job_id=abc123)")
-    provider = StaticAgentProvider({"main": _WakeAgent((item,))})
-    lines = await prompt_input.refresh_session_attachments(
-        agent_name="main",
-        agent_provider=cast("AgentApp", provider),
-    )
-
-    assert lines == [
-        "⧗ events · waiting on jobs/job.status_changed (job_id=abc123) · resumes when an event arrives"
-    ]
-    assert reported == ["waiting on jobs/job.status_changed (job_id=abc123)"]
-
-
-def test_active_background_waits_separates_events_and_tasks_and_renders_status_bar_badge() -> None:
+def test_active_background_waits_separates_events_and_tasks() -> None:
     from fast_agent.integrations.hc_children import active_background_waits
     from fast_agent.mcp.background_wake import BackgroundWaitItem, BackgroundWake
-    from fast_agent.ui.prompt.status_bar.renderer import _hc_waiting_badge
 
     class _TaskSource:
         def has_wake_ready(self) -> bool:
@@ -378,21 +301,3 @@ def test_active_background_waits_separates_events_and_tasks_and_renders_status_b
     assert task_waits == ("jobs/build (tsk_1)", "jobs/test (tsk_2)")
     assert paused is False
     assert active_background_waits(object()) == ((), (), False)
-
-    badge = _hc_waiting_badge(HcAttachments(task_waits=task_waits), compact=False)
-    assert "2 tasks" in badge
-    assert "ev" not in badge
-
-    single_badge = _hc_waiting_badge(HcAttachments(task_waits=("jobs/build",)), compact=False)
-    assert "1 task" in single_badge
-    assert "1 tasks" not in single_badge
-
-    mixed_badge = _hc_waiting_badge(
-        HcAttachments(
-            event_waits=("jobs/done",),
-            task_waits=task_waits,
-            event_wake_paused=True,
-        ),
-        compact=False,
-    )
-    assert "1 ev, 2 tasks ⏸" in mixed_badge

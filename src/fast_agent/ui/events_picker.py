@@ -1,41 +1,19 @@
-"""Interactive picker for MCP event subscriptions (``/events select``).
-
-Selection, grouping, filtering, and detail formatting live in ``EventsPickerState``
-so they can be tested without a terminal; ``_EventsPicker`` wraps it in a thin
-prompt_toolkit application using the shared picker theme and layout helpers.
-"""
+"""Subscription state and detail formatting for the Live MCP events sheets."""
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 import shlex
-import textwrap
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
-from prompt_toolkit.application import Application
-from prompt_toolkit.data_structures import Point
-from prompt_toolkit.key_binding import KeyBindings
-from prompt_toolkit.layout import HSplit, Layout, VSplit, Window
-from prompt_toolkit.layout.controls import FormattedTextControl
-from prompt_toolkit.layout.dimension import Dimension
-from prompt_toolkit.layout.margins import ScrollbarMargin
-from prompt_toolkit.widgets import Frame
-
 from fast_agent.commands.handlers.events import EventsPickerResult
 from fast_agent.mcp.events_subscriptions import format_poll_interval
-from fast_agent.ui.picker_theme import build_picker_style
-from fast_agent.ui.single_list_picker_layout import picker_terminal_size, truncate_picker_text
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine
-
-    from prompt_toolkit.formatted_text import StyleAndTextTuples
-    from prompt_toolkit.key_binding import KeyPressEvent
+    from collections.abc import Callable
 
     from fast_agent.mcp.events_extension import EventDescriptor
     from fast_agent.mcp.events_subscriptions import EventSubscription, SubscriptionOrigin
@@ -213,15 +191,11 @@ class EventsPickerItem:
         return bool(terms) and all(any(word.startswith(term) for word in words) for term in terms)
 
 
-def format_event_detail_fragments(item: EventsPickerItem | None) -> StyleAndTextTuples:
-    """Build styled detail-pane fragments for the highlighted picker item."""
+def format_event_detail_text(item: EventsPickerItem | None) -> str:
     if item is None:
-        return [("class:muted", "Nothing selected.")]
+        return "Nothing selected."
 
-    fragments: StyleAndTextTuples = [
-        ("class:focus", f"{item.server_name} / {item.name}\n"),
-    ]
-
+    lines = [f"{item.server_name} / {item.name}"]
     if item.subscription is not None:
         sub = item.subscription
         status = f"{sub.status}: {sub.last_error}" if sub.last_error else sub.status
@@ -231,29 +205,29 @@ def format_event_detail_fragments(item: EventsPickerItem | None) -> StyleAndText
             meta_parts.append("once")
         if sub.min_poll_ms is not None:
             meta_parts.append(f"every {format_poll_interval(sub.min_poll_ms)}")
-        fragments.append(("class:muted", " · ".join(meta_parts) + "\n"))
+        lines.append(" · ".join(meta_parts))
         if sub.last_received_at is not None:
             received = sub.last_received_at.isoformat(timespec="seconds")
-            fragments.append(("class:muted", f"Last received: {received}\n"))
+            lines.append(f"Last received: {received}")
         if sub.arguments:
-            fragments.append(("", f"Args: {_format_arguments_inline(sub.arguments)}\n"))
+            lines.append(f"Args: {_format_arguments_inline(sub.arguments)}")
 
     descriptor = item.descriptor
     if descriptor is not None:
         delivery = ", ".join(descriptor.delivery) or "none"
         if not item.is_subscribable:
-            fragments.append(("class:attention", f"Delivery: {delivery} (not subscribable)\n"))
+            lines.append(f"Delivery: {delivery} (not subscribable)")
         else:
-            fragments.append(("class:muted", f"Delivery: {delivery}\n"))
+            lines.append(f"Delivery: {delivery}")
 
         if descriptor.description:
-            fragments.append(("", f"\n{descriptor.description.strip()}\n"))
+            lines.append(f"\n{descriptor.description.strip()}")
 
         if isinstance(descriptor.input_schema, Mapping):
             properties = descriptor.input_schema.get("properties")
             required_set = set(_required_argument_names(descriptor))
             if isinstance(properties, Mapping) and properties:
-                fragments.append(("class:focus", "\nArguments:\n"))
+                lines.append("\nArguments:")
                 for key, raw_prop in properties.items():
                     if not isinstance(key, str):
                         continue
@@ -276,22 +250,17 @@ def format_event_detail_fragments(item: EventsPickerItem | None) -> StyleAndText
                     desc_text = (
                         f" — {desc.strip()}" if isinstance(desc, str) and desc.strip() else ""
                     )
-                    fragments.append(("", f"  {key}{mark}{extra_text}{desc_text}\n"))
+                    lines.append(f"  {key}{mark}{extra_text}{desc_text}")
 
         if isinstance(descriptor.payload_schema, Mapping):
             payload_props = descriptor.payload_schema.get("properties")
             if isinstance(payload_props, Mapping) and payload_props:
                 keys = [k for k in payload_props if isinstance(k, str)]
                 if keys:
-                    fragments.append(("class:focus", "\nPayload keys:\n"))
-                    fragments.append(("class:muted", f"  {', '.join(keys)}\n"))
+                    lines.append("\nPayload keys:")
+                    lines.append(f"  {', '.join(keys)}")
 
-    return fragments
-
-
-def format_event_detail_text(item: EventsPickerItem | None) -> str:
-    """Plain-text rendering of ``format_event_detail_fragments`` for tests."""
-    return "".join(fragment[1] for fragment in format_event_detail_fragments(item))
+    return "\n".join(lines) + "\n"
 
 
 @dataclass(slots=True)
@@ -439,9 +408,6 @@ class EventsPickerState:
             for sub_item in self.subscriptions
         )
 
-    def detail_fragments(self) -> StyleAndTextTuples:
-        return format_event_detail_fragments(self.current)
-
     def detail_text(self) -> str:
         return format_event_detail_text(self.current)
 
@@ -472,7 +438,7 @@ class EventsPickerState:
 
 
 class EventsPickerController:
-    """Toolkit-neutral async mutation controller shared by prompt_toolkit and live sheets."""
+    """Manage subscriptions for the Live events and MCP inspector sheets."""
 
     def __init__(
         self,
@@ -604,338 +570,3 @@ class EventsPickerController:
     def poll_item(self, sub: EventSubscription) -> None:
         ok = self.manager.poll_now(sub.key)
         self.state.status_message = f"Polling {sub.key} now" if ok else f"Cannot poll {sub.key}"
-
-
-class _EventsPicker:
-    def __init__(
-        self,
-        *,
-        manager: EventsPickerManager,
-        descriptors_by_server: Mapping[str, Sequence[EventDescriptor]],
-    ) -> None:
-        self.controller = EventsPickerController(
-            manager=manager, descriptors_by_server=descriptors_by_server
-        )
-        self.manager = manager
-        self.state = self.controller.state
-        self._background_tasks: set[asyncio.Task[None]] = set()
-        self._mutation_in_flight = False
-        self.list_control = FormattedTextControl(
-            self._render_rows,
-            focusable=True,
-            show_cursor=False,
-            get_cursor_position=lambda: Point(x=0, y=self.state.cursor),
-        )
-        self.list_window = Window(
-            self.list_control,
-            wrap_lines=False,
-            height=self._list_height,
-            dont_extend_height=True,
-            ignore_content_width=True,
-            always_hide_cursor=True,
-            right_margins=[ScrollbarMargin(display_arrows=False)],
-        )
-        detail_window = Window(
-            FormattedTextControl(self._render_detail),
-            wrap_lines=True,
-            height=self._list_height,
-            dont_extend_height=True,
-            ignore_content_width=True,
-        )
-        body = HSplit(
-            [
-                Window(FormattedTextControl(self._render_header), height=1),
-                VSplit(
-                    [
-                        Frame(self.list_window, title=self._list_title, width=Dimension(weight=3)),
-                        Frame(detail_window, title="Details", width=Dimension(weight=2)),
-                    ]
-                ),
-                Window(FormattedTextControl(self._render_footer), height=2),
-            ]
-        )
-        self.app: Application[EventsPickerResult | None] = Application(
-            layout=Layout(body, focused_element=self.list_window),
-            key_bindings=self._create_key_bindings(),
-            style=build_picker_style(),
-            full_screen=False,
-            mouse_support=False,
-            erase_when_done=True,
-        )
-
-    def _list_height(self) -> Dimension:
-        available = picker_terminal_size().rows - _CHROME_ROWS
-        total = max(
-            len(self.state.subscriptions),
-            max((len(items) for items in self.state.available_by_server.values()), default=0),
-        )
-        rows = min(max(total, _MIN_ROWS), _MAX_ROWS, available)
-        return Dimension.exact(max(rows, 3))
-
-    def _list_title(self) -> str:
-        return f"Events: {self.state.group} ({len(self.state.visible)})"
-
-    def _list_width(self) -> int:
-        info = self.list_window.render_info
-        return info.window_width if info is not None else 50
-
-    def _spawn(self, coro: Coroutine[object, object, None]) -> None:
-        if self._mutation_in_flight:
-            coro.close()
-            return
-        self._mutation_in_flight = True
-
-        async def _guarded() -> None:
-            try:
-                await coro
-            finally:
-                self._mutation_in_flight = False
-
-        task: asyncio.Task[None] = asyncio.create_task(_guarded())
-        self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
-
-    async def _cancel_tasks(self) -> None:
-        tasks = list(self._background_tasks)
-        for task in tasks:
-            task.cancel()
-        for task in tasks:
-            with suppress(asyncio.CancelledError):
-                await task
-        self._background_tasks.clear()
-        self._mutation_in_flight = False
-
-    def _invalidate_if_running(self) -> None:
-        if self.app.is_running:
-            self.app.invalidate()
-
-    async def _subscribe_item(self, item: EventsPickerItem, *, exit_after: bool) -> None:
-        res = await self.controller.subscribe_item(item)
-        if res is not None and exit_after:
-            if self.app.is_running:
-                self.app.exit(result=res)
-        else:
-            self._invalidate_if_running()
-
-    async def _toggle_wake_item(self, sub: EventSubscription) -> None:
-        await self.controller.toggle_wake_item(sub)
-        self._invalidate_if_running()
-
-    async def _unsubscribe_item(self, key: str) -> None:
-        await self.controller.unsubscribe_item(key)
-        self._invalidate_if_running()
-
-    async def run_async(self) -> EventsPickerResult | None:
-        try:
-            return await self.app.run_async()
-        finally:
-            await self._cancel_tasks()
-
-    def _create_key_bindings(self) -> KeyBindings:
-        kb = KeyBindings()
-        state = self.state
-
-        @kb.add("up")
-        def _up(event: KeyPressEvent) -> None:
-            del event
-            state.move(-1)
-
-        @kb.add("down")
-        def _down(event: KeyPressEvent) -> None:
-            del event
-            state.move(1)
-
-        @kb.add("pageup")
-        def _page_up(event: KeyPressEvent) -> None:
-            del event
-            state.move(-_PAGE)
-
-        @kb.add("pagedown")
-        def _page_down(event: KeyPressEvent) -> None:
-            del event
-            state.move(_PAGE)
-
-        @kb.add("home")
-        def _home(event: KeyPressEvent) -> None:
-            del event
-            state.move_to(0)
-
-        @kb.add("end")
-        def _end(event: KeyPressEvent) -> None:
-            del event
-            state.move_to(len(state.visible) - 1)
-
-        @kb.add("tab")
-        @kb.add("right")
-        def _next_group(event: KeyPressEvent) -> None:
-            del event
-            state.cycle_group(1)
-
-        @kb.add("s-tab")
-        @kb.add("left")
-        def _previous_group(event: KeyPressEvent) -> None:
-            del event
-            state.cycle_group(-1)
-
-        @kb.add("space")
-        def _toggle(event: KeyPressEvent) -> None:
-            del event
-            item = state.current
-            if item is None:
-                return
-            if item.is_active and item.subscription is not None:
-                self._spawn(self._unsubscribe_item(item.subscription.key))
-                return
-            if item.kind == "available":
-                if not item.is_subscribable:
-                    state.status_message = f"{item.name} is not subscribable"
-                    return
-                if item.required_args:
-                    state.status_message = "Press Enter to fill required arguments"
-                    return
-                self._spawn(self._subscribe_item(item, exit_after=False))
-
-        @kb.add("delete")
-        def _delete(event: KeyPressEvent) -> None:
-            del event
-            item = state.current
-            if item is not None and item.is_subscribed and item.subscription is not None:
-                self._spawn(self._unsubscribe_item(item.subscription.key))
-
-        @kb.add("backspace")
-        def _backspace(event: KeyPressEvent) -> None:
-            del event
-            state.backspace()
-
-        @kb.add("c-u")
-        def _clear(event: KeyPressEvent) -> None:
-            del event
-            state.clear_query()
-
-        @kb.add("enter")
-        def _accept(event: KeyPressEvent) -> None:
-            action, payload = state.enter_action()
-            if action == "close":
-                event.app.exit(result=EventsPickerResult())
-            elif action == "prefill" and payload is not None:
-                event.app.exit(result=EventsPickerResult(buffer_prefill=payload))
-            elif action == "subscribe" and state.current is not None:
-                self._spawn(self._subscribe_item(state.current, exit_after=True))
-
-        @kb.add("escape")
-        @kb.add("c-c")
-        def _cancel(event: KeyPressEvent) -> None:
-            event.app.exit(result=None)
-
-        @kb.add("<any>")
-        def _type(event: KeyPressEvent) -> None:
-            data = event.data
-            if (
-                not state.query
-                and state.current is not None
-                and state.current.is_subscribed
-                and state.current.subscription is not None
-            ):
-                sub = state.current.subscription
-                if data == "x":
-                    self._spawn(self._unsubscribe_item(sub.key))
-                    return
-                if state.current.is_active:
-                    if data == "w":
-                        self._spawn(self._toggle_wake_item(sub))
-                        return
-                    if data == "p":
-                        self.controller.poll_item(sub)
-                        return
-            if data.isprintable() and not data.isspace():
-                state.type_text(data)
-
-        return kb
-
-    def _render_header(self) -> StyleAndTextTuples:
-        fragments: StyleAndTextTuples = [
-            ("class:focus", " Search: "),
-            ("", self.state.query),
-            ("class:muted", "▏   "),
-        ]
-        for index, group in enumerate(self.state.groups):
-            style = "class:selected" if index == self.state.group_index else "class:muted"
-            fragments.extend([(style, f" {group} "), ("", " ")])
-        return fragments
-
-    def _render_rows(self) -> StyleAndTextTuples:
-        visible = self.state.visible
-        if not visible:
-            if self.state.group == SUBSCRIBED_GROUP and not self.state.query:
-                return [("class:muted", "  No event subscriptions (Tab to browse servers)")]
-            return [("class:muted", "  No matching events")]
-        width = self._list_width()
-        fragments: StyleAndTextTuples = []
-        for index, item in enumerate(visible):
-            highlighted = index == self.state.cursor
-            marker = "❯ " if highlighted else "  "
-            text = truncate_picker_text(
-                item.format_row(subscribed=self.state.is_item_subscribed(item)),
-                max(width - len(marker), 4),
-            )
-            if highlighted and item.is_dimmed:
-                style = "class:selected class:muted"
-            elif highlighted:
-                style = "class:selected"
-            elif item.is_dimmed:
-                style = "class:muted"
-            elif item.is_active:
-                style = "class:active"
-            else:
-                style = ""
-            fragments.append((style, f"{marker}{text}\n"))
-        return fragments
-
-    def _render_detail(self) -> StyleAndTextTuples:
-        width = max(self._detail_width(), 24)
-        wrapped: StyleAndTextTuples = []
-        for fragment in self.state.detail_fragments():
-            style, text = fragment[0], fragment[1]
-            if not text:
-                continue
-            lines = text.split("\n")
-            for idx, line in enumerate(lines):
-                has_newline = idx < len(lines) - 1
-                if len(line) > width:
-                    wrapped_line = textwrap.fill(
-                        line,
-                        width=width,
-                        break_long_words=False,
-                        break_on_hyphens=False,
-                    )
-                else:
-                    wrapped_line = line
-                wrapped.append((style, wrapped_line + ("\n" if has_newline else "")))
-        return wrapped
-
-    def _detail_width(self) -> int:
-        try:
-            cols = self.app.output.get_size().columns
-        except Exception:
-            return 72
-        # Match single_list_picker_layout's right pane (~half width minus borders/padding).
-        return max((cols // 2) - 6, 24)
-
-    def _render_footer(self) -> StyleAndTextTuples:
-        status = self.state.status_message or (f"{len(self.state.subscriptions)} subscription(s)")
-        return [
-            ("class:focus", f" {status}\n"),
-            ("class:muted", _KEY_HINTS),
-        ]
-
-
-async def run_events_picker_async(
-    *,
-    manager: EventsPickerManager,
-    descriptors_by_server: Mapping[str, Sequence[EventDescriptor]],
-) -> EventsPickerResult | None:
-    """Open the interactive events picker and return its result, or None if cancelled."""
-    return await _EventsPicker(
-        manager=manager,
-        descriptors_by_server=descriptors_by_server,
-    ).run_async()

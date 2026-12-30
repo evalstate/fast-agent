@@ -18,7 +18,7 @@ from fast_agent.llm.provider.openai.xai_oauth import XAI_OAUTH_ONLY_MODELS
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import format_reasoning_setting
 from fast_agent.ui.model_picker_common import (
-    REFER_TO_DOCS_PROVIDERS,
+    MANUAL_MODEL_PROVIDERS,
     build_snapshot,
     has_explicit_provider_prefix,
     oauth_credential_summary,
@@ -46,7 +46,7 @@ class ModelMention:
 
 _EXCLUDED_PROVIDERS = frozenset(
     {
-        *REFER_TO_DOCS_PROVIDERS,
+        *MANUAL_MODEL_PROVIDERS,
         Provider.FAST_AGENT,
         Provider.GENERIC,
         Provider.OPENRESPONSES,

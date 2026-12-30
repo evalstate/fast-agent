@@ -7,11 +7,15 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from fast_agent.types.view_mode import DEFAULT_VIEW_MODE, VIEW_MODE_NAMES, LiveDetailLevel
+from fast_agent.ui.terminal_streams import supports_interactive_scrollback
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from textual.binding import Binding
+
+    from fast_agent.ui.live_mode import LiveUIMode
+
 
 # Keys that MUST NEVER be bound in the live TUI because they conflict with
 # herdr-app, herdr-core, tmux, macOS, or terminal TTY control sequences.
@@ -591,7 +595,7 @@ def build_shortcuts_card_rows(
     *,
     disclosure: LiveDetailLevel = DEFAULT_VIEW_MODE,
     multiline: bool = False,
-    view_mode: Literal["scrollback", "fullscreen"] = "fullscreen",
+    view_mode: LiveUIMode = "fullscreen",
     tier_val: str | None = None,
     effort_val: str | None = None,
     verbosity_val: str | None = None,
@@ -605,6 +609,8 @@ def build_shortcuts_card_rows(
         return f"{name} (^x {digit})" if mac else name
 
     ctrl_o_desc = "scrollback" if view_mode == "fullscreen" else "fullscreen"
+    if view_mode == "fullscreen" and not supports_interactive_scrollback():
+        ctrl_o_desc = "scrollback (POSIX only)"
     ellipsis = "..." if ascii_mode else "…"
     up_arrow = "up" if ascii_mode else "↑"
     x2 = "x2" if ascii_mode else "×2"

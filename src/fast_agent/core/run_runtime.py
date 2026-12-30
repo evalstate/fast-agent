@@ -422,7 +422,7 @@ class FastAgentRunMixin:
             self.args.quiet = True
         self.args.model = None
         missing_arg = object()
-        for arg_name in ("model", "agent", "reload", "watch", "card_tools"):
+        for arg_name in ("model", "agent", "reload", "watch", "card_tools", "no_home"):
             arg_value = getattr(original_args, arg_name, missing_arg)
             if arg_value is not missing_arg:
                 setattr(self.args, arg_name, arg_value)

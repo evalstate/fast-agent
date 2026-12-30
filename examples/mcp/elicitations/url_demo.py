@@ -7,23 +7,18 @@ from mcp.client.session import ClientRequestContext
 from mcp_types import ElicitRequestParams, ElicitRequestURLParams, ElicitResult
 from rich.console import Console
 from rich.panel import Panel
-from rich.text import Text
 
 from fast_agent import FastAgent
+from fast_agent.human_input.elicitation_state import elicitation_state
 from fast_agent.mcp.helpers.content_helpers import get_text
+from fast_agent.ui import show_simple_elicitation_form
 
 if TYPE_CHECKING:
     from fast_agent.agents.mcp_agent import McpAgent
 
+SERVER_NAME = "url_server"
 fast = FastAgent("Modern URL Elicitation Demo", quiet=True)
 console = Console()
-
-
-def read_url_action() -> str:
-    try:
-        return input("Consent to navigate? [y]es / [n]o / [c]ancel: ")
-    except EOFError:
-        return "cancel"
 
 
 async def url_consent_handler(
@@ -32,34 +27,25 @@ async def url_consent_handler(
 ) -> ElicitResult:
     """Display a URL and wait for an explicit protocol action."""
     del context
-    assert isinstance(params, ElicitRequestURLParams)
-    console.print(
-        Panel(
-            Text.assemble(
-                (params.message, "bold"),
-                "\n\n",
-                "Open this URL in your browser:\n",
-                (str(params.url), "cyan underline"),
-                "\n\nAccepting confirms navigation only, not external completion.",
-            ),
-            title="URL elicitation",
-            border_style="cyan",
-        )
-    )
+    if not isinstance(params, ElicitRequestURLParams):
+        return ElicitResult(action="cancel")
 
-    choice = (await asyncio.to_thread(read_url_action)).strip().casefold()
-    match choice:
-        case "y" | "yes":
-            return ElicitResult(action="accept")
-        case "n" | "no":
-            return ElicitResult(action="decline")
-        case _:
-            return ElicitResult(action="cancel")
+    action, _ = await show_simple_elicitation_form(
+        schema={"mode": "url", "url": str(params.url)},
+        message=params.message,
+        agent_name="url_demo",
+        server_name=SERVER_NAME,
+    )
+    if action == "disable":
+        elicitation_state.disable_server(SERVER_NAME)
+    if action == "accept" or action == "decline":
+        return ElicitResult(action=action)
+    return ElicitResult(action="cancel")
 
 
 @fast.agent(
     "url_demo",
-    servers=["url_server"],
+    servers=[SERVER_NAME],
     elicitation_handler=url_consent_handler,
 )
 async def main() -> None:

@@ -27,6 +27,14 @@ if TYPE_CHECKING:
     from fast_agent.types import PromptMessageExtended
 
 
+@dataclass(frozen=True, slots=True)
+class ModelReferenceSelection:
+    """A picker assigning a durable model name to a reference."""
+
+    token: str
+    dry_run: bool = False
+
+
 class CommandIO(Protocol):
     """UI/transport specific IO operations used by shared command handlers."""
 
@@ -56,6 +64,7 @@ class CommandIO(Protocol):
         self,
         *,
         initial_provider: str | None = None,
+        reference: ModelReferenceSelection | None = None,
         default_model: str | None = None,
     ) -> str | None:
         """Prompt for a model selection and return the selected model token/spec."""
@@ -269,6 +278,7 @@ class NonInteractiveCommandIOBase(CommandIO):
         self,
         *,
         initial_provider: str | None = None,
+        reference: ModelReferenceSelection | None = None,
         default_model: str | None = None,
     ) -> str | None:
         return await noninteractive_prompt_model_selection(

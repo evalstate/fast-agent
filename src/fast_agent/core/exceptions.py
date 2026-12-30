@@ -124,7 +124,7 @@ class CircularDependencyError(FastAgentError):
 
 
 class PromptExitError(FastAgentError):
-    """Raised from enhanced_prompt when the user requests hard exits"""
+    """Raised when the user exits an interactive session or cancels startup."""
 
     # TODO an exception for flow control :(
 

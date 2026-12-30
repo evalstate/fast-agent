@@ -1,159 +1,72 @@
-"""
-Unit tests for elicitation form format validation.
-
-Tests the FormatValidator class used in elicitation forms to verify that
-Pydantic-based format validation works as expected with valid/invalid inputs.
-"""
+"""Typed form validation does not require a terminal or widget toolkit."""
 
 import pytest
-from prompt_toolkit.document import Document
-from prompt_toolkit.validation import ValidationError
 
-from fast_agent.ui.elicitation_form import FormatValidator
+from fast_agent.human_input.elicitation_validation import ElicitationFieldSpec, validate_field
 
 
-class TestElicitationFormatValidator:
-    """Test the FormatValidator used in elicitation forms with different format types."""
-
-    def test_email_format_valid(self):
-        """Test valid email addresses."""
-        validator = FormatValidator("email")
-
-        valid_emails = [
-            "test@example.com",
-            "user.name@domain.co.uk",
-            "firstname+lastname@example.org",
-            "test123@test-domain.com",
-        ]
-
-        for email in valid_emails:
-            doc = Document(email)
-            # Should not raise ValidationError
-            validator.validate(doc)
-
-    def test_email_format_invalid(self):
-        """Test invalid email addresses."""
-        validator = FormatValidator("email")
-
-        invalid_emails = [
-            "notanemail",
-            "@example.com",
-            "test@",
-            "test..test@example.com",
-            "test@.com",
-        ]
-
-        for email in invalid_emails:
-            doc = Document(email)
-            with pytest.raises(ValidationError) as exc_info:
-                validator.validate(doc)
-            assert "Invalid email format" in str(exc_info.value.message)
-
-    def test_uri_format_valid(self):
-        """Test valid URIs."""
-        validator = FormatValidator("uri")
-
-        valid_uris = [
-            "https://example.com",
-            "http://test.org/path",
-            "ftp://files.example.com",
-            "https://sub.domain.com:8080/path?query=value",
-            "mailto:test@example.com",
-        ]
-
-        for uri in valid_uris:
-            doc = Document(uri)
-            # Should not raise ValidationError
-            validator.validate(doc)
-
-    def test_uri_format_invalid(self):
-        """Test invalid URIs."""
-        validator = FormatValidator("uri")
-
-        # Test clearly invalid URIs that should definitely fail
-        clearly_invalid_uris = [
-            "not-a-uri-at-all",
-            "://missing-scheme",
-        ]
-
-        for uri in clearly_invalid_uris:
-            doc = Document(uri)
-            with pytest.raises(ValidationError) as exc_info:
-                validator.validate(doc)
-            assert "Invalid URI format" in str(exc_info.value.message)
-
-    def test_date_format_valid(self):
-        """Test valid date formats."""
-        validator = FormatValidator("date")
-
-        valid_dates = [
-            "2023-12-25",
-            "2024-01-01",
-            "2024-02-29",  # Leap year
-            "1990-06-15",
-        ]
-
-        for date_str in valid_dates:
-            doc = Document(date_str)
-            # Should not raise ValidationError
-            validator.validate(doc)
-
-    def test_date_format_invalid(self):
-        """Test invalid date formats."""
-        validator = FormatValidator("date")
-
-        invalid_dates = [
-            "2023-13-01",  # Invalid month
-            "2023-02-30",  # Invalid day for February
-            "23-12-25",  # Wrong format
-            "2023/12/25",  # Wrong separator
-            "December 25, 2023",  # Wrong format
-            "not-a-date",
-        ]
-
-        for date_str in invalid_dates:
-            doc = Document(date_str)
-            with pytest.raises(ValidationError) as exc_info:
-                validator.validate(doc)
-            assert "Invalid date" in str(exc_info.value.message)
-
-    def test_datetime_format_valid(self):
-        """Test valid datetime formats."""
-        validator = FormatValidator("date-time")
-
-        valid_datetimes = [
-            "2023-12-25T10:30:00",
-            "2024-01-01T00:00:00Z",
-            "2024-02-29T23:59:59+00:00",
-            "2023-06-15T14:30:45.123456",
-        ]
-
-        for datetime_str in valid_datetimes:
-            doc = Document(datetime_str)
-            # Should not raise ValidationError
-            validator.validate(doc)
-
-    def test_datetime_format_invalid(self):
-        """Test invalid datetime formats."""
-        validator = FormatValidator("date-time")
-
-        # Test clearly invalid datetime formats that should definitely fail
-        clearly_invalid_datetimes = [
-            "2023-12-25T25:00:00",  # Invalid hour
-            "2023-12-25T10:60:00",  # Invalid minute
-            "not-a-datetime",
-        ]
-
-        for datetime_str in clearly_invalid_datetimes:
-            doc = Document(datetime_str)
-            with pytest.raises(ValidationError) as exc_info:
-                validator.validate(doc)
-            assert "Invalid datetime" in str(exc_info.value.message)
-
-    def test_empty_string_is_valid(self):
-        """Test that empty strings are considered valid (for optional fields)."""
-        for format_type in ["email", "uri", "date", "date-time"]:
-            validator = FormatValidator(format_type)
-            doc = Document("")
-            # Should not raise ValidationError for empty string
-            validator.validate(doc)
+@pytest.mark.parametrize(
+    ("format_name", "values", "invalid"),
+    [
+        (
+            "email",
+            [
+                "test@example.com",
+                "user.name@domain.co.uk",
+                "firstname+lastname@example.org",
+                "test123@test-domain.com",
+            ],
+            False,
+        ),
+        (
+            "email",
+            ["notanemail", "@example.com", "test@", "test..test@example.com", "test@.com"],
+            True,
+        ),
+        (
+            "uri",
+            [
+                "https://example.com",
+                "http://test.org/path",
+                "ftp://files.example.com",
+                "https://sub.domain.com:8080/path?query=value",
+                "mailto:test@example.com",
+            ],
+            False,
+        ),
+        ("uri", ["not-a-uri-at-all", "://missing-scheme"], True),
+        ("date", ["2023-12-25", "2024-01-01", "2024-02-29", "1990-06-15"], False),
+        (
+            "date",
+            [
+                "2023-13-01",
+                "2023-02-30",
+                "23-12-25",
+                "2023/12/25",
+                "December 25, 2023",
+                "not-a-date",
+            ],
+            True,
+        ),
+        (
+            "date-time",
+            [
+                "2023-12-25T10:30:00",
+                "2024-01-01T00:00:00Z",
+                "2024-02-29T23:59:59+00:00",
+                "2023-06-15T14:30:45.123456",
+            ],
+            False,
+        ),
+        ("date-time", ["2023-12-25T25:00:00", "2023-12-25T10:60:00", "not-a-datetime"], True),
+    ],
+)
+def test_human_input_formats(format_name: str, values: list[str], invalid: bool) -> None:
+    spec = ElicitationFieldSpec(name="value", title="Value", kind="string", format=format_name)
+    for value in values:
+        result = validate_field(spec, value)
+        if invalid:
+            assert result.error and "invalid" in result.error.lower(), value
+        else:
+            assert result.error is None and result.value == value
+    assert validate_field(spec, "").omit

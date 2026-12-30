@@ -200,17 +200,23 @@ async def test_task_cancellation_stops_login(auth):
     broker.has_credentials.assert_awaited_once()
 
 
-async def _settle_preflight(picker_instance) -> None:
-    """Wait for the background Copilot probe and its done-callback to run."""
-    task = picker_instance._copilot_preflight
-    assert task is not None
-    await task
-    await asyncio.sleep(0)
+@pytest.fixture
+def snapshots(monkeypatch):
+    """Open each real picker and let its startup checks settle before closing."""
+    observed = []
+
+    async def run(sheet):
+        sheet.set_redraw_callback(lambda: None)
+        await sheet.initial_effect()()
+        observed.append(sheet.models.controller.snapshot)
+
+    monkeypatch.setattr("fast_agent.ui.live.standalone.run_standalone_sheet", run)
+    return observed
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", [True, False, "check_failure"])
-async def test_picker_open_preflight(monkeypatch, status):
+async def test_picker_open_preflight(monkeypatch, status, snapshots):
     from fast_agent.llm.provider.copilot import broker as broker_module
     from fast_agent.ui import model_picker as picker
 
@@ -221,14 +227,6 @@ async def test_picker_open_preflight(monkeypatch, status):
     login = AsyncMock(side_effect=AssertionError("Preflight must not log in"))
     monkeypatch.setattr(activation, "login_copilot_oauth_async", login)
     monkeypatch.setattr("fast_agent.llm.provider.copilot.oauth.login_copilot_oauth_async", login)
-    snapshots = []
-
-    async def run(self):
-        await _settle_preflight(self)
-        snapshots.append(self.snapshot)
-        return None
-
-    monkeypatch.setattr(picker._SplitListPicker, "run_async", run)
     await picker.run_model_picker_async(
         config_payload={"copilot": {"base_url": "https://copilot.invalid"}}
     )
@@ -245,32 +243,27 @@ async def test_picker_open_preflight(monkeypatch, status):
 
 
 @pytest.mark.asyncio
-async def test_preflight_loaded_settings_refresh(monkeypatch, tmp_path):
-    from fast_agent.config import Settings
+async def test_preflight_loaded_settings_refresh(monkeypatch, tmp_path, snapshots):
     from fast_agent.llm.provider.copilot import broker as broker_module
     from fast_agent.ui import model_picker as picker
 
     monkeypatch.setenv("COPILOT_GITHUB_TOKEN", "explicit-token")
-    settings = Settings(
-        copilot=CopilotSettings(base_url="https://copilot.invalid", runtime_timeout_seconds=0.01)
-    )
-    load = Mock(return_value=settings)
-    monkeypatch.setattr("fast_agent.config.get_settings", load)
     broker = Mock(has_credentials=AsyncMock(side_effect=[True, False]))
     factory = _broker_factory(monkeypatch, broker_module, broker)
-    options = []
-
-    async def run(self):
-        await _settle_preflight(self)
-        options.append(next(o for o in self.snapshot.providers if o.provider == Provider.COPILOT))
-        return None
-
-    monkeypatch.setattr(picker._SplitListPicker, "run_async", run)
     path = tmp_path / "config.yaml"
-    for _ in range(2):
+    for timeout in (0.01, 0.02):
+        path.write_text(
+            f"copilot:\n  base_url: https://copilot.invalid\n  runtime_timeout_seconds: {timeout}\n",
+            encoding="utf-8",
+        )
         await picker.run_model_picker_async(config_path=path)
-    load.assert_called_with(str(path))
-    assert factory.call_args.args[0] == settings.copilot
+        assert factory.call_args.args[0] == CopilotSettings(
+            base_url="https://copilot.invalid", runtime_timeout_seconds=timeout
+        )
+    options = [
+        next(o for o in snapshot.providers if o.provider == Provider.COPILOT)
+        for snapshot in snapshots
+    ]
     assert options[0].active and options[0].credential_label == "env"
     assert not options[1].active
 
@@ -279,38 +272,33 @@ async def test_preflight_loaded_settings_refresh(monkeypatch, tmp_path):
 async def test_picker_opens_before_preflight_and_cancels_on_exit(monkeypatch):
     from fast_agent.llm.provider.copilot import broker as broker_module
     from fast_agent.ui import model_picker as picker
+    from fast_agent.ui.live.sheet_host import SheetHost
 
     started = asyncio.Event()
+    stopped = asyncio.Event()
 
     async def slow_check(timeout=None):
         started.set()
-        await asyncio.sleep(60)
-        return True
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
 
     _broker_factory(monkeypatch, broker_module, Mock(has_credentials=slow_check))
 
-    pickers = []
-    original_run_async = picker._SplitListPicker.run_async
+    async def run(sheet):
+        host = SheetHost(sheet)
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            assert sheet.frame().rows
+            providers = sheet.models.controller.snapshot.providers
+            assert not next(o for o in providers if o.provider == Provider.COPILOT).active
+        finally:
+            await host.aclose()
 
-    async def run(self):
-        pickers.append(self)
-        return await original_run_async(self)
-
-    async def app_run(_app):
-        # Simulate the user exiting while the Copilot probe is still pending.
-        await started.wait()
-        return None
-
-    monkeypatch.setattr(picker._SplitListPicker, "run_async", run)
-    monkeypatch.setattr(picker.Application, "run_async", app_run)
-
+    monkeypatch.setattr("fast_agent.ui.live.standalone.run_standalone_sheet", run)
     assert await picker.run_model_picker_async(config_payload={}) is None
-
-    (instance,) = pickers
-    option = next(o for o in instance.snapshot.providers if o.provider == Provider.COPILOT)
-    assert option.active is False  # probe never resolved; activation flow remains
-    with pytest.raises(asyncio.CancelledError):
-        await instance._copilot_preflight
+    assert stopped.is_set()
 
 
 @pytest.mark.parametrize("authenticated", [False, True])

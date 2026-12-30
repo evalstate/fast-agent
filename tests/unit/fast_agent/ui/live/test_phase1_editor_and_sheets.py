@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-import subprocess
-from pathlib import Path
-from typing import Any
-
 import pytest
 from rich.cells import cell_len
 
@@ -19,11 +15,8 @@ from fast_agent.ui.live.composer_sheets import (
 from fast_agent.ui.live.model import QueuedInputMessage, SessionActivityStore
 from fast_agent.ui.live.reducer import ActivityReducer
 from fast_agent.ui.live.sheet_host import KeyEvent, TextEvent, layout_frame
-from fast_agent.ui.prompt import editor
 from fast_agent.ui.prompt.editor import (
-    EditorOutcome,
     build_editor_argv,
-    edit_text_in_editor,
     offset_to_line_byte_col,
     offset_to_line_col,
 )
@@ -83,45 +76,8 @@ def test_build_editor_argv_variants(cmd: list[str], expected: list[str]) -> None
 
 
 # ---------------------------------------------------------------------------
-# 2. editor.py v2: edit_text_in_editor behavior
+# Editor cursor positioning
 # ---------------------------------------------------------------------------
-
-
-class _FakePopen:
-    def __init__(
-        self,
-        argv: list[str],
-        *,
-        returncode: int = 0,
-        on_wait: Any = None,
-        raise_on_wait: BaseException | None = None,
-    ) -> None:
-        self.argv = argv
-        self._returncode = returncode
-        self._on_wait = on_wait
-        self._raise_on_wait = raise_on_wait
-        self._done = False
-        self.terminated = False
-        self.killed = False
-
-    def poll(self) -> int | None:
-        return self._returncode if self._done else None
-
-    def wait(self, timeout: float | None = None) -> int:
-        _ = timeout
-        if self._on_wait is not None and not self._done:
-            self._on_wait(self.argv)
-        if self._raise_on_wait is not None and not self.terminated:
-            raise self._raise_on_wait
-        self._done = True
-        return self._returncode
-
-    def terminate(self) -> None:
-        self.terminated = True
-
-    def kill(self) -> None:
-        self.killed = True
-        self._done = True
 
 
 def test_vim_utf8_byte_col_vs_char_col() -> None:
@@ -141,154 +97,6 @@ def test_vim_utf8_byte_col_vs_char_col() -> None:
         "--goto",
         "/tmp/d.md:1:6",
     ]
-
-
-def test_edit_text_in_editor_md_suffix_indentation_trailing_newline_and_cursor(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    seen_argv: list[str] = []
-    seen_paths: list[Path] = []
-
-    def fake_popen(argv: list[str], **kwargs: Any) -> _FakePopen:
-        _ = kwargs
-        seen_argv.extend(argv)
-        tmp_path = Path(argv[-1])
-        seen_paths.append(tmp_path)
-        assert tmp_path.suffix == ".md"
-        assert tmp_path.name.startswith("fast-agent-draft-")
-        assert tmp_path.read_text(encoding="utf-8") == "  hello world"
-        # Simulate POSIX editor adding a single trailing newline while preserving leading indent
-        tmp_path.write_text("  hello brave world\n", encoding="utf-8")
-        return _FakePopen(argv, returncode=0)
-
-    monkeypatch.setattr(subprocess, "Popen", fake_popen)
-
-    outcome = edit_text_in_editor(
-        "  hello world",
-        cursor=8,
-        env={"VISUAL": "nvim"},
-    )
-    assert isinstance(outcome, EditorOutcome)
-    assert outcome.text == "  hello brave world"
-    assert outcome.changed is True
-    assert outcome.aborted is False
-    assert outcome.cleared is False
-    assert outcome.error is None
-    assert outcome.editor_label == "nvim"
-    # "  hello " (prefix 8) + "brave " (inserted 6) + "world" (suffix 5) -> cursor at len - 5 = 14
-    assert outcome.cursor == len("  hello brave ")
-    assert seen_argv[:2] == ["nvim", "+call cursor(1,9)"]
-    assert seen_paths and not seen_paths[0].exists()
-
-
-def test_edit_text_in_editor_unchanged_keeps_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fake_popen(argv: list[str], **kwargs: Any) -> _FakePopen:
-        _ = kwargs
-        Path(argv[-1]).write_text("unchanged line\n", encoding="utf-8")
-        return _FakePopen(argv, returncode=0)
-
-    monkeypatch.setattr(subprocess, "Popen", fake_popen)
-
-    outcome = edit_text_in_editor("unchanged line", cursor=4, env={"EDITOR": "nano"})
-    assert outcome.text == "unchanged line"
-    assert outcome.changed is False
-    assert outcome.aborted is False
-    assert outcome.cleared is False
-    assert outcome.cursor == 4
-
-
-def test_edit_text_in_editor_cleared_flag_when_emptied(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fake_popen(argv: list[str], **kwargs: Any) -> _FakePopen:
-        _ = kwargs
-        Path(argv[-1]).write_text("\n", encoding="utf-8")
-        return _FakePopen(argv, returncode=0)
-
-    monkeypatch.setattr(subprocess, "Popen", fake_popen)
-
-    outcome = edit_text_in_editor("some draft text", cursor=5, env={"EDITOR": "vim"})
-    assert outcome.text == ""
-    assert outcome.changed is True
-    assert outcome.cleared is True
-    assert outcome.aborted is False
-    assert outcome.cursor == 0
-
-
-def test_edit_text_in_editor_nonzero_exit_preserves_draft_calm_abort(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    def fake_popen(argv: list[str], **kwargs: Any) -> _FakePopen:
-        _ = kwargs
-        Path(argv[-1]).write_text("corrupted", encoding="utf-8")
-        return _FakePopen(argv, returncode=1)
-
-    monkeypatch.setattr(subprocess, "Popen", fake_popen)
-
-    # `:cq` (non-zero exit) is a calm cancel: aborted=True, changed=False, error=None
-    outcome = edit_text_in_editor("keep me", cursor=3, env={"EDITOR": "nvim"})
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err == ""
-    assert outcome.text == "keep me"
-    assert outcome.cursor == 3
-    assert outcome.changed is False
-    assert outcome.aborted is True
-    assert outcome.error is None
-
-
-def test_edit_text_in_editor_terminates_child_on_cancellation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    created: list[_FakePopen] = []
-
-    def fake_popen(argv: list[str], **kwargs: Any) -> _FakePopen:
-        _ = kwargs
-        proc = _FakePopen(argv, raise_on_wait=KeyboardInterrupt())
-        created.append(proc)
-        return proc
-
-    monkeypatch.setattr(subprocess, "Popen", fake_popen)
-
-    with pytest.raises(KeyboardInterrupt):
-        edit_text_in_editor("draft", cursor=2, env={"EDITOR": "nvim"})
-
-    assert created and created[0].terminated is True
-
-
-def test_edit_text_in_editor_missing_binary_stays_silent(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    def fake_popen(argv: list[str], **kwargs: Any) -> _FakePopen:
-        _ = kwargs
-        raise FileNotFoundError(argv[0])
-
-    monkeypatch.setattr(subprocess, "Popen", fake_popen)
-
-    outcome = edit_text_in_editor("draft", cursor=2, env={"EDITOR": "no-such-editor"})
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err == ""
-    assert outcome.text == "draft"
-    assert outcome.cursor == 2
-    assert outcome.aborted is True
-    assert outcome.error is not None
-    assert "no-such-editor" in outcome.error
-
-
-def test_get_text_from_editor_legacy_wrapper_still_works(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("VISUAL", raising=False)
-    monkeypatch.setenv("EDITOR", "fake-editor")
-
-    def fake_popen(argv: list[str], **kwargs: Any) -> _FakePopen:
-        _ = kwargs
-        Path(argv[-1]).write_text("  preserved indent\n", encoding="utf-8")
-        return _FakePopen(argv, returncode=0)
-
-    monkeypatch.setattr(subprocess, "Popen", fake_popen)
-    assert editor.get_text_from_editor("orig") == "  preserved indent"
 
 
 # ---------------------------------------------------------------------------

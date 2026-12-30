@@ -6,8 +6,6 @@ import json
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from prompt_toolkit.completion import CompleteEvent
-from prompt_toolkit.document import Document
 from typer.testing import CliRunner
 
 from fast_agent.cli import main as cli_main
@@ -40,7 +38,7 @@ from fast_agent.discovery.models import (
     ProbeRecord,
 )
 from fast_agent.ui.command_payloads import DiscoverCommand, is_command_payload
-from fast_agent.ui.prompt.completer import AgentCompleter
+from fast_agent.ui.prompt.completer import CompletionEngine
 from fast_agent.ui.prompt.parser import parse_special_input
 
 if TYPE_CHECKING:
@@ -52,12 +50,11 @@ class _NullIO(NonInteractiveCommandIOBase):
         del message
 
 
-def _complete(completer: AgentCompleter, text: str) -> list[tuple[str, str]]:
-    doc = Document(text=text, cursor_position=len(text))
-    event = CompleteEvent(completion_requested=True)
+def _complete(completer: CompletionEngine, text: str) -> list[tuple[str, str]]:
+    doc = text
     return [
         (c.text, c.display_meta_text if hasattr(c, "display_meta_text") else str(c.display_meta))
-        for c in completer.get_completions(doc, event)
+        for c in completer.complete(doc, completion_requested=True)
     ]
 
 
@@ -116,7 +113,7 @@ def test_completer_discover_first_token_and_subcommands(monkeypatch: pytest.Monk
     )
     monkeypatch.setattr("fast_agent.ui.prompt.completer.get_settings", lambda: settings)
 
-    completer = AgentCompleter(agents=["default"])
+    completer = CompletionEngine(agents=["default"])
 
     top_level = _complete(completer, "/dis")
     assert any(text == "discover" for text, _ in top_level)

@@ -31,8 +31,12 @@ def _allow_one_shot_scrollback(request: AgentRunRequest) -> bool:
 
 def cli_runtime_quiet(request: AgentRunRequest) -> bool:
     """Keep the legacy console and usage summary out of machine-readable stdout."""
-    if request.quiet or request.is_repl:
-        return request.quiet
+    if request.quiet:
+        return True
+    if request.is_repl:
+        from fast_agent.ui.terminal_streams import supports_interactive_live
+
+        return not supports_interactive_live()
     from fast_agent.ui.terminal_streams import supports_one_shot_scrollback
 
     return not (_allow_one_shot_scrollback(request) and supports_one_shot_scrollback())

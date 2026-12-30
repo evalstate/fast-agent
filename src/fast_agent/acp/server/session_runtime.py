@@ -1207,6 +1207,7 @@ class ACPServerSessionRuntime:
                     cwd,
                     self._prompt_client_info(),
                     self._host._skills_directory_override,
+                    no_home=instance.app.no_home_mode,
                 )
                 self._apply_session_agent_bindings(
                     session_state,

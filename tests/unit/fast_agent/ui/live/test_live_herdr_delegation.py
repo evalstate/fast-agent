@@ -136,14 +136,13 @@ def test_mid_turn_hc_and_user_consumption_via_controller_and_reducer() -> None:
         send_func=fake_send,
     )
 
-    command_io = LiveCommandIO(store=store, reducer=reducer)
+    command_io = LiveCommandIO(live_mode="scrollback", store=store, reducer=reducer)
     with patch(
         "fast_agent.ui.live.reducer.report_queued_input", side_effect=reported_counts.append
     ):
         exit_code = asyncio.run(
             controller.execute_turn(
                 "Coordinate the workers",
-                mode="scrollback",
                 command_io=command_io,
             )
         )

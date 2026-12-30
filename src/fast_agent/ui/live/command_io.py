@@ -1,19 +1,15 @@
-"""Live CommandIO adapter, MCP Elicitation schema normalization, and slash-command dispatch."""
+"""Live CommandIO adapter and slash-command dispatch."""
 
 from __future__ import annotations
 
 import asyncio
 import inspect
 import io
-import json
 import os
-import re
 import shutil
-import time
-import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, redirect_stderr, suppress
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -43,7 +39,6 @@ from fast_agent.ui.command_payloads import (
     ForkSessionCommand,
     HashAgentCommand,
     ImageGenCommand,
-    InterruptCommand,
     ListSkillsCommand,
     ListToolsCommand,
     McpCacheCommand,
@@ -62,63 +57,13 @@ from fast_agent.ui.command_payloads import (
     UnpinSessionCommand,
     WarmCommand,
 )
-from fast_agent.ui.live.draft_tokens import (
-    _DRAFT_TOKEN_RE as _DRAFT_TOKEN_RE,
-)
-from fast_agent.ui.live.draft_tokens import (
-    DraftToken as DraftToken,
-)
-from fast_agent.ui.live.draft_tokens import (
-    _local_attachment_exists as _local_attachment_exists,
-)
-from fast_agent.ui.live.draft_tokens import (
-    draft_token_style_slot as draft_token_style_slot,
-)
-from fast_agent.ui.live.draft_tokens import (
-    extract_mentioned_paths as extract_mentioned_paths,
-)
-from fast_agent.ui.live.draft_tokens import (
-    format_draft_pill as format_draft_pill,
-)
-from fast_agent.ui.live.draft_tokens import (
-    is_leading_file_mention as is_leading_file_mention,
-)
-from fast_agent.ui.live.draft_tokens import (
-    resolve_missing_draft_file_refs as resolve_missing_draft_file_refs,
-)
-from fast_agent.ui.live.draft_tokens import (
-    scan_draft_tokens as scan_draft_tokens,
-)
+from fast_agent.ui.live.draft_tokens import is_leading_file_mention
 from fast_agent.ui.live.history_formatters import (
-    _extract_history_assistant_text as _extract_history_assistant_text,
-)
-from fast_agent.ui.live.history_formatters import (
-    _extract_history_user_text as _extract_history_user_text,
-)
-from fast_agent.ui.live.history_formatters import (
-    _fmt_ms_compact as _fmt_ms_compact,
-)
-from fast_agent.ui.live.history_formatters import (
-    _format_history_overview_markdown as _format_history_overview_markdown,
-)
-from fast_agent.ui.live.history_formatters import (
-    _format_history_turn_markdown as _format_history_turn_markdown,
-)
-from fast_agent.ui.live.history_formatters import (
-    _format_usage_report_markdown as _format_usage_report_markdown,
-)
-from fast_agent.ui.live.history_formatters import (
-    _safe_fence as _safe_fence,
-)
-from fast_agent.ui.live.history_formatters import (
-    _truncate_lines_and_chars as _truncate_lines_and_chars,
+    format_history_overview_markdown,
+    format_history_turn_markdown,
+    format_usage_report_markdown,
 )
 from fast_agent.ui.live.model import (
-    AssistantProseItem,
-    ElicitationFieldSpec,
-    ElicitationResponsePayload,
-    ImageBlockItem,
-    LifecycleNoticeItem,
     LivePhase,
     SessionActivityStore,
     TurnRecord,
@@ -131,13 +76,17 @@ from fast_agent.ui.live.styles import (
     sanitize_rich_text_ansi16,
 )
 from fast_agent.ui.prompt.parser import parse_special_input, plugin_command_parts
+from fast_agent.ui.terminal_streams import supports_interactive_scrollback
+from fast_agent.utils.markdown import markdown_code_block
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from contextlib import AbstractContextManager
 
+    from fast_agent.commands.context import ModelReferenceSelection
     from fast_agent.commands.handlers import events as events_handlers
     from fast_agent.commands.mcp_command_intents import ToolsCacheQuery
+    from fast_agent.config import Settings
     from fast_agent.llm.usage_tracking import UsageAccumulator
     from fast_agent.skills.mcp_runtime import McpSkillListSkillsResult, McpSkillRuntimeManager
     from fast_agent.skills.models import SkillUpdateInfo
@@ -146,37 +95,9 @@ if TYPE_CHECKING:
     from fast_agent.ui.live.composer_sheets import QueueSheet
     from fast_agent.ui.live.picker_sheets import ToolCapabilitySheet
     from fast_agent.ui.live.skill_sheet import SkillCapabilitySheet
+    from fast_agent.ui.live_mode import LiveUIMode
     from fast_agent.ui.model_picker_common import ProviderActivation
     from fast_agent.ui.tool_capabilities import ToolEntry, ToolStagingResult
-
-
-def parse_elicitation_schema(
-    schema: dict[str, Any] | None,
-    *,
-    default_prompt: str = "",
-) -> list[ElicitationFieldSpec]:
-    """Convert an MCP Elicitation JSON Schema into normalized ``ElicitationFieldSpec`` items."""
-    from fast_agent.human_input.elicitation_validation import parse_elicitation_field_specs
-
-    return parse_elicitation_field_specs(schema, default_prompt=default_prompt)
-
-
-def format_elicitation_result(
-    payload: ElicitationResponsePayload,
-    *,
-    has_schema: bool,
-) -> str:
-    """Format an inline ``ElicitationResponsePayload`` for ``elicitation_handler.py``."""
-    if payload.action == "accept":
-        data = payload.data or {}
-        if has_schema:
-            return json.dumps(data)
-        return str(data.get("response", ""))
-    if payload.action == "decline":
-        return "__DECLINED__"
-    if payload.action == "disable_server":
-        return "__DISABLE_SERVER__"
-    return "__CANCELLED__"
 
 
 class LiveCommandIO:
@@ -185,9 +106,11 @@ class LiveCommandIO:
     def __init__(
         self,
         *,
+        live_mode: LiveUIMode | None = None,
+        settings: Settings | None = None,
         store: SessionActivityStore | None = None,
         reducer: ActivityReducer | None = None,
-        emit_callback: Callable[[CommandMessage], Awaitable[None] | None] | None = None,
+        emit_callback: Callable[[CommandMessage], None] | None = None,
         prompt_text_callback: (
             Callable[[str, str | None, bool], Awaitable[str | None]] | None
         ) = None,
@@ -200,6 +123,8 @@ class LiveCommandIO:
         terminal_width_provider: Callable[[], int] | None = None,
         agent_name: str = "fast-agent",
     ) -> None:
+        self.live_mode = live_mode
+        self._settings = settings
         self.store = store
         self.reducer: ActivityReducer | None = (
             reducer
@@ -214,12 +139,14 @@ class LiveCommandIO:
         self._terminal_interaction_callback = terminal_interaction_callback
         self._terminal_width_provider = terminal_width_provider
         self.agent_name = agent_name
-        self.emitted_messages: list[CommandMessage] = []
         self._suppress_history_overview: bool = False
         self._recent_models: list[str] = []
         self._last_selected_model: str | None = None
         self._session_manager: Any | None = None
         self._is_turn_active_fn: Callable[[], bool] | None = None
+
+    def resolve_settings(self) -> Settings:
+        return self._settings or get_settings()
 
     @property
     def prompt_text_callback(
@@ -287,291 +214,86 @@ class LiveCommandIO:
         )
 
     async def emit(self, message: CommandMessage) -> None:
-        self.emitted_messages.append(message)
         if self._emit_callback is not None:
-            result = self._emit_callback(message)
-            if result is not None:
-                await result
-            return
-        if self.store is None:
-            return
-        self._append_to_store(message)
-
-    def _get_or_create_cmd_turn(self, agent_name: str) -> TurnRecord:
-        assert self.store is not None
-        now = time.monotonic()
-        turn_kwargs: dict[str, Any] = {
-            "turn_id": f"cmdturn-{uuid.uuid4().hex[:8]}",
-            "turn_number": 0,
-            "agent_name": agent_name,
-            "phase": "done",
-            "started_at": now,
-            "ended_at": now,
-        }
-        if any(f.name == "kind" for f in fields(TurnRecord)):
-            turn_kwargs["kind"] = "command"
-        cmd_turn = TurnRecord(**turn_kwargs)
-        self.store.append_turn(cmd_turn)
-        return cmd_turn
-
-    def _record_command_image(
-        self,
-        *,
-        agent_name: str,
-        data: bytes,
-        mime_type: str,
-        label: str,
-        uri: str | None,
-        caption: str,
-        width: int | str | None = None,
-        height: int | str | None = None,
-        target_turn: TurnRecord | None = None,
-    ) -> TurnRecord | None:
-        assert self.store is not None
-        if self.reducer is not None and target_turn is None:
-            item = self.reducer.record_command_image(
-                data,
-                mime_type,
-                label=label,
-                uri=uri,
-                agent_name=agent_name,
-                notify=False,
-            )
-            if caption:
-                item.caption = sanitize_display_text(caption, preserve_newlines=False)
-            if width is not None:
-                item.width = width
-            if height is not None:
-                item.height = height
-            return self.store.turns[-1] if self.store.turns else None
-        if target_turn is None:
-            target_turn = self._get_or_create_cmd_turn(agent_name)
-        img_item = ImageBlockItem(
-            item_id=f"cmd-img-{uuid.uuid4().hex[:8]}",
-            turn_id=target_turn.turn_id,
-            data=data,
-            mime_type=mime_type,
-            label=sanitize_display_text(label, preserve_newlines=False),
-            uri=sanitize_display_text(uri, preserve_newlines=False) if uri else None,
-            caption=sanitize_display_text(caption, preserve_newlines=False),
-            width=width,
-            height=height,
-        )
-        self.store.register_item(target_turn, img_item)
-        return target_turn
-
-    def _record_command_markdown(
-        self,
-        *,
-        agent_name: str,
-        markdown_text: str,
-        plain_text: str,
-        rich_text: Text | None = None,
-        target_turn: TurnRecord | None = None,
-    ) -> TurnRecord | None:
-        assert self.store is not None
-        if rich_text is None and self.reducer is not None and target_turn is None:
-            self.reducer.record_command_markdown(
-                markdown_text,
-                agent_name=agent_name,
-                notify=False,
-            )
-            return self.store.turns[-1] if self.store.turns else None
-        if target_turn is None:
-            target_turn = self._get_or_create_cmd_turn(agent_name)
-        from fast_agent.ui.live.reducer import _extract_code_fences
-
-        item = AssistantProseItem(
-            item_id=f"cmd-{uuid.uuid4().hex[:8]}",
-            turn_id=target_turn.turn_id,
-            agent_name=agent_name,
-            markdown_text=markdown_text,
-            plain_text=plain_text,
-            code_fences=[] if rich_text is not None else _extract_code_fences(markdown_text),
-            streaming=False,
-            finalized=True,
-            rich_text=rich_text,
-        )
-        self.store.register_item(target_turn, item)
-        return target_turn
-
-    def _record_command_notice(
-        self,
-        *,
-        agent_name: str,
-        kind: Literal["info", "warning", "error"],
-        notice_text: str,
-    ) -> None:
-        assert self.store is not None
-        active_turn = self.store.active_turn
-        if self.reducer is not None:
-            if active_turn is None and not self.store.turns:
-                self.reducer.add_notice(kind, notice_text)
-            else:
-                self.reducer.record_command_notice(kind, notice_text, agent_name=agent_name)
-            return
-        if active_turn is not None:
-            notice = LifecycleNoticeItem(
-                item_id=f"cmd-{uuid.uuid4().hex[:8]}",
-                turn_id=active_turn.turn_id,
-                kind=kind,
-                message=notice_text,
-            )
-            self.store.register_item(active_turn, notice)
-        elif self.store.turns:
-            cmd_turn = self._get_or_create_cmd_turn(agent_name)
-            notice = LifecycleNoticeItem(
-                item_id=f"cmd-{uuid.uuid4().hex[:8]}",
-                turn_id=cmd_turn.turn_id,
-                kind=kind,
-                message=notice_text,
-            )
-            self.store.register_item(cmd_turn, notice)
-        else:
-            self.store.pre_turn_notices.append(
-                LifecycleNoticeItem(
-                    item_id=f"cmd-{uuid.uuid4().hex[:8]}",
-                    turn_id=None,
-                    kind=kind,
-                    message=notice_text,
-                )
-            )
-        self.store.notify()
+            self._emit_callback(message)
+        elif self.store is not None:
+            self._append_to_store(message)
 
     def _append_to_store(self, message: CommandMessage) -> None:
-        assert self.store is not None
-        target_agent = message.agent_name or self.agent_name
-        active_turn = self.store.active_turn
-        plugin_images = message.metadata.get("plugin_images")
-        plugin_base_dir = message.metadata.get("plugin_base_dir")
-        target_turn: TurnRecord | None = active_turn
+        assert self.store is not None and self.reducer is not None
+        reducer = self.reducer
+        agent = message.agent_name or self.agent_name
+        turn = self.store.active_turn
 
-        if isinstance(plugin_images, list) and plugin_images:
+        def command_turn() -> TurnRecord:
+            nonlocal turn
+            if turn is None:
+                turn = reducer.create_command_turn(agent_name=agent, notify=False)
+            return turn
+
+        plugin_images = message.metadata.get("plugin_images")
+        if isinstance(plugin_images, list):
             from fast_agent.ui.terminal_images.renderer import _artifact_from_plugin_image
 
-            resolved_base = plugin_base_dir if isinstance(plugin_base_dir, Path) else Path.cwd()
-            for img in plugin_images:
-                art = _artifact_from_plugin_image(img, base_dir=resolved_base)
-                if art is None:
-                    continue
-                target_turn = self._record_command_image(
-                    agent_name=target_agent,
-                    data=art.data,
-                    mime_type=art.mime_type,
-                    label=art.label,
-                    uri=art.uri,
-                    caption=getattr(img, "label", None) or art.label,
-                    width=art.width,
-                    height=art.height,
-                    target_turn=target_turn,
-                )
-            self.store.notify()
+            base = message.metadata.get("plugin_base_dir")
+            base_dir = base if isinstance(base, Path) else Path.cwd()
+            for image in plugin_images:
+                artifact = _artifact_from_plugin_image(image, base_dir=base_dir)
+                if artifact is not None:
+                    reducer.add_image_block(
+                        artifact,
+                        caption=image.label or artifact.label,
+                        target_turn=command_turn(),
+                        notify=False,
+                    )
 
-        history_images = message.metadata.get("history_images")
-
-        def _append_history_images(dest_turn: TurnRecord | None) -> None:
-            if not isinstance(history_images, list) or not history_images:
-                return
-            for art in history_images:
-                data = getattr(art, "data", None)
-                if not isinstance(data, (bytes, bytearray)) or not data:
-                    continue
-                dest_turn = self._record_command_image(
-                    agent_name=target_agent,
-                    data=bytes(data),
-                    mime_type=str(getattr(art, "mime_type", None) or "image/png"),
-                    label=str(getattr(art, "label", "") or ""),
-                    uri=str(art.uri) if getattr(art, "uri", None) else None,
-                    caption="",
-                    target_turn=dest_turn,
-                )
-
-        if message.verbatim:
-            raw_verbatim = (
-                message.text.plain if isinstance(message.text, Text) else str(message.text)
-            ).strip("\n")
-            if not raw_verbatim.strip():
-                return
-            max_ticks = max((len(m.group(0)) for m in re.finditer(r"`+", raw_verbatim)), default=2)
-            fence = "`" * max(3, max_ticks + 1)
-            header = f"**{message.title}**\n\n" if message.title else ""
-            body = f"{header}{fence}markdown\n{raw_verbatim}\n{fence}"
-            self._record_command_markdown(
-                agent_name=target_agent,
-                markdown_text=body,
-                plain_text=raw_verbatim,
-                target_turn=target_turn,
-            )
-            self.store.notify()
-            return
-
-        is_rich_markup = bool(message.metadata.get("rich_markup"))
-        is_styled_text = isinstance(message.text, Text) and (
-            not message.render_markdown or bool(message.text.spans)
+        plain = message.plain_text()
+        styled = message.metadata.get("rich_markup") or (
+            isinstance(message.text, Text) and (not message.render_markdown or message.text.spans)
         )
-        if is_styled_text or is_rich_markup:
-            rich_t = (
+        if message.verbatim:
+            raw = plain.strip("\n")
+            if raw.strip():
+                block = markdown_code_block(raw, language="markdown")
+                header = f"**{message.title}**\n\n" if message.title else ""
+                reducer.append_command_prose(command_turn(), header + block, agent_name=agent)
+        elif styled:
+            rich = (
                 sanitize_rich_text_ansi16(message.text)
                 if isinstance(message.text, Text)
-                else render_trusted_markup_ansi16(str(message.text))
+                else render_trusted_markup_ansi16(plain)
             )
-            plain_rich = rich_t.plain.strip("\n")
-            if not plain_rich.strip():
+            if rich.plain.strip():
+                start = len(rich.plain) - len(rich.plain.lstrip("\n"))
+                rich = rich[start : len(rich.plain.rstrip("\n"))]
+                if message.title:
+                    title = Text(f"{message.title}\n\n", style="bold")
+                    rich = sanitize_rich_text_ansi16(Text.assemble(title, rich))
+                reducer.append_command_prose(
+                    command_turn(), rich.plain, agent_name=agent, rich_text=rich
+                )
+        elif plain.strip() or message.title:
+            body = plain.strip()
+            if message.render_markdown or "\n" in body:
+                if message.title:
+                    body = f"**{message.title}**\n\n{body}".rstrip()
+                reducer.append_command_prose(command_turn(), body, agent_name=agent)
+            else:
+                if message.title:
+                    body = f"{message.title}: {body}" if body else message.title
+                reducer.add_notice(
+                    self._channel_to_notice_kind(message.channel),
+                    body,
+                    target_turn=command_turn() if self.store.turns else None,
+                )
                 return
-            if rich_t.plain != plain_rich:
-                lead = len(rich_t.plain) - len(rich_t.plain.lstrip("\n"))
-                rich_t = rich_t[lead : lead + len(plain_rich)]
-            if message.title:
-                titled = Text()
-                titled.append(f"{message.title}\n\n", style="bold")
-                titled.append_text(rich_t)
-                rich_t = sanitize_rich_text_ansi16(titled)
-                plain_rich = rich_t.plain
-            self._record_command_markdown(
-                agent_name=target_agent,
-                markdown_text=plain_rich,
-                plain_text=plain_rich,
-                rich_text=rich_t,
-                target_turn=target_turn,
-            )
+
+        history_images = message.metadata.get("history_images")
+        if isinstance(history_images, list):
+            for artifact in history_images:
+                reducer.add_image_block(artifact, target_turn=command_turn(), notify=False)
+        if turn is not None:
             self.store.notify()
-            return
-
-        if message.render_markdown:
-            raw_text = (
-                message.text.plain.strip()
-                if isinstance(message.text, Text)
-                else str(message.text).strip()
-            )
-        else:
-            raw_text = message.plain_text().strip()
-        plain = message.plain_text().strip()
-        if not plain and message.title:
-            plain = message.title
-            raw_text = message.title
-        if not plain:
-            return
-
-        if message.render_markdown or "\n" in plain:
-            header = f"**{message.title}**\n\n" if message.title else ""
-            body = f"{header}{raw_text}"
-            target_turn = self._record_command_markdown(
-                agent_name=target_agent,
-                markdown_text=body,
-                plain_text=plain,
-                target_turn=target_turn,
-            )
-            _append_history_images(target_turn)
-            self.store.notify()
-            return
-
-        _append_history_images(target_turn)
-        notice_text = f"{message.title}: {plain}" if message.title else plain
-        self._record_command_notice(
-            agent_name=target_agent,
-            kind=self._channel_to_notice_kind(message.channel),
-            notice_text=notice_text,
-        )
 
     @staticmethod
     def _channel_to_notice_kind(
@@ -686,7 +408,7 @@ class LiveCommandIO:
                 request_copilot_device_code,
             )
 
-            payload = get_settings().model_dump()
+            payload = self.resolve_settings().model_dump()
             copilot_settings = CopilotSettings.model_validate(payload.get("copilot") or {})
             broker = CopilotBroker(copilot_settings)
 
@@ -834,6 +556,7 @@ class LiveCommandIO:
         self,
         *,
         initial_provider: str | None = None,
+        reference: ModelReferenceSelection | None = None,
         default_model: str | None = None,
         is_turn_active: Callable[[], bool] | bool = False,
     ) -> str | None:
@@ -843,23 +566,24 @@ class LiveCommandIO:
             from fast_agent.ui.live.model_picker_sheet import run_live_model_selection
             from fast_agent.ui.model_recents import load_recents
 
-            settings = get_settings()
+            settings = self.resolve_settings()
             config_path = getattr(settings, "_config_file", None)
             env_dir = resolve_settings_start_path(settings)
             home = None if settings._fast_agent_no_home else resolve_home_dir(settings)
             recents = await asyncio.to_thread(load_recents, home)
-            kwargs: dict[str, Any] = {
-                "config_path": config_path,
-                "env_dir": env_dir,
-                "initial_provider": initial_provider,
-                "default_model": default_model,
-                "recent_models": tuple(dict.fromkeys((*self._collect_recent_models(), *recents))),
-                "activate_provider_fn": self.activate_model_provider,
-                "agent_name": self.agent_name,
-            }
-            if "is_turn_active" in inspect.signature(run_live_model_selection).parameters:
-                kwargs["is_turn_active"] = is_turn_active
-            selected = await run_live_model_selection(self.run_sheet, **kwargs)
+            selected = await run_live_model_selection(
+                self.run_sheet,
+                settings=settings,
+                config_path=config_path,
+                env_dir=env_dir,
+                initial_provider=initial_provider,
+                default_model=default_model,
+                recent_models=tuple(dict.fromkeys((*self._collect_recent_models(), *recents))),
+                activate_provider_fn=self.activate_model_provider,
+                agent_name=self.agent_name,
+                is_turn_active=is_turn_active,
+                reference=reference,
+            )
             self._last_selected_model = (
                 selected.strip() if isinstance(selected, str) and selected.strip() else None
             )
@@ -895,7 +619,7 @@ class LiveCommandIO:
         heading = f"History turn {turn_index or '?'}"
         if total_turns:
             heading += f" of {total_turns}"
-        body, artifacts = _format_history_turn_markdown(turn)
+        body, artifacts = format_history_turn_markdown(turn)
         metadata: dict[str, Any] = {}
         if artifacts:
             metadata["history_images"] = artifacts
@@ -917,7 +641,7 @@ class LiveCommandIO:
     ) -> None:
         if self._suppress_history_overview:
             return
-        body = _format_history_overview_markdown(agent_name, history, usage)
+        body = format_history_overview_markdown(agent_name, history, usage)
         await self.emit(
             CommandMessage(
                 text=body,
@@ -928,7 +652,7 @@ class LiveCommandIO:
         )
 
     async def display_usage_report(self, agents: dict[str, object]) -> None:
-        body = _format_usage_report_markdown(agents)
+        body = format_usage_report_markdown(agents)
         await self.emit(
             CommandMessage(
                 text=body,
@@ -1036,10 +760,20 @@ def create_queue_sheet(
 
 
 def _live_help_markdown(
-    mode: Literal["fullscreen", "scrollback"] = "scrollback",
+    mode: LiveUIMode | None,
     *,
     plugin_keymap: Any | None = None,
 ) -> str:
+    commands = (
+        "- MCP: `/mcp` servers · `/mcp cache` tool catalog cache · `/mcp connect <target> [--name <n>]` (alias `/connect`) · `/mcp attach|disconnect|reconnect <server>` · `/a2a` remote agents\n"
+        "- Standard commands: `/model` / `/model switch`, `/image-gen`, `/tools`, `/a2a`, `/tasks`, `/events`, `/process`, `/skills`, `/session`, `/compact`, `/warm`, `/prompts`, `/system`, `/usage`, `/subagents`, `/card`, `/agent`, `/plugins` (`/plugins review`), `/reload`, `!cmd`\n"
+    )
+    if mode is None:
+        return (
+            "Send one message or command per line. Use `/exit` or end of input to quit.\n"
+            "- `/status` show the current agent and workspace · `/clear` clear history\n"
+            + commands.rstrip()
+        )
     common_cmds = (
         "- Input (`Ctrl+T` toggles multiline): in normal mode, `Enter` sends and `Ctrl+J` inserts a newline; in multiline mode, `Enter` inserts a newline and `Ctrl+J` sends.\n"
         "- `/clear` clear transcript · `/inspector` or `F4` toggle inspector · `/copy` or `Ctrl+Y` copy latest · `/queue` or `Alt+Q` mid-turn queue · `/exit` quit\n"
@@ -1047,8 +781,8 @@ def _live_help_markdown(
         "- Model references: `^m:` / `^model:` or `Ctrl+Space` after “model ” · `^delegate:` Herdr snippet · `Ctrl+x i` insert a model · `Ctrl+x m` switch chat model\n"
         "- Herdr terminals: `^h:` / `^herdr:` · `Tab` insert address · `Ctrl+P` peek · `Ctrl+G` go to\n"
         "- Composer & search: `Alt+T` stage `^tool:` functions · `Ctrl+P` find file · `Ctrl+R` history search · `Ctrl+E` external editor · `Tab` / `Ctrl+Space` complete · `Ctrl+A` attach file as `^file:` · `Ctrl+W` pop path segment · `F10` clear attachments\n"
-        "- MCP: `/mcp` servers · `/mcp cache` tool catalog cache · `/mcp connect <target> [--name <n>]` (alias `/connect`) · `/mcp attach|disconnect|reconnect <server>` · `/a2a` remote agents\n"
-        "- Standard commands: `/model` / `/model switch`, `/image-gen`, `/tools` / `/tools select`, `/a2a`, `/tasks`, `/events`, `/process`, `/skills`, `/session`, `/compact`, `/warm`, `/prompts`, `/system`, `/usage`, `/subagents`, `/card`, `/agent`, `/plugins` (`/plugins review`), `/reload`, `/attach`, `!` / `!cmd` / `!!` / `!!!cmd`\n"
+        + commands
+        + "- Interactive commands: `/tools select` · `/attach` · `!` / `!!` / `!!!cmd`\n"
         "- Model shortcuts: `Shift+Tab` service tier · `F5` agent mode · `F6` reasoning · `F7` verbosity · `F8` web search · `F9` web fetch\n"
     )
     newline_aliases = (
@@ -1070,18 +804,21 @@ def _live_help_markdown(
             + "- Keys: `Ctrl+O` full-screen view · `Ctrl+Z` undo · `Alt+R` reflow · `Ctrl+L` redraw · `Esc` stop/close"
             + plugin_line
         )
+    switch = (
+        "`Ctrl+O` scrollback" if supports_interactive_scrollback() else "Scrollback needs POSIX"
+    )
     return (
         "Live transcript / workbench commands & keys:\n"
         + common_cmds
         + newline_aliases
-        + "- Keys: `Ctrl+O` stream view · `Shift+Up` focus transcript · `F4` inspector · `Ctrl+Y` copy latest · `Alt+Y` copy picker · `Ctrl+L` clear screen · `Ctrl+G`/`F5` cycle agent · `Esc` stop/close"
+        + f"- Keys: {switch} · `Shift+Up` focus transcript · `F4` inspector · `Ctrl+Y` copy latest · `Alt+Y` copy picker · `Ctrl+L` clear screen · `Ctrl+G`/`F5` cycle agent · `Esc` stop/close"
         + plugin_line
     )
 
 
 @dataclass(slots=True)
 class LiveSlashOutcome:
-    """Typed result of ``dispatch_live_slash_command`` with dict-like access compatibility."""
+    """Actions for the host to apply after a command completes."""
 
     handled: bool = True
     should_exit: bool = False
@@ -1090,6 +827,7 @@ class LiveSlashOutcome:
     send_message: str | None = None
     buffer_prefill: str | None = None
     append_prefill: bool = False
+    clear_attachments: bool = False
     tool_staging: ToolStagingResult | None = None
     stop_turn: bool = False
     disclosure: LiveDetailLevel | None = None
@@ -1098,33 +836,9 @@ class LiveSlashOutcome:
     toggle_inspector: bool = False
     shell_exit_code: int = 0
     requeue_text: str | None = None
+    followup_command: str | None = None
     refresh_plugin_keymap: bool = False
     clear_review_rules: bool = False
-
-
-_LIVE_SLASH_OUTCOME_FIELDS: frozenset[str] = frozenset(f.name for f in fields(LiveSlashOutcome))
-
-
-async def _emit_outcome(
-    io: LiveCommandIO,
-    outcome: CommandOutcome,
-    *,
-    extra: dict[str, Any] | None = None,
-) -> LiveSlashOutcome:
-    for msg in outcome.messages:
-        await io.emit(msg)
-    kwargs: dict[str, Any] = {
-        "handled": outcome.handled,
-        "should_exit": bool(outcome.halt_loop),
-        "switch_agent": outcome.switch_agent,
-        "send_message": None,
-        "buffer_prefill": outcome.buffer_prefill,
-    }
-    if extra:
-        for key, value in extra.items():
-            if key in _LIVE_SLASH_OUTCOME_FIELDS:
-                kwargs[key] = value
-    return LiveSlashOutcome(**kwargs)
 
 
 _DEFER_ACTIVE_TURN_WARNING = (
@@ -1145,7 +859,7 @@ async def _handle_live_mcp_status(
     agent_name: str,
     open_cache: bool = False,
     is_turn_active: Callable[[], bool] | bool = False,
-    extra_meta: dict[str, Any] | None = None,
+    actions: LiveSlashOutcome,
 ) -> CommandOutcome:
     from fast_agent.commands.handlers import mcp_runtime as mcp_runtime_handlers
 
@@ -1354,17 +1068,13 @@ async def _handle_live_mcp_status(
                     await sheet.open_cache()
                 async with AsyncExitStack() as sheet_scope:
                     followup = await context.io.run_sheet(sheet)
-                if (
-                    followup == "/tools"
-                    and extra_meta is not None
-                    and (tool := sheet.current_tool())
-                ):
+                if followup == "/tools" and (tool := sheet.current_tool()):
                     tools = await build_live_tool_capability_sheet(
                         prompt_provider, agent_name, store=store, is_turn_active=turn_active_fn
                     )
                     if tools is not None:
                         tools.focus_tool(tool)
-                        return await _run_live_tool_sheet(context.io, tools, extra_meta)
+                        return await _run_live_tool_sheet(context.io, tools, actions)
                 if isinstance(followup, str) and followup.startswith("@print:"):
                     if turn_active_fn():
                         return _defer_active_turn_outcome()
@@ -1384,8 +1094,8 @@ async def _handle_live_mcp_status(
                 if isinstance(followup, str) and followup.startswith("@prefill:"):
                     outcome.buffer_prefill = followup[len("@prefill:") :]
                     return outcome
-                if isinstance(followup, str) and followup.strip() and extra_meta is not None:
-                    extra_meta["followup_command"] = followup.strip()
+                if isinstance(followup, str) and followup.strip():
+                    actions.followup_command = followup.strip()
                 return outcome
 
     if open_cache:
@@ -1624,8 +1334,9 @@ async def _try_execute_plugin_command(
             _optional_session_manager(context),
         ),
     )
-    registry = PluginCommandActionRegistry.from_specs({command_name: spec}, base_path=base_path)
-    action_result = await registry.execute(command_name, plugin_ctx)
+    action_result = await PluginCommandActionRegistry.execute_spec(
+        spec, plugin_ctx, base_path=base_path
+    )
     if action_result is None:
         return CommandOutcome()
     outcome = CommandOutcome(
@@ -1663,8 +1374,6 @@ def _format_shell_command_outcome(
     output_to_prompt: bool,
     include_output_fence: bool,
 ) -> CommandOutcome:
-    import re
-
     outcome = CommandOutcome()
     if output_to_prompt:
         outcome.buffer_prefill = f"$ {cmd}\n{output}".strip() if output else f"$ {cmd}"
@@ -1676,9 +1385,7 @@ def _format_shell_command_outcome(
         return outcome
     body = f"**`$ {cmd}`** · exit {code}"
     if include_output_fence and output:
-        max_ticks = max((len(m.group(0)) for m in re.finditer(r"`+", output)), default=2)
-        fence = "`" * max(3, max_ticks + 1)
-        body += f"\n\n{fence}text\n{output}\n{fence}"
+        body += "\n\n" + markdown_code_block(output, language="text")
     outcome.add_message(
         body,
         channel="info" if code == 0 else "warning",
@@ -1709,10 +1416,8 @@ async def _handle_live_shell_command(
     io: LiveCommandIO | None = None,
     prompt_provider: Any = None,
     current_agent: str = "fast-agent",
-    mode: Literal["fullscreen", "scrollback"] = "scrollback",
-    extra_meta: dict[str, Any] | None = None,
+    actions: LiveSlashOutcome,
 ) -> CommandOutcome:
-    from fast_agent.ui.live.styles import sanitize_display_text
 
     outcome = CommandOutcome()
     cmd = payload.command.strip()
@@ -1740,8 +1445,7 @@ async def _handle_live_shell_command(
             remote_out = sanitize_display_text(
                 remote_res.stdout.rstrip() or remote_res.stderr.rstrip()
             ).rstrip()
-            if extra_meta is not None:
-                extra_meta["shell_exit_code"] = int(remote_res.exit_code or 0)
+            actions.shell_exit_code = int(remote_res.exit_code or 0)
             return _format_shell_command_outcome(
                 cmd=cmd,
                 code=int(remote_res.exit_code or 0),
@@ -1754,8 +1458,7 @@ async def _handle_live_shell_command(
         shell_outcome = await io.run_interactive_shell(payload)
         if shell_outcome is not None:
             code = int(shell_outcome.result.exit_code or 0)
-            if extra_meta is not None:
-                extra_meta["shell_exit_code"] = code
+            actions.shell_exit_code = code
             saw_alt = bool(shell_outcome.saw_alt_screen)
             used_pty = bool(shell_outcome.used_pty)
             clean_output = (
@@ -1764,7 +1467,9 @@ async def _handle_live_shell_command(
                 else sanitize_display_text(shell_outcome.result.stdout).rstrip()
             )
             include_fence = (
-                not (mode == "scrollback" and used_pty) and not payload.interactive and not saw_alt
+                not (io.live_mode == "scrollback" and used_pty)
+                and not payload.interactive
+                and not saw_alt
             )
             return _format_shell_command_outcome(
                 cmd=cmd,
@@ -1810,8 +1515,7 @@ async def _handle_live_shell_command(
         raise
     output = sanitize_display_text((stdout_bytes or b"").decode("utf-8", errors="replace")).rstrip()
     code = int(proc.returncode or 0)
-    if extra_meta is not None:
-        extra_meta["shell_exit_code"] = code
+    actions.shell_exit_code = code
     return _format_shell_command_outcome(
         cmd=cmd,
         code=code,
@@ -1837,13 +1541,13 @@ async def dispatch_live_slash_command(
     quiet_send_func: Callable[[Any, str], Awaitable[str]] | None = None,
     is_turn_active: bool = False,
     is_turn_active_fn: Callable[[], bool] | None = None,
-    mode: Literal["fullscreen", "scrollback"] = "scrollback",
     review_rules: Any | None = None,
     plugin_keymap: Any | None = None,
 ) -> LiveSlashOutcome:
     """Dispatch built-in live commands and standard fast-agent slash commands."""
     from fast_agent.ui.live.slash_policy import (
         LEGACY_VIEW_COMMANDS,
+        VIEW_COMMANDS,
         classify_live_slash_input,
         normalize_live_command_input,
     )
@@ -1916,6 +1620,12 @@ async def dispatch_live_slash_command(
             _clear_transcript(store, effective_reducer)
             await io.emit(CommandMessage(text="Transcript cleared.", channel="info"))
             return LiveSlashOutcome(handled=True)
+
+    if head_lower in VIEW_COMMANDS and io.live_mode is None:
+        await io.emit(
+            CommandMessage(text=f"{head} requires an interactive Live terminal.", channel="warning")
+        )
+        return LiveSlashOutcome()
 
     if head_lower == "/inspector":
         if effective_reducer is not None and hasattr(effective_reducer, "toggle_inspector"):
@@ -2027,16 +1737,6 @@ async def dispatch_live_slash_command(
             )
             return LiveSlashOutcome(handled=True)
 
-    if head_lower == "/help" and (not rest.strip() or rest.strip().lower() == "status"):
-        await io.emit(
-            CommandMessage(
-                text=_live_help_markdown(mode=mode, plugin_keymap=plugin_keymap),
-                title="Help",
-                render_markdown=True,
-            )
-        )
-        return LiveSlashOutcome(handled=True)
-
     if stripped.startswith("@"):
         at_body = stripped[1:].strip()
         target, _, msg_rest = at_body.partition(" ")
@@ -2071,7 +1771,7 @@ async def dispatch_live_slash_command(
         if parsed in ("HELP", "HELP:STATUS"):
             await io.emit(
                 CommandMessage(
-                    text=_live_help_markdown(mode=mode, plugin_keymap=plugin_keymap),
+                    text=_live_help_markdown(io.live_mode, plugin_keymap=plugin_keymap),
                     title="Help",
                     render_markdown=True,
                 )
@@ -2086,7 +1786,7 @@ async def dispatch_live_slash_command(
         agent_provider=_resolve_agent_provider(prompt_provider),
         current_agent_name=current_agent,
         io=io,
-        settings=get_settings(),
+        settings=io.resolve_settings(),
         no_home=_resolve_no_home(prompt_provider),
         session_manager=session_manager,
     )
@@ -2098,23 +1798,22 @@ async def dispatch_live_slash_command(
         and hasattr(effective_reducer, "set_phase")
     ):
         effective_reducer.set_phase("compacting", "")
-    extra_meta: dict[str, Any] = {}
+    emitted = LiveSlashOutcome()
+    args = _LiveDispatchArgs(
+        raw_input=stripped,
+        context=context,
+        prompt_provider=prompt_provider,
+        current_agent=current_agent,
+        available_agents=available_agents,
+        store=store,
+        reducer=effective_reducer,
+        quiet_send_func=quiet_send_func,
+        is_turn_active=entry_turn_active,
+        is_turn_active_fn=_live_is_turn_active,
+        actions=emitted,
+    )
     try:
-        outcome = await _execute_payload(
-            parsed,
-            raw_input=stripped,
-            context=context,
-            prompt_provider=prompt_provider,
-            current_agent=current_agent,
-            available_agents=available_agents,
-            store=store,
-            reducer=effective_reducer,
-            quiet_send_func=quiet_send_func,
-            is_turn_active=entry_turn_active,
-            is_turn_active_fn=_live_is_turn_active,
-            mode=mode,
-            extra_meta=extra_meta,
-        )
+        outcome = await _execute_payload(parsed, args=args)
     except Exception as exc:
         await io.emit(CommandMessage(text=f"Command failed: {exc}", channel="error"))
         return LiveSlashOutcome(handled=True)
@@ -2136,11 +1835,15 @@ async def dispatch_live_slash_command(
 
         if deprecation_notice := deprecated_history_alias_notice(head_lower):
             await io.emit(CommandMessage(text=deprecation_notice, channel="warning"))
-    followup = extra_meta.pop("followup_command", None)
-    emitted = await _emit_outcome(io, outcome, extra=extra_meta)
-    if isinstance(followup, str) and followup.strip():
+    for message in outcome.messages:
+        await io.emit(message)
+    emitted.handled = outcome.handled
+    emitted.should_exit = outcome.halt_loop
+    emitted.switch_agent = outcome.switch_agent
+    emitted.buffer_prefill = outcome.buffer_prefill
+    if emitted.followup_command:
         return await dispatch_live_slash_command(
-            followup.strip(),
+            emitted.followup_command,
             prompt_provider=prompt_provider,
             current_agent=current_agent,
             available_agents=available_agents,
@@ -2151,7 +1854,6 @@ async def dispatch_live_slash_command(
             quiet_send_func=quiet_send_func,
             is_turn_active=_live_is_turn_active(),
             is_turn_active_fn=_live_is_turn_active,
-            mode=mode,
             review_rules=review_rules,
             plugin_keymap=plugin_keymap,
         )
@@ -2206,7 +1908,7 @@ def _refresh_live_agents(
     prompt_provider: Any,
     current_agent: str,
     outcome: CommandOutcome,
-    extra_meta: dict[str, Any],
+    actions: LiveSlashOutcome,
 ) -> None:
     visible_fn = getattr(prompt_provider, "visible_agent_names", None)
     if not callable(visible_fn):
@@ -2214,7 +1916,7 @@ def _refresh_live_agents(
     with suppress(Exception):
         names = list(visible_fn())
         if names:
-            extra_meta["available_agents"] = names
+            actions.available_agents = names
             if outcome.switch_agent is None and current_agent not in names:
                 outcome.switch_agent = names[0]
 
@@ -2279,8 +1981,7 @@ class _LiveDispatchArgs:
     quiet_send_func: Callable[[Any, str], Awaitable[str]] | None
     is_turn_active: bool
     is_turn_active_fn: Callable[[], bool]
-    mode: Literal["fullscreen", "scrollback"]
-    meta: dict[str, Any]
+    actions: LiveSlashOutcome
 
 
 _LivePayloadHandler = Callable[[Any, _LiveDispatchArgs], Awaitable[CommandOutcome | None]]
@@ -2333,8 +2034,7 @@ async def _live_shell_command(payload: ShellCommand, args: _LiveDispatchArgs) ->
         io=args.context.io if isinstance(args.context.io, LiveCommandIO) else None,
         prompt_provider=args.prompt_provider,
         current_agent=args.current_agent,
-        mode=args.mode,
-        extra_meta=args.meta,
+        actions=args.actions,
     )
 
 
@@ -2355,7 +2055,7 @@ async def _live_show_mcp_status(
         prompt_provider=args.prompt_provider,
         agent_name=args.current_agent,
         is_turn_active=args.is_turn_active_fn,
-        extra_meta=args.meta,
+        actions=args.actions,
     )
 
 
@@ -2725,14 +2425,14 @@ async def build_live_tool_capability_sheet(
 
 
 async def _run_live_tool_sheet(
-    io: LiveCommandIO, sheet: ToolCapabilitySheet, meta: dict[str, Any]
+    io: LiveCommandIO, sheet: ToolCapabilitySheet, actions: LiveSlashOutcome
 ) -> CommandOutcome:
     from fast_agent.ui.tool_capabilities import ToolStagingResult
 
     res = await io.run_sheet(sheet)
     outcome = CommandOutcome()
     if isinstance(res, ToolStagingResult) and (res.added or res.removed):
-        meta["tool_staging"] = res
+        actions.tool_staging = res
         toast = format_tool_staging_toast(res)
         if toast:
             outcome.add_message(toast, channel="info", right_info="tools")
@@ -2757,14 +2457,14 @@ async def _live_list_tools(payload: ListToolsCommand, args: _LiveDispatchArgs) -
             is_turn_active=args.is_turn_active_fn,
         )
         if sheet is not None:
-            return await _run_live_tool_sheet(args.context.io, sheet, args.meta)
+            return await _run_live_tool_sheet(args.context.io, sheet, args.actions)
     if args.is_turn_active_fn():
         return _defer_active_turn_outcome()
     out = await tools_handlers.handle_list_tools(
         args.context, agent_name=args.current_agent, argument=payload.argument
     )
     if out.buffer_prefill:
-        args.meta["append_prefill"] = True
+        args.actions.append_prefill = True
     return out
 
 
@@ -3196,7 +2896,7 @@ async def _live_skills_command(
         current_agent=args.current_agent,
         quiet_send_func=args.quiet_send_func,
         on_agents_refreshed=lambda res: _refresh_live_agents(
-            args.prompt_provider, args.current_agent, res, args.meta
+            args.prompt_provider, args.current_agent, res, args.actions
         ),
     )
     if (
@@ -3225,7 +2925,7 @@ async def _live_attach(payload: AttachCommand, args: _LiveDispatchArgs) -> Comma
         outcome.add_message(payload.error, channel="error")
         return outcome
     if payload.clear:
-        outcome.buffer_prefill = ""
+        args.actions.clear_attachments = True
         outcome.add_message("Cleared prompt attachments.", channel="info")
         return outcome
     paths = list(payload.paths)
@@ -3241,24 +2941,31 @@ async def _live_attach(payload: AttachCommand, args: _LiveDispatchArgs) -> Comma
         build_local_attachment_token,
         build_remote_attachment_token,
         is_remote_attachment_reference,
+        normalize_local_attachment_reference,
     )
+    from fast_agent.ui.prompt.shell_context import resolve_shell_working_dir
 
+    cwd = resolve_shell_working_dir(
+        agent_name=args.current_agent, agent_provider=args.prompt_provider
+    )
     tokens: list[str] = []
-    for raw_p in paths:
-        with suppress(Exception):
-            tok = (
-                build_remote_attachment_token(raw_p)
-                if is_remote_attachment_reference(raw_p)
-                else build_local_attachment_token(raw_p)
-            )
-            if tok:
-                tokens.append(tok)
+    for raw_path in paths:
+        try:
+            if is_remote_attachment_reference(raw_path):
+                tokens.append(build_remote_attachment_token(raw_path))
                 continue
-        tokens.append(
-            f"^url:{raw_p}" if raw_p.startswith(("http://", "https://")) else f"^file:{raw_p}"
-        )
+            path = normalize_local_attachment_reference(raw_path, cwd=cwd)
+            if not path.is_file():
+                raise ValueError("Not a file" if path.exists() else "File not found")
+            tokens.append(build_local_attachment_token(path))
+        except (ValueError, OSError) as exc:
+            outcome.add_message(
+                f"Unable to attach '{raw_path}': {exc}", channel="error", verbatim=True
+            )
+    if not tokens:
+        return outcome
     outcome.buffer_prefill = " ".join(tokens)
-    args.meta["append_prefill"] = True
+    args.actions.append_prefill = True
     outcome.add_message(f"Staged {len(tokens)} attachment(s) in prompt draft.", channel="info")
     return outcome
 
@@ -3311,7 +3018,7 @@ def _build_register_agent_fn(
     prompt_provider: Any,
     agents_map: dict[str, Any],
     available_agents: list[str],
-    meta: dict[str, Any],
+    actions: LiveSlashOutcome,
 ) -> Callable[[str, Any], None] | None:
     reg_method = (
         getattr(prompt_provider, "register_agent", None) if prompt_provider is not None else None
@@ -3331,7 +3038,7 @@ def _build_register_agent_fn(
         agents_map[name] = remote_agent
         if name not in available_agents:
             available_agents.append(name)
-        meta["available_agents"] = list(dict.fromkeys([*available_agents, name]))
+        actions.available_agents = list(dict.fromkeys([*available_agents, name]))
 
     return _register
 
@@ -3354,7 +3061,7 @@ async def _live_a2a(payload: A2ACommand, args: _LiveDispatchArgs) -> CommandOutc
     )
     agents_map = _extract_agents_map(provider, args.available_agents)
     register_agent = _build_register_agent_fn(
-        provider, agents_map, args.available_agents, args.meta
+        provider, agents_map, args.available_agents, args.actions
     )
 
     raw_tokens = args.raw_input.strip().split()
@@ -3413,13 +3120,13 @@ async def _live_a2a(payload: A2ACommand, args: _LiveDispatchArgs) -> CommandOutc
                     else "Unable to connect to A2A agent."
                 )
                 raise RuntimeError(err)
-            _refresh_live_agents(provider, args.current_agent, connect_out, args.meta)
+            _refresh_live_agents(provider, args.current_agent, connect_out, args.actions)
             target_name = connect_out.switch_agent or form.name
             if target_name:
-                avail = list(args.meta.get("available_agents") or args.available_agents)
+                avail = list(args.actions.available_agents or args.available_agents)
                 if target_name not in avail:
                     avail.append(target_name)
-                args.meta["available_agents"] = avail
+                args.actions.available_agents = avail
             return target_name
 
         target_arg = (payload.argument or "").strip().lstrip("@")
@@ -3442,14 +3149,14 @@ async def _live_a2a(payload: A2ACommand, args: _LiveDispatchArgs) -> CommandOutc
         outcome = CommandOutcome()
         if isinstance(res, A2ASheetResult) and res.action in ("switch_agent", "connected"):
             still_active = args.is_turn_active_fn()
-            _refresh_live_agents(provider, args.current_agent, outcome, args.meta)
-            avail = list(args.meta.get("available_agents") or args.available_agents)
+            _refresh_live_agents(provider, args.current_agent, outcome, args.actions)
+            avail = list(args.actions.available_agents or args.available_agents)
             if res.agent_name not in avail:
                 avail.append(res.agent_name)
-            args.meta["available_agents"] = avail
+            args.actions.available_agents = avail
             if still_active:
                 outcome.switch_agent = None
-                args.meta["requeue_text"] = f"@{res.agent_name}"
+                args.actions.requeue_text = f"@{res.agent_name}"
                 if res.action == "switch_agent":
                     outcome.add_message(
                         f"Queued switch to @{res.agent_name} for next turn.",
@@ -3486,12 +3193,12 @@ async def _live_a2a(payload: A2ACommand, args: _LiveDispatchArgs) -> CommandOutc
         register_agent=register_agent,
     )
     if out.requires_refresh:
-        _refresh_live_agents(provider, args.current_agent, out, args.meta)
+        _refresh_live_agents(provider, args.current_agent, out, args.actions)
         if out.switch_agent:
-            avail = list(args.meta.get("available_agents") or args.available_agents)
+            avail = list(args.actions.available_agents or args.available_agents)
             if out.switch_agent not in avail:
                 avail.append(out.switch_agent)
-            args.meta["available_agents"] = avail
+            args.actions.available_agents = avail
     return out
 
 
@@ -3528,7 +3235,7 @@ async def _live_discover(payload: DiscoverCommand, args: _LiveDispatchArgs) -> C
             prompt_provider=args.prompt_provider,
             agent_name=args.current_agent,
             is_turn_active=args.is_turn_active_fn,
-            extra_meta=args.meta,
+            actions=args.actions,
         )
         outcome.messages.extend(mcp_outcome.messages)
         if mcp_outcome.requires_refresh:
@@ -3750,7 +3457,7 @@ async def _live_model_switch(
         still_active = args.is_turn_active_fn()
         if still_active:
             queued_cmd = f"/model switch {cleaned_spec}"
-            args.meta["requeue_text"] = queued_cmd
+            args.actions.requeue_text = queued_cmd
             outcome = CommandOutcome()
             outcome.add_message(
                 f"○ {queued_cmd} queued · applies next turn",
@@ -3767,7 +3474,7 @@ async def _live_model_switch(
         current_agent=args.current_agent,
         quiet_send_func=args.quiet_send_func,
         on_agents_refreshed=lambda res: _refresh_live_agents(
-            args.prompt_provider, args.current_agent, res, args.meta
+            args.prompt_provider, args.current_agent, res, args.actions
         ),
         on_history_mutated=lambda agent_name: _rehydrate_store_from_agent(
             args.prompt_provider, agent_name, args.store, args.reducer
@@ -3786,8 +3493,8 @@ async def _live_model_switch(
                 from fast_agent.ui.model_recents import record_recent
 
                 live_io.record_recent_model(switched_spec)
-                settings = get_settings()
-                if not settings._fast_agent_no_home:
+                settings = args.context.resolve_settings()
+                if not args.context.no_home and not settings._fast_agent_no_home:
                     await asyncio.to_thread(
                         record_recent, resolve_home_dir(settings), switched_spec
                     )
@@ -3800,11 +3507,6 @@ async def _live_command_error(payload: CommandError, _args: _LiveDispatchArgs) -
     outcome = CommandOutcome()
     outcome.add_message(payload.message, channel="error")
     return outcome
-
-
-async def _live_interrupt(_payload: InterruptCommand, args: _LiveDispatchArgs) -> CommandOutcome:
-    args.meta["stop_turn"] = True
-    return CommandOutcome()
 
 
 async def _live_resume_or_switch_session(
@@ -3880,7 +3582,6 @@ _LIVE_PAYLOAD_OVERRIDES: dict[type[CommandPayload], _LivePayloadHandler] = {
     ImageGenCommand: _live_image_gen,
     DiscoverCommand: _live_discover,
     CommandError: _live_command_error,
-    InterruptCommand: _live_interrupt,
     ResumeSessionCommand: _live_resume_or_switch_session,
     SwitchSessionCommand: _live_resume_or_switch_session,
     WarmCommand: _live_warm,
@@ -3888,83 +3589,50 @@ _LIVE_PAYLOAD_OVERRIDES: dict[type[CommandPayload], _LivePayloadHandler] = {
 
 
 async def _execute_payload(
-    payload: CommandPayload,
-    *,
-    context: CommandContext,
-    prompt_provider: Any,
-    current_agent: str,
-    available_agents: list[str],
-    raw_input: str = "",
-    store: SessionActivityStore | None = None,
-    reducer: Any | None = None,
-    quiet_send_func: Callable[[Any, str], Awaitable[str]] | None = None,
-    is_turn_active: bool = False,
-    is_turn_active_fn: Callable[[], bool] | None = None,
-    mode: Literal["fullscreen", "scrollback"] = "scrollback",
-    extra_meta: dict[str, Any] | None = None,
+    payload: CommandPayload, *, args: _LiveDispatchArgs
 ) -> CommandOutcome | None:
     from fast_agent.commands.payload_routes import dispatch_standard_command_payload
 
-    meta = extra_meta if extra_meta is not None else {}
+    def refresh(outcome: CommandOutcome) -> None:
+        _refresh_live_agents(args.prompt_provider, args.current_agent, outcome, args.actions)
+
     plugin_request = plugin_command_parts(payload)
     if plugin_request is not None:
         plugin_outcome = await _try_execute_plugin_command(
             *plugin_request,
-            context=context,
-            prompt_provider=prompt_provider,
-            current_agent=current_agent,
+            context=args.context,
+            prompt_provider=args.prompt_provider,
+            current_agent=args.current_agent,
         )
         if plugin_outcome is not None:
             if plugin_outcome.requires_refresh:
-                _refresh_live_agents(prompt_provider, current_agent, plugin_outcome, meta)
+                refresh(plugin_outcome)
             return plugin_outcome
     if isinstance(payload, UnknownCommand):
         outcome = CommandOutcome()
         outcome.add_message(f"Unknown command: {payload.command}", channel="warning")
         return outcome
 
-    live_active_fn = (
-        is_turn_active_fn if is_turn_active_fn is not None else (lambda: is_turn_active)
-    )
     override = _LIVE_PAYLOAD_OVERRIDES.get(type(payload))
     if override is not None:
-        return await override(
-            payload,
-            _LiveDispatchArgs(
-                context=context,
-                prompt_provider=prompt_provider,
-                current_agent=current_agent,
-                available_agents=available_agents,
-                raw_input=raw_input,
-                store=store,
-                reducer=reducer,
-                quiet_send_func=quiet_send_func,
-                is_turn_active=is_turn_active,
-                is_turn_active_fn=live_active_fn,
-                mode=mode,
-                meta=meta,
-            ),
-        )
+        return await override(payload, args)
 
     outcome = await dispatch_standard_command_payload(
         payload,
-        context=context,
-        prompt_provider=prompt_provider,
-        current_agent=current_agent,
-        quiet_send_func=quiet_send_func,
-        on_agents_refreshed=lambda out: _refresh_live_agents(
-            prompt_provider, current_agent, out, meta
+        context=args.context,
+        prompt_provider=args.prompt_provider,
+        current_agent=args.current_agent,
+        quiet_send_func=args.quiet_send_func,
+        on_agents_refreshed=refresh,
+        on_history_mutated=lambda name: _rehydrate_store_from_agent(
+            args.prompt_provider, name, args.store, args.reducer
         ),
-        on_history_mutated=lambda agent_name: _rehydrate_store_from_agent(
-            prompt_provider, agent_name, store, reducer
-        ),
-        on_history_cleared_all=lambda agent_name: _clear_transcript(
-            store, reducer, prompt_provider=prompt_provider, agent_name=agent_name
+        on_history_cleared_all=lambda name: _clear_transcript(
+            args.store, args.reducer, prompt_provider=args.prompt_provider, agent_name=name
         ),
     )
     if outcome is not None:
         return outcome
-
     fallback = CommandOutcome()
     fallback.add_message(
         f"Command '{type(payload).__name__}' is not yet supported in live mode.",

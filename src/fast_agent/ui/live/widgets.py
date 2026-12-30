@@ -26,14 +26,14 @@ from fast_agent.integrations.hc_children import (
     unwrap_hc_message,
 )
 from fast_agent.ui.live.chrome import ChromeStatic, DetailStatic
-from fast_agent.ui.live.command_io import (
-    LIVE_EXTRA_COMMANDS,
+from fast_agent.ui.live.command_io import LIVE_EXTRA_COMMANDS
+from fast_agent.ui.live.draft_tokens import (
+    DraftFileAliases,
     draft_token_style_slot,
     format_draft_pill,
     resolve_missing_draft_file_refs,
     scan_draft_tokens,
 )
-from fast_agent.ui.live.draft_tokens import DraftFileAliases
 from fast_agent.ui.live.host_services import text_cache_key as _text_cache_key
 from fast_agent.ui.live.inspector_view import (
     inference_turns,
@@ -104,6 +104,7 @@ from fast_agent.ui.live.renderers import (
 from fast_agent.ui.live.rollup import _decorate_step_rows, render_minimal_disclosure_header
 from fast_agent.ui.live.search_display import search_heading, search_sources
 from fast_agent.ui.live.sheet_host import layout_frame, should_keep_completion_dir_drill
+from fast_agent.ui.live.sheets import _app_consume_suppressed_hc_enter, _app_handle_hc_paste
 from fast_agent.ui.live.styles import (
     DisclosureLevel,
     agent_identity_color,
@@ -4503,11 +4504,6 @@ _COMPOSER_LINE_BREAK = re.compile(r"\r\n|[\r\v\f\x1c-\x1e\x85\u2028\u2029]")
 class _ComposerTextArea(TextArea):
     """Composer with mode-dependent Enter/Ctrl+J submission and <hc> paste interception."""
 
-    class HcPasteIntercepted(Message):
-        def __init__(self, raw_text: str) -> None:
-            super().__init__()
-            self.raw_text = raw_text
-
     DEFAULT_CSS = """
     _ComposerTextArea, _ComposerTextArea:focus {
         width: 1fr;
@@ -4692,8 +4688,7 @@ class _ComposerTextArea(TextArea):
             event.prevent_default()
             event.stop()
             if event.key == "enter":
-                checker = getattr(self.app, "consume_suppressed_hc_enter", None)
-                if callable(checker) and checker():
+                if _app_consume_suppressed_hc_enter(self):
                     return
                 if comp is not None and comp.has_selected_completion():
                     comp.accept_completion()
@@ -4972,7 +4967,8 @@ class _ComposerTextArea(TextArea):
         if is_hc_message(event.text):
             event.prevent_default()
             event.stop()
-            self.post_message(self.HcPasteIntercepted(event.text))
+            # The trailing Enter can already be waiting in this widget's queue.
+            _app_handle_hc_paste(self, event.text)
             return
         if self.handle_pasted_text(event.text):
             event.prevent_default()
@@ -5910,12 +5906,6 @@ class LiveComposer(Widget):
         self._history_index = None
         self.clear_text()
         self.post_message(self.Submitted(cleaned))
-
-    def on__composer_text_area_hc_paste_intercepted(
-        self,
-        event: _ComposerTextArea.HcPasteIntercepted,
-    ) -> None:
-        self.post_message(self.HcPasted(event.raw_text))
 
 
 def render_header_line(

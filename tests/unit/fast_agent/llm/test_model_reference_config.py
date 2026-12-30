@@ -26,14 +26,17 @@ def _read_yaml(path) -> dict:
     return {}
 
 
-def test_resolve_start_path_treats_config_inside_home_as_env_root_parent(tmp_path) -> None:
+@pytest.mark.parametrize("configured_home", [None, "profiles/local"])
+def test_resolve_start_path_treats_config_inside_home_as_env_root_parent(
+    tmp_path, configured_home: str | None
+) -> None:
     workspace = tmp_path / "workspace"
-    home = workspace / ".fast-agent"
+    home = workspace / (configured_home or ".fast-agent")
     config_path = home / "fast-agent.yaml"
     config_path.parent.mkdir(parents=True)
     config_path.write_text("default_model: haiku\n", encoding="utf-8")
 
-    settings = Settings(home=None)
+    settings = Settings(home=configured_home)
     settings._config_file = str(config_path)
 
     assert resolve_model_reference_start_path(settings=settings) == workspace

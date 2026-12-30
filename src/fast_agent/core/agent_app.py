@@ -4,28 +4,16 @@ Direct AgentApp implementation for interacting with agents without proxies.
 
 from __future__ import annotations
 
-import time
 import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeGuard, runtime_checkable
-
-from rich.markup import escape
+from functools import partial
+from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, runtime_checkable
 
 from fast_agent.core.default_agent import agent_is_default, resolve_default_agent_name
 from fast_agent.core.exceptions import AgentConfigError, ServerConfigError
 from fast_agent.core.logging.logger import get_logger
-from fast_agent.llm.prompt_cache import (
-    OPENAI_MINIMUM_CACHE_TTL_SECONDS,
-    uses_openai_minimum_cache_ttl,
-)
-from fast_agent.llm.provider_types import Provider
-from fast_agent.llm.usage_tracking import (
-    UsageLedger,
-    UsageSchema,
-    UserTurnUsage,
-    last_turn_usage,
-)
+from fast_agent.llm.usage_tracking import UsageLedger, UserTurnUsage
 from fast_agent.ui.display_suppression import display_usage_enabled
 from fast_agent.utils.text import strip_to_none
 
@@ -38,7 +26,7 @@ if TYPE_CHECKING:
     from fast_agent.agents.agent_types import AgentType
     from fast_agent.agents.workflow.parallel_agent import ParallelAgent
     from fast_agent.cli.runtime.shell_cwd_policy import MissingShellCwdPolicy
-    from fast_agent.command_actions import PluginCommandActionImage, PluginCommandActionSpec
+    from fast_agent.command_actions import PluginCommandActionSpec
     from fast_agent.config import MCPServerSettings, TerminalImageSettings
     from fast_agent.context import Context
     from fast_agent.core.harness import HarnessSession
@@ -49,12 +37,7 @@ if TYPE_CHECKING:
     from fast_agent.session.session_manager import ResumeSessionAgentsResult, SessionManager
     from fast_agent.types import PromptMessageExtended, RequestParams
     from fast_agent.ui.console_display import ConsoleDisplay
-    from fast_agent.ui.interactive_prompt import PromptLoopResult
-    from fast_agent.ui.turn_usage_display import (
-        CacheTTLDisplay,
-        NamedTurnUsageDisplay,
-        TurnUsageDisplay,
-    )
+    from fast_agent.ui.live_mode import LiveUIMode
 
 logger = get_logger(__name__)
 
@@ -86,15 +69,6 @@ class AgentCardLoadResult:
     attached_names: list[str] = field(default_factory=list)
 
 
-class InteractiveTurnFailure(RuntimeError):
-    """Structured failure raised when an interactive turn fails after retries in live mode."""
-
-    def __init__(self, *, detail: str, formatted_message: str) -> None:
-        super().__init__(detail)
-        self.detail: str = detail
-        self.formatted_message: str = formatted_message
-
-
 def _extract_interactive_error_detail(error: Exception) -> str:
     detail_candidates = [str(arg) for arg in error.args]
     detail_candidates.extend([str(error), repr(error), type(error).__name__])
@@ -115,15 +89,6 @@ def _extract_interactive_error_detail(error: Exception) -> str:
     if len(clean_detail) > 300:
         clean_detail = clean_detail[:297] + "..."
     return clean_detail
-
-
-def _format_interactive_final_error(error: Exception) -> str:
-    clean_detail = escape(_extract_interactive_error_detail(error))
-    return (
-        f"▲ **System Error:** The agent failed after repeated attempts.\n"
-        f"Error details: {clean_detail}\n"
-        f"\n*Your context is preserved. You can try sending the message again.*"
-    )
 
 
 @runtime_checkable
@@ -375,7 +340,7 @@ class AgentApp:
         agent_name: str | None = None,
         default_prompt: str = "",
         request_params: RequestParams | None = None,
-    ) -> PromptLoopResult:
+    ) -> str:
         """
         Make the object callable to send messages or start interactive prompt.
         This mirrors the FastAgent implementation that allowed agent("message").
@@ -806,7 +771,7 @@ class AgentApp:
         agent_name: str | None = None,
         default_prompt: str = "",
         request_params: RequestParams | None = None,
-    ) -> PromptLoopResult:
+    ) -> str:
         """
         Deprecated - use interactive() instead.
         """
@@ -827,21 +792,22 @@ class AgentApp:
         request_params: RequestParams | None = None,
         session_manager: "SessionManager | None" = None,
         harness_session: "HarnessSession | None" = None,
-        live: bool | None = None,
-        live_mode: Literal["fullscreen", "scrollback"] | None = None,
-    ) -> PromptLoopResult:
+        live: bool = False,
+        live_mode: LiveUIMode | None = None,
+    ) -> str:
         """
         Interactive prompt for sending messages with advanced features.
 
         Args:
             agent_name: Optional target agent name (uses default if not specified)
-            default: Default message to use when user presses enter
-            pretty_print_parallel: Enable clean parallel results display for parallel agents
+            default_prompt: Initial message to submit before reading input.
+            pretty_print_parallel: Retained for callers using the old signature. Live
+                formats parallel results automatically.
             request_params: Optional request parameters including MCP metadata
             session_manager: Optional session manager for session-backed interactive runs
             harness_session: Optional harness session that owns this interactive run
-            live: Override the configured renderer; False selects the legacy TUI.
-            live_mode: Override the live layout (fullscreen or scrollback).
+            live: Require a capable interactive terminal.
+            live_mode: Require a terminal and override the layout (fullscreen or scrollback).
 
         Returns:
             The result of the interactive session
@@ -854,71 +820,18 @@ class AgentApp:
         # The agent's prompt method doesn't fully support switching between agents
 
         available_names = self.visible_agent_names(force_include=agent_name)
-        agent_types = self.visible_agent_types(force_include=agent_name)
 
-        def current_session_id() -> str | None:
-            if session_manager is not None and session_manager.current_session is not None:
-                return session_manager.current_session.session_id
-            if harness_session is not None:
-                harness_manager = harness_session.session_manager
-                if harness_manager is not None and harness_manager.current_session is not None:
-                    return harness_manager.current_session.session_id
-                return harness_session.id or None
-            return None
-
-        async def send_with_error_handling(
-            message,
-            agent_name,
-            *,
-            show_usage: bool,
-            reraise_turn_failure: bool = False,
-        ) -> str:
-            if harness_session is not None:
-                try:
-                    turn_start_indices = self._capture_turn_start_indices(agent_name)
-                    result = await harness_session.send(
-                        message,
-                        agent_name=agent_name,
-                        request_params=request_params,
-                    )
-                    if show_usage:
-                        self.complete_user_turn(agent_name, turn_start_indices)
-                    if show_usage and display_usage_enabled():
-                        self._show_turn_usage(agent_name, turn_start_indices)
-                        await self._show_plugin_post_user_turn(
-                            agent_name, turn_start_indices, session_id=current_session_id()
-                        )
-                    return result
-                except Exception as e:
-                    if isinstance(e, (KeyboardInterrupt, AgentConfigError, ServerConfigError)):
-                        raise
-
-                    logger.exception(
-                        "Agent failed after repeated attempts",
-                        agent_name=agent_name,
-                        error=str(e),
-                        error_type=type(e).__name__,
-                    )
-                    formatted = _format_interactive_final_error(e)
-                    if reraise_turn_failure:
-                        raise InteractiveTurnFailure(
-                            detail=_extract_interactive_error_detail(e),
-                            formatted_message=formatted,
-                        ) from e
-                    return formatted
-
+        async def send_turn(message, agent_name, *, record_turn: bool) -> str:
             return await self._send_interactive_message(
                 message,
                 agent_name,
                 request_params=request_params,
-                show_usage=show_usage,
+                record_turn=record_turn,
                 session_manager=session_manager,
-                reraise_turn_failure=reraise_turn_failure,
+                harness_session=harness_session,
             )
 
-        async def _send_with_session_reporting(
-            message, agent_name, *, reraise_turn_failure: bool
-        ) -> str:
+        async def send_wrapper(message, agent_name) -> str:
             if session_manager is not None and session_manager.current_session is not None:
                 prompt_text = session_manager.current_session.set_last_user_prompt(message)
                 if prompt_text is not None:
@@ -929,12 +842,7 @@ class AgentApp:
                         agent=self._agent(agent_name),
                     )
             try:
-                return await send_with_error_handling(
-                    message,
-                    agent_name,
-                    show_usage=True,
-                    reraise_turn_failure=reraise_turn_failure,
-                )
+                return await send_turn(message, agent_name, record_turn=True)
             finally:
                 if session_manager is not None and session_manager.current_session is not None:
                     from fast_agent.integrations.herdr_session import report_session
@@ -944,77 +852,40 @@ class AgentApp:
                         agent=self._agent(agent_name),
                     )
 
-        async def send_wrapper(message, agent_name) -> str:
-            return await _send_with_session_reporting(
-                message, agent_name, reraise_turn_failure=False
-            )
-
-        async def live_send_wrapper(message, agent_name) -> str:
-            return await _send_with_session_reporting(
-                message, agent_name, reraise_turn_failure=True
-            )
-
         async def quiet_send_wrapper(message, agent_name) -> str:
-            return await send_with_error_handling(message, agent_name, show_usage=False)
+            return await send_turn(message, agent_name, record_turn=False)
 
         from fast_agent.config import get_settings
+        from fast_agent.ui.live_mode import normalize_live_mode
 
         # A fresh global lookup may ignore the CLI's --config-path or --no-home
         # and open a different renderer from the one used by the startup picker.
         agent = self._agents[target_name]
         context = agent.context if isinstance(agent, _ContextBearing) else None
         settings = context.config if context and context.config is not None else get_settings()
-        tui_settings = settings.tui
-        use_live = tui_settings.live if live is None else live
-        if use_live:
-            import os
-            import sys
+        from fast_agent.ui.live.runner import run_live_interactive
+        from fast_agent.ui.terminal_streams import supports_interactive_live
 
-            is_interactive_tty = (
-                sys.stdin.isatty()
-                and sys.stdout.isatty()
-                and os.environ.get("TERM", "").lower() != "dumb"
-            )
-            if not is_interactive_tty:
-                if live is True:
-                    raise ValueError(
-                        "live interactive mode requires a non-dumb TTY stdin and stdout"
-                    )
-                use_live = False
-
-        if use_live:
-            from fast_agent.ui.live.runner import run_live_interactive
-
-            resolved_mode: Literal["fullscreen", "scrollback"] = (
-                live_mode if live_mode is not None else tui_settings.live_mode
-            )
-            return await run_live_interactive(
-                prompt_provider=self,
-                send_func=live_send_wrapper,
-                quiet_send_func=quiet_send_wrapper,
-                default_agent=target_name,
-                available_agents=available_names,
-                agent_types=agent_types,
-                pinned_agent=agent_name,
-                default_prompt=default_prompt,
-                session_manager=session_manager,
-                harness_session=harness_session,
-                live_mode=resolved_mode,
-                settings=settings,
-            )
-
-        from fast_agent.ui.interactive_prompt import InteractivePrompt
-
-        prompt = InteractivePrompt(agent_types=agent_types)
-        return await prompt.prompt_loop(
+        terminal = supports_interactive_live()
+        if live_mode is not None:
+            live_mode = normalize_live_mode(live_mode)
+        if live or live_mode is not None:
+            if not terminal:
+                raise ValueError("live interactive mode requires a non-dumb TTY stdin and stdout")
+            if settings._quiet:
+                raise ValueError("live interactive mode cannot be combined with quiet mode")
+        return await run_live_interactive(
+            prompt_provider=self,
             send_func=send_wrapper,
             quiet_send_func=quiet_send_wrapper,
-            default_agent=target_name,  # Pass the agent name, not the agent object
+            default_agent=target_name,
             available_agents=available_names,
-            prompt_provider=self,  # Pass self as the prompt provider
-            pinned_agent=agent_name,
-            default=default_prompt,
+            default_prompt=default_prompt,
             session_manager=session_manager,
+            harness_session=harness_session,
+            live_mode=live_mode or settings.tui.live_mode,
+            settings=settings,
+            plain=not terminal or settings._quiet,
         )
 
     async def _send_interactive_message(
@@ -1023,82 +894,43 @@ class AgentApp:
         agent_name: str | None,
         *,
         request_params: RequestParams | None,
-        show_usage: bool,
-        session_id: str | None = None,
+        record_turn: bool,
         session_manager: "SessionManager | None" = None,
-        reraise_turn_failure: bool = False,
+        harness_session: "HarnessSession | None" = None,
     ) -> str:
+        sender = harness_session or self
+        turn_start_indices = self._capture_turn_start_indices(agent_name) if record_turn else {}
         try:
-            # The LLM layer will handle the 10s/20s/30s retries internally.
-            turn_start_indices = self._capture_turn_start_indices(agent_name)
-            turn_started_mono = time.perf_counter()
-            result = await self.send(message, agent_name, request_params)
-            turn_wall_s = max(0.001, time.perf_counter() - turn_started_mono)
-            if show_usage:
-                self.complete_user_turn(agent_name, turn_start_indices)
-            if show_usage and display_usage_enabled():
-                resolved_session_id = session_id
-                if (
-                    resolved_session_id is None
-                    and session_manager is not None
-                    and session_manager.current_session is not None
-                ):
-                    resolved_session_id = session_manager.current_session.session_id
-                self._show_turn_usage(
-                    agent_name,
-                    turn_start_indices,
-                    wall_time_s=turn_wall_s,
-                    session_manager=session_manager,
-                )
-                await self._show_plugin_post_user_turn(
-                    agent_name, turn_start_indices, session_id=resolved_session_id
-                )
-            return result
-        except Exception as e:
-            # If we catch an exception here, it means all retries failed.
-            if isinstance(e, (KeyboardInterrupt, AgentConfigError, ServerConfigError)):
-                raise
-
+            result = await sender.send(
+                message, agent_name=agent_name, request_params=request_params
+            )
+        except (AgentConfigError, ServerConfigError):
+            raise
+        except Exception as exc:
             logger.exception(
-                "Agent failed after repeated attempts",
+                "Interactive send failed",
                 agent_name=agent_name,
-                error=str(e),
-                error_type=type(e).__name__,
+                error=str(exc),
+                error_type=type(exc).__name__,
             )
-            formatted = _format_interactive_final_error(e)
-            if reraise_turn_failure:
-                raise InteractiveTurnFailure(
-                    detail=_extract_interactive_error_detail(e),
-                    formatted_message=formatted,
-                ) from e
-            return formatted
+            raise RuntimeError(_extract_interactive_error_detail(exc)) from exc
 
-    def _show_turn_usage(
-        self,
-        agent_name: str | None,
-        turn_start_indices: dict[str, int] | None = None,
-        *,
-        wall_time_s: float | None = None,
-        session_manager: "SessionManager | None" = None,
-    ) -> None:
-        """Show subtle usage information after each turn."""
-        if agent_name is None:
-            return
-        agent = self._agents.get(agent_name)
-        if not agent:
-            return
-        if getattr(getattr(agent, "display", None), "consumes_streamed_assistant_message", False):
-            return
+        if not record_turn:
+            return result
 
-        if _is_parallel_agent(agent):
-            self._show_parallel_agent_usage(agent, turn_start_indices or {})
-        else:
-            self._show_regular_agent_usage(
-                agent,
-                turn_start_indices or {},
-                wall_time_s=wall_time_s,
-                session_manager=session_manager,
+        self.complete_user_turn(agent_name, turn_start_indices)
+        if display_usage_enabled():
+            manager = session_manager or (
+                harness_session.session_manager if harness_session else None
             )
+            current = manager.current_session if manager else None
+            session_id = current.session_id if current else None
+            if session_id is None and harness_session is not None:
+                session_id = harness_session.id or None
+            await self._show_plugin_post_user_turn(
+                agent_name, turn_start_indices, session_id=session_id
+            )
+        return result
 
     async def _show_plugin_post_user_turn(
         self,
@@ -1122,38 +954,11 @@ class AgentApp:
         )
 
         turn_usage, session_usage = self._collect_plugin_usage(agent, turn_start_indices)
-        terminal_image_settings = self._configured_terminal_images(agent)
-        agent_display = getattr(agent, "display", None)
-        is_live_display = bool(getattr(agent_display, "consumes_streamed_assistant_message", False))
-        live_post_turn_line = getattr(agent_display, "show_plugin_post_user_turn", None)
-        live_post_turn_images = getattr(agent_display, "show_plugin_post_user_turn_images", None)
-
-        def _noop_line(_line: str) -> None:
-            return None
-
-        def _noop_images(_images: Sequence[PluginCommandActionImage]) -> None:
-            return None
-
-        def _live_images(images: Sequence[PluginCommandActionImage]) -> None:
-            assert callable(live_post_turn_images)
-            live_post_turn_images(images, settings=terminal_image_settings)
-
-        def _classic_images(images: Sequence[PluginCommandActionImage]) -> None:
-            display_plugin_post_user_turn_images(images, settings=terminal_image_settings)
-
-        if callable(live_post_turn_line):
-            plugin_display_cb = live_post_turn_line
-        elif is_live_display:
-            plugin_display_cb = _noop_line
-        else:
-            plugin_display_cb = display_plugin_post_user_turn
-
-        if callable(live_post_turn_images):
-            plugin_images_cb = _live_images
-        elif is_live_display:
-            plugin_images_cb = _noop_images
-        else:
-            plugin_images_cb = _classic_images
+        display = getattr(agent, "display", None)
+        show_line = getattr(display, "show_plugin_post_user_turn", display_plugin_post_user_turn)
+        show_images = getattr(
+            display, "show_plugin_post_user_turn_images", display_plugin_post_user_turn_images
+        )
         # The last turn, not a start offset: poll folding rewrites history mid-turn.
         turns = split_into_turns(agent.message_history)
         await run_plugin_post_user_turn(
@@ -1162,25 +967,23 @@ class AgentApp:
             turn_usage=turn_usage,
             session_usage=session_usage,
             config=self._plugin_config,
-            display=plugin_display_cb,
+            display=show_line,
             report_session_usage=report_session_usage,
-            display_images=plugin_images_cb,
+            display_images=partial(show_images, settings=self._configured_terminal_images(agent)),
             turn_messages=tuple(turns[-1]) if turns else (),
             session_id=session_id,
             core_rendered=frozenset({"usage", "cost", "perf"}),
         )
 
     @staticmethod
-    def _collect_plugin_usage(
-        agent: AgentProtocol,
-        turn_start_indices: Mapping[str, int],
-    ) -> tuple[tuple[TurnUsage, ...], tuple[TurnUsage, ...]]:
+    def _usage_slices(
+        agent: AgentProtocol, turn_start_indices: Mapping[str, int]
+    ) -> Generator[tuple[str, Sequence[TurnUsage], Sequence[TurnUsage]]]:
+        """Yield the user turn and session attempts once per usage accumulator."""
         targets = (
             [*agent.fan_out_agents, agent.fan_in_agent] if _is_parallel_agent(agent) else [agent]
         )
         seen: set[int] = set()
-        turn_usage: list[TurnUsage] = []
-        session_usage: list[TurnUsage] = []
         for target in targets:
             if target is None:
                 continue
@@ -1188,10 +991,21 @@ class AgentApp:
             if accumulator is None or id(accumulator) in seen:
                 continue
             seen.add(id(accumulator))
-            session_usage.extend(accumulator.turns)
             start = turn_start_indices.get(target.name)
-            if start is not None:
-                turn_usage.extend(accumulator.turns[start:])
+            yield (
+                target.name,
+                accumulator.turns[start:] if start is not None else (),
+                accumulator.turns,
+            )
+
+    def _collect_plugin_usage(
+        self, agent: AgentProtocol, turn_start_indices: Mapping[str, int]
+    ) -> tuple[tuple[TurnUsage, ...], tuple[TurnUsage, ...]]:
+        turn_usage: list[TurnUsage] = []
+        session_usage: list[TurnUsage] = []
+        for _, turn, session in self._usage_slices(agent, turn_start_indices):
+            turn_usage.extend(turn)
+            session_usage.extend(session)
         return tuple(turn_usage), tuple(session_usage)
 
     def _capture_turn_start_indices(self, agent_name: str | None) -> dict[str, int]:
@@ -1238,25 +1052,16 @@ class AgentApp:
         if agent is None:
             return None
 
-        attempts, _session = self._collect_plugin_usage(agent, turn_start_indices)
+        attempts: list[TurnUsage] = []
+        ledgers: list[UsageLedger] = []
+        parallel = _is_parallel_agent(agent)
+        for name, turn, _ in self._usage_slices(agent, turn_start_indices):
+            attempts.extend(turn)
+            if parallel and turn:
+                ledgers.append(UsageLedger(label=name, attempts=self._snapshot_attempts(turn)))
         if not attempts:
             return None
-
-        ledgers: list[UsageLedger] = []
-        if _is_parallel_agent(agent):
-            seen: set[int] = set()
-            for target in [*agent.fan_out_agents, agent.fan_in_agent]:
-                accumulator = target.usage_accumulator
-                if accumulator is None or id(accumulator) in seen:
-                    continue
-                seen.add(id(accumulator))
-                start = turn_start_indices.get(target.name)
-                if start is None:
-                    continue
-                ledger_attempts = self._snapshot_attempts(accumulator.turns[start:])
-                if ledger_attempts:
-                    ledgers.append(UsageLedger(label=target.name, attempts=ledger_attempts))
-        elif isinstance(agent, _SubagentUsageAgent):
+        if not parallel and isinstance(agent, _SubagentUsageAgent):
             start = turn_start_indices.get(f"{agent.name}{_SUBAGENT_TURN_INDEX_SUFFIX}")
             if start is not None:
                 ledger_attempts = self._snapshot_attempts(
@@ -1277,257 +1082,6 @@ class AgentApp:
     def _snapshot_attempts(attempts: Sequence[TurnUsage]) -> tuple[TurnUsage, ...]:
         return tuple(attempt.model_copy(deep=True) for attempt in attempts)
 
-    def _show_regular_agent_usage(
-        self,
-        agent: AgentProtocol,
-        turn_start_indices: dict[str, int],
-        *,
-        wall_time_s: float | None = None,
-        session_manager: "SessionManager | None" = None,
-    ) -> None:
-        """Show usage for a regular (non-parallel) agent."""
-        from fast_agent.ui.turn_usage_display import (
-            display_regular_turn_usage,
-            display_regular_turn_usage_with_subagents,
-        )
-
-        usage = self._collect_agent_turn_usage(
-            agent,
-            turn_start_indices.get(agent.name),
-            wall_time_s=wall_time_s,
-            session_manager=session_manager,
-        )
-        if usage is None:
-            return
-
-        subagent_usage = self._collect_subagent_turn_usage(
-            agent,
-            turn_start_indices.get(f"{agent.name}{_SUBAGENT_TURN_INDEX_SUFFIX}"),
-        )
-        if subagent_usage is None:
-            display_regular_turn_usage(usage)
-        else:
-            display_regular_turn_usage_with_subagents(usage, subagent_usage)
-
-    def _collect_subagent_turn_usage(
-        self,
-        agent: AgentProtocol,
-        turn_start_index: int | None,
-    ) -> TurnUsageDisplay | None:
-        if not isinstance(agent, _SubagentUsageAgent):
-            return None
-        return self._collect_accumulator_turn_usage(
-            agent.subagent_usage_accumulator,
-            turn_start_index,
-            context_agent=None,
-            fallback_to_last=False,
-        )
-
-    def _show_parallel_agent_usage(
-        self, parallel_agent: ParallelAgent, turn_start_indices: dict[str, int]
-    ) -> None:
-        """Show usage for a parallel agent and its children."""
-        from fast_agent.ui.turn_usage_display import (
-            NamedTurnUsageDisplay,
-            display_parallel_turn_usage,
-        )
-
-        children: list[NamedTurnUsageDisplay] = []
-
-        for child_agent in parallel_agent.fan_out_agents:
-            usage = self._collect_agent_turn_usage(
-                child_agent, turn_start_indices.get(child_agent.name)
-            )
-            if usage:
-                children.append(NamedTurnUsageDisplay(name=child_agent.name, usage=usage))
-
-        if parallel_agent.fan_in_agent:
-            usage = self._collect_agent_turn_usage(
-                parallel_agent.fan_in_agent,
-                turn_start_indices.get(parallel_agent.fan_in_agent.name),
-            )
-            if usage:
-                children.append(
-                    NamedTurnUsageDisplay(
-                        name=parallel_agent.fan_in_agent.name,
-                        usage=usage,
-                    )
-                )
-
-        if children:
-            display_parallel_turn_usage(children)
-
-    def _collect_agent_turn_usage(
-        self,
-        agent: AgentProtocol,
-        turn_start_index: int | None,
-        *,
-        wall_time_s: float | None = None,
-        session_manager: "SessionManager | None" = None,
-    ) -> TurnUsageDisplay | None:
-        """Project canonical usage into the compact post-turn UI shape."""
-        accumulator = agent.usage_accumulator
-        if accumulator is None:
-            return None
-        return self._collect_accumulator_turn_usage(
-            accumulator,
-            turn_start_index,
-            context_agent=agent,
-            fallback_to_last=True,
-            wall_time_s=wall_time_s,
-            session_manager=session_manager,
-        )
-
-    def _collect_accumulator_turn_usage(
-        self,
-        accumulator: UsageAccumulator,
-        turn_start_index: int | None,
-        *,
-        context_agent: AgentProtocol | None,
-        fallback_to_last: bool,
-        wall_time_s: float | None = None,
-        session_manager: "SessionManager | None" = None,
-    ) -> TurnUsageDisplay | None:
-        from fast_agent.ui.turn_usage_display import TurnUsageDisplay
-
-        turns = accumulator.turns
-        if not turns:
-            return None
-
-        totals = last_turn_usage(accumulator, turn_start_index)
-        if totals is not None:
-            turn_slice = turns[turn_start_index:] if turn_start_index is not None else [turns[-1]]
-            input_tokens = totals["prompt_tokens"]
-            output_tokens = totals["completion_tokens"]
-            tool_calls = totals["tool_calls"]
-        else:
-            if not fallback_to_last:
-                return None
-            last_turn = turns[-1]
-            if last_turn.prompt.total is None or last_turn.completion.total is None:
-                return None
-            turn_slice = [last_turn]
-            input_tokens = last_turn.prompt.total
-            output_tokens = last_turn.completion.total
-            tool_calls = last_turn.tool_calls
-
-        has_cache_activity = any(
-            (turn.prompt.cache_read or 0) > 0 or (turn.prompt.cache_write or 0) > 0
-            for turn in turn_slice
-        )
-        cost_usd: float | None = None
-        cost_status: Literal["priced", "partial", "unpriced", "free"] = "unpriced"
-        cost_is_approx = False
-        session_cost_usd: float | None = None
-        session_cost_status: Literal["priced", "partial", "unpriced", "free"] = "unpriced"
-        session_cost_is_approx = False
-        try:
-            from fast_agent.llm.pricing import aggregate_priced_attempts
-            from fast_agent.session.subagent_runs import collect_hc_child_ledger_snapshots
-
-            turn_priced = aggregate_priced_attempts(turn_slice)
-            cost_usd = turn_priced.cost_usd
-            cost_status = turn_priced.status
-            cost_is_approx = turn_priced.is_approx
-
-            if context_agent is not None:
-                sub_turns: list[TurnUsage] = (
-                    list(context_agent.subagent_usage_accumulator.turns)
-                    if isinstance(context_agent, _SubagentUsageAgent)
-                    else []
-                )
-                hc_turns: list[TurnUsage] = []
-                if session_manager is not None:
-                    for child in collect_hc_child_ledger_snapshots(
-                        session_manager,
-                        parent_agent_name=context_agent.name,
-                    ):
-                        hc_turns.extend(child.attempts)
-                sess_priced = aggregate_priced_attempts([*turns, *sub_turns, *hc_turns])
-                session_cost_usd = sess_priced.cost_usd
-                session_cost_status = sess_priced.status
-                session_cost_is_approx = sess_priced.is_approx
-        except Exception:
-            logger.debug("Failed to price Classic turn usage", exc_info=True)
-
-        return TurnUsageDisplay(
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            tool_calls=tool_calls,
-            cache_percentage=self._cached_prompt_percentage(turn_slice),
-            cache_write_tokens=self._cache_write_tokens(turn_slice),
-            context_percentage=(
-                accumulator.context_usage_percentage if context_agent is not None else None
-            ),
-            cache_ttl=(
-                self._cache_ttl_display(context_agent, turn_slice, has_cache_activity)
-                if context_agent is not None
-                else None
-            ),
-            wall_time_s=wall_time_s,
-            cost_usd=cost_usd,
-            cost_status=cost_status,
-            cost_is_approx=cost_is_approx,
-            session_cost_usd=session_cost_usd,
-            session_cost_status=session_cost_status,
-            session_cost_is_approx=session_cost_is_approx,
-        )
-
-    @staticmethod
-    def _cached_prompt_percentage(turn_slice: list[TurnUsage]) -> float | None:
-        cache_reads = [turn.prompt.cache_read for turn in turn_slice]
-        prompt_totals = [turn.prompt.total for turn in turn_slice]
-        if (
-            any(value is None for value in cache_reads)
-            or any(value is None for value in prompt_totals)
-            or not prompt_totals
-        ):
-            return None
-
-        prompt_total = sum(value for value in prompt_totals if value is not None)
-        if prompt_total == 0:
-            return None
-        cache_read = sum(value for value in cache_reads if value is not None)
-        return (cache_read / prompt_total) * 100
-
-    @staticmethod
-    def _cache_write_tokens(turn_slice: list[TurnUsage]) -> int | None:
-        cache_writes = [turn.prompt.cache_write for turn in turn_slice]
-        if not cache_writes or any(value is None for value in cache_writes):
-            return None
-        return sum(value for value in cache_writes if value is not None)
-
-    def _cache_ttl_display(
-        self,
-        agent: AgentProtocol,
-        turn_slice: list[TurnUsage],
-        has_cache_activity: bool,
-    ) -> CacheTTLDisplay | None:
-        from fast_agent.ui.turn_usage_display import CacheTTLExpiry, CacheTTLMinimum
-
-        accumulator = agent.usage_accumulator
-        if accumulator is None:
-            return None
-        last_cache_activity = accumulator.last_cache_activity_time
-        if not has_cache_activity or not last_cache_activity:
-            return None
-
-        if all(
-            turn.provider in {Provider.OPENAI, Provider.RESPONSES, Provider.CODEX_RESPONSES}
-            and turn.usage_schema is UsageSchema.OPENAI_RESPONSES
-            and uses_openai_minimum_cache_ttl(turn.model)
-            for turn in turn_slice
-        ):
-            return CacheTTLMinimum(seconds=OPENAI_MINIMUM_CACHE_TTL_SECONDS)
-
-        cache_ttl = self._configured_cache_ttl(agent)
-        if not cache_ttl:
-            return None
-
-        ttl_minutes = 60 if cache_ttl == "1h" else 5
-        expiry = last_cache_activity + (ttl_minutes * 60)
-        return CacheTTLExpiry(expires_at=expiry) if expiry > time.time() else None
-
     @staticmethod
     def _configured_terminal_images(agent: AgentProtocol) -> TerminalImageSettings:
         from fast_agent.config import get_settings
@@ -1536,13 +1090,3 @@ class AgentApp:
         if context is not None and context.config is not None:
             return context.config.logger.terminal_images
         return get_settings().logger.terminal_images
-
-    @staticmethod
-    def _configured_cache_ttl(agent) -> str | None:
-        llm = getattr(agent, "llm", None)
-        resolved_model = getattr(llm, "resolved_model", None)
-        cache_ttl = getattr(resolved_model, "cache_ttl", None)
-        context = getattr(agent, "context", None)
-        if context and context.config and context.config.anthropic:
-            return context.config.anthropic.cache_ttl
-        return cache_ttl

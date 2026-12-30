@@ -36,7 +36,6 @@ from fast_agent.ui.live.sheet_host import KeyEvent, ListSheet
 from fast_agent.ui.live.slash_policy import classify_live_slash_input
 from fast_agent.ui.live.stream_session import StreamSession
 from fast_agent.ui.live.workbench_app import WorkbenchApp
-from fast_agent.ui.prompt.completer import AgentCompleter
 from fast_agent.ui.prompt.completion_adapter import (
     CompletionAdapter,
     CompletionQuery,
@@ -163,18 +162,6 @@ def test_live_completion_hides_mcp_status_list_and_events_select() -> None:
     assert "Newline shortcuts: `Shift+Enter` and `Alt+Enter`" in help_md
     assert "Legacy terminal input often merges `Ctrl+M` with `Enter`" in help_md
 
-    # Non-live completer retains legacy subcommands
-    from prompt_toolkit.completion import CompleteEvent
-    from prompt_toolkit.document import Document
-
-    non_live = AgentCompleter(agents=["dev"], current_agent="dev", live_mode=False)
-    non_live_mcp = {c.text for c in non_live.get_completions(Document("/mcp "), CompleteEvent())}
-    assert {"status", "list", "cache", "connect"}.issubset(non_live_mcp)
-    non_live_events = {
-        c.text for c in non_live.get_completions(Document("/events "), CompleteEvent())
-    }
-    assert "select" in non_live_events
-
 
 # 3. /a2a list|status|tasks|card|transport open A2AAgentSheet on expected mode/tab/agent
 
@@ -273,15 +260,6 @@ def test_skills_paged_flags_hidden_in_live_completion_only() -> None:
     for hidden in ("--page", "--limit", "--compact", "--full"):
         assert hidden not in ghost
 
-    from prompt_toolkit.completion import CompleteEvent
-    from prompt_toolkit.document import Document
-
-    non_live = AgentCompleter(agents=["dev"], current_agent="dev", live_mode=False)
-    non_live_flags = {
-        c.text for c in non_live.get_completions(Document("/skills available --"), CompleteEvent())
-    }
-    assert {"--page", "--limit", "--compact", "--full"}.issubset(non_live_flags)
-
 
 # 5. Numbered-menu selection sheets use short title + item names + meta in live mode
 
@@ -297,7 +275,10 @@ async def test_prompt_selection_after_message_opens_rich_list_sheet_in_live_mode
         captured_sheets.append(sheet)
         return sheet.frame().rows[0].key
 
-    io = LiveCommandIO(run_sheet_callback=_run_sheet, agent_name="dev")
+    sheet_messages = []
+    io = LiveCommandIO(
+        emit_callback=sheet_messages.append, run_sheet_callback=_run_sheet, agent_name="dev"
+    )
     ctx = CommandContext(
         agent_provider=StaticAgentProvider({"dev": SimpleNamespace(name="dev")}),
         current_agent_name="dev",
@@ -317,7 +298,7 @@ async def test_prompt_selection_after_message_opens_rich_list_sheet_in_live_mode
         ],
     )
     assert chosen == "alpha"
-    assert not io.emitted_messages
+    assert not sheet_messages
     assert len(captured_sheets) == 1
     frame = captured_sheets[0].frame()
     assert frame.title == "install card pack"
@@ -334,7 +315,12 @@ async def test_prompt_selection_after_message_opens_rich_list_sheet_in_live_mode
         prompted.append((prompt, tuple(options)))
         return "beta"
 
-    plain_io = LiveCommandIO(prompt_selection_callback=_fallback_prompt, agent_name="dev")
+    plain_messages = []
+    plain_io = LiveCommandIO(
+        emit_callback=plain_messages.append,
+        prompt_selection_callback=_fallback_prompt,
+        agent_name="dev",
+    )
     plain_ctx = CommandContext(
         agent_provider=StaticAgentProvider({"dev": SimpleNamespace(name="dev")}),
         current_agent_name="dev",
@@ -351,7 +337,7 @@ async def test_prompt_selection_after_message_opens_rich_list_sheet_in_live_mode
         sheet_options=[SelectionOption(value="alpha", label="alpha", meta="first")],
     )
     assert chosen_plain == "beta"
-    assert len(plain_io.emitted_messages) == 1
+    assert len(plain_messages) == 1
     assert prompted == [
         ("Install card pack by number or name (empty to cancel): ", ("alpha", "beta"))
     ]
@@ -476,7 +462,8 @@ async def test_deprecated_history_aliases_hidden_but_working_with_notice(tmp_pat
             self.name = "dev"
             self.message_history: list[Any] = []
 
-    io = LiveCommandIO(agent_name="dev")
+    emitted = []
+    io = LiveCommandIO(emit_callback=emitted.append, agent_name="dev")
     outcome = await dispatch_live_slash_command(
         f"/save {out_file}",
         prompt_provider=_FakeProvider({"dev": _FakeHistoryAgent()}),
@@ -485,9 +472,7 @@ async def test_deprecated_history_aliases_hidden_but_working_with_notice(tmp_pat
         io=io,
     )
     assert outcome.handled is True
-    emitted_texts = [
-        m.plain_text() if isinstance(m, CommandMessage) else str(m) for m in io.emitted_messages
-    ]
+    emitted_texts = [m.plain_text() if isinstance(m, CommandMessage) else str(m) for m in emitted]
     assert any(
         "/save is deprecated and will be removed in 0.11.0 — use /history save or sessions" in t
         for t in emitted_texts

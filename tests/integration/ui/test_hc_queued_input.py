@@ -5,9 +5,8 @@ Each test owns a separate core/session and scratch XDG paths. Never attaches to,
 stops, or restarts the user's core. A socket gates batch/late-arrival boundaries,
 not sleeps; the natural-delivery case has no gate after hc wait.
 
-Input-contract tests use quiet mode. A separate normal-progress test records the
-known hc 0.1.17 startup-readiness failure only when its exact rejection is observed,
-then verifies that a subsequent send succeeds with progress still enabled.
+The coordinator uses Live fullscreen for queued input and scrollback for
+history and progress tests. All tests use real progress rendering.
 """
 
 from __future__ import annotations
@@ -24,6 +23,8 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 import pytest
+
+from .hc_send import send_while_working
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -50,7 +51,6 @@ class HerdrScenario:
             "HERDR_SOCKET_PATH",
             "HERDR_PANE_ID",
             "FAST_AGENT_DISABLE_PROGRAM_STATUS",
-            "FAST_AGENT_DISABLE_TURN_INPUT",
         ):
             self.env.pop(key, None)
         self.env.update(
@@ -86,7 +86,7 @@ class HerdrScenario:
         assert isinstance(value, dict), value
         return value
 
-    def start(self, *, mode: Literal["quiet", "scrollback", "raw-history"] = "quiet") -> str:
+    def start(self, *, mode: Literal["fullscreen", "scrollback"] = "fullscreen") -> str:
         result = self.hc(
             "run",
             "--bg",
@@ -135,10 +135,7 @@ class HerdrScenario:
             parent,
             "--",
             sys.executable,
-            "-c",
-            "import subprocess,sys; "
-            "print('\\x1b]7501;state=working:app=test-worker\\x1b\\\\',end='',flush=True); "
-            "[subprocess.run(['hc','send',sys.argv[1],m],check=True) for m in sys.argv[2:]]",
+            str(Path(__file__).with_name("hc_send.py")),
             parent,
             *messages,
         )
@@ -232,7 +229,7 @@ def test_queued_shell_command_is_not_injected_or_overtaken(scenario: HerdrScenar
     scenario.receive("initial")
     scenario.receive("tool_waiting")
     shell_command = "!! true"
-    scenario.hc("send", agent, shell_command)
+    send_while_working(agent, shell_command, env=scenario.env)
     scenario.reports(agent, "REPORT_AFTER_COMMAND")
     scenario.receive("wait_returned")
     scenario.release()
@@ -285,43 +282,11 @@ def test_send_with_progress_rendering(scenario: HerdrScenario) -> None:
     scenario.hc("send", agent, "scenario progress")
     scenario.receive("initial")
     scenario.receive("tool_waiting")
-    result = subprocess.run(
-        ["hc", "send", agent, "PROGRESS_REPORT"],
-        env=scenario.env,
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
-    startup_rejection = result.returncode == 5 and "output has not settled" in result.stderr
-    if startup_rejection:
-        assert "nothing was typed" in result.stderr
-        assert scenario.hc("get", agent)["status"]["state"] == "working"
-        # Read before retrying, as hc's manual requires. The failed startup
-        # check happens before any paste; this is not a duplicate delivery.
-        screen = subprocess.run(
-            ["hc", "read", agent, "--lines", "0"],
-            env=scenario.env,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=True,
-        )
-        assert "PROGRESS_REPORT" not in screen.stdout
-        # settle() waits at most five seconds, and stops applying at terminal
-        # age ten seconds. A retry now crosses that age without any sleep.
-        scenario.hc("send", agent, "PROGRESS_REPORT")
-    else:
-        assert result.returncode == 0, result.stderr
+    send_while_working(agent, "PROGRESS_REPORT", env=scenario.env)
     scenario.receive("wait_returned")
     scenario.release()
     messages = scenario.receive("followup")["messages"]
     assert "PROGRESS_REPORT" in messages[-1]["text"]
-    if startup_rejection:
-        pytest.xfail(
-            "hc 0.1.17's first-10-seconds startup gate rejected an already-working agent; "
-            "retry succeeded with progress still enabled"
-        )
 
 
 def test_interrupt_preserves_queued_report(scenario: HerdrScenario) -> None:
@@ -342,7 +307,7 @@ def test_interrupt_preserves_queued_report(scenario: HerdrScenario) -> None:
 
 def test_read_retains_history_without_interrupting_the_agent(scenario: HerdrScenario) -> None:
     # This contract observes raw tool stdout while the tool is still running.
-    agent = scenario.start(mode="raw-history")
+    agent = scenario.start(mode="scrollback")
     scenario.hc("send", agent, "scenario read")
     scenario.receive("initial")
     scenario.receive("tool_waiting")
@@ -401,7 +366,8 @@ def test_cli_system_includes_herdr_guidance_in_fresh_and_new_session(
         "--home",
         str(home),
         "go",
-        "--tui",  # This assertion delimits the result using the classic prompt echo.
+        "--live-mode",
+        "scrollback",
         "--config-path",
         str(config),
         "--model",
@@ -413,8 +379,8 @@ def test_cli_system_includes_herdr_guidance_in_fresh_and_new_session(
     scenario.hc("wait", address)
     for command in (None, "/session new"):
         if command:
-            scenario.hc("send", address, command)
-        scenario.hc("send", address, "/system")
+            scenario.hc("send", "--wait", address, command)
+        scenario.hc("send", "--wait", address, "/system")
         screen = scenario.hc("read", address, "--json", "--lines", "300")["text"]
         current_system = screen.rsplit("❯ /system", 1)[-1]
         assert ("hc --skill" in current_system) is (shell_flag == "--shell"), screen

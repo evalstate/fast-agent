@@ -34,6 +34,7 @@ from fast_agent.ui.live.styles import (
     resolve_style,
 )
 from fast_agent.ui.live.workbench_app import WorkbenchApp
+from fast_agent.ui.terminal_images import ImageArtifact
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -52,11 +53,13 @@ async def test_image_block_widget_mounts_inline_image_without_swallowing_errors(
     reducer = ActivityReducer(store)
     reducer.begin_turn("draw a kitten", agent_name="agent")
     reducer.add_image_block(
-        _sample_png_bytes((512, 512)),
-        "image/png",
-        label="[IMAGE 1: image/png, 364644 bytes]",
+        ImageArtifact(
+            _sample_png_bytes((512, 512)),
+            "image/png",
+            label="[IMAGE 1: image/png, 364644 bytes]",
+            uri="https://example.com/kitten.png",
+        ),
         caption="[IMAGE 1: image/png, 364644 bytes]",
-        uri="https://example.com/kitten.png",
     )
     reducer.end_turn(exit_code=0)
 

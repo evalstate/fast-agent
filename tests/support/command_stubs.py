@@ -7,6 +7,7 @@ from fast_agent.commands.context import NonInteractiveCommandIOBase
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from fast_agent.commands.context import ModelReferenceSelection
     from fast_agent.types import PromptMessageExtended
 
 
@@ -71,6 +72,7 @@ class StubCommandIO(NonInteractiveCommandIOBase):
         self,
         *,
         initial_provider: str | None = None,
+        reference: ModelReferenceSelection | None = None,
         default_model: str | None = None,
     ) -> str | None:
         self.last_initial_provider = initial_provider

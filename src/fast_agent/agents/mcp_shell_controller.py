@@ -7,7 +7,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from mcp_types import ContentBlock, Tool
 
@@ -63,18 +63,11 @@ else:
     LocalFilesystemRuntime = Any
     ShellRuntime = Any
 
-WarningSurface: TypeAlias = Literal["runtime_toolbar", "startup_once"]
-
 
 class WarningRecorder(Protocol):
     """Callback contract for recording deduplicated agent warnings."""
 
-    def __call__(
-        self,
-        message: str,
-        *,
-        surface: WarningSurface = "runtime_toolbar",
-    ) -> None: ...
+    def __call__(self, message: str) -> None: ...
 
 
 class ToolOutputByteLimitProvider(Protocol):
@@ -511,7 +504,6 @@ class McpShellController:
                         "Shell commands will fail until this path exists.[/dim]",
                     ]
                 ),
-                surface="startup_once",
             )
             return
 
@@ -524,7 +516,6 @@ class McpShellController:
                         "Shell commands will fail until this points to a directory.[/dim]",
                     ]
                 ),
-                surface="startup_once",
             )
 
     def shell_settings(self) -> ShellSettings:

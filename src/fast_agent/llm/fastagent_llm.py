@@ -39,6 +39,7 @@ from fast_agent.core.exceptions import (
 )
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.event_progress import ProgressAction
+from fast_agent.history.tool_activities import message_tool_call_count
 from fast_agent.interfaces import (
     FastAgentLLMProtocol,
     ModelT,
@@ -1386,7 +1387,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                     return None
                 turn = request.current_turn
                 if turn is not None:
-                    turn.tool_calls = len(response.tool_calls or {})
+                    turn.tool_calls = message_tool_call_count(response)
                 append_usage_channel(response, request.usage, start_index=0)
                 self._record_inference(request, response, request_duration_ms=elapsed)
                 if response.stop_reason == LlmStopReason.CANCELLED:

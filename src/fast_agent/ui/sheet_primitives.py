@@ -97,6 +97,7 @@ class SheetFrame:
     detail: SheetDetail | None = None
     echo: str | None = None
     echo_label: str = "→"
+    echo_break: str = ""  # Optional separator for a second line when the echo is too wide.
     tall: bool = False
     preview_share: float = 0.33
     min_rows: int = 0
@@ -107,6 +108,8 @@ class SheetFrame:
     link_line: Text | None = None  # Terminal hyperlink; unlike a preview, keep on compact screens.
     preview_selectable: bool = True
     query_caret: int | None = None
+    prompt: str = ""  # Pinned above scrolling fields, independent of the focused-field preview.
+    prompt_page: int = 0
     fit_rows: bool = False  # Fit the list to its contents without narrowing the footer.
 
 

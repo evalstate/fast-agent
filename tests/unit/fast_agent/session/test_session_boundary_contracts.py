@@ -1135,9 +1135,9 @@ async def test_inv10_controller_execute_turn_requeue_text_parity() -> None:
         return LiveSlashOutcome(handled=True, requeue_text="requeued prompt")
 
     controller._invoke_slash_command = fake_invoke  # type: ignore[method-assign]
-    io = LiveCommandIO(store=store, reducer=reducer, agent_name="dev")
+    io = LiveCommandIO(live_mode="fullscreen", store=store, reducer=reducer, agent_name="dev")
 
-    await controller.execute_turn("/custom", mode="fullscreen", command_io=io)
+    await controller.execute_turn("/custom", command_io=io)
 
     queued_texts = [item.text for item in store.queued_inputs]
     assert "requeued prompt" in sent or "requeued prompt" in queued_texts
@@ -1169,9 +1169,9 @@ async def test_inv10_controller_execute_turn_should_exit_signals_view_exit() -> 
         return LiveSlashOutcome(handled=True, should_exit=True)
 
     controller._invoke_slash_command = fake_invoke  # type: ignore[method-assign]
-    io = LiveCommandIO(store=store, reducer=reducer, agent_name="dev")
+    io = LiveCommandIO(live_mode="fullscreen", store=store, reducer=reducer, agent_name="dev")
 
-    rc = await controller.execute_turn("/exit", mode="fullscreen", command_io=io)
+    rc = await controller.execute_turn("/exit", command_io=io)
     assert rc == 0
     assert exit_requested is True
 
@@ -1205,9 +1205,9 @@ async def test_inv10_controller_execute_turn_leading_file_mention_not_misrouted(
         return LiveSlashOutcome(handled=True)
 
     controller._invoke_slash_command = fail_if_slash  # type: ignore[method-assign]
-    io = LiveCommandIO(store=store, reducer=reducer, agent_name="dev")
+    io = LiveCommandIO(live_mode="fullscreen", store=store, reducer=reducer, agent_name="dev")
 
-    await controller.execute_turn("#notes.md explain this", mode="fullscreen", command_io=io)
+    await controller.execute_turn("#notes.md explain this", command_io=io)
 
     assert slash_invoked == [], f"Leading #file mention misrouted to slash: {slash_invoked}"
     assert len(sent) == 1
@@ -1223,7 +1223,7 @@ async def test_inv10_live_session_mutations_emit_report_current_session(
     provider = StaticAgentProvider({"dev": cast("AgentProtocol", agent)})
     store = SessionActivityStore()
     reducer = ActivityReducer(store)
-    io = LiveCommandIO(store=store, reducer=reducer, agent_name="dev")
+    io = LiveCommandIO(live_mode="fullscreen", store=store, reducer=reducer, agent_name="dev")
 
     reported: list[tuple[Any, str | None]] = []
 
@@ -1252,21 +1252,21 @@ async def test_inv10_live_session_mutations_emit_report_current_session(
     )
 
     try:
-        await controller.execute_turn("/session new", mode="fullscreen", command_io=io)
+        await controller.execute_turn("/session new", command_io=io)
         assert manager.current_session is not None
         new_sid = _session_id(manager.current_session)
         assert len(reported) >= 1, "Live /session new must invoke report_current_session()"
         assert reported[-1] == (manager, new_sid)
 
         count_after_new = len(reported)
-        await controller.execute_turn("/session title Live Title", mode="fullscreen", command_io=io)
+        await controller.execute_turn("/session title Live Title", command_io=io)
         assert len(reported) > count_after_new, (
             "Live /session title must invoke report_current_session()"
         )
         assert _session_snapshot(manager.current_session).metadata.title == "Live Title"
 
         count_after_title = len(reported)
-        await controller.execute_turn("/session pin on", mode="fullscreen", command_io=io)
+        await controller.execute_turn("/session pin on", command_io=io)
         assert len(reported) > count_after_title, (
             "Live /session pin must invoke report_current_session()"
         )

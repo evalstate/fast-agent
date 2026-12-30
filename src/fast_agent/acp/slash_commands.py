@@ -898,12 +898,8 @@ class SlashCommandHandler:
     ) -> str:
         command_context = self._build_command_context()
         try:
-            registry = PluginCommandActionRegistry.from_specs(
-                {command_name: spec},
-                base_path=base_path,
-            )
-            result = await registry.execute(
-                command_name,
+            result = await PluginCommandActionRegistry.execute_spec(
+                spec,
                 PluginCommandActionContext(
                     command_name=command_name,
                     arguments=arguments,
@@ -943,6 +939,7 @@ class SlashCommandHandler:
                     is_acp=True,
                     user_turn_usage=self._plugin_user_turn_usage(command_context),
                 ),
+                base_path=base_path,
             )
         except AgentConfigError as exc:
             return f"Command /{command_name} failed to load: {exc}"

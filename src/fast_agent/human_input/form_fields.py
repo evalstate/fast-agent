@@ -45,6 +45,7 @@ class StringField:
     max_length: int | None = None
     pattern: str | None = None
     format: str | None = None  # email, uri, date, date-time
+    multiline: bool | None = None
 
     def to_schema(self) -> dict[str, Any]:
         """Convert to MCP elicitation schema format."""
@@ -57,6 +58,7 @@ class StringField:
                 "minLength": self.min_length,
                 "maxLength": self.max_length,
                 "pattern": self.pattern,
+                "x-multiline": self.multiline,
             },
             truthy={"format": self.format},
         )
@@ -185,9 +187,13 @@ def string(
     max_length: int | None = None,
     pattern: str | None = None,
     format: str | None = None,
+    *,
+    multiline: bool | None = None,
 ) -> StringField:
     """Create a string field."""
-    return StringField(title, description, default, min_length, max_length, pattern, format)
+    return StringField(
+        title, description, default, min_length, max_length, pattern, format, multiline
+    )
 
 
 def email(

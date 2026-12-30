@@ -982,7 +982,7 @@ def test_xai_responses_records_x_search_internal_calls_as_server_metadata() -> N
         ],
     )
 
-    payloads = llm._extract_provider_mcp_metadata(response)
+    payloads, _ = llm._extract_server_tool_metadata(response)
 
     assert len(payloads) == 1
     assert isinstance(payloads[0], TextContent)
@@ -1017,7 +1017,7 @@ def test_xai_responses_records_clean_x_search_tool_use_id() -> None:
         ],
     )
 
-    payloads = llm._extract_provider_mcp_metadata(response)
+    payloads, _ = llm._extract_server_tool_metadata(response)
 
     assert len(payloads) == 1
     assert isinstance(payloads[0], TextContent)
@@ -1044,7 +1044,7 @@ def test_xai_responses_falls_back_to_arguments_when_input_is_not_text() -> None:
         ],
     )
 
-    payloads = llm._extract_provider_mcp_metadata(response)
+    payloads, _ = llm._extract_server_tool_metadata(response)
 
     assert len(payloads) == 1
     assert isinstance(payloads[0], TextContent)

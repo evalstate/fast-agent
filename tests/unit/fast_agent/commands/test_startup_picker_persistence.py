@@ -83,10 +83,9 @@ async def test_startup_passes_exact_selection_and_records_only_durable_specs(
         return ModelPickerOutcome(
             provider="generic",
             selected_model=spec,
-            resolved_model=spec,
         )
 
-    monkeypatch.setattr("fast_agent.ui.live.startup_model_picker.run_startup_model_picker", choose)
+    monkeypatch.setattr("fast_agent.ui.model_picker.run_startup_model_picker", choose)
     chosen = await select_model_from_picker(_request(config, home), config_payload={})
     assert chosen == spec
     assert load_recents(home) == expected_recents
@@ -167,7 +166,7 @@ async def test_startup_resume_skips_missing_temporary_model(
         assert kwargs["load_sessions"]() == (previous,)
         return previous
 
-    monkeypatch.setattr("fast_agent.ui.live.startup_model_picker.run_startup_model_picker", choose)
+    monkeypatch.setattr("fast_agent.ui.model_picker.run_startup_model_picker", choose)
     choice = await select_model_from_picker(_request(config, tmp_path), config_payload={})
     assert isinstance(choice, StartupSession)
     assert choice.session_id == "session-durable"

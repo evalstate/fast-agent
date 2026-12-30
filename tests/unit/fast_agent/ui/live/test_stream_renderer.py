@@ -615,13 +615,16 @@ async def test_view_commands_are_local_even_when_invalid_or_mid_turn() -> None:
     store = SessionActivityStore()
     reducer = ActivityReducer(store)
     session = StreamSession(store, reducer=reducer, output_stream=io.StringIO())
-    command_io = LiveCommandIO(store=store, reducer=reducer)
+    emitted = []
+    command_io = LiveCommandIO(
+        live_mode="scrollback", emit_callback=emitted.append, store=store, reducer=reducer
+    )
     send = AsyncMock()
     controller = LiveSessionController(store=store, reducer=reducer, send_func=send)
     controller.attach_view(session)
 
     async def run(command: str) -> None:
-        await controller.execute_turn(command, mode="scrollback", command_io=command_io)
+        await controller.execute_turn(command, command_io=command_io)
 
     await run("/view standard")
     assert session.renderer.disclosure == "calm"
@@ -632,12 +635,10 @@ async def test_view_commands_are_local_even_when_invalid_or_mid_turn() -> None:
         assert session._active_toast() == "Usage: /view clean|compact|standard|detailed"
 
     reducer.begin_turn("busy", agent_name="agent")
-    await controller.dispatch_mid_turn_slash(
-        "/view clean", mode="scrollback", command_io=command_io
-    )
+    await controller.dispatch_mid_turn_slash("/view clean", command_io=command_io)
     assert session._active_toast() == "View Mode: Clean"
     assert not store.queued_inputs
-    assert not command_io.emitted_messages
+    assert not emitted
     send.assert_not_awaited()
 
 

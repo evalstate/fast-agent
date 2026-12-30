@@ -26,16 +26,27 @@ FAST_AGENT_PYTHON="$TEST_DIR/.venv/bin/python"
 cd "$TEST_DIR"
 uv pip install --python "$FAST_AGENT_PYTHON" "${wheels[0]}"
 
-# Check both imports before exercising the installed console script and settings.
+# Import the built-in dialogs in the runtime environment, without development
+# dependencies such as IPython that pull in prompt_toolkit.
 "$FAST_AGENT_PYTHON" -I - <<'PY'
 import sys
 from importlib import import_module
+from importlib.util import find_spec
 from pathlib import Path
 from sysconfig import get_path
 
 print(f"Wheel venv: Python {sys.version.split()[0]} ({sys.executable})")
+if find_spec("prompt_toolkit") is not None:
+    raise SystemExit("The default wheel unexpectedly installed the optional prompt-toolkit extra")
 site_packages = Path(get_path("purelib")).resolve()
-for name in ("fast_agent.cli.__main__", "fast_agent.config"):
+for name in (
+    "fast_agent.cli.__main__",
+    "fast_agent.config",
+    "fast_agent.ui.live.standalone",
+    "fast_agent.ui.elicitation_form",
+    "fast_agent.ui.model_picker",
+    "fast_agent.ui.llamacpp_model_picker",
+):
     module_path = Path(import_module(name).__file__).resolve()
     if not module_path.is_relative_to(site_packages):
         raise SystemExit(f"Expected {name} in {site_packages}, found {module_path}")

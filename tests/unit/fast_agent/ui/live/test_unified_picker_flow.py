@@ -30,9 +30,7 @@ def _sheet(*, insert: bool = False, start: Path | None = None) -> ModelPickerShe
         ),
         config_payload={},
     )
-    controller = ModelPickerController(
-        snapshot, unified=True, start_path=start, recent_models=(API,)
-    )
+    controller = ModelPickerController(snapshot, start_path=start, recent_models=(API,))
     return ModelPickerSheet(controller, insert=insert, show_detail=False)
 
 
@@ -130,7 +128,9 @@ def test_confirm_save_is_not_confirm_insert(
 def test_my_models_actions_work_without_saved_models_and_stay_during_search() -> None:
     sheet = _sheet()
     sheet.handle(KeyEvent("tab"))
-    assert "Ctrl+S" in _screen(sheet)
+    screen = _screen(sheet)
+    assert "paste a URL" in screen
+    assert "from Ready" in screen and "Ctrl+S" in screen
     assert sheet.frame().cursor == 0
     sheet.handle(KeyEvent("enter"))
     assert "Endpoint URL" in _screen(sheet)
@@ -216,7 +216,7 @@ def test_saved_and_session_models_have_distinct_sections_and_hit_targets(
         key="overlays",
         overlay_group=True,
     )
-    controller = ModelPickerController(ModelPickerSnapshot((group,), {}), unified=True)
+    controller = ModelPickerController(ModelPickerSnapshot((group,), {}))
     sheet = ModelPickerSheet(controller, show_detail=False)
     sheet.handle(KeyEvent("tab"))
     screen = _screen(sheet)

@@ -85,14 +85,13 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Iterator
 
     from fast_agent.command_actions.models import PluginCommandCompletionFunction
-    from fast_agent.core.agent_app import AgentApp
+    from fast_agent.commands.context import AgentProvider
     from fast_agent.interfaces import FastAgentLLMProtocol, LlmCapableProtocol
     from fast_agent.mcp.events_extension import EventDescriptor
     from fast_agent.mcp.events_subscriptions import EventSubscription
     from fast_agent.session.session_manager import SessionManager
     from fast_agent.tools.tool_surface import ToolLister
     from fast_agent.types import PromptMessageExtended
-    from fast_agent.ui.prompt.classic_completer import AgentCompleter as AgentCompleter
 
 
 logger = get_logger(__name__)
@@ -257,13 +256,12 @@ class CompletionEngine:
         agent_types: dict[str, AgentType] | None = None,
         is_human_input: bool = False,
         current_agent: str | None = None,
-        agent_provider: "AgentApp | None" = None,
+        agent_provider: AgentProvider | None = None,
         no_home_mode: bool = False,
         cwd: Path | None = None,
         session_manager: "SessionManager | None" = None,
         owner_loop: asyncio.AbstractEventLoop | None = None,
         live_extra_commands: "Mapping[str, str] | None" = None,
-        live_mode: bool | None = None,
     ) -> None:
         self.agents = agents
         self.current_agent = current_agent
@@ -271,14 +269,9 @@ class CompletionEngine:
         self.no_home_mode = no_home_mode
         self.cwd = cwd
         self.session_manager = session_manager
-        self.live_mode = bool(live_extra_commands) if live_mode is None else bool(live_mode)
         # Map commands to their descriptions for better completion hints
         self.commands = {
-            "mcp": (
-                "Manage MCP runtime servers (/mcp cache|connect|attach|disconnect|reconnect)"
-                if self.live_mode
-                else "Manage MCP runtime servers (/mcp list|cache|connect|disconnect|reconnect)"
-            ),
+            "mcp": ("Manage MCP runtime servers (/mcp cache|connect|attach|disconnect|reconnect)"),
             "connect": "Alias for /mcp connect with target auto-detection",
             "history": (
                 "Show conversation history overview "
@@ -1454,7 +1447,7 @@ class CompletionEngine:
         if self.agent_provider is None or not self.current_agent:
             return None
         try:
-            return self.agent_provider._agent(self.current_agent)
+            return lookup_agent(self.agent_provider, self.current_agent)
         except Exception:
             return None
 
@@ -2344,9 +2337,6 @@ class CompletionEngine:
     def _events_capable_servers(self, aggregator: _EventsCompleterAggregator) -> list[str]:
         return sorted(dict.fromkeys(aggregator.events_capable_servers()))
 
-    def _invalidate_prompt(self) -> None:
-        """Allow the classic host to redraw when descriptors become available."""
-
     def _schedule_event_descriptor_fetch(
         self,
         manager: _EventsCompleterManager,
@@ -2370,7 +2360,6 @@ class CompletionEngine:
                 return
             finally:
                 self._event_descriptor_fetches.discard(fetch_key)
-            self._invalidate_prompt()
 
         try:
             running = asyncio.get_running_loop()
@@ -2827,11 +2816,7 @@ class CompletionEngine:
 
         if not completed:
             parts = [partial] if partial else []
-            subcommands = (
-                {k: v for k, v in _EVENTS_SUBCOMMANDS.items() if k != "select"}
-                if self.live_mode
-                else _EVENTS_SUBCOMMANDS
-            )
+            subcommands = {k: v for k, v in _EVENTS_SUBCOMMANDS.items() if k != "select"}
             return list(self._complete_subcommands(parts, remainder, subcommands))
 
         aggregator = self._current_events_aggregator()
@@ -2978,7 +2963,7 @@ class CompletionEngine:
         ]
 
     def complete(
-        self, text: str, *, completion_requested: bool, text_inserted: bool
+        self, text: str, *, completion_requested: bool = False, text_inserted: bool = False
     ) -> Iterator[Completion]:
         """Yield edits for text before the cursor in either prompt host."""
         text_lower = casefold_text(text)
@@ -3039,12 +3024,3 @@ class CompletionEngine:
         hash_completions = self._hash_agent_completions(text)
         if hash_completions is not None:
             yield from hash_completions
-
-
-def __getattr__(name: str):
-    # Preserve the classic import path without pulling its UI into Live.
-    if name == "AgentCompleter":
-        from fast_agent.ui.prompt.classic_completer import AgentCompleter
-
-        return AgentCompleter
-    raise AttributeError(name)

@@ -7,12 +7,12 @@ import json
 import pytest
 from mcp_types import TextContent
 
+from fast_agent.commands.history_summaries import history_message_text
 from fast_agent.constants import FAST_AGENT_COMPACTION_CHANNEL
 from fast_agent.history.compaction import CompactionResult
 from fast_agent.llm.compaction_support import CompactionStrategy
 from fast_agent.types import PromptMessageExtended
 from fast_agent.ui.compaction_display import compaction_summary_lines
-from fast_agent.ui.history_display_rows import build_history_rows
 
 
 def _result(strategy: CompactionStrategy, checkpoint_bytes: int | None = None) -> CompactionResult:
@@ -59,8 +59,7 @@ def _checkpoint_row(metadata: object) -> str:
             FAST_AGENT_COMPACTION_CHANNEL: [TextContent(type="text", text=json.dumps(metadata))]
         },
     )
-    [row] = build_history_rows([message])
-    return row.preview
+    return history_message_text(message)
 
 
 def test_history_names_provider_checkpoint_size_and_archive() -> None:

@@ -148,13 +148,11 @@ async def main() -> None:
     reader, writer = await asyncio.open_connection("127.0.0.1", int(sys.argv[1]))
     scenario = Scenario(reader, writer)
     mode = sys.argv[2]
-    quiet = mode == "quiet"
     fast = FastAgent(
         "hc-input-test",
         parse_cli_args=False,
         isolated=True,
         no_home=True,
-        quiet=quiet,
     )
 
     fast._settings.ptc.enabled = False
@@ -200,8 +198,6 @@ async def main() -> None:
                 permissions_enabled=False,
                 reload=False,
                 watch=False,
-                quiet=quiet,
-                live=False if mode == "raw-history" else None,
                 live_mode="scrollback" if mode == "scrollback" else None,
             )
             # This helper supplies its own agent, so it bypasses the CLI runner.

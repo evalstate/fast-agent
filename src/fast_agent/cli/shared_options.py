@@ -7,11 +7,22 @@ from urllib.parse import parse_qsl, quote
 
 import typer
 
+from fast_agent.ui.live_mode import LIVE_MODE_HELP, LiveUIMode, normalize_live_mode
+
 
 class McpProtocolOption(StrEnum):
     AUTO = "auto"
     MODERN = "modern"
     LEGACY = "legacy"
+
+
+def validate_live_mode(value: str | None) -> LiveUIMode | None:
+    if value is None:
+        return None
+    try:
+        return normalize_live_mode(value)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--live-mode") from exc
 
 
 class CommonAgentOptions:
@@ -314,20 +325,13 @@ class CommonAgentOptions:
         )
 
     @staticmethod
-    def tui():
-        return typer.Option(
-            False,
-            "--tui",
-            help="Use the legacy interactive TUI (deprecated; removed in 0.12.0).",
-        )
-
-    @staticmethod
     def live_mode():
         return typer.Option(
             None,
             "--live-mode",
             metavar="<fullscreen|scrollback>",
-            help="Live renderer mode: 'fullscreen' (default alt-screen view; aliases: 'workbench', 'screen') or 'scrollback' (primary-screen scrollback; alias: 'stream'). Ctrl+O toggles live.",
+            callback=validate_live_mode,
+            help=f"{LIVE_MODE_HELP} Requires an interactive terminal.",
         )
 
 

@@ -99,9 +99,7 @@ async def test_session_history_autosave_default_on(tmp_path, monkeypatch):
     assert agent_name
 
     sessions_root = tmp_path / ".fast-agent" / "sessions"
-    session_dirs = [
-        path for path in sessions_root.iterdir() if (path / "session.json").is_file()
-    ]
+    session_dirs = [path for path in sessions_root.iterdir() if (path / "session.json").is_file()]
     assert len(session_dirs) == 1
 
     session_id = session_dirs[0].name
@@ -197,18 +195,15 @@ async def test_resume_warns_on_missing_agents(tmp_path, monkeypatch):
 
     @fast2.agent(name="foo", model="passthrough", default=True)
     async def foo_only():
-        async with fast2.run() as agent:
-            manager = get_session_manager()
-            result = manager.resume_session_agents(
-                agent._agents,
-                None,
-                default_agent_name="foo",
-            )
-            assert result is not None
-            loaded = result.loaded
-            missing = result.missing_agents
-            assert "foo" in loaded
-            assert "bar" in missing
+        pass
+
+    async with fast2.run() as agent:
+        result = await get_session_manager().resume_session_agents_async(
+            agent.registered_agents(), fallback_agent_name="foo"
+        )
+        assert result is not None
+        assert "foo" in result.loaded
+        assert "bar" in result.missing_agents
 
 
 @pytest.mark.integration

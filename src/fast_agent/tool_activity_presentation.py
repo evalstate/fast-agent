@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal, TypeGuard
+from typing import Any, Literal, TypeGuard
 
 from fast_agent.utils.action_normalization import normalize_action_token
 from fast_agent.utils.text import strip_casefold
@@ -189,3 +189,76 @@ def _generic_status_text(status: str) -> str:
     if not normalized:
         return ""
     return _GENERIC_STATUS_TEXT.get(normalized, normalized.replace("_", " "))
+
+
+def tool_event_payload(
+    *,
+    tool_name: str,
+    tool_use_id: str | None,
+    index: int | None,
+    family: ToolActivityFamily | None = None,
+    phase: ToolActivityPhase = "call",
+    server_name: str | None = None,
+    status: str | None = None,
+    chunk: str | None = None,
+    display_name: str | None = None,
+    provider_hosted: bool = False,
+) -> dict[str, Any]:
+    """Keep provider identity separate from labels used by stream consumers."""
+    presentation = build_tool_activity_presentation(
+        tool_name=tool_name, family=family, phase=phase, server_name=server_name
+    )
+    # Responses qualifies MCP names as server/tool. The display label omits the server.
+    if (
+        not server_name
+        and "/" in tool_name
+        and presentation.family in ("remote_tool", "remote_tool_listing")
+    ):
+        server_name = tool_name.split("/", 1)[0]
+    payload: dict[str, Any] = {
+        "tool_name": tool_name,
+        "tool_use_id": tool_use_id,
+        "index": index,
+        "presentation_family": presentation.family,
+        "preserve_details": presentation.preserve_sections,
+        "tool_display_name": display_name or presentation.display_name,
+    }
+    # Generic provider tools (e.g. Anthropic code execution) have no hosted family.
+    if provider_hosted and presentation.family == "tool":
+        payload["provider_hosted"] = True
+    if server_name:
+        payload["server_name"] = server_name
+    if status is not None:
+        payload["status"] = status
+    if chunk is not None:
+        payload["chunk"] = chunk
+    return payload
+
+
+def is_provider_hosted_tool(payload: dict[str, Any]) -> bool:
+    """Hosted tools finish in the provider stream, local functions execute afterwards.
+
+    Use the provider's declaration. A local function can also be named web_search.
+    """
+    family = payload.get("presentation_family")
+    return payload.get("provider_hosted") is True or (
+        is_tool_activity_family(family) and family != "tool"
+    )
+
+
+def hosted_tool_outcome(payload: dict[str, Any]) -> Literal["completed", "failed", "cancelled"]:
+    status = payload.get("status")
+    if status == "cancelled":
+        return "cancelled"
+    if (
+        status in ("failed", "incomplete")
+        or payload.get("is_error") is True
+        or payload.get("isError") is True
+    ):
+        return "failed"
+    # Web search, web fetch and code execution return typed errors inside the result.
+    content = payload.get("content")
+    kind = content.get("type") if isinstance(content, dict) else getattr(content, "type", None)
+    if isinstance(kind, str) and kind.endswith("_error"):
+        return "failed"
+    return "completed"

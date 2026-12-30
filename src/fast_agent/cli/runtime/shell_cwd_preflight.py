@@ -108,7 +108,7 @@ def apply_shell_cwd_policy_preflight(fast: Any, request: AgentRunRequest) -> Non
 
 def emit_startup_notice(request: AgentRunRequest, message: str) -> None:
     if request.mode == "interactive" and request.is_repl:
-        from fast_agent.ui.enhanced_prompt import queue_startup_notice
+        from fast_agent.ui.startup_notices import queue_startup_notice
 
         queue_startup_notice(message)
         return

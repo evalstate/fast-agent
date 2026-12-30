@@ -5,18 +5,49 @@ from __future__ import annotations
 import os
 import sys
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING, Protocol, TypeGuard, runtime_checkable
 
 from rich.file_proxy import FileProxy
 
+try:
+    import termios
+except ImportError:  # pragma: no cover - non-POSIX
+    termios = None  # type: ignore[assignment]
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
+    from typing import Any, TextIO
 
 _CONTROL_LOCK = threading.RLock()
 _ACTIVE_TTY_CONTROL_STREAM: TtyCapableStream | None = None
 _ACTIVE_TTY_CONTROL_WRITER: Callable[[str], object] | None = None
 _DEDICATED_BLOCKING_TTY_FDS: dict[tuple[int, int], int] = {}
+
+
+_LIVE_STDIN_OWNERS = 0
+
+
+def mark_live_stdin_owner(delta: int) -> None:
+    """Track Live keyboard readers so terminal probes never race fd 0."""
+    global _LIVE_STDIN_OWNERS
+    _LIVE_STDIN_OWNERS = max(0, _LIVE_STDIN_OWNERS + delta)
+
+
+def live_stdin_owned() -> bool:
+    """Return True while a Live session or standalone prompt owns stdin."""
+    return _LIVE_STDIN_OWNERS > 0
+
+
+@contextmanager
+def preserve_tty_blocking(fd: int) -> Generator[None, None, None]:
+    """uvloop readers can leave O_NONBLOCK on the shell's shared terminal descriptor."""
+    blocking = os.get_blocking(fd)
+    try:
+        yield
+    finally:
+        with suppress(OSError):
+            os.set_blocking(fd, blocking)
 
 
 def _tty_device_key(fd: int) -> tuple[int, int] | None:
@@ -41,9 +72,9 @@ def ensure_blocking_tty_outputs() -> None:
 
     When uvloop, Textual, or StreamSession registers a non-blocking reader on stdin (fd 0),
     O_NONBLOCK applies to the kernel open file description shared by fds 0/1/2 on a PTY.
-    Textual's LinuxDriver WriterThread writes to sys.__stderr__ (fd 2) without catching
-    BlockingIOError — if fd 2 shares stdin's non-blocking description, >4KB frames kill
-    WriterThread and deadlock the UI queue. Opening a fresh O_WRONLY TTY description per
+    Textual's LinuxDriver WriterThread writes to the output terminal without catching
+    BlockingIOError. If the output shares stdin's non-blocking description, large frames
+    can kill WriterThread and deadlock the UI queue. Opening a fresh O_WRONLY TTY description per
     distinct terminal device and dup2-ing it onto each stream's own fd keeps terminal writes
     100% blocking without merging distinct stdout/stderr TTY devices.
     """
@@ -132,6 +163,17 @@ class TtyCapableStream(Protocol):
     def flush(self) -> object: ...
 
 
+class TerminalOutputProxy:
+    """Route application text through the host while preserving direct terminal control."""
+
+    def __init__(self, stream: TextIO, write: Callable[[str], int]) -> None:
+        self.stream = stream
+        self.write = write
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.stream, name)
+
+
 def _is_textual_capture(stream: object) -> bool:
     cls = type(stream)
     return cls.__module__.startswith("textual") and cls.__name__.endswith("Capture")
@@ -151,21 +193,37 @@ def unwrap_tty_stream(
     *,
     allow_control_fallback: bool = False,
 ) -> TtyCapableStream | None:
-    """Return an unwrapped TTY stream, bypassing Rich ``FileProxy`` and Textual capture wrappers."""
+    """Return an unwrapped TTY stream, bypassing host text capture."""
     if allow_control_fallback and _ACTIVE_TTY_CONTROL_STREAM is not None:
         if stream is None or stream is sys.stdout or _is_textual_capture(stream):
             if is_tty_stream(_ACTIVE_TTY_CONTROL_STREAM):
                 return _ACTIVE_TTY_CONTROL_STREAM
 
     candidate: object = sys.stdout if stream is None else stream
-    while isinstance(candidate, FileProxy):
-        candidate = candidate.rich_proxied_file
+    while isinstance(candidate, (FileProxy, TerminalOutputProxy)):
+        candidate = (
+            candidate.stream
+            if isinstance(candidate, TerminalOutputProxy)
+            else candidate.rich_proxied_file
+        )
     if is_tty_stream(candidate):
         return candidate
     if allow_control_fallback and _ACTIVE_TTY_CONTROL_STREAM is not None:
         if is_tty_stream(_ACTIVE_TTY_CONTROL_STREAM):
             return _ACTIVE_TTY_CONTROL_STREAM
     return None
+
+
+def supports_interactive_live() -> bool:
+    """Interactive hosts need both a keyboard and a capable output terminal."""
+    return (
+        sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get("TERM", "").lower() != "dumb"
+    )
+
+
+def supports_interactive_scrollback() -> bool:
+    """Only the interactive primary screen requires a POSIX raw input reader."""
+    return os.name == "posix" and termios is not None
 
 
 def supports_one_shot_scrollback() -> bool:

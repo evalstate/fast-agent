@@ -64,8 +64,8 @@ def test_ui_prompt_reserves_session_naming() -> None:
         if "session" in p.stem.lower()
     ]
     assert not offenders, (
-        "Modules under src/fast_agent/ui/prompt/ must not use `session` in their filename "
-        "(use `input*` for prompt-toolkit runtime modules):\n" + "\n".join(offenders)
+        "Reserve `session` for saved conversations. Use `input*` for prompt input modules.\n"
+        + "\n".join(offenders)
     )
 
 

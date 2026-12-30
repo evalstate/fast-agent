@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING
 
 from rich.text import Text
 
-from fast_agent.ui.history_display import Colours, format_chars
 from fast_agent.utils.count_display import format_bytes
 
 if TYPE_CHECKING:
@@ -16,12 +15,22 @@ if TYPE_CHECKING:
 _BAR_WIDTH = 20
 
 
+def format_chars(value: int) -> str:
+    if value <= 0:
+        return "—"
+    if value >= 1_000_000:
+        return f"{value / 1_000_000:.1f}M"
+    if value >= 10_000:
+        return f"{value / 1_000:.1f}k"
+    return str(value)
+
+
 def _context_color(percent: float) -> str:
     if percent >= 0.9:
-        return Colours.CONTEXT_ALERT
+        return "bright_red"
     if percent >= 0.7:
-        return Colours.CONTEXT_CAUTION
-    return Colours.CONTEXT_SAFE
+        return "yellow"
+    return "green"
 
 
 def context_bar(tokens: int | None, window: int | None, *, width: int = _BAR_WIDTH) -> Text:

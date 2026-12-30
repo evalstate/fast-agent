@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from importlib.metadata import version as get_version
 from pathlib import Path
 from typing import Any, Never, cast
+from uuid import uuid4
 
 from acp import (
     Agent as ACPAgent,
@@ -197,7 +198,11 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         # Determine primary agent using FastAgent default flag when available
         self.primary_agent_name = self._select_primary_agent(bootstrap_instance)
         self._session_runtime = ACPServerSessionRuntime(cast("SessionRuntimeHost", self))
-        self._session_store = ACPServerSessionStore(cast("SessionStoreHost", self))
+        self._session_store = (
+            None
+            if bootstrap_instance.app.no_home_mode
+            else ACPServerSessionStore(cast("SessionStoreHost", self))
+        )
         self._slash_runtime = ACPServerSlashRuntime(cast("SlashRuntimeHost", self))
         self._prompt_flow = ACPPromptFlow(cast("PromptFlowHost", self))
 
@@ -335,14 +340,18 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
                     embedded_context=True,  # Support embedded resources
                     audio=False,  # Don't support audio (yet)
                 ),
-                load_session=True,
+                load_session=self._session_store is not None,
                 mcp_capabilities=McpCapabilities(
                     http=supports_mcp_servers,
                     sse=supports_mcp_servers,
                 ),
-                session_capabilities=SessionCapabilities(
-                    list=SessionListCapabilities(),
-                    resume=SessionResumeCapabilities(),
+                session_capabilities=(
+                    SessionCapabilities(
+                        list=SessionListCapabilities(),
+                        resume=SessionResumeCapabilities(),
+                    )
+                    if self._session_store is not None
+                    else None
                 ),
             )
 
@@ -392,6 +401,12 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
             raise RequestError.invalid_request(
                 {"details": f"ACP connection must be initialized before {method!r}"}
             )
+
+    def _require_session_store(self, method: str) -> ACPServerSessionStore:
+        self._require_initialized(method)
+        if self._session_store is None:
+            raise RequestError.method_not_found(method)
+        return self._session_store
 
     async def authenticate(self, method_id: str, **kwargs: Any) -> AuthenticateResponse | None:
         # ACP clients use this hook to trigger a login/setup flow. Our initial implementation
@@ -519,6 +534,8 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         self,
         session_state: ACPSessionState,
     ) -> bool:
+        if self._session_store is None:
+            return False
         return await self._session_store.hydrate_session_state_from_persisted_session(session_state)
 
     async def _attach_mcp_server_for_session(
@@ -655,9 +672,9 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         archived: str | None = None,
         **kwargs: Any,
     ) -> ListSessionsResponse:
-        self._require_initialized("session/list")
+        store = self._require_session_store("session/list")
         _ = archived
-        return await self._session_store.list_sessions(cursor=cursor, cwd=cwd, **kwargs)
+        return await store.list_sessions(cursor=cursor, cwd=cwd, **kwargs)
 
     async def load_session(
         self,
@@ -671,9 +688,9 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         | None = None,
         **kwargs: Any,
     ) -> LoadSessionResponse | None:
-        self._require_initialized("session/load")
+        store = self._require_session_store("session/load")
         _ = (additional_directories, system_prompt, config_options)
-        return await self._session_store.load_session(
+        return await store.load_session(
             cwd=cwd,
             session_id=session_id,
             mcp_servers=mcp_servers,
@@ -692,9 +709,9 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         | None = None,
         **kwargs: Any,
     ) -> ResumeSessionResponse:
-        self._require_initialized("session/resume")
+        store = self._require_session_store("session/resume")
         _ = (additional_directories, system_prompt, config_options)
-        return await self._session_store.resume_session(
+        return await store.resume_session(
             cwd=cwd,
             session_id=session_id,
             mcp_servers=mcp_servers,
@@ -727,8 +744,12 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
                 required=True,
             ),
         )
-        manager = self._get_session_manager(cwd=Path(request_cwd))
-        session_id = manager.generate_session_id()
+        manager = (
+            self._get_session_manager(cwd=Path(request_cwd))
+            if self._session_store is not None
+            else None
+        )
+        session_id = manager.generate_session_id() if manager is not None else str(uuid4())
 
         logger.info(
             "ACP new session request",
@@ -745,7 +766,8 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         )
         session_state = initialization.session_state
         session_modes = initialization.session_modes
-        session_state.attach_session_manager(manager)
+        if manager is not None:
+            session_state.attach_session_manager(manager)
 
         logger.info(
             "ACP new session created",

@@ -94,8 +94,7 @@ def test_render_startup_lines_respects_narrow_short_and_ascii_constraints() -> N
 def test_drain_queued_startup_notices_extracts_release_update_without_duplicating(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from fast_agent.ui import enhanced_prompt
-    from fast_agent.ui.prompt import input as prompt_input
+    from fast_agent.ui import startup_notices
 
     store = SessionActivityStore()
     reducer = ActivityReducer(store)
@@ -106,8 +105,7 @@ def test_drain_queued_startup_notices_extracts_release_update_without_duplicatin
             "Plugin updates: [cyan]demo[/cyan] 1.0 → 1.1",
         ]
     )
-    monkeypatch.setattr(prompt_input, "_startup_notices", [combined, "MCP server connected"])
-    monkeypatch.setattr(enhanced_prompt, "_startup_notices", [])
+    monkeypatch.setattr(startup_notices, "_startup_notices", [combined, "MCP server connected"])
 
     _drain_queued_startup_notices(reducer)
 

@@ -1,7 +1,4 @@
-"""
-Utility module for displaying usage statistics in a consistent format.
-Consolidates the usage display logic that was duplicated between fastagent.py and interactive_prompt.py.
-"""
+"""Usage summaries for agents, commands and standalone runs."""
 
 from __future__ import annotations
 

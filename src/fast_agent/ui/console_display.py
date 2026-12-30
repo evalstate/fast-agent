@@ -1124,25 +1124,6 @@ class ConsoleDisplay:
             show_hook_indicator=show_hook_indicator,
         )
 
-    def show_history_tool_result(
-        self,
-        result: CallToolResult,
-        *,
-        name: str | None = None,
-        tool_name: str | None = None,
-        tool_call_id: str | None = None,
-    ) -> None:
-        if not display_tools_enabled():
-            return
-        self._tool_display.show_tool_result(
-            result,
-            name=name,
-            tool_name=tool_name,
-            tool_call_id=tool_call_id,
-            truncate_content=False,
-            show_structured_content=True,
-        )
-
     def _render_tool_call(
         self,
         request: ToolCallDisplayRequest,

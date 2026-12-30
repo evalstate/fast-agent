@@ -10,17 +10,8 @@ SlashMidTurnAction = Literal["IMMEDIATE", "DEFER"]
 
 LEGACY_VIEW_COMMANDS = {f"/{level}": level for level in VIEW_MODE_NAMES}
 
-# Pure UI/view commands that never print into the transcript mid-turn.
-_ALWAYS_IMMEDIATE_HEADS: frozenset[str] = frozenset(
-    {
-        "/stop",
-        "/view",
-        *LEGACY_VIEW_COMMANDS,
-        "/inspector",
-        "/copy",
-        "/queue",
-    }
-)
+VIEW_COMMANDS = frozenset({"/view", *LEGACY_VIEW_COMMANDS, "/inspector", "/copy"})
+_ALWAYS_IMMEDIATE_HEADS = VIEW_COMMANDS | {"/stop", "/queue"}
 
 # Commands whose listed subcommands open an interactive sheet mid-turn.
 # Forms that fall back to text (e.g. pagination/output flags on /skills) are

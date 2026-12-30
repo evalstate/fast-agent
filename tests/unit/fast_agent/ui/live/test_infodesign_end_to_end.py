@@ -5,7 +5,7 @@ Covers:
    `F3` disclosure tiers (`minimal` -> `calm` -> `detail`), and `usage-tracker` `core_rendered` deduplication.
 2. `--resume` immediate rehydration across Anthropic and Copilot sessions into `store.world` and the
    protected bottom-left Option A Braille context + compaction trigger gauge, plus cache-warmth bar rules.
-3. Classic `--no-live` `TurnUsageDisplay` parity with rolled-up session cost and wall-clock duration.
+3. Live session costs include previous workers without attributing their work to a new turn.
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ from typing import Any, cast
 
 import pytest
 from mcp_types import TextContent
-from rich.text import Text
 
 from fast_agent.constants import FAST_AGENT_TIMING, FAST_AGENT_USAGE
 from fast_agent.core.agent_app import AgentApp
@@ -46,10 +45,13 @@ from fast_agent.ui.live.display_adapter import LiveDisplay
 from fast_agent.ui.live.model import PluginPostTurnItem, SessionActivityStore
 from fast_agent.ui.live.reducer import ActivityReducer
 from fast_agent.ui.live.renderers import render_inspector_lines, render_turn_receipt_lines
-from fast_agent.ui.live.runner import _finalize_turn_telemetry, _record_turn_usage_hops
+from fast_agent.ui.live.runner import (
+    _finalize_turn_telemetry,
+    _receipt_watermark,
+    _record_turn_usage_hops,
+)
 from fast_agent.ui.live.status_bar import render_status_bar
 from fast_agent.ui.live.styles import render_conduit_context_gauge
-from fast_agent.ui.turn_usage_display import format_turn_usage
 
 
 def _make_turn_usage(
@@ -312,14 +314,11 @@ async def test_end_to_end_live_turn_r2_receipt_conservation_watermark_and_usage_
     )
     _finalize_turn_telemetry(
         reducer=reducer,
-        store=store,
         agent_after=agent,
         hc_children=hc_children,
         turns_before=0,
         sub_turns_before=0,
-        turn_wall_s=3.2,
         session_manager=manager,
-        harness_session=None,
         watermarks_by_session=watermarks_by_session,
     )
     r1 = reducer.end_turn(exit_code=0)
@@ -421,14 +420,11 @@ async def test_end_to_end_live_turn_r2_receipt_conservation_watermark_and_usage_
     )
     _finalize_turn_telemetry(
         reducer=reducer,
-        store=store,
         agent_after=agent,
         hc_children=hc_children,
         turns_before=1,
         sub_turns_before=1,
-        turn_wall_s=1.8,
         session_manager=fresh_manager,
-        harness_session=None,
         watermarks_by_session=fresh_watermarks,
     )
     r2 = reducer.end_turn(exit_code=0)
@@ -670,7 +666,7 @@ def test_end_to_end_resume_rehydrates_conduit_braille_gauge_and_warmth_rules(
     assert expected_gauge.plain in idle_bar_warm.plain
 
 
-def test_end_to_end_classic_mode_turn_usage_includes_rolled_up_cost_and_wall_time(
+def test_live_receipt_keeps_prior_worker_cost_in_session_total(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -697,6 +693,8 @@ def test_end_to_end_classic_mode_turn_usage_includes_rolled_up_cost_and_wall_tim
         [_make_turn_usage(provider=Provider.COPILOT, prompt_total=50_000, cache_read=40_000)],
         status="completed",
     )
+    # A worker with an open session can still accept another turn.
+    manager.release_session(child)
 
     agent = _FakeAgent("lead", context_window=200_000)
     agent.usage_accumulator.add_turn(
@@ -707,24 +705,35 @@ def test_end_to_end_classic_mode_turn_usage_includes_rolled_up_cost_and_wall_tim
             current_context_tokens=100_000,
         )
     )
-    app = AgentApp(cast("Any", {"lead": agent}))
-    usage_disp = app._collect_agent_turn_usage(
-        cast("Any", agent),
-        0,
-        wall_time_s=4.2,
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    reducer.begin_turn("current turn", agent_name="lead")
+    children = reducer.sync_world_from_provider(
+        _FakeProvider(agent),
+        "lead",
+        session_id=parent.session_id,
         session_manager=manager,
     )
-    assert usage_disp is not None
-    assert usage_disp.wall_time_s == pytest.approx(4.2)
-    assert usage_disp.cost_is_approx is True
-    assert usage_disp.session_cost_usd is not None
-    assert usage_disp.cost_usd is not None
-    assert usage_disp.session_cost_usd > usage_disp.cost_usd
-
-    classic_line = Text.from_markup(format_turn_usage(usage_disp)).plain
-    assert "4.2s" in classic_line
-    assert "of ≈$" in classic_line
-    assert "ctx 50%" in classic_line
+    watermarks = {}
+    _receipt_watermark(watermarks, parent, children)
+    _finalize_turn_telemetry(
+        reducer=reducer,
+        agent_after=agent,
+        hc_children=children,
+        turns_before=0,
+        sub_turns_before=0,
+        session_manager=manager,
+        watermarks_by_session=watermarks,
+    )
+    receipt = reducer.end_turn(exit_code=0)
+    manager.close()
+    assert receipt is not None
+    assert receipt.cost_is_approx is True
+    assert receipt.session_cost_usd is not None and receipt.cost_usd is not None
+    assert receipt.session_cost_usd > receipt.cost_usd
+    line = render_turn_receipt_lines(receipt, cols=140, disclosure="minimal")[0].plain
+    assert "of ≈$" in line
+    assert "ctx 50%" in line
 
 
 @pytest.mark.asyncio

@@ -1,4 +1,4 @@
-"""Session exit message shared by the live and classic UIs."""
+"""Exit and resume messages for interactive sessions."""
 
 from __future__ import annotations
 

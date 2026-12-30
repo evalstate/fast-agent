@@ -8,7 +8,7 @@ import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 from rich.cells import cell_len
 from rich.text import Text
@@ -45,6 +45,7 @@ from fast_agent.ui.live.styles import (
     truncate_text_cells,
     width_tier,
 )
+from fast_agent.ui.terminal_streams import supports_interactive_scrollback
 
 if TYPE_CHECKING:
     from rich.style import Style
@@ -54,6 +55,7 @@ if TYPE_CHECKING:
         TurnRecord,
         WorldStateSnapshot,
     )
+    from fast_agent.ui.live_mode import LiveUIMode
 
 _MODEL_DATE_SUFFIX_RE = re.compile(r"-\d{8}$")
 
@@ -231,7 +233,7 @@ def _build_live_code_rule(
     glyphs: GlyphSet,
     no_color: bool,
 ) -> Text:
-    """Build a classic fast-agent ANSI-16 short code-rule line (inverse pill when expandable, muted label when static)."""
+    """Build an ANSI-16 short code-rule line (inverse pill when expandable, muted label when static)."""
     edge_ch = "-" if glyphs is ASCII_GLYPHS else "─"
     edge_s = resolve_style("code.edge", no_color=no_color)
     target = min(max(12, cols), 56)
@@ -1035,7 +1037,7 @@ def _render_idle_status_bar(
     *,
     show_startup_hints: bool,
     startup_exit_tick: int | None,
-    view_mode: Literal["scrollback", "fullscreen"],
+    view_mode: LiveUIMode,
 ) -> Text:
     if startup_exit_tick is None:
         idle_conduit = _build_state_conduit(ctx, world, None, tick=None)
@@ -1046,11 +1048,15 @@ def _render_idle_status_bar(
         )
     wake_token, wake_compact, bg_chip = _build_idle_wake_tokens(ctx, world)
 
-    ctrl_o_label = "ctrl+o scrollback" if view_mode == "fullscreen" else "ctrl+o fullscreen"
+    ctrl_o = (
+        f"{ctx.sep}ctrl+o" if view_mode == "scrollback" or supports_interactive_scrollback() else ""
+    )
+    layout = "scrollback" if view_mode == "fullscreen" else "fullscreen"
+    ctrl_o_label = f"{ctrl_o} {layout}" if ctrl_o else ""
     startup_tiers = (
         [
-            f"? shortcuts{ctx.sep}/ commands{ctx.sep}F3 view mode{ctx.sep}F4 stats{ctx.sep}{ctrl_o_label}",
-            f"? shortcuts{ctx.sep}/ commands{ctx.sep}F3 view{ctx.sep}ctrl+o",
+            f"? shortcuts{ctx.sep}/ commands{ctx.sep}F3 view mode{ctx.sep}F4 stats{ctrl_o_label}",
+            f"? shortcuts{ctx.sep}/ commands{ctx.sep}F3 view{ctrl_o}",
             f"? shortcuts{ctx.sep}/ cmds",
         ]
         if show_startup_hints and not (ctx.toast_token or ctx.alert or wake_token or bg_chip)
@@ -1283,7 +1289,7 @@ def render_status_bar(
     show_startup_hints: bool = False,
     startup_exit_tick: int | None = None,
     show_nav_hint: bool | None = None,
-    view_mode: Literal["scrollback", "fullscreen"] = "scrollback",
+    view_mode: LiveUIMode = "scrollback",
     scrolled_up: bool = False,
     glyphs: GlyphSet | None = None,
     no_color: bool | None = None,
@@ -1316,7 +1322,7 @@ def render_shortcuts_card(
     cols: int,
     disclosure: DisclosureLevel = DEFAULT_VIEW_MODE,
     multiline: bool = False,
-    view_mode: Literal["scrollback", "fullscreen"] = "scrollback",
+    view_mode: LiveUIMode = "scrollback",
     glyphs: GlyphSet | None = None,
     no_color: bool | None = None,
     max_rows: int | None = None,

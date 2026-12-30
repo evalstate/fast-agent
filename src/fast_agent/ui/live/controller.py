@@ -13,7 +13,6 @@ from contextlib import nullcontext, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, runtime_checkable
 
-from fast_agent.core.agent_app import InteractiveTurnFailure
 from fast_agent.core.queued_input import queued_input_source
 from fast_agent.human_input.tool_review_prompt import (
     ToolReviewDecision,
@@ -34,11 +33,9 @@ from fast_agent.ui.live.command_io import (
     LiveCommandIO,
     LiveSlashOutcome,
     dispatch_live_slash_command,
-    format_elicitation_result,
-    is_leading_file_mention,
-    parse_elicitation_schema,
 )
 from fast_agent.ui.live.display_adapter import record_message_images
+from fast_agent.ui.live.draft_tokens import is_leading_file_mention
 from fast_agent.ui.live.model import (
     BoundWakePayload,
     ElicitationResponsePayload,
@@ -55,7 +52,6 @@ from fast_agent.ui.prompt.attachment_tokens import append_attachment_tokens
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
-    from fast_agent.human_input.types import HumanInputRequest
     from fast_agent.mcp.oauth_prompt import OAuthCallbackPromptRequest
     from fast_agent.ui.live.reducer import ActivityReducer
     from fast_agent.ui.live.styles import DisclosureLevel
@@ -255,7 +251,7 @@ def build_live_shortcut_callbacks(
     session_manager: Any | None = None,
     harness_session: Any | None = None,
 ) -> ShortcutCallbacks:
-    """Build classic fast-agent model/session shortcut callbacks synced to ``store.world``."""
+    """Build model and session shortcuts synced to ``store.world``."""
 
     def _sync() -> None:
         sid, stitle = _current_session_meta(session_manager, harness_session)
@@ -279,7 +275,7 @@ def build_live_shortcut_callbacks(
             resolve_service_tier_supported,
             set_service_tier,
         )
-        from fast_agent.ui.prompt.status_bar.service_tier import cycle_service_tier
+        from fast_agent.ui.model_shortcuts import cycle_service_tier
 
         _, llm = _resolve_active_agent_and_llm(prompt_provider, get_agent_name())
         if llm is None or not resolve_service_tier_supported(llm):
@@ -363,28 +359,32 @@ def build_live_shortcut_callbacks(
         return f"verbosity: {reducer.store.world.text_verbosity or 'medium'}"
 
     def on_cycle_web_search() -> str | None:
-        from fast_agent.ui.model_binary_toggles import (
-            WEB_SEARCH_TOGGLE,
-            cycle_model_binary_toggle,
+        from fast_agent.commands.model_capabilities import (
+            resolve_web_search_enabled,
+            resolve_web_search_supported,
+            set_web_search_enabled,
         )
 
         _, llm = _resolve_active_agent_and_llm(prompt_provider, get_agent_name())
-        if llm is None or not WEB_SEARCH_TOGGLE.resolve_supported(llm):
+        if llm is None or not resolve_web_search_supported(llm):
             return "web search not supported"
-        cycle_model_binary_toggle(llm, WEB_SEARCH_TOGGLE)
+        with suppress(ValueError):
+            set_web_search_enabled(llm, not resolve_web_search_enabled(llm))
         _sync()
         return f"web search: {'on' if reducer.store.world.web_search_enabled else 'off'}"
 
     def on_cycle_web_fetch() -> str | None:
-        from fast_agent.ui.model_binary_toggles import (
-            WEB_FETCH_TOGGLE,
-            cycle_model_binary_toggle,
+        from fast_agent.commands.model_capabilities import (
+            resolve_web_fetch_enabled,
+            resolve_web_fetch_supported,
+            set_web_fetch_enabled,
         )
 
         _, llm = _resolve_active_agent_and_llm(prompt_provider, get_agent_name())
-        if llm is None or not WEB_FETCH_TOGGLE.resolve_supported(llm):
+        if llm is None or not resolve_web_fetch_supported(llm):
             return "web fetch not supported"
-        cycle_model_binary_toggle(llm, WEB_FETCH_TOGGLE)
+        with suppress(ValueError):
+            set_web_fetch_enabled(llm, not resolve_web_fetch_enabled(llm))
         _sync()
         return f"web fetch: {'on' if reducer.store.world.web_fetch_enabled else 'off'}"
 
@@ -466,13 +466,6 @@ async def background_wake_pump(
                 await warm_task
 
 
-def _extract_legacy_system_error_detail(response: str) -> str:
-    return next(
-        (ln.strip() for ln in response.splitlines() if ln.strip().startswith("Error details:")),
-        "Agent failed after repeated attempts.",
-    )
-
-
 class LiveSessionController:
     """Owns shared live session state, turn execution, slash outcome application, and queuing."""
 
@@ -503,6 +496,7 @@ class LiveSessionController:
         )
         if self.current_agent not in self.available_agents:
             self.available_agents.insert(0, self.current_agent)
+        self.exit_requested = False
         self.last_response: str = ""
         self.last_response_turn_id: str | None = None
         self.active_view: LiveFrontendView | None = None
@@ -687,46 +681,20 @@ class LiveSessionController:
             self.reducer.set_phase(phase, detail=detail)
 
     async def handle_elicitation(
-        self,
-        request: HumanInputRequest,
-        agent_name: str,
-        server_name: str,
-        schema: dict[str, Any] | None,
-    ) -> str:
-        view = self.active_view
-        if view is None:
-            return "__CANCELLED__"
-        raw = dict(schema or {})
-        meta_raw = getattr(request, "metadata", None)
-        meta = meta_raw if isinstance(meta_raw, dict) else {}
-        raw_mode = str(meta.get("mode") or raw.get("mode") or "form")
-        mode: Literal["form", "url"] = "url" if raw_mode == "url" else "form"
-        url_val = str(meta.get("url") or raw.get("url") or "") or None
-        can_disable_server = server_name not in ("", "__human_input__", "Unknown Server")
-        fields = (
-            []
-            if mode == "url"
-            else parse_elicitation_schema(schema, default_prompt=request.prompt or "")
-        )
-        sheet_req = ElicitationSheetRequest(
-            request_id=request.request_id or f"elicit-{uuid.uuid4().hex[:8]}",
-            server_name=server_name,
-            agent_name=agent_name,
-            message=request.prompt or "Input requested",
-            mode=mode,
-            url=url_val,
-            fields=fields,
-            raw_schema=raw,
-            can_disable_server=can_disable_server,
-        )
+        self, request: ElicitationSheetRequest
+    ) -> ElicitationResponsePayload:
         async with self._blocking_prompt_lock:
+            view = self.active_view
+            if view is None:
+                return ElicitationResponsePayload(action="cancel")
             token = object()
-            self._push_modal_waiter(token, f"{server_name} needs input")
+            self._push_modal_waiter(
+                token, f"{request.server_name or request.agent_name} needs input"
+            )
             try:
-                payload = await view.request_elicitation(sheet_req)
+                return await view.request_elicitation(request)
             finally:
                 self._pop_modal_waiter(token)
-        return format_elicitation_result(payload, has_schema=schema is not None)
 
     async def handle_oauth_callback_prompt(
         self,
@@ -850,6 +818,7 @@ class LiveSessionController:
                 view.set_toast("interrupting…")
             return None
         if outcome.should_exit:
+            self.exit_requested = True
             if view is not None:
                 view.request_exit()
             return None
@@ -892,6 +861,10 @@ class LiveSessionController:
                     removed=staging.removed,
                 )
                 view.set_buffer_with_caret(new_draft, new_caret)
+        if outcome.clear_attachments and view is not None:
+            from fast_agent.ui.prompt.attachment_tokens import strip_local_attachment_tokens
+
+            view.set_buffer(strip_local_attachment_tokens(view.get_buffer()))
         if outcome.buffer_prefill is not None and view is not None:
             prefill = str(outcome.buffer_prefill)
             if outcome.append_prefill:
@@ -916,7 +889,6 @@ class LiveSessionController:
         self,
         raw_cmd: str,
         *,
-        mode: Literal["scrollback", "fullscreen"],
         command_io: LiveCommandIO,
         is_turn_active: bool = False,
         is_turn_active_fn: Callable[[], bool] | None = None,
@@ -937,7 +909,6 @@ class LiveSessionController:
                 quiet_send_func=self.quiet_send_func,
                 is_turn_active=is_turn_active,
                 is_turn_active_fn=is_turn_active_fn,
-                mode=mode,
                 review_rules=self.review_rules,
                 plugin_keymap=self.plugin_keymap,
             )
@@ -946,14 +917,12 @@ class LiveSessionController:
         self,
         raw_cmd: str,
         *,
-        mode: Literal["scrollback", "fullscreen"],
         command_io: LiveCommandIO,
         is_turn_active: bool = False,
         is_turn_active_fn: Callable[[], bool] | None = None,
     ) -> tuple[LiveSlashOutcome, str | None]:
         outcome = await self._invoke_slash_command(
             raw_cmd,
-            mode=mode,
             command_io=command_io,
             is_turn_active=is_turn_active,
             is_turn_active_fn=is_turn_active_fn,
@@ -970,13 +939,11 @@ class LiveSessionController:
         self,
         raw_cmd: str,
         *,
-        mode: Literal["scrollback", "fullscreen"],
         command_io: LiveCommandIO,
         is_turn_active_fn: Callable[[], bool] | None = None,
     ) -> LiveSlashOutcome:
         outcome, _ = await self.dispatch_slash(
             raw_cmd,
-            mode=mode,
             command_io=command_io,
             is_turn_active=True,
             is_turn_active_fn=is_turn_active_fn,
@@ -987,7 +954,6 @@ class LiveSessionController:
         self,
         raw_input: Any,
         *,
-        mode: Literal["scrollback", "fullscreen"],
         command_io: LiveCommandIO,
         cancel_uncancels_task: bool = False,
         is_turn_active: bool = False,
@@ -1030,7 +996,6 @@ class LiveSessionController:
             ):
                 outcome = await self._invoke_slash_command(
                     stripped,
-                    mode=mode,
                     command_io=command_io,
                     is_turn_active=is_turn_active,
                     is_turn_active_fn=is_turn_active_fn,
@@ -1141,11 +1106,7 @@ class LiveSessionController:
                             res = await self.send_func(send_payload, target_agent_name)
                         else:
                             res = await self.send_func(send_payload)
-                if isinstance(res, str) and res.startswith("▲ **System Error:**"):
-                    error_summary = _extract_legacy_system_error_detail(res)
-                    exit_code = 1
-                    self.reducer.add_notice("error", error_summary)
-                elif isinstance(res, str):
+                if isinstance(res, str):
                     self.last_response = res
                     self.last_response_turn_id = turn.turn_id
         except asyncio.CancelledError:
@@ -1159,10 +1120,6 @@ class LiveSessionController:
                 cancelled = True
                 exit_code = 130
                 raise
-        except InteractiveTurnFailure as exc:
-            error_summary = exc.detail
-            exit_code = 1
-            self.reducer.add_notice("error", error_summary)
         except Exception as exc:
             error_summary = str(exc)
             exit_code = 1

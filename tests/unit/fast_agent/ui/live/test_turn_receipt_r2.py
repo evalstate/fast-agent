@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import io
-from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -603,37 +602,15 @@ def test_plugin_post_turn_widget_obeys_none_disclosure() -> None:
     assert hidden._render_for_width(80).plain == ""
 
 
-class _RecordingReducer:
-    def __init__(self) -> None:
-        self.rich_blocks: list[str] = []
+def test_plugin_line_is_stored_once_after_the_turn() -> None:
+    from fast_agent.ui.live.reducer import ActivityReducer
 
-    def add_rich_block(self, text: Text, *, agent_name: str = "agent") -> None:
-        self.rich_blocks.append(text.plain)
-
-
-class _PostTurnReducer(_RecordingReducer):
-    def __init__(self) -> None:
-        super().__init__()
-        self.post_turn: list[str] = []
-
-    def add_plugin_post_turn(self, text: str) -> None:
-        self.post_turn.append(text)
-
-
-def _show_plugin_line(reducer: _RecordingReducer, line: str) -> None:
-    adapter = SimpleNamespace(
-        reducer=reducer, store=SimpleNamespace(world=SimpleNamespace(agent_name="dev"))
-    )
-    LiveDisplay.show_plugin_post_user_turn(cast("LiveDisplay", adapter), line)
-
-
-def test_adapter_prefers_post_turn_item_and_falls_back_to_rich_block() -> None:
-    dedicated = _PostTurnReducer()
-    _show_plugin_line(dedicated, "[dim]saved[/dim]")
-    _show_plugin_line(dedicated, "   ")
-    assert dedicated.post_turn == ["[dim]saved[/dim]"]
-    assert dedicated.rich_blocks == []
-
-    legacy = _RecordingReducer()
-    _show_plugin_line(legacy, "[dim]saved[/dim]")
-    assert legacy.rich_blocks == ["saved"]
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    turn = reducer.begin_turn("hello")
+    display = LiveDisplay(store, reducer)
+    display.show_plugin_post_user_turn("[dim]saved[/dim]")
+    display.show_plugin_post_user_turn("   ")
+    lines = [item for item in turn.items if isinstance(item, PluginPostTurnItem)]
+    assert [line.text for line in lines] == ["[dim]saved[/dim]"]
+    assert [line.strip() for line in _lines(lines[0])] == ["saved"]

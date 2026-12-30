@@ -541,9 +541,8 @@ def login_codex_browser_oauth(timeout_seconds: int = 300) -> CodexOAuthTokens:
         )
         console.ensure_blocking_console()
         from fast_agent.integrations.herdr_lifecycle import herdr_blocked
-        from fast_agent.ui.prompt.turn_input import suspend_turn_input
 
-        with herdr_blocked(kind="auth"), suspend_turn_input():
+        with herdr_blocked(kind="auth"):
             pasted = console.console.input("Callback URL: ")
         parsed = urlparse(pasted)
         params = parse_qs(parsed.query)

@@ -8,17 +8,15 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 from fast_agent.config import get_settings
+from fast_agent.utils.markdown import markdown_code_block, markdown_code_span
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from fast_agent.commands.history_summaries import HistoryToolStep
     from fast_agent.llm.usage_tracking import UsageAccumulator
     from fast_agent.types import PromptMessageExtended
-
-
-def _safe_fence(text: str) -> str:
-    max_ticks = max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=2)
-    return "`" * max(3, max_ticks + 1)
+    from fast_agent.ui.terminal_images import ImageArtifact
 
 
 def _fmt_ms_compact(ms: float | None) -> str:
@@ -48,93 +46,111 @@ def _truncate_lines_and_chars(text: str, *, max_lines: int = 8, max_chars: int =
     return joined
 
 
-def _extract_history_user_text(msg: Any) -> tuple[str, list[str]]:
-    content = getattr(msg, "content", None)
-    if isinstance(content, list) and content:
-        try:
-            from fast_agent.ui.message_display_helpers import build_user_message_display
-
-            disp, att = build_user_message_display([msg])
-            clean_disp = re.sub(
-                r"\s*<fastagent:tool-sources>.*?</fastagent:tool-sources>\s*",
-                "",
-                disp,
-                flags=re.DOTALL,
-            ).strip()
-            if clean_disp and clean_disp != "<no text>":
-                return clean_disp, list(att or ())
-            return "", list(att or ())
-        except Exception:
-            pass
-        try:
-            from fast_agent.ptc.context_blocks import user_authored_text
-
-            authored = user_authored_text(content)
-            if authored is not None:
-                return authored.strip(), []
-        except Exception:
-            pass
-    all_text_fn = getattr(msg, "all_text", None)
-    if callable(all_text_fn):
-        return str(all_text_fn() or "").strip(), []
-    last_text_fn = getattr(msg, "last_text", None)
-    if callable(last_text_fn):
-        return str(last_text_fn() or "").strip(), []
-    if isinstance(content, str):
-        return content.strip(), []
-    return "", []
-
-
-def _extract_history_assistant_text(msg: Any) -> str:
-    content = getattr(msg, "content", None)
-    if isinstance(content, list) and content:
-        try:
-            from fast_agent.ptc.context_blocks import user_authored_text
-
-            authored = user_authored_text(content)
-            if authored is not None:
-                return authored.strip()
-        except Exception:
-            pass
-    all_text_fn = getattr(msg, "all_text", None)
-    if callable(all_text_fn):
-        return str(all_text_fn() or "").strip()
-    last_text_fn = getattr(msg, "last_text", None)
-    if callable(last_text_fn):
-        return str(last_text_fn() or "").strip()
-    return ""
-
-
-def _format_history_turn_markdown(
-    turn: Sequence[Any],
-) -> tuple[str, list[Any]]:
-    import hashlib as _hashlib
-
-    from fast_agent.constants import FAST_AGENT_PTC_CALLS, FAST_AGENT_TOOL_TIMING, REASONING
-    from fast_agent.mcp.tool_result_metadata import get_tool_result_media_preview
+def _render_tool_step(step: HistoryToolStep, step_no: int) -> str:
+    from fast_agent.constants import FAST_AGENT_PTC_CALLS
     from fast_agent.ui.live.reducer import _parse_monty_output, extract_sandbox_code_arg
+
+    args_dict = step.call.arguments or {}
+    res = step.result
+    is_err = step.status == "failed"
+    status = {"pending": "pending", "failed": "✗ failed", "completed": "✓ ok"}[step.status]
+    dur_ms = step.timing_ms
+    res_text = "\n".join(block.text for block in res.content if block.type == "text") if res else ""
+
+    if step.call.tool_name == "exec_sandbox":
+        code = extract_sandbox_code_arg(args_dict).strip()
+        parsed_m = _parse_monty_output(res_text, is_error=is_err)
+        failed = is_err or bool(parsed_m["header_failed"])
+        if dur_ms is None and parsed_m["header_duration_s"] is not None:
+            dur_ms = float(parsed_m["header_duration_s"]) * 1000.0
+        ptc_calls = (res.meta or {}).get(FAST_AGENT_PTC_CALLS) if res else None
+        ptc_list = ptc_calls if isinstance(ptc_calls, list) else []
+        if failed:
+            status = "✗ failed"
+        dur_str = _fmt_ms_compact(dur_ms)
+        calls_badge = (
+            f" · {len(ptc_list)} call{'s' if len(ptc_list) != 1 else ''}" if ptc_list else ""
+        )
+        step_lines = [
+            f"**Step {step_no} · `python (sandbox)`** — {status}"
+            + (f" ({dur_str})" if dur_str != "—" else "")
+            + calls_badge
+        ]
+        if code:
+            code_preview = _truncate_lines_and_chars(code, max_lines=24, max_chars=1800)
+            step_lines.append(markdown_code_block(code_preview, language="python"))
+        if ptc_list:
+            for p_rec in ptc_list:
+                if not isinstance(p_rec, dict):
+                    continue
+                raw_pt = str(p_rec.get("tool") or p_rec.get("function") or "tool")
+                disp_pt = raw_pt.replace("__", ".")
+                p_err = bool(p_rec.get("is_error"))
+                p_dur = p_rec.get("timing_ms")
+                if p_dur is None:
+                    p_dur = p_rec.get("duration_ms")
+                p_dur_s = (
+                    f" ({_fmt_ms_compact(float(p_dur))})" if isinstance(p_dur, (int, float)) else ""
+                )
+                step_lines.append(f"- {'✗' if p_err else '✓'} `{disp_pt}`{p_dur_s}")
+        out_body = (
+            str(parsed_m["error_headline"] or "")
+            if failed and parsed_m["error_headline"]
+            else str(parsed_m["stdout_text"] or "")
+        )
+        out_preview = _truncate_lines_and_chars(out_body, max_lines=6, max_chars=480)
+        if out_preview:
+            step_lines.append(markdown_code_block(out_preview, language="text"))
+        return "\n".join(step_lines)
+
+    display_name = step.call.tool_name.replace("__", ".")
+    duration = f" ({_fmt_ms_compact(dur_ms)})" if dur_ms else ""
+    lines = [f"**Step {step_no} · {markdown_code_span(display_name)}** — {status}{duration}"]
+    metadata = step.metadata or {}
+    code_arg = metadata.get("code_arg") if metadata.get("variant") == "code" else "command"
+    code = args_dict.get(code_arg) if isinstance(code_arg, str) else None
+    if isinstance(code, str) and code.strip():
+        language = metadata.get("language", "bash")
+        language = (
+            language if isinstance(language, str) and re.fullmatch(r"[\w+.-]+", language) else ""
+        )
+        lines.append(markdown_code_block(code, language=language))
+    elif args_dict:
+        args = ", ".join(f"{k}={v!r}" for k, v in args_dict.items())
+        lines.append(f"Args: {markdown_code_span(args)}")
+    if res_text:
+        lines.append(markdown_code_block(res_text, language="text"))
+    if res is not None and res.structured_content is not None:
+        structured = json.dumps(res.structured_content, indent=2, ensure_ascii=False)
+        if structured != res_text:
+            lines.extend(
+                ["**Structured content**", markdown_code_block(structured, language="json")]
+            )
+    return "\n".join(lines)
+
+
+def format_history_turn_markdown(
+    turn: Sequence[PromptMessageExtended],
+) -> tuple[str, list[ImageArtifact]]:
+    from fast_agent.commands.history_summaries import history_message_text, history_tool_steps
+    from fast_agent.constants import REASONING
+    from fast_agent.mcp.tool_result_metadata import get_tool_result_media_preview
+    from fast_agent.ui.message_display_helpers import extract_user_attachments
     from fast_agent.ui.terminal_images import (
         extract_image_render_items,
         read_markdown_image_source,
     )
-    from fast_agent.utils.markdown import markdown_code_span
 
     if not turn:
         return "(empty turn)", []
 
-    seen_digests: set[str] = set()
-    artifacts: list[Any] = []
+    artifacts: list[ImageArtifact] = []
 
     def _collect_blocks_images(blocks: Any) -> None:
         if not isinstance(blocks, (list, tuple)) or not blocks:
             return
         with suppress(Exception):
-            for item in extract_image_render_items(blocks):
-                art = item.artifact
-                digest = _hashlib.sha256(art.data).hexdigest()
-                if digest not in seen_digests:
-                    seen_digests.add(digest)
-                    artifacts.append(art)
+            artifacts.extend(item.artifact for item in extract_image_render_items(blocks))
 
     def _collect_markdown_images(md_text: str) -> None:
         if "![" not in md_text:
@@ -145,207 +161,62 @@ def _format_history_turn_markdown(
             with suppress(Exception):
                 art = read_markdown_image_source(target, config=cfg)
                 if art is not None:
-                    digest = _hashlib.sha256(art.data).hexdigest()
-                    if digest not in seen_digests:
-                        seen_digests.add(digest)
-                        artifacts.append(art)
-
-    results_by_id: dict[str, Any] = {}
-    timings_by_id: dict[str, float] = {}
-    for msg in turn:
-        if getattr(msg, "role", None) != "user":
-            continue
-        t_res = getattr(msg, "tool_results", None)
-        if isinstance(t_res, dict) and t_res:
-            for tid, res in t_res.items():
-                results_by_id[str(tid)] = res
-                _collect_blocks_images(
-                    get_tool_result_media_preview(res) or getattr(res, "content", None)
-                )
-        channels = getattr(msg, "channels", None)
-        if isinstance(channels, dict):
-            for block in channels.get(FAST_AGENT_TOOL_TIMING) or ():
-                raw_txt = getattr(block, "text", None)
-                if isinstance(raw_txt, str) and raw_txt:
-                    with suppress(Exception):
-                        pdata = json.loads(raw_txt)
-                        if isinstance(pdata, dict):
-                            for cid, entry in pdata.items():
-                                if isinstance(entry, dict) and isinstance(
-                                    entry.get("timing_ms"), (int, float)
-                                ):
-                                    timings_by_id[str(cid)] = float(entry["timing_ms"])
+                    artifacts.append(art)
 
     sections: list[str] = []
     step_no = 0
-    has_steps = any(bool(getattr(m, "tool_calls", None)) for m in turn)
-
-    for msg in turn:
-        role = getattr(msg, "role", None)
-        if role == "user":
-            t_res = getattr(msg, "tool_results", None)
-            if isinstance(t_res, dict) and t_res:
+    for msg, steps in zip(turn, history_tool_steps(turn), strict=True):
+        for step in steps:
+            if step.result is not None:
+                _collect_blocks_images(
+                    get_tool_result_media_preview(step.result) or step.result.content
+                )
+        _collect_blocks_images(msg.content)
+        text = history_message_text(msg).strip()
+        if msg.role == "user":
+            if msg.tool_results:
                 continue
-            _collect_blocks_images(getattr(msg, "content", None))
-            u_text, attachments = _extract_history_user_text(msg)
+            attachments = extract_user_attachments(msg)
             att_suffix = (
                 f" *(attachments: {', '.join(markdown_code_span(a) for a in attachments)})*"
                 if attachments
                 else ""
             )
-            if u_text:
-                quoted = "\n".join(f"> {ln}" if ln else ">" for ln in u_text.splitlines())
+            if text:
+                quoted = "\n".join(f"> {ln}" if ln else ">" for ln in text.splitlines())
                 sections.append(f"**Prompt**{att_suffix}\n{quoted}")
             elif att_suffix:
                 sections.append(f"**Prompt**{att_suffix}")
             continue
 
-        if role != "assistant":
+        if msg.role != "assistant":
             continue
 
-        _collect_blocks_images(getattr(msg, "content", None))
-        channels = getattr(msg, "channels", None)
-        if isinstance(channels, dict) and REASONING in channels:
-            r_parts = [
-                str(getattr(b, "text", ""))
-                for b in (channels.get(REASONING) or ())
-                if getattr(b, "text", None)
-            ]
-            r_text = "\n".join(r_parts).strip()
-            if r_text:
-                r_short = _truncate_lines_and_chars(r_text, max_lines=3, max_chars=240)
-                r_flat = " ".join(r_short.split())
-                sections.append(f"*Reasoning:* {r_flat}")
+        reasoning = (msg.channels or {}).get(REASONING, ())
+        if reasoning:
+            raw = "\n".join(block.text for block in reasoning if block.type == "text").strip()
+            if raw:
+                preview = _truncate_lines_and_chars(raw, max_lines=3, max_chars=240)
+                sections.append(f"*Reasoning:* {' '.join(preview.split())}")
 
-        a_text = _extract_history_assistant_text(msg)
-        tool_calls = getattr(msg, "tool_calls", None)
-        has_calls = isinstance(tool_calls, dict) and bool(tool_calls)
-
-        if a_text and has_calls:
-            _collect_markdown_images(a_text)
-            sections.append(a_text)
-
-        if has_calls and isinstance(tool_calls, dict):
-            for tid, call in tool_calls.items():
+        for step in steps:
+            if step.call.is_remote:
                 step_no += 1
-                tid_str = str(tid)
-                params = getattr(call, "params", call)
-                tname = str(getattr(params, "name", "") or tid_str)
-                targs = getattr(params, "arguments", None)
-                args_dict = targs if isinstance(targs, dict) else {}
-                res = results_by_id.get(tid_str)
-                raw_is_err = getattr(res, "is_error", None)
-                is_err = bool(
-                    raw_is_err if raw_is_err is not None else getattr(res, "isError", False)
-                )
-                dur_ms = timings_by_id.get(tid_str)
-
-                res_text = ""
-                if res is not None:
-                    res_content = getattr(res, "content", None)
-                    if isinstance(res_content, list):
-                        res_text = "\n".join(
-                            str(getattr(b, "text", ""))
-                            for b in res_content
-                            if getattr(b, "text", None)
-                        )
-                    elif isinstance(res, str):
-                        res_text = res
-
-                if tname == "exec_sandbox":
-                    code = extract_sandbox_code_arg(args_dict).strip()
-                    parsed_m = _parse_monty_output(res_text, is_error=is_err)
-                    failed = is_err or bool(parsed_m["header_failed"])
-                    if dur_ms is None and parsed_m["header_duration_s"] is not None:
-                        dur_ms = float(parsed_m["header_duration_s"]) * 1000.0
-                    res_meta = (
-                        (getattr(res, "meta", None) or getattr(res, "_meta", None))
-                        if res is not None
-                        else None
-                    )
-                    ptc_calls = (
-                        res_meta.get(FAST_AGENT_PTC_CALLS) if isinstance(res_meta, dict) else None
-                    )
-                    ptc_list = ptc_calls if isinstance(ptc_calls, list) else []
-                    status_badge = "✗ failed" if failed else "✓ ok"
-                    dur_str = _fmt_ms_compact(dur_ms)
-                    calls_badge = (
-                        f" · {len(ptc_list)} call{'s' if len(ptc_list) != 1 else ''}"
-                        if ptc_list
-                        else ""
-                    )
-                    step_lines = [
-                        f"**Step {step_no} · `python (sandbox)`** — {status_badge}"
-                        + (f" ({dur_str})" if dur_str != "—" else "")
-                        + calls_badge
-                    ]
-                    if code:
-                        code_preview = _truncate_lines_and_chars(code, max_lines=24, max_chars=1800)
-                        f_py = _safe_fence(code_preview)
-                        step_lines.append(f"{f_py}python\n{code_preview}\n{f_py}")
-                    if ptc_list:
-                        for p_rec in ptc_list:
-                            if not isinstance(p_rec, dict):
-                                continue
-                            raw_pt = str(p_rec.get("tool") or p_rec.get("function") or "tool")
-                            disp_pt = raw_pt.replace("__", ".")
-                            p_err = bool(p_rec.get("is_error"))
-                            p_dur = p_rec.get("timing_ms")
-                            if p_dur is None:
-                                p_dur = p_rec.get("duration_ms")
-                            p_dur_s = (
-                                f" ({_fmt_ms_compact(float(p_dur))})"
-                                if isinstance(p_dur, (int, float))
-                                else ""
-                            )
-                            step_lines.append(f"- {'✗' if p_err else '✓'} `{disp_pt}`{p_dur_s}")
-                    out_body = (
-                        str(parsed_m["error_headline"] or "")
-                        if failed and parsed_m["error_headline"]
-                        else str(parsed_m["stdout_text"] or "")
-                    )
-                    out_preview = _truncate_lines_and_chars(out_body, max_lines=6, max_chars=480)
-                    if out_preview:
-                        f_txt = _safe_fence(out_preview)
-                        step_lines.append(f"{f_txt}text\n{out_preview}\n{f_txt}")
-                    sections.append("\n".join(step_lines))
-                else:
-                    disp_name = tname.replace("__", ".")
-                    status_badge = "✗ failed" if is_err else "✓ ok"
-                    dur_str = _fmt_ms_compact(dur_ms)
-                    step_lines = [
-                        f"**Step {step_no} · {markdown_code_span(disp_name)}** — {status_badge}"
-                        + (f" ({dur_str})" if dur_str != "—" else "")
-                    ]
-                    cmd_arg = args_dict.get("command")
-                    if isinstance(cmd_arg, str) and cmd_arg.strip():
-                        cmd_prev = _truncate_lines_and_chars(cmd_arg, max_lines=8, max_chars=500)
-                        f_sh = _safe_fence(cmd_prev)
-                        step_lines.append(f"{f_sh}bash\n{cmd_prev}\n{f_sh}")
-                    elif args_dict:
-                        compact_args = ", ".join(
-                            f"{k}={repr(v)[:60]}" for k, v in list(args_dict.items())[:4]
-                        )
-                        step_lines.append(f"Args: {markdown_code_span(compact_args)}")
-                    out_preview = _truncate_lines_and_chars(res_text, max_lines=6, max_chars=480)
-                    if out_preview:
-                        f_txt = _safe_fence(out_preview)
-                        step_lines.append(f"{f_txt}text\n{out_preview}\n{f_txt}")
-                    sections.append("\n".join(step_lines))
-
-        if a_text and not has_calls:
-            _collect_markdown_images(a_text)
-            if has_steps:
-                sections.append(f"**Response**\n\n{a_text}")
-            else:
-                sections.append(a_text)
+                sections.append(_render_tool_step(step, step_no))
+        if text:
+            _collect_markdown_images(text)
+            sections.append(f"**Response**\n\n{text}" if step_no and not msg.tool_calls else text)
+        for step in steps:
+            if not step.call.is_remote:
+                step_no += 1
+                sections.append(_render_tool_step(step, step_no))
 
     if not sections:
         return "(empty turn)", artifacts
     return "\n\n".join(sections), artifacts
 
 
-def _format_history_overview_markdown(
+def format_history_overview_markdown(
     agent_name: str,
     history: list[PromptMessageExtended],
     usage: UsageAccumulator | None = None,
@@ -455,7 +326,7 @@ def _format_history_overview_markdown(
     return "\n".join(lines)
 
 
-def _format_usage_report_markdown(agents: dict[str, object]) -> str:
+def format_usage_report_markdown(agents: dict[str, object]) -> str:
     if not agents:
         return "No agents loaded."
 

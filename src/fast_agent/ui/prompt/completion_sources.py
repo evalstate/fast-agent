@@ -26,7 +26,6 @@ from fast_agent.llm.model_selection import ModelSelectionCatalog
 from fast_agent.mcp.common import SEP as MCP_TOOL_SEP
 from fast_agent.mcp.connect_targets import mcp_connect_flag_descriptions
 from fast_agent.types.view_mode import VIEW_MODES
-from fast_agent.ui.prompt.command_help import HELP_TOPIC_DESCRIPTIONS
 from fast_agent.utils.commandline import join_commandline, split_commandline
 from fast_agent.utils.text import starts_with_casefold, strip_casefold
 
@@ -139,11 +138,6 @@ def _hint_completion(display: str, display_meta: str) -> Completion:
     network fetches). Selecting the hint is a no-op; its only purpose is
     to surface the signature and guidance in the completion menu.
 
-    Note: prompt-toolkit drops the completion menu when a single
-    completion would "do nothing" (buffer.completion_does_nothing). Callers
-    yielding hints for otherwise-empty argument slots should emit at least
-    two entries (see :func:`_signature_hints`) or pair a hint with real
-    completions.
     """
     return Completion(
         "",
@@ -154,11 +148,7 @@ def _hint_completion(display: str, display_meta: str) -> Completion:
 
 
 def _signature_hints(kind: str, *, empty_arg_list: bool = True) -> list[Completion]:
-    """Build several hint completions describing an argument signature.
-
-    Two or more entries are returned so the prompt-toolkit menu renders
-    them; a single no-op completion is culled by the buffer.
-    """
+    """Describe the choices for an argument slot, including an optional empty value."""
     hints = []
     if empty_arg_list:
         hints.append(
@@ -316,9 +306,7 @@ def _mcp_connect_completions(
             list(completer._complete_configured_mcp_servers(partial)) if include_configured else []
         )
         # Live treats an empty insertion as a ghost hint, not a Tab candidate.
-        hint = completer._mcp_connect_target_hint(
-            "" if configured and completer.live_mode else partial
-        )
+        hint = completer._mcp_connect_target_hint("" if configured else partial)
         return [hint, *configured]
 
     if connect_context.context == "new_token" and connect_context.target_count > 0:
@@ -804,11 +792,7 @@ def _catalog_hint_action(
             results.extend(completer._complete_registry_paths(cur_tok))
             return results
         option_completions = _catalog_option_completions(command_name, action_name, argument)
-        if (
-            completer.live_mode
-            and command_name == "skills"
-            and action_name in ("available", "search")
-        ):
+        if command_name == "skills" and action_name in ("available", "search"):
             hidden_flags = {"--page", "--limit", "--compact", "--full"}
             option_completions = [
                 comp for comp in option_completions if comp.text not in hidden_flags
@@ -1266,11 +1250,9 @@ def _mcp_subcommand_completions(
     if not text_lower.startswith("/mcp "):
         return None
 
-    subcommands = (
-        {k: v for k, v in MCP_TOP_LEVEL_ACTION_DESCRIPTIONS.items() if k not in ("status", "list")}
-        if completer.live_mode
-        else MCP_TOP_LEVEL_ACTION_DESCRIPTIONS
-    )
+    subcommands = {
+        k: v for k, v in MCP_TOP_LEVEL_ACTION_DESCRIPTIONS.items() if k not in ("status", "list")
+    }
     _parts, _remainder, results, _needs_subcommand_only = _command_completion_context(
         completer,
         command_name="mcp",
@@ -1579,7 +1561,7 @@ def _help_command_completions(
     if not text_lower.startswith("/help "):
         return None
     partial = text[len("/help ") :]
-    return _subcommand_completions(partial, HELP_TOPIC_DESCRIPTIONS)
+    return _subcommand_completions(partial, {"status": "Explain the interactive status bar"})
 
 
 def _process_command_completions(
@@ -1668,7 +1650,7 @@ def command_completions(
     text_lower: str,
 ) -> list[Completion] | None:
     """Return command-specific completions or ``None`` when unhandled."""
-    if text_lower.startswith("/view ") and completer.live_mode:
+    if text_lower.startswith("/view "):
         return _value_completions(text[len("/view ") :], VIEW_MODES, display_meta="View Mode")
 
     providers: tuple[

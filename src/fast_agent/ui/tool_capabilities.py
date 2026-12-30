@@ -1,7 +1,6 @@
 """Toolkit-neutral tool capability model and Python stub reflow helpers.
 
-Shared across live TUI sheets (``ToolCapabilitySheet``) and legacy/other pickers.
-Zero Textual, prompt_toolkit, or ``ui.live`` imports.
+Shared by the Live tool picker and tool command handlers.
 """
 
 from __future__ import annotations

@@ -218,6 +218,39 @@ async def test_anthropic_server_tool_start_stop_without_delta() -> None:
     ]
 
 
+@pytest.mark.asyncio
+async def test_hosted_call_waits_for_its_result_and_reports_failure() -> None:
+    harness = _AnthropicReplayHarness()
+    events: list[Any] = []
+    for index, block in enumerate(
+        [
+            {"type": "server_tool_use", "name": "web_search", "id": "a", "input": {}},
+            {"type": "server_tool_use", "name": "web_search", "id": "b", "input": {}},
+            {"type": "web_search_tool_result", "tool_use_id": "b", "content": []},
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": "a",
+                "content": {"type": "web_search_tool_result_error", "error_code": "unavailable"},
+            },
+        ]
+    ):
+        events.append(
+            BetaRawContentBlockStartEvent.model_validate(
+                {"type": "content_block_start", "index": index, "content_block": block}
+            )
+        )
+        events.append(BetaRawContentBlockStopEvent(index=index, type="content_block_stop"))
+
+    stream = _SyntheticAnthropicStream(events, final_message=_anthropic_message())
+    await harness._process_stream(cast("Any", stream), model="claude-sonnet-4-6")
+
+    assert [
+        (event["event_type"], event["payload"]["tool_use_id"]) for event in harness.tool_events
+    ] == [("start", "a"), ("start", "b"), ("stop", "b"), ("stop", "a")]
+    assert harness.tool_events[-2]["payload"].get("status", "completed") == "completed"
+    assert harness.tool_events[-1]["payload"]["status"] == "failed"
+
+
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_anthropic_incomplete_tool_call_uses_shared_error_message() -> None:
@@ -366,6 +399,7 @@ async def test_anthropic_mcp_tool_start_stop_without_delta() -> None:
                 "server_name": "huggingface_mcp",
                 "presentation_family": "remote_tool",
                 "preserve_details": True,
+                "tool_display_name": "remote tool: hf_hub_query",
                 "tool_use_id": "mcptoolu_1",
                 "index": 2,
                 "chunk": '{"message": "top models"}',

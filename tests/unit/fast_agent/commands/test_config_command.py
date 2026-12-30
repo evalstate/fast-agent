@@ -2,10 +2,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import pytest
 from typer.testing import CliRunner
 
 from fast_agent.cli.commands import config as config_command
-from fast_agent.types.streaming import STREAMING_MODE_HELP
+from fast_agent.human_input.form_fields import EnumField
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -23,20 +24,23 @@ def test_config_root_lists_display_subcommand() -> None:
     assert "model" not in result.output
 
 
-def test_build_display_form_uses_streaming_mode_help() -> None:
-    schema = config_command._build_display_form(config_command.LoggerSettings())
+def test_build_display_form_offers_streaming_choices_and_keeps_current_value() -> None:
+    schema = config_command._build_display_form(config_command.LoggerSettings(streaming="none"))
 
     streaming_field = schema.fields["streaming"]
-    assert streaming_field.description is not None
-    assert STREAMING_MODE_HELP in streaming_field.description
+    assert isinstance(streaming_field, EnumField)
+    assert "plain" in streaming_field.choices
+    assert streaming_field.default == "none"
 
 
-def test_display_bool_defaults_match_logger_settings() -> None:
-    defaults = config_command.LoggerSettings().model_dump()
-
-    assert {
-        key: defaults[key] for key in config_command.DISPLAY_BOOL_DEFAULTS
-    } == config_command.DISPLAY_BOOL_DEFAULTS
+def test_display_settings_survive_submitting_the_prefilled_form() -> None:
+    current = config_command.LoggerSettings(
+        show_tools=False, enable_markup=False, code_theme="native"
+    )
+    schema = config_command._build_display_form(current)
+    values = {name: field.default for name, field in schema.fields.items()}
+    saved = config_command._normalize_display_updates(values)
+    assert config_command.LoggerSettings(**saved) == current
 
 
 def test_build_shell_form_uses_model_values() -> None:
@@ -66,12 +70,18 @@ def test_normalize_display_updates_trims_theme_values() -> None:
     )
 
     assert updates["theme_file"] == "themes/custom.ini"
-    assert updates["code_theme"] == "native"
+    assert "code_theme" not in updates
 
 
-def test_config_display_updates_logger_settings(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("local", [True, False])
+def test_config_display_updates_logger_settings(tmp_path: Path, monkeypatch, local: bool) -> None:
+    if local:
+        monkeypatch.chdir(tmp_path)
     config_path = tmp_path / "fastagent.config.yaml"
-    config_path.write_text("logger: {}\n", encoding="utf-8")
+    config_path.write_text(
+        "logger:\n  type: console\n  level: error\n  path: custom.jsonl  # keep this path\n",
+        encoding="utf-8",
+    )
     captured_message: str | None = None
 
     def _fake_form_sync(*args, **kwargs):
@@ -100,12 +110,14 @@ def test_config_display_updates_logger_settings(tmp_path: Path, monkeypatch) -> 
 
     assert result.exit_code == 0, result.output
     assert "Display settings saved" in result.output
-    assert captured_message is not None
-    assert "Editing:" in captured_message
-    assert str(config_path) in captured_message
+    assert captured_message == f"Editing {config_path.name if local else config_path}"
 
     config_data, _ = config_command._load_config(config_path)
     logger = config_data["logger"]
+    assert logger["type"] == "console"
+    assert logger["level"] == "error"
+    assert logger["path"] == "custom.jsonl"
+    assert "# keep this path" in config_path.read_text(encoding="utf-8")
     assert logger["theme_file"] == "themes/custom.ini"
     assert logger["code_theme"] == "monokai"
     assert logger["streaming"] == "plain"
@@ -152,7 +164,7 @@ def test_config_display_normalizes_invalid_streaming_mode(tmp_path: Path, monkey
     assert config_data["logger"]["streaming"] == "markdown"
 
 
-def test_config_display_removes_default_theme_and_code_theme(tmp_path: Path, monkeypatch) -> None:
+def test_config_display_removes_cleared_theme_and_code_theme(tmp_path: Path, monkeypatch) -> None:
     config_path = tmp_path / "fastagent.config.yaml"
     config_path.write_text(
         "logger:\n  theme_file: themes/custom.ini\n  code_theme: monokai\n",
@@ -162,7 +174,7 @@ def test_config_display_removes_default_theme_and_code_theme(tmp_path: Path, mon
     def _fake_form_sync(*args, **kwargs):
         return {
             "theme_file": "",
-            "code_theme": "native",
+            "code_theme": "",
             "streaming": "markdown",
             "apply_patch_preview_max_lines": 120,
             "render_fences_with_syntax": True,

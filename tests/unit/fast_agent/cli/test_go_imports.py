@@ -27,11 +27,11 @@ assert result.exit_code == 0, (result.output, result.exception)
 assert 'import-smoke' in result.output, result.output
 
 # Loading interactive command dispatch must also leave remote SDKs deferred.
-import fast_agent.ui.interactive.command_dispatch
-import fast_agent.ui.prompt.agent_info
+import fast_agent.ui.live.command_io
+import fast_agent.ui.live.controller
 
 unused = {
-    'a2a', 'requests', 'google.protobuf.json_format',
+    'a2a', 'requests', 'google.protobuf.json_format', 'prompt_toolkit',
     'opentelemetry.exporter.otlp.proto.http.trace_exporter',
 }
 loaded = unused.intersection(sys.modules)
@@ -55,9 +55,12 @@ def test_startup_composer_does_not_require_runtime_clients(tmp_path: Path) -> No
             """
 import sys
 import fast_agent.ui.live.startup_workbench
+import fast_agent.ui.live.startup_model_picker
 import fast_agent.ui.live.workbench_app
 
-loaded = {"openai", "anthropic", "mcp", "fast_agent.commands.payload_routes"} & sys.modules.keys()
+loaded = {
+    "openai", "anthropic", "mcp", "fast_agent.commands.payload_routes", "prompt_toolkit"
+} & sys.modules.keys()
 assert not loaded, loaded
 """,
         ],

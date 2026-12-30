@@ -21,6 +21,7 @@ from fast_agent.ui.startup_screen import ENTER_SCREEN, LEAVE_SCREEN, startup_scr
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+    from typing import TextIO
 
     from textual.driver import Driver
     from textual.message import Message
@@ -29,6 +30,14 @@ if TYPE_CHECKING:
 
 
 _KITTY_APC_ACK_RE = re.compile(r"\x1b_G[^\x1b]*\x1b\\")
+
+
+def fullscreen_output_stream() -> TextIO | None:
+    """Keep Textual's POSIX output on stderr unless only stdout is a terminal."""
+    for stream in (sys.__stderr__, sys.__stdout__):
+        if stream is not None and not stream.closed and stream.isatty():
+            return stream
+    return sys.__stderr__
 
 
 def _build_hangup_safe_linux_driver_class() -> type[Driver] | None:
@@ -61,6 +70,7 @@ def _build_hangup_safe_linux_driver_class() -> type[Driver] | None:
 
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             super().__init__(*args, **kwargs)
+            self._file = fullscreen_output_stream()
             self._image_probe = (
                 self._app.image_probe if isinstance(self._app, FullscreenApp) else None
             )

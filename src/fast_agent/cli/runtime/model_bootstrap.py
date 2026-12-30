@@ -34,16 +34,11 @@ class ModelPickerInitialSelection:
     model_spec: str | None = None
 
 
-def should_prompt_for_model_picker(
-    request: AgentRunRequest,
-    *,
-    stdin_is_tty: bool,
-    stdout_is_tty: bool,
-) -> bool:
-    """Return True when interactive startup can safely prompt for model selection."""
-    if request.mode != "interactive" or not request.is_repl:
-        return False
-    return stdin_is_tty and stdout_is_tty
+def should_prompt_for_model_picker(request: AgentRunRequest) -> bool:
+    """Standalone sheets require the same terminal capabilities as chat."""
+    from fast_agent.ui.terminal_streams import supports_interactive_live
+
+    return request.mode == "interactive" and request.is_repl and supports_interactive_live()
 
 
 def explicit_agent_cards_define_startup_model(
@@ -152,11 +147,15 @@ def load_request_settings(request: AgentRunRequest) -> Settings:
     if request.config_path is None:
         config_module._settings = None
 
-    return get_settings_or_exit(
+    settings = get_settings_or_exit(
         request.config_path,
         home=request.home,
         no_home=request.no_home,
     )
+    if request.home is not None:
+        # The picker runs before FastAgent applies the same constructor override.
+        return settings.model_copy(update={"home": str(request.home)})
+    return settings
 
 
 def resolve_model_picker_initial_selection(
@@ -371,70 +370,19 @@ def persist_model_picker_last_used_selection(
     return True
 
 
-def generic_model_prompt_default(initial_model_spec: str | None) -> str:
-    from fast_agent.ui.model_picker_common import has_explicit_provider_prefix
+async def activate_picker_selection(
+    action: ProviderActivation, config_payload: dict[str, Any]
+) -> bool:
+    from fast_agent.llm.provider_types import Provider
 
-    candidate = strip_to_none(initial_model_spec) or ""
-    if candidate.startswith("generic."):
-        candidate = candidate.removeprefix("generic.")
-        return candidate or "llama3.2"
-    if has_explicit_provider_prefix(candidate):
-        return "llama3.2"
-    return candidate or "llama3.2"
+    if action.provider == Provider.COPILOT:
+        from fast_agent.cli.runtime.copilot_activation import activate_copilot
+        from fast_agent.config import CopilotSettings
 
-
-async def prompt_for_generic_model_spec(*, default_model: str = "llama3.2") -> str:
-    from prompt_toolkit import PromptSession
-
-    from fast_agent.ui.model_picker_common import normalize_generic_model_spec
-
-    prompt_session = PromptSession()
-    while True:
-        try:
-            entered = await prompt_session.prompt_async(
-                "Local model (e.g. llama3.2): ",
-                default=default_model,
-            )
-        except (EOFError, KeyboardInterrupt):
-            typer.echo("Model selection cancelled.", err=True)
-            raise typer.Exit(1) from None
-
-        normalized = normalize_generic_model_spec(entered)
-        if normalized:
-            return normalized
-
-        typer.echo("Please enter a non-empty model string.", err=True)
-
-
-async def import_llamacpp_overlay_from_picker(
-    *,
-    request: AgentRunRequest,
-    start_path: Path,
-) -> str | None:
-    from fast_agent.cli.commands.model import import_llamacpp_overlay_from_default_url
-    from fast_agent.paths import resolve_home_dir
-
-    settings = load_request_settings(request)
-    home = (
-        None
-        if request.no_home
-        else resolve_home_dir(
-            settings=settings,
-            cwd=Path.cwd(),
-            override=request.home or settings.home,
+        return await activate_copilot(
+            CopilotSettings.model_validate(config_payload.get("copilot") or {})
         )
-    )
-
-    try:
-        return await import_llamacpp_overlay_from_default_url(
-            start_path=start_path,
-            home=home,
-        )
-    except (EOFError, KeyboardInterrupt):
-        return None
-    except Exception as exc:
-        typer.echo(f"llama.cpp import failed: {exc}", err=True)
-        return None
+    return activate_model_picker_provider(action)
 
 
 def activate_model_picker_provider(action: ProviderActivation) -> bool:
@@ -555,9 +503,6 @@ async def _select_model_from_picker(
     from fast_agent.config import TUISettings
     from fast_agent.home import resolve_fast_agent_home
     from fast_agent.llm.model_reference_config import resolve_model_reference_start_path
-    from fast_agent.llm.provider_types import Provider
-    from fast_agent.ui.model_picker import run_model_picker_async
-    from fast_agent.ui.model_picker_common import LLAMACPP_PROVIDER_KEY
     from fast_agent.ui.model_picker_state import StartupSession
 
     config_path = Path(request.config_path) if request.config_path else None
@@ -571,33 +516,27 @@ async def _select_model_from_picker(
         else resolve_model_reference_start_path(settings=settings)
     )
 
-    # Only the fullscreen workbench owns the alternate screen. Keep startup
-    # inline for both classic sessions and the live scrollback renderer.
-    tui = TUISettings.model_validate(config_payload.get("tui", {}))
-    recents_path = None
-    if request.repl_live_mode(tui) == "fullscreen" and os.environ.get("TERM", "").lower() != "dumb":
-        from fast_agent.ui.live.startup_model_picker import run_startup_model_picker
+    from fast_agent.ui.model_picker import run_startup_model_picker
 
-        # Keep the renderer chosen here even if persisting $system.last_used
-        # creates a new home config before the agent reloads its settings.
-        request.live = True
-        request.live_mode = "fullscreen"
-        can_resume = request.allow_sessions and request.model_base_url is None
-        home = resolve_fast_agent_home(
-            cli_override=request.home or config_payload.get("home"), no_home=request.no_home
-        )
-        recents_path = home.path if home is not None else None
-        run_picker = partial(
-            run_startup_model_picker,
+    # Keep the layout chosen here even if persisting $system.last_used creates a new
+    # home config before the agent reloads its settings.
+    tui = TUISettings.model_validate(config_payload.get("tui", {}))
+    mode = request.repl_live_mode(tui)
+    if mode:
+        request.live_mode = mode
+    can_resume = request.allow_sessions and request.model_base_url is None
+    home = resolve_fast_agent_home(
+        cli_override=request.home or config_payload.get("home"), no_home=request.no_home
+    )
+    recents_path = home.path if home is not None else None
+
+    while True:
+        picker_result = await run_startup_model_picker(
+            fullscreen=mode == "fullscreen",
             load_session=partial(_startup_session, request.home) if can_resume else None,
             load_sessions=partial(_startup_sessions, request.home) if can_resume else None,
             recents_path=recents_path,
-        )
-    else:
-        run_picker = run_model_picker_async
-
-    while True:
-        picker_result = await run_picker(
+            no_home=request.no_home,
             config_path=config_path,
             config_payload=config_payload,
             start_path=picker_start_path,
@@ -611,53 +550,11 @@ async def _select_model_from_picker(
         if isinstance(picker_result, StartupSession):
             return picker_result
 
-        initial_provider = picker_result.provider
-
-        if picker_result.activation_action is not None:
-            if picker_result.activation_action.provider == Provider.COPILOT:
-                from fast_agent.cli.runtime.copilot_activation import activate_copilot
-                from fast_agent.config import CopilotSettings
-
-                copilot_settings = CopilotSettings.model_validate(
-                    config_payload.get("copilot") or {}
-                )
-                activated = await activate_copilot(copilot_settings)
-            else:
-                activated = activate_model_picker_provider(picker_result.activation_action)
-            if activated and picker_result.selected_model:
-                model_spec = picker_result.selected_model
-                break
-            continue
-
-        if picker_result.provider == LLAMACPP_PROVIDER_KEY and not picker_result.resolved_model:
-            imported_overlay = await import_llamacpp_overlay_from_picker(
-                request=request,
-                start_path=picker_start_path,
-            )
-            if imported_overlay is not None:
-                typer.echo(f"Imported llama.cpp overlay '{imported_overlay}'.", err=True)
-                model_spec = imported_overlay
-                break
-            continue
-
-        if (
-            picker_result.provider == Provider.GENERIC.config_name
-            and picker_result.resolved_model is None
-        ):
-            model_spec = await prompt_for_generic_model_spec(
-                default_model=generic_model_prompt_default(initial_model_spec),
-            )
-            break
-
-        if not picker_result.resolved_model:
-            typer.echo(
-                "Selected provider requires manual model IDs/options. "
-                "Please choose a concrete model (or press Esc to cancel).",
-                err=True,
-            )
-            continue
-
-        model_spec = picker_result.resolved_model
+        if action := picker_result.activation_action:
+            if not await activate_picker_selection(action, config_payload):
+                initial_provider = action.provider.config_name
+                continue
+        model_spec = picker_result.selected_model
         break
 
     if recents_path is not None:
@@ -671,7 +568,6 @@ __all__ = [
     "ModelPickerInitialSelection",
     "agent_config_defines_startup_model",
     "explicit_agent_cards_define_startup_model",
-    "generic_model_prompt_default",
     "last_used_model_reference",
     "load_request_settings",
     "persist_model_picker_last_used_selection",

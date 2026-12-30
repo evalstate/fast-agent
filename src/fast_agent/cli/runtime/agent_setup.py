@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
-import sys
 import time
 import uuid
 from contextlib import AsyncExitStack, suppress
@@ -47,9 +45,6 @@ from .model_bootstrap import (
     explicit_agent_cards_define_startup_model as _explicit_agent_cards_define_startup_model,
 )
 from .model_bootstrap import (
-    generic_model_prompt_default as _generic_model_prompt_default,
-)
-from .model_bootstrap import (
     last_used_model_reference as _last_used_model_reference,
 )
 from .model_bootstrap import (
@@ -86,7 +81,7 @@ from .output_paths import (
 )
 from .output_paths import split_requested_models
 from .request_builders import resolve_default_instruction
-from .runner import consume_runner_ctrl_c_cancel
+from .runner import consume_runner_ctrl_c_cancel, listen_for_plain_repl_interrupts
 from .session_resume import (
     find_last_assistant_text as _find_last_assistant_text,
 )
@@ -124,7 +119,6 @@ __all__ = [
     "_agent_config_defines_startup_model",
     "_build_result_file_with_suffix",
     "_find_last_assistant_text",
-    "_generic_model_prompt_default",
     "_last_used_model_reference",
 ]
 
@@ -893,6 +887,8 @@ async def _run_cli_flow(
                 if isinstance(manager, ConcreteSessionManager):
                     stack.enter_context(manager.advertise_trace(capture.context))
             if request.is_repl:
+                if cli_runtime_quiet(request):
+                    listen_for_plain_repl_interrupts(stack)
                 # A normal UI exit must not mark the run failed or mask a writer error.
                 with suppress(PromptExitError):
                     await _run_interactive_with_interrupt_recovery(
@@ -900,7 +896,6 @@ async def _run_cli_flow(
                         request,
                         session_manager=session_manager,
                         harness_session=harness_session,
-                        parallel=fan_out_agent_names is not None,
                     )
             elif fan_out_agent_names is not None:
                 transient_messages_by_agent = await _run_parallel_one_shot(agent_app, request)
@@ -959,7 +954,6 @@ async def _run_interactive_with_interrupt_recovery(
     *,
     session_manager: "SessionManager | None" = None,
     harness_session: "HarnessSession | None" = None,
-    parallel: bool = False,
 ) -> None:
     ctrl_c_exit_window_seconds = 2.0
     ctrl_c_deadline: float | None = None
@@ -967,20 +961,12 @@ async def _run_interactive_with_interrupt_recovery(
     while True:
         try:
             write_interactive_trace("cli.interactive.enter", agent=request.target_agent_name)
-            live_kwargs: dict[str, Any] = {}
-            if parallel:
-                live_kwargs["pretty_print_parallel"] = True
-            if request.quiet:
-                live_kwargs["live"] = False
-            elif request.live is not None:
-                live_kwargs["live"] = request.live
-            if request.live_mode is not None:
-                live_kwargs["live_mode"] = request.live_mode
             await agent_app.interactive(
                 agent_name=request.target_agent_name,
                 session_manager=session_manager,
                 harness_session=harness_session,
-                **live_kwargs,
+                live=request.live,
+                live_mode=request.live_mode,
             )
             task = asyncio.current_task()
             if task is not None and task.cancelling() > 0:
@@ -1064,12 +1050,7 @@ async def _pick_startup_model(request: AgentRunRequest, settings: Settings) -> s
 async def _select_startup_model_if_needed(request: AgentRunRequest) -> str | None:
     if request.force_model_picker:
         settings = _load_request_settings(request)
-        can_prompt_for_model = _should_prompt_for_model_picker(
-            request,
-            stdin_is_tty=sys.stdin.isatty(),
-            stdout_is_tty=sys.stdout.isatty(),
-        )
-        if not can_prompt_for_model:
+        if not _should_prompt_for_model_picker(request):
             raise AgentConfigError(
                 "Interactive model picker requires a terminal.",
                 "Pass an explicit model with --model <model> when running non-interactively.",
@@ -1098,15 +1079,7 @@ async def _select_startup_model_if_needed(request: AgentRunRequest) -> str | Non
 
     settings = _load_request_settings(request)
     hc_child = await asyncio.to_thread(is_hc_child_terminal)
-    can_prompt_for_model = (
-        False
-        if hc_child
-        else _should_prompt_for_model_picker(
-            request,
-            stdin_is_tty=sys.stdin.isatty(),
-            stdout_is_tty=sys.stdout.isatty(),
-        )
-    )
+    can_prompt_for_model = not hc_child and _should_prompt_for_model_picker(request)
     startup_model_defined_by_card = _explicit_agent_cards_define_startup_model(
         request,
         model_references=settings.model_references,
@@ -1269,13 +1242,13 @@ def _build_fast_agent(request: AgentRunRequest):
 
     # --resume and explicit models skip the picker. Resolve the display before
     # Core.initialize starts Rich progress, using the instance's actual config.
+    from fast_agent.ui.terminal_streams import supports_interactive_live
+
     screen = startup_screen.get()
     if (
         screen is not None
         and request.repl_live_mode(fast._settings.tui) == "fullscreen"
-        and sys.stdin.isatty()
-        and sys.stdout.isatty()
-        and os.environ.get("TERM", "").lower() != "dumb"
+        and supports_interactive_live()
     ):
         screen.expecting_workbench = True
 
@@ -1822,11 +1795,10 @@ async def run_agent_request(request: AgentRunRequest) -> None:
         configure_program_resume,
     )
 
-    if request.live is True:
-        if (
-            not (sys.stdin.isatty() and sys.stdout.isatty())
-            or os.environ.get("TERM", "").lower() == "dumb"
-        ):
+    if request.live:
+        from fast_agent.ui.terminal_streams import supports_interactive_live
+
+        if not supports_interactive_live():
             typer.echo(
                 "--live requires an interactive TTY (non-dumb TERM with TTY stdin/stdout).",
                 err=True,

@@ -5,10 +5,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 
 from mcp_types import ListToolsResult
-from prompt_toolkit.document import Document
 
 from fast_agent.core.agent_app import AgentApp
-from fast_agent.ui.prompt.completer import AgentCompleter
+from fast_agent.ui.prompt.completer import CompletionEngine
 from tests.unit.fast_agent.ui.test_tool_mentions import _ToolAgent
 
 if TYPE_CHECKING:
@@ -22,12 +21,12 @@ class _ListingToolAgent(_ToolAgent):
 
 
 def _completions(text: str) -> list[str]:
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["main"],
         current_agent="main",
         agent_provider=AgentApp({"main": cast("AgentProtocol", _ListingToolAgent())}),
     )
-    return [entry.text for entry in completer.get_completions(Document(text), None)]
+    return [entry.text for entry in completer.complete(text)]
 
 
 def test_plural_tools_completes_actions_and_select_arguments() -> None:
@@ -85,12 +84,12 @@ def test_tools_view_completes_local_name_for_tool_only_mcp_server() -> None:
                 ]
             )
 
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["main"],
         current_agent="main",
         agent_provider=AgentApp({"main": cast("AgentProtocol", _ToolOnlyServerAgent())}),
     )
-    completions = list(completer.get_completions(Document("/tools view list"), None))
+    completions = list(completer.complete("/tools view list"))
     assert [c.text for c in completions] == ["github__list_issues"]
     assert completions[0].display_text == "list_issues"
     assert "github" in str(completions[0].display_meta)

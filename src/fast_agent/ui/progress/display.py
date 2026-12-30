@@ -19,7 +19,6 @@ from rich.markup import escape as escape_markup
 from rich.progress import Progress, ProgressColumn, Task, TaskID, TextColumn
 from rich.segment import Segment
 from rich.spinner import SPINNERS, Spinner
-from rich.style import Style
 from rich.table import Column
 from rich.text import Text
 
@@ -37,12 +36,6 @@ from fast_agent.ui.progress.process_poll import (
     render_process_monitor_stats,
 )
 from fast_agent.ui.progress.subagent_table import render_subagent_table
-from fast_agent.ui.prompt.turn_input import (
-    active_turn_input_snapshot,
-    add_turn_input_listener,
-    queued_input_count,
-)
-from fast_agent.ui.prompt.turn_input_dock import render_turn_input_dock
 from fast_agent.ui.startup_screen import startup_screen, startup_screen_pending
 from fast_agent.ui.tool_call_ids import format_tool_call_id
 from fast_agent.utils.count_display import format_count
@@ -94,11 +87,6 @@ _BRAILLE_SINE = {
 
 _COMPACTING_FRAME_SECONDS = 0.18
 _PROCESS_POLL_BLINK_FRAME_SECONDS = 0.5
-# Match the streaming dot cursor (STREAM_CURSOR_*) so silent live phases
-# (e.g. dock-only shell execution) still signal activity at the same 1 Hz pulse.
-_IDLE_CURSOR_GLYPH = "●"
-_IDLE_CURSOR_HALF_CYCLE_SECONDS = 0.5
-_IDLE_CURSOR_STYLE = Style(color="bright_green", bold=True, dim=False)
 _COMPACTING_FRAMES = (
     "⣿⣿⣿",
     "⣶⣶⣶",
@@ -234,7 +222,6 @@ class _MonitoringProgress(Progress):
         **kwargs: Any,
     ) -> None:
         self._subagent_spinner = subagent_spinner
-        self.dock_active = False
         super().__init__(*columns, **kwargs)
         self.live._live_render = _ResizeAwareLiveRender(
             self.live.get_renderable(),
@@ -274,25 +261,6 @@ class _MonitoringProgress(Progress):
                 yield _TrimRightPadding(self.make_tasks_table(tasks))
         elif not subagents:
             yield _TrimRightPadding(self.make_tasks_table(()))
-        # Pausing clears dock_active and hides every task before stopping, so
-        # the final stopped frame never leaves transient UI in scrollback.
-        dock_snapshot = active_turn_input_snapshot() if self.dock_active else None
-        if dock_snapshot is not None:
-            if not subagents and not generic:
-                yield self._render_idle_activity_cursor()
-            yield render_turn_input_dock(
-                dock_snapshot,
-                width=self.console.width,
-                terminal_height=self.console.size.height,
-            ).renderable
-        elif (subagents or generic) and (queued := queued_input_count()):
-            yield Text(f"⧗ {queued} queued", style="yellow")
-
-    def _render_idle_activity_cursor(self) -> Text:
-        visible = int(max(self.get_time(), 0.0) / _IDLE_CURSOR_HALF_CYCLE_SECONDS) % 2 == 0
-        if visible:
-            return Text(_IDLE_CURSOR_GLYPH, style=_IDLE_CURSOR_STYLE, no_wrap=True)
-        return Text(" ", no_wrap=True)
 
 
 def _ensure_spinners() -> None:
@@ -587,9 +555,9 @@ class RichProgressDisplay:
         )
         self._paused = False
         self._modal_pause_depth = 0
+        self._resume_after_modal = False
         self._stopped = False
         self._deferred_resume_at: float | None = None
-        self._unsubscribe_turn_input: Callable[[], None] | None = None
         trace_path_raw = os.getenv("FAST_AGENT_PROGRESS_DEBUG_TRACE", "").strip()
         self._trace_path: Path | None = (
             Path(trace_path_raw).expanduser() if trace_path_raw else None
@@ -608,32 +576,9 @@ class RichProgressDisplay:
         """Return whether Rich's Live renderer has been started."""
         return bool(getattr(self._progress.live, "is_started", False))
 
-    def _ensure_turn_input_listener_locked(self) -> None:
-        if self._unsubscribe_turn_input is None:
-            self._unsubscribe_turn_input = add_turn_input_listener(self._refresh_for_turn_input)
-
-    def _refresh_for_turn_input(self) -> None:
-        with self._lock:
-            if (
-                not self._stopped
-                and self._paused
-                and self._deferred_resume_at is not None
-                and active_turn_input_snapshot() is not None
-            ):
-                self._flush_deferred_resume_locked(force=False)
-            if (
-                self._stopped
-                or (self._paused and not self._progress.dock_active)
-                or not self._live_started()
-            ):
-                return
-            if getattr(self._progress.live, "_nested", False):
-                return
-            self._progress.refresh()
-
     @property
     def is_modal_paused(self) -> bool:
-        """True while inside a non-dock ``paused()`` scope (e.g., a modal dialog owns the terminal)."""
+        """True while inside a ``paused()`` scope (e.g., a modal dialog owns the terminal)."""
         with self._lock:
             return self._modal_pause_depth > 0
 
@@ -649,7 +594,7 @@ class RichProgressDisplay:
             output.print(renderable)
 
     def start(self) -> None:
-        """Keep the event listener, but don't paint a Rich dock over the picker."""
+        """Keep the event listener, but don't paint a Rich progress over the picker."""
         screen = startup_screen.get()
         if screen is not None and startup_screen_pending():
             self.stop()
@@ -657,13 +602,9 @@ class RichProgressDisplay:
                 screen.deferred_progress = self.start
             return
         with self._lock:
-            ensure_blocking_console()
             self._stopped = False
-            self._paused = False
             self._deferred_resume_at = None
-            self._ensure_turn_input_listener_locked()
-            self._progress.dock_active = True
-            self._progress.start()
+            self._start_locked(resuming=False)
             self._trace("start")
 
     def stop(self) -> None:
@@ -672,103 +613,36 @@ class RichProgressDisplay:
         if screen is not None and screen.deferred_progress == self.start:
             screen.deferred_progress = None
         with self._lock:
-            ensure_blocking_console()
             # Mark as permanently stopped — resume() will be a no-op after this
             self._stopped = True
-            self._paused = True
-            self._deferred_resume_at = None
-            self._progress.dock_active = False
-            if self._unsubscribe_turn_input is not None:
-                self._unsubscribe_turn_input()
-                self._unsubscribe_turn_input = None
-            # Hide all tasks before stopping (like pause does)
-            for task in self._progress.tasks:
-                task.visible = False
-            if self._live_started():
-                self._progress.stop()
+            self._pause_locked()
             self._trace("stop")
 
-    def _has_other_live_locked(self) -> bool:
-        try:
-            live_stack = getattr(self.console, "_live_stack", [])
-        except Exception:
-            live_stack = []
-        return bool(live_stack and any(live is not self._progress.live for live in live_stack))
+    def pause(self, *, cancel_deferred_on_noop: bool = False) -> None:
+        """Pause the progress display."""
+        with self._lock:
+            if self._stopped or self._paused:
+                if cancel_deferred_on_noop:
+                    self._deferred_resume_at = None
+                self._trace(
+                    "pause.noop",
+                    stopped=self._stopped,
+                    paused=self._paused,
+                    cancel_deferred_on_noop=cancel_deferred_on_noop,
+                )
+                return
 
-    def _enter_dock_only_pause_locked(self) -> None:
-        self._deferred_resume_at = None
+            self._pause_locked()
+            self._trace("pause")
+
+    def _pause_locked(self) -> None:
         ensure_blocking_console()
         self._paused = True
+        self._deferred_resume_at = None
         for task in self._progress.tasks:
             task.visible = False
-        self._ensure_turn_input_listener_locked()
-        self._progress.dock_active = True
-        if self._live_started():
-            self._progress.refresh()
-        else:
-            if getattr(self._progress.live, "_nested", False):
-                self._progress.live._nested = False
-            self._progress.start()
-        self._trace("pause.dock_only")
-
-    def pause(
-        self,
-        *,
-        cancel_deferred_on_noop: bool = False,
-        keep_dock: bool = False,
-    ) -> None:
-        """Pause the progress display.
-
-        When ``keep_dock`` is True and mid-turn input is active, hide progress
-        rows while keeping the live inline turn-input dock visible so console
-        output (such as live shell output) prints above the dock.
-        """
-        with self._lock:
-            if self._stopped:
-                if cancel_deferred_on_noop:
-                    self._deferred_resume_at = None
-                self._trace(
-                    "pause.noop",
-                    stopped=self._stopped,
-                    paused=self._paused,
-                    cancel_deferred_on_noop=cancel_deferred_on_noop,
-                )
-                return
-
-            dock_only = (
-                keep_dock
-                and active_turn_input_snapshot() is not None
-                and (
-                    not self._paused
-                    or self._deferred_resume_at is not None
-                    or self._progress.dock_active
-                )
-                and not self._has_other_live_locked()
-            )
-            if dock_only:
-                self._enter_dock_only_pause_locked()
-                return
-
-            if self._paused and not self._progress.dock_active:
-                if cancel_deferred_on_noop:
-                    self._deferred_resume_at = None
-                self._trace(
-                    "pause.noop",
-                    stopped=self._stopped,
-                    paused=self._paused,
-                    cancel_deferred_on_noop=cancel_deferred_on_noop,
-                )
-                return
-
-            self._deferred_resume_at = None
-            ensure_blocking_console()
-            self._paused = True
-            self._progress.dock_active = False
-            for task in self._progress.tasks:
-                task.visible = False
-            if self._live_started():
-                self._progress.stop()
-            self._trace("pause")
+        # Progress.stop() appends a newline to redirected stdout even with every row hidden.
+        self._progress.live.stop()
 
     def _resume_locked(self) -> None:
         """Resume live rendering while lock is held."""
@@ -776,30 +650,25 @@ class RichProgressDisplay:
         if self._stopped or not self._paused:
             self._trace("resume_locked.noop", stopped=self._stopped, paused=self._paused)
             return
-        if self._has_other_live_locked():
-            # A concurrent Rich Live (for example, a streaming renderer that is
-            # still unwinding after cancellation) temporarily blocks the shared
-            # progress display from resuming. Keep an immediate deferred retry
-            # armed so the next update() can re-attempt resume once the other
-            # Live is gone instead of silently remaining paused for the turn.
+        self._start_locked(resuming=True)
+
+    def _start_locked(self, *, resuming: bool) -> None:
+        # Rich pops the last Live on stop and retains nesting across restarts.
+        # Even a stopped copy of this display can still be on the stack while
+        # a stream unwinds. Registering it twice would recurse on refresh.
+        if not self._live_started() and getattr(self.console, "_live_stack", None):
+            self._paused = True
             self._deferred_resume_at = time.monotonic()
             self._trace("resume_locked.blocked_nested_live")
             return
         ensure_blocking_console()
-        if getattr(self._progress.live, "_nested", False):
-            self._progress.live._nested = False
-        for task in self._progress.tasks:
-            task.visible = task.fields.get("process_owner_row") is None
-        # Start the Live display before clearing the flag so that
-        # update() never runs against an un-started Progress.
-        self._ensure_turn_input_listener_locked()
-        self._progress.dock_active = True
-        if self._live_started():
-            self._progress.refresh()
-        else:
-            self._progress.start()
+        if resuming:
+            for task in self._progress.tasks:
+                task.visible = task.fields.get("process_owner_row") is None
+        self._progress.start()
         self._paused = False
-        self._trace("resume_locked.applied")
+        if resuming:
+            self._trace("resume_locked.applied")
 
     def resume(self, *, debounce_seconds: float = 0.0) -> None:
         """Resume the progress display."""
@@ -902,32 +771,26 @@ class RichProgressDisplay:
             self.clear_agent_tasks(normalized_agent)
 
     @contextmanager
-    def paused(self, *, keep_dock: bool = False):
-        """Context manager for temporarily pausing the display."""
+    def paused(self):
+        """Temporarily suspend progress while another operation owns the terminal."""
         with self._lock:
-            was_paused = self._paused
-            was_dock_active = self._progress.dock_active
-            had_pending_resume = self._deferred_resume_at is not None
-        if not keep_dock:
-            with self._lock:
-                self._modal_pause_depth += 1
-        self.pause(keep_dock=keep_dock)
+            if not self._modal_pause_depth:
+                # A standalone form may run before progress has ever started.
+                # In that case resuming would capture stdout and hide the cursor.
+                self._resume_after_modal = (
+                    self._live_started() or self._deferred_resume_at is not None
+                )
+                if self._resume_after_modal:
+                    self.pause(cancel_deferred_on_noop=True)
+            self._modal_pause_depth += 1
         try:
             yield
         finally:
-            if not keep_dock:
-                with self._lock:
-                    self._modal_pause_depth = max(0, self._modal_pause_depth - 1)
-            if not was_paused or had_pending_resume:
-                self.resume()
-            elif was_dock_active and not keep_dock:
-                with self._lock:
-                    if (
-                        not self._stopped
-                        and active_turn_input_snapshot() is not None
-                        and not self._has_other_live_locked()
-                    ):
-                        self._enter_dock_only_pause_locked()
+            with self._lock:
+                self._modal_pause_depth -= 1
+                if not self._modal_pause_depth and self._resume_after_modal:
+                    self._resume_after_modal = False
+                    self.resume()
 
     def _get_action_style(self, action: ProgressAction) -> str:
         """Map actions to appropriate styles."""

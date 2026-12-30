@@ -17,13 +17,12 @@ from fast_agent.llm.provider.openai.responses_events import (
 )
 from fast_agent.llm.provider.openai.tool_event_helpers import (
     ToolStreamLifecycleEvent,
-    fallback_tool_spec,
     item_is_responses_tool,
-    item_type_is_responses_function_tool_call,
     responses_item_tool_use_id,
     responses_item_type,
     responses_tool_name,
-    tool_event_payload,
+    responses_tool_status,
+    responses_tool_use_id,
     tool_family_for_item_type,
     tool_stream_log_record,
 )
@@ -35,7 +34,10 @@ from fast_agent.llm.provider.openai.tool_stream_state import (
 from fast_agent.llm.stream_types import StreamChunk
 from fast_agent.llm.tool_call_errors import format_incomplete_tool_call_error
 from fast_agent.llm.usage_tracking import current_inference
-from fast_agent.tool_activity_presentation import ToolActivityFamily  # noqa: TC001
+from fast_agent.tool_activity_presentation import (
+    ToolActivityFamily,
+    tool_event_payload,
+)
 from fast_agent.utils.reasoning_chunk_join import (
     ReasoningTextAccumulator,
     normalize_reasoning_delta,
@@ -297,10 +299,6 @@ class ResponsesStreamingBaseMixin(OpenAIToolNotificationMixin):
     def _tool_use_id_from_item(self, item: Any) -> str | None:
         return responses_item_tool_use_id(item)
 
-    def _is_provider_managed_function_call(self, name: str) -> bool:
-        del name
-        return False
-
     def _tool_family_for_responses_item(
         self,
         *,
@@ -535,23 +533,20 @@ class ResponsesStreamingBaseMixin(OpenAIToolNotificationMixin):
             if not self._is_tool_item(item):
                 continue
 
-            tool_name, tool_use_id, family = fallback_tool_spec(item, index)
+            tool_use_id = responses_tool_use_id(item, index)
             if notified_tool_use_ids is not None and tool_use_id in notified_tool_use_ids:
                 continue
-            item_type = responses_item_type(item)
-            if item_type_is_responses_function_tool_call(
-                item_type
-            ) and self._is_provider_managed_function_call(tool_name):
-                family = self._tool_family_for_responses_item(
-                    item_type=item_type,
-                    tool_name=tool_name,
-                )
+            tool_name = responses_tool_name(item)
+            family = self._tool_family_for_responses_item(
+                item_type=responses_item_type(item), tool_name=tool_name
+            )
             payload = tool_event_payload(
                 tool_name=tool_name,
                 tool_use_id=tool_use_id,
                 index=index,
                 family=family,
                 phase="call",
+                status=responses_tool_status(item, family),
             )
             self._emit_fallback_tool_notification_event(
                 tool_name=tool_name,

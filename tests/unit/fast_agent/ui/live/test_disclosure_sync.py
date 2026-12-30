@@ -15,6 +15,7 @@ from fast_agent.ui.live.widgets import (
     TurnReceiptWidget,
 )
 from fast_agent.ui.live.workbench_app import WorkbenchApp
+from fast_agent.ui.terminal_images import ImageArtifact
 
 
 @pytest.mark.asyncio
@@ -24,7 +25,7 @@ async def test_sealed_turn_only_toggles_receipt_and_plugin() -> None:
     reducer.begin_turn("Check")
     reducer.start_tool_call("inspect", {}, tool_use_id="tool")
     reducer.finish_tool_call("tool", result_text="ok")
-    reducer.add_image_block(b"image", caption="preview")
+    reducer.add_image_block(ImageArtifact(b"image", "image/png", "preview"), caption="preview")
     reducer.add_plugin_post_turn("plugin report")
     app = WorkbenchApp(store=store, reducer=reducer)
 

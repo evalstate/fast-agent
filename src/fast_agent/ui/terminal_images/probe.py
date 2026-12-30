@@ -22,20 +22,13 @@ from typing import TYPE_CHECKING, Any, cast
 
 from textual_image import _terminal as terminal
 
-from fast_agent.ui.prompt.turn_input import suspend_turn_input
 from fast_agent.ui.startup_screen import startup_screen_pending
-
-_LIVE_STDIN_OWNERS = 0
-
-
-def mark_live_stdin_owner(delta: int) -> None:
-    """Track active raw-stdin UI owners (e.g. StreamSession) so probes never race fd 0."""
-    global _LIVE_STDIN_OWNERS
-    _LIVE_STDIN_OWNERS = max(0, _LIVE_STDIN_OWNERS + delta)
+from fast_agent.ui.terminal_streams import live_stdin_owned
+from fast_agent.ui.terminal_streams import mark_live_stdin_owner as mark_live_stdin_owner
 
 
 def _live_ui_owns_stdin() -> bool:
-    if _LIVE_STDIN_OWNERS > 0:
+    if live_stdin_owned():
         return True
     with suppress(Exception):
         from textual._context import active_app
@@ -152,7 +145,7 @@ def _capture_replies(timeout: float | None = None) -> Generator[SimpleNamespace]
         need_cell_reply = not (rows and cols and int(width / cols) and int(height / rows))
     except OSError:
         need_cell_reply = True
-    with suspend_turn_input(), terminal.capture_mode():
+    with terminal.capture_mode():
         yield response
         deadline = time.monotonic() + (timeout if timeout is not None else 2.0)
         da_deadline: float | None = None

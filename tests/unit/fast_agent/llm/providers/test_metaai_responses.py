@@ -210,7 +210,7 @@ def test_extract_web_search_metadata_captures_meta_results_and_citations() -> No
         ]
     )
 
-    web_tools, citations = harness._extract_web_search_metadata(response)
+    web_tools, citations = harness._extract_server_tool_metadata(response)
 
     assert len(web_tools) == 1
     tool_block = web_tools[0]

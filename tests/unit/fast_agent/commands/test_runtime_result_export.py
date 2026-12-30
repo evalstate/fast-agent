@@ -175,6 +175,7 @@ class _DummyAgentApp:
         agent_name: str | None = None,
         session_manager: object | None = None,
         harness_session: object | None = None,
+        **_options: object,
     ) -> None:
         del agent_name, session_manager, harness_session
         self.interactive_calls += 1
@@ -507,7 +508,7 @@ async def test_run_cli_flow_harness_resume_disables_core_double_restore(resume_h
 
 
 @pytest.mark.asyncio
-async def test_run_cli_flow_harness_resume_queues_assistant_preview(
+async def test_run_cli_flow_harness_resume_does_not_duplicate_hydrated_history(
     monkeypatch: pytest.MonkeyPatch,
     resume_home: Path,
 ) -> None:
@@ -531,24 +532,15 @@ async def test_run_cli_flow_harness_resume_queues_assistant_preview(
 
     markdown_notices: list[tuple[str, dict[str, str | None]]] = []
 
-    monkeypatch.setattr("fast_agent.ui.enhanced_prompt.queue_startup_notice", lambda *_args: None)
+    monkeypatch.setattr("fast_agent.ui.startup_notices.queue_startup_notice", lambda *_args: None)
     monkeypatch.setattr(
-        "fast_agent.ui.enhanced_prompt.queue_startup_markdown_notice",
+        "fast_agent.ui.startup_notices.queue_startup_markdown_notice",
         lambda text, **kwargs: markdown_notices.append((text, kwargs)),
     )
 
     await run_cli_flow(cast("Any", fast), request, flow=_noop_flow)
 
-    assert markdown_notices == [
-        (
-            "welcome back",
-            {
-                "title": "Last assistant message",
-                "right_info": "session",
-                "agent_name": "agent",
-            },
-        )
-    ]
+    assert not markdown_notices
 
 
 @pytest.mark.asyncio
@@ -1166,6 +1158,7 @@ async def test_run_cli_flow_prompt_file_is_one_shot_and_exports_results(
             agent_name: str | None = None,
             session_manager: object | None = None,
             harness_session: object | None = None,
+            **_options: object,
         ) -> None:
             del agent_name, session_manager, harness_session
             self.interactive_calls += 1
@@ -1499,7 +1492,7 @@ async def test_export_result_histories_exits_nonzero_on_write_error(
 
 
 @pytest.mark.asyncio
-async def test_resume_session_interactive_queues_markdown_preview(
+async def test_resume_session_interactive_queues_status_without_repeating_history(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     request = _make_request(result_file=None, message=None, prompt_file=None)
@@ -1532,22 +1525,20 @@ async def test_resume_session_interactive_queues_markdown_preview(
     def _capture_markdown_notice(text: str, **kwargs: str | None) -> None:
         markdown_notices.append((text, kwargs))
 
-    monkeypatch.setattr("fast_agent.ui.enhanced_prompt.queue_startup_notice", plain_notices.append)
+    monkeypatch.setattr("fast_agent.ui.startup_notices.queue_startup_notice", plain_notices.append)
     monkeypatch.setattr(
-        "fast_agent.ui.enhanced_prompt.queue_startup_markdown_notice",
+        "fast_agent.ui.startup_notices.queue_startup_markdown_notice",
         _capture_markdown_notice,
     )
 
     await _resume_session_if_requested(app, request)
 
     assert any("Resumed session" in notice for notice in plain_notices)
-    assert markdown_notices
-    assert markdown_notices[0][0] == "## Welcome back\n\n- item"
-    assert markdown_notices[0][1]["title"] == "Last assistant message"
+    assert not markdown_notices
 
 
 @pytest.mark.asyncio
-async def test_resume_session_interactive_queues_git_warning_after_preview(
+async def test_resume_session_interactive_queues_git_warning_last(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     request = _make_request(result_file=None, message=None, prompt_file=None)
@@ -1579,27 +1570,26 @@ async def test_resume_session_interactive_queues_git_warning_after_preview(
     events: list[str] = []
 
     monkeypatch.setattr(
-        "fast_agent.ui.enhanced_prompt.queue_startup_notice",
+        "fast_agent.ui.startup_notices.queue_startup_notice",
         lambda notice: events.append(str(notice)),
     )
     monkeypatch.setattr(
-        "fast_agent.ui.enhanced_prompt.queue_startup_markdown_notice",
+        "fast_agent.ui.startup_notices.queue_startup_markdown_notice",
         lambda text, **kwargs: events.append(f"preview:{text}"),
     )
 
     await _resume_session_if_requested(app, request)
 
-    assert events[-2:] == [
-        "preview:last response",
+    assert events[-1:] == [
         "[yellow]Git state changed since session save: commit 746b5a9 -> af77669.[/yellow]",
     ]
 
 
 @pytest.mark.asyncio
 async def test_resume_session_preview_fallback_preserves_loaded_order(
-    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    request = _make_request(result_file=None, message=None, prompt_file=None)
+    request = _make_request(result_file=None, message="continue", prompt_file=None)
     request.resume = "latest"
 
     beta_message = PromptMessageExtended(
@@ -1629,21 +1619,11 @@ async def test_resume_session_preview_fallback_preserves_loaded_order(
         },
         missing_agents=[],
     )
-    markdown_notices: list[tuple[str, dict[str, str | None]]] = []
-
-    def _capture_markdown_notice(text: str, **kwargs: str | None) -> None:
-        markdown_notices.append((text, kwargs))
-
-    monkeypatch.setattr("fast_agent.ui.enhanced_prompt.queue_startup_notice", lambda *_args: None)
-    monkeypatch.setattr(
-        "fast_agent.ui.enhanced_prompt.queue_startup_markdown_notice",
-        _capture_markdown_notice,
-    )
-
     await _resume_session_if_requested(app, request)
-
-    assert markdown_notices
-    assert markdown_notices[0][0] == "beta preview"
+    result = capsys.readouterr()
+    assert "beta preview" in result.err
+    assert "alpha preview" not in result.err
+    assert not result.out
 
 
 @pytest.mark.asyncio
@@ -1673,11 +1653,7 @@ async def test_resume_session_interactive_handles_usage_notices_from_result(
 
     plain_notices: list[str] = []
 
-    monkeypatch.setattr("fast_agent.ui.enhanced_prompt.queue_startup_notice", plain_notices.append)
-    monkeypatch.setattr(
-        "fast_agent.ui.enhanced_prompt.queue_startup_markdown_notice",
-        lambda *args, **kwargs: None,
-    )
+    monkeypatch.setattr("fast_agent.ui.startup_notices.queue_startup_notice", plain_notices.append)
 
     await _resume_session_if_requested(app, request)
 
@@ -1720,22 +1696,9 @@ async def test_resume_session_applies_hydrated_active_agent_to_request(
         active_agent="alpha",
     )
 
-    markdown_notices: list[tuple[str, dict[str, str | None]]] = []
-
-    def _capture_markdown_notice(text: str, **kwargs: str | None) -> None:
-        markdown_notices.append((text, kwargs))
-
-    monkeypatch.setattr("fast_agent.ui.enhanced_prompt.queue_startup_notice", lambda *_args: None)
-    monkeypatch.setattr(
-        "fast_agent.ui.enhanced_prompt.queue_startup_markdown_notice",
-        _capture_markdown_notice,
-    )
-
+    monkeypatch.setattr("fast_agent.ui.startup_notices.queue_startup_notice", lambda *_args: None)
     await _resume_session_if_requested(app, request)
-
     assert request.target_agent_name == "alpha"
-    assert markdown_notices
-    assert markdown_notices[0][0] == "alpha preview"
 
 
 @pytest.mark.asyncio
@@ -1757,11 +1720,7 @@ async def test_resume_session_prefers_explicit_target_agent_for_fallback_history
         loaded={"beta": Path("history_beta.json")},
         missing_agents=[],
     )
-    monkeypatch.setattr("fast_agent.ui.enhanced_prompt.queue_startup_notice", lambda *_args: None)
-    monkeypatch.setattr(
-        "fast_agent.ui.enhanced_prompt.queue_startup_markdown_notice",
-        lambda *args, **kwargs: None,
-    )
+    monkeypatch.setattr("fast_agent.ui.startup_notices.queue_startup_notice", lambda *_args: None)
 
     await _resume_session_if_requested(app, request)
 
@@ -1821,6 +1780,7 @@ async def test_run_cli_flow_interactive_runner_ctrl_c_retries_silently(
             agent_name: str | None = None,
             session_manager: object | None = None,
             harness_session: object | None = None,
+            **_options: object,
         ) -> None:
             del agent_name, session_manager, harness_session
             nonlocal calls
@@ -1892,7 +1852,7 @@ def test_apply_shell_cwd_policy_preflight_interactive(
     expected_notice: str | None,
 ) -> None:
     notices: list[str] = []
-    monkeypatch.setattr("fast_agent.ui.enhanced_prompt.queue_startup_notice", notices.append)
+    monkeypatch.setattr("fast_agent.ui.startup_notices.queue_startup_notice", notices.append)
     if create_blocking_file:
         (tmp_path / cwd).write_text("content", encoding="utf-8")
     fast = _make_shell_preflight_fast(policy, cwd)

@@ -37,6 +37,7 @@ from fast_agent.ui.live.styles import (
     resolve_style,
 )
 from fast_agent.ui.sheet_hints import (
+    PRIO_ACTION,
     SheetHint,
     action_hint,
     enter_hint,
@@ -367,7 +368,12 @@ class ToolReviewSheet(InteractiveSheet[ToolReviewOutcome]):
         elif compact:
             hint_items = [esc_hint("cancel")]
             if focused is not None:
-                hint_items.extend([action_hint("n", "Deny"), action_hint("r", "Note")])
+                hint_items.extend(
+                    [
+                        action_hint("n", "Deny", priority=PRIO_ACTION),
+                        action_hint("r", "Note", priority=PRIO_ACTION),
+                    ]
+                )
                 if pattern is not None:
                     hint_items.append(action_hint("a", "Allow session"))
                 hint_items.append(enter_hint("Approve"))
