@@ -22,6 +22,7 @@ class WriteTextFileArguments:
     payload: dict[str, Any]
     path: str
     content: str
+    overwrite: bool = True
 
 
 _PERMISSION_ERRNOS = {errno.EACCES, errno.EPERM}
@@ -108,7 +109,11 @@ def parse_write_text_file_arguments(
 ) -> WriteTextFileArguments:
     """Parse shared write_text_file arguments for ACP and local runtimes."""
     payload = coerce_tool_arguments(arguments)
+    overwrite = payload.get("overwrite", True)
+    if not isinstance(overwrite, bool):
+        raise ValueError("Error: 'overwrite' must be a boolean")
     return WriteTextFileArguments(
+        overwrite=overwrite,
         payload=payload,
         path=coerce_required_string_argument(payload.get("path"), "path", strip=True),
         content=coerce_required_string_argument(

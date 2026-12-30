@@ -72,6 +72,7 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
         self._working_directory = working_directory
         super().__init__(
             tracking_source="local",
+            supports_create_only=True,
             enable_read=enable_read,
             enable_write=enable_write,
             enable_apply_patch=enable_apply_patch,
@@ -155,11 +156,28 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
         except ValueError as exc:
             return text_result(str(exc), is_error=True)
 
-        resolved_path, scope = self._resolve_path(parsed.path)
+        if parsed.overwrite:
+            resolved_path, scope = self._resolve_path(parsed.path)
+        else:
+            # Preserve the final directory entry, including a dangling symlink, for exclusive open.
+            root = self._base_directory()
+            target = root / Path(parsed.path).expanduser()
+            resolved_path = target.parent.resolve() / target.name
+            scope = file_scope(resolved_path, root)
         trace.canonical("file_write", path=parsed.path, scope=scope)
         try:
             resolved_path.parent.mkdir(parents=True, exist_ok=True)
-            resolved_path.write_text(parsed.content, encoding="utf-8", errors="replace", newline="")
+            if parsed.overwrite:
+                resolved_path.write_text(
+                    parsed.content, encoding="utf-8", errors="replace", newline=""
+                )
+            else:
+                with resolved_path.open(
+                    "x", encoding="utf-8", errors="replace", newline=""
+                ) as handle:
+                    handle.write(parsed.content)
+        except FileExistsError:
+            return text_result(f"Error: path already exists: {parsed.path}", is_error=True)
         except OSError as exc:
             self._logger.exception("Error writing file")
             if is_permission_error(exc):

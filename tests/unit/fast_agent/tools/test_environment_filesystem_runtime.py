@@ -910,3 +910,27 @@ async def test_local_environment_edit_file_and_apply_patch_preserve_crlf_bytes(
     assert patch_res.is_error is False
     # Untouched CRLF lines survive both LocalEnvironment.read_text and _sync_patch_outputs.
     assert target.read_bytes() == b"first\r\nPATCHED\nthird\r\n"
+
+
+@pytest.mark.asyncio
+async def test_local_environment_create_only(tmp_path: Path) -> None:
+    env = LocalEnvironment(logger=logging.getLogger("test-local-env"), working_directory=tmp_path)
+    runtime = EnvironmentFilesystemRuntime(env)
+    args = {"path": "sub/demo", "content": "", "overwrite": False}
+    assert not (await runtime.call_tool("write_text_file", args)).is_error
+    result = await runtime.call_tool("write_text_file", {**args, "content": "changed"})
+    assert result.is_error
+    assert (tmp_path / "sub/demo").read_bytes() == b""
+
+
+@pytest.mark.asyncio
+async def test_unsupported_environment_rejects_create_only() -> None:
+    env = FakeEnvironment()
+    runtime = EnvironmentFilesystemRuntime(env)
+    tool = next(t for t in runtime.tools if t.name == "write_text_file")
+    assert "overwrite" not in tool.input_schema["properties"]
+    result = await runtime.call_tool(
+        "write_text_file", {"path": "demo", "content": "x", "overwrite": False}
+    )
+    assert result.is_error
+    assert "/workspace/demo" not in env.files

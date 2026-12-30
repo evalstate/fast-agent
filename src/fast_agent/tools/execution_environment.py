@@ -302,6 +302,13 @@ class EnvironmentBinaryFilesystem(Protocol):
 
 
 @runtime_checkable
+class ExclusiveTextCreator(Protocol):
+    """Optional filesystem support for creating a file without replacing an existing entry."""
+
+    async def create_text_exclusive(self, path: str, content: str) -> None: ...
+
+
+@runtime_checkable
 class EnvironmentFilesystemWithBytes(
     EnvironmentFilesystem,
     EnvironmentBinaryFilesystem,
@@ -345,6 +352,7 @@ __all__ = [
     "EnvironmentBinaryFilesystem",
     "EnvironmentFilesystem",
     "EnvironmentFilesystemWithBytes",
+    "ExclusiveTextCreator",
     "EnvironmentTemporaryArtifacts",
     "RuntimeEnvironmentKind",
     "ShellEnvironment",

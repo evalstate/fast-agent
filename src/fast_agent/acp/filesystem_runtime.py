@@ -253,6 +253,8 @@ class ACPFilesystemRuntime:
         """
         try:
             parsed = parse_write_text_file_arguments(arguments)
+            if not parsed.overwrite:
+                return _error_result("ACP does not support overwrite=false")
         except ValueError as exc:
             return _error_result(str(exc))
 
