@@ -512,6 +512,8 @@ class QueueSheet:
             )
             if item is selected:
                 selected_display = display
+            if item.compact_text is not None:
+                display = item.compact_text or "Event received"
             body = _collapse_multiline(display)
             source_label = queue_source_label(item)
             if item.source == "hc_peer":

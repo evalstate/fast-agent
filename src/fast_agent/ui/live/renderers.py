@@ -1287,6 +1287,14 @@ class IncrementalProseTailCache:
         return out
 
 
+def notice_message(item: LifecycleNoticeItem, detail: DisclosureLevel, cols: int) -> str:
+    """Keep compact acknowledgements on one line without clipping accompanying task updates."""
+    if detail == "detail" or item.compact_message is None:
+        return item.message
+    heading, sep, body = item.compact_message.partition("\n")
+    return truncate_text_cells(Text(heading), cols).plain + sep + body
+
+
 def render_item_parts(
     item: TranscriptItem,
     *,
@@ -1401,10 +1409,10 @@ def render_item_parts(
             else (slot if item.kind in ("warning", "error", "web") else "muted"),
             no_color=is_no_color,
         )
-        body = Text(item.message, style=msg_style)
+        body_w = max(8, cols - 2)
+        body = Text(notice_message(item, detail, body_w), style=msg_style)
         if item.count > 1:
             body.append(f" (×{item.count})", style=muted)
-        body_w = max(8, cols - 2)
         wrapped = _wrap_cell_text(body, body_w)
         out = Text()
         for idx_ln, ln in enumerate(wrapped):

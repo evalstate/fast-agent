@@ -1302,7 +1302,9 @@ class PrimaryStreamRenderer:
         rail = self._glyphs.queued_rail
         return [
             self._render_chrome(Text(f"{rail} {preview}", style=muted))
-            for preview in queue_rail_previews(store.queue_rail_items)
+            for preview in queue_rail_previews(
+                store.queue_rail_items, detail=self._disclosure == "detail"
+            )
         ]
 
     @property

@@ -3116,6 +3116,23 @@ async def test_events_command_completions_subcommands_servers_events_args_and_id
         "--push",
     ]
 
+    # Live hides exact matches, so show how to reach the next completion menu.
+    from fast_agent.ui.prompt.completion_adapter import CompletionAdapter, CompletionQuery
+
+    live = CompletionAdapter(agents=["main"], current_agent="main", agent_provider=provider)
+    server = "/events subscribe 'my jobs'"
+    _, hint = live.query(CompletionQuery(server))
+    assert hint == "space for events"
+    _, hint = live.query(CompletionQuery(f"{server} job.stat"))
+    assert hint is None
+    event = f"{server} job.status_changed"
+    edits, hint = live.query(CompletionQuery(event))
+    assert hint == "space for arguments"
+    assert [edit.text for edit in edits] == ["job.status_changed "]
+    args, hint = live.query(CompletionQuery(event + " "))
+    assert hint != "space for arguments"
+    assert args[0].text == "job_id="
+
     # 5. Arguments (required first) + flags, skipping present keys/flags (and --poll/--push mutually exclusive)
     args_and_flags = _complete("/events subscribe jobs job.status_changed ")
     assert args_and_flags == [

@@ -71,7 +71,7 @@ def make_wake_queued_input(queue_id: str, payload: Any) -> QueuedInputMessage:
         source, sender = classify_queued_input(payload)
         if source != "user":
             return QueuedInputMessage(queue_id, source, sender, payload, payload=payload)
-    heading, body = wake_display(
+    heading, body, compact = wake_display(
         payload.payload if isinstance(payload, BoundWakePayload) else payload
     )
     return QueuedInputMessage(
@@ -80,6 +80,7 @@ def make_wake_queued_input(queue_id: str, payload: Any) -> QueuedInputMessage:
         heading if heading != "MCP wake" else None,
         body or "Background wake",
         payload=payload,
+        compact_text=compact,
     )
 
 
