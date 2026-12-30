@@ -2,8 +2,8 @@
 
 | Maintainer | Responsibilities |
 | --- | --- |
-| [@evalstate](https://github.com/evalstate) | Project owner, development, repository administration and production releases |
-| [@olaservo](https://github.com/olaservo) | Development, issue triage, code review, merges and release preparation |
+| [@evalstate](https://github.com/evalstate) | Maintainer, Publishing Owner |
+| [@olaservo](https://github.com/olaservo) | Maintainer |
 
 ## Day-to-day decisions
 
