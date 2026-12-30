@@ -11,6 +11,7 @@ export PYTHONNOUSERSITE=1
 
 cd "$REPO_ROOT"
 uv build --out-dir "$WORK_DIR/dist"
+uv build --package fast-agent-acp --out-dir "$WORK_DIR/dist"
 wheels=("$WORK_DIR"/dist/fast_agent_mcp-*.whl)
 if [[ ${#wheels[@]} -ne 1 || ! -f "${wheels[0]}" ]]; then
     echo "Expected exactly one fast-agent-mcp wheel in $WORK_DIR/dist" >&2
@@ -98,5 +99,10 @@ FAST_AGENT_BIN="$FAST_AGENT_BIN" bash "$REPO_ROOT/scripts/test_cards_cli_env.sh"
 echo "Running plugins CLI env smoke test..."
 FAST_AGENT_BIN="$FAST_AGENT_BIN" FAST_AGENT_PYTHON="$FAST_AGENT_PYTHON" \
     bash "$REPO_ROOT/scripts/test_plugins_cli_env.sh"
+
+# The main wheel also installs fast-agent-acp. Install the wrapper last and
+# exercise its own launcher against the local build, before release pinning.
+uv pip install --python "$FAST_AGENT_PYTHON" --no-deps "$WORK_DIR"/dist/fast_agent_acp-*.whl
+"$TEST_DIR/.venv/bin/fast-agent-acp" --help > /dev/null
 
 echo "Test completed successfully!"
