@@ -43,7 +43,7 @@ def _resolve_azure_key_source(
 ) -> dict[str, Any]:
     if secrets_status == "parsed" and "azure" in secrets:
         azure_cfg = secrets.get("azure", {})
-        return azure_cfg if isinstance(azure_cfg, dict) else {}
+        return config_azure | azure_cfg if isinstance(azure_cfg, dict) else {}
     return config_azure
 
 

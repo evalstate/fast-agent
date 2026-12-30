@@ -14,6 +14,8 @@ from fast_agent.cli.commands.check_config import (
     _truncate_server_display,
     _truncate_summary_text,
     check_api_keys,
+    get_config_summary,
+    get_secrets_summary,
 )
 
 
@@ -43,6 +45,25 @@ def test_check_api_keys_only_default_cred():
     summary = make_secrets_summary(azure_cfg)
     results = check_api_keys(summary, {})
     assert results["azure"]["config"] == "DefaultAzureCredential"
+
+
+def test_check_api_keys_azure_credentials_split_across_files(tmp_path):
+    config = tmp_path / "fast-agent.yaml"
+    secrets = tmp_path / "fastagent.secrets.yaml"
+    config.write_text("azure:\n  base_url: https://demo.openai.azure.com/\n", encoding="utf-8")
+    secrets.write_text("azure:\n  use_default_azure_credential: true\n", encoding="utf-8")
+
+    results = check_api_keys(get_secrets_summary(secrets), get_config_summary(config))
+    assert results["azure"]["config"] == "DefaultAzureCredential"
+
+
+def test_check_api_keys_azure_secrets_override_explicit_fields():
+    config = {"status": "parsed", "config": {"azure": {"use_default_azure_credential": True}}}
+    secrets = make_secrets_summary({"base_url": "https://demo.openai.azure.com/"})
+    assert check_api_keys(secrets, config)["azure"]["config"] == "DefaultAzureCredential"
+
+    secrets["secrets"]["azure"]["use_default_azure_credential"] = False
+    assert check_api_keys(secrets, config)["azure"]["config"] == ""
 
 
 def test_check_api_keys_both_modes():
