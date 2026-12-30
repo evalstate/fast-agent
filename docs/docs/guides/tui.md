@@ -9,24 +9,39 @@ social:
 
 # Using the TUI
 
+Run `fast-agent go` in a terminal. It opens **Live fullscreen** by default. If you haven't
+set a model, the [model picker](../models/index.md#selecting-a-model) opens first.
+At an empty prompt, press **?** for shortcuts or **/** to browse commands.
+
+## Find the right screen
+
+| I want to… | Start here |
+| --- | --- |
+| Pick a model before chatting | Run [`fast-agent go --model`](../models/index.md#selecting-a-model). Type to search, **Tab** to browse tabs, **Enter** to choose. **Ctrl+O** opens saved sessions here. |
+| Switch models or mention one | **Ctrl+x** then **m** opens `/model switch` for a fresh conversation. **Ctrl+x** then **i** [inserts a name](../ref/terminal.md#mention-a-model-without-switching-chats) into your draft. |
+| Change a model's defaults | Press **F3** in the [model picker](../models/index.md#customise-and-save-a-model). Use `/model references` to see [which model a name points to](../models/index.md#set-a-model-reference). |
+| Review a tool or answer a question | Check the request at the top and the choices at the bottom. In a [form](../mcp/elicitations.md#form-controls), use **Tab** between fields, **Ctrl+S** to submit or **Esc** to cancel. |
+| See more or less detail | Press **F3** in chat or [expand a single tool call](#inspect-an-mcp-call). |
+| Keep output in terminal history | On POSIX, **Ctrl+O** in chat switches to [scrollback](#choose-a-terminal-view). |
+
 ## Choose a terminal view
 
-`fast-agent go` starts in **Live fullscreen** with **Clean** View Mode on
-supported terminals. Press **F3** to cycle **Clean → Compact → Standard →
-Detailed**, or **Shift+F3** to cycle backwards. Use `/view standard` to select
-a mode directly. You can also [expand a single tool call](#inspect-an-mcp-call)
-without leaving Clean.
+**Fullscreen** keeps the transcript, prompt and inspector in one screen.
+**Scrollback** keeps output in your terminal history and supports native
+selection. On POSIX terminals, switch between them with **Ctrl+O** or
+start in scrollback with `fast-agent go --live-mode scrollback`. Windows
+uses fullscreen.
 
-- **Scrollback** keeps output in your terminal history. Switch with **Ctrl+O**
-  or start with `fast-agent go --live-mode scrollback`.
-- **Classic** is available with `fast-agent go --tui` [until 0.12.0](migrating-to-0-11.md).
-
-fast-agent waits for MCP startup and tool discovery to finish before sending
-your first message to the model.
+Both layouts start in **Clean** View Mode by default. Press **F3** to cycle
+**Clean → Compact → Standard → Detailed**, or **Shift+F3** to cycle backwards.
+Use `/view standard` to select a mode directly. See [Terminal display settings](../ref/config_file.md#terminal-display-settings)
+to change either default.
 
 ## Prompt shortcuts
 
-Press **?** at an empty prompt for shortcut hints. Press **Esc** to return.
+Press **?** at an empty prompt or **Ctrl+x** then **?** while drafting.
+Press **Esc** to return. In a picker or form, follow the keys at the bottom
+of that screen.
 
 ![Live shortcuts showing the View Mode, the current send key and navigation keys](../assets/tui/composer-shortcuts.png)
 
@@ -110,6 +125,9 @@ choose a match and **Tab** to complete it.
 | `/help` | Show command help. |
 
 ## Inspect an MCP call
+
+fast-agent waits for MCP startup and tool discovery to finish before sending
+your first message. Use `/mcp` to check which servers are connected.
 
 To see how the model finds and calls a Hugging Face tool, start a session with
 [programmatic tool calling](ptc.md)

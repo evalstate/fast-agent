@@ -436,8 +436,20 @@ if run_sheet is not None:
     )
 ```
 
-For a standalone terminal picker instead, use `with ctx.terminal_interaction():` around both the
-**construction** and the **run** of each terminal picker. The live display owns
+### Plugins with their own terminal UI
+
+If your plugin imports `prompt_toolkit`, declare it as a dependency. Built-in
+pickers and forms no longer install it. Users can add it to the same Python
+environment as fast-agent with the `prompt-toolkit` extra. For a uv tool
+installation, run the first command. For a project, use the second.
+
+```bash
+uv tool install --upgrade 'fast-agent-mcp[prompt-toolkit]'
+uv add 'fast-agent-mcp[prompt-toolkit]'
+```
+
+Wrap both the **construction** and the **run** of an external picker in
+`with ctx.terminal_interaction():`. The Live display owns
 stdin and screen updates outside this block. Keep searches, network calls, and
 result formatting outside it so the host stays responsive.
 
@@ -451,8 +463,8 @@ except TerminalInteractionUnavailable:
     return PluginCommandActionResult(markdown=summary)
 ```
 
-The classic TUI already yields the terminal. Live handoff requires an interactive
-POSIX TTY: a Windows or headless live session can have `ctx.is_tui` set without
+Live handoff requires an interactive POSIX TTY. A Windows or headless Live
+session can have `ctx.is_tui` set without
 being able to open a picker. The same fallback works on ACP. Catch the specific
 exception so errors in the picker itself are not mistaken for a missing terminal.
 

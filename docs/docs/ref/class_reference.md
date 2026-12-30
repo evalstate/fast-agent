@@ -195,10 +195,22 @@ await agent.interactive(
     default_prompt: str = "",
     pretty_print_parallel: bool = False,
     request_params: RequestParams | None = None,
+    session_manager: SessionManager | None = None,
+    harness_session: HarnessSession | None = None,
+    live: bool = False,
+    live_mode: Literal["fullscreen", "scrollback"] | None = None,
 ) -> str
 ```
 
-Start an interactive prompt session with the specified agent.
+Start a session with the specified agent. On an interactive terminal, Live uses
+the layout in `tui.live_mode` (default `fullscreen`). Quiet sessions and
+redirected input or output use plain lines. Pass `live=True` to require a
+terminal. Setting `live_mode` also requires a terminal and overrides the layout.
+On POSIX, use `live_mode="scrollback"` for native history or **Ctrl+O** in
+chat to switch layouts. Windows uses fullscreen.
+
+Live formats parallel results automatically.
+The `pretty_print_parallel` argument remains available for compatibility.
 
 ## Example: Integrating with FastAPI
 

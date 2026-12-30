@@ -172,14 +172,12 @@ Tool calls in ACP mode prompt for permission by default. You will see options fo
 
 Use `fast-agent-acp --no-home` (or `fast-agent serve --transport acp --no-home`) for ephemeral runs.
 
-- Session persistence and resume are disabled.
-- Slash session operations are disabled.
+- Create a session and send prompts normally. The conversation stays in memory.
+- The client won't see `session/list`, `session/load` or `session/resume` as available capabilities.
+- Session slash commands are disabled.
 - ACP tool permission prompts and permission-store writes (`auths.md`) are disabled.
 
-Conflicts (fail fast):
-
-- `--no-home` + `--home`
-- `--no-home` + `--resume`
+Use `--no-home` on its own. It conflicts with `--home` and `--resume`.
 
 ## Structured Outputs
 

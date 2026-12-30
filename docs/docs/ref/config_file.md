@@ -323,6 +323,8 @@ Prompt-cache warming defaults are generated from `fast_agent.config.CacheWarmSet
 
 Use `model_references` to create exact-token model references such as `$system.fast` and reuse them in
 `default_model`, `--model`, environment overrides, and agent card `model` fields.
+Use [`fast-agent model setup`](../models/index.md#set-a-model-reference) to edit
+assignments interactively, or `/model references` to inspect them during a chat.
 
 ```yaml
 default_model: "$system.fast"
@@ -1039,13 +1041,17 @@ does not apply to those spans. Leave `otel.enabled` off if you cannot export tha
 
 ## Terminal Display Settings
 
+Choose how [Live](../guides/tui.md#choose-a-terminal-view) starts under `tui`.
+For rendering options such as code wrapping, see [Logging Settings](#logging-settings).
+
 ```yaml
 tui:
-  live_mode: fullscreen  # Or scrollback for native terminal history
+  live_mode: fullscreen  # Or scrollback for native terminal history on POSIX
   detail: clean          # Or compact, standard, or detailed
 ```
 
-`live_mode` selects fullscreen or scrollback. `detail` sets the starting
+`live_mode` selects fullscreen or scrollback on POSIX. Windows uses fullscreen.
+`detail` sets the starting
 [View Mode](terminal.md#working-in-live) for interactive Live sessions.
 `TUI__LIVE_MODE` and `TUI__DETAIL` supply values for settings not explicitly
 set in the loaded YAML. For example, `TUI__DETAIL=compact` shows completed-turn
@@ -1055,11 +1061,14 @@ the current session only.
 The CLI `--live-mode` option overrides `live_mode`. One-shot prompts use
 the [one-shot display rules](go_command.md#terminal-display).
 
-The existing `tui.live: false` opt-out still works for interactive runs in 0.11.x.
-Remove it before 0.12.0, when the classic interactive interface is retired. See
-[Migrating to 0.11](../guides/migrating-to-0-11.md).
-
 ## Logging Settings
+
+Run `fast-agent config display` to edit console and Markdown output. The form
+shows which file you're editing and explains the selected field at the bottom.
+Press **Tab** to move, **Space** to toggle a switch, **Ctrl+S** to save or
+**Esc** to cancel.
+
+![Display Settings shows the config file, rendering options and help for Theme File](../assets/tui/display-settings.png)
 
 ```yaml
 logger:
@@ -1146,6 +1155,9 @@ skills:
 
 ## Shell Execution Settings
 
+Use `fast-agent config shell` to edit timeouts and preview limits. It uses the
+same [form controls](../mcp/elicitations.md#form-controls) as `config display`.
+
 ```yaml
 shell_execution:
   tool_profile: auto  # Direct mode: select the model's catalog profile; PTC uses shell + process
@@ -1182,6 +1194,14 @@ When `output_byte_limit` is omitted, a model-catalog override is used when
 available, followed by the global 16,000-byte default. An explicit positive
 value always wins. Set the field to `null` to use automatic sizing from model
 output-token metadata.
+
+In `fast-agent config shell`, use **Tab** to reach these fields and **Ctrl+U**
+to clear a prefilled value. Press **Ctrl+S** to save or **Esc** to cancel.
+
+| Field | Leave blank | Enter a value |
+| --- | --- | --- |
+| **Output Byte Limit** | Omit the setting to use the catalog or global default | `0` saves `null` for automatic sizing. A positive number sets an explicit byte limit. |
+| **Running Output Byte Limit** | Save `null` to use the normal preview for running commands | Enter at least `256` bytes. The default is `6000`. |
 
 `running_output_byte_limit` changes the preview of a command that is still running
 (it outlasted the foreground wait, or a `process` wait/status returned it running):

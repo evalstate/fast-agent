@@ -32,6 +32,19 @@ This only changes what Live displays, not the conversation sent to the model.
 **F5** or **Ctrl+G** switches agents. Where supported, use **F6** for
 reasoning effort, **F7** for verbosity, **F8** for web search and **F9** for web fetch.
 
+### Choose or change a model
+
+Run `fast-agent go --model` before a chat, or use `/model switch`
+(**Ctrl+x** then **m**) to start a fresh conversation on a different model.
+In the [picker](../models/index.md#model-picker-and-defaults), type to search
+and press **Tab** to move between **Ready**, **My Models** and **Not ready**.
+**Alt+A** or **Ctrl+L** changes catalog scope. **F3** now tunes the highlighted
+model. Press **Esc** to clear a search, then **Esc** again to return.
+
+To change a shared name such as `$system.fast`, open
+[model references](../models/index.md#set-a-model-reference). For questions
+from an MCP server, see [form controls and URL consent](../mcp/elicitations.md).
+
 ### Mention a model without switching chats
 
 In the live composer, type `^m:sol` or `^model:sol` and choose a provider with
@@ -704,8 +717,8 @@ prompt cache warm while idle or check recent keep-warm requests.
 
 ### Typing ahead and messages sent while working
 
-While a turn is running, fast-agent holds terminal input instead of echoing it into
-the output. Submitted text is queued in arrival order, using the active prompt mode:
+In both Live modes, you can keep typing while a turn is running. Submitted text
+is queued in arrival order. The active prompt mode determines how you submit it.
 Enter submits and Ctrl+J inserts a newline in normal mode. In multiline mode
 (Ctrl+T), Ctrl+J submits and Enter inserts a newline. Shift+Enter, Alt+Enter
 (Option+Enter on Mac) and Ctrl+M insert a newline in either mode when the
@@ -719,7 +732,7 @@ finishing its answer. Consumed messages remain part of the current conversation
 turn and are not replayed into the next prompt.
 
 Shell commands (`!`, `!!`, `!!!`) wait until the turn ends and then run through the
-normal shell path. The dock marks their previews in red. Read-only slash commands
+normal shell path. Read-only slash commands
 such as `/usage` can run during the turn. Other deferred commands, resource or
 attachment mentions, and pasted image paths stay on the normal prompt path.
 Later messages cannot overtake deferred input. Text without the active submit key remains a draft. Messages
@@ -734,30 +747,25 @@ draft stays in the input line. hc messages are never held back as commands.
 multiline mode enabled, its message remains a draft. Multiline message content
 still works in normal mode through paste or Ctrl+J newlines followed by Enter.
 
-While a turn is running, an inline input dock stays visible at the bottom of the
-live streaming or progress display showing your active draft and queued message
-previews (while the OSC 7501 status message continues reporting the queued count).
-Standard editing keys work inside the dock, and pressing ++up++ on an empty draft
-pulls the last queued message back into the editor. Submitted input remaining at
-turn completion keeps the status working through the prompt handoff; an unfinished
-draft does not. Consumed messages appear before the next model response.
+The composer shows your draft and queued messages. Press ++up++ with an empty
+draft to edit the last queued message. The OSC 7501 status reports the queued
+count and stays busy while submitted input is waiting for the next turn.
+An unfinished draft does not keep the session busy. Consumed messages appear
+before the next model response.
 
 Press ++escape++ (or Ctrl+C) to cancel the current turn; `hc interrupt` sends
 Escape. Messages already queued are still sent after the cancellation. Forms such as
 elicitation receive input normally while they are open.
 
-This applies to interactive POSIX terminals. To keep the previous behavior, set:
-
-```bash
-export FAST_AGENT_DISABLE_TURN_INPUT=1
-```
+With `--quiet`, a dumb terminal, or piped input, fast-agent reads one line
+at a time between turns. Input waits for the current turn to finish.
 
 During a terminal's first 10 seconds, `hc 0.1.17` requires 800 ms of quiet output
 before sending, waiting at most 5 seconds per attempt. Continuous progress redraws
 can therefore cause “still starting: its output has not settled” even after the
 agent has accepted an earlier turn. This startup check happens before input reaches
 fast-agent and is bypassed once the terminal is 10 seconds old; it is not a
-restriction on established sessions. `--quiet` avoids this startup interaction.
+restriction on established sessions. `--quiet` skips the Live redraws.
 See [hc's startup check](https://github.com/herdrdev/herdr-core/blob/v0.1.17/crates/herdr-core/src/input.rs#L215-L246).
 
 The opt-in real-terminal regression suite covers this separately from input queueing:
@@ -795,66 +803,6 @@ Review the requested files. Read-only.
 
 `hc run` starts programs with herdr-core's environment, not your shell's: use an
 absolute path to run a development or virtual-environment build.
-
-## Classic prompt (`--tui`)
-
-### Agent and model feature toggles
-
-Use the function keys in the prompt to cycle agent and model runtime features:
-
-| Key    | Action                                               |
-| ------ | ---------------------------------------------------- |
-| ++f5++ | Cycle Standard → Delegate → Orchestrate → Harness-only |
-| ++f6++ | Cycle reasoning effort                               |
-| ++f7++ | Cycle text verbosity                                 |
-| ++f8++ | Toggle or cycle web search                           |
-| ++f9++ | Toggle or cycle web fetch                            |
-
-Delegate enables the built-in subagent tool. Orchestrate also enables the
-parent agent's harness tools for allow-listed commands and resources.
-Harness-only keeps those harness tools enabled without subagent delegation. The
-toolbar shows these capabilities as `↳⌘`, with active capabilities highlighted.
-Agent modes apply only to compatible agents and cannot override an explicit
-subagent disable. Model toggles apply when the selected model/provider supports
-the feature. Web search, web fetch, and the agent capability mode are saved in
-the session checkpoint and restored on resume.
-
-### Status bar
-
-Run `/help status` in the interactive prompt for this legend. The bar reads from
-left to right:
-
-```text
-status bar
-├─ Agent
-│  └─ <name>  active agent
-├─ Activity
-│  ├─ ↻  managed shell processes: dim idle, yellow active, red near the limit
-│  ├─ ↳  subagent delegation: green enabled, dim disabled
-│  └─ ⌘  harness tools: green enabled, dim disabled
-├─ Model
-│  ├─ T V D  text, vision, and document support
-│  │  └─ green supported; reversed white unsupported; red related content error
-│  ├─ ▲ / ▲1…▲9 / ▲+  no draft attachments / count / ten or more
-│  │  └─ green usable; red missing, unknown, or unsupported
-│  ├─ ⣀…⣿ (paired: ⢀…⢸ ⡀…⡇)  reasoning, then verbosity gauges
-│  │  └─ fuller and green → yellow → red mean higher; dim inactive; blue auto
-│  ├─ ∞<model>  plan (OAuth login/monthly token plan)
-│  ├─ ▼<model>  overlay
-│  ├─ »  service tier: dim standard, blue flex, red fast
-│  ├─ ⊕  web search: green enabled, dim disabled
-│  └─ ⇣  web fetch: green enabled, dim disabled
-├─ Context
-│  └─ <percent> used, or a zero-padded turn count when usage is unavailable
-├─ Mode
-│  └─ NRM normal input; MLT multiline input
-└─ Right side
-   ├─ <working directory> / fast-agent <version>
-   ├─ ◀  notifications, sampling, elicitation, warnings, or tool updates
-   └─ transient copy notice
-```
-
-Unsupported controls are omitted.
 
 ## Colours, Markdown streaming and scrollback
 
@@ -902,9 +850,11 @@ Save a modified copy and point `logger.theme_file` at it to override these style
 
 ## Changing settings
 
-Use `fast-agent config` to configure your preferences:
+Open a settings form from the shell. **Tab** moves between fields. Check the
+description below the list, then press **Ctrl+S** to save or **Esc** to cancel.
+[Standalone form controls](../mcp/elicitations.md#form-controls) also apply.
 
-- `fast-agent config display` edits `logger` settings for console display, Markdown rendering, streaming, and prompt marks. Set the Live display and View Mode under `tui` in `fast-agent.yaml`.
+- `fast-agent config display` edits `logger` settings for console display, Markdown rendering, streaming, and prompt marks. Set the Live display and View Mode under [`tui`](config_file.md#terminal-display-settings) in `fast-agent.yaml`.
 - `fast-agent config shell` edits shell execution and file preview settings.
 
 !!! tip "Environment variables"

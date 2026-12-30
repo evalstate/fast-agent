@@ -8,31 +8,25 @@ social:
   alt: fast-agent social card — MCP Elicitations
 ---
 
+# MCP elicitations
 
-# Quick Start: MCP Elicitations
+An MCP server can pause a tool call to [ask for input](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation).
+In Live, the request appears above the fields. Check the **server name** and
+**question** before you submit. The bottom of the form shows help for the
+current field and the shortcuts you can use.
 
-An MCP server can use
-[elicitation](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation)
-to request additional user input **while it is processing another client
-request**. Elicitation is not an unsolicited or background prompt.
+- **Answering a request?** Use **Tab** to move, **Ctrl+S** to submit or **Esc** to cancel.
+  See [form controls](#form-controls) and [URL consent](#url-consent).
+- **Building a tool?** [Run the local demo](#try-the-sandbox) or see
+  [how a tool asks for input](#how-a-tool-asks-for-input).
+- **Collecting input in a script?** [Use a standalone form](#standalone-forms-in-python)
+  without starting an agent or an MCP server.
 
-The quickstart demonstrates the complete modern flow:
+In this fullscreen Live session, the local sandbox simulator asks for a region,
+duration and budget. Two hours at `$0.40` per hour fit under the `$1.00` cap.
+The simulator reports `$0.80` without provisioning or billing anything.
 
-1. The client calls `start_t4_small_sandbox`.
-2. The server needs a region, duration, and maximum budget.
-3. The active tool request pauses and presents an elicitation form.
-4. The user accepts, declines, or cancels the question.
-5. The client retries that same request with the user's response.
-6. The server returns a simulated start result.
-
-No infrastructure is created and no charges are incurred. In the fullscreen
-Live recording, the built-in `passthrough` model calls the local simulator
-without contacting a model provider. The form selects `eu-west-1`, reserves
-two hours, and sets a `$1.00` cap; the retried request returns a simulated
-maximum cost of `$0.80`.
-
-<div
-  class="fa-terminal-demo"
+<div class="fa-terminal-demo" role="group" aria-label="Live sandbox approval walkthrough"
   data-fa-asciinema-cast="../../assets/mcp/elicitation-sandbox.cast"
   data-fa-asciinema-cols="92"
   data-fa-asciinema-rows="24"
@@ -55,10 +49,48 @@ Cast asset:
 - Regenerate: uv run scripts/docs.py cast-build elicitation-sandbox
 -->
 
-## Setup
+## Form controls
 
-Make sure you have the `uv` [package manager](https://docs.astral.sh/uv/)
-installed, then:
+The same form works in Live chat and in standalone scripts. A `*` marks a
+required field. A failed submission moves focus to the first error. For a
+long question, use **Page Up** and **Page Down** to read the remaining text.
+
+| To | Use |
+| --- | --- |
+| Move between fields | **Tab** or **Shift+Tab** |
+| Choose one option | **←** or **→**, or type the start of its name |
+| Change a yes/no answer | **Space** to toggle, **Y** for yes, **N** for no |
+| Choose multiple options | **↑** or **↓** to move, **Space** or **Enter** to toggle. **→** expands a folded list. |
+| Clear an optional choice | **Delete** where the footer shows **clear** |
+| Submit the whole form | **Ctrl+S** from any field |
+| Decline a server request | **Ctrl+D** on a choice or at the end of a value. Inside text it deletes the next character. |
+| Cancel without answering | **Esc** or **Ctrl+C** |
+| Stop prompts from this server for the session | **Ctrl+X** twice. The current request and later prompts from this server are cancelled. |
+
+**In Live chat**, **Enter** advances through ordinary fields and submits on
+the last one. **Ctrl+J** and **Alt+Enter** submit immediately from a
+single-line field. In multiline text, all three insert a newline. Use
+**Ctrl+E** to open your external editor when the footer offers it.
+
+**In a standalone form**, **Enter** submits from any ordinary field. Press
+**Ctrl+T** to switch between navigating fields and moving the text cursor.
+In a field that accepts line breaks, **Ctrl+J** adds a line in field mode
+and **Enter** adds one in text mode.
+
+In multiline fields, **Alt+Enter**, **Shift+Enter** and **Ctrl+M** insert
+line breaks when your terminal reports them distinctly. Many terminals
+send **Ctrl+M** as **Enter**. Check the footer before using it to avoid
+submitting early.
+
+[`fast-agent config display` and `fast-agent config shell`](../ref/terminal.md#changing-settings)
+use the standalone controls. Check the **Editing** path above the fields
+before saving. **Esc** leaves the file unchanged.
+
+## Try the sandbox
+
+Install [uv](https://docs.astral.sh/uv/), then create a project directory.
+The examples use the built-in `passthrough` model and local MCP servers.
+You can run them without a provider account or API key.
 
 === "Linux/macOS"
 
@@ -67,63 +99,182 @@ installed, then:
     uv venv
     source .venv/bin/activate
     uv pip install fast-agent-mcp
-    fast-agent quickstart elicitations
-    cd elicitations
     ```
 
 === "Windows"
 
     ```pwsh
-    mkdir fast-agent; cd fast-agent
+    mkdir fast-agent
+    cd fast-agent
     uv venv
-    .venv\Scripts\activate
+    .venv\Scripts\Activate.ps1
     uv pip install fast-agent-mcp
-    fast-agent quickstart elicitations
-    cd elicitations
     ```
 
-Run the demo:
+Generate the examples and run the tool directly to open a standalone form.
 
 ```bash
+fast-agent quickstart elicitations
+cd elicitations
 uv run sandbox_demo.py
 ```
 
-Choose a region, duration, and maximum simulated budget, then select **Accept**
-to approve starting the sandbox at `$0.40 per hour`. Use **Decline** or
-**Cancel** to finish without creating anything. The budget is an in-band
-numeric limit, not payment information, and the example never creates a
-charge.
+To try the same request **inside Live**, run the following command from
+`elicitations`, then type `***CALL_TOOL start_t4_small_sandbox` in the chat
+prompt and press **Enter**.
 
-## Approval actions
+```bash
+fast-agent go --model passthrough --servers sandbox_server
+```
 
-Approval is part of the elicitation result, not a field in the form schema.
-Every elicitation resolves with one of these protocol actions:
+To reproduce the recording, press **←** to choose `eu-west-1`. Press **Tab**,
+then **Ctrl+U** to clear the duration and type `2`. Repeat with `1` for the
+budget and press **Ctrl+S**. The simulator returns a maximum cost of `$0.80`.
 
-- `accept`: approve the question and, for form mode, return the form content.
-- `decline`: explicitly refuse the request.
-- `cancel`: dismiss the interaction without making a decision.
+## Standalone forms in Python
 
-The example therefore does not add an `approve`/`disapprove` property to
-`SandboxRequest`. The question itself carries the price, and the tool handles
-`AcceptedElicitation`, `DeclinedElicitation`, and `CancelledElicitation`
-separately.
+Use `await form(...)` in async code or `form_sync(...)` in a synchronous
+script. Both take a JSON Schema dictionary or a `FormSchema` from
+`fast_agent.human_input.form_fields`. An active Live session presents the
+form in chat. Standalone forms appear inline on supported POSIX terminals
+and use fullscreen on Windows. Without an interactive terminal, the form
+returns `None` and leaves piped input untouched.
 
-## Server
+![Sandbox request with Region selected, Hours, Budget and Notes below it, and keyboard hints along the bottom](../assets/mcp/standalone-form.png)
 
-The resolver describes input needed to continue the active tool request:
+=== "Dictionary with form()"
+
+    ```python
+    import asyncio
+
+    from fast_agent.human_input.simple_form import form
+
+    schema = {
+        "type": "object",
+        "required": ["region", "hours", "budget"],
+        "properties": {
+            "region": {
+                "type": "string",
+                "title": "Region",
+                "enum": ["eu-west-1", "us-east-1", "ap-northeast-1"],
+                "default": "eu-west-1",
+                "description": "Where should the sandbox run?",
+            },
+            "hours": {
+                "type": "integer",
+                "title": "Hours",
+                "default": 2,
+                "minimum": 1,
+                "maximum": 8,
+            },
+            "budget": {
+                "type": "number",
+                "title": "Budget (USD)",
+                "default": 1.0,
+                "minimum": 0.4,
+            },
+            "notes": {
+                "type": "string",
+                "title": "Notes",
+                "maxLength": 300,
+                "description": "Optional notes for the team",
+            },
+        },
+    }
+    answer = asyncio.run(form(schema, "Start a test sandbox for $0.40 per hour?", "Sandbox request"))
+    if answer is not None:
+        print(answer)
+    ```
+
+=== "Pydantic with form_sync()"
+
+    ```python
+    from typing import Literal
+
+    from pydantic import BaseModel, Field
+
+    from fast_agent.human_input.simple_form import form_sync
+
+
+    class Reservation(BaseModel):
+        region: Literal["eu-west-1", "us-east-1"]
+        hours: int = Field(2, ge=1, le=8)
+        notify: bool | None = None
+
+
+    answer = form_sync(Reservation.model_json_schema(), "Reserve a sandbox?")
+    if answer is not None:
+        reservation = Reservation.model_validate(answer)
+        print(reservation)
+    ```
+
+An accepted form returns a dictionary of typed values. Check `is not None`
+because a confirmation with no fields can return `{}`. Declining, cancelling
+or running without an interactive terminal returns `None`. Unset optional
+choices are omitted. Explicit `False` and empty lists are values and still
+have to satisfy the schema.
+
+For Pydantic, pass `model_json_schema()` and validate the accepted dictionary
+with `model_validate()` to run your own validators. Use `await form(...)`
+inside a Live callback. Calling `form_sync()` on the Live event loop raises
+`RuntimeError` because it would block keyboard input.
+
+### Migrating existing forms
+
+`ask()` remains the async shortcut for `form()`. To distinguish a decline
+from a cancellation, use `fast_agent.ui.show_simple_elicitation_form()`
+(also exported as `form_dialog`) or `ElicitationForm(...).run_async()`.
+These return `(action, data)`. A server prompt can also return `"disable"`,
+which a custom handler can apply for the session as shown in `url_demo.py`.
+
+The Live form replaces the `prompt_toolkit` widgets. Remove imports of
+`fast_agent.ui.ELICITATION_STYLE`. Use schema titles and descriptions for
+field labels and help, or [supply a handler](#custom-handler) for your own UI.
+
+## URL consent
+
+A URL request asks permission to navigate to a site. In Live, check the
+destination shown next to **consent link**. Follow the terminal link or
+use **Ctrl+Y** to copy the full URL when available. Neither action sends
+a reply. Press **Enter** to review, then **Enter** again to accept. Use
+**Ctrl+D** to decline or **Esc** to cancel at either step. The form blocks
+invalid or non-HTTP(S) links and never opens a browser automatically.
+
+**Outside Live**, the built-in URL handler displays or queues the URL and
+immediately returns `accept`. If your script needs explicit consent,
+register a handler like the one in `url_demo.py`. It opens the same
+two-step URL prompt in your terminal.
+
+```bash
+uv run url_demo.py
+```
+
+In `url_server.py`, `request_console_access` returns an `InputRequiredResult`
+with a URL request keyed by `authorize_console`. The example uses
+`example.com` and grants no console access. Accepting means consent to
+navigate. A server must verify its browser callback before it treats an
+external operation such as sign-in as complete. Keep passwords, API keys
+and payment details out of form fields.
+
+## How a tool asks for input
+
+In the modern MCP flow, the client calls a tool, receives a request for
+input, and retries **that same call** with the original arguments, the
+keyed response and the server's opaque `requestState`. The response action
+carries the decision. Only `accept` sends form values. Use `decline` for an
+explicit refusal and `cancel` for dismissal without a decision.
+
+### Server
+
+In `sandbox_server.py`, the resolver supplies a question and a Pydantic
+model. Keep the resolver deterministic and free of side effects because
+the server can run it again when the call resumes.
 
 ```python title="sandbox_server.py"
 def request_sandbox_details() -> Elicit[SandboxRequest]:
-    return Elicit(
-        "Start t4-small sandbox at $0.40 per hour?",
-        SandboxRequest,
-    )
-```
+    return Elicit("Start t4-small sandbox at $0.40 per hour?", SandboxRequest)
 
-The resolved response is injected into the tool only when the same request
-continues:
 
-```python title="sandbox_server.py"
 @server.tool()
 def start_t4_small_sandbox(
     request: Annotated[
@@ -133,115 +284,33 @@ def start_t4_small_sandbox(
 ) -> str: ...
 ```
 
-The resolver must be deterministic and side-effect free because it may run
-again as the request continues. Perform the operation only in the tool body
-after validating the accepted response.
+Handle `AcceptedElicitation`, `DeclinedElicitation` and `CancelledElicitation`
+separately in the tool body. Validate the accepted data before doing any work.
+In the sandbox example, the tool checks that the budget covers the duration.
 
-Form elicitation is in-band. Never use it for passwords, API keys, payment
-details, or other sensitive data.
+### Client
 
-## Client
+`sandbox_demo.py` calls `await sandbox.call_tool("start_t4_small_sandbox", {})`
+directly. An agent can also select the same tool from a natural-language
+request. Both paths keep the question attached to the active call.
 
-The demo calls the tool directly, so it does not need an LLM:
+### Custom handler
 
-```python title="sandbox_demo.py"
-sandbox = cast("McpAgent", agent.sandbox)
-result = await sandbox.call_tool("start_t4_small_sandbox", {})
+Set `elicitation_handler` on `@fast.agent(...)` to customize a particular
+agent. Run `uv run custom_handler_demo.py` to see a test handler supply
+two hours in `eu-west-1` with a `$1.00` budget. Reserve automatic acceptance
+for simulations or tests with known inputs.
+
+```{.python title="custom_handler_demo.py"}
+--8<-- "examples/mcp/elicitations/custom_handler_demo.py"
 ```
-
-An LLM-backed agent can select the same tool from a natural-language request.
-The elicitation remains associated with that active tool call either way.
-
-## Custom handler
-
-Pass `elicitation_handler` to an agent to replace the built-in form UI. The
-custom-handler demo supplies deterministic content for the simulated sandbox:
-
-```bash
-uv run custom_handler_demo.py
-```
-
-```python title="custom_handler_demo.py"
-async def development_sandbox_handler(
-    context: ClientRequestContext,
-    params: ElicitRequestParams,
-) -> ElicitResult:
-    assert isinstance(params, ElicitRequestFormParams)
-    return ElicitResult(
-        action="accept",
-        content={
-            "region": "eu-west-1",
-            "duration_hours": 2,
-            "max_budget_usd": 1.00,
-        },
-    )
-
-
-@fast.agent(
-    "sandbox_custom",
-    servers=["sandbox_server"],
-    elicitation_handler=development_sandbox_handler,
-)
-```
-
-This pattern is useful for deterministic development and test flows. Do not
-automatically approve consequential production operations without an
-equivalent user-control boundary.
-
-## Modern URL elicitation
-
-Run the URL example with:
-
-```bash
-uv run url_demo.py
-```
-
-The URL server returns an `InputRequiredResult` while processing
-`request_console_access`. The embedded URL request is associated with that
-tool call:
-
-```python title="url_server.py"
-return InputRequiredResult(
-    input_requests={
-        "authorize_console": ElicitRequest(
-            params=ElicitRequestURLParams(
-                message=f"Authorize browser access to sandbox {sandbox_id}.",
-                url=authorization_url,
-            )
-        )
-    },
-    request_state=request_state,
-)
-```
-
-`url_demo.py` registers a per-agent handler that displays the URL and waits
-for an explicit `accept`, `decline`, or `cancel` choice. The MCP client then
-retries the original tool with its original arguments, the response keyed by
-`authorize_console`, and the opaque `requestState`.
-
-The custom handler is intentional: **outside the live TUI**, the built-in URL
-handler displays or queues the URL and immediately returns `accept`. Override it
-when the application requires an explicit consent choice. In the live TUI,
-follow the terminal link or copy it with **Ctrl+Y**. Review and confirm the
-request separately; neither opening nor copying the link grants consent.
-
-In URL mode, `accept` means consent to navigate—it does **not** mean OAuth,
-payment, credential entry, or another external operation completed. The
-example therefore returns:
-
-```text
-external completion was not verified and no console access was granted
-```
-
-A production server must independently verify its browser callback before
-granting access or performing a protected operation. The example uses
-`example.com`, omits the legacy `elicitationId`, and does not exchange
-credentials.
 
 ## Configuration
 
-The example forces modern protocol negotiation and uses the built-in forms
-handler:
+Set the [MCP server policy](client-servers.md#elicitations) in
+`fast-agent.yaml`. `forms` is the default. `auto-cancel` advertises
+elicitation and automatically cancels requests. `none` leaves the capability
+out of negotiation.
 
 ```yaml title="fast-agent.yaml"
 mcp:
@@ -252,8 +321,3 @@ mcp:
       elicitation:
         mode: forms
 ```
-
-Elicitation handling can be configured as `forms` (the default),
-`auto-cancel`, or `none`. In `auto-cancel` mode, **fast-agent** advertises the
-capability but cancels requests automatically. With `none`, it does not
-advertise the capability.

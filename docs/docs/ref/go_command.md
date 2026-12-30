@@ -24,10 +24,11 @@ fast-agent go [OPTIONS]
 ### Terminal display
 
 On a capable interactive terminal, Live starts in fullscreen with the **Clean**
-View Mode by default. Use `--live-mode scrollback` to start in native terminal history, or
-press **Ctrl+O** during a Live session to switch views. `--tui` selects the
-classic interactive interface in 0.11.x; it will be removed in 0.12.0. Quiet
-or non-TTY interactive sessions keep their compatibility fallback.
+View Mode by default. On POSIX, use `--live-mode scrollback` for native terminal
+history or press **Ctrl+O** during a chat to switch views. Windows uses fullscreen
+for chat. With `--quiet`,
+redirected input or output, or `TERM=dumb`, the interactive loop reads one
+message per line and prints plain replies. Use `/exit` or EOF to finish.
 
 With `--message` or `--prompt-file`, a capable stdout TTY gets output-only Live
 scrollback, even if stdin is redirected. One-shot Live output uses **Compact**
@@ -38,7 +39,7 @@ used as configured.
 If stdout is redirected, `TERM=dumb`, or `--quiet` is set, the final text is
 printed once without the Live display or receipt. Structured output still
 writes only JSON to stdout. See
-[Migrating to 0.11](../guides/migrating-to-0-11.md) for the mode matrix.
+[Migrating to Live](../guides/migrating-to-0-11.md) for examples and upgrade instructions.
 
 ### Options
 
@@ -114,8 +115,7 @@ not need to inspect Fast-Agent session files or private message channels.
 - `--reload`: Enable manual AgentCard reloads with `/reload`
 - `--watch`: Watch AgentCard paths and reload automatically
 - `--live`: Explicitly request Live mode. Requires interactive TTY stdin and stdout and a non-dumb terminal; cannot be combined with `--quiet` or one-shot options.
-- `--live-mode <fullscreen|scrollback>`: Choose the starting Live view; implies `--live` and has the same constraints.
-- `--tui`: Use the classic interactive interface (deprecated; removed in 0.12.0). Cannot be combined with Live or one-shot options.
+- `--live-mode <fullscreen|scrollback>`: Choose the starting Live view. This implies `--live` and has the same constraints. [Scrollback](../guides/tui.md#choose-a-terminal-view) needs a POSIX terminal. Windows uses fullscreen.
 - `--timeout`, `-t <seconds>`: Maximum one-shot execution duration for `--message` or `--prompt-file` runs
 
 Global CLI options (apply to all subcommands):

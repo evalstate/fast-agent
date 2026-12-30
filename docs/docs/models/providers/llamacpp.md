@@ -164,6 +164,11 @@ automatically or opens the interactive picker without autoloading unloaded model
 browsing. Use `fast-agent local --model` to open the local picker even when
 only one model is loaded.
 
+Type part of a model ID or alias, then use **↑** and **↓** and press
+**Enter** to launch the selected model for this run. **Esc** clears a filter
+and a second **Esc** cancels. To reuse the connection later,
+[save an overlay](#persisted-and-remote-overlays).
+
 ## Resume a local session
 
 For a session started with `fast-agent local` or `fast-agent go --local`,
@@ -183,14 +188,17 @@ use `fast-agent --resume --model my-saved-model` with a different configured mod
 
 ## Persisted and remote overlays
 
-When you want a saved model name (for `--model <name>`, config files, or authenticated
-remote endpoints), import an overlay:
+Run `fast-agent model llamacpp` and select a model with **Enter** or **→**.
+Check the model ID and context limit below the actions. **Start now** saves
+an overlay and opens a chat. **Start now (with shell)** also enables shell
+access. **Write overlay only** saves the name for later. Press **←** to
+return to the list, or **Enter** to run the highlighted action.
+
+![llama.cpp actions for a selected Qwen model, with runtime and training context limits](../../assets/models/picker/11-llamacpp-actions.png)
+
+For an explicit name or a script, use `list` and `import`.
 
 ```bash
-# Interactive picker (choose "Start now" or write an overlay)
-fast-agent model llamacpp
-
-# Non-interactive discovery and import
 fast-agent model llamacpp list --json
 fast-agent model llamacpp import unsloth/Qwen3.6-35B-A3B-GGUF --name qwen-local
 fast-agent go --model qwen-local

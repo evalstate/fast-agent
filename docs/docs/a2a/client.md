@@ -231,7 +231,7 @@ input received: blue
 ```
 
 Between turns, open `/a2a tasks` in Live to inspect the context ID, task ID and
-current state. In the classic interface, use `/a2a status`.
+current state.
 
 ### Turn Continuation Recording
 

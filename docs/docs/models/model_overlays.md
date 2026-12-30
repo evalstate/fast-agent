@@ -326,6 +326,22 @@ If an overlay name collides with a built-in preset or another preset token, the 
 
 Overlays are home-local, so different environments can define different overlay sets without changing project config.
 
+## Export a catalog entry
+
+Run `fast-agent model export --dry-run` to search the built-in catalog.
+Type part of a name, use **↑** and **↓** and press **Enter** to preview the
+YAML. Export reads static capability data, so you can work offline without
+provider credentials. To include settings you chose in the
+[model picker](index.md#customise-and-save-a-model), use **Ctrl+S** there.
+
+Give the catalog name explicitly in a script or with `--json`. For example,
+preview the manifest and then write a copy to the active fast-agent home.
+
+```bash
+fast-agent model export gpt-5 --name my-gpt --dry-run --json
+fast-agent model export gpt-5 --name my-gpt
+```
+
 ## Creating overlays from llama.cpp
 
 The easiest way to create a local overlay is the `fast-agent model llamacpp` command.
@@ -384,7 +400,7 @@ fast-agent model llamacpp import \
 
 ## Model setup and doctor flows
 
-fast-agent also includes helper flows for model references:
+Use [model references](index.md#set-a-model-reference) to assign one of these names to an agent.
 
 ```bash
 fast-agent model setup

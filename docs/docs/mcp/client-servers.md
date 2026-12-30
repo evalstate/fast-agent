@@ -554,7 +554,9 @@ mcp:
 
 ## Elicitations
 
-Elicitations are configured by specifying a strategy for the MCP Server. The handler can be overridden with a custom handler in the Agent definition.
+An MCP server can ask for information during a tool call. See
+[Answering an elicitation](elicitations.md) for form shortcuts, URL consent
+and custom agent handlers. Choose the default strategy per server.
 
 ```yaml title="fast-agent.yaml"
 mcp:
