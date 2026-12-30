@@ -441,6 +441,7 @@ class LifecycleNoticeItem:
     timestamp: float = field(default_factory=time.time)
     compaction: CompactionDelta | None = None
     expanded: bool = False
+    compact_message: str | None = None
 
 
 @dataclass(slots=True)
@@ -674,6 +675,7 @@ class QueuedInputMessage:
     timestamp: float = field(default_factory=time.time)
     payload: Any = None
     new_turn_only: bool = False
+    compact_text: str | None = None
 
 
 @dataclass(slots=True)

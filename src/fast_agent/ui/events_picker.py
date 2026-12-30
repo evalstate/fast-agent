@@ -6,8 +6,11 @@ import json
 import re
 import shlex
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
+
+from mcp.shared.exceptions import MCPError
+from mcp_types import INVALID_PARAMS
 
 from fast_agent.commands.handlers.events import EventsPickerResult
 from fast_agent.mcp.events_subscriptions import format_poll_interval
@@ -100,6 +103,7 @@ class EventsPickerItem:
     descriptor: EventDescriptor | None = None
     subscription: EventSubscription | None = None
     can_push: bool = True
+    argument_hint: str = ""
 
     @property
     def is_subscribed(self) -> bool:
@@ -136,8 +140,10 @@ class EventsPickerItem:
         return _required_argument_names(self.descriptor)
 
     def prefill_command(self) -> str | None:
-        """Draft ``/events subscribe`` command for an available subscribable event with required args."""
-        if self.kind != "available" or not self.is_subscribable or not self.required_args:
+        """Draft a command if the schema or a rejected empty subscription requires input."""
+        if self.kind != "available" or not self.is_subscribable:
+            return None
+        if not self.required_args and not self.argument_hint:
             return None
         arg_placeholders = " ".join(f"{arg}=" for arg in self.required_args)
         return (
@@ -512,6 +518,20 @@ class EventsPickerController:
                 item.server_name, item.name, {}, wake=True, origin="user"
             )
         except Exception as exc:
+            if isinstance(exc, MCPError) and exc.code == INVALID_PARAMS:
+                from fast_agent.ui.live.styles import sanitize_display_text
+
+                # Some servers require a choice between individually optional filters.
+                # Never guess a filter or retry with a broader subscription.
+                reason = sanitize_display_text(exc.message, preserve_newlines=False).strip()
+                hint = f"Enter to add arguments · {reason}" if reason else "Enter to add arguments"
+                offers = self.state.available_by_server[item.server_name]
+                self.state.available_by_server[item.server_name] = tuple(
+                    replace(offer, argument_hint=hint) if offer.row_key == item.row_key else offer
+                    for offer in offers
+                )
+                self.state.status_message = ""
+                return None
             self.state.status_message = f"Subscribe failed: {exc}"
             return None
         self.state.refresh_subscriptions(self._subscriptions())

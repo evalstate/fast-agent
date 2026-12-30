@@ -51,6 +51,19 @@ the limits of the integrity checks separately from recording coverage.
 
 ## fast-agent 0.11.6 runs
 
+[Glimmer High](../../run/?id=tb41-muse-glimmer-15-30b-high-fa116-ptc)
+replaces the 0.11.2 High entry in the standings.
+[Compare both runs](../../compare/?a=tb41-muse-glimmer-15-30b-high-ptc&b=tb41-muse-glimmer-15-30b-high-fa116-ptc).
+
+Verifier passes rose from 39/95 as run to 40/95 after six replacements.
+Two connection failures and three verifier download failures left no reward.
+Provider HTTP 503 errors interrupted both `photonic-waveguide-routing__uqWZa4w`
+and its replacement, `photonic-waveguide-routing__SHWp6Xt`. The replacement
+ran for 5 hours 19 minutes on a different endpoint with the same model
+revision and vLLM configuration on two H200 GPUs. The verifier scored both
+attempts zero. Only the replacement counts, and we did not retry it.
+All 95 scored attempts have both ATIF v1.8 and v2.0 recordings.
+
 The [Glimmer XHigh run](../../run/?id=tb41-muse-glimmer-15-30b-xhigh-fa116-ptc)
 replaces the 0.11.2 entry in the standings. The [two results remain comparable](../../compare/?a=tb41-muse-glimmer-15-30b-xhigh-ptc&b=tb41-muse-glimmer-15-30b-xhigh-fa116-ptc).
 An earlier partial 0.11.6 run stopped after 20 attempts, 19 of which ended with

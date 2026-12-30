@@ -140,6 +140,15 @@ the scans on the public bytes, not the private originals. For High PTC,
 recovered from the same trials’ inline v1 recordings. Each file matched its
 v2 SHA-256 digest and byte count before validation.
 
+The Qwen4 High PTC 0.11.9 TB2.1 release has ten usage differences. Harbor
+and ATIF v1 count the root plus referenced compactions. The v2 session also
+counts 28 unreferenced compaction calls that hit their 8,192-token limit.
+For this release only, the builder verifies the two sums independently from
+the v2 child receipts and checks the aggregate difference. A failed child
+that the root references is already counted; do not add it again. The site
+uses v2 session totals, while the scan's run facts must match Harbor. All
+other unexplained discrepancies still fail the build.
+
 For the integrity cross-check, scan the same job directories separately with
 `--pattern trajectory.json` and `--pattern trajectory.atif.jsonl`, the same
 `--rules` and task settings. Join by trial folder, not by position. Compare
@@ -155,6 +164,14 @@ The benchmark, model, model string, effort, status and timeout must match.
 Only the successor contributes to the board and task difficulty. The archived
 page remains selectable and links to the comparison. For example, Glimmer
 High on 0.11.6 supersedes High on 0.11.2; XHigh is a separate configuration.
+
+One reviewed exception: `tb21-qwen4-35b-a3b-high-fa119-ptc-6h` replaces
+`qwen4-35b-a3b-high-ptc-6h` only. The 0.11.9 route adds
+`streaming_timeout=600` to the 0.10.80 configuration. This is a provider
+stream timeout, not the agent deadline. Keep both model strings verbatim.
+The generator checks the exact routes and versions, High effort, PTC, the
+`qemu-fixed-6h-v1` job paths and the six-hour limit. The non-PTC row stays
+current. Do not strip query parameters to match other runs.
 
 ## How trials are selected
 

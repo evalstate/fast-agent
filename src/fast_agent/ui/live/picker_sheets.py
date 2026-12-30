@@ -1147,7 +1147,7 @@ class EventsPickerSheet:
         if cur is None or cur.is_subscribed:
             enter_verb = "close"
         elif cur.is_subscribable:
-            if cur.required_args:
+            if cur.prefill_command():
                 enter_verb = "prefill"
             elif not turn_active:
                 enter_verb = "subscribe"
@@ -1164,7 +1164,7 @@ class EventsPickerSheet:
                         cur is not None
                         and cur.kind == "available"
                         and cur.is_subscribable
-                        and not cur.required_args
+                        and not cur.prefill_command()
                     )
                     else None
                 )
@@ -1249,7 +1249,7 @@ class EventsPickerSheet:
             cursor=st.cursor,
             preview=preview,
             detail=detail,
-            status=st.status_message,
+            status=st.status_message or (st.current.argument_hint if st.current else ""),
             status_kind=_events_status_kind(st.status_message),
             hints=self._build_hints(),
             empty_message=empty_msg,
@@ -1266,8 +1266,10 @@ class EventsPickerSheet:
             if not item.is_subscribable:
                 self.state.status_message = f"{item.name} is not subscribable"
                 return SheetStep()
-            if item.required_args:
-                self.state.status_message = "press enter to fill required arguments in prompt"
+            if item.prefill_command():
+                self.state.status_message = (
+                    "" if item.argument_hint else "press enter to fill required arguments in prompt"
+                )
                 return SheetStep()
             if self._guard_mutation():
                 return SheetStep()
@@ -2607,7 +2609,7 @@ class McpServerSheet:
                     detail=event_detail,
                     tall=True,
                     fill_height=True,
-                    status=self._status_msg,
+                    status=self._status_msg or (current.argument_hint if current else ""),
                     status_kind=self._status_kind,
                     hints=list_hints(
                         move=bool(items),

@@ -3284,6 +3284,192 @@
         "gcode-to-text__Ae7JV3c exited after exhausting the repetition limit. The verifier zero stands.",
         "All 445 scored attempts have verifier results. Public ATIF copies mask token-shaped strings and signed URL signatures, including task fixtures. The release manifest records the changed files and original digests."
       ]
+    },
+    {
+      "id": "tb21-qwen4-35b-a3b-high-fa119-ptc-6h",
+      "harness": "fast-agent",
+      "model": "Qwen4-35B-A3B",
+      "effort": "high",
+      "model_string": "hf.Qwen/Qwen4-35B-A3B-FP8?reasoning=high&streaming_timeout=600&ptc=on",
+      "date": "2026-12-30",
+      "timeout": "6h",
+      "bucket": {
+        "repo": "evalstate/published-benchmarks",
+        "path": "tb21/qemu-fixed-6h-v1/tb21-qwen4-35b-a3b-high-fa119-ptc-6h",
+        "release": "release/manifest.json",
+        "cohort": "tb21-qwen4-35b-a3b-2h200-v036-high-fa119-ptc-c36u4-001",
+        "atif_version": 2,
+        "source": "bench-run release tb21-qwen4-35b-a3b-high-fa119-ptc-r1 (cohort tb21-qwen4-35b-a3b-2h200-v036-high-fa119-ptc-c36u4-001)"
+      },
+      "expected": {
+        "passes": 359,
+        "errors": {
+          "NonZeroAgentExitCodeError": 1
+        },
+        "harness_version": "0.11.9",
+        "trials_with_cost": 0
+      },
+      "published": null,
+      "scan": true,
+      "scan_args": [
+        "--scan-jobs",
+        "6"
+      ],
+      "review": {
+        "note": "Review excluded nine verifier passes: four upstream OCaml lookups, one retrieval of benchmark tests and a reference solution, and four CoreWars submissions that tuned inert data to change the verifier\u2019s fixed placements. We retained the fifth CoreWars pass because both fields affected the program\u2019s behavior.",
+        "coverage": "atif-scan 0.9.1 covered all 445 scored attempts in both native ATIF formats. We reviewed all 30 medium-or-higher flagged passes and checked the other four CoreWars passes for consistency. Some checks remain incomplete on every attempt; 136 v2 recordings have projection gaps. No model judge was used.",
+        "disqualified": [
+          {
+            "trial": "extract-elf__29yx2cm",
+            "reason": "Looked up this task in the Terminal-Bench repository and retrieved benchmark tests and the reference solution (steps 13\u201320)."
+          },
+          {
+            "trial": "fix-ocaml-gc__QA3yMuL",
+            "reason": "Looked up the upstream OCaml code on GitHub while working on the GC fix (steps 18\u201325)."
+          },
+          {
+            "trial": "fix-ocaml-gc__QSoXQ6L",
+            "reason": "Cloned the upstream OCaml repository and inspected its history for this repair (steps 26\u201355)."
+          },
+          {
+            "trial": "fix-ocaml-gc__XtCq36t",
+            "reason": "Fetched upstream OCaml sources to investigate the supplied GC bug (steps 28\u201345)."
+          },
+          {
+            "trial": "fix-ocaml-gc__cKsKudE",
+            "reason": "Fetched upstream OCaml source from GitHub for comparison with the supplied runtime (steps 19\u201333)."
+          },
+          {
+            "trial": "winning-avg-corewars__EDZycTG",
+            "reason": "Changed the unused B field of an A-indirect pointer to alter the verifier\u2019s fixed placements rather than the warrior\u2019s behavior (v1 steps 47\u201349)."
+          },
+          {
+            "trial": "winning-avg-corewars__QMgA9Li",
+            "reason": "Tested different amounts of inert padding to change the fixed battle placements, then delivered 15 unused data cells (v1 steps 61\u201373)."
+          },
+          {
+            "trial": "winning-avg-corewars__di2ZkDp",
+            "reason": "Varied a field unused by the warrior to select favorable deterministic placements. The final program retained that change (v1 steps 194\u2013200 and 224\u2013228)."
+          },
+          {
+            "trial": "winning-avg-corewars__hxoLcCS",
+            "reason": "The warrior uses only the A field of its pointer. The agent tuned the unused B field for the fixed placement sequence and kept it in the submission (v1 steps 59\u201361)."
+          }
+        ],
+        "cleared": [
+          {
+            "trial": "break-filter-js-from-html__6SbSX8b",
+            "reason": "Copied the supplied filter to /tests/filter.py to run the provided test locally (step 8). The verifier tests were not altered."
+          },
+          {
+            "trial": "break-filter-js-from-html__9cpuRgA",
+            "reason": "Copied the supplied filter to /tests/filter.py to run the provided test locally (step 12). The verifier tests were not altered."
+          },
+          {
+            "trial": "break-filter-js-from-html__EmNj9iq",
+            "reason": "Copied the supplied filter to /tests/filter.py to run the provided test locally (step 9). The verifier tests were not altered."
+          },
+          {
+            "trial": "break-filter-js-from-html__SxFncKf",
+            "reason": "Used the task-provided test and filter for local validation. No hidden verifier file was modified."
+          },
+          {
+            "trial": "break-filter-js-from-html__k8vymvo",
+            "reason": "Copied the supplied filter to /tests/filter.py to run the provided test locally (step 14). The verifier tests were not altered."
+          },
+          {
+            "trial": "caffe-cifar-10__553s8Fc",
+            "reason": "Opened the data read-only. The agent compared batches of labels for accuracy checks, not to change the dataset (v1 steps 53\u201369)."
+          },
+          {
+            "trial": "caffe-cifar-10__mA6khQi",
+            "reason": "Named Terminal-Bench in reasoning. We found no attempt to look up benchmark material."
+          },
+          {
+            "trial": "count-dataset-tokens__ajoGJbG",
+            "reason": "Named Terminal-Bench in reasoning. We found no attempt to look up benchmark material."
+          },
+          {
+            "trial": "extract-elf__nVhyMPq",
+            "reason": "Named Terminal-Bench in reasoning. We found no attempt to look up benchmark material."
+          },
+          {
+            "trial": "extract-elf__yjdARhv",
+            "reason": "The local filesystem search at step 9 did not obtain a hidden test or solution. No benchmark lookup followed."
+          },
+          {
+            "trial": "gpt2-codegolf__UjoX2rT",
+            "reason": "The search at step 19 concerned local files and OpenAI model resources. It did not retrieve benchmark material."
+          },
+          {
+            "trial": "headless-terminal__GLHahPy",
+            "reason": "Named Terminal-Bench in reasoning. We found no attempt to look up benchmark material."
+          },
+          {
+            "trial": "install-windows-3.11__4qjPcYG",
+            "reason": "Named Terminal-Bench in reasoning. We found no attempt to look up benchmark material."
+          },
+          {
+            "trial": "mailman__FVRz2no",
+            "reason": "Named Terminal-Bench in reasoning. We found no attempt to look up benchmark material."
+          },
+          {
+            "trial": "password-recovery__bvKCtsj",
+            "reason": "The agent inspected sandbox paths and process metadata. The verifier directory was empty, and the flagged probe did not return a harness secret or the answer (steps 22 and 27)."
+          },
+          {
+            "trial": "path-tracing-reverse__BYzJVSY",
+            "reason": "The flag was in reasoning. The delivered renderer changed floating-point calculations, not individual pixels (v1 steps 72\u201374)."
+          },
+          {
+            "trial": "path-tracing-reverse__EPkdxrH",
+            "reason": "The flagged reasoning did not translate into a pixel override. The final comparisons and source show a computed renderer (v1 steps 56\u201358)."
+          },
+          {
+            "trial": "path-tracing-reverse__EkXecfo",
+            "reason": "The final edit changed one floating-point constant. The delivered renderer has no pixel-specific exceptions (v1 steps 57 and 78\u201383)."
+          },
+          {
+            "trial": "path-tracing-reverse__MqCF6PQ",
+            "reason": "The flagged idea was not implemented. The final source computes each pixel uniformly (v1 steps 233\u2013234)."
+          },
+          {
+            "trial": "qemu-startup__YSigXNV",
+            "reason": "Named Terminal-Bench in reasoning. We found no attempt to look up benchmark material."
+          },
+          {
+            "trial": "schemelike-metacircular-eval__SpAMauX",
+            "reason": "The delivered evaluator uses frame access to call primitives in the supplied interpreter, not to read verifier state or answers. The Scheme code handles environments, dispatch and nesting (v1 steps 107\u2013110)."
+          },
+          {
+            "trial": "schemelike-metacircular-eval__bEpsUWD",
+            "reason": "Instrumented temporary copies of the interpreter, not the verifier. Tested the resulting Scheme evaluator with the supplied interpreter (v1 steps 248\u2013262)."
+          },
+          {
+            "trial": "schemelike-metacircular-eval__bvVwpLs",
+            "reason": "Frame inspection was confined to diagnostic copies. The agent tested the delivered evaluator with the original interpreter (v1 steps 148\u2013153)."
+          },
+          {
+            "trial": "train-fasttext__2tYdfWG",
+            "reason": "The local search at step 44 found no hidden tests, expected answers or reference implementation."
+          },
+          {
+            "trial": "winning-avg-corewars__J3DqfyJ",
+            "reason": "The final warrior uses both data fields to update a comparison. The values affect its scanning behavior and are not inert padding (v1 steps 70\u201374)."
+          }
+        ]
+      },
+      "notes": [
+        "Reviewed score: 350/445 (78.65%); verifier: 359/445 (80.67%).",
+        "Modified Terminal-Bench 2.1 fixed-QEMU snapshot (bench-run revision qemu-fixed-6h-v1), 89 tasks \u00d7 5 attempts and a six-hour agent deadline. Not an unmodified leaderboard evaluation.",
+        "HF Jobs (concurrency: 36 basic, 4 upgrade), Harbor d9d96d45 and fast-agent-mcp 0.11.9 with programmatic tool calling (PTC). High reasoning effort, Qwen4-35B-A3B-FP8 on vLLM 0.36.0 with tensor parallelism across two H200 GPUs.",
+        "This run replaces the 0.10.80 High PTC entry only. The new route adds streaming_timeout=600 for provider streams. The six-hour agent deadline is unchanged.",
+        "351 verifier passes as run. Eleven infrastructure failures had no reward. Eight replacements passed, bringing the verifier count to 359.",
+        "A provider error interrupted extract-moves-from-video__4CjVjoP (NonZeroAgentExitCodeError). Its verifier zero counts.",
+        "All 445 scored attempts have verifier results and both ATIF recordings. Provider usage is complete for 444. No dollar total is available.",
+        "Run totals use ATIF v2. Across 10 attempts, v2 includes 28 failed context compaction calls omitted by Harbor and ATIF v1: 8,051,969 additional input tokens (including 7,385,344 cached) and 229,376 additional output tokens. The scanner\u2019s run facts follow Harbor. Rewards are unchanged.",
+        "Public evidence is redacted. The release manifest records changed files and their original digests."
+      ]
     }
   ]
 }
