@@ -732,6 +732,41 @@ def _samples(
     return out
 
 
+def _same_configuration(current: dict[str, Any], previous: dict[str, Any]) -> bool:
+    # This one reviewed TB2.1 pair added a provider stream timeout, not a new
+    # agent deadline. Pin both recordings rather than normalising model strings.
+    if (previous["id"], current["id"]) == (
+        "qwen4-35b-a3b-high-ptc-6h",
+        "tb21-qwen4-35b-a3b-high-fa119-ptc-6h",
+    ):
+        route = "hf.Qwen/Qwen4-35B-A3B-FP8?reasoning=high"
+        for row, version, model_string in (
+            (previous, "0.10.80", route + "&ptc=on"),
+            (current, "0.11.9", route + "&streaming_timeout=600&ptc=on"),
+        ):
+            jobs = (
+                "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/"
+                f"tb21/qemu-fixed-6h-v1/{row['id']}/jobs/"
+            )
+            if not (
+                row["benchmark"] == "terminal-bench-2.1"
+                and row["model"] == "Qwen4-35B-A3B"
+                and row["modelString"] == model_string
+                and row["effort"] == "high"
+                and row["status"] == "PTC"
+                and row["timeout"] == "6h"
+                and row["harness"] == "fast-agent"
+                and row["harnessVersion"] == version
+                and row["jobs"]
+                and all(job["url"] == jobs + job["id"] for job in row["jobs"])
+            ):
+                return False
+        return True
+
+    identity = ("benchmark", "model", "modelString", "effort", "status", "timeout")
+    return all(current[key] == previous[key] for key in identity)
+
+
 def _link_reruns(catalog: dict[str, Any], runs: list[dict[str, Any]]) -> None:
     """Keep prior native results addressable, but out of the board and aggregates."""
     native = {
@@ -742,7 +777,6 @@ def _link_reruns(catalog: dict[str, Any], runs: list[dict[str, Any]]) -> None:
         and not r.get("rescore")
         and not r.get("sample")
     }
-    identity = ("benchmark", "model", "modelString", "effort", "status", "timeout")
     for run_id, spec in catalog["runs"].items():
         if "supersedes" not in spec:
             continue
@@ -750,7 +784,7 @@ def _link_reruns(catalog: dict[str, Any], runs: list[dict[str, Any]]) -> None:
         if run_id not in native or previous_id not in native:
             raise ValueError(f"{run_id}: supersession requires two native TB2.1 or TB4.1 runs")
         current, previous = native[run_id], native[previous_id]
-        if any(current[key] != previous[key] for key in identity):
+        if not _same_configuration(current, previous):
             raise ValueError(f"{run_id}: configuration differs from {previous_id}")
         if current["date"] <= previous["date"] or previous.get("supersededBy"):
             raise ValueError(f"{previous_id}: expected a single, later successor")

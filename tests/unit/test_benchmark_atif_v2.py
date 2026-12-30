@@ -53,6 +53,123 @@ def test_v2_uses_session_not_child_or_v1_totals(tmp_path: Path) -> None:
         fetch_runs._v2_trial(agent / "trajectory.atif.jsonl", {"n_input_tokens": 71})
 
 
+def _compaction_trial() -> tuple[list[fetch_runs.Json], fetch_runs.Json]:
+    # The referenced summary also hit max_tokens, but Harbor already counted it.
+    # Only the two unreferenced, reasoning-only attempts explain the difference.
+    def totals(
+        prompt: int, cached: int, output: int, reasoning: int, calls: int
+    ) -> fetch_runs.Json:
+        return {
+            "total_input_tokens": prompt,
+            "total_cache_read_tokens": cached,
+            "total_output_tokens": output,
+            "total_reasoning_tokens": reasoning,
+            "total_llm_calls": calls,
+        }
+
+    rows: list[fetch_runs.Json] = [
+        {"type": "meta", "meta": {"document_type": "trajectories", "schema_version": "ATIF-v2.0"}},
+        {"type": "session", "session": {"final_metrics": totals(760, 530, 24601, 24012, 4)}},
+    ]
+    for name, metrics in (
+        ("root", totals(100, 40, 25, 12, 1)),
+        ("extra1", totals(210, 150, 8192, 8192, 1)),
+        ("extra2", totals(220, 160, 8192, 8192, 1)),
+        ("used", totals(230, 180, 8192, 7616, 1)),
+    ):
+        root = name == "root"
+        trajectory = {
+            "trajectory_depth": 0 if root else 1,
+            "agent": {"name": "fast-agent", "version": "0.11.9"},
+            "status": "completed" if root else "failed",
+            "final_metrics": metrics,
+        }
+        if root:
+            trajectory["child_trajectory_ids"] = ["extra1", "extra2", "used"]
+        else:
+            trajectory.update(parent_trajectory_id="root", parent_reason="compaction")
+        step = {
+            "model": {"name": "main"},
+            "stop_reason": "end_turn" if root else "max_tokens",
+            "metrics": {k.removeprefix("total_"): v for k, v in metrics.items() if "tokens" in k},
+        }
+        rows.append({"type": "trajectory", "trajectory_id": name, "trajectory": trajectory})
+        rows.append({"type": "step", "trajectory_id": name, "step": step})
+        if root:
+            rows.append(
+                {
+                    "type": "step",
+                    "trajectory_id": name,
+                    "step": {"compaction": {"compaction_trajectory_id": "used"}},
+                }
+            )
+    harbor = {
+        "n_input_tokens": 330,
+        "n_cache_tokens": 220,
+        "n_output_tokens": 8217,
+        "metadata": {"fast_agent_accounting": {"provider_usage_complete": True}},
+    }
+    return rows, harbor
+
+
+def test_v2_reconciles_only_unreferenced_failed_compactions(tmp_path: Path) -> None:
+    rows, harbor = _compaction_trial()
+    path = tmp_path / "trajectory.atif.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    with pytest.raises(ValueError, match="disagrees with Harbor"):
+        fetch_runs._v2_trial(path, harbor)
+    agent, usage, complete = fetch_runs._v2_trial(path, harbor, reconcile_compactions=True)
+    assert agent["model_name"] == "main" and complete is True
+    assert usage == {"input_tokens": 760, "cache_tokens": 530, "output_tokens": 24601}
+
+
+@pytest.mark.parametrize(
+    ("section", "key", "value"),
+    [
+        ("agent", "version", "0.11.8"),
+        ("session", "total_cache_read_tokens", 531),
+        ("harbor", "n_input_tokens", 331),
+        ("harbor", "n_cache_tokens", 221),
+        ("harbor", "n_output_tokens", 8218),
+        ("root", "total_output_tokens", 26),
+        ("reference", "compaction_trajectory_id", "extra1"),
+        ("reference", "compaction_trajectory_id", "unknown"),
+        ("child", "parent_reason", "subagent"),
+        ("child", "parent_trajectory_id", "used"),
+        ("child", "status", "completed"),
+        ("child_totals", "total_llm_calls", 2),
+        ("step", "stop_reason", "end_turn"),
+        ("receipt", "input_tokens", 211),
+        ("receipt", "cache_read_tokens", 151),
+        ("receipt", "output_tokens", 8191),
+        ("receipt", "reasoning_tokens", 8191),
+    ],
+)
+def test_v2_compaction_reconciliation_rejects_drift(
+    tmp_path: Path, section: str, key: str, value: object
+) -> None:
+    rows, harbor = _compaction_trial()
+    root = rows[2]["trajectory"]
+    child = rows[5]["trajectory"]
+    step = rows[6]["step"]
+    sections = {
+        "agent": root["agent"],
+        "session": rows[1]["session"]["final_metrics"],
+        "harbor": harbor,
+        "root": root["final_metrics"],
+        "reference": rows[4]["step"]["compaction"],
+        "child": child,
+        "child_totals": child["final_metrics"],
+        "step": step,
+        "receipt": step["metrics"],
+    }
+    sections[section][key] = value
+    path = tmp_path / "trajectory.atif.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    with pytest.raises(ValueError):
+        fetch_runs._v2_trial(path, harbor, reconcile_compactions=True)
+
+
 def test_v2_scan_requires_one_matching_recording() -> None:
     tokens = {"input_tokens": 10, "output_tokens": 3, "cache_tokens": 0}
     trial = {"scan_key": "t__1", "task_name": "terminal-bench/t", "reward": 1, **tokens}
@@ -68,6 +185,17 @@ def test_v2_scan_requires_one_matching_recording() -> None:
     for invalid in ([], [item, item], [dict(item, reward=0)], [dict(item, atif_v2=None)]):
         with pytest.raises(ValueError):
             fetch_runs._check_v2_scan({"inputs": invalid}, [trial])
+
+    # Published totals can include extra compaction calls not counted by the scanner.
+    published = dict(trial, input_tokens=220, cache_tokens=150, output_tokens=8195)
+    with pytest.raises(ValueError):
+        fetch_runs._check_v2_scan({"inputs": [item]}, [published])
+    reconciled = dict(published, scan_usage=tokens)
+    fetch_runs._check_v2_scan({"inputs": [item]}, [reconciled])
+    for key in tokens:
+        drift = {**item, key: published[key]}
+        with pytest.raises(ValueError):
+            fetch_runs._check_v2_scan({"inputs": [drift]}, [reconciled])
 
 
 def test_trial_links_keep_legacy_default() -> None:

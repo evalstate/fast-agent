@@ -351,7 +351,75 @@ def _priced(usage: Json, rates: Json) -> float | None:
     ) / 1e6
 
 
-def _v2_trial(path: Path, agent_result: Json) -> tuple[Json, Json, bool]:
+def _check_compactions(path: Path, recorded: Json, usage: Json) -> None:
+    """Prove the Qwen 0.11.9 difference from the two sets of compaction receipts."""
+    trajectories: dict[str, Json] = {}
+    steps: dict[str, list[Json]] = {}
+    refs = []
+    with path.open(encoding="utf-8") as stream:
+        for row in map(json.loads, stream):
+            if row["type"] == "trajectory":
+                key = row["trajectory_id"]
+                if key in trajectories:
+                    raise ValueError(f"{path}: duplicate trajectory")
+                trajectories[key] = row["trajectory"]
+            elif row["type"] == "step":
+                step = row["step"]
+                steps.setdefault(row["trajectory_id"], []).append(step)
+                if "compaction" in step:
+                    refs.append(step["compaction"]["compaction_trajectory_id"])
+
+    (root,) = [k for k, t in trajectories.items() if t["trajectory_depth"] == 0]
+    children = trajectories.keys() - {root}
+    if len(set(refs)) != len(refs) or not set(refs) <= children:
+        raise ValueError(f"{path}: invalid compaction references")
+    for key in children:
+        child = trajectories[key]
+        if (
+            child["trajectory_depth"] != 1
+            or child["parent_trajectory_id"] != root
+            or child["parent_reason"] != "compaction"
+        ):
+            raise ValueError(f"{path}: expected a direct compaction child")
+
+    def tokens(metrics: Json, prefix: str = "total_") -> tuple[int, ...]:
+        counts = tuple(
+            metrics[prefix + k] for k in ("input_tokens", "cache_read_tokens", "output_tokens")
+        )
+        if not all(type(n) is int and n >= 0 for n in counts) or counts[1] > counts[0]:
+            raise ValueError(f"{path}: invalid compaction usage")
+        return counts
+
+    counts = {k: tokens(t["final_metrics"]) for k, t in trajectories.items()}
+    # Failed compactions that *are* referenced already count in Harbor. Only
+    # unreferenced single-call children stopped at the reasoning cap can differ.
+    extra = children - set(refs)
+    for key in extra:
+        child = trajectories[key]
+        metrics = child["final_metrics"]
+        (step,) = steps[key]
+        if (
+            child["status"] != "failed"
+            or metrics["total_llm_calls"] != 1
+            or step["stop_reason"] != "max_tokens"
+            or tokens(step["metrics"], "") != counts[key]
+            or counts[key][2] != 8192
+            or metrics["total_reasoning_tokens"] != 8192
+            or step["metrics"]["reasoning_tokens"] != 8192
+        ):
+            raise ValueError(f"{path}: unexplained compaction usage")
+    for i, key in enumerate(("input_tokens", "cache_tokens", "output_tokens")):
+        if (
+            not extra
+            or sum(c[i] for c in counts.values()) != usage[key]
+            or sum(counts[k][i] for k in [root, *refs]) != recorded[key]
+        ):
+            raise ValueError(f"{path}: {key} disagrees with Harbor")
+
+
+def _v2_trial(
+    path: Path, agent_result: Json, *, reconcile_compactions: bool = False
+) -> tuple[Json, Json, bool]:
     """One native fast-agent session. Its totals already include compaction children."""
     with path.open(encoding="utf-8") as stream:
         rows = map(json.loads, stream)
@@ -375,17 +443,25 @@ def _v2_trial(path: Path, agent_result: Json) -> tuple[Json, Json, bool]:
         "output_tokens": metrics.get("total_output_tokens"),
     }
     # A numeric total may still be only an observed lower bound.
-    for key, value in usage.items():
-        recorded = agent_result.get(f"n_{key}")
-        if recorded is not None and recorded != value:
-            raise ValueError(f"{path}: {key} disagrees with Harbor")
+    recorded = {k: agent_result.get(f"n_{k}") for k in usage}
+    for key, value in recorded.items():
+        if value is not None and value != usage[key]:
+            if not reconcile_compactions or agent["version"] != "0.11.9":
+                raise ValueError(f"{path}: {key} disagrees with Harbor")
+            _check_compactions(path, recorded, usage)
+            break
     accounting = (agent_result.get("metadata") or {}).get("fast_agent_accounting") or {}
     complete = accounting.get("provider_usage_complete") is True
     return {**agent, "model_name": model}, usage, complete
 
 
 def bucket_trials(
-    job_dir: Path, rates: Json | None, *, v2: bool = False, v1_only: frozenset[str] = frozenset()
+    job_dir: Path,
+    rates: Json | None,
+    *,
+    v2: bool = False,
+    v1_only: frozenset[str] = frozenset(),
+    reconcile_compactions: bool = False,
 ) -> list[Json]:
     """Hub-shaped trial records from a harbor-hf job folder.
 
@@ -398,10 +474,18 @@ def bucket_trials(
         result = json.loads(result_path.read_text())
         agent_result = result.get("agent_result") or {}
         rewards = (result.get("verifier_result") or {}).get("rewards") or {}
+        scan_usage = {}
         if v2 and trial_dir.name not in v1_only:
             trajectory = trial_dir / "agent" / V2_TRACE
             if trajectory.is_file():
-                agent, usage, complete = _v2_trial(trajectory, agent_result)
+                agent, usage, complete = _v2_trial(
+                    trajectory, agent_result, reconcile_compactions=reconcile_compactions
+                )
+                if reconcile_compactions:
+                    # atif-scan reports Harbor's run facts, not the session totals.
+                    recorded = {k: agent_result.get(f"n_{k}") for k in usage}
+                    if all(v is not None for v in recorded.values()) and recorded != usage:
+                        scan_usage = {"scan_usage": recorded}
                 model_name = agent["model_name"]
             else:
                 # A failed setup can have a configured route but no evidence of a served model.
@@ -433,6 +517,7 @@ def bucket_trials(
                 "usage_complete": complete,
                 "cost_usd": _priced(usage, rates) if rates else agent_result.get("cost_usd"),
                 **usage,
+                **scan_usage,
             }
         )
     return trials
@@ -462,6 +547,11 @@ def select_release_trials(
             "name exactly one with bucket.cohort"
         )
     cohort = picked[0]
+    reconcile = (
+        run.get("id") == "tb21-qwen4-35b-a3b-high-fa119-ptc-6h"
+        and manifest.get("release_id") == "tb21-qwen4-35b-a3b-high-fa119-ptc-r1"
+        and cohort["cohort"] == "tb21-qwen4-35b-a3b-2h200-v036-high-fa119-ptc-c36u4-001"
+    )
     v1_only = frozenset(spec.get("atif_v1_only_trials", []))
     if spec.get("atif_version") == 2:
         # Missing v2 is never implicit permission to fall back. Both manifests must
@@ -520,7 +610,13 @@ def select_release_trials(
     trials: list[Json] = []
     jobs: list[Json] = []
     for job_dir in sorted(p for p in (base / "jobs").iterdir() if p.is_dir()):
-        found = bucket_trials(job_dir, rates, v2=spec.get("atif_version") == 2, v1_only=v1_only)
+        found = bucket_trials(
+            job_dir,
+            rates,
+            v2=spec.get("atif_version") == 2,
+            v1_only=v1_only,
+            reconcile_compactions=reconcile,
+        )
         for trial in found:
             trial["bucket_run"] = job_dir.name
             trial["main_run"] = job_dir.name not in replacement_jobs | regrade_jobs
@@ -571,6 +667,14 @@ def select_release_trials(
             f"{run['id']}: release/job mismatch: {len(selected)}/{len(reported)} reported, "
             f"{len(excluded)}/{len(lineage)} replaced, stray {stray[:3]}"
         )
+    if reconcile:
+        changed = [t for t in selected if "scan_usage" in t]
+        deltas = tuple(
+            sum(t[k] - t["scan_usage"][k] for t in changed)
+            for k in ("input_tokens", "cache_tokens", "output_tokens")
+        )
+        if len(changed) != 10 or deltas != (8_051_969, 7_385_344, 229_376):
+            raise ValueError(f"{run['id']}: unexpected compaction totals")
     return selected, excluded, reasons, jobs
 
 
@@ -820,7 +924,10 @@ def _check_v2_scan(full: Json, selected: list[Json]) -> None:
             or not valid_format
             or item["task"] != task_of(trial)
             or item["reward"] != trial["reward"]
-            or any(item[k] != trial[k] for k in ("input_tokens", "cache_tokens", "output_tokens"))
+            or any(
+                item[k] != trial.get("scan_usage", trial)[k]
+                for k in ("input_tokens", "cache_tokens", "output_tokens")
+            )
         ):
             raise ValueError(f"{key}: missing, invalid or mismatched ATIF v2 scan")
 
