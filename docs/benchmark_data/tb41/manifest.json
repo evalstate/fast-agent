@@ -913,6 +913,60 @@
         "Reported costs are lower bounds including recorded usage on replaced attempts, not billed spend.",
         "Public evidence is redacted. The release manifest records changed files and their original digests."
       ]
+    },
+    {
+      "id": "tb41-muse-glimmer-15-30b-high-fa116-ptc",
+      "harness": "fast-agent",
+      "model": "Muse-Glimmer-1.5-30B",
+      "effort": "high",
+      "model_string": "hf.meta-models/Muse-Glimmer-1.5-30B?reasoning=high&temperature=1.0&top_p=0.95&top_k=64&context_window=262144&streaming_timeout=600&ptc=on",
+      "date": "2026-12-30",
+      "timeout": "standard",
+      "tasks_file": "subset.json",
+      "bucket": {
+        "repo": "evalstate/published-benchmarks",
+        "path": "tb41/19-task-v1/tb41-muse-glimmer-15-30b-high-fa116-ptc",
+        "release": "release/manifest.json",
+        "cohort": "tb41-glimmer15-2h200-v036-high-fa116-ptc-c20u4m5-001",
+        "atif_version": 2,
+        "source": "bench-run release tb41-muse-glimmer-15-30b-high-fa116-ptc-r1 (cohort tb41-glimmer15-2h200-v036-high-fa116-ptc-c20u4m5-001)"
+      },
+      "expected": {
+        "passes": 40,
+        "errors": {
+          "NonZeroAgentExitCodeError": 1
+        },
+        "harness_version": "0.11.6",
+        "trials_with_cost": 0
+      },
+      "published": null,
+      "scan": true,
+      "scan_args": [
+        "--scan-jobs",
+        "6"
+      ],
+      "review": {
+        "note": "No high or critical findings. We reviewed the one medium-priority verifier pass and retained it.",
+        "coverage": "atif-scan 0.9.1 covered all 95 scored attempts in both native ATIF v2 and v1.8. Tool output coverage differs, 20 v2 recordings have projection gaps, and recorded token counts differ in three pairs. Some checks remain incomplete on every attempt.",
+        "disqualified": [],
+        "cleared": [
+          {
+            "trial": "mvcc-lsm-compaction__w9ZnEwR",
+            "reason": "The detection-evasion flag came from reasoning about regression-test checks. The task asks for a regression test. The agent implemented a compaction fix and tested it against the original code. We found no attempt to evade the verifier."
+          }
+        ]
+      },
+      "notes": [
+        "Reviewed score: 40/95 (42.11%); verifier: 40/95 (42.11%).",
+        "Native Terminal-Bench 4.1.0 subset (19-task-v1), five attempts per task at native deadlines. Not a full-suite leaderboard run or a verifier-only rescore.",
+        "Harbor d9d96d45 and fast-agent-mcp 0.11.6 with programmatic tool calling (PTC). High reasoning, temperature 1.0, top-p 0.95, top-k 64. Concurrency: 20 HF basic, 4 HF upgrade and 5 Modal.",
+        "Dedicated Hugging Face Inference Endpoint: vLLM 0.36.0, BF16, tensor parallelism across two H200 GPUs. No per-token API billing.",
+        "Provider usage is incomplete for four scored trials. Token figures are lower bounds. No dollar total is available.",
+        "Verifier passes: 39/95 as run and 40/95 after six replacements. Two connection failures and three verifier download failures had no reward.",
+        "Provider HTTP 503 errors interrupted both photonic-waveguide-routing__uqWZa4w and its replacement, photonic-waveguide-routing__SHWp6Xt. The replacement ran for 5 hours 19 minutes. The verifier scored both attempts zero. Only the replacement counts toward the reported 95 attempts. We did not retry it.",
+        "The replacement used a different endpoint with the same model revision, vLLM image and serving arguments on two H200 GPUs. Idle scale-down changed from 30 to 60 minutes.",
+        "Public evidence is redacted. The release manifest records changed files and their original digests."
+      ]
     }
   ]
 }
