@@ -1035,7 +1035,7 @@ async def _live_response(
             await submit("Start")
             await _until(lambda: state.received_request_types == ["response.create"])
             await _until(lambda: "type to steer" in hint())
-            assert "Alt+S to queue" in hint()
+            assert "alt+s to queue" in hint()
             assert state.socket
             await state.socket.send_json(_created("initial"))
             yield submit, wake, hint, agent, reducer, deliveries, tools
@@ -1056,13 +1056,13 @@ async def test_live_enter_hint_tracks_the_turn_not_the_response(
         for blocked in ("/model", "Inspect ^attachment.png"):
             reducer.enqueue_input(QueuedInputMessage("blocked", "user", None, blocked))
             await _until(lambda: "type to queue…" in hint())
-            assert "Alt+S" not in hint()
+            assert "alt+s" not in hint()
             reducer.remove_queued_input(0)
             await _until(lambda: "type to steer…" in hint())
 
         await submit("Change direction")
         await _until(state.steer_received.is_set)
-        assert "type to steer…" in hint() and "Alt+S to queue" in hint()
+        assert "type to steer…" in hint() and "alt+s to queue" in hint()
         assert [m.text for m in store.queued_inputs] == ["Change direction"]
         assert not agent.message_history
         assert state.socket
@@ -1093,29 +1093,29 @@ async def test_live_toggle_steering_on_a_websocket(
     _, state = local_responses_ws_server
     async with _live_response(local_responses_ws_server, layout, route, effort) as live:
         submit, _, hint, agent, reducer, deliveries, _ = live
-        assert "Alt+S to queue" in hint()
+        assert "alt+s to queue" in hint()
         await submit("\x1bs")
-        await _until(lambda: "type to queue…" in hint() and "Alt+S to steer" in hint())
+        await _until(lambda: "type to queue…" in hint() and "alt+s to steer" in hint())
         state.scripted_events[1] = [_created("second")]
         state.scripted_events.append([_acknowledged("second")])
         await submit("Later")
-        await _until(lambda: len(reducer.store.queued_inputs) == 1 and "Alt+S" not in hint())
+        await _until(lambda: len(reducer.store.queued_inputs) == 1 and "alt+s" not in hint())
         # A blocked queue can't be toggled into steering already-submitted text.
         await submit("\x1bs")
         assert state.socket
         await state.socket.send_json(_completed("initial", "First"))
-        await _until(lambda: len(state.received_request_types) == 2 and "Alt+S to steer" in hint())
+        await _until(lambda: len(state.received_request_types) == 2 and "alt+s to steer" in hint())
         assert deliveries == [("Start", "coder"), ("Later", "coder")]
         assert state.received_request_types == ["response.create", "response.create"]
         await submit(reenable)
-        await _until(lambda: "type to steer…" in hint() and "Alt+S to queue" in hint())
+        await _until(lambda: "type to steer…" in hint() and "alt+s to queue" in hint())
         await submit("Now")
         await _until(state.steer_received.is_set)
         await state.socket.send_json(_completed("second", "Working"))
         await state.socket.send_json(_created("third"))
         await state.socket.send_json(_completed("third", "Done"))
         await _until(lambda: reducer.store.active_turn is None and "type to" not in hint())
-        assert "Alt+S" not in hint()
+        assert "alt+s" not in hint()
         assert state.received_request_types == [
             "response.create",
             "response.create",
@@ -1358,10 +1358,10 @@ async def test_ascii_hints_and_stop_on_a_live_response(
     _, state = local_responses_ws_server
     async with _live_response(local_responses_ws_server, layout, "responses", "persistent") as live:
         submit, _, hint, _, reducer, deliveries, _ = live
-        assert "type to steer...  Alt+S to queue" in hint()
+        assert "type to steer...  alt+s to queue" in hint()
         reducer.set_active_agent("other")
         await _until(lambda: "type to queue..." in hint())
-        assert "Alt+S" not in hint()
+        assert "alt+s" not in hint()
         reducer.set_active_agent("coder")
         await _until(lambda: "type to steer..." in hint())
         await submit(stop)

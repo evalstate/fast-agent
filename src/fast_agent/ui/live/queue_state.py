@@ -13,7 +13,7 @@ def busy_input_hint(*, choice: SteeringChoice | None, ascii_mode: bool) -> str:
     if choice is None:
         return hint
     alternate = "queue" if choice == "steer" else "steer"
-    return hint + ("  " if ascii_mode else " · ") + f"Alt+S to {alternate}"
+    return hint + ("  " if ascii_mode else " · ") + f"alt+s to {alternate}"
 
 
 def is_plain_steer(text: str) -> bool:
