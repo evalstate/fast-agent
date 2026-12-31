@@ -3,19 +3,24 @@
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from acp.schema import AllowedOutcome, RequestPermissionResponse
 from mcp_types import CallToolResult, TextContent
 
 from fast_agent.acp.filesystem_runtime import ACPFilesystemRuntime
 from fast_agent.acp.terminal_runtime import ACPTerminalRuntime
+from fast_agent.acp.tool_permission_adapter import ACPToolPermissionAdapter
+from fast_agent.acp.tool_progress import ACPToolProgressManager
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.mcp_agent import McpAgent
 from fast_agent.context import Context
 from fast_agent.mcp.tool_permission_handler import ToolPermissionResult
 from fast_agent.tools.composite_filesystem_runtime import CompositeFilesystemRuntime
+from fast_agent.tools.execution_environment import ShellEnvironmentWithFilesystem, ShellRuntimeInfo
 from fast_agent.tools.local_filesystem_runtime import LocalFilesystemRuntime
+from fast_agent.tools.local_shell_executor import LocalEnvironment
 
 
 class DenyAll:
@@ -188,3 +193,63 @@ async def test_denied_image_generation_does_not_run(tmp_path: Path) -> None:
 
     assert handler.requests == ["image_gen"]
     assert result.is_error
+
+
+@pytest.mark.asyncio
+async def test_denial_finishes_the_streamed_local_tool_call(tmp_path: Path) -> None:
+    agent, _ = _agent(tmp_path)
+    client = AsyncMock()
+    client.request_permission.return_value = RequestPermissionResponse(
+        outcome=AllowedOutcome(outcome="selected", option_id="reject_once")
+    )
+    progress = ACPToolProgressManager(client, "session")
+    agent.aggregator.set_tool_execution_handler(progress)
+    agent.aggregator.set_permission_handler(
+        ACPToolPermissionAdapter(client, "session", cwd=tmp_path, tool_handler=progress)
+    )
+    progress.handle_tool_stream_event(
+        "start", {"tool_name": "write_text_file", "tool_use_id": "write"}
+    )
+    args = {"path": "seed", "content": "not approved"}
+
+    result = await agent.call_tool("write_text_file", args, "write")
+
+    assert result.is_error and not (tmp_path / "seed").exists()
+    client.request_permission.assert_awaited_once()
+    request = client.request_permission.await_args.kwargs["tool_call"]
+    assert request.raw_input == args
+    updates = [call.kwargs["update"] for call in client.session_update.await_args_list]
+    assert updates[0].tool_call_id == request.tool_call_id == updates[-1].tool_call_id
+    assert updates[-1].status == "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["bash", "read_text_file"])
+async def test_host_and_environment_have_separate_permission_keys(
+    tmp_path: Path, name: str
+) -> None:
+    host, _ = _agent(tmp_path)
+    local = McpAgent(
+        AgentConfig(name="local", servers=[], shell=True),
+        context=Context(),
+        shell_environment=LocalEnvironment(logger=host.logger, working_directory=tmp_path),
+    )
+    environment = Mock(spec=ShellEnvironmentWithFilesystem)
+    environment.cwd = "/workspace"
+    environment.runtime_info.return_value = ShellRuntimeInfo(name="bash", kind="remote")
+    remote = McpAgent(
+        AgentConfig(name="remote", servers=[], shell=True),
+        context=Context(),
+        shell_environment=environment,
+    )
+    handler = AsyncMock()
+    handler.check_permission.return_value = ToolPermissionResult(allowed=False)
+    for agent in (host, local, remote):
+        agent.aggregator.set_permission_handler(handler)
+        result = await agent.call_tool(name, _arguments(tmp_path))
+        assert result.is_error
+
+    host_key, local_key, remote_key = [
+        call.kwargs["server_name"] for call in handler.check_permission.await_args_list
+    ]
+    assert host_key == local_key != remote_key

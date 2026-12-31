@@ -99,7 +99,6 @@ from fast_agent.mcp.provider_management import (
     build_provider_managed_mcp_state,
     split_managed_server_names,
 )
-from fast_agent.mcp.tool_execution_handler import NoOpToolExecutionHandler
 from fast_agent.mcp.tool_result_metadata import (
     ProcessPreviewResult,
     ToolResultDisplayMetadata,
@@ -150,7 +149,7 @@ from fast_agent.tools.invocation_context import model_output_budget
 from fast_agent.tools.mcp_skills_tool import McpSkillsToolRuntime
 from fast_agent.tools.skill_reader import READ_SKILL_TOOL_NAME, SkillReader
 from fast_agent.tools.tasks_tool import TasksToolRuntime
-from fast_agent.tools.tool_sources import ACP_FILESYSTEM_TOOL_SOURCE, ACP_TERMINAL_TOOL_SOURCE
+from fast_agent.tools.tool_sources import ACP_TERMINAL_TOOL_SOURCE
 from fast_agent.tools.tool_surface import SurfaceTool, ToolContextCounts, ToolSurface
 from fast_agent.types import (
     PromptMessageExtended,
@@ -1342,6 +1341,19 @@ class McpAgent(ABC, ToolAgent):
             resolve_namespaced_mcp_name=self._resolve_namespaced_mcp_tool_name,
         )
 
+    @staticmethod
+    def _filesystem_permission_source(runtime: FilesystemRuntime) -> str:
+        """Keep remembered environment approvals separate from host access."""
+        from fast_agent.tools.environment_filesystem_runtime import EnvironmentFilesystemRuntime
+        from fast_agent.tools.local_shell_executor import LocalEnvironment
+
+        if (
+            isinstance(runtime, EnvironmentFilesystemRuntime)
+            and type(runtime.filesystem) is LocalEnvironment
+        ):
+            return "local_filesystem"
+        return runtime.metadata().get("type") or "local_filesystem"
+
     async def _local_permission_denial(
         self,
         name: str,
@@ -1361,7 +1373,8 @@ class McpAgent(ABC, ToolAgent):
             namespaced_tool_name=create_namespaced_name(source, name),
             arguments=arguments,
             tool_use_id=tool_use_id,
-            active_tool_handler=self.tool_handler_for(request_params) or NoOpToolExecutionHandler(),
+            active_tool_handler=self.tool_handler_for(request_params)
+            or self._aggregator.tool_execution_handler,
         )
 
     async def _call_local_tool(
@@ -1396,11 +1409,7 @@ class McpAgent(ABC, ToolAgent):
             )
             if target is None:
                 return unsupported_filesystem_tool_result(name)
-            source = (
-                ACP_FILESYSTEM_TOOL_SOURCE
-                if target.metadata().get("type") == ACP_FILESYSTEM_TOOL_SOURCE
-                else "local_filesystem"
-            )
+            source = self._filesystem_permission_source(target)
             denial = await self._local_permission_denial(
                 name, source, arguments, tool_use_id, request_params, runtime=target
             )
@@ -1420,8 +1429,13 @@ class McpAgent(ABC, ToolAgent):
 
         shell_runtime = self._shell.shell_runtime
         if shell_runtime and shell_runtime.owns_tool(name):
+            source = (
+                "local_shell"
+                if self._shell.shell_targets_host(external_runtime=None)
+                else "environment_shell"
+            )
             denial = await self._local_permission_denial(
-                name, "local_shell", arguments, tool_use_id, request_params
+                name, source, arguments, tool_use_id, request_params
             )
             if denial is not None:
                 return denial
