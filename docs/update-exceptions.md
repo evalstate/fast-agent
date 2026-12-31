@@ -13,6 +13,20 @@ When upgrading any dependency listed below:
 
 ---
 
+## `huggingface_hub`
+
+- **CLI profile selection (`src/fast_agent/utils/huggingface_hub.py`)**:
+  Hub 2.9 reads `HF_PROFILE` at import, before some CLI commands are parsed.
+  `use_huggingface_profile` uses `huggingface_hub.utils._auth._set_profile`
+  (the selector used by `hf --profile`) to validate and switch the in-memory
+  profile, then restores `_auth._PROFILE` on command exit. This is process-wide,
+  not a per-request switch. Never use `auth_switch` here: it changes the saved login.
+  - On upgrade, look for a public scoped profile selector and recheck that
+    `get_token()` and existing `HfApi` instances honor the selection.
+  - Tests: `tests/unit/fast_agent/cli/test_agent_profile.py`.
+
+---
+
 ## `rich`
 
 - **Reusing the progress display (`src/fast_agent/ui/progress/display.py`)**

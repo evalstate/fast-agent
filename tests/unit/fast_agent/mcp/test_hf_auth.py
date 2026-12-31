@@ -88,15 +88,11 @@ def test_is_hf_space_url_distinguishes_hub_domain() -> None:
     assert is_hf_space_url("https://huggingface.co/mcp?mix=jobs") is False
 
 
-@pytest.mark.parametrize(
-    ("env_value", "expected"),
-    [("test_token_123", "test_token_123"), (None, None), ("", None)],
-    ids=["present", "absent", "empty-string"],
-)
-def test_get_hf_token_from_env(set_hf_token, env_value: str | None, expected: str | None) -> None:
-    set_hf_token(env_value)
-
-    assert get_hf_token_from_env(hub_token_provider=_no_hub_token) == expected
+def test_get_hf_token_from_env_uses_hub_resolution(set_hf_token) -> None:
+    set_hf_token(TOKEN)
+    assert get_hf_token_from_env() == TOKEN
+    assert get_hf_token_from_env(lambda: "hf_agent") == "hf_agent"
+    assert get_hf_token_from_env(_no_hub_token) is None
 
 
 @pytest.mark.parametrize(

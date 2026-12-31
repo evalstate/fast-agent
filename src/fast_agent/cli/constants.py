@@ -129,6 +129,7 @@ GO_SPECIFIC_OPTIONS = {
     "--model-profile",
     "--models",
     "--agent",
+    "--agent-profile",
     "--instruction",
     "-i",
     "--message",

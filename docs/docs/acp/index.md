@@ -108,7 +108,8 @@ An example Zed configuration is:
 `hf-inference-acp` is a dedicated ACP agent for Hugging Face Inference Providers (built on `fast-agent-mcp`).
 
 - Run: `uvx hf-inference-acp@latest`
-- Setup mode (when `HF_TOKEN` is missing) includes: `/set-model` (lists suggested models when called with no args), `/login`, `/check`
+- To use a [saved Hub identity](../models/providers/huggingface.md#choosing-a-hub-identity), run `uvx hf-inference-acp@latest --agent-profile reviewer` or set `HF_PROFILE=reviewer` in the client's environment.
+- Setup mode (the default when no Hugging Face credential is available) includes: `/set-model` (lists suggested models when called with no args), `/login`, `/check`
 - `/set-model` accepts `alias`, `hf.<org>/<model>[:provider]`, or `<org>/<model>` (auto-adds `hf.` and can display available providers)
 
 ### Installing 

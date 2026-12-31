@@ -43,6 +43,7 @@ from fast_agent.cli.runtime.runner import run_request
 from fast_agent.cli.shared_options import (
     CommonAgentOptions,
     McpProtocolOption,
+    apply_agent_profile,
     fold_model_profile_into_spec,
     validate_model_profile_option,
 )
@@ -761,6 +762,7 @@ def go(
     client_metadata_url: str | None = CommonAgentOptions.client_metadata_url(),
     mcp_protocol: McpProtocolOption | None = CommonAgentOptions.mcp_protocol(),
     model: str | None = CommonAgentOptions.model(),
+    agent_profile: str | None = CommonAgentOptions.agent_profile(),
     model_profile: str | None = CommonAgentOptions.model_profile(),
     local: bool = typer.Option(
         False,
@@ -915,7 +917,7 @@ def go(
         None,
         "--timeout",
         "-t",
-        min=1,
+        ge=1,
         help="Maximum one-shot execution duration in seconds",
     ),
 ) -> None:
@@ -928,6 +930,7 @@ def go(
         )
         raise typer.Exit(1)
 
+    apply_agent_profile(ctx, agent_profile)
     one_shot = message is not None or prompt_file is not None
     if herdr_worker_parent is not None:
         herdr_worker_parent = herdr_worker_parent.strip()

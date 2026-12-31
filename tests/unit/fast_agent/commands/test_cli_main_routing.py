@@ -13,6 +13,7 @@ from fast_agent.cli.__main__ import _first_positional_argument
 @pytest.mark.parametrize(
     ("arguments", "expected"),
     [
+        (["--agent-profile", "serve", "go", "--help"], "go"),
         (["--home", "demo", "demo", "--help"], "demo"),
         (["--home", "demo", "--message", "hi"], None),
         (["-m", "serve", "--help"], None),
@@ -30,6 +31,10 @@ def test_first_positional_argument_skips_option_values(
 @pytest.mark.parametrize(
     ("argv", "expected"),
     [
+        (
+            ["fast-agent", "--agent-profile", "serve", "--model", "kimi"],
+            ["fast-agent", "go", "--agent-profile", "serve", "--model", "kimi"],
+        ),
         (
             ["fast-agent", "--home", "demo", "--message", "hi", "--help"],
             ["fast-agent", "go", "--home", "demo", "--message", "hi", "--help"],

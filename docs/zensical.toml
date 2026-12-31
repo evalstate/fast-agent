@@ -96,6 +96,7 @@ nav = [
     { "Reference" = [
     { "Model Overlays" = "models/model_overlays.md" },
     { "Models Reference" = "models/models_reference.md" },
+    { "Hugging Face Models" = "models/huggingface-models.md" },
     { "Internal Models" = "models/internal_models.md" },
     ]},
     { "Integration Reports" = "models/integration/index.md" },

@@ -686,12 +686,35 @@ aliyun:
 
 ### Hugging Face (Inference Providers)
 
+Omit `hf.api_key` to use the [selected Hub identity](../models/providers/huggingface.md#choosing-a-hub-identity).
+Setting `api_key: "${HF_TOKEN}"` explicitly overrides `--agent-profile` and
+`HF_PROFILE` for inference.
+
 ```yaml
 hf:
-  api_key: "${HF_TOKEN}"  # Can also use HF_TOKEN env var
   base_url: "https://router.huggingface.co/v1"  # Optional
   default_provider: null  # Optional: groq, fireworks-ai, cerebras, etc.
+  image_max_dimension: 2048
+  image_reencode_min_bytes: 300000
+  max_request_bytes: 10485760
 ```
+
+`default_provider` overrides `HF_DEFAULT_PROVIDER` for router requests
+[without a provider suffix](../models/providers/huggingface.md#choose-a-model).
+
+The [HF router image limits](../models/providers/huggingface.md#inline-images-and-the-request-size-limit)
+apply when fast-agent constructs a request, not to the saved attachments.
+Set a field to `null` to disable that step:
+
+- `image_max_dimension` limits the longest side in pixels.
+- `image_reencode_min_bytes` sets the threshold for recompressing images.
+  Transparent images stay PNG.
+- `max_request_bytes` limits the request body. fast-agent replaces the oldest
+  images first. If this field is omitted, `HF_MAX_REQUEST_BYTES` accepts a
+  byte count, `none` or `0` (disabled).
+
+Dedicated endpoints use [image count limits](../models/providers/additional.md#images-per-prompt)
+instead. If you know the limit, set `hf.max_prompt_images` alongside `hf.base_url`.
 
 ### Generic (Ollama, etc.)
 

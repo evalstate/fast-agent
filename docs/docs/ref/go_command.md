@@ -49,6 +49,7 @@ writes only JSON to stdout. See
 - `--servers <server1>,<server2>`: Comma-separated list of server names to enable from config
 - `--url TEXT`: Comma-separated list of HTTP/SSE URLs to connect to directly
 - `--auth TEXT`: Bearer token for authorization with URL-based servers
+- `--agent-profile <name>`: Select a [Hugging Face OAuth identity](../models/providers/huggingface.md#choosing-a-hub-identity) for this run, overriding `HF_PROFILE` without switching the saved login. This is independent of `--model-profile`.
 - `--client-metadata-url TEXT`: OAuth Client ID Metadata Document URL for URL-based servers when dynamic client registration is not available
 - `--model`, `--models <model_string>`: Select a [model string](../models/index.md#model-string-format) for this run. Use `--model` without a value to open the [model picker](../models/index.md#selecting-a-model).
 - `--model`, `--models <model1>,<model2>,...`: Run one agent per model in parallel and [compare responses side by side](#comparison-mode-multiple-models)

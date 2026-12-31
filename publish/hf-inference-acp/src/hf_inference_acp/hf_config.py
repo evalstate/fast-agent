@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import logging
-import os
 import shutil
 from contextlib import ExitStack
 from importlib.resources import as_file, files
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ruamel.yaml import YAML
+
+from fast_agent.llm.provider_key_manager import ProviderKeyManager
+from fast_agent.mcp.hf_auth import add_hf_auth_header
+from fast_agent.utils.huggingface_hub import get_huggingface_hub_token, get_huggingface_profile
+
+if TYPE_CHECKING:
+    from fast_agent.context import Context
 
 CONFIG_DIR = Path.home() / ".config" / "hf-inference"
 CONFIG_FILE = CONFIG_DIR / "hf.config.yaml"
@@ -23,57 +29,40 @@ _yaml = YAML()
 _yaml.preserve_quotes = True
 
 
-def get_hf_token() -> str | None:
-    """Get HF token from all available sources.
-
-    Checks in priority order:
-    1. Our config file (hf.api_key)
-    2. HF_TOKEN environment variable
-    3. huggingface_hub token file (~/.cache/huggingface/token)
-    """
-    token, _ = discover_hf_token()
-    return token
-
-
-def discover_hf_token(*, ignore_env: bool = False) -> tuple[str | None, str | None]:
-    """
-    Discover the HF token and report where it came from.
-
-    Returns:
-        (token, source) where source is one of: "config", "env", "huggingface_hub", or None
-    """
-    # 1. Check our config file first
-    config = load_config()
-    hf_config = config.get("hf") or {}
-    if api_key := hf_config.get("api_key"):
-        return api_key, "config"
-
-    # 2. Check environment variable
-    if not ignore_env:
-        if env_token := os.environ.get("HF_TOKEN"):
-            return env_token, "env"
-
-    # 3. Check huggingface_hub token file
-    try:
-        from huggingface_hub import get_token
-
-        token = get_token()
-        return (token, "huggingface_hub") if token else (None, None)
-    except ImportError:
-        pass
-
-    return None, None
-
-
-def get_hf_token_source(*, ignore_env: bool = False) -> str | None:
-    """Return the discovered HF token source without returning the token itself."""
-    _, source = discover_hf_token(ignore_env=ignore_env)
-    return source
+def discover_hf_token(config: object | None = None) -> tuple[str | None, str | None]:
+    """Use the same credential as inference, without exporting it to the environment."""
+    if config is None:
+        config = load_config()
+    # This token can be attached to a shared MCP server. Never copy a caller's
+    # request-scoped bearer from get_optional_api_key into that configuration.
+    if token := ProviderKeyManager.get_config_file_key("hf", config):
+        return token, "config"
+    token = get_huggingface_hub_token()
+    if not token:
+        return None, None
+    if get_huggingface_profile():
+        return token, "profile"
+    if token == ProviderKeyManager.get_env_var("hf"):
+        return token, "env"
+    return token, "huggingface_hub"
 
 
 def has_hf_token() -> bool:
-    """Check if HF token is available from any source."""
-    return get_hf_token() is not None
+    token, _ = discover_hf_token()
+    return token is not None
+
+
+def configure_hf_mcp_auth(context: Context | None) -> bool:
+    """Attach the selected credential only to an eligible HF server. Return token availability."""
+    token, _ = discover_hf_token(context.config if context else None)
+    if token is None:
+        return False
+
+    if context and context.server_registry:
+        server = context.server_registry.get_server_config("huggingface")
+        if server and server.url:
+            server.headers = add_hf_auth_header(server.url, server.headers, lambda: token)
+    return True
 
 
 def ensure_config_exists() -> Path:

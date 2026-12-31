@@ -7,7 +7,6 @@ command interchangeably.
 from __future__ import annotations
 
 import asyncio
-import os
 import shlex
 import sys
 from pathlib import Path
@@ -27,19 +26,17 @@ from fast_agent.cli.commands.go import (
 )
 from fast_agent.cli.commands.server_helpers import add_servers_to_config, generate_server_name
 from fast_agent.cli.commands.url_parser import generate_server_configs, parse_server_urls
+from fast_agent.cli.shared_options import CommonAgentOptions, apply_agent_profile
 from fast_agent.core.agent_card_validation import collect_agent_card_names, find_loaded_agent_issues
 from fast_agent.llm.model_database import ModelDatabase
 from fast_agent.llm.model_factory import ModelFactory
-from fast_agent.llm.provider_key_manager import ProviderKeyManager
 from fast_agent.llm.provider_types import Provider
-from fast_agent.mcp.hf_auth import add_hf_auth_header
 from hf_inference_acp.agents import HuggingFaceAgent, SetupAgent
 from hf_inference_acp.hf_config import (
     CONFIG_FILE,
-    discover_hf_token,
+    configure_hf_mcp_auth,
     ensure_config_exists,
     get_default_model,
-    has_hf_token,
     load_system_prompt,
 )
 from hf_inference_acp.wizard import WizardSetupLLM
@@ -81,9 +78,9 @@ ROOT_SUBCOMMANDS = {
 }
 
 
-def get_setup_instruction() -> str:
+def get_setup_instruction(*, hf_token_present: bool) -> str:
     """Generate the instruction for the Setup agent."""
-    token_status = "set" if has_hf_token() else "NOT SET"
+    token_status = "available" if hf_token_present else "NOT SET"
     default_model = get_default_model()
 
     return f"""Hugging Face Inference Setup assistant.
@@ -100,10 +97,10 @@ Use these slash commands to configure the agent:
 # Current Status
 
 - **Config file**: `{CONFIG_FILE}`
-- **HF_TOKEN**: {token_status}
+- **Hugging Face credential**: {token_status}
 - **Default model**: `{default_model}`
 
-To start using the AI assistant, ensure HF_TOKEN is set and switch to the "Hugging Face" mode."""
+To start using the AI assistant, authenticate with Hugging Face and switch to the "Hugging Face" mode."""
 
 
 def get_hf_instruction() -> str:
@@ -113,48 +110,6 @@ def get_hf_instruction() -> str:
     The file is created from the template on first run.
     """
     return load_system_prompt()
-
-
-def _ensure_hf_token_from_provider_config(fast: FastAgent) -> None:
-    """Set HF_TOKEN from the fast-agent provider config if it's not already set."""
-    try:
-        cfg = getattr(fast.app.context, "config", None)
-        if cfg is None or os.environ.get("HF_TOKEN"):
-            return
-        # Prefer explicit provider config (fast-agent's Settings.hf.api_key)
-        provider_token = ProviderKeyManager.get_config_file_key("hf", cfg)
-        if provider_token:
-            os.environ["HF_TOKEN"] = provider_token
-    except Exception:
-        # Best-effort; fall back to other discovery mechanisms
-        return
-
-
-def _ensure_hf_mcp_auth_header(fast: FastAgent) -> None:
-    """Attach HF auth header to the huggingface MCP server if not already provided."""
-    try:
-        registry = getattr(fast.app.context, "server_registry", None)
-        if registry is None:
-            return
-
-        server_config = registry.get_server_config("huggingface")
-        if not server_config or not getattr(server_config, "url", None):
-            return
-
-        existing_headers = dict(server_config.headers or {})
-        existing_keys = {k.lower() for k in existing_headers}
-        if {"authorization", "x-hf-authorization"} & existing_keys:
-            return
-
-        updated_headers = add_hf_auth_header(server_config.url, existing_headers)
-        if updated_headers is None:
-            return
-
-        server_config.headers = updated_headers
-        registry.registry["huggingface"] = server_config
-    except Exception:
-        # Avoid breaking startup on header injection failure
-        return
 
 
 def _parse_stdio_servers(
@@ -281,15 +236,6 @@ async def run_agents(
     if config_path is None:
         config_path = str(ensure_config_exists())
 
-    # Ensure HF_TOKEN is available for code paths that rely on it (e.g. MCP headers),
-    # even when the user authenticated via `hf auth login`.
-    if not os.environ.get("HF_TOKEN"):
-        token, source = discover_hf_token(ignore_env=True)
-        if token:
-            os.environ["HF_TOKEN"] = token
-            if source:
-                os.environ["FAST_AGENT_HF_TOKEN_SOURCE"] = source
-
     default_model = get_default_model()
     effective_model = model or default_model
 
@@ -316,9 +262,7 @@ async def run_agents(
     await add_servers_to_config(fast, url_servers or {})
     await add_servers_to_config(fast, stdio_servers or {})
 
-    # Ensure HF_TOKEN is available from provider config for MCP auth
-    _ensure_hf_token_from_provider_config(fast)
-    hf_token_present = has_hf_token()
+    hf_token_present = configure_hf_mcp_auth(fast.app.context)
 
     # Auto-discover and merge agent cards from .fast-agent/agent-cards
     merged_agent_cards = _merge_card_sources(agent_cards, DEFAULT_AGENT_CARDS_DIR)
@@ -369,7 +313,7 @@ async def run_agents(
     @fast.custom(
         SetupAgent,
         name="setup",
-        instruction=get_setup_instruction(),
+        instruction=get_setup_instruction(hf_token_present=hf_token_present),
         model="wizard-setup",
         default=not hf_token_present,
     )
@@ -384,10 +328,6 @@ async def run_agents(
         server_list = []
     if "huggingface" not in server_list:
         server_list.append("huggingface")
-
-    # Attach Authorization header to Hugging Face MCP server using HF_TOKEN if available
-    if hf_token_present:
-        _ensure_hf_mcp_auth_header(fast)
 
     # Register the HuggingFace agent (uses HF LLM)
     # Always register so the mode is visible; defaults to Setup mode when token is missing
@@ -439,6 +379,7 @@ async def run_agents(
 @app.callback(invoke_without_command=True, no_args_is_help=False)
 def run_acp(
     ctx: typer.Context,
+    agent_profile: str | None = CommonAgentOptions.agent_profile(),
     name: str = typer.Option("hf-inference-acp", "--name", help="Name for the ACP server"),
     instruction: str | None = typer.Option(
         None, "--instruction", "-i", help="Path to file or URL containing instruction for the agent"
@@ -513,6 +454,7 @@ def run_acp(
         help="Path or URL to an AgentCard file to load as a tool (repeatable)",
     ),
 ) -> None:
+    apply_agent_profile(ctx, agent_profile)
     stdio_commands = collect_stdio_commands(npx, uvx, stdio)
     shell_enabled = shell
 

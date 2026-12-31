@@ -427,7 +427,9 @@ fast-agent --model "xai.grok-4.3?x_search=on"
 
 ### Hugging Face
 
-Use the [Hugging Face provider](providers/huggingface/) for Hugging Face Inference Providers routing and curated aliases.
+[Connect to Hugging Face](providers/huggingface.md) to run a model through
+Inference Providers. Look up the [model and provider behind an alias](huggingface-models.md#model-aliases)
+or specify both in the model string.
 
 ```bash
 fast-agent --model kimi

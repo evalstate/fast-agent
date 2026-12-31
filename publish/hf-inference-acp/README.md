@@ -28,13 +28,18 @@ ACP sessions are always connection-scoped.
    uvx hf-inference-acp
    ```
 
-2. If `HF_TOKEN` is not set, you'll start in **Setup** mode with these commands:
+   To select a stored Hugging Face OAuth profile for this run, use
+   `uvx hf-inference-acp --agent-profile reviewer` or set `HF_PROFILE=reviewer`.
+   A selected profile never falls back to `HF_TOKEN` or the active login.
+   An explicit `hf.api_key` in your configuration still takes priority.
+
+2. If no credential is available, you'll start in **Setup** mode with these commands:
 
    - `/login` - Get instructions for HuggingFace authentication
    - `/set-model <model>` - Set the default model
    - `/check` - Verify your configuration
 
-3. Once authenticated (HF_TOKEN is set), you'll automatically start in **Hugging Face** mode.
+3. Once authenticated, you'll automatically start in **Hugging Face** mode.
 
 4. In **Hugging Face** mode, use `/connect` to connect to the Hugging Face MCP server for model/dataset search tools.
 

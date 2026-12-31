@@ -12,12 +12,14 @@ from pydantic import BaseModel
 
 from fast_agent.core.exceptions import ProviderKeyError
 from fast_agent.mcp.auth.serve_oauth import normalize_serve_oauth_provider
+from fast_agent.utils.huggingface_hub import get_huggingface_hub_token, get_huggingface_profile
 from fast_agent.utils.text import strip_casefold
 
 PROVIDER_ENVIRONMENT_MAP: dict[str, str] = {
     # default behaviour in _get_env_key_name is to capitalize the
     # provider name and suffix "_API_KEY" - so no specific mapping needed unless overriding
     "hf": "HF_TOKEN",
+    "huggingface": "HF_TOKEN",
     "responses": "OPENAI_API_KEY",  # Temporary workaround
     "openresponses": "OPENRESPONSES_API_KEY",
     "codexresponses": "CODEX_API_KEY",
@@ -83,6 +85,10 @@ class ProviderKeyManager:
     @staticmethod
     def get_env_var(provider_name: str) -> str | None:
         for env_key_name in ProviderKeyManager.get_env_key_names(provider_name):
+            # Env-only consumers (notably --model-url) must not substitute either
+            # a saved profile token or the owner's HF_TOKEN for a selected profile.
+            if env_key_name == "HF_TOKEN" and get_huggingface_profile():
+                return None
             value = os.getenv(env_key_name)
             if value:
                 return value
@@ -201,9 +207,12 @@ class ProviderKeyManager:
 
     @staticmethod
     def _configured_or_environment_key(provider_name: str, config: Any) -> str | None:
-        return ProviderKeyManager.get_config_file_key(
-            provider_name, config
-        ) or ProviderKeyManager.get_env_var(provider_name)
+        if key := ProviderKeyManager.get_config_file_key(provider_name, config):
+            return key
+        if provider_name in {"hf", "huggingface"}:
+            # Hub owns the full implicit lookup, including HF_TOKEN.
+            return get_huggingface_hub_token()
+        return ProviderKeyManager.get_env_var(provider_name)
 
     @staticmethod
     def _provider_specific_fallback_key(provider_name: str) -> str | None:
@@ -217,13 +226,6 @@ class ProviderKeyManager:
             from fast_agent.llm.provider.openai.xai_oauth import get_xai_access_token
 
             return get_xai_access_token()
-
-        if provider_name in {"hf", "huggingface"}:
-            # HuggingFace also supports tokens managed by huggingface_hub
-            # (e.g. `hf auth login`) when env/config keys are absent.
-            from fast_agent.utils.huggingface_hub import get_huggingface_hub_token
-
-            return get_huggingface_hub_token()
 
         if provider_name == "generic":
             return "ollama"
@@ -244,6 +246,13 @@ class ProviderKeyManager:
             raise ProviderKeyError(
                 "xAI credential not configured",
                 "Run `fast-agent auth provider login xai`, set XAI_API_KEY, or configure xai.api_key.",
+            )
+
+        if provider_name in {"hf", "huggingface"} and get_huggingface_profile():
+            raise ProviderKeyError(
+                "Hugging Face profile unavailable",
+                "Check the selected profile with `hf auth list` or log in with `hf auth login`. "
+                "A selected profile never falls back to HF_TOKEN or the active Hub login.",
             )
 
         try:

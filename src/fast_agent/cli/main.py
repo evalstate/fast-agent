@@ -31,6 +31,7 @@ from fast_agent.cli.constants import (
 from fast_agent.cli.display import print_section_header
 from fast_agent.cli.home_helpers import resolve_workspace_and_home_options
 from fast_agent.cli.prompt_argument_hint import PromptArgumentHintGroup
+from fast_agent.cli.shared_options import CommonAgentOptions, apply_agent_profile
 from fast_agent.cli.terminal import Application
 from fast_agent.cli.update_check import (
     check_for_update_notice,
@@ -112,10 +113,10 @@ class LazyGroup(PromptArgumentHintGroup):
 
     def parse_args(self, ctx: Context, args: list[str]) -> list[str]:
         normalize_convenience_flag_args(args)
-        first_command = _first_root_command(args)
-        if first_command == "local":
-            local_index = args.index("local")
-            args[local_index : local_index + 1] = ["go", "--local"]
+        command_index = _first_root_command_index(args)
+        first_command = args[command_index] if command_index is not None else None
+        if first_command == "local" and command_index is not None:
+            args[command_index : command_index + 1] = ["go", "--local"]
             first_command = "go"
         elif first_command not in self.lazy_subcommands:
             local_flag_index = _find_option_index(args, "--local")
@@ -183,22 +184,16 @@ def _find_option_index(args: list[str], target: str) -> int | None:
     return None
 
 
-def _first_root_command(args: list[str]) -> str | None:
+def _first_root_command_index(args: list[str]) -> int | None:
+    """Skip option values even when a profile or workspace is named like a command."""
     index = 0
     while index < len(args):
         arg = args[index]
         if arg == "--":
-            return args[index + 1] if index + 1 < len(args) else None
-        if arg in {"--home", "--workspace"}:
-            index += 2
-            continue
-        if arg.startswith(("--home=", "--workspace=")):
-            index += 1
-            continue
-        if arg.startswith("-") and arg != "-":
-            index += 1
-            continue
-        return arg
+            return index + 1 if index + 1 < len(args) else None
+        if not arg.startswith("-") or arg == "-":
+            return index
+        index += option_value_step(args, index)
     return None
 
 
@@ -256,6 +251,7 @@ def main(
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Enable verbose mode"),
     quiet: bool = typer.Option(False, "--quiet", "-q", help="Disable output"),
     color: bool = typer.Option(True, "--color/--no-color", help="Enable/disable color output"),
+    agent_profile: str | None = CommonAgentOptions.agent_profile(),
     version: bool = typer.Option(False, "--version", help="Show version and exit"),
     no_update_check: bool = typer.Option(
         False,
@@ -285,6 +281,7 @@ def main(
         )
         raise typer.Exit(1)
 
+    apply_agent_profile(ctx, agent_profile)
     context_payload = ensure_context_object(ctx)
     context_payload["no_update_check"] = no_update_check
     context_payload["explicit_home"] = home is not None

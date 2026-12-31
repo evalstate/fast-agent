@@ -19,6 +19,7 @@ from fast_agent.llm.provider_key_manager import ProviderKeyManager
 from fast_agent.llm.provider_model_catalog import ProviderModelCatalogRegistry
 from fast_agent.llm.provider_types import Provider
 from fast_agent.utils.collections import unique_preserve_order
+from fast_agent.utils.huggingface_hub import get_huggingface_hub_token, get_huggingface_profile
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -675,10 +676,14 @@ class ModelSelectionCatalog:
                 providers.append(provider)
                 continue
 
-            # OAuth / external credential stores are valid runtime sources for
-            # providers that intentionally support them. Keep this narrow so
-            # fallbacks like generic/ollama or optional HF hub tokens do not
-            # mark every local provider "configured".
+            # A named profile is an explicit selection. An incidental cached
+            # Hub login still shouldn't make HF a default recommendation.
+            if provider is Provider.HUGGINGFACE and get_huggingface_profile():
+                if get_huggingface_hub_token():
+                    providers.append(provider)
+                continue
+
+            # Keep OAuth fallback narrow: generic/ollama isn't a configured key.
             if provider in {Provider.CODEX_RESPONSES, Provider.XAI}:
                 if ProviderKeyManager._provider_specific_fallback_key(provider_name):
                     providers.append(provider)

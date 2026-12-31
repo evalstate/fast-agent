@@ -36,23 +36,17 @@ moonshot.kimi-k3.1-pro
 The previous `kimik3` alias and `moonshot.kimi-k3` route remain unchanged.
 K3.1 Pro access requires a successful Moonshot top-up (minimum $1).
 
-The unversioned `kimi` and `kimithink` aliases now select K3.1 Pro through
-HF/Fireworks. Versioned aliases (`kimik3`, `kimi26`, etc.) retain
-their original models; K3 is marked legacy in the picker.
-
 ### Hugging Face Inference Providers
 
 Kimi K3.1 Pro is available through Fireworks on Hugging Face Inference Providers.
-Set `HF_TOKEN` and use:
+[Sign in to the Hub](huggingface.md#choosing-a-hub-identity) and run:
 
 ```bash
 fast-agent go --model "hf.moonshotai/Kimi-K3.1-Pro:fireworks-ai"
 ```
 
-The model picker also includes **Kimi K3.1 Pro (fireworks-ai)**.
-This route supports image input, but fast-agent does not advertise video input through HF.
-
-The previous Kimi K3 model remains available as `hf.moonshotai/Kimi-K3:fireworks-ai`.
+The `kimi` and `kimithink` aliases select this route. To use the previous
+Kimi K3 model through HF, specify `hf.moonshotai/Kimi-K3:fireworks-ai`.
 
 Both routes accept K3's top-level `reasoning_effort` values (`low`, `high`, and
 `max`), return reasoning separately in `reasoning_content`, and support image

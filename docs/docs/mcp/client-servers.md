@@ -24,6 +24,11 @@ fast-agent --uvx server-fetch # UVX Package
 fast-agent --stdio /path/to/stdio-server # STDIO Server
 ```
 
+For `https://huggingface.co/mcp`, omit `--auth` to use the
+[selected Hub identity](../models/providers/huggingface.md#choosing-a-hub-identity).
+For example, `fast-agent --agent-profile reviewer --url https://huggingface.co/mcp`
+uses the saved `reviewer` profile without changing your login.
+
 Repeat `--url` to preserve input order. Comma-separated values remain accepted
 temporarily:
 

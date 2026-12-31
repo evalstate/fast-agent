@@ -99,9 +99,9 @@ OAuth-enabled A2A flow:
 6. Hugging Face Inference Provider model calls and Hugging Face MCP/tool calls
    can use the request token.
 
-Do not confuse this with fast-agent's ambient Hugging Face client policy. The
-normal CLI can add a discovered local `HF_TOKEN` to Hugging Face URLs without an
-explicit `--auth`: it sends `Authorization` to `hf.co` and `huggingface.co`, and
+This differs from a local client's [Hub identity](../models/providers/huggingface.md#choosing-a-hub-identity).
+Without `--auth`, the CLI sends the selected Hub token as `Authorization`
+to `hf.co` and `huggingface.co`, and as
 `X-HF-Authorization` to ordinary `*.hf.space` app URLs. That protects local
 tokens from being sent as app-level `Authorization` to arbitrary Space apps.
 When the Space endpoint itself is the authenticated A2A or MCP server, use

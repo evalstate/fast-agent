@@ -400,6 +400,12 @@ exposed through `fast-agent.yaml`; if you need pooled sandbox lifecycle today,
 wrap the Hub pool in a custom `ShellEnvironment`/`EnvironmentFilesystem`
 adapter and configure it as `type: custom`.
 
+By default, fast-agent allows 120 seconds for scheduling and a separate 120
+seconds for the sandbox server to start. In Python, set `scheduling_timeout`
+and `start_timeout` on `HuggingFaceSandboxEnvironment` to adjust them. If you
+cancel during creation, fast-agent kills the sandbox if it starts later.
+
+Omit `token:` to use the [selected Hub identity](../models/providers/huggingface.md#choosing-a-hub-identity).
 For Hugging Face Sandboxes, configured `env:` is passed to
 `Sandbox.create(env=...)` and also merged into each `sandbox.run(...)` call.
 Per-command env overrides are added for that command only. The `token:` field is

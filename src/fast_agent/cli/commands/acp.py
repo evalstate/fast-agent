@@ -11,7 +11,7 @@ import typer
 from fast_agent.cli.commands import serve
 from fast_agent.cli.constants import normalize_convenience_flag_args
 from fast_agent.cli.runtime.runner import run_request
-from fast_agent.cli.shared_options import CommonAgentOptions, McpProtocolOption
+from fast_agent.cli.shared_options import CommonAgentOptions, McpProtocolOption, apply_agent_profile
 
 if TYPE_CHECKING:
     from fast_agent.cli.runtime.run_request import AgentRunRequest
@@ -117,9 +117,11 @@ def run_acp(
     ),
     reload: bool = CommonAgentOptions.reload(),
     watch: bool = CommonAgentOptions.watch(),
+    agent_profile: str | None = CommonAgentOptions.agent_profile(),
     model_profile: str | None = CommonAgentOptions.model_profile(),
 ) -> None:
     """Run FastAgent with ACP transport defaults."""
+    apply_agent_profile(ctx, agent_profile)
     request = _build_run_request(
         ctx=ctx,
         name=name,

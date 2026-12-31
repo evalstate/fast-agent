@@ -258,7 +258,8 @@ def resolve_model_url_auth(
     1. Explicit `--model-auth <token>` (in-memory only, optional `Bearer ` prefix).
     2. Explicit `--model-api-key-env <VAR>` (fails closed if unset/empty).
     3. For `*.endpoints.huggingface.cloud`: `Provider.HUGGINGFACE` (requires `https://`),
-       using `HF_TOKEN` then `hf.api_key` in config/secrets (never `~/.cache/huggingface/token`).
+       using `HF_TOKEN` (unless a profile is selected) then `hf.api_key` in config/secrets.
+       Never forward cached Hub credentials, including named profiles, to custom endpoints.
     4. For non-HF hosts: `Provider.GENERIC`, using `GENERIC_API_KEY` only for `https://`
        or loopback (`localhost` / `127.0.0.1` / `::1`) URLs, else unauthenticated.
 
@@ -821,7 +822,7 @@ def _format_unauthorized_error(
     if auth.is_hf_endpoint:
         return (
             f"Authentication failed (HTTP {status_code}) querying {url}. "
-            "Set HF_TOKEN, configure hf.api_key in fastagent.secrets.yaml, "
+            "Set HF_TOKEN (without a Hub profile), configure hf.api_key in fastagent.secrets.yaml, "
             f"pass --model-auth <token>, or pass --model-api-key-env <ENV_VAR>.{env_hint}"
         )
     return (

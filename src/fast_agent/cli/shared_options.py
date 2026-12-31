@@ -25,6 +25,21 @@ def validate_live_mode(value: str | None) -> LiveUIMode | None:
         raise typer.BadParameter(str(exc), param_hint="--live-mode") from exc
 
 
+def apply_agent_profile(ctx: typer.Context, value: str | None) -> None:
+    """Scope a CLI-selected Hub identity to the lifetime of the command."""
+    if value is None:
+        return
+    from fast_agent.utils.huggingface_hub import use_huggingface_profile
+
+    name = value.strip()
+    if not name:
+        raise typer.BadParameter("Cannot be empty.", param_hint="--agent-profile")
+    try:
+        ctx.with_resource(use_huggingface_profile(name))
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--agent-profile") from exc
+
+
 class CommonAgentOptions:
     """Shared options for agent commands to reduce duplication."""
 
@@ -123,6 +138,15 @@ class CommonAgentOptions:
             "--model",
             "--models",
             help="Select a model for this run (e.g., haiku, sonnet, gpt-4). Omit value on 'go' to open the model picker.",
+        )
+
+    @staticmethod
+    def agent_profile():
+        return typer.Option(
+            None,
+            "--agent-profile",
+            metavar="<name>",
+            help="Use a stored Hugging Face OAuth profile for this run (overrides HF_PROFILE).",
         )
 
     @staticmethod

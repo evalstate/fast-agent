@@ -15,6 +15,7 @@ from fast_agent.cli.runtime.runner import run_request
 from fast_agent.cli.shared_options import (
     CommonAgentOptions,
     McpProtocolOption,
+    apply_agent_profile,
     fold_model_profile_into_spec,
     validate_model_profile_option,
 )
@@ -238,6 +239,7 @@ app = typer.Typer(
 @app.callback(invoke_without_command=True, no_args_is_help=False)
 def serve(
     ctx: typer.Context,
+    agent_profile: str | None = CommonAgentOptions.agent_profile(),
     model_profile: str | None = CommonAgentOptions.model_profile(),
     name: str = typer.Option("fast-agent", "--name", help="Name for the MCP server"),
     instruction: str | None = CommonAgentOptions.instruction(),
@@ -313,6 +315,7 @@ def serve(
     watch: bool = CommonAgentOptions.watch(),
 ) -> None:
     """Expose fast-agent to clients over MCP (http/stdio), ACP, or A2A."""
+    apply_agent_profile(ctx, agent_profile)
     if ctx.invoked_subcommand is not None:
         return
     request = _build_run_request(
@@ -404,9 +407,11 @@ def serve_a2a(
     ),
     reload: bool = CommonAgentOptions.reload(),
     watch: bool = CommonAgentOptions.watch(),
+    agent_profile: str | None = CommonAgentOptions.agent_profile(),
     model_profile: str | None = CommonAgentOptions.model_profile(),
 ) -> None:
     """Expose fast-agent over A2A HTTP transports."""
+    apply_agent_profile(ctx, agent_profile)
     request = _build_run_request(
         ctx=ctx,
         name=name,

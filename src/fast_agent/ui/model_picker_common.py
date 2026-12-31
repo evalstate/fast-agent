@@ -18,7 +18,7 @@ from fast_agent.llm.provider_key_manager import ProviderKeyManager
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import available_reasoning_values, format_reasoning_setting
 from fast_agent.paths import resolve_config_base
-from fast_agent.utils.huggingface_hub import get_huggingface_hub_token
+from fast_agent.utils.huggingface_hub import get_huggingface_hub_token, get_huggingface_profile
 from fast_agent.utils.text import strip_str_to_none
 
 if TYPE_CHECKING:
@@ -216,7 +216,9 @@ def provider_credential_summary(
         )
 
     if provider == Provider.HUGGINGFACE and _huggingface_hub_is_active(config_payload):
-        return ProviderCredentialSummary(active=True, label="hf login")
+        return ProviderCredentialSummary(
+            active=True, label="hf profile" if get_huggingface_profile() else "hf login"
+        )
 
     if provider == Provider.AZURE and _azure_default_credential_is_active(config_payload):
         return ProviderCredentialSummary(active=True, label="Azure default")
