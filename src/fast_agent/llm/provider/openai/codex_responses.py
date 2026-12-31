@@ -51,7 +51,7 @@ CODEX_SESSION_HEADERS = ("session-id", "thread-id", "x-client-request-id")
 # turn (tool continuations and retries) and never into the next turn.
 CODEX_TURN_STATE_HEADER = "x-codex-turn-state"
 # The live ChatGPT backend rejects 6.3 Astra with the bundled catalog minimum (0.177.0).
-CODEX_PROTOCOL_VERSION = "0.177.1"
+CODEX_PROTOCOL_VERSION = "0.180.0"
 _CODEX_IMAGE_MAX_DIMENSION: Final = 2048
 _CODEX_IMAGE_REENCODE_MIN_BYTES: Final = 200_000
 _CODEX_MAX_IMAGE_BYTES: Final = 20 * 1024 * 1024
