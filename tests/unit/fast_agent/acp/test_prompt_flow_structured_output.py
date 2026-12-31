@@ -13,8 +13,10 @@ from mcp_types import TextContent, Tool
 
 from fast_agent.acp.server import prompt_flow as prompt_flow_module
 from fast_agent.acp.server.live_session_registry import ACPLiveSessionRegistry
+from fast_agent.acp.server.models import ACPSessionState
 from fast_agent.acp.server.prompt_flow import ACPPromptFlow
 from fast_agent.acp.server.prompt_flow import PromptFlowHost as ACPPromptFlowHost
+from fast_agent.acp.tool_progress import ACPToolProgressManager
 from fast_agent.core.agent_app import AgentApp
 from fast_agent.interfaces import StreamingAgentProtocol
 from fast_agent.llm.repetition import repetition_replay_allowed
@@ -33,7 +35,6 @@ from fast_agent.ui.prompt.resource_mentions import (
 )
 
 if TYPE_CHECKING:
-    from fast_agent.acp.server.models import ACPSessionState
     from fast_agent.agents.tool_runner import ToolRunnerHooks
     from fast_agent.core.exceptions import ProviderKeyError
     from fast_agent.core.fastagent import AgentInstance
@@ -191,6 +192,86 @@ async def test_acp_prompt_holds_herdr_working_scope_until_agent_completes(
     agent.release.set()
     await prompt_task
     assert active_depth == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_generation", [True, False], ids=["generating", "flushing"])
+@pytest.mark.parametrize("shutdown", [False, True], ids=["cancel", "shutdown"])
+@pytest.mark.parametrize("stream", ["text", "tool_call", "tool_call_update"])
+async def test_pending_stream_updates_on_prompt_cancellation(
+    during_generation: bool, shutdown: bool, stream: str
+) -> None:
+    send_started = asyncio.Event()
+    release_send = asyncio.Event()
+    send_stopped = asyncio.Event()
+    events: list[str] = []
+
+    class SlowConnection:
+        async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
+            if stream == "tool_call_update" and update.sessionUpdate == "tool_call":
+                return  # Let the start through; block the argument update instead.
+            send_started.set()
+            try:
+                await release_send.wait()
+                events.append(update.content.text if stream == "text" else update.sessionUpdate)
+            finally:
+                send_stopped.set()
+
+    agent = Mock(spec=StreamingAgentProtocol)
+    agent.name = "main"
+    agent.usage_accumulator = None
+
+    async def generate(message: Any, **kwargs: Any) -> PromptMessageExtended:
+        if stream == "text":
+            listener = agent.add_stream_listener.call_args.args[0]
+            listener(StreamChunk(text="thinking", is_reasoning=True))
+            listener(StreamChunk(text="answer"))
+        else:
+            info = {"tool_name": "search", "tool_use_id": "call-1"}
+            manager.handle_tool_stream_event("start", info)
+            if stream == "tool_call_update":
+                for _ in range(25):  # Reach the minimum visible argument chunk count.
+                    manager.handle_tool_stream_event("delta", {**info, "chunk": "x"})
+            elif during_generation:
+                # A permission lookup may already be awaiting the session's writer.
+                await manager.get_tool_call_id_for_tool_use("call-1")
+        if during_generation:
+            await asyncio.Event().wait()
+        return PromptMessageExtended(role="assistant", content=[])
+
+    agent.generate.side_effect = generate
+    host = FakePromptFlowHost(agent)
+    host._connection = SlowConnection()
+    manager = ACPToolProgressManager(host._connection, "session-1")
+    host._live_sessions.session_state["session-1"] = ACPSessionState(
+        "session-1", host._live_sessions.sessions["session-1"], progress_manager=manager
+    )
+    flow = ACPPromptFlow(host)
+
+    async def run_prompt() -> None:
+        response = await flow.prompt(prompt=[TextContentBlock(text="go")], session_id="session-1")
+        events.append(response.stop_reason)
+
+    task = asyncio.create_task(run_prompt())
+    try:
+        await asyncio.wait_for(send_started.wait(), timeout=1.0)
+        if shutdown:
+            await asyncio.wait_for(asyncio.shield(flow.shutdown_prompts()), timeout=1.0)
+            assert send_stopped.is_set()
+            assert events == ["cancelled"]
+        else:
+            for _ in range(2):
+                task.cancel()
+                await asyncio.sleep(0)  # Deliver cancellation with the first write still blocked.
+                assert not task.done()
+                assert not send_stopped.is_set()
+    finally:
+        release_send.set()
+        await asyncio.wait_for(task, timeout=1.0)
+
+    if not shutdown:
+        expected = ["thinking", "answer"] if stream == "text" else [stream]
+        assert events == [*expected, "cancelled"]
 
 
 @pytest.mark.asyncio

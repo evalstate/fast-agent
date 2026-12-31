@@ -1508,15 +1508,20 @@ class ActivityReducer:
     def _append_mcp_wake_item(self, turn: TurnRecord, payload: object) -> None:
         from fast_agent.ui.live.queue_preview import wake_display
 
-        heading, body = wake_display(payload)
-        message = f"{heading}\n{body}" if body.strip() else heading
+        heading, body, compact = wake_display(payload)
+
+        def notice_text(body: str) -> str:
+            text = f"{heading}\n{body}" if body.strip() else heading
+            return sanitize_display_text(text, preserve_newlines=True)
+
         self.store.register_item(
             turn,
             LifecycleNoticeItem(
                 item_id=self._next_id("notice"),
                 turn_id=turn.turn_id,
                 kind="mcp_notice",
-                message=sanitize_display_text(message, preserve_newlines=True),
+                message=notice_text(body),
+                compact_message=notice_text(compact) if compact is not None else None,
             ),
         )
 

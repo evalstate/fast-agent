@@ -2885,7 +2885,10 @@ class CompletionEngine:
 
         if subcmd == "subscribe":
             if len(completed) == 1:
-                return self._complete_event_servers(aggregator, partial, raw_partial)
+                servers = self._complete_event_servers(aggregator, partial, raw_partial)
+                if self.live_mode and len(servers) == 1 and servers[0].text == raw_partial:
+                    servers.append(Completion("", display="space for events"))
+                return servers
 
             server_name = completed[1]
             if len(completed) == 2:
@@ -2894,7 +2897,7 @@ class CompletionEngine:
                     self._schedule_event_descriptor_fetch(aggregator.events, server_name)
                     return []
                 can_push = aggregator.events.can_push(server_name)
-                return [
+                events = [
                     Completion(
                         descriptor.name,
                         start_position=-len(raw_partial),
@@ -2905,6 +2908,11 @@ class CompletionEngine:
                     if (descriptor.supports("poll") or (can_push and descriptor.supports("push")))
                     and (not partial or starts_with_casefold(descriptor.name, partial))
                 ]
+                # Live hides a single exact match. Keep the Tab edit and supply a
+                # non-inserting hint for the next step instead of an empty menu.
+                if self.live_mode and len(events) == 1 and events[0].text == raw_partial:
+                    events.append(Completion("", display="space for arguments"))
+                return events
 
             event_name = completed[2]
             preceding = completed[3:]

@@ -1044,6 +1044,46 @@ def test_payload_capping_cache_and_expanded_ceiling() -> None:
     assert len(updates) == 2
 
 
+def test_mcp_event_disclosure_in_scrollback_and_fullscreen() -> None:
+    from fast_agent.mcp.events_extension import EventOccurrence
+    from fast_agent.mcp.events_subscriptions import EventInboxItem, build_event_prompt_message
+    from fast_agent.ui.live.model import LifecycleNoticeItem
+    from fast_agent.ui.live.widgets import LifecycleWhisperWidget
+
+    event = EventInboxItem(
+        "event",
+        "sub-123",
+        "jobs",
+        "job.done",
+        occurrence=EventOccurrence(
+            event_id="ev-1",
+            name="job.done",
+            timestamp="2026-12-12T00:00:00Z",
+            data={"result": "finished"},
+        ),
+    )
+    reducer = ActivityReducer(SessionActivityStore())
+    turn = reducer.begin_wake_turn(build_event_prompt_message([event]), agent_name="dev")
+    [notice] = turn.items
+    assert isinstance(notice, LifecycleNoticeItem)
+    widget = LifecycleWhisperWidget(notice)
+    for mode in ("minimal", "detail", "calm"):
+        widget.disclosure = mode
+        [part] = render_item_parts(notice, cols=80, detail=mode)
+        for text in (part.text.plain, widget._render_header().plain):
+            assert "events · jobs/job.done" in text
+            if mode == "detail":
+                assert '"result": "finished"' in text
+                assert "subscription sub-123" in text
+            else:
+                assert "\n" not in text
+                assert text.endswith("events · jobs/job.done")
+
+    [narrow] = render_item_parts(notice, cols=18, detail="minimal")
+    assert "\n" not in narrow.text.plain
+    assert cell_len(narrow.text.plain) <= 18
+
+
 def test_auto_compact_notice_is_yellow_tidy_and_replaces_in_progress_line() -> None:
     """Auto-compact hook prefix is tidied, rendered in bold-yellow/yellow, and replaced on completion."""
     from fast_agent.ui.live.display_adapter import _tidy_auto_compact_notice

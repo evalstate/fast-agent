@@ -483,3 +483,41 @@ async def test_changed_ptc_definition_renders_changed_across_cli_and_markdown() 
     cli_all_text = _rendered(await handle_list_tools(ctx, agent_name="main", argument="--all"))
     assert "on demand · changed · 1 call" in cli_all_text
     assert "· changed" in cli_all_text
+
+
+@pytest.mark.asyncio
+async def test_tools_view_suggests_qualified_names_for_ambiguous_short_name() -> None:
+    surface = ToolSurface.direct(
+        [_tool("docs__search"), _tool("git__search"), _tool("docs__deep_search")]
+    )
+    detail = _rendered(await _run("view search", surface=surface))
+    assert "/tools view docs__search" in detail
+    assert "/tools view git__search" in detail
+    assert "deep_search" not in detail
+    assert "Input schema" not in detail
+
+    qualified = _rendered(await _run("view git__search", surface=surface))
+    assert "Input schema" in qualified
+    assert "docs__search" not in qualified
+
+
+@pytest.mark.asyncio
+async def test_tools_view_prefers_exact_names_and_preserves_unknown_queries() -> None:
+    surface = ToolSurface.direct([_tool("docs__search"), _tool("git__search"), _tool("search")])
+    assert "Tool schema: search" in _rendered(await _run("view search", surface=surface))
+    assert "Tool not found" in _rendered(await _run("view missing", surface=surface))
+
+
+@pytest.mark.asyncio
+async def test_acp_tools_view_suggests_the_visible_qualified_name() -> None:
+    agent = _SurfaceAgent(ToolSurface.direct([_tool("docs__search")]))
+    handler = SlashCommandHandler(
+        session_id="s1",
+        instance=AgentInstance(
+            app=cast("AgentApp", _AcpApp(agent)),
+            agents={"main": cast("AgentProtocol", agent)},
+            registry_version=0,
+        ),
+        primary_agent_name="main",
+    )
+    assert "/tools view docs__search" in await handler.execute_command("tools", "view search")

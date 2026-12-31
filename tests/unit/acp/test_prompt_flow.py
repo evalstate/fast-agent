@@ -131,3 +131,42 @@ async def test_run_with_status_hooks_sends_interim_update_for_tool_use() -> None
     assert agent.hook_stop_reasons == [LlmStopReason.TOOL_USE]
     assert host.status_updates == [("session-1", agent, 3)]
     assert agent.tool_runner_hooks is None
+
+
+@pytest.mark.asyncio
+async def test_prompt_locked_skips_agent_when_all_blocks_are_user_only() -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from acp.schema import Annotations, TextContentBlock
+
+    from fast_agent.acp.server.live_session_registry import ACPLiveSessionRegistry
+
+    agent = _EnvelopeAgent()
+    registry = ACPLiveSessionRegistry()
+    registry.sessions["session-1"] = cast("Any", SimpleNamespace(agents={"main": agent}, app=None))
+
+    host = SimpleNamespace(
+        _live_sessions=registry,
+        _session_lock=asyncio.Lock(),
+        _connection=None,
+        primary_agent_name="main",
+        _resolve_primary_agent_name=lambda _instance: "main",
+    )
+    flow = ACPPromptFlow(cast("PromptFlowHost", host))
+
+    response = await flow.prompt_locked(
+        prompt=[
+            TextContentBlock(
+                type="text",
+                text="Private UI-only note",
+                annotations=Annotations(audience=["user"]),
+            )
+        ],
+        session_id="session-1",
+        message_id="msg-1",
+    )
+
+    assert response.stop_reason == "end_turn"
+    assert response.field_meta == {"user_message_id": "msg-1"}
+    assert agent.requests == []

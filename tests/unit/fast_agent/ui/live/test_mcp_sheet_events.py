@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from mcp.shared.exceptions import MCPError
 from mcp.types import PromptsCapability, ServerCapabilities, ToolsCapability
 
 from fast_agent.mcp.aggregator_status import ServerStatus
@@ -21,7 +22,7 @@ from fast_agent.mcp.events_extension import (
 from fast_agent.mcp.events_subscriptions import EventSubscriptionManager
 from fast_agent.ui.events_picker import EventsPickerController
 from fast_agent.ui.live.command_io import LiveCommandIO, dispatch_live_slash_command
-from fast_agent.ui.live.picker_sheets import McpServerSheet
+from fast_agent.ui.live.picker_sheets import EventsPickerSheet, McpServerSheet
 from fast_agent.ui.live.sheet_host import KeyEvent, TextEvent
 
 if TYPE_CHECKING:
@@ -233,6 +234,62 @@ async def _open_events(
         yield sheet, manager
     finally:
         await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_rejected_empty_subscription_offers_arguments_only_for_that_event() -> None:
+    reason = "List clocks by name, or set all=true for every one of them."
+    subscribe = AsyncMock(side_effect=MCPError(-32602, reason))
+    manager = Mock(
+        subscribe=subscribe,
+        subscriptions=Mock(return_value=[]),
+        can_push=Mock(return_value=True),
+        display_server_name=lambda name: name,
+    )
+    clocks = EventDescriptor(
+        name="clocks",
+        delivery=["push"],
+        input_schema={"properties": {"clocks": {"type": "array"}, "all": {"type": "boolean"}}},
+    )
+    other = EventDescriptor(name="heartbeat", delivery=["push"])
+    sheet = EventsPickerSheet(manager=manager, descriptors_by_server={"my server": [clocks, other]})
+    first = sheet.handle(KeyEvent("enter"))
+    assert first and first.effect
+    await first.effect()
+    frame = sheet.frame()
+    assert frame.status_kind == "info"
+    assert "Enter" in frame.status and reason in frame.status
+    assert not frame.rows[0].marked
+
+    sheet.handle(KeyEvent("down"))
+    assert reason not in sheet.frame().status
+    sheet.handle(KeyEvent("up"))
+    retry = sheet.handle(KeyEvent("enter"))
+    assert retry and retry.done and retry.result
+    assert retry.result.buffer_prefill == "/events subscribe 'my server' clocks "
+    subscribe.assert_awaited_once_with("my server", "clocks", {}, wake=True, origin="user")
+
+
+@pytest.mark.asyncio
+async def test_server_events_invalid_params_can_prefill_without_retrying() -> None:
+    poll = AsyncMock(side_effect=MCPError(-32602, "Choose a filter"))
+    async with _open_events(poll=poll) as (sheet, manager):
+        await _press(sheet, KeyEvent("space"))
+        assert not manager.subscriptions()
+        assert sheet.frame().status_kind == "info"
+        assert "Choose a filter" in sheet.frame().status
+        step = sheet.handle(KeyEvent("enter"))
+        assert step and step.done and step.result == "@prefill:/events subscribe jobs heartbeat "
+        poll.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_server_events_other_subscription_errors_stay_errors() -> None:
+    poll = AsyncMock(side_effect=MCPError(-32024, "Forbidden"))
+    async with _open_events(poll=poll) as (sheet, _):
+        await _press(sheet, KeyEvent("space"))
+        assert sheet.frame().status_kind == "error"
+        assert "Forbidden" in sheet.frame().status
 
 
 @pytest.mark.asyncio

@@ -420,6 +420,11 @@
       "family": "muse",
       "status": "PTC",
       "supersedes": "tb41-muse-glimmer-15-30b-high-ptc"
+    },
+    "tb21-qwen4-35b-a3b-high-fa119-ptc-6h": {
+      "family": "qwen",
+      "status": "PTC",
+      "supersedes": "qwen4-35b-a3b-high-ptc-6h"
     }
   },
   "claims": [

@@ -73,6 +73,37 @@ To inspect your own runs, see [ATIF v2](../../../guides/atif.md#inspect-a-trajec
 - Findings are review priorities, not verdicts. Each run page shows the score if every
   flagged pass were counted as a failure.
 
+### Qwen4-35B-A3B High with PTC · fast-agent 0.11.9
+
+[High with PTC on 0.11.9](../../run/?id=tb21-qwen4-35b-a3b-high-fa119-ptc-6h)
+replaces [the 0.10.80 PTC run](../../run/?id=qwen4-35b-a3b-high-ptc-6h) on the board.
+[Compare the two runs](../../compare/?a=qwen4-35b-a3b-high-ptc-6h&b=tb21-qwen4-35b-a3b-high-fa119-ptc-6h).
+The [non-PTC result](../../run/?id=qwen4-35b-a3b-high-6h) stays current.
+
+For this pair only, we allowed a route difference: 0.11.9 adds
+`streaming_timeout=600` for provider streams. Both runs used the fixed-QEMU
+snapshot and a six-hour agent deadline. The new run served FP8 weights on
+two H200 GPUs with vLLM 0.36.0 and tensor parallelism. The score difference
+cannot be attributed to fast-agent alone.
+
+The verifier recorded 351 passes as run and 359 after we replaced 11
+unrewarded infrastructure failures. Review excluded 9 passes,
+leaving **350/445 (78.65%)**. A provider error interrupted
+`extract-moves-from-video__4CjVjoP`; its verifier zero counts.
+All 445 scored attempts have both ATIF v1.8 and v2.0 recordings.
+
+We use ATIF v2 session totals for token counts. Across 10 attempts, v2
+includes 28 failed context compaction calls that Harbor and ATIF v1 omitted.
+That adds 8,051,969 input tokens (including 7,385,344 cached tokens) and
+229,376 output tokens compared with Harbor. The scanner’s run facts follow
+Harbor. This accounting difference does not affect verifier rewards.
+
+The scan covers only the 445 scored attempts. Separately, the site’s run
+totals include recorded usage from the 11 replaced attempts where available:
+another 22,901,405 input tokens and 255,955 output tokens. Provider usage is
+complete for 444 of the 445 scored attempts, so token totals are lower bounds.
+No dollar total is available.
+
 ### Muse Glimmer 1.5 30B · 27–28 December 2026
 
 The [High run on fast-agent 0.11.6](../../run/?id=tb21-muse-glimmer-15-30b-high-fa116-ptc-6h)

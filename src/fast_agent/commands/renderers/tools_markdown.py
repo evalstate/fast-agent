@@ -20,6 +20,7 @@ from fast_agent.commands.tool_summaries import (
     ptc_settings_label,
     tool_activity_badges,
 )
+from fast_agent.mcp.common import get_resource_name, is_namespaced_name
 from fast_agent.ptc.mentions import tool_mention_token
 from fast_agent.tools.tool_surface import LARGE_STUB_TOKENS, ToolExposure
 from fast_agent.utils.markdown import escape_markdown_text, markdown_code_span
@@ -115,7 +116,23 @@ def render_tool_query_markdown(
     if surface_tool is None and name.casefold() == PTC_QUERY and surface.programmatic is not None:
         surface_tool = surface.find(surface.programmatic.tool_name)
     if surface_tool is None:
-        return None
+        # Only suggest visible tools. Display order does not determine MCP routing.
+        matches = sorted(
+            {
+                item.tool.name
+                for item in surface.tools
+                if is_namespaced_name(item.tool.name) and get_resource_name(item.tool.name) == name
+            }
+        )
+        if not matches:
+            return None
+        commands = [markdown_code_span(f"/tools view {match}") for match in matches]
+        if len(commands) == 1:
+            return f"Use the full tool name: {commands[0]}"
+        return (
+            f"Multiple tools match {markdown_code_span(name)}. Choose a full name:\n\n"
+            + "\n".join(f"- {command}" for command in commands)
+        )
 
     detail = render_tool_detail_markdown(surface_tool, surface)
     if call_counts is not None:
