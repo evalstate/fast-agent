@@ -988,14 +988,14 @@ Enable installed command plugins and configure plugin registries:
 ```yaml
 plugins:
   enabled:
-    - agent-finder
+    - usage-tracker
     - edit-assistant
   marketplace_urls:
     - "https://github.com/fast-agent-ai/card-packs"
   config:
-    agent-finder:
-      page_size: 10
-      prompt_when_multiple: true
+    usage-tracker:
+      show_cost: true
+      show_perf: false
 ```
 
 | Setting | Description | Default |
@@ -1030,6 +1030,10 @@ See [Command Plugins](../agents/plugins/) for install, update, and card-pack
 usage.
 
 ## OpenTelemetry Settings
+
+Install `fast-agent-mcp[otel]` before setting `otel.enabled` to `true`.
+See [OpenTelemetry setup](open_telemetry.md#install-the-tracing-extra) for CLI
+and Python installation instructions.
 
 ```yaml
 otel:

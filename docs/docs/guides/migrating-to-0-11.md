@@ -52,8 +52,9 @@ machine-readable response.
   [form](../mcp/elicitations.md#form-controls). In Python, use `await form(...)`
   inside Live. Remove imports of `fast_agent.ui.ELICITATION_STYLE`.
 - [Plugin commands](../agents/plugins.md#interactive-pickers) can use
-  `ctx.run_sheet` in both views. For plugins that import `prompt_toolkit`,
-  install [`fast-agent-mcp[prompt-toolkit]`](../agents/plugins.md#plugins-with-their-own-terminal-ui).
+  `ctx.run_sheet` in both views. If you use Session Finder, [update to 0.6.0
+  or later](../agents/plugins.md#plugins-with-their-own-terminal-ui) to keep
+  cross-workspace search without installing Prompt Toolkit.
 
 ## View Mode names and defaults
 

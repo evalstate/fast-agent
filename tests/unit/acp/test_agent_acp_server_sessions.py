@@ -1030,6 +1030,7 @@ async def test_unadvertised_sdk_methods_return_method_not_found() -> None:
     [
         ("session/delete", {"sessionId": "unknown"}),
         ("providers/list", {}),
+        ("quota/status", {}),
         ("logout", {}),
     ],
 )

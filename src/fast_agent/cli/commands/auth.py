@@ -962,7 +962,7 @@ def mcp_login(
     timeout_seconds: float = typer.Option(
         300.0,
         "--timeout",
-        min=1.0,
+        ge=1.0,
         help="Maximum seconds to wait for login and MCP initialization",
     ),
     config_path: str | None = typer.Option(

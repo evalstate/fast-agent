@@ -38,8 +38,8 @@ When upgrading any dependency listed below:
 
 ## `uvloop`
 
-- **Python 3.13 only (`pyproject.toml`)**: keep `uvloop==0.22.1`. Version 0.23.0
-  forwards `eager_start` to the task factory on Python 3.13, where the standard
+- **Python 3.13 only (`pyproject.toml`)**: keep `uvloop==0.22.1`. Both 0.23.0 and
+  0.24.0 forward `eager_start` to the task factory on 3.13, where the standard
   `asyncio.eager_task_factory` installed by Textual does not accept it. This
   breaks Workbench startup and shutdown. Before unifying the pins, run
   `uv run --python 3.13 pytest tests/unit/fast_agent/ui/live/test_live_nonblocking_tty_and_signatures.py`
@@ -224,11 +224,62 @@ When upgrading any dependency listed below:
 
 ---
 
+## OpenTelemetry (`otel` extra)
+
+- **OpenLLMetry import warnings (`src/fast_agent/context.py`)**: the OpenAI
+  instrumentor (0.64.2) still uses `asyncio.iscoroutinefunction` and class-based
+  Pydantic configuration. Keep the two warning filters scoped to tracing setup.
+  Check whether upstream has migrated before removing them.
+- Keep `opentelemetry-api` in core. Load the SDK, exporter and instrumentors only
+  when tracing is enabled, before changing the global provider. When upgrading,
+  check both the missing-extra error and instrumentation of the installed SDKs:
+  `uv run pytest tests/unit/fast_agent/test_context_otel.py` and
+  `uv run --extra otel pytest tests/unit/fast_agent/test_context_otel.py`.
+
+---
+
+## `tiktoken` / `tokenizers` (privacy filter)
+
+- **Offline source alignment (`src/fast_agent/privacy/tokenizer.py`)**: Hugging Face
+  `tokenizers` 1.0.1 dropped the character offsets needed for redaction. We use
+  the public `tiktoken.Encoding` API with the pinned OpenAI Privacy Filter
+  `tokenizer.json`, not `get_encoding()` (which may download a vocabulary).
+  `o200k_base` has too few special tokens and `o200k_harmony` has too many.
+  - On a model revision change, verify the ByteLevel mapping, split regex, rank
+    order, special IDs and lack of normalization, padding or injected tokens
+    **before** updating `PRIVACY_FILTER_TOKENIZER_SHA256` in `model_resolver.py`.
+    A byte round trip alone cannot establish that two models assign the same IDs.
+  - Revisit migrating to native offsets when
+    [tokenizers #2521](https://github.com/huggingface/tokenizers/issues/2521)
+    ([proposed implementation](https://github.com/huggingface/tokenizers/pull/2792))
+    ships, or if `tiktoken` provides equivalent source ranges. Only switch if it
+    simplifies maintenance enough to justify any new dependency. Compare IDs,
+    overlapping character ranges for split UTF-8, and real ONNX redactions
+    offline, including at window boundaries.
+  - Tests: run `uv run --python 3.14 --extra privacy pytest tests/unit/fast_agent/privacy/ tests/unit/fast_agent/session/test_trace_exporter.py`.
+
+---
+
+## `anyio`
+
+- **MCP OAuth cancellation (`src/fast_agent/mcp/oauth_client.py`)**: keep
+  `anyio<4.17` for now. On 4.17, native asyncio task cancellation waits for
+  `to_thread.run_sync()` to finish. Outside Live this can delay cancellation
+  for the full browser timeout or until someone pastes a callback URL.
+  Before lifting the cap, give both workers a cooperative stop signal and
+  join them on cancellation. Don't abandon a thread that can still read stdin.
+  Run `tests/unit/fast_agent/mcp/test_oauth_live_callback.py` with the candidate.
+
+---
+
 ## `httpx2` / `httpcore2` (provider and MCP clients)
 
 - **Linux system trust selection (`src/fast_agent/net/tls_trust.py`)**
-  - Mirrors HTTPCore2 2.18.0's compiled OpenSSL paths, distro bundle order and
-    verification flags. A lazy directory and an absent store both report zero
+  - Mirrors HTTPCore2 2.18.4's compiled OpenSSL paths and distro bundle order.
+    Keep `VERIFY_X509_STRICT` and `VERIFY_X509_PARTIAL_CHAIN` for Linux system
+    stores and the certifi fallback on all supported Python versions. Upstream
+    now sets both only on Python 3.13 and later.
+    A lazy directory and an absent store both report zero
     eager roots; only the latter permits fast-agent's `auto` certifi fallback.
     Used for OpenAI-compatible Chat (including Azure), all Responses adapters,
     Anthropic (direct and Vertex), Copilot inference, remote MCP (including

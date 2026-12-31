@@ -37,6 +37,9 @@ class UnsupportedACPMethods:
     async def auth_status(self, **kwargs: Any) -> Never:
         raise RequestError.method_not_found("auth/status")
 
+    async def quota_status(self, **kwargs: Any) -> Never:
+        raise RequestError.method_not_found("quota/status")
+
     async def list_providers(self, **kwargs: Any) -> Never:
         raise RequestError.method_not_found("providers/list")
 

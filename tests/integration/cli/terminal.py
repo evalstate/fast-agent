@@ -31,15 +31,10 @@ ALT_LEAVE = b"\x1b[?1049l"
 def cli(tmp_path: Path) -> _Cli:
     home = tmp_path / "home"
     home.mkdir()
-    # Dev dependencies (IPython) can mask accidental runtime imports.
-    (home / "sitecustomize.py").write_text(
-        'import sys\nsys.modules["prompt_toolkit"] = None\n', encoding="utf-8"
-    )
     # Allowlist rather than inheriting provider credentials or TUI__* overrides.
     env = {
         "PATH": os.environ["PATH"],
         "HOME": str(home),
-        "PYTHONPATH": str(home),
         "USERPROFILE": str(home),
         "XDG_CONFIG_HOME": str(home / ".config"),
         "XDG_CACHE_HOME": str(home / ".cache"),

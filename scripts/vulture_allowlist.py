@@ -235,19 +235,6 @@ _.get_json_mode
 get_file_resource
 root_info
 
-# Prompt-toolkit keybinding callbacks registered by decorator.
-focus_next_arrow
-focus_next_right
-focus_next_with_refresh
-focus_previous_arrow
-focus_previous_left
-focus_previous_with_refresh
-insert_newline_cj
-insert_newline_enter
-_remove
-submit_enter
-toggle_text_navigation_mode
-
 # Attributes owned by third-party objects or test frameworks.
 _.intra_op_num_threads
 _.linkname

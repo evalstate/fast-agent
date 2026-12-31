@@ -174,6 +174,12 @@ The default model is:
 openai/privacy-filter @ 7ffa9a043d54d1be65afb281eddf0ffbe629385b
 ```
 
+The filter reads `tokenizer.json` locally with `tiktoken`. It does not download a
+separate vocabulary. If you use `--privacy-filter-path`, keep the unmodified
+`tokenizer.json` from the revision above. A different tokenizer could move the
+redaction boundaries, so fast-agent stops before writing or uploading the trace
+if the file does not match.
+
 The default variant is `q8`, which is a good CPU default. If you do not specify a
 variant and `q8` is not cached, fast-agent can reuse another cached variant
 (`q4`, `q4f16`, or `fp16`) instead of forcing a re-download. If you specify a

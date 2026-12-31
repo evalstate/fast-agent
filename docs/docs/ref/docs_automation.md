@@ -26,6 +26,8 @@ uv run scripts/docs.py assess
 - `assets` refreshes the cast index and verifies interactive docs assets, including the vendored player.
 - `social` renders per-page Open Graph PNGs from HTML using `google-chrome`.
 - `build` verifies the committed social PNGs exist, then runs a strict Zensical build.
+  Both `build` and `serve` run a pinned Zensical version with `uv tool run`, outside
+  the project environment. Use `uv run scripts/docs.py install` to cache it before working offline.
 - `screenshot` captures the built local site and the live site for visual comparison with
   `google-chrome`.
 - `assess` runs deterministic screenshot checks for capture dimensions, blank or unstyled pages,

@@ -566,7 +566,7 @@ model_references_recommended:
   - $system.fast
 plugins:
   recommended:
-    - agent-finder
+    - edit-assistant
 ```
 
 A registry is a marketplace file that points at packs:

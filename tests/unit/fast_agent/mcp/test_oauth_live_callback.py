@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
+import threading
 from contextlib import suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING
@@ -107,6 +108,41 @@ async def test_cancellation_does_not_wait_for_the_callback_listener() -> None:
         with suppress(asyncio.CancelledError):
             await asyncio.wait_for(flow, 3)
         assert flow.cancelled()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("paste", [False, True], ids=["listener", "stdin"])
+async def test_non_live_cancellation_does_not_wait_for_user_input(
+    monkeypatch: pytest.MonkeyPatch, paste: bool
+) -> None:
+    # No external abort event: cancelling the task must not wait for the browser
+    # timeout or for a user to paste a URL. Keep the worker bounded even on failure.
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+
+    def wait_for_user(
+        _source: object, abort_event: threading.Event | None, **kwargs: object
+    ) -> str:
+        loop.call_soon_threadsafe(started.set)
+        (abort_event or release).wait(10)
+        raise OAuthFlowCancelledError("cancelled")
+
+    if paste:
+        monkeypatch.setattr(oauth_client, "_read_callback_url_with_abort", wait_for_user)
+        flow = asyncio.create_task(oauth_client._capture_pasted_oauth_callback(_context()))
+    else:
+        monkeypatch.setattr(oauth_client._CallbackServer, "wait", wait_for_user)
+        flow = asyncio.create_task(_handle_oauth_callback(_context()))
+
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        flow.cancel()
+        await asyncio.wait({flow}, timeout=3)
+        assert flow.cancelled()
+    finally:
+        release.set()
+        await asyncio.gather(flow, return_exceptions=True)
 
 
 async def _browser_returns(context: _OAuthCallbackContext, query: str) -> None:

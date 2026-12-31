@@ -78,9 +78,8 @@ default Gemini Developer API version (`v1` in SDK 3.x). For preview models or fe
 that require the beta endpoint, set `GOOGLE_GENAI_API_VERSION=v1beta`.
 Copilot routes have [separate credentials and capabilities](copilot.md).
 
-**Tracing:** The current OpenTelemetry Google instrumentor requires `google-genai <3`;
-it skips SDK-level Google spans with SDK 3.4. fast-agent's agent and MCP spans do not
-depend on that instrumentor.
+With [OpenTelemetry](../../ref/open_telemetry.md) enabled, Gemini SDK spans
+include model and token usage metadata. Message content is off by default.
 
 ## Resuming tool calls
 

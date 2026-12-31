@@ -194,7 +194,6 @@ async def _launch(
             mode = ["--no-subagents", "--no-shell", "--live", "--live-mode", "fullscreen"]
             env.update(
                 TERM="xterm-256color",
-                PROMPT_TOOLKIT_NO_CPR="1",  # PTY harness has no emulator to answer queries.
                 FAST_AGENT_DISABLE_PROGRAM_STATUS="1",
             )
         with (directory / "cli.log").open("wb") as log:

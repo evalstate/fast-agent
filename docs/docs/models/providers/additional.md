@@ -126,7 +126,7 @@ Provider-managed MCP is not supported by `openresponses`. Use the OpenAI `respon
 
 Use TensorZero when you want fast-agent to call task-specific TensorZero functions while the gateway owns model selection, fallbacks, retries, prompt templates, observability, and provider credentials.
 
-The fastest way to start is the bundled quickstart:
+The standard fast-agent install uses the gateway’s OpenAI-compatible endpoint. No TensorZero Python SDK or extra is required. To start with the bundled example:
 
 ```bash
 fast-agent quickstart tensorzero

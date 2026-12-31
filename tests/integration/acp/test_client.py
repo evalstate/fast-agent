@@ -12,6 +12,7 @@ from acp.schema import (
     EnvVariable,
     KillTerminalResponse,
     PermissionOption,
+    QuotaPool,
     ReadTextFileResponse,
     ReleaseTerminalResponse,
     RequestPermissionResponse,
@@ -246,6 +247,9 @@ class TestClient(Client):
         **kwargs: Any,
     ) -> None:
         """Ignore auth status update notifications in tests."""
+
+    async def quota_status_update(self, pools: list[QuotaPool], **kwargs: Any) -> None:
+        """Ignore unadvertised quota notifications."""
 
     async def create_elicitation(self, message: str, mode: ElicitationMode, **kwargs: Any) -> Never:
         raise RequestError.method_not_found("elicitation/create")

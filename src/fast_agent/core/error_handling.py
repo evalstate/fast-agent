@@ -26,7 +26,7 @@ def handle_error(e: Exception, error_type: str, suggestion: str | None = None) -
         details = ""
     if details:
         error_console.print("\nDetails:")
-        error_console.print(details)
+        error_console.print(details, markup=False)
     if suggestion:
         error_console.print(f"\n{suggestion}")
         error_console.print()

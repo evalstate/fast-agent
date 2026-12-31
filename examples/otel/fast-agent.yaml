@@ -28,8 +28,9 @@ logger:
   # Truncate long tool responses on the console
   truncate_tools: true
 
+# Requires fast-agent-mcp[otel]. In this checkout, run: uv run --extra otel agent.py
 otel:
-  enabled: true # Enable or disable OpenTelemetry
+  enabled: true
 
 # MCP Servers
 mcp:

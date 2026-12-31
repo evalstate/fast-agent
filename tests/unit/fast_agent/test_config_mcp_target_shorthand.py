@@ -438,6 +438,28 @@ def test_provider_managed_connector_rejects_unknown_connector_id() -> None:
     assert "connector_id must be one of:" in str(exc_info.value)
 
 
+def test_merged_mcp_server_uses_first_yaml_source_then_explicit_overrides(tmp_path) -> None:
+    path = tmp_path / "fast-agent.yaml"
+    path.write_text(
+        """\
+mcp:
+  servers:
+    first: &first {command: echo, args: [first]}
+    second: &second {command: python, args: [second]}
+    merged:
+      <<: [*first, *second]
+      args: [explicit]
+""",
+        encoding="utf-8",
+    )
+
+    settings = Settings.model_validate(load_yaml_mapping(path))
+    assert settings.mcp is not None
+    server = settings.mcp.servers["merged"]
+    assert server.command == "echo"
+    assert server.args == ["explicit"]
+
+
 def test_load_yaml_mapping_resolves_provider_access_token_env(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,

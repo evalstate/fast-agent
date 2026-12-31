@@ -14,28 +14,27 @@ classifiers = [
 ]
 requires-python = ">=3.12,<3.16"
 dependencies = [
-    "fastmcp-slim[server]==4.2.7",
+    "fastmcp-slim[server]==4.2.12",
     "mcp[skills]==2.4.1",
     "mcp-types==2.4.1",
     "pydantic-settings==2.16.4",
     "pydantic==2.14.4",
     "atif[pydantic]==2.0.0",
     "pydantic-monty==1.8.0b4",
-    "pyyaml==6.0.4",
+    "pyyaml==6.0.5",
     "rich==15.0.0",
-    "typer==0.29.3",
+    "typer==0.35.0",
     # SDK 2.x changes sampling/auth/Vertex contracts; see docs/dependency-review-2026-11-17.md.
     "anthropic[vertex]==1.17.0",
     "openai[aiohttp,realtime]==3.77.0",
     "aiohttp==3.14.5",
-    "httpx2==2.18.0",
+    # 4.17 waits for blocking MCP OAuth callback and stdin readers on cancellation.
+    "anyio>=4.10,<4.17",
+    "httpx2==2.18.4",
     "certifi>=2026.11.20",
-    "opentelemetry-exporter-otlp-proto-http==1.46.0",
-    "opentelemetry-instrumentation-openai==0.63.1; python_version >= '3.10' and python_version < '4.0'",
-    "opentelemetry-instrumentation-google-genai==1.3b0",
-    # SDK 3 is required for current Gemini models; Google OTel support is pending.
+    "opentelemetry-api>=1.45.2,<2",
     "google-genai==3.12.0",
-    "a2a-sdk==1.4.0",
+    "a2a-sdk==1.4.1",
     "email-validator==2.4.0",
     "pyperclip==1.11.0",
     "keyring==25.7.0",
@@ -44,18 +43,18 @@ dependencies = [
     "textual-image>=0.14.4",
     "python-frontmatter==1.3.0",
     "watchfiles==1.3.0",
-    "agent-client-protocol==1.1.0",
+    "agent-client-protocol==1.2.0",
     "jsonschema==4.26.0",
     "tiktoken==0.14.0",
-    # uvloop 0.23 forwards eager_start to task factories that reject it on Python 3.13.
+    # uvloop 0.23 and 0.24 forward eager_start to Textual's task factory on Python 3.13.
     "uvloop==0.22.1; platform_system != 'Windows' and python_version == '3.13'",
-    "uvloop==0.23.0; platform_system != 'Windows' and python_version != '3.13'",
+    "uvloop==0.24.0; platform_system != 'Windows' and python_version != '3.13'",
     "ruamel.yaml==0.19.1",
-    "huggingface_hub==2.8.0",
+    "huggingface_hub==2.9.0",
     "mslex==1.3.0",
-    "starlette==1.10.0",
+    "starlette==1.11.2",
     "uritemplate==4.2.0",
-    "filelock==4.3.3",
+    "filelock==4.7.0",
 ]
 
 [project.optional-dependencies]
@@ -67,14 +66,16 @@ azure = [
 bedrock = [
     "boto3>=1.44.4"
 ]
-# For TensorZero gateway support, install with: uv pip install fast-agent-mcp[tensorzero]
-tensorzero = [
-    "tensorzero>=2026.6.0"
+# Compatibility alias: TensorZero uses the built-in OpenAI-compatible gateway client.
+tensorzero = []
+otel = [
+    "opentelemetry-sdk==1.46.2",
+    "opentelemetry-exporter-otlp-proto-http==1.46.2",
+    "opentelemetry-instrumentation-openai==0.64.2",
+    "opentelemetry-instrumentation-google-genai==1.4b0",
 ]
 # Fullscreen Live includes Textual by default. Keep the extra for existing installs.
 textual = []
-# Terminal plugins which create their own prompt_toolkit application.
-prompt-toolkit = ["prompt-toolkit==3.0.53"]
 batch-parquet = [
     "duckdb>=1.4",
 ]
@@ -87,20 +88,17 @@ trackio = [
 ]
 privacy = [
     "onnxruntime>=1.32.0",
-    "tokenizers>=0.22",
     "numpy>=2.5.5",
 ]
 privacy-gpu = [
     # onnxruntime-gpu>=1.27 targets CUDA 13; its extras install the matching runtime and cuDNN.
     "onnxruntime-gpu[cuda,cudnn]>=1.32.0",
-    "tokenizers>=0.22",
     "numpy>=2.5.5",
 ]
 # For all provider support, install with: uv pip install fast-agent-mcp[all-providers]
 all-providers = [
     "azure-identity>=1.27.0",
     "boto3>=1.44.4",
-    "tensorzero>=2026.6.0"
 ]
 # Compatibility alias: PTC is included in the core install as of 0.10.53.
 ptc = []
@@ -155,18 +153,11 @@ optional-tests = ["duckdb-cli>=2.0.1"]
 dev = [
     "boto3>=1.44.4",
     "cryptography>=45",
-    "pre-commit>=4.0.1",
-    "pydantic>=2.10.4",
-    "ruamel.yaml>=0.18.0",
-    "pyyaml>=6.0.2",
-    "ruff==0.17.6",
-    "ty==1.1.0",
-    "vulture==2.16",
+    "ruff==0.17.8",
+    "ty==1.5.0",
+    "vulture==2.17",
     "pytest>=7.4.0",
     "pytest-asyncio>=0.21.1",
-    "pytest-cov>=6.1.1",
-    "ipdb>=0.13.13",
-    "zensical==0.1.5",
     "pytest-xdist>=3.8",
 ]
 
@@ -215,6 +206,17 @@ ignore=["E501"]
 "tests/*" = ["ANN"]  # Don't require type annotations in tests
 # Intentionally exercises legacy typing.List / typing.Dict stub generation
 "tests/unit/fast_agent/ptc/test_ptc_function_values.py" = ["UP006", "UP035"]
+
+# These namespaces are only available with the otel extra.
+[[tool.ty.overrides]]
+include = ["src/fast_agent/context.py"]
+
+[tool.ty.overrides.analysis]
+allowed-unresolved-imports = [
+    "opentelemetry.sdk.**",
+    "opentelemetry.exporter.**",
+    "opentelemetry.instrumentation.**",
+]
 
 [tool.uv.workspace]
 members = [

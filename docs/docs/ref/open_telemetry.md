@@ -12,13 +12,30 @@ social:
 
 ## Getting Started
 
-**fast-agent** supports OpenTelemetry, providing observability of MCP and LLM interactions. This is also a useful test/eval tool for comparing the behaviour of MCP Servers with different mixes of Tools, descriptions and models.
+OpenTelemetry traces show how fast-agent calls models and MCP tools. Tracing is off by default.
+
+### Install the tracing extra
+
+If you installed the CLI with `uv tool`, install or upgrade it with the `otel` extra:
+
+```bash
+uv tool install -U 'fast-agent-mcp[otel]'
+```
+
+For a Python project, use `uv add 'fast-agent-mcp[otel]'` or
+`pip install 'fast-agent-mcp[otel]'` in the environment that runs your agent.
+From a fast-agent source checkout, use `uv run --extra otel fast-agent ...`.
+
+The base install includes the OpenTelemetry API, but not the tracing SDK,
+OTLP exporter or provider instrumentation. If `otel.enabled` is already `true`
+when you upgrade, install the extra or set `otel.enabled` to `false` before
+starting fast-agent. Installing the extra alone does not turn on tracing.
 
 ![OpenTelemetry example](./pics/otel_router.png)
 
 ## Set up an OpenTelemetry server
 
-The first step is to set up an OpenTelemetry server. For this example, we will use [Jaeger](https://www.jaegertracing.io/) running locally with `docker-compose.yaml`. Create the following `docker-compose` file in a convenient directory:
+For this example, we will use [Jaeger](https://www.jaegertracing.io/) running locally with `docker-compose.yaml`. Create the following `docker-compose` file in a convenient directory:
 
 ```yaml title="docker-compose.yaml"
 services:
@@ -46,14 +63,24 @@ otel:
 
 Then, run your agent as normal - telemetry is transmitted by default to `http://localhost:4318/v1/traces`. From the Jaeger UI use the "Services" drop down to select **fast-agent** and click "Find Traces" to view the output.
 
-!!! note "OpenAI Responses WebSocket instrumentation"
-    With the currently pinned OpenLLMetry OpenAI instrumentation
-    (`opentelemetry-instrumentation-openai==0.62.4`), Responses API calls using the
-    WebSocket transport produce fast-agent's agent and root spans, but not the detailed
+!!! note "OpenAI instrumentation"
+    OpenAI SDK spans include prompt and completion content by default.
+    Set `TRACELOOP_TRACE_CONTENT=false` to turn off content capture in the
+    OpenAI instrumentor.
+
+    Responses API calls using fast-agent's WebSocket transport produce
+    agent and root spans, but not the detailed
     `openai.response` provider span. To capture provider metadata such as model and
     response IDs, token usage, and finish reasons, use the SDK-backed SSE transport by
     adding `transport=sse` to the model string, for example
     `responses.gpt-5.6-terra?transport=sse`.
+
+!!! note "Google Gemini instrumentation"
+    The Google GenAI SDK instrumentor captures metadata such as the model and
+    token usage for both streaming and non-streaming requests. Message content
+    is off by default. Set `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=SPAN_ONLY`
+    only if your collector may receive prompts, responses, system instructions
+    and tool definitions.
 
 !!! note "Anthropic instrumentation"
     Anthropic (including Vertex) spans are emitted natively by the `anthropic` SDK
@@ -63,4 +90,4 @@ Then, run your agent as normal - telemetry is transmitted by default to `http://
     completion content. See the `ANTHROPIC_OPEN_TELEMETRY*` environment variables in the
     Anthropic SDK documentation for further options.
 
-For full configuration settings, check the [configuration file reference](config_file/#opentelemetry-settings)
+For full configuration settings, check the [configuration file reference](config_file.md#opentelemetry-settings)

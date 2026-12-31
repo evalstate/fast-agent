@@ -13,6 +13,8 @@ if TYPE_CHECKING:
 
 DEFAULT_PRIVACY_FILTER_REPO = "openai/privacy-filter"
 DEFAULT_PRIVACY_FILTER_REVISION = "7ffa9a043d54d1be65afb281eddf0ffbe629385b"
+# The tiktoken conversion is specific to the tokenizer.json at this revision.
+PRIVACY_FILTER_TOKENIZER_SHA256 = "0614fe83cadab421296e664e1f48f4261fa8fef6e03e63bb75c20f38e37d07d3"
 # Default to int8 (q8). On CPU — the dominant deployment for trace export —
 # ORT's int8 GEMM kernels are typically faster than the q4 MatMulNBits path.
 # CUDA users should pick `q4f16` or `fp16` explicitly.

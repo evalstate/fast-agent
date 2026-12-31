@@ -35,16 +35,6 @@ def main(ctx: typer.Context) -> None:
         raise typer.Exit()
 
 
-def _validate_non_negative(value: int | None, name: str) -> None:
-    if value is not None and value < 0:
-        raise typer.BadParameter(f"{name} must be non-negative")
-
-
-def _validate_positive(value: int | None, name: str) -> None:
-    if value is not None and value <= 0:
-        raise typer.BadParameter(f"{name} must be greater than zero")
-
-
 def _fail_validation(message: str) -> None:
     typer.echo(f"Error: {message}", err=True)
     raise typer.Exit(2)
@@ -147,10 +137,7 @@ def _validate_batch_run_options(
     limit: int | None,
     offset: int | None,
     sample: int | None,
-    seed: int | None,
-    max_errors: int | None,
     parallel: int | None,
-    progress_every: int | None,
     trackio_project: str | None,
     trackio_name: str | None,
     trackio_group: str | None,
@@ -162,101 +149,6 @@ def _validate_batch_run_options(
 ) -> None:
     hf_dataset = strip_to_none(hf_dataset)
     hf_dataset_path = strip_to_none(hf_dataset_path)
-    _validate_batch_numeric_options(
-        limit=limit,
-        offset=offset,
-        sample=sample,
-        seed=seed,
-        max_errors=max_errors,
-        parallel=parallel,
-        progress_every=progress_every,
-        trackio_every=trackio_every,
-    )
-    _validate_batch_conflicting_options(
-        prompt=prompt,
-        template_source=template_source,
-        resume=resume,
-        overwrite=overwrite,
-        instruction_source=instruction_source,
-        agent_card_source=agent_card_source,
-        agent_name=agent_name,
-        schema_source=schema_source,
-        schema_model=schema_model,
-        hf_dataset=hf_dataset,
-        hf_dataset_path=hf_dataset_path,
-        export_traces_path=export_traces_path,
-        sql=sql,
-        limit=limit,
-        offset=offset,
-        sample=sample,
-        parallel=parallel,
-        trackio_project=trackio_project,
-        trackio_name=trackio_name,
-        trackio_group=trackio_group,
-        trackio_space_id=trackio_space_id,
-        trackio_server_url=trackio_server_url,
-        trackio_every=trackio_every,
-        trackio_config_json=trackio_config_json,
-        no_trackio=no_trackio,
-    )
-    _validate_local_input_exists(input_path)
-
-
-def _validate_batch_numeric_options(
-    *,
-    limit: int | None,
-    offset: int | None,
-    sample: int | None,
-    seed: int | None,
-    max_errors: int | None,
-    parallel: int | None,
-    progress_every: int | None,
-    trackio_every: int | None,
-) -> None:
-    for value, name in (
-        (limit, "--limit"),
-        (offset, "--offset"),
-        (sample, "--sample"),
-        (seed, "--seed"),
-        (max_errors, "--max-errors"),
-    ):
-        _validate_non_negative(value, name)
-    for value, name in (
-        (parallel, "--parallel"),
-        (progress_every, "--progress-every"),
-        (trackio_every, "--trackio-every"),
-    ):
-        _validate_positive(value, name)
-
-
-def _validate_batch_conflicting_options(
-    *,
-    prompt: str | None,
-    template_source: str | None,
-    resume: bool,
-    overwrite: bool,
-    instruction_source: str | None,
-    agent_card_source: str | None,
-    agent_name: str | None,
-    schema_source: str | None,
-    schema_model: str | None,
-    hf_dataset: str | None,
-    hf_dataset_path: str | None,
-    export_traces_path: Path | None,
-    sql: str | None,
-    limit: int | None,
-    offset: int | None,
-    sample: int | None,
-    parallel: int | None,
-    trackio_project: str | None,
-    trackio_name: str | None,
-    trackio_group: str | None,
-    trackio_space_id: str | None,
-    trackio_server_url: str | None,
-    trackio_every: int | None,
-    trackio_config_json: Path | None,
-    no_trackio: bool,
-) -> None:
     if prompt is not None and template_source is not None:
         _fail_validation("--prompt and --template cannot be used together")
     if resume and overwrite:
@@ -294,6 +186,7 @@ def _validate_batch_conflicting_options(
         and any(value is not None for value in trackio_detail_values)
     ):
         _fail_validation("Trackio options require --project or --trackio-project")
+    _validate_local_input_exists(input_path)
 
 
 def _home_from_context(ctx: typer.Context) -> Path | None:
@@ -529,21 +422,24 @@ def run(
         "--include-input/--no-include-input",
         help="Include the source row in each output envelope",
     ),
-    limit: int | None = typer.Option(None, "--limit", help="Maximum selected rows to process"),
-    offset: int | None = typer.Option(None, "--offset", help="Rows to skip before sampling"),
-    sample: int | None = typer.Option(None, "--sample", help="Deterministic sample size"),
+    limit: int | None = typer.Option(
+        None, "--limit", ge=0, help="Maximum selected rows to process"
+    ),
+    offset: int | None = typer.Option(None, "--offset", ge=0, help="Rows to skip before sampling"),
+    sample: int | None = typer.Option(None, "--sample", ge=0, help="Deterministic sample size"),
     sql: str | None = typer.Option(
         None,
         "--sql",
         help="DuckDB SELECT query over parquet input view named input",
     ),
-    seed: int | None = typer.Option(None, "--seed", help="Deterministic sampling seed"),
+    seed: int | None = typer.Option(None, "--seed", ge=0, help="Deterministic sampling seed"),
     resume: bool = typer.Option(False, "--resume", help="Append missing/retried rows"),
     overwrite: bool = typer.Option(False, "--overwrite", help="Replace existing output"),
     id_field: str | None = typer.Option(None, "--id-field", help="Input field used as row ID"),
     max_errors: int | None = typer.Option(
         None,
         "--max-errors",
+        ge=0,
         help="Stop after this many row-level failures",
     ),
     error_output_path: Path | None = typer.Option(
@@ -579,6 +475,7 @@ def run(
     parallel: int | None = typer.Option(
         None,
         "--parallel",
+        gt=0,
         help="Run this many local workers and merge their chunk outputs",
     ),
     work_dir: Path | None = typer.Option(
@@ -594,6 +491,7 @@ def run(
     progress_every: int | None = typer.Option(
         None,
         "--progress-every",
+        gt=0,
         help="Print progress every N processed rows per worker",
     ),
     progress: bool = typer.Option(
@@ -647,6 +545,7 @@ def run(
     trackio_every: int | None = typer.Option(
         None,
         "--trackio-every",
+        gt=0,
         help="Log Trackio aggregate progress every N processed rows",
     ),
     trackio_config_json: Path | None = typer.Option(
@@ -690,12 +589,9 @@ def run(
         limit=limit,
         offset=offset,
         sample=sample,
-        seed=seed,
         resume=resume,
         overwrite=overwrite,
-        max_errors=max_errors,
         parallel=parallel,
-        progress_every=progress_every,
         trackio_project=trackio_project,
         trackio_name=trackio_name,
         trackio_group=trackio_group,

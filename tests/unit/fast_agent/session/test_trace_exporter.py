@@ -1522,6 +1522,33 @@ def test_session_trace_exporter_requires_privacy_sanitizer_for_privacy_filter(
     assert not (tmp_path / "trace.jsonl").exists()
 
 
+@pytest.mark.parametrize("export_format", ["codex", "atif"])
+def test_privacy_filter_failure_neither_replaces_nor_uploads_trace(
+    tmp_path: Path, export_format: str
+) -> None:
+    manager, session_dir = _session(tmp_path)
+    path = tmp_path / "trace.jsonl"
+    path.write_bytes(b"previous export")
+    uploader = Mock()
+    sanitizer = Mock(spec=_FakePrivacySanitizer)
+    sanitizer.sanitize_text.side_effect = SessionExportPrivacyFilterError("token alignment failed")
+
+    with pytest.raises(SessionExportPrivacyFilterError, match="token alignment failed"):
+        _export(
+            manager,
+            session_dir,
+            path,
+            format=export_format,
+            hf_dataset="owner/dataset",
+            dataset_uploader=uploader,
+            privacy_filter=True,
+            privacy_sanitizer=sanitizer,
+        )
+
+    assert path.read_bytes() == b"previous export"
+    uploader.upload.assert_not_called()
+
+
 def test_session_trace_exporter_reports_privacy_filter_progress(tmp_path: Path) -> None:
     manager, session_dir = _session(
         tmp_path, assistant_text="done for Alice", resolved_prompt="Help Alice safely."

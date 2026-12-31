@@ -71,6 +71,7 @@ compaction:
 #   max_minutes: 30 # automatic window after the last own model request; default /warm duration
 #   interval_seconds: null # unset: derive from provider cache retention
 
+# Tracing requires the fast-agent-mcp[otel] extra.
 # otel:
 #   enabled: true
 

@@ -23,6 +23,8 @@ If you have multiple Python versions installed, pin the supported Python version
 uv tool install fast-agent-mcp -U --python 3.12
 ```
 
+For optional [OpenTelemetry tracing](../ref/open_telemetry.md#install-the-tracing-extra), install `fast-agent-mcp[otel]` instead.
+
 Verify the install:
 
 ```bash

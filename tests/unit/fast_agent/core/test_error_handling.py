@@ -9,7 +9,7 @@ def test_handle_error_prints_fast_agent_error_details(
     capsys, error_type: type[FastAgentError]
 ) -> None:
     handle_error(
-        error_type("Bad config", "Missing server"),
+        error_type("Bad config", "Install fast-agent-mcp[otel]"),
         "Configuration Error",
         "Check fast-agent.yaml",
     )
@@ -19,7 +19,7 @@ def test_handle_error_prints_fast_agent_error_details(
     assert "Configuration Error" in captured.err
     assert "Bad config" in captured.err
     assert "Details:" in captured.err
-    assert "Missing server" in captured.err
+    assert "Install fast-agent-mcp[otel]" in captured.err
     assert "Check fast-agent.yaml" in captured.err
 
 

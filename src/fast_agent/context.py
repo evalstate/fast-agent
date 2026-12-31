@@ -12,6 +12,7 @@ from opentelemetry import trace
 from pydantic import BaseModel, ConfigDict, Field
 
 from fast_agent.config import Settings, get_settings
+from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.core.executor.executor import AsyncioExecutor, Executor
 from fast_agent.core.logging.events import EventFilter, StreamingExclusionFilter
 from fast_agent.core.logging.logger import LoggingConfig, get_logger
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
     from opentelemetry.sdk.trace import TracerProvider
 
     from fast_agent.acp.acp_context import ACPContext
+    from fast_agent.config import OpenTelemetrySettings
     from fast_agent.core.executor.workflow_signal import SignalWaitCallback
     from fast_agent.mcp.mcp_connection_manager import MCPConnectionManager
     from fast_agent.session.session_manager import SessionManager
@@ -91,17 +93,48 @@ async def configure_otel(config: "Settings") -> None:
     if _otel_tracer_provider is not None:
         return
 
+    # OpenLLMetry (verified through 0.64.2) still uses asyncio.iscoroutinefunction while
+    # importing its instrumentations. Keep that Python 3.14 deprecation local to
+    # the third-party import; importing fast-agent with telemetry disabled stays clean.
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message="'asyncio.iscoroutinefunction' is deprecated.*",
+            category=DeprecationWarning,
+            module=r"opentelemetry\.instrumentation\..*\.utils",
+        )
+        warnings.filterwarnings(
+            "ignore",
+            message="Support for class-based `config` is deprecated.*",
+            category=DeprecationWarning,
+            module=r"opentelemetry\.instrumentation\.openai\..*",
+        )
+        _otel_tracer_provider = _configure_tracer_provider(config.otel)
+
+
+def _configure_tracer_provider(settings: OpenTelemetrySettings) -> TracerProvider:
+    # Import the complete tracing stack before changing process-wide state.
+    try:
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+        from opentelemetry.instrumentation.google_genai import GoogleGenAiSdkInstrumentor
+        from opentelemetry.instrumentation.openai import OpenAIInstrumentor
+        from opentelemetry.sdk.resources import Resource
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExporter
+        from opentelemetry.sdk.trace.sampling import ParentBased, TraceIdRatioBased
+    except ImportError as exc:
+        raise AgentConfigError(
+            "OpenTelemetry is enabled, but its tracing dependencies could not be loaded.",
+            "Install 'fast-agent-mcp[otel]' in this environment or set otel.enabled to false.",
+        ) from exc
+
     from opentelemetry.propagate import set_global_textmap
-    from opentelemetry.sdk.resources import Resource
-    from opentelemetry.sdk.trace import TracerProvider
-    from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExporter
-    from opentelemetry.sdk.trace.sampling import ParentBased, TraceIdRatioBased
     from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
     # Set up global textmap propagator first
     set_global_textmap(TraceContextTextMapPropagator())
 
-    service_name = config.otel.service_name
+    service_name = settings.service_name
     try:
         app_version = version("fast-agent-mcp")
     except PackageNotFoundError:
@@ -122,18 +155,16 @@ async def configure_otel(config: "Settings") -> None:
     # Create provider with resource
     tracer_provider = TracerProvider(
         resource=resource,
-        sampler=ParentBased(TraceIdRatioBased(config.otel.sample_rate)),
+        sampler=ParentBased(TraceIdRatioBased(settings.sample_rate)),
     )
 
     # Add exporters based on config
-    otlp_endpoint = config.otel.otlp_endpoint
+    otlp_endpoint = settings.otlp_endpoint
     if otlp_endpoint:
-        from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
-
         exporter = OTLPSpanExporter(endpoint=otlp_endpoint)
         tracer_provider.add_span_processor(BatchSpanProcessor(exporter))
 
-        if config.otel.console_debug:
+        if settings.console_debug:
             tracer_provider.add_span_processor(BatchSpanProcessor(ConsoleSpanExporter()))
     else:
         # Default to console exporter in development
@@ -141,30 +172,11 @@ async def configure_otel(config: "Settings") -> None:
 
     # Set as global tracer provider
     trace.set_tracer_provider(tracer_provider)
-    _otel_tracer_provider = tracer_provider
 
-    # The Anthropic SDK emits its own spans via the global tracer provider set above.
-    # OpenLLMetry (verified through 0.62.4) still uses asyncio.iscoroutinefunction while
-    # importing its instrumentations. Keep that Python 3.14 deprecation local to
-    # the third-party import; importing fast-agent with telemetry disabled stays clean.
-    with warnings.catch_warnings():
-        warnings.filterwarnings(
-            "ignore",
-            message="'asyncio.iscoroutinefunction' is deprecated.*",
-            category=DeprecationWarning,
-            module=r"opentelemetry\.instrumentation\..*\.utils",
-        )
-        warnings.filterwarnings(
-            "ignore",
-            message="Support for class-based `config` is deprecated.*",
-            category=DeprecationWarning,
-            module=r"opentelemetry\.instrumentation\.openai\..*",
-        )
-        from opentelemetry.instrumentation.google_genai import GoogleGenAiSdkInstrumentor
-        from opentelemetry.instrumentation.openai import OpenAIInstrumentor
-
-        OpenAIInstrumentor().instrument(tracer_provider=tracer_provider)
-        GoogleGenAiSdkInstrumentor().instrument(tracer_provider=tracer_provider)
+    # The Anthropic SDK emits its own spans via the global tracer provider.
+    OpenAIInstrumentor().instrument(tracer_provider=tracer_provider)
+    GoogleGenAiSdkInstrumentor().instrument(tracer_provider=tracer_provider)
+    return tracer_provider
 
 
 async def configure_logger(config: "Settings") -> None:

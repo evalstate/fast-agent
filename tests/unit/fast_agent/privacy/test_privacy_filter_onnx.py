@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import json
-from dataclasses import dataclass
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
+import tiktoken
 
 from fast_agent.privacy.privacy_filter_onnx import (
     OpenAIPrivacyFilterOnnxSanitizer,
@@ -15,82 +19,114 @@ from fast_agent.privacy.privacy_filter_onnx import (
     _resolve_onnx_execution_providers,
 )
 from fast_agent.privacy.sanitizer import RedactionSpan
+from fast_agent.privacy.tokenizer import PrivacyFilterTokenizer
 from fast_agent.session.trace_export_errors import SessionExportPrivacyFilterError
 
-
-@dataclass(slots=True)
-class _Encoding:
-    ids: list[int]
-    attention_mask: list[int]
-    offsets: list[tuple[int, int]]
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
-class _WhitespaceTokenizer:
-    """Whitespace tokenizer with leading/trailing special tokens at offset (0, 0)."""
-
-    def encode(self, text: str) -> _Encoding:
-        offsets: list[tuple[int, int]] = [(0, 0)]
-        cursor = 0
-        for part in text.split(" "):
-            start = cursor
-            end = start + len(part)
-            offsets.append((start, end))
-            cursor = end + 1
-        offsets.append((0, 0))
-        ids = list(range(len(offsets)))
-        attention_mask = [1] * len(offsets)
-        return _Encoding(ids=ids, attention_mask=attention_mask, offsets=offsets)
-
-
-class _RunWindowRecordingSanitizer(OpenAIPrivacyFilterOnnxSanitizer):
-    """Stand-in sanitizer that records each window passed to `_run_window`."""
-
-    def __init__(self) -> None:
-        self._tokenizer = _WhitespaceTokenizer()
-        self._max_window_tokens = 4
-        self._window_overlap_tokens = 1
-        self._progress_callback = None
-        self._show_redactions = False
-        self.calls: list[tuple[int, int]] = []
-
-    def _run_window(
-        self,
-        *,
-        ids: list[int],
-        attention: list[int],
-        offsets: list[tuple[int, int]],
-        text: str,
-    ) -> list[RedactionSpan]:
-        # Record the window's covered char range using only real (non-special) tokens.
-        real = [(start, end) for (start, end) in offsets if end > start]
-        if not real:
-            return []
-        char_start = real[0][0]
-        char_end = real[-1][1]
-        self.calls.append((char_start, char_end))
-        marker = "Alice"
-        index = text.find(marker, char_start, char_end)
-        if index < 0:
-            return []
-        return [
-            RedactionSpan(
-                label="private_person",
-                start=index,
-                end=index + len(marker),
-            )
-        ]
+@pytest.fixture
+def tokenizer_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    # A tiny subset of the pinned ByteLevel vocabulary, including a split emoji.
+    spec = {
+        "pre_tokenizer": {"pretokenizers": [{"pattern": {"Regex": r"\w+| ?[^\s\w]+|\s+"}}]},
+        "model": {
+            "vocab": {
+                "!": 0,
+                "hi": 3686,
+                "Ġ": 220,
+                "Ċ": 198,
+                "æĿİ": 36133,
+                "ð": 172,
+                "Ł": 253,
+                "ðŁ": 4103,
+                "ĠðŁ": 9552,
+                "¦": 99,
+                "Ĭ": 232,
+            },
+        },
+        "added_tokens": [{"content": "<|start|>", "id": 200006}],
+    }
+    path = tmp_path / "tokenizer.json"
+    data = json.dumps(spec).encode()
+    path.write_bytes(data)
+    monkeypatch.setattr(
+        "fast_agent.privacy.tokenizer.PRIVACY_FILTER_TOKENIZER_SHA256",
+        hashlib.sha256(data).hexdigest(),
+    )
+    return path
 
 
-def test_onnx_sanitizer_chunks_long_text_with_overlap() -> None:
-    sanitizer = _RunWindowRecordingSanitizer()
+def test_privacy_tokenizer_preserves_snapshot_ids_and_overlapping_offsets(
+    tokenizer_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A preset could download its own vocabulary and has different special tokens.
+    monkeypatch.setattr(tiktoken, "get_encoding", Mock(side_effect=AssertionError("preset")))
+    ids, offsets = PrivacyFilterTokenizer(tokenizer_path).encode("hi 🦊李!<|start|>\n")
 
-    spans = sanitizer.detect_spans("one two three Alice five six seven")
+    # Reference: tokenizers 0.23.3 and the published privacy-filter tokenizer.json.
+    assert ids == [3686, 9552, 99, 232, 36133, 0, 200006, 198]
+    assert offsets == [(0, 2), (2, 4), (3, 4), (3, 4), (4, 5), (5, 6), (6, 15), (15, 16)]
 
-    # Two windows: first covers tokens [one..Alice] = chars [0..19]; the
-    # overlap of 1 token slides by step=3, so window two starts at the
-    # 4th real token ("Alice") and runs to the end ("seven", char 34).
-    assert sanitizer.calls == [(0, 19), (14, 34)]
-    assert spans == [RedactionSpan(label="private_person", start=14, end=19)]
+
+def test_privacy_tokenizer_rejects_unrecognized_snapshot(tokenizer_path: Path) -> None:
+    tokenizer_path.write_text("{}", encoding="utf-8")
+    with pytest.raises(SessionExportPrivacyFilterError, match="unmodified tokenizer.json"):
+        PrivacyFilterTokenizer(tokenizer_path)
+
+
+def test_privacy_tokenizer_rejects_lossy_input(
+    tokenizer_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tokenizer = PrivacyFilterTokenizer(tokenizer_path)
+    with pytest.raises(SessionExportPrivacyFilterError, match="UTF-8"):
+        tokenizer.encode("\ud800")
+    monkeypatch.setattr(tiktoken.Encoding, "decode_tokens_bytes", lambda self, ids: [b"hi"])
+    with pytest.raises(SessionExportPrivacyFilterError, match="preserve the input bytes"):
+        tokenizer.encode("hi!")
+
+
+@pytest.mark.parametrize("prefix_length", [0, 124])
+def test_onnx_sanitizer_redacts_a_split_character_once_across_windows(
+    tokenizer_path: Path, monkeypatch: pytest.MonkeyPatch, prefix_length: int
+) -> None:
+    np = pytest.importorskip("numpy")
+    ort = pytest.importorskip("onnxruntime")
+    monkeypatch.setenv("FAST_AGENT_PRIVACY_FILTER_MAX_WINDOW_TOKENS", "128")
+    monkeypatch.setenv("FAST_AGENT_PRIVACY_FILTER_WINDOW_OVERLAP_TOKENS", "2")
+    config = {"id2label": ["O", "S-private_person"]}
+    (tokenizer_path.parent / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    session = Mock()
+    session.get_providers.return_value = ["CPUExecutionProvider"]
+    session.get_inputs.return_value = [
+        SimpleNamespace(name="input_ids"),
+        SimpleNamespace(name="attention_mask"),
+    ]
+    windows = []
+
+    def run(_outputs, inputs):
+        ids = inputs["input_ids"]
+        windows.append(ids[0].tolist())
+        assert ids.dtype == inputs["attention_mask"].dtype == np.int64
+        np.testing.assert_array_equal(inputs["attention_mask"], np.ones_like(ids))
+        # Only the last byte of 🦊 is tagged, in both windows when it crosses the seam.
+        private = ids == 232
+        return [np.stack([~private, private], axis=-1).astype(np.float32) * 10]
+
+    session.run.side_effect = run
+    monkeypatch.setattr(ort, "InferenceSession", Mock(return_value=session))
+    sanitizer = OpenAIPrivacyFilterOnnxSanitizer(tokenizer_path.parent, device="cpu")
+    prefix = "!" * prefix_length
+    result = sanitizer.sanitize_text(prefix + "hi 🦊李!")
+
+    if prefix:
+        assert windows == [[0] * 124 + [3686, 9552, 99, 232], [99, 232, 36133, 0]]
+    else:
+        assert windows == [[3686, 9552, 99, 232, 36133, 0]]
+    start = prefix_length + 3
+    assert result.spans == (RedactionSpan(label="private_person", start=start, end=start + 1),)
+    assert result.text == prefix + "hi <PRIVATE_PERSON>李!"
 
 
 def test_merge_spans_preserves_adjacent_entities() -> None:

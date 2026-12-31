@@ -131,10 +131,7 @@ async def test_handle_session_export_reports_missing_privacy_dependencies(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    monkeypatch.setattr(
-        "fast_agent.commands.handlers.session_export.missing_privacy_dependencies",
-        lambda: ["onnxruntime", "tokenizers"],
-    )
+    monkeypatch.setattr("fast_agent.privacy.dependencies.find_spec", lambda name: None)
     ctx = CommandContext(
         agent_provider=_StubAgentProvider(),
         current_agent_name="alpha",
@@ -153,8 +150,11 @@ async def test_handle_session_export_reports_missing_privacy_dependencies(
 
     assert outcome.messages
     assert outcome.messages[0].channel == "error"
-    assert "onnxruntime" in str(outcome.messages[0].text)
-    assert "fast-agent-mcp[privacy]" in str(outcome.messages[0].text)
+    message = str(outcome.messages[0].text)
+    assert "onnxruntime" in message
+    assert "numpy" in message
+    assert "tokenizers" not in message
+    assert "fast-agent-mcp[privacy]" in message
 
 
 @pytest.mark.asyncio

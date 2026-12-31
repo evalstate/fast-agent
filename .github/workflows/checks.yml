@@ -59,7 +59,7 @@ jobs:
         run: uv run scripts/lint.py
 
       - name: Run ty
-        run: uv run scripts/typecheck.py
+        run: uv run --extra otel scripts/typecheck.py
 
       - name: Check high-confidence dead code
         run: uv run scripts/deadcode.py
@@ -171,11 +171,12 @@ jobs:
         with:
           python-version: ${{ env.UV_PYTHON }}
 
-      - name: Test privacy, Parquet, DuckDB CLI and Trackio without skips
+      - name: Test tracing, privacy, Parquet, DuckDB CLI and Trackio without skips
         run: |
-          uv run --locked --group optional-tests --extra privacy --extra batch-parquet --extra trackio \
+          uv run --locked --group optional-tests --extra otel --extra privacy --extra batch-parquet --extra trackio \
             pytest -v -ra --junitxml="$RUNNER_TEMP/optional.xml" \
-            tests/unit/fast_agent/privacy/test_viterbi.py \
+            tests/unit/fast_agent/test_context_otel.py \
+            tests/unit/fast_agent/privacy/ \
             tests/unit/fast_agent/batch/test_input.py::test_parquet_rows_and_count_with_duckdb_engine \
             tests/unit/fast_agent/batch/test_duckdb_cli_encoding.py \
             tests/unit/fast_agent/batch/test_trackio_install.py

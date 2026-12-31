@@ -20,14 +20,11 @@ pytestmark = pytest.mark.integration
 PICKER_PLUGIN = """\
 async def pick(ctx):
     with ctx.terminal_interaction():
-        from prompt_toolkit.shortcuts import radiolist_dialog
+        if ctx.arguments == "MISSING":
+            import missing_picker_backend
 
-        picker = radiolist_dialog(
-            title=f"PTY_PICKER_{ctx.arguments}",
-            values=[("FIRST", "First option"), ("SECOND", "Second option")],
-        )
-        selected = await picker.run_async()
-        if selected is None:
+        selected = input(f"PTY_PICKER_{ctx.arguments}: ")
+        if not selected:
             # Exercise unwinding the handoff on an exception, not just normal exit.
             raise RuntimeError("PTY_PICK_ABORTED")
     return f"PTY_PICK_RESULT_{selected}"
@@ -92,14 +89,9 @@ def plugin_home(tmp_path: Path) -> Path:
     ("mode", "ready"),
     [("fullscreen", b"\x1b[?2004h"), ("scrollback", b"\x1b]133;B\x07")],
 )
-@pytest.mark.parametrize("with_toolkit", [False, True])
 def test_live_plugin_picker_returns_terminal_input(
-    cli: _Cli, mode: str, ready: bytes, with_toolkit: bool, plugin_home: Path
+    cli: _Cli, mode: str, ready: bytes, plugin_home: Path
 ) -> None:
-    if with_toolkit:
-        pytest.importorskip("prompt_toolkit")
-        del cli.env["PYTHONPATH"]  # Allow the dev installation's optional plugin extra.
-        cli.env["PROMPT_TOOLKIT_NO_CPR"] = "1"
     cli.env["FAST_AGENT_DISABLE_PROGRAM_STATUS"] = "1"
     with cli.terminal("go", "--live", "--live-mode", mode, session_home=plugin_home) as tty:
         tty.expect(ready)
@@ -113,18 +105,17 @@ def test_live_plugin_picker_returns_terminal_input(
         tty.send(b"\x1b")
         tty.expect(b"NATIVE_RESULT_None_here sqlite")
         tty.send(b"/pty-pick SELECT\r")
-        if with_toolkit:
-            tty.expect(b"PTY_PICKER_SELECT")
-            tty.send(b"\x1b[B\r\t\r")
-            tty.expect(b"PTY_PICK_RESULT_SECOND")
-            tty.send(b"/pty-check 1\r")
-            tty.expect(b"PTY_COMMAND_OK_1")
-            tty.send(b"/pty-pick CANCEL\r")
-            tty.expect(b"PTY_PICKER_CANCEL")
-            tty.send(b"\t\t\r")
-            tty.expect(b"PTY_PICK_ABORTED")
-        else:
-            tty.expect(b"fast-agent-mcp[prompt-toolkit]")
+        tty.expect(b"PTY_PICKER_SELECT")
+        tty.send(b"SECOND\r")
+        tty.expect(b"PTY_PICK_RESULT_SECOND")
+        tty.send(b"/pty-check 1\r")
+        tty.expect(b"PTY_COMMAND_OK_1")
+        tty.send(b"/pty-pick CANCEL\r")
+        tty.expect(b"PTY_PICKER_CANCEL")
+        tty.send(b"\r")
+        tty.expect(b"PTY_PICK_ABORTED")
+        tty.send(b"/pty-pick MISSING\r")
+        tty.expect(b"missing_picker_backend")
         tty.send(b"/pty-check handoff\r")
         tty.expect(b"CHILD_READY")
         tty.send(b"hello\r")

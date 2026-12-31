@@ -1,10 +1,9 @@
-"""Suspend Live and bind terminal plugins to the host TTY."""
+"""Suspend Live while a plugin owns the terminal."""
 
 from __future__ import annotations
 
 import os
-from contextlib import ExitStack, contextmanager, suppress
-from importlib.util import find_spec
+from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING
 
 from fast_agent.command_actions.models import TerminalInteractionUnavailable
@@ -43,21 +42,5 @@ def terminal_app_session(
         )
 
     # Restore the cooked terminal's flags before the host registers its reader again.
-    with suspend_host, preserve_tty_blocking(input_fd), ExitStack() as stack:
-        if find_spec("prompt_toolkit") is not None:
-            from prompt_toolkit.application import create_app_session
-            from prompt_toolkit.input import create_input
-            from prompt_toolkit.output import create_output
-
-            # Borrow the descriptors without going through the host's capture streams.
-            try:
-                stdin = stack.enter_context(open(input_fd, "r", encoding="utf-8", closefd=False))
-                stdout = stack.enter_context(open(output_fd, "w", encoding="utf-8", closefd=False))
-            except (OSError, ValueError) as exc:
-                raise TerminalInteractionUnavailable(
-                    "Could not open the TTY for terminal interaction"
-                ) from exc
-            stack.enter_context(
-                create_app_session(input=create_input(stdin), output=create_output(stdout))
-            )
+    with suspend_host, preserve_tty_blocking(input_fd):
         yield

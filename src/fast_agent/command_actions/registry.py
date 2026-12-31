@@ -62,13 +62,10 @@ class PluginCommandActionRegistry:
             return await registry.execute(ctx.command_name, ctx)
         except (AgentConfigError, ModuleNotFoundError) as exc:
             cause = exc.__cause__ if isinstance(exc, AgentConfigError) else exc
-            if (
-                isinstance(cause, ModuleNotFoundError)
-                and (cause.name or "").partition(".")[0] == "prompt_toolkit"
-            ):
+            if isinstance(cause, ModuleNotFoundError) and cause.name:
                 raise AgentConfigError(
-                    f"/{ctx.command_name} requires prompt_toolkit. "
-                    "Install fast-agent-mcp[prompt-toolkit] in the fast-agent environment."
+                    f"/{ctx.command_name} requires the Python module '{cause.name}'. "
+                    "Check the plugin's dependencies and fast-agent version requirements."
                 ) from exc
             raise
 

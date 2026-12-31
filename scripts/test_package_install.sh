@@ -27,8 +27,7 @@ FAST_AGENT_PYTHON="$TEST_DIR/.venv/bin/python"
 cd "$TEST_DIR"
 uv pip install --python "$FAST_AGENT_PYTHON" "${wheels[0]}"
 
-# Import the built-in dialogs in the runtime environment, without development
-# dependencies such as IPython that pull in prompt_toolkit.
+# The default wheel needs neither plugin-supplied dialogs nor the tracing SDK.
 "$FAST_AGENT_PYTHON" -I - <<'PY'
 import sys
 from importlib import import_module
@@ -38,7 +37,9 @@ from sysconfig import get_path
 
 print(f"Wheel venv: Python {sys.version.split()[0]} ({sys.executable})")
 if find_spec("prompt_toolkit") is not None:
-    raise SystemExit("The default wheel unexpectedly installed the optional prompt-toolkit extra")
+    raise SystemExit("The wheel unexpectedly installed prompt-toolkit")
+if find_spec("opentelemetry.sdk") is not None:
+    raise SystemExit("The default wheel unexpectedly installed the OpenTelemetry SDK")
 site_packages = Path(get_path("purelib")).resolve()
 for name in (
     "fast_agent.cli.__main__",
