@@ -214,7 +214,7 @@ def attach_process_program_value(
         return result
     status = metadata.get("process_status", "failed")
     exit_code = metadata.get("exit_code")
-    if status in {"failed", "unavailable"} and exit_code is None:
+    if status in {"failed", "termination_failed", "unavailable"} and exit_code is None:
         return result
     if check and status not in _SUCCESS_STATUSES:
         result.meta = {
