@@ -316,6 +316,42 @@ async def test_slash_command_mcp_uses_callbacks_not_instance_app() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["npx", "uvx"])
+async def test_slash_connect_resolves_configured_launcher_name(monkeypatch, name: str) -> None:
+    servers = {name: MCPServerSettings(command="demo-server")}
+    monkeypatch.setattr(config_module, "_settings", Settings(mcp=MCPSettings(servers=servers)))
+    app = _App()
+
+    result = await _mcp_handler(app).execute_command("connect", name)
+
+    assert f"{name} connected" in result
+    assert app.attached_configs[-1] is None
+
+
+@pytest.mark.asyncio
+async def test_slash_connect_rejects_unconfigured_npx(monkeypatch) -> None:
+    monkeypatch.setattr(config_module, "_settings", Settings(mcp=MCPSettings(servers={})))
+    app = _App()
+
+    result = await _mcp_handler(app).execute_command("connect", "npx")
+
+    assert "Connection target is required" in result
+    assert not app.attached_configs
+
+
+@pytest.mark.asyncio
+async def test_slash_mcp_connect_ignores_configured_npx(monkeypatch) -> None:
+    servers = {"npx": MCPServerSettings(command="demo-server")}
+    monkeypatch.setattr(config_module, "_settings", Settings(mcp=MCPSettings(servers=servers)))
+    app = _App()
+
+    result = await _mcp_handler(app).execute_command("mcp", "connect npx")
+
+    assert "Connection target is required" in result
+    assert not app.attached_configs
+
+
+@pytest.mark.asyncio
 async def test_slash_connect_renders_typed_acp_oauth_failure() -> None:
     handler = _mcp_handler(_OAuthFailingMcpApp())
 

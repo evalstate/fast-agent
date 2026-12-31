@@ -84,6 +84,7 @@ from fast_agent.mcp.common import (
     McpDestination,
     create_namespaced_name,
     is_namespaced_name,
+    matches_name_patterns,
 )
 from fast_agent.mcp.definition_cache_store import (
     DefinitionCacheStore,
@@ -1771,6 +1772,24 @@ class MCPAggregator(ContextDependent):
         await self._record_connection_negotiation(server_name, server_conn)
         return server_conn._callback_runtime
 
+    def _server_tool_patterns(self, server_name: str) -> list[str] | None:
+        config = self._get_server_config_for_cache(server_name)
+        return config.tools if config else None
+
+    def _visible_server_tools(self, server_name: str, tools: list[Tool]) -> list[NamespacedTool]:
+        # Keep cached snapshots complete. Filter local names before adding the display namespace.
+        patterns = self._server_tool_patterns(server_name)
+        namespace = self.server_display_name(server_name)
+        return [
+            NamespacedTool(
+                tool=tool,
+                server_name=server_name,
+                namespaced_tool_name=create_namespaced_name(namespace, tool.name),
+            )
+            for tool in tools
+            if matches_name_patterns(patterns, tool.name)
+        ]
+
     async def _discover_server_attachment(
         self,
         server_name: str,
@@ -1804,15 +1823,7 @@ class MCPAggregator(ContextDependent):
                 server_name,
                 cache_mode=cache_mode,
             )
-        namespace = self.server_display_name(server_name)
-        namespaced_tools = [
-            NamespacedTool(
-                tool=tool,
-                server_name=server_name,
-                namespaced_tool_name=create_namespaced_name(namespace, tool.name),
-            )
-            for tool in fetched_tools.tools
-        ]
+        namespaced_tools = self._visible_server_tools(server_name, fetched_tools.tools)
         self._staged_discovery_tools[server_name] = namespaced_tools
         try:
             if cache_mode == "use":
@@ -3357,7 +3368,10 @@ class MCPAggregator(ContextDependent):
             server_name = destination.server_name if discovered else None
             local_tool_name = destination.tool_name
 
-        if server_name is None:
+        # Explicit server__tool names can resolve even when absent from the catalog.
+        if server_name is None or not matches_name_patterns(
+            self._server_tool_patterns(server_name), local_tool_name
+        ):
             logger.error(f"Error: Tool '{name}' not found")
             return CallToolResult(
                 is_error=True,
@@ -3393,7 +3407,7 @@ class MCPAggregator(ContextDependent):
                 content=[TextContent(type="text", text=mismatch_error)],
             )
 
-        permission_error = await self._tool_permission_error_result(
+        permission_error = await self.tool_permission_error_result(
             local_tool_name=local_tool_name,
             server_name=display_server_name,
             namespaced_tool_name=namespaced_tool_name,
@@ -3547,7 +3561,7 @@ class MCPAggregator(ContextDependent):
                 server, event="stale_rejection" if rejected else "stale_signal"
             )
 
-    async def _tool_permission_error_result(
+    async def tool_permission_error_result(
         self,
         *,
         local_tool_name: str,
@@ -3853,20 +3867,9 @@ class MCPAggregator(ContextDependent):
                     server_name,
                     cache_mode=cache_mode,
                 )
-                new_tools = fetched.tools
-                new_namespaced_tools = [
-                    NamespacedTool(
-                        tool=tool,
-                        server_name=server_name,
-                        namespaced_tool_name=create_namespaced_name(
-                            self.server_display_name(server_name),
-                            tool.name,
-                        ),
-                    )
-                    for tool in new_tools
-                ]
+                new_tools = self._visible_server_tools(server_name, fetched.tools)
 
-                self._staged_discovery_tools[server_name] = new_namespaced_tools
+                self._staged_discovery_tools[server_name] = new_tools
                 try:
                     _, app_integration_config = await self._evaluate_app_integrations_for_server(
                         server_name,
@@ -3894,7 +3897,7 @@ class MCPAggregator(ContextDependent):
 
                     self._commit_server_tools_locked(
                         server_name,
-                        new_namespaced_tools,
+                        new_tools,
                         app_integration_config,
                         fetched,
                         is_refresh=True,
@@ -4584,7 +4587,8 @@ class MCPAggregator(ContextDependent):
                 method_name="list_tools",
                 method_args={},
             )
-            return result.tools
+            patterns = self._server_tool_patterns(s_name)
+            return [tool for tool in result.tools if matches_name_patterns(patterns, tool.name)]
 
         return await aggregator_resources.collect_from_servers(
             self, server_name, feature="tools", what="tools", fetch=fetch, log=logger

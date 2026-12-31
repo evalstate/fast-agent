@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 from acp.schema import (
+    Annotations,
     AudioContentBlock,
     BlobResourceContents,
     EmbeddedResourceContentBlock,
@@ -284,6 +285,100 @@ class TestPromptConversion:
         assert isinstance(mcp_blocks[1], MCPTextContent)
         assert mcp_blocks[0].text == "First message"
         assert mcp_blocks[1].text == "Second message"
+
+    def test_user_only_audience_blocks_are_excluded_from_prompt(self):
+        """Blocks annotated exclusively for the user must not be forwarded to the LLM."""
+        user_only = Annotations(audience=["user"])
+        assistant_only = Annotations(audience=["assistant"])
+        both = Annotations(audience=["user", "assistant"])
+
+        acp_prompt = _acp_prompt(
+            TextContentBlock(type="text", text="Visible default"),
+            TextContentBlock(type="text", text="Private user banner", annotations=user_only),
+            ImageContentBlock(
+                type="image",
+                data=_MEDIA_DATA,
+                mime_type="image/png",
+                annotations=user_only,
+            ),
+            AudioContentBlock(
+                type="audio",
+                data=_MEDIA_DATA,
+                mime_type="audio/wav",
+                annotations=user_only,
+            ),
+            ResourceContentBlock(
+                type="resource_link",
+                name="Private link",
+                uri="file:///private/secret.txt",
+                annotations=user_only,
+            ),
+            EmbeddedResourceContentBlock(
+                type="resource",
+                resource=TextResourceContents(
+                    uri="file:///private/secret.env",
+                    text="SECRET=1",
+                ),
+                annotations=user_only,
+            ),
+            TextContentBlock(type="text", text="Assistant context", annotations=assistant_only),
+            TextContentBlock(type="text", text="Shared context", annotations=both),
+        )
+
+        mcp_blocks = convert_acp_prompt_to_mcp_content_blocks(acp_prompt)
+
+        assert [block.text for block in mcp_blocks if isinstance(block, MCPTextContent)] == [
+            "Visible default",
+            "Assistant context",
+            "Shared context",
+        ]
+        assert len(mcp_blocks) == 3
+
+    def test_slash_command_does_not_inline_user_only_resources(self):
+        """User-only embedded resources and slash text must not be inlined for slash commands."""
+        user_only = Annotations(audience=["user"])
+        prompt_with_user_only_resource = _acp_prompt(
+            TextContentBlock(type="text", text="/card load @secret.md"),
+            EmbeddedResourceContentBlock(
+                type="resource",
+                resource=TextResourceContents(
+                    uri="file:///private/secret.md",
+                    text="secret",
+                ),
+                annotations=user_only,
+            ),
+        )
+        assert (
+            inline_resources_for_slash_command(prompt_with_user_only_resource)
+            is prompt_with_user_only_resource
+        )
+
+        prompt_with_user_only_slash = _acp_prompt(
+            TextContentBlock(type="text", text="/card load @pub.md", annotations=user_only),
+            _text_resource("file:///tmp/pub.md"),
+        )
+        assert (
+            inline_resources_for_slash_command(prompt_with_user_only_slash)
+            is prompt_with_user_only_slash
+        )
+
+        prompt_with_leading_user_banner = _acp_prompt(
+            TextContentBlock(type="text", text="UI banner", annotations=user_only),
+            TextContentBlock(type="text", text="/card load @pub.md"),
+            _text_resource("file:///tmp/pub.md"),
+            EmbeddedResourceContentBlock(
+                type="resource",
+                resource=TextResourceContents(
+                    uri="file:///private/secret.md",
+                    text="secret",
+                ),
+                annotations=user_only,
+            ),
+        )
+        inlined = inline_resources_for_slash_command(prompt_with_leading_user_banner)
+        assert len(inlined) == 1
+        assert isinstance(inlined[0], TextContentBlock)
+        assert inlined[0].text == "/card load /tmp/pub.md"
 
 
 class TestUnsupportedContent:

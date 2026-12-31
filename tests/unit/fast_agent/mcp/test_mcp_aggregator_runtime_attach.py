@@ -1205,3 +1205,54 @@ async def test_stdio_startup_overlaps_handshakes_but_commits_in_order(
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("patterns", "expected"),
+    [
+        (None, {"search", "get_doc", "delete"}),
+        ([], set()),
+        (["search", "get_*"], {"search", "get_doc"}),
+    ],
+)
+async def test_server_tool_filter_on_attach_and_refresh(
+    patterns: list[str] | None, expected: set[str]
+) -> None:
+    names = ["search", "get_doc", "delete"]
+
+    class DocsServer(MCPAggregator):
+        async def get_capabilities(self, server_name: str):
+            return ServerCapabilities.model_validate({"tools": {}})
+
+        async def run_on_server(self, server_name, call, *, detail_label=None, **kwargs):
+            assert detail_label == "list_tools"
+            return ListToolsResult(tools=[Tool(name=name, input_schema={}) for name in names])
+
+    config = MCPServerSettings(name="docs", command="echo", tools=patterns)
+    async with DocsServer(
+        server_names=["docs"],
+        connection_persistence=False,
+        context=_build_context({"docs": config}),
+    ) as agg:
+        assert {t.name for t in (await agg.list_tools()).tools} == {f"docs__{n}" for n in expected}
+        grouped = await agg.list_mcp_tools("docs")
+        assert {tool.name for tool in grouped.get("docs", [])} == expected
+        names.extend(["get_index", "publish"])
+        refreshed = await agg._refresh_server_tools("docs")
+        after = (
+            set(names) if patterns is None else expected | ({"get_index"} if patterns else set())
+        )
+        assert refreshed.ok and refreshed.tool_count == len(after)
+        assert {t.name for t in (await agg.list_tools()).tools} == {f"docs__{n}" for n in after}
+        if patterns is not None:
+            result = await agg.call_tool("docs__delete")
+            assert result.is_error
+            assert "not found" in str(result.content)
+
+
+def test_provider_managed_server_rejects_client_tool_filter() -> None:
+    with pytest.raises(ValueError, match="client-managed"):
+        MCPServerSettings(
+            name="docs", management="provider", url="https://example.com/mcp", tools=[]
+        )

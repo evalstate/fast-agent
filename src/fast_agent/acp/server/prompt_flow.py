@@ -78,6 +78,7 @@ class StructuredOutputRequest:
 @dataclass
 class StreamState:
     assistant_text_seen: bool = False
+    closed: bool = False
 
 
 @dataclass(slots=True)
@@ -160,6 +161,23 @@ class PromptFlowHost(Protocol):
 class ACPPromptFlow:
     def __init__(self, host: PromptFlowHost) -> None:
         self._host = host
+        self._shutting_down = False
+
+    async def shutdown_prompts(self) -> None:
+        """Stop active prompts without waiting for a disconnected client to read updates."""
+        current_task = asyncio.current_task()
+        prompt_tasks = [
+            task
+            for task in self._host._live_sessions.session_tasks.values()
+            if task is not current_task and not task.done()
+        ]
+        self._shutting_down = True
+        try:
+            for task in prompt_tasks:
+                task.cancel()
+            await asyncio.gather(*prompt_tasks, return_exceptions=True)
+        finally:
+            self._shutting_down = False
 
     async def get_prompt_lock(self, session_id: str) -> asyncio.Lock:
         """Get/create the lock used to serialize prompts for a session."""
@@ -221,6 +239,19 @@ class ACPPromptFlow:
                         session_id=session_id,
                     )
                     return PromptResponse(stop_reason=REFUSAL)
+
+                if prompt and not turn.mcp_content_blocks:
+                    logger.info(
+                        "ACP prompt contained no assistant-visible content blocks",
+                        name="acp_prompt_empty_after_filtering",
+                        session_id=session_id,
+                    )
+                    return PromptResponse(
+                        stop_reason=END_TURN,
+                        field_meta=(
+                            {"user_message_id": message_id} if message_id is not None else None
+                        ),
+                    )
 
                 slash_response = await self._maybe_handle_slash_command(
                     turn=turn,
@@ -458,29 +489,26 @@ class ACPPromptFlow:
                 llm_stop_reason=str(result.stop_reason) if result.stop_reason else None,
                 acp_stop_reason=acp_stop_reason,
             )
-
-            await self._finalize_prompt_delivery(
-                session_id=session_id,
-                response_text=response_text,
-                streaming_tasks=stream_context["streaming_tasks"],
-                assistant_text_streamed=stream_context["stream_state"].assistant_text_seen,
-                status_line_meta=status_line_meta,
-            )
-            agent_app.complete_user_turn(agent_name, user_turn_start)
-            return acp_stop_reason, status_line_meta
-        except Exception:
-            await self._cleanup_stream_listener_after_error(
-                session_id=session_id,
-                stream_listener=stream_context["stream_listener"],
-                remove_listener=stream_context["remove_listener"],
-            )
-            raise
         finally:
+            stream_context["stream_state"].closed = True
             await self._cleanup_stream_listener(
                 session_id=session_id,
                 stream_listener=stream_context["stream_listener"],
                 remove_listener=stream_context["remove_listener"],
             )
+            manager = session_state.progress_manager if session_state else None
+            tool_updates = manager.pending_stream_updates() if manager else []
+            await self._drain_stream_updates([*stream_context["streaming_tasks"], *tool_updates])
+
+        await self._finalize_prompt_delivery(
+            session_id=session_id,
+            response_text=response_text,
+            had_stream_updates=bool(stream_context["streaming_tasks"]),
+            assistant_text_streamed=stream_context["stream_state"].assistant_text_seen,
+            status_line_meta=status_line_meta,
+        )
+        agent_app.complete_user_turn(agent_name, user_turn_start)
+        return acp_stop_reason, status_line_meta
 
     @staticmethod
     def _turn_start_index(agent: Any) -> int | None:
@@ -663,7 +691,7 @@ class ACPPromptFlow:
                     await send_stream_update(chunk)
 
             def on_stream_chunk(chunk: StreamChunk) -> None:
-                if not chunk or not chunk.text:
+                if stream_state.closed or not chunk or not chunk.text:
                     return
                 if not chunk.is_reasoning:
                     stream_state.assistant_text_seen = True
@@ -741,32 +769,35 @@ class ACPPromptFlow:
 
         return {"result": result, "structured_parsed": parsed}
 
+    async def _drain_stream_updates(self, streaming_tasks: list[asyncio.Task]) -> None:
+        if not streaming_tasks:
+            return
+
+        # ACP requires pending session/update notifications before even a cancelled reply.
+        # Keep the session lock until the writes finish, including on repeated session/cancel.
+        pending = asyncio.gather(*streaming_tasks, return_exceptions=True)
+        cancelled = None
+        while not pending.done():
+            if self._shutting_down:
+                for task in streaming_tasks:
+                    task.cancel()
+            try:
+                await asyncio.shield(pending)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        if cancelled is not None:
+            raise cancelled
+
     async def _finalize_prompt_delivery(
         self,
         *,
         session_id: str,
         response_text: str,
-        streaming_tasks: list[asyncio.Task],
+        had_stream_updates: bool,
         assistant_text_streamed: bool,
         status_line_meta: dict[str, Any] | None,
         emit_empty_status_update: bool = True,
     ) -> None:
-        if streaming_tasks:
-            try:
-                await asyncio.gather(*streaming_tasks)
-                logger.debug(
-                    f"All {len(streaming_tasks)} streaming tasks completed",
-                    name="acp_streaming_complete",
-                    session_id=session_id,
-                    task_count=len(streaming_tasks),
-                )
-            except Exception as e:
-                logger.error(
-                    f"Error waiting for streaming tasks: {e}",
-                    name="acp_streaming_wait_error",
-                    exc_info=True,
-                )
-
         if not assistant_text_streamed and self._host._connection and response_text:
             try:
                 message_chunk = AgentMessageChunk(content=TextContentBlock(text=response_text))
@@ -793,7 +824,7 @@ class ACPPromptFlow:
                     exc_info=True,
                 )
         elif (
-            (assistant_text_streamed or bool(streaming_tasks))
+            (assistant_text_streamed or had_stream_updates)
             and self._host._connection
             and status_line_meta
             and emit_empty_status_update
@@ -816,24 +847,6 @@ class ACPPromptFlow:
                     name="acp_status_line_update_error",
                     exc_info=True,
                 )
-
-    async def _cleanup_stream_listener_after_error(
-        self,
-        *,
-        session_id: str,
-        stream_listener: Any,
-        remove_listener: Callable[[], None] | None,
-    ) -> None:
-        if stream_listener and remove_listener:
-            try:
-                remove_listener()
-                logger.info(
-                    "Removed stream listener after error",
-                    name="acp_streaming_cleanup_error",
-                    session_id=session_id,
-                )
-            except Exception:
-                logger.warning("Failed to remove ACP stream listener after error")
 
     async def _cleanup_stream_listener(
         self,

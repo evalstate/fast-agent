@@ -333,6 +333,9 @@ class MCPServerSettings(BaseModel):
     include_instructions: bool = True
     """Whether to include this server's instructions in the system prompt (default: True)."""
 
+    tools: list[str] | None = None
+    """Allowed local tool names or glob patterns for client-managed servers. An empty list hides all tools."""
+
     definition_cache: bool = True
     """Whether to reuse MCP tool listings in memory and persist eligible listings (default: True)."""
 
@@ -427,6 +430,8 @@ class MCPServerSettings(BaseModel):
     @model_validator(mode="after")
     def _normalize_management_specific_settings(self) -> "MCPServerSettings":
         if self.management == "provider":
+            if self.tools is not None:
+                raise ValueError("tools filtering requires a client-managed MCP server")
             validation = validate_provider_managed_server_settings(self)
             if not validation.has_exactly_one_source():
                 raise ValueError(

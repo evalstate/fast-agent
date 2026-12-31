@@ -29,6 +29,7 @@ from fast_agent.constants import (
 )
 from fast_agent.event_progress import ProgressAction
 from fast_agent.mcp.tool_result_metadata import tool_result_display_metadata
+from fast_agent.ptc.values import MediaStore, ToolCallFailed, tool_result_to_value
 from fast_agent.tools.execution_environment import (
     ShellExecution,
     ShellExecutionCallbacks,
@@ -37,6 +38,7 @@ from fast_agent.tools.execution_environment import (
     ShellExecutionResult,
     ShellRuntimeInfo,
 )
+from fast_agent.tools.invocation_context import programmatic_tool_call
 from fast_agent.tools.local_shell_executor import LocalShellExecutor
 from fast_agent.tools.process_resources import ProcessResourceSnapshot
 from fast_agent.tools.shell_display import ShellDisplayController
@@ -3491,3 +3493,37 @@ async def test_background_true_survives_full_interpreter_exit_while_foreground_t
                     os.kill(pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+
+
+@pytest.mark.asyncio
+async def test_hard_timeout_reports_environment_cancellation_failure() -> None:
+    environment = _FailedCancellationShellEnvironment()
+    runtime = _runtime(shell_environment=environment)
+    runtime.set_tool_profile("grok_shell")
+    try:
+        result = await runtime.call_tool("shell", {"command": "build", "timeout": 1})
+        metadata = shell_runtime_module.process_result_metadata(result)
+        assert result.is_error and metadata is not None
+        assert metadata["process_status"] == "termination_failed"
+        assert result.content and isinstance(result.content[0], TextContent)
+        assert "remote termination failed" in result.content[0].text
+        assert "timeout_seconds: 1" in result.content[0].text
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("check", [False, True])
+async def test_sandbox_hard_timeout_surfaces_cleanup_exception(check: bool) -> None:
+    runtime = _runtime(shell_environment=_FailedCancellationShellEnvironment())
+    runtime.set_tool_profile("grok_shell")
+    try:
+        with programmatic_tool_call("ptc-1"):
+            result = await runtime.call_tool(
+                "shell", {"command": "build", "timeout": 1, "check": check}, "ptc-1"
+            )
+        with pytest.raises(ToolCallFailed, match="remote termination failed") as exc:
+            tool_result_to_value(result, MediaStore(), name="shell")
+        assert "timeout_seconds: 1" in str(exc.value)
+    finally:
+        await runtime.close()

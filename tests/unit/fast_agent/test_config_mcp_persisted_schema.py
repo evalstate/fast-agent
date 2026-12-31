@@ -203,3 +203,23 @@ def test_get_settings_rejects_removed_mcp_ui_settings(tmp_path, removed_key: str
         match="were removed in fast-agent 0.10.*MCP Apps",
     ):
         get_settings(config_path, no_home=True)
+
+
+def test_mcp_server_tool_filters_load_from_yaml(tmp_path) -> None:
+    path = _write_config(
+        tmp_path,
+        """
+mcp:
+  servers:
+    docs:
+      command: docs-server
+      tools: ["search", "get_*"]
+    hidden:
+      target: https://example.com/mcp
+      tools: []
+""",
+    )
+    settings = get_settings(path, no_home=True)
+    assert settings.mcp is not None
+    assert settings.mcp.servers["docs"].tools == ["search", "get_*"]
+    assert settings.mcp.servers["hidden"].tools == []

@@ -470,15 +470,22 @@ class ACPToolProgressManager:
         finally:
             self._forget_call(call)
 
+    def pending_stream_updates(self) -> list[asyncio.Task[None]]:
+        """Snapshot the session's active writers before releasing the prompt lock."""
+        return [
+            call.stream.task
+            for call in self._by_call_id.values()
+            if call.stream is not None
+            and call.stream.task is not None
+            and not call.stream.task.done()
+        ]
+
     async def cleanup_session_tools(self, session_id: str) -> None:
         """Forget the session's calls and drain its pending notification writers."""
-        writers = []
+        writers = self.pending_stream_updates()
+        for writer in writers:
+            writer.cancel()
         for call in tuple(self._by_call_id.values()):
-            if call.stream is not None and call.stream.task is not None:
-                writer = call.stream.task
-                if not writer.done():
-                    writer.cancel()
-                    writers.append(writer)
             self._forget_call(call)
         if writers:
             await asyncio.gather(*writers, return_exceptions=True)

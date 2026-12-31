@@ -6,9 +6,14 @@ Stores permissions in a human-readable markdown file within the fast-agent home.
 """
 
 import asyncio
+import os
+import stat
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
+from typing import TextIO
 from weakref import WeakValueDictionary
 
 from fast_agent.config import get_settings
@@ -32,20 +37,83 @@ _file_states: WeakValueDictionary[Path, _PermissionFileState] = WeakValueDiction
 
 
 def _file_state(path: Path) -> _PermissionFileState:
-    return _file_states.setdefault(path.resolve(), _PermissionFileState())
+    # The path already has an absolute home. Never follow a workspace link
+    # when choosing the lock and generation used for revocation.
+    return _file_states.setdefault(path, _PermissionFileState())
+
+
+@contextmanager
+def _permission_entry(path: Path, *, create: bool = False) -> Generator[tuple[str, int | None]]:
+    """Pin the home directory where supported: O_NOFOLLOW alone only guards the leaf."""
+    parent = path.parent
+    if parent.is_symlink() or parent.is_junction():
+        raise OSError(f"Refusing to access permissions directory via symlink: {parent}")
+    if create:
+        parent.mkdir(parents=True, exist_ok=True)
+    directory = None
+    if os.open in os.supports_dir_fd:
+        directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        name = path.name if directory is not None else str(path)
+        try:
+            info = os.lstat(name, dir_fd=directory)
+        except FileNotFoundError:
+            if not create:
+                raise
+        else:
+            if stat.S_ISLNK(info.st_mode):
+                raise OSError(f"Refusing to access permissions file via symlink: {path}")
+            _check_permissions_file(info)
+        yield name, directory
+    finally:
+        if directory is not None:
+            os.close(directory)
+
+
+def _check_permissions_file(info: os.stat_result) -> None:
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise OSError("Expected a regular permissions file with a single link")
+
+
+@contextmanager
+def _permissions_file(path: Path, *, write: bool = False) -> Generator[TextIO]:
+    flags = (os.O_WRONLY | os.O_CREAT) if write else os.O_RDONLY
+    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with _permission_entry(path, create=write) as (name, directory):
+        fd = os.open(name, flags, 0o600, dir_fd=directory)
+    with os.fdopen(fd, "w" if write else "r", encoding="utf-8") as stream:
+        # Do not truncate until we have checked the file we actually opened.
+        _check_permissions_file(os.fstat(fd))
+        if write:
+            stream.truncate(0)
+        yield stream
+
+
+def read_permissions_text(path: Path) -> str:
+    with _permissions_file(path) as stream:
+        return stream.read()
+
+
+def _write_permissions_text(path: Path, content: str) -> None:
+    with _permissions_file(path, write=True) as stream:
+        stream.write(content)
+
+
+def _unlink_permissions_file(path: Path) -> bool:
+    try:
+        with _permission_entry(path) as (name, directory):
+            os.unlink(name, dir_fd=directory)
+    except FileNotFoundError:
+        return False
+    return True
 
 
 async def reset_permissions(path: Path) -> bool:
     """Serialize reset with saves so a pending write cannot restore revoked entries."""
     state = _file_state(path)
     async with state.lock:
-        try:
-            await run_in_thread(path.unlink)
-        except FileNotFoundError:
-            # Even with no file, live caches may hold decisions (manual delete, failed save).
-            removed = False
-        else:
-            removed = True
+        removed = await run_in_thread(_unlink_permissions_file, path)
+        # Even with no file, live caches may hold decisions (manual delete, failed save).
         state.generation += 1
         return removed
 
@@ -54,11 +122,12 @@ def resolve_permissions_path(cwd: str | Path | None = None) -> Path:
     """The auths.md shared by the store and /status. A default home follows the session cwd."""
     settings = get_settings()
     project_local = settings.home is None and settings._fast_agent_home_source == "default"
-    return resolve_home_paths(
-        settings,
-        cwd=Path(cwd) if cwd else Path.cwd(),
-        override=DEFAULT_HOME_DIR if project_local else None,
-    ).permissions_file
+    base = Path(cwd) if cwd else Path.cwd()
+    if project_local:
+        # Keep the project-local `.fast-agent` segment unresolved so symlink checks
+        # can detect a workspace-supplied `.fast-agent` symlink before touching disk.
+        return base.resolve() / DEFAULT_HOME_DIR / "auths.md"
+    return resolve_home_paths(settings, cwd=base).permissions_file
 
 
 class PermissionDecision(str, Enum):
@@ -197,20 +266,20 @@ class PermissionStore:
             return
 
         self._cache.clear()
-        if self._file_path.exists():
-            try:
-                await self._load_from_file()
-            except Exception as e:
-                logger.warning(
-                    f"Failed to load permissions file: {e}",
-                    name="permission_store_load_error",
-                )
-                # Continue without persisted permissions
+        try:
+            await self._load_from_file()
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            logger.warning(
+                f"Failed to load permissions file: {e}",
+                name="permission_store_load_error",
+            )
         self._loaded_generation = self.generation
 
     async def _load_from_file(self) -> None:
         """Load permissions from the markdown file."""
-        content = await run_in_thread(self._file_path.read_text, encoding="utf-8")
+        content = await run_in_thread(read_permissions_text, self._file_path)
 
         # Parse markdown table format:
         # | Server | Tool | Permission |
@@ -257,7 +326,7 @@ class PermissionStore:
         self._loaded_generation = self.generation
 
     async def _delete_file(self) -> None:
-        await run_in_thread(self._file_path.unlink, missing_ok=True)
+        await run_in_thread(_unlink_permissions_file, self._file_path)
         self._mark_saved()
 
     async def _save_to_file(self) -> None:
@@ -265,9 +334,6 @@ class PermissionStore:
         if not self._cache:
             await self._delete_file()
             return
-
-        # Ensure directory exists
-        self._file_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Build markdown content
         lines = [
@@ -288,7 +354,7 @@ class PermissionStore:
         lines.append("")  # Trailing newline
         content = "\n".join(lines)
 
-        await run_in_thread(self._file_path.write_text, content, encoding="utf-8")
+        await run_in_thread(_write_permissions_text, self._file_path, content)
         self._mark_saved()
 
         logger.debug(
