@@ -181,11 +181,18 @@ async def test_permission_store_rejects_symlinked_file_and_directory(
 
     status_out = await _handler(ws_file_link).execute_command("status", "auth")
     assert "do-not-overwrite" not in status_out
+    assert str(outside_file) not in status_out
     assert "symlink" in status_out.lower()
 
     reset_out = await _handler(ws_file_link).execute_command("status", "authreset")
     assert "symlink" in reset_out.lower()
     assert outside_file.exists()
+
+    # A failed save can leave a live in-memory decision. Once the symlink is
+    # removed, resetting the same workspace must still revoke that decision.
+    store.file_path.unlink()
+    await _handler(ws_file_link).execute_command("status", "authreset")
+    assert await store.get("server", "tool") is None
 
     # Case 2: symlinked .fast-agent directory pointing outside the workspace
     outside_auths = outside_dir / "auths.md"
@@ -205,3 +212,16 @@ async def test_permission_store_rejects_symlinked_file_and_directory(
     reset_dir_out = await _handler(ws_dir_link).execute_command("status", "authreset")
     assert "symlink" in reset_dir_out.lower()
     assert outside_auths.exists()
+
+
+@pytest.mark.asyncio
+async def test_permission_store_does_not_read_or_truncate_shared_files(tmp_path: Path) -> None:
+    store = PermissionStore(cwd=tmp_path)
+    store.file_path.parent.mkdir(parents=True, exist_ok=True)
+    original = tmp_path / "shared.md"
+    original.write_text("private contents", encoding="utf-8")
+    store.file_path.hardlink_to(original)
+
+    assert "private contents" not in await _handler(tmp_path).execute_command("status", "auth")
+    await store.set("server", "tool", PermissionDecision.ALLOW_ALWAYS)
+    assert original.read_text(encoding="utf-8") == "private contents"

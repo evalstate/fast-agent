@@ -123,36 +123,16 @@ def handle_status_auth(handler: "SlashCommandHandler") -> str:
     if handler._no_home:
         return "Permissions are disabled in --no-home mode."
     auths_path = _session_permissions_path(handler)
-    resolved_path = auths_path.resolve()
-
-    if (
-        not auths_path.is_symlink()
-        and not auths_path.parent.is_symlink()
-        and not auths_path.exists()
-    ):
-        summary = build_permissions_summary(
-            heading=heading,
-            message="No permissions set",
-            path=str(resolved_path),
-        )
-        return render_permissions_markdown(summary)
-
     try:
         content = read_permissions_text(auths_path)
         message = strip_to_none(content) or "No permissions set"
-        summary = build_permissions_summary(
-            heading=heading,
-            message=message,
-            path=str(resolved_path),
-        )
-        return render_permissions_markdown(summary)
+    except FileNotFoundError:
+        message = "No permissions set"
     except Exception as exc:
-        summary = build_permissions_summary(
-            heading=heading,
-            message=f"Failed to read permissions file: {exc}",
-            path=str(resolved_path),
-        )
-        return render_permissions_markdown(summary)
+        message = f"Failed to read permissions file: {exc}"
+
+    summary = build_permissions_summary(heading=heading, message=message, path=str(auths_path))
+    return render_permissions_markdown(summary)
 
 
 async def handle_status_authreset(handler: "SlashCommandHandler") -> str:
@@ -160,7 +140,6 @@ async def handle_status_authreset(handler: "SlashCommandHandler") -> str:
     if handler._no_home:
         return "Permissions are disabled in --no-home mode."
     auths_path = _session_permissions_path(handler)
-    resolved_path = auths_path.resolve()
     try:
         removed = await reset_permissions(auths_path)
         message = (
@@ -169,5 +148,5 @@ async def handle_status_authreset(handler: "SlashCommandHandler") -> str:
     except Exception as exc:
         message = f"Failed to remove permissions file: {exc}"
 
-    summary = build_permissions_summary(heading=heading, message=message, path=str(resolved_path))
+    summary = build_permissions_summary(heading=heading, message=message, path=str(auths_path))
     return render_permissions_markdown(summary)
