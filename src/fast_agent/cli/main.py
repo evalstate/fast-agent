@@ -60,6 +60,7 @@ LAZY_SUBCOMMANDS: dict[str, str] = {
     "demo": "fast_agent.cli.commands.demo:app",
     "discover": "fast_agent.cli.commands.discover:app",
     "export": "fast_agent.cli.commands.export:app",
+    "update": "fast_agent.cli.commands.update:app",
 }
 
 LAZY_SUBCOMMAND_HELP: dict[str, str] = {
@@ -81,6 +82,7 @@ LAZY_SUBCOMMAND_HELP: dict[str, str] = {
     "scaffold": "Initialize a new FastAgent project with configuration files and example agent.",
     "serve": "Expose fast-agent to clients over MCP (http or stdio), ACP, or A2A, without writing an agent.py file",
     "session": "Maintain persisted sessions.",
+    "update": "Update fast-agent to the latest version.",
     "skills": (
         "Manage skills (list/available/search/add/remove/update). Add supports marketplace "
         "selectors, GitHub URLs, GitHub paths, and local paths."

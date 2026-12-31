@@ -11,16 +11,22 @@ social:
 Getting started with **`fast-agent`** requires Python 3.12 or newer and
 [`uv`](https://docs.astral.sh/uv/).
 
-Install or upgrade the CLI:
+For a first-time installation, install the CLI:
 
 ```bash
 uv tool install fast-agent-mcp -U
 ```
 
-If you have multiple Python versions installed, pin the supported Python version:
+If you have multiple Python versions installed, pin the supported Python version for the first-time install:
 
 ```bash
 uv tool install fast-agent-mcp -U --python 3.12
+```
+
+After installation, upgrade fast-agent with:
+
+```bash
+fast-agent update
 ```
 
 Verify the install:

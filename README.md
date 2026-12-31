@@ -20,7 +20,7 @@
 Requires Python 3.12+ and [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
-# Install or upgrade the CLI
+# First-time install
 uv tool install -U fast-agent-mcp
 
 # Verify providers, OAuth, and terminal capabilities
@@ -28,6 +28,12 @@ fast-agent check
 
 # Start an interactive coding session with shell access
 fast-agent -x
+```
+
+After installation, upgrade fast-agent with:
+
+```bash
+fast-agent update
 ```
 
 Common launch flags:
