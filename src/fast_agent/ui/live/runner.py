@@ -151,7 +151,11 @@ def _drain_queued_startup_notices(reducer: ActivityReducer) -> None:
                 continue
             remaining_lines.append(line)
         if remaining_lines:
-            reducer.add_notice("info", "\n".join(remaining_lines))
+            body = "\n".join(remaining_lines)
+            # Preserve command styling when the notice survived release filtering intact.
+            reducer.add_notice(
+                "info", notice if isinstance(notice, Text) and notice.plain == body else body
+            )
 
 
 def _snapshot_and_bind_agent_display(

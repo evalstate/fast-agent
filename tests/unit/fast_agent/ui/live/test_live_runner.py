@@ -326,6 +326,49 @@ def test_live_startup_drains_notices_queued_by_cli(monkeypatch: pytest.MonkeyPat
     assert startup_notices._startup_notices == []
 
 
+@pytest.mark.asyncio
+async def test_styled_startup_line_matches_command_output_without_dismissing_splash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rich.text import Text
+
+    from fast_agent.commands.results import CommandMessage
+    from fast_agent.ui import startup_notices
+    from fast_agent.ui.live.command_io import LiveCommandIO
+    from fast_agent.ui.live.renderers import render_item_parts
+    from fast_agent.ui.live.widgets import ChromeStatic, PayloadStatic
+    from fast_agent.ui.live.workbench_app import WorkbenchApp
+
+    summary = Text.assemble("clocks", (" connected · ", "dim"), ("38", "bold bright_cyan"))
+    monkeypatch.setattr(startup_notices, "_startup_notices", [summary])
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    _drain_queued_startup_notices(reducer)
+    assert store.show_startup_screen
+    [notice] = store.pre_turn_notices
+
+    app = WorkbenchApp(store=store, reducer=reducer)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        banner = app.query_one("#startup-screen")
+        header = app.query_one("#whisper-header", ChromeStatic)
+        assert header.content_region.x == 0
+        assert header.region.y == banner.region.bottom + 1
+
+        await LiveCommandIO(store=store, reducer=reducer).emit(CommandMessage(text=summary))
+        await pilot.pause()
+        assert not app.query("#startup-screen")
+        command_body = app.query_one("#prose-segments PayloadStatic", PayloadStatic)
+        assert header.content_region.x == command_body.content_region.x == 0
+        assert header.render() == command_body.render()
+
+    [command] = store.turns[-1].items
+    [expected] = render_item_parts(command, cols=80)
+    [scrollback] = render_item_parts(notice, cols=80)
+    assert scrollback.text == expected.text
+    assert scrollback.text.plain == summary.plain
+
+
 def test_attach_and_restore_displays_covers_agent_and_llm() -> None:
     agent = _make_fake_agent()
     orig_a = agent.display

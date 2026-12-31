@@ -889,6 +889,13 @@ async def _run_cli_flow(
             if request.is_repl:
                 if cli_runtime_quiet(request):
                     listen_for_plain_repl_interrupts(stack)
+                elif request.server_list:
+                    from fast_agent.commands.handlers.mcp_runtime import startup_connect_summaries
+                    from fast_agent.ui.startup_notices import queue_startup_notice
+
+                    agent = agent_app._agent(request.target_agent_name)
+                    for summary in await startup_connect_summaries(agent, request.server_list):
+                        queue_startup_notice(summary)
                 # A normal UI exit must not mark the run failed or mask a writer error.
                 with suppress(PromptExitError):
                     await _run_interactive_with_interrupt_recovery(

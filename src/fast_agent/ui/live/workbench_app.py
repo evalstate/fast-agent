@@ -431,6 +431,10 @@ class WorkbenchApp(FullscreenApp[str | None]):
     #transcript-scroll ExpandableCard, #transcript-scroll EarlierTurnsBanner {
         padding-left: 1;
     }
+    /* Styled startup output has no focus rail and aligns with command output. */
+    #transcript-scroll > LifecycleWhisperWidget.-rich {
+        padding-left: 0;
+    }
     #transcript-scroll ExpandableCard:focus, #transcript-scroll EarlierTurnsBanner:focus {
         padding-left: 0;
         border-left: wide ansi_cyan;
@@ -451,6 +455,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
         height: auto;
         padding: 1 0 0 0;
         background: ansi_default;
+    }
+    #startup-screen.-with-notices {
+        margin-bottom: 1;
     }
     #inspector-panel {
         display: none;
@@ -1748,6 +1755,8 @@ class WorkbenchApp(FullscreenApp[str | None]):
             self._earlier_banner = None
 
         self._sync_startup_screen(scroll)
+        if self._startup_screen is not None:
+            self._startup_screen.set_class(bool(visible_notices), "-with-notices")
 
         first_existing_turn: TranscriptTurnContainer | None = None
         for turn in windowed_turns:
@@ -1763,6 +1772,8 @@ class WorkbenchApp(FullscreenApp[str | None]):
                     notice,
                     disclosure=self.disclosure,
                 )
+                if notice.rich_text is not None:
+                    widget.add_class("-rich")
                 self._notice_widgets[notice.item_id] = widget
                 if first_existing_turn is not None:
                     scroll.mount(widget, before=first_existing_turn)

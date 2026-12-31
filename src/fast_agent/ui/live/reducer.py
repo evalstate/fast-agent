@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 from urllib.parse import unquote, urlparse
 
+from fast_agent.constants import EVENTS_TOOL_NAME
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.queued_input import QueuedSteer
 from fast_agent.history.tool_activities import provider_tool_uses
@@ -888,6 +889,18 @@ def _infer_tool_verb_and_subject(
         subj = f"{action} {pid}".strip() if pid else action
         return verb, subj
 
+    if not server_name and lower == EVENTS_TOOL_NAME:
+        action = a.get("action")
+        if action in ("list", "status", "subscribe", "unsubscribe"):
+            target = ""
+            if action == "subscribe":
+                target = "/".join(str(a[k]) for k in ("server", "name") if a.get(k))
+            elif action == "unsubscribe":
+                target = a.get("id") or ""
+            elif action == "list":
+                target = a.get("server") or ""
+            return "call", f"{tool_name} {action} {_compact_val(target, max_len=60)}".rstrip()
+
     if lower == "read_mcp_skill":
         return "skill", _infer_mcp_skill_subject(a, server_name, tool_name)
 
@@ -1597,12 +1610,17 @@ class ActivityReducer:
     def add_notice(
         self,
         kind: Literal["hc_notice", "compaction", "mcp_notice", "web", "info", "warning", "error"],
-        message: str,
+        message: str | Text,
         *,
         target_turn: TurnRecord | None = None,
     ) -> LifecycleNoticeItem:
         """Append a lifecycle notice, coalescing identical consecutive notices."""
-        clean_msg = sanitize_display_text(message, preserve_newlines=False)
+        if isinstance(message, str):
+            rich_text = None
+            clean_msg = sanitize_display_text(message, preserve_newlines=False)
+        else:
+            rich_text = sanitize_rich_text_ansi16(message)
+            clean_msg = rich_text.plain
         target_turn = target_turn or self.store.active_turn
         if target_turn is None and kind == "compaction" and self.store.turns:
             last_t = self.store.turns[-1]
@@ -1618,6 +1636,7 @@ class ActivityReducer:
                 isinstance(tail, LifecycleNoticeItem)
                 and tail.kind == kind
                 and tail.message == clean_msg
+                and tail.rich_text == rich_text
             ):
                 tail.count += 1
                 tail.timestamp = time.time()
@@ -1631,6 +1650,7 @@ class ActivityReducer:
             turn_id=target_turn.turn_id if target_turn is not None else None,
             kind=kind,
             message=clean_msg,
+            rich_text=rich_text,
             count=1,
         )
         if target_turn is not None:

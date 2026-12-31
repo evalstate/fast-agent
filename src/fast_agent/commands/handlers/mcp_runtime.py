@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import (
@@ -23,12 +23,14 @@ from fast_agent.mcp.connect_targets import (
     render_normalized_target,
     resolve_connect_auth_token,
 )
+from fast_agent.mcp.events_extension import server_supports_mcp_events
 from fast_agent.mcp.failures import (
     MCPFailureSurface,
     classify_mcp_failure,
     render_mcp_failure,
 )
 from fast_agent.mcp.mcp_aggregator import MCPAttachOptions, MCPAttachResult, MCPDetachResult
+from fast_agent.mcp.tasks_extension import server_supports_tasks
 from fast_agent.tools.tool_surface import CachedToolSurfaceProvider, ToolSurfaceProvider
 from fast_agent.utils.commandline import join_commandline
 from fast_agent.utils.count_display import format_count_parts
@@ -39,6 +41,7 @@ if TYPE_CHECKING:
     from fast_agent.commands.context import CommandContext
     from fast_agent.config import MCPServerSettings
     from fast_agent.mcp.oauth_client import OAuthEvent
+    from fast_agent.tools.tool_surface import ToolSurface
 
 
 _McpConnectRuntimeMode: TypeAlias = McpConnectMode
@@ -312,9 +315,52 @@ async def _server_tools_via_search(
         surface = await agent.tool_surface()
     else:
         return False
+    return server_name in _deferred_sources(surface)
+
+
+def _deferred_sources(surface: ToolSurface) -> set[str]:
     if surface.programmatic is None:
-        return False
-    return any(tool.source == server_name for tool in surface.programmatic_functions(deferred=True))
+        return set()
+    return {tool.source for tool in surface.programmatic_functions(deferred=True) if tool.source}
+
+
+async def startup_connect_summaries(agent: object, server_names: Sequence[str]) -> list[Text]:
+    """Describe CLI-requested attachments without connecting or refreshing any servers."""
+    aggregator = getattr(agent, "aggregator", None)
+    if aggregator is None:
+        return []
+    statuses = {
+        status.server_key or status.server_name: status
+        for status in aggregator.cached_server_status().values()
+    }
+    deferred = (
+        _deferred_sources(await agent.cached_tool_surface())
+        if isinstance(agent, CachedToolSurfaceProvider)
+        else set()
+    )
+    summaries = []
+    for key in dict.fromkeys(server_names):
+        status = statuses.get(key)
+        if status is None or status.is_connected is False:
+            continue
+        capabilities = aggregator.cached_capabilities(key)
+        summaries.append(
+            _format_connect_summary(
+                server_name=status.server_name,
+                verb="connected" if status.is_connected else "attached",
+                counts=_McpAttachCounts(
+                    tools_added_count=status.tools_count or 0,
+                    prompts_added_count=status.prompts_count or 0,
+                    tools_refreshed_count=0,
+                    prompts_refreshed_count=0,
+                    skills_count=status.skills_count,
+                ),
+                tools_via_search=status.server_name in deferred,
+                events_supported=server_supports_mcp_events(capabilities),
+                tasks_supported=server_supports_tasks(capabilities),
+            )
+        )
+    return summaries
 
 
 def _agent_has_tool_cache_tags(

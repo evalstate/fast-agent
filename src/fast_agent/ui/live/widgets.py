@@ -2738,7 +2738,7 @@ class PeerCardWidget(ExpandableCard):
 
 
 class LifecycleWhisperWidget(ExpandableCard):
-    """Step-aligned lifecycle/compaction whisper; expandable when compaction carries a summary."""
+    """Step-aligned notice with optional compaction details or an MCP event payload."""
 
     _header_selector = "#whisper-header"
     _click_toggle_ids = ("whisper-header",)
@@ -2804,11 +2804,17 @@ class LifecycleWhisperWidget(ExpandableCard):
             return ""
         return sanitize_display_text(delta.archive_file, preserve_newlines=False).strip()
 
+    def _has_event_payload(self) -> bool:
+        compact = self.item.compact_message
+        return compact is not None and compact != self.item.message
+
     def has_expandable_body(self) -> bool:
-        return bool(self._summary_text() or self._archive_text())
+        return bool(self._has_event_payload() or self._summary_text() or self._archive_text())
 
     def _show_body(self) -> bool:
-        return bool(self.item.expanded and self.has_expandable_body())
+        if self.item.expanded is None:
+            return self.disclosure == "detail" and self._has_event_payload()
+        return self.item.expanded and self.has_expandable_body()
 
     def _is_card_open(self) -> bool:
         return self._show_body()
@@ -2827,6 +2833,7 @@ class LifecycleWhisperWidget(ExpandableCard):
             self.item.kind,
             self.item.message,
             self.item.compact_message,
+            _text_cache_key(self.item.rich_text) if self.item.rich_text is not None else None,
             self.item.count,
             self.item.expanded,
             delta,
@@ -2932,9 +2939,13 @@ class LifecycleWhisperWidget(ExpandableCard):
 
     def _render_header(self, *, focused: bool | None = None) -> Text:
         cols = max(24, self.content_region.width or self.size.width or 80)
+        if self.item.rich_text is not None:
+            [part] = render_item_parts(self.item, cols=cols, detail=self.disclosure)
+            return part.text
         is_focused = self.has_focus if focused is None else focused
         has_body = self.has_expandable_body()
         depth = self._depth
+        continuation: list[Text] = []
         if self.item.compaction is None:
             g = resolve_glyph_set()
             glyph, slot = {
@@ -2947,8 +2958,14 @@ class LifecycleWhisperWidget(ExpandableCard):
                 "error": (g.fail, "state.fail"),
             }.get(self.item.kind, (g.done_dot, "muted"))
             hang_w = depth + 3
+            if self._show_body():
+                message = self.item.message.partition("\n")[0]
+            else:
+                # Keep warnings and task updates visible even when folded in Detailed.
+                detail = "minimal" if has_body else self.disclosure
+                message = notice_message(self.item, detail, cols - hang_w)
             msg_text = Text(
-                notice_message(self.item, self.disclosure, cols - hang_w),
+                message,
                 style=resolve_style(
                     "role.system"
                     if self.item.kind == "compaction"
@@ -2957,20 +2974,12 @@ class LifecycleWhisperWidget(ExpandableCard):
             )
             if self.item.count > 1:
                 msg_text.append(f" ×{self.item.count}", style=resolve_style("muted"))
-            gutter_pad = " " * (depth + 1)
             wrapped = _wrap_cell_text(msg_text, max(8, cols - hang_w)) or [Text()]
-            out = Text()
-            for idx_ln, ln in enumerate(wrapped):
-                if idx_ln == 0:
-                    out.append(gutter_pad)
-                    out.append(f"{glyph} ", style=resolve_style(slot))
-                else:
-                    out.append("\n" + (" " * hang_w))
-                out.append_text(ln)
-            return out
-
-        inner_cols = max(16, cols - depth - 1)
-        raw_lines = self._format_lines(self.item, disclosure=self.disclosure, cols=inner_cols)
+            raw_lines = [Text.assemble((f"{glyph} ", resolve_style(slot)), wrapped[0])]
+            continuation = [Text.assemble(" " * hang_w, ln) for ln in wrapped[1:]]
+        else:
+            inner_cols = max(16, cols - depth - 1)
+            raw_lines = self._format_lines(self.item, disclosure=self.disclosure, cols=inner_cols)
         decorated = _decorate_step_rows(
             raw_lines,
             cols=cols,
@@ -2982,10 +2991,12 @@ class LifecycleWhisperWidget(ExpandableCard):
             g=resolve_glyph_set(),
             no_color=no_color_enabled(),
         )
-        return Text("\n").join(decorated)
+        return Text("\n").join(decorated + continuation)
 
     def _render_body(self) -> Text:
         cols = max(24, self.content_region.width or self.size.width or 80)
+        if self._has_event_payload():
+            return Text(self.item.message.partition("\n")[2], style=resolve_style("muted"))
         if self.item.compaction is None:
             return Text()
         summary = self._summary_text()
@@ -3004,7 +3015,7 @@ class LifecycleWhisperWidget(ExpandableCard):
     def toggle_expanded(self) -> None:
         if not self.has_expandable_body():
             return
-        self.item.expanded = not self.item.expanded
+        self.item.expanded = not self._show_body()
         self.refresh_from_item(self.item, force=True)
 
     def _handle_card_extra_key(self, event: events.Key) -> None:

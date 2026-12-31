@@ -61,6 +61,20 @@ def test_go_fullscreen_repl(
         assert tty.output.count(ALT_ENTER) == tty.output.count(ALT_LEAVE) == 1, tty.tail()
 
 
+@pytest.mark.parametrize("mode", ["fullscreen", "scrollback"])
+def test_repl_shows_connected_server_summary_at_startup(cli: _Cli, mode: str) -> None:
+    from pathlib import Path
+
+    server = Path(__file__).parents[1] / "api" / "mcp_tools_server.py"
+    with cli.terminal("--live-mode", mode, "--stdio", f'python "{server}"') as tty:
+        tty.expect(b" prompt")
+        visible = tty.visible()
+        assert "python connected · 3 tools · 1 prompt" in visible
+        assert "● python connected" not in visible
+        tty.send(b"/exit\r")
+        tty.finish()
+
+
 def test_go_startup_picker_hands_off_to_default_fullscreen_repl(cli: _Cli) -> None:
     with cli.terminal(pick_model=True) as tty:
         tty.expect(b"Choose a model")

@@ -973,6 +973,45 @@ async def test_handle_mcp_connect_defaults_url_no_oauth_timeout_to_10_seconds() 
 
 
 @pytest.mark.asyncio
+async def test_startup_summary_reports_only_requested_attachments_in_cli_order() -> None:
+    from types import SimpleNamespace
+
+    from mcp_types import ServerCapabilities
+
+    from fast_agent.mcp.aggregator_status import ServerStatus
+    from fast_agent.mcp.events_extension import EVENTS_EXTENSION
+    from fast_agent.mcp.tasks_extension import TASKS_EXTENSION
+
+    class Catalog:
+        def cached_server_status(self) -> dict[str, ServerStatus]:
+            return {
+                "other": ServerStatus(server_name="other", is_connected=True),
+                "local": ServerStatus(server_name="local", tools_count=1, is_connected=True),
+                "offline": ServerStatus(server_name="offline", is_connected=False),
+                "clocks": ServerStatus(
+                    server_key="timer",
+                    server_name="clocks",
+                    is_connected=True,
+                    tools_count=2,
+                    skills_count=1,
+                ),
+            }
+
+        def cached_capabilities(self, key: str) -> ServerCapabilities | None:
+            if key == "timer":
+                return ServerCapabilities(extensions={EVENTS_EXTENSION: {}, TASKS_EXTENSION: {}})
+            return None
+
+    summaries = await mcp_runtime.startup_connect_summaries(
+        SimpleNamespace(aggregator=Catalog()), ["timer", "offline", "local", "timer"]
+    )
+    assert [line.plain for line in summaries] == [
+        "clocks connected · 2 tools · 1 skill · events · tasks",
+        "local connected · 1 tool",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_handle_mcp_connect_emits_events_hint_when_supported() -> None:
     class _EventsManager(_Manager):
         async def attach_mcp_server(

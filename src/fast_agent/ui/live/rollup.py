@@ -371,6 +371,8 @@ def _format_rollup_external_label(
         return _format_skill_rollup_label(subject, tool_name)
     if server_name:
         return f"{server_name}.{tool_name}"
+    if subject.startswith(f"{tool_name} "):
+        return subject
     if subject and subject.casefold() != tool_name.lower():
         return f"{tool_name} {subject}"
     return tool_name

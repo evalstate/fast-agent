@@ -442,8 +442,9 @@ class LifecycleNoticeItem:
     count: int = 1
     timestamp: float = field(default_factory=time.time)
     compaction: CompactionDelta | None = None
-    expanded: bool = False
+    expanded: bool | None = None  # Follow the view mode until explicitly toggled.
     compact_message: str | None = None
+    rich_text: Text | None = None
 
 
 @dataclass(slots=True)

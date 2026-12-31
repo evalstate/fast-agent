@@ -1383,6 +1383,11 @@ def render_item_parts(
         return parts
 
     if isinstance(item, LifecycleNoticeItem):
+        if item.rich_text is not None:
+            rich = sanitize_rich_text_ansi16(item.rich_text, no_color=is_no_color)
+            if item.count > 1:
+                rich.append(f" ×{item.count}", style=muted)
+            return [RenderedBlockPart(kind="payload", text=rich)]
         if item.compaction is not None:
             c_lines = render_compaction_notice_lines(
                 item,
