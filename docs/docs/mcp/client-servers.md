@@ -512,6 +512,22 @@ mcp:
 
 ## MCP Filtering
 
+Set `tools` on a client-managed server to limit the tools available to all agents using it:
+
+```yaml
+mcp:
+  servers:
+    docs:
+      command: docs-server
+      tools: ["search", "get_*"]
+```
+
+Patterns match the original tool name before fast-agent adds the server prefix.
+Omit `tools` to allow all tools or use `tools: []` to hide them all. The MCP
+aggregator also rejects direct calls to excluded tools. Prompts and resources
+are unaffected. Agent-level filters can narrow this list further. This setting
+does not grant or revoke permissions on the remote server.
+
 To inspect a tool, use its full name, for example `/tools view docs__search`.
 If `/tools view search` has no exact match, fast-agent suggests visible tools
 with that short name, such as `docs__search` and `git__search`. Select a full
