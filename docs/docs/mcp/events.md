@@ -7,6 +7,72 @@ social:
   alt: fast-agent social card - MCP Events
 ---
 
+With MCP Events, `fast-agent` can subscribe to updates from a server and
+start a new turn when an event arrives, even while the prompt is idle.
+
+## Send an event from your browser
+
+1. Open the [MCP Events Test Lab](https://mcp-events.fast-agent.ai/) to create a room.
+2. Copy the room's `fast-agent go` command into a terminal, or use its
+   `/mcp connect` command in an existing session.
+3. Ask `fast-agent`: **Subscribe to `system.pulse` once. When it arrives, tell me an interesting fact.**
+4. Wait for the subscription to appear in the lab, then click **Send pulse**.
+   Watch `fast-agent` start a new turn without another prompt.
+
+The dashboard shows push and poll activity side by side. Use `/events` in
+`fast-agent` to check which subscriptions are active.
+
+## Try a 15-second reminder
+
+Set a clock with [Croncierge](https://docs.croncierge.ai/quickstart) and
+watch it wake your agent. The `--uvx` option uses [uv](https://docs.astral.sh/uv/)
+to start Croncierge alongside `fast-agent` in one terminal.
+
+=== "Ask your agent"
+
+    ```bash
+    fast-agent --uvx 'croncierge --stdio'
+    ```
+
+    Use your usual model or choose one that supports tools when prompted.
+    Send this message:
+
+    > Use Croncierge to wake me in 15 seconds. Subscribe to the clock first,
+    > then set it and end your turn. When it fires, tell me the scheduled
+    > time and the actual firing time.
+
+    Once the agent confirms the clock, leave the prompt open. About 15 seconds
+    later, Croncierge pushes a `clock.fired` event and the agent reports both
+    times in a [new turn](#waking-an-idle-agent). You don't need to type again.
+
+=== "Without an API key"
+
+    The `passthrough` model lets you make the same subscription and tool call
+    yourself, without sending anything to a model provider.
+
+    ```bash
+    fast-agent --uvx 'croncierge --stdio' --model passthrough
+    ```
+
+    At the prompt, subscribe to the next event from a clock named `bell`:
+
+    ```text
+    /events subscribe croncierge clocks '{"clocks":["bell"]}' --once
+    ```
+
+    Wait for `by push` in the confirmation, then set the clock:
+
+    ```text
+    ***CALL_TOOL create_clock {"name":"bell","when":"in 15s","note":"First call"}
+    ```
+
+    Leave the prompt open. After 15 seconds, look for `clock.fired` and the
+    note `First call` in a new turn. To repeat the demo, replace `bell` in
+    both commands with a fresh name. Croncierge remembers clocks across sessions.
+
+If the first connection times out, run `uvx croncierge --help` to finish
+downloading Croncierge, then retry. Exiting `fast-agent` stops the local server.
+
 ## Compatibility
 
 `fast-agent` implements the client side of the
