@@ -31,7 +31,14 @@ class OpenRouterLLM(OpenAILLM):
 
         resolved_kwargs = dict(kwargs)
         if chosen_model is not None:
-            resolved_kwargs["model"] = chosen_model
+            # The shared fallback uses provider-less catalog lookup unless
+            # given a matching resolved spec. Qualify the lookup, not the wire ID.
+            spec = self._resolved_model_spec
+            resolved_kwargs["model"] = (
+                chosen_model
+                if spec is not None and spec.wire_model_name == chosen_model
+                else f"openrouter.{chosen_model}"
+            )
 
         base_params = self._initialize_default_params_with_model_fallback(
             resolved_kwargs,
@@ -41,12 +48,16 @@ class OpenRouterLLM(OpenAILLM):
             base_params.model = chosen_model
         return base_params
 
+    def _resolved_model_matches(self, model_name: str | None) -> bool:
+        # Namespaces are part of the wire ID, not provider prefixes to normalize away.
+        return model_name == self._resolved_model_spec.wire_model_name
+
     def _ensure_model_metadata(self, model_name: str | None) -> None:
         """Populate runtime model metadata for OpenRouter-discovered models."""
         if not model_name:
             return
 
-        if ModelDatabase.get_model_params(model_name) is not None:
+        if ModelDatabase.get_model_params(model_name, provider=Provider.OPENROUTER) is not None:
             return
 
         try:

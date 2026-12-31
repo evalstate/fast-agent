@@ -313,10 +313,10 @@ def test_model_database_default_provider_lookup_handles_queries_and_unknowns():
     assert ModelDatabase.get_default_provider("unknown-model") is None
 
 
-def test_model_database_default_provider_lookup_uses_alias_normalization() -> None:
-    assert ModelDatabase.get_default_provider("sonnet") == Provider.ANTHROPIC
-    assert ModelDatabase.get_default_provider("gpt-oss") == Provider.HUGGINGFACE
-    assert ModelDatabase.get_default_provider("codexspark") == Provider.CODEX_RESPONSES
+def test_model_database_default_provider_agrees_with_builtin_alias_selection() -> None:
+    for alias in ModelFactory.MODEL_PRESETS:
+        selected = ModelFactory.parse_model_string(alias, presets=ModelFactory.MODEL_PRESETS)
+        assert ModelDatabase.get_default_provider(alias) is selected.provider, alias
 
 
 def test_model_database_default_provider_prefers_exact_slash_catalog_key() -> None:
@@ -1116,6 +1116,56 @@ def test_model_database_runtime_model_params_registration():
 
     ModelDatabase.unregister_runtime_model_params(model_name)
     assert ModelDatabase.get_model_params(model_name) is None
+
+
+def test_runtime_metadata_requires_a_provider_when_ambiguous() -> None:
+    model = "vendor/runtime-model"
+    router = ModelParameters(
+        context_window=4321,
+        max_output_tokens=123,
+        tokenizes=["text/plain"],
+        default_provider=Provider.OPENROUTER,
+    )
+    hf = router.model_copy(
+        update={"context_window": 8765, "default_provider": Provider.HUGGINGFACE}
+    )
+    try:
+        ModelDatabase.register_runtime_model_params(model, router)
+        ModelDatabase.register_runtime_model_params(model, hf)
+        assert ModelDatabase.get_model_params(model) is None
+        assert ModelDatabase.get_default_provider(model) is None
+        assert ModelDatabase.get_context_window(f"hf.{model}") == 8765
+        assert ModelDatabase.get_context_window(f"openrouter.{model}") == 4321
+
+        ModelDatabase.unregister_runtime_model_params(f"hf.{model}")
+        assert ModelDatabase.get_context_window(model) == 4321
+        assert ModelDatabase.get_default_provider(model) is Provider.OPENROUTER
+
+        ModelDatabase.register_runtime_model_params(model, hf)
+        ModelDatabase.clear_runtime_model_params(Provider.OPENROUTER)
+        assert ModelDatabase.get_context_window(model) == 8765
+        assert ModelDatabase.get_context_window(f"openrouter.{model}") is None
+    finally:
+        ModelDatabase.unregister_runtime_model_params(f"hf.{model}")
+        ModelDatabase.unregister_runtime_model_params(f"openrouter.{model}")
+
+
+def test_codex_preset_and_request_budgets_follow_selected_route() -> None:
+    codex = ModelFactory.resolve_model_spec("sol")
+    responses = ModelFactory.resolve_model_spec("gpt-6.2-sol")
+    assert codex.provider is Provider.CODEX_RESPONSES
+    assert responses.provider is Provider.RESPONSES
+    assert codex.context_window != responses.context_window
+    assert ModelDatabase.get_default_provider("sol") is codex.provider
+    assert ModelDatabase.get_model_params("sol") == codex.model_params
+    assert ModelDatabase.get_model_params("gpt62sol") == responses.model_params
+    for route in (codex, responses):
+        assert (
+            ModelDatabase.get_request_model_params(
+                route.wire_model_name, request_provider=route.provider
+            )
+            == route.model_params
+        )
 
 
 def test_model_specific_defaults_for_gpt_53_plus_family():

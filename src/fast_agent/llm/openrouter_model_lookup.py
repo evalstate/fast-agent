@@ -245,12 +245,8 @@ def register_runtime_openrouter_models(result: OpenRouterModelLookupResult) -> i
         if model_id is None:
             continue
 
-        normalized = ModelDatabase.normalize_model_name(f"openrouter.{model_id}")
-        if not normalized:
-            continue
-
-        # Keep curated/static metadata for known models intact.
-        if normalized in ModelDatabase.MODELS:
+        # Keep curated metadata, including route-specific overrides, intact.
+        if ModelDatabase.get_static_model_params(model_id, provider=Provider.OPENROUTER):
             continue
 
         ModelDatabase.register_runtime_model_params(

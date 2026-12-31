@@ -34,6 +34,7 @@ from fast_agent.llm.model_overlays import (
     ModelOverlayManifest,
     ModelOverlayMetadata,
     ModelOverlayPicker,
+    model_url_fallback_output_tokens,
 )
 from fast_agent.llm.provider_key_manager import ProviderKeyManager
 from fast_agent.llm.provider_types import Provider
@@ -646,7 +647,7 @@ def build_model_url_runtime_model_parameters(
     elif base_params is not None:
         max_output_tokens = min(base_params.max_output_tokens, context_window)
     else:
-        max_output_tokens = min(context_window, 16384)
+        max_output_tokens = model_url_fallback_output_tokens(context_window)
 
     if discovered.tokenizes is not None:
         tokenizes = list(discovered.tokenizes)
@@ -741,6 +742,13 @@ def build_ephemeral_model_url_overlay(
     label = discovered.model_alias or model_leaf
     caps = discovered.chat_template_caps
     metadata = ModelOverlayMetadata(
+        model_url_defaults=(
+            "reported_context"
+            if discovered.effective_context_window is not None
+            else "profile_context"
+            if discovered.matched_database_model is not None
+            else "fallback_context"
+        ),
         context_window=runtime_params.context_window,
         max_output_tokens=(
             runtime_params.max_output_tokens
@@ -802,7 +810,6 @@ def build_ephemeral_model_url_overlay(
         override_api_key=override_api_key,
         preserve_wire_model_name=True,
         isolate_origin_headers=True,
-        default_plain_reasoning=use_responses,
         # Generated names are lookup keys, not user-facing aliases.
         display_name_override=None if overlay_name else model_leaf,
     )

@@ -15,7 +15,7 @@ from fast_agent.constants import (
     MAX_PROCESS_POLL_WAIT_SECONDS,
     MAX_TERMINAL_OUTPUT_BYTE_LIMIT,
 )
-from fast_agent.llm.model_aliases import ANTHROPIC_VERTEX_MODEL_IDS
+from fast_agent.llm.model_aliases import ANTHROPIC_VERTEX_MODEL_IDS, CASEFOLDED_MODEL_ALIASES
 from fast_agent.llm.model_mime_support import (
     RESPONSES_AUDIO_MIME_TYPES,
     ResourceSource,
@@ -281,8 +281,7 @@ def _model_variant(params: ModelParameters, **changes: object) -> ModelParameter
 class ModelDatabase:
     """Centralized model configuration database"""
 
-    _RUNTIME_MODEL_DEFAULT_PROVIDERS: ClassVar[dict[str, Provider]] = {}
-    _RUNTIME_MODEL_PARAMS: ClassVar[dict[str, ModelParameters]] = {}
+    _RUNTIME_MODEL_PARAMS: ClassVar[dict[str, dict[Provider | None, ModelParameters]]] = {}
     REMOVED_MODEL_NAMES: frozenset[str] = frozenset(
         {
             "claude-3-haiku-20240307",
@@ -1962,17 +1961,25 @@ class ModelDatabase:
             return cls._PROVIDER_MODEL_OVERRIDES.get((Provider.COPILOT, spec.model_id))
         if effective_provider == Provider.GOOGLE_VERTEX:
             model = model.rsplit("publishers/google/models/", 1)[-1]
-        normalized = cls.normalize_model_name(model)
+        if effective_provider is Provider.OPENROUTER:
+            # A separated OpenRouter ID (e.g. openai/gpt-5.4 or openrouter/auto)
+            # is opaque. Only remove a provider prefix from a user-facing spec.
+            normalized = cls._normalize_provider_lookup_name(model)
+            if provider is None:
+                normalized = cls._model_name_without_explicit_prefix(normalized)
+            else:
+                normalized = normalized.removeprefix("openrouter.")
+        else:
+            normalized = cls.normalize_model_name(model)
         if normalized in cls.REMOVED_MODEL_NAMES:
             return None
-        if effective_provider is not None:
-            provider_override = cls._PROVIDER_MODEL_OVERRIDES.get((effective_provider, normalized))
-            if provider_override is not None:
-                return provider_override
-        params = cls.MODELS.get(normalized)
+        params = cls.get_static_model_params(normalized, provider=effective_provider)
         if params is not None:
             return params
-        return cls._RUNTIME_MODEL_PARAMS.get(normalized)
+        routes = cls._RUNTIME_MODEL_PARAMS.get(normalized, {})
+        if effective_provider is None and len(routes) > 1:
+            return None
+        return routes.get(effective_provider)
 
     @classmethod
     def get_static_model_params(
@@ -1998,18 +2005,8 @@ class ModelDatabase:
         *,
         request_provider: Provider,
     ) -> ModelParameters | None:
-        """Parameters for a request model that differs from the LLM's resolved model.
-
-        Keeps the provider-less lookup, except that Hugging Face route overrides apply only
-        to requests sent through Hugging Face; other providers see the shared catalog entry.
-        """
-        normalized = cls.normalize_model_name(model)
-        hf_override = cls._PROVIDER_MODEL_OVERRIDES.get((Provider.HUGGINGFACE, normalized))
-        if hf_override is None:
-            return cls.get_model_params(model)
-        if request_provider is Provider.HUGGINGFACE:
-            return hf_override
-        return cls.MODELS[normalized]
+        """Resolve a different request model on the provider actually sending it."""
+        return cls.get_model_params(model, provider=request_provider)
 
     @classmethod
     def normalize_model_name(cls, model: str) -> str:
@@ -2399,6 +2396,8 @@ class ModelDatabase:
     @classmethod
     def resolve_wire_model_name(cls, *, provider: Provider, model_name: str) -> str:
         stripped = model_name.strip()
+        if provider is Provider.OPENROUTER:
+            return stripped
         base_model = stripped
         route_suffix = ""
         if provider is Provider.HUGGINGFACE and ":" in stripped:
@@ -2468,17 +2467,13 @@ class ModelDatabase:
 
         return model_spec
 
-    @classmethod
-    def _preset_for_model_name(cls, model_spec: str) -> str | None:
-        from fast_agent.llm.model_factory import ModelFactory
-
-        return ModelFactory.MODEL_PRESETS.get(model_spec) or ModelFactory.MODEL_PRESETS.get(
-            strip_casefold(model_spec)
-        )
+    @staticmethod
+    def _preset_for_model_name(model_spec: str) -> str | None:
+        return CASEFOLDED_MODEL_ALIASES.get(strip_casefold(model_spec))
 
     @classmethod
     def _normalize_provider_lookup_key(cls, model_key: str) -> tuple[str, Provider | None]:
-        if model_key in cls.MODELS or model_key in cls._RUNTIME_MODEL_PARAMS:
+        if model_key in cls.MODELS:
             return model_key, None
 
         explicit_provider = cls._provider_from_explicit_prefix(model_key)
@@ -2514,60 +2509,45 @@ class ModelDatabase:
         if normalized in cls.REMOVED_MODEL_NAMES:
             return None
 
-        runtime_provider = cls._RUNTIME_MODEL_DEFAULT_PROVIDERS.get(normalized)
-        if runtime_provider is not None:
-            return runtime_provider
-
-        params = cls.MODELS.get(normalized) or cls._RUNTIME_MODEL_PARAMS.get(normalized)
-        return cls._default_provider_for_lookup(
-            model_key=model_key,
-            normalized=normalized,
-            parsed_provider=parsed_provider,
-            params=params,
-        )
+        # Explicit routes, including those in presets, take precedence over the
+        # shared catalog default. Only infer a runtime route if it is unique.
+        if parsed_provider is not None:
+            return parsed_provider
+        if params := cls.MODELS.get(normalized):
+            return params.default_provider
+        routes = cls._RUNTIME_MODEL_PARAMS.get(normalized, {})
+        return next(iter(routes)) if len(routes) == 1 else None
 
     @classmethod
-    def _default_provider_for_lookup(
-        cls,
-        *,
-        model_key: str,
-        normalized: str,
-        parsed_provider: Provider | None,
-        params: ModelParameters | None,
-    ) -> Provider | None:
-        if model_key == normalized and params is not None:
-            return params.default_provider
-
-        explicit_provider = cls._provider_from_explicit_prefix(model_key)
-        if explicit_provider is not None:
-            return explicit_provider
-
-        if params is None:
-            return None
-        if params.default_provider is not None:
-            return params.default_provider
-
-        return parsed_provider
+    def _runtime_model_key(cls, model: str) -> tuple[str, Provider | None]:
+        model_key = cls._normalize_provider_lookup_name(model)
+        provider = cls._provider_from_explicit_prefix(model_key)
+        if provider is Provider.OPENROUTER:
+            return cls._model_name_without_explicit_prefix(model_key), provider
+        return cls.normalize_model_name(model), provider
 
     @classmethod
     def register_runtime_model_params(cls, model: str, params: ModelParameters) -> None:
         """Register runtime model parameters for dynamic providers."""
-        model_key = cls.normalize_model_name(model)
-        if not model_key:
-            return
-        cls._RUNTIME_MODEL_PARAMS[model_key] = params
-
-        if params.default_provider is not None:
-            cls._RUNTIME_MODEL_DEFAULT_PROVIDERS[model_key] = params.default_provider
+        model_key, provider = cls._runtime_model_key(model)
+        if model_key:
+            routes = cls._RUNTIME_MODEL_PARAMS.setdefault(model_key, {})
+            routes[provider or params.default_provider] = params
 
     @classmethod
     def unregister_runtime_model_params(cls, model: str) -> None:
-        """Remove runtime model parameter metadata for a model."""
-        model_key = cls.normalize_model_name(model)
-        if not model_key:
+        """Remove one route; a bare model name must be unambiguous."""
+        model_key, provider = cls._runtime_model_key(model)
+        routes = cls._RUNTIME_MODEL_PARAMS.get(model_key)
+        if not routes:
             return
-        cls._RUNTIME_MODEL_PARAMS.pop(model_key, None)
-        cls._RUNTIME_MODEL_DEFAULT_PROVIDERS.pop(model_key, None)
+        if provider is None:
+            if len(routes) != 1:
+                return
+            provider = next(iter(routes))
+        routes.pop(provider, None)
+        if not routes:
+            del cls._RUNTIME_MODEL_PARAMS[model_key]
 
     @classmethod
     def clear_runtime_model_params(cls, provider: Provider | None = None) -> None:
@@ -2578,13 +2558,12 @@ class ModelDatabase:
         """
         if provider is None:
             cls._RUNTIME_MODEL_PARAMS.clear()
-            cls._RUNTIME_MODEL_DEFAULT_PROVIDERS.clear()
             return
 
-        for model_key, params in list(cls._RUNTIME_MODEL_PARAMS.items()):
-            if params.default_provider == provider:
-                cls._RUNTIME_MODEL_PARAMS.pop(model_key, None)
-                cls._RUNTIME_MODEL_DEFAULT_PROVIDERS.pop(model_key, None)
+        for model_key, routes in list(cls._RUNTIME_MODEL_PARAMS.items()):
+            routes.pop(provider, None)
+            if not routes:
+                del cls._RUNTIME_MODEL_PARAMS[model_key]
 
     @classmethod
     def list_runtime_models(cls, provider: Provider | None = None) -> list[str]:
@@ -2594,8 +2573,8 @@ class ModelDatabase:
 
         return sorted(
             model_key
-            for model_key, params in cls._RUNTIME_MODEL_PARAMS.items()
-            if params.default_provider == provider
+            for model_key, routes in cls._RUNTIME_MODEL_PARAMS.items()
+            if provider in routes
         )
 
     @classmethod

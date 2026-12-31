@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import httpx
@@ -46,6 +47,9 @@ from fast_agent.llm.provider.openai.llm_generic import GenericLLM
 from fast_agent.llm.provider.openai.llm_huggingface import HuggingFaceLLM
 from fast_agent.llm.provider.openai.openresponses import OpenResponsesLLM
 from fast_agent.llm.provider_types import Provider
+from fast_agent.mcp.prompt import Prompt
+from fast_agent.ui.live.model_overlay_save import ModelOverlaySave
+from fast_agent.ui.live.sheet_host import KeyEvent
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
@@ -732,6 +736,87 @@ async def test_model_url_responses_uses_effective_profile_for_replay(
     args = llm._build_response_args([], llm.default_request_params, None)
     assert args["model"] == "served-alias"
     assert ("reasoning.encrypted_content" in args.get("include", [])) is encrypted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("responses", "profile", "reported_context", "ceiling"),
+    [
+        (False, None, None, 16_384),
+        (True, None, None, 16_384),
+        (True, "Qwen/Qwen4-35B-A3B", None, 32_768),
+        (True, "Qwen/Qwen4-35B-A3B", 65_536, 65_536),
+        (True, "gpt-5-mini", 8192, 8192),
+    ],
+)
+async def test_save_model_url_preserves_requests(
+    responses: bool, profile: str | None, reported_context: int | None, ceiling: int
+) -> None:
+    entry: dict[str, object] = {"id": "lab-model", "owned_by": "vllm"}
+    if reported_context:
+        entry["max_model_len"] = reported_context
+    transport, _ = _mock_transport({"/v1/models": (200, {"data": [entry]})})
+    catalog = await discover_model_url_catalog(
+        "http://localhost:8000", transport=transport, allow_implicit_auth=False
+    )
+    discovered = await interrogate_model_url_model(
+        catalog=catalog, model_id="lab-model", transport=transport
+    )
+    overlay = build_ephemeral_model_url_overlay(
+        discovered=discovered, catalog=catalog, use_responses=responses
+    )
+    register_ephemeral_model_overlay(overlay)
+    spec = overlay.name + (f"?profile={profile}" if profile else "")
+    agent = LlmAgent(AgentConfig("vllm"), context=Context(config=Settings()))
+    before = ModelFactory.create_factory(spec)(agent)
+    sheet = ModelOverlaySave(spec, overlay=overlay)
+    detail = sheet.frame().detail
+    assert detail is not None
+    assert any("(fallback)" in line.plain for line in detail.lines) == (reported_context is None)
+    step = sheet.handle(KeyEvent("enter"))
+    assert step and step.result, sheet.frame().status
+    clear_ephemeral_model_overlays()
+    after = ModelFactory.create_factory(step.result)(agent)
+    assert after.resolved_model.overlay is not None
+    assert after.resolved_model.overlay.manifest.metadata.max_output_tokens is None
+    assert (
+        after.resolved_model.context_window
+        == before.resolved_model.context_window
+        == (reported_context or 32_768)
+    )
+    assert (
+        after.resolved_model.max_output_tokens == before.resolved_model.max_output_tokens == ceiling
+    )
+    if not responses:
+        assert isinstance(before, GenericLLM) and isinstance(after, GenericLLM)
+        assert after.resolved_model.reasoning_mode == before.resolved_model.reasoning_mode is None
+        assert after._prepare_api_request([], None, after.default_request_params) == (
+            before._prepare_api_request([], None, before.default_request_params)
+        )
+        return
+
+    assert isinstance(before, OpenResponsesLLM) and isinstance(after, OpenResponsesLLM)
+    args = after._build_response_args([], after.default_request_params, None)
+    assert args == before._build_response_args([], before.default_request_params, None)
+    if profile == "gpt-5-mini":
+        assert "reasoning.encrypted_content" in args["include"]
+        return
+    assert not {"include", "max_output_tokens"} & args.keys()
+
+    # Continue a turn captured before saving, using only the reloaded route.
+    item = SimpleNamespace(
+        type="reasoning",
+        id="rs_1",
+        summary=[],
+        content=[SimpleNamespace(type="reasoning_text", text="  Check request.\n")],
+    )
+    message = Prompt.assistant("Done.")
+    message.channels = before._responses_reasoning_channels(SimpleNamespace(output=[item]), [])
+    replay = after._convert_message_to_items(message)
+    followup = after._build_response_args(replay, after.default_request_params, None)
+    assert followup["input"][0]["content"] == [
+        {"type": "reasoning_text", "text": "  Check request.\n"}
+    ]
 
 
 def test_resolve_model_url_model_preserves_query_suffix_and_does_not_print_secret(

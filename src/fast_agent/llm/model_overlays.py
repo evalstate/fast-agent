@@ -299,11 +299,21 @@ class ModelOverlayDefaults(BaseModel):
         return pairs
 
 
+def model_url_fallback_output_tokens(context_window: int) -> int:
+    """Conservative ceiling for a discovered endpoint without a profile or output limit."""
+    return min(context_window, 16_384)
+
+
 class ModelOverlayMetadata(BaseModel):
     """Runtime metadata attached to a local overlay."""
 
     model_config = ConfigDict(extra="ignore")
 
+    # Opt in to --model-url replay and limit defaults, recording where the
+    # effective window came from. Ordinary overlays retain their provider defaults.
+    model_url_defaults: (
+        Literal["reported_context", "profile_context", "fallback_context"] | None
+    ) = None
     context_window: int | None = None
     max_output_tokens: int | None = None
     tokenizes: list[str] | None = None
@@ -456,7 +466,6 @@ class LoadedModelOverlay:
     override_api_key: str | None = field(default=None, repr=False)
     preserve_wire_model_name: bool = False
     isolate_origin_headers: bool = False
-    default_plain_reasoning: bool = False
     display_name_override: str | None = None
 
     @property
@@ -576,9 +585,12 @@ class LoadedModelOverlay:
             if effective_profile is not None
             else None
         )
-        if existing is None:
+        # Discovery already chose a profile (or none). A new picker label
+        # must not cause us to infer a different one when reopening the route.
+        model_url = self.manifest.metadata.model_url_defaults is not None
+        if existing is None and not model_url:
             existing = _existing_model_params(self.provider, self.model_name)
-        if existing is None and self.provider == Provider.OPENRESPONSES:
+        if existing is None and not model_url and self.provider == Provider.OPENRESPONSES:
             from fast_agent.llm.llamacpp_discovery import match_llamacpp_model_database_entry
 
             matched = match_llamacpp_model_database_entry(
@@ -592,12 +604,13 @@ class LoadedModelOverlay:
         if context_window is None or max_output_tokens is None:
             return None
 
+        default_plain_reasoning = model_url and self.provider == Provider.OPENRESPONSES
         if existing is not None:
             update = self._existing_model_update_payload(
                 context_window=context_window,
                 max_output_tokens=max_output_tokens,
             )
-            if self.default_plain_reasoning:
+            if default_plain_reasoning:
                 update["openresponses_plain_reasoning"] = existing.model_url_plain_reasoning()
             return existing.model_copy(update=update)
 
@@ -607,6 +620,7 @@ class LoadedModelOverlay:
             tokenizes=self.manifest.metadata.tokenizes or list(ModelDatabase.TEXT_ONLY),
             json_mode=self._new_model_json_mode(),
             reasoning=self._new_model_reasoning_mode(),
+            openresponses_plain_reasoning=default_plain_reasoning,
             reasoning_effort_spec=self._reasoning_effort_override(),
             structured_tool_policy=self.manifest.metadata.structured_tool_policy,
             managed_process_poll_folding=(self.manifest.metadata.managed_process_poll_folding),
@@ -641,6 +655,13 @@ class LoadedModelOverlay:
             max_output_tokens = existing.max_output_tokens
             if context_window is not None:
                 max_output_tokens = min(max_output_tokens, context_window)
+
+        if (
+            max_output_tokens is None
+            and context_window is not None
+            and self.manifest.metadata.model_url_defaults is not None
+        ):
+            max_output_tokens = model_url_fallback_output_tokens(context_window)
 
         return context_window, max_output_tokens
 
@@ -707,6 +728,8 @@ class LoadedModelOverlay:
         metadata = self.manifest.metadata
         if "reasoning" in metadata.model_fields_set:
             return None if metadata.reasoning == "off" else metadata.reasoning
+        if metadata.model_url_defaults is not None:
+            return None
         if self.provider in _OPENAI_COMPATIBLE_REASONING_REPLAY_PROVIDERS:
             return "reasoning_content"
         if self.provider == Provider.OPENAI:

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode
 
 from fast_agent.core.exceptions import ModelConfigError
+from fast_agent.llm.model_aliases import CASEFOLDED_MODEL_ALIASES
 from fast_agent.llm.model_overlays import is_ephemeral_model_overlay
 from fast_agent.llm.provider_types import Provider
 from fast_agent.ui.model_picker_common import (
@@ -298,6 +299,11 @@ def _haystack_matches(
         if not any(w.startswith(term) or term in w for w in words):
             return False
     return True
+
+
+def _variant[T](variants: dict[str, T], spec: str) -> T:
+    """Use a named tuning when present; custom settings still belong to the first row."""
+    return variants.get(spec.partition("?")[2], next(iter(variants.values())))
 
 
 def _plan_first(row: ModelPickerRow) -> bool:
@@ -759,6 +765,38 @@ class ModelPickerController:
             option = replace(option, spec=expanded[1])
         return replace(row, option=option, entered_spec=spec)
 
+    def _pin_preset(
+        self,
+        target: str,
+        tab_rows: tuple[ModelPickerRow, ...],
+        matched: tuple[ModelPickerRow, ...],
+    ) -> tuple[ModelPickerRow, ...]:
+        """Rank the actual preset, not a matching label from another account."""
+        parsed = self._route_spec(target)
+        if parsed is None or parsed[0][0] == OVERLAYS_TAB_KEY:
+            return matched
+        route, qualified = parsed
+        ready = self.active_tab.key == READY_TAB_KEY
+        # Include setup for the exact target in Ready, never a different
+        # account in its place. Other tabs stay scoped to their own rows.
+        candidates = (*tab_rows, *self._rows_by_status()[1]) if ready else tab_rows
+        for row in candidates:
+            if not row.is_overlay and row.option.spec == qualified:
+                # A previous session's overrides aren't part of the preset.
+                preset = row
+                if row.recent_spec and row.recent_spec != qualified:
+                    preset = replace(row, recent_spec=None, is_recent=False)
+                return (preset, *(other for other in matched if other is not row))
+
+        if not ready:
+            return matched
+        # A partial plan filter ("sol" on an older catalog) still shows
+        # both billing routes, without adding an unrelated plan version.
+        if matched and route[0] == matched[0].provider_key == Provider.CODEX_RESPONSES.config_name:
+            return matched
+        candidate = self._recorded_provider_row(route, qualified)
+        return (candidate, *matched) if candidate is not None else ()
+
     def visible_rows(self) -> tuple[ModelPickerRow, ...]:
         """Return the filtered rows for the active tab, including exact entries."""
         active_tab = self.active_tab
@@ -787,6 +825,9 @@ class ModelPickerController:
         explicit = self.exact_entry or "?" in spec
         qualified = has_explicit_provider_prefix(spec)
         full_id = qualified and any(row.option.spec.partition("?")[0] == spec for row in matched)
+        target = CASEFOLDED_MODEL_ALIASES.get(needle)
+        if not explicit and spec not in self._overlay_names and target:
+            matched = self._pin_preset(target, tab_rows, matched)
         if (
             explicit
             or full_id
@@ -888,14 +929,15 @@ class ModelPickerController:
         if cached is not None:
             return cached
 
-        routes: dict[_PickerRoute, ModelPickerRow] = {}
+        routes: dict[_PickerRoute, dict[str, ModelPickerRow]] = {}
         for tab in self._tabs:
             if tab.key in _STATUS_TAB_KEYS:
                 continue
             for row in self._rows_for_tab(tab):
                 if row.manual_entry:
                     continue
-                routes.setdefault(self._row_route(row), row)
+                variants = routes.setdefault(self._row_route(row), {})
+                variants.setdefault(row.option.spec.partition("?")[2], row)
 
         recent: dict[_PickerRoute, ModelPickerRow] = {}
         initial = self._initial_model_spec or self._default_model
@@ -904,10 +946,13 @@ class ModelPickerController:
             if (parsed := self._route_spec(spec)) is None:
                 continue
             route, qualified = parsed
-            row = routes.get(route)
-            if row is None and (row := self._recorded_provider_row(route, qualified)) is not None:
-                routes[route] = row
-            if row is not None and idx < len(self._recent_models):
+            if route not in routes:
+                recorded = self._recorded_provider_row(route, qualified)
+                if recorded is None:
+                    continue
+                routes[route] = {qualified.partition("?")[2]: recorded}
+            if idx < len(self._recent_models):
+                row = _variant(routes[route], qualified)
                 recent.setdefault(
                     route,
                     replace(row, is_recent=row.availability == "active", recent_spec=qualified),
@@ -916,12 +961,16 @@ class ModelPickerController:
         ready = [row for row in recent.values() if row.is_recent]
         available = []
         not_ready = []
-        for route, row in routes.items():
-            if row.availability == "active":
-                if route not in recent:
+        for route, variants in routes.items():
+            last_used = recent.get(route)
+            for row in variants.values():
+                if last_used and row.selection_key == last_used.selection_key:
+                    if not last_used.is_recent:
+                        not_ready.append(last_used)
+                elif row.availability == "active":
                     available.append(row)
-            else:
-                not_ready.append(recent.get(route, row))
+                else:
+                    not_ready.append(row)
         available.sort(key=_plan_first)
         result = (tuple([*ready, *available]), tuple(not_ready))
         self._status_rows_cache[self._source] = result
@@ -965,12 +1014,12 @@ class ModelPickerController:
         target = self._initial_model_spec or self._default_model
         parsed = self._route_spec(target) if target else None
         if parsed is not None:
-            route, exact = parsed
+            _, exact = parsed
             for idx, tab in enumerate(self._tabs):
                 if tab.key not in _STATUS_TAB_KEYS:
                     continue
                 for cursor, row in enumerate(self._rows_for_tab(tab)):
-                    if self._row_route(row) == route:
+                    if row.is_current or (not self._initial_model_spec and row.is_default):
                         self._active_tab_index = idx
                         self._cursor = cursor
                         if "?" in exact:
@@ -983,7 +1032,6 @@ class ModelPickerController:
         """Follow the same route when a credential check changes its section."""
         if selected is None:
             return
-        route = self._row_route(selected)
         origin = self._active_tab_index
         candidates = [origin]
         if self.active_tab.key in _STATUS_TAB_KEYS:
@@ -993,7 +1041,7 @@ class ModelPickerController:
         for idx in candidates:
             self._active_tab_index = idx
             for cursor, row in enumerate(self.visible_rows()):
-                if self._row_route(row) == route:
+                if row.selection_key == selected.selection_key:
                     # Keep the option the user saw, even if the other section
                     # didn't have (or didn't yet show) its tuned recent spec.
                     previous = self.selection_spec(selected)
@@ -1075,7 +1123,7 @@ class ModelPickerController:
         prov_label = provider_display_name(option)
 
         rows: list[ModelPickerRow] = []
-        seen_routes: set[_PickerRoute] = set()
+        indices: dict[_PickerRoute, dict[str, int]] = {}
         for model_opt in model_options:
             description = descriptions_by_spec.get(model_opt.spec, "")
             oauth_pending = option.oauth_pending
@@ -1129,9 +1177,11 @@ class ModelPickerController:
                 route, qualified = parsed
                 model_opt = replace(model_opt, spec=qualified)
             if route is not None:
-                if route in seen_routes:
+                variants = indices.setdefault(route, {})
+                tuning = model_opt.spec.partition("?")[2]
+                if tuning in variants:
                     continue
-                seen_routes.add(route)
+                variants[tuning] = len(rows)
             row_avail = _row_availability(model_opt, provider_avail=row_provider_avail)
             rows.append(
                 ModelPickerRow(
@@ -1144,15 +1194,23 @@ class ModelPickerController:
                     description=description,
                     is_overlay=option.overlay_group,
                     inherited_provider=inherited_provider,
-                    is_current=route is not None
-                    and self._matches_spec(route, self._initial_model_spec),
-                    is_default=route is not None and self._matches_spec(route, self._default_model),
                     manual_entry=manual_entry,
                     credential_label=credential_label,
                     disabled_reason=disabled_reason,
                     credential_pending=oauth_pending and model_opt.activation_action is not None,
                 )
             )
+
+        def matching_index(spec: str | None) -> int | None:
+            parsed = self._route_spec(spec) if spec else None
+            if parsed is None or parsed[0] not in indices:
+                return None
+            return _variant(indices[parsed[0]], parsed[1])
+
+        if (current := matching_index(self._initial_model_spec)) is not None:
+            rows[current] = replace(rows[current], is_current=True)
+        if (default := matching_index(self._default_model)) is not None:
+            rows[default] = replace(rows[default], is_default=True)
         return rows
 
     def _rows_for_tab(self, tab: ModelPickerTab) -> tuple[ModelPickerRow, ...]:

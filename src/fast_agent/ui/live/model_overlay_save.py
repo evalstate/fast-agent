@@ -196,7 +196,13 @@ def _save_plan(spec: str, home: Path, source: LoadedModelOverlay | None) -> _Sav
             raise _SaveError("Saving would change this discovered model's wire ID.")
 
     runtime_params = source.override_model_parameters if source else None
-    if runtime_params is not None and manifest.metadata.max_output_tokens is None:
+    # --model-url re-derives its ceiling from the effective profile or fallback.
+    # Only an output limit actually reported by the endpoint belongs in metadata.
+    if (
+        runtime_params is not None
+        and manifest.metadata.model_url_defaults is None
+        and manifest.metadata.max_output_tokens is None
+    ):
         manifest.metadata.max_output_tokens = runtime_params.max_output_tokens
     # Tuning selects an active window, not a new server capacity. Keep the
     # endpoint metadata intact so a later copy can use a larger window.
@@ -241,7 +247,11 @@ def _save_plan(spec: str, home: Path, source: LoadedModelOverlay | None) -> _Sav
         fields.append(("Endpoint", manifest.connection.base_url))
     fields.append(("Auth", auth))
     if context is not None:
-        fields.append(("Context", f"{context:,} tokens"))
+        fallback = (
+            manifest.defaults.context_window is None
+            and manifest.metadata.model_url_defaults == "fallback_context"
+        )
+        fields.append(("Context", f"{context:,} tokens" + (" (fallback)" if fallback else "")))
     if manifest.profile:
         fields.append(("Profile", manifest.profile))
     if saved_defaults:

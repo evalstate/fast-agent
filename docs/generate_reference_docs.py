@@ -1166,26 +1166,11 @@ def generate_models_reference() -> str:
         canonical = ModelDatabase.normalize_model_name(target)
         canonical_to_aliases.setdefault(canonical, []).append(alias)
 
-    provider_overrides: dict[str, Provider] = {
-        "moonshotai/kimi-k2": Provider.GROQ,
-        "moonshotai/kimi-k2-instruct-0905": Provider.GROQ,
-        "moonshotai/kimi-k2-thinking": Provider.GROQ,
-        "moonshotai/kimi-k2-thinking-0905": Provider.GROQ,
-        "qwen/qwen3-32b": Provider.GROQ,
-    }
-
     def infer_provider(model_name: str, alias: str | None) -> Provider:
-        overridden = provider_overrides.get(model_name)
-        if overridden is not None:
-            return overridden
-
         if alias:
-            target = ModelFactory.MODEL_PRESETS.get(alias)
-            if target:
-                try:
-                    return ModelFactory.parse_model_string(target).provider
-                except ModelConfigError:
-                    pass
+            return ModelFactory.parse_model_string(
+                alias, presets=ModelFactory.MODEL_PRESETS
+            ).provider
 
         provider = ModelDatabase.get_default_provider(model_name)
         if provider is not None:
@@ -1217,8 +1202,15 @@ def generate_models_reference() -> str:
     ) -> str:
         if alias:
             return alias
-        if ModelDatabase.get_default_provider(model_name) is not None:
-            return model_name
+        # A catalog namespace can also be a provider prefix (e.g. google/gemma).
+        # Only omit the prefix when the CLI actually selects this route.
+        try:
+            parsed = ModelFactory.parse_model_string(model_name, presets=ModelFactory.MODEL_PRESETS)
+        except ModelConfigError:
+            pass
+        else:
+            if parsed.provider == provider and parsed.model_name == model_name:
+                return model_name
         return f"{provider.config_name}.{model_name}"
 
     def format_reasoning(model_base: str, spec: ReasoningEffortSpec | None) -> str:
@@ -1618,7 +1610,7 @@ def main() -> int:
         GENERATED_DIR / "model_aliases_hf.md",
         generate_model_alias_table(
             "hf",
-            include_default_models=True,
+            include_default_models=False,
             two_column=True,
             repo_root=repo_root,
         ),

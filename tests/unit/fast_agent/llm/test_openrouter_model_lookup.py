@@ -5,7 +5,10 @@ from typing import ClassVar
 import httpx
 import pytest
 
+from fast_agent.config import Settings
+from fast_agent.context import Context
 from fast_agent.llm.model_database import ModelDatabase
+from fast_agent.llm.model_factory import ModelFactory
 from fast_agent.llm.openrouter_model_lookup import (
     OpenRouterModelLookupResult,
     clear_openrouter_model_cache,
@@ -13,6 +16,7 @@ from fast_agent.llm.openrouter_model_lookup import (
     lookup_openrouter_models,
     register_runtime_openrouter_models,
 )
+from fast_agent.llm.provider.openai.llm_openrouter import OpenRouterLLM
 from fast_agent.llm.provider_types import Provider
 
 
@@ -215,5 +219,102 @@ def test_openrouter_runtime_registration_ignores_boolean_limit_metadata() -> Non
         assert params is not None
         assert params.context_window == 64_000
         assert params.max_output_tokens == 16_384
+    finally:
+        ModelDatabase.clear_runtime_model_params(Provider.OPENROUTER)
+
+
+def test_openrouter_runtime_metadata_stays_on_its_route() -> None:
+    result = OpenRouterModelLookupResult.model_validate(
+        {"models": [{"id": "demo/tiny", "context_length": 4321}]}
+    )
+    try:
+        register_runtime_openrouter_models(result)
+        assert ModelDatabase.get_context_window("openrouter.demo/tiny") == 4321
+        assert ModelDatabase.get_default_provider("hf.demo/tiny") is Provider.HUGGINGFACE
+        assert ModelDatabase.get_context_window("hf.demo/tiny") is None
+        assert ModelDatabase.get_context_window("demo/tiny", provider=Provider.HUGGINGFACE) is None
+        assert ModelFactory.resolve_model_spec("hf.demo/tiny").model_params is None
+        assert (
+            ModelDatabase.get_request_model_params(
+                "demo/tiny", request_provider=Provider.HUGGINGFACE
+            )
+            is None
+        )
+    finally:
+        ModelDatabase.clear_runtime_model_params(Provider.OPENROUTER)
+
+
+@pytest.mark.parametrize("wire_id", ["openai/gpt-5.4", "openrouter/auto"])
+def test_openrouter_factory_preserves_wire_id(wire_id: str) -> None:
+    result = OpenRouterModelLookupResult.model_validate(
+        {"models": [{"id": wire_id, "context_length": 4321}]}
+    )
+    native = ModelDatabase.get_model_params("openai/gpt-5.4")
+    try:
+        assert register_runtime_openrouter_models(result) == 1
+        qualified = f"openrouter.{wire_id}?temperature=0.2"
+        resolved = ModelFactory.resolve_model_spec(qualified)
+        assert resolved.wire_model_name == wire_id
+        assert resolved.context_window == 4321
+        assert resolved.model_params == ModelDatabase.get_model_params(qualified)
+        assert resolved.model_params == ModelDatabase.get_model_params(
+            qualified, provider=Provider.OPENROUTER
+        )
+        assert resolved.model_params == ModelDatabase.get_request_model_params(
+            wire_id, request_provider=Provider.OPENROUTER
+        )
+        assert ModelDatabase.get_model_params("openai/gpt-5.4") == native
+        assert ModelDatabase.get_default_provider("openai/gpt-5.4") is Provider.OPENAI
+    finally:
+        ModelDatabase.clear_runtime_model_params(Provider.OPENROUTER)
+
+
+@pytest.mark.parametrize("through_factory", [False, True])
+def test_openrouter_discovers_provider_prefixed_wire_id(
+    monkeypatch: pytest.MonkeyPatch, through_factory: bool
+) -> None:
+    wire_id = "openai/gpt-5.4"
+    result = OpenRouterModelLookupResult.model_validate(
+        {
+            "models": [
+                {
+                    "id": wire_id,
+                    "context_length": 4321,
+                    "top_provider": {"max_completion_tokens": 123},
+                }
+            ]
+        }
+    )
+    monkeypatch.setattr(
+        "fast_agent.llm.openrouter_model_lookup.lookup_openrouter_models_sync",
+        lambda **kwargs: result,
+    )
+    monkeypatch.setattr(OpenRouterLLM, "_api_key", lambda self: "or-test")
+    try:
+        spec = ModelFactory.resolve_model_spec(f"openrouter.{wire_id}") if through_factory else None
+        llm = OpenRouterLLM(
+            context=Context(config=Settings()), model=wire_id, resolved_model_spec=spec
+        )
+        assert llm.default_request_params.model == wire_id
+        assert llm.default_request_params.max_tokens == 123
+        assert llm.resolved_model.context_window == 4321
+        # A request override without the namespace is a different wire ID.
+        assert llm._get_model_context_window("gpt-5.4") == ModelDatabase.get_context_window(
+            "gpt-5.4", provider=Provider.OPENROUTER
+        )
+    finally:
+        ModelDatabase.clear_runtime_model_params(Provider.OPENROUTER)
+
+
+def test_openrouter_discovery_preserves_curated_route_overrides() -> None:
+    model = "x-ai/grok-4.7"
+    curated = ModelDatabase.get_model_params(model, provider=Provider.OPENROUTER)
+    assert curated is not None
+    result = OpenRouterModelLookupResult.model_validate(
+        {"models": [{"id": model, "context_length": 4321}]}
+    )
+    try:
+        assert register_runtime_openrouter_models(result) == 0
+        assert ModelFactory.resolve_model_spec(f"openrouter.{model}").model_params == curated
     finally:
         ModelDatabase.clear_runtime_model_params(Provider.OPENROUTER)

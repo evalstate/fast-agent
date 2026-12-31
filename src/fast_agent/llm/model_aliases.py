@@ -292,3 +292,8 @@ BUILTIN_MODEL_ALIASES.update(
         if alias != "gemini" and target.startswith(("gemini-", "google.gemini-"))
     }
 )
+
+# Search and metadata lookups case-fold both the input and the display aliases.
+CASEFOLDED_MODEL_ALIASES: Final = {
+    alias.casefold(): spec for alias, spec in BUILTIN_MODEL_ALIASES.items()
+}

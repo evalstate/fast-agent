@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from fast_agent.llm.model_selection import CatalogModelEntry
+from fast_agent.llm.model_selection import CatalogModelEntry, ModelSelectionCatalog
 from fast_agent.llm.provider_types import Provider
 from fast_agent.ui.model_picker_common import (
     ModelPickerSnapshot,
@@ -239,3 +239,95 @@ def test_unified_local_shortcuts_open_my_models_and_preserve_paths(tmp_path: Pat
         assert controller.select_tab("ready")
         assert controller.select_tab(shortcut)
         assert controller.active_tab.label == "My Models"
+
+
+def _catalog_provider(provider: Provider, *, active: bool = True) -> ProviderOption:
+    return ProviderOption(
+        provider, active, ModelSelectionCatalog.CATALOG_ENTRIES_BY_PROVIDER[provider]
+    )
+
+
+def test_filter_finds_alias_behind_another_providers_label() -> None:
+    recent = "hf.zai-org/GLM-5.3:deepinfra?temperature=0.5"
+    controller = ModelPickerController(
+        _snapshot(_catalog_provider(Provider.ZAI), _catalog_provider(Provider.HUGGINGFACE)),
+        recent_models=(recent,),
+    )
+    controller.set_query("glm53")
+    result = controller.selected_result()
+    assert result and result.resolved_model == "hf.zai-org/GLM-5.3:deepinfra"
+    assert any(row.provider_key == "zai" for row in controller.visible_rows())
+    controller.clear_query()
+    assert controller.visible_rows()[0].selected_value == recent
+    controller.set_query("GLM53")
+    assert controller.select_tab("hf")
+    assert controller.selected_result() == result
+
+
+def test_filter_preserves_variants_and_merges_synonyms_with_identical_settings() -> None:
+    controller = ModelPickerController(
+        _snapshot(
+            _catalog_provider(Provider.RESPONSES),
+            _catalog_provider(Provider.CODEX_RESPONSES),
+        )
+    )
+    base = "codexresponses.gpt-6.3-astra"
+    for tab in ("ready", "codexresponses"):
+        assert controller.select_tab(tab)
+        controller.clear_query()
+        assert [
+            row.selected_value
+            for row in controller.visible_rows()
+            if row.selected_value.startswith(base)
+        ] == [f"{base}?reasoning=high", f"{base}?reasoning=persistent"]
+        controller.set_query("persistent")
+        result = controller.selected_result()
+        assert result and result.resolved_model == f"{base}?reasoning=persistent"
+        controller.set_query("codexplan")
+        result = controller.selected_result()
+        assert result and result.resolved_model == f"{base}?reasoning=high"
+
+
+def test_unavailable_alias_does_not_offer_a_metered_description_as_default() -> None:
+    controller = ModelPickerController(
+        _snapshot(
+            _catalog_provider(Provider.RESPONSES),
+            _catalog_provider(Provider.CODEX_RESPONSES, active=False),
+        )
+    )
+    controller.set_query("persistent")
+    row = controller.selected_row()
+    assert row and row.provider_key == "codexresponses"
+    assert not row.provider_available and row.option.activation_action
+    assert controller.select_tab("not-ready")
+    row = controller.selected_row()
+    assert row and row.selected_value == "codexresponses.gpt-6.3-astra?reasoning=persistent"
+    controller.apply_oauth_status(
+        Provider.CODEX_RESPONSES, ProviderCredentialSummary(True, "OAuth")
+    )
+    assert controller.active_tab.key == "ready"
+    row = controller.selected_row()
+    assert row and row.provider_available
+
+
+def test_variant_survives_recent_deduplication_and_auth_refresh() -> None:
+    base = "codexresponses.gpt-6.3-astra"
+    sustained = f"{base}?reasoning=persistent"
+    ordinary = f"{base}?reasoning=high"
+    controller = ModelPickerController(
+        _snapshot(_catalog_provider(Provider.CODEX_RESPONSES)),
+        recent_models=(sustained, ordinary),
+        initial_model_spec="persistent",
+        default_model="astra",
+    )
+    assert [r.selected_value for r in controller.visible_rows() if r.is_recent] == [sustained]
+    assert [r.option.spec for r in controller.visible_rows() if r.is_current] == [sustained]
+    assert [r.option.spec for r in controller.visible_rows() if r.is_default] == [ordinary]
+    controller.apply_oauth_status(
+        Provider.CODEX_RESPONSES, ProviderCredentialSummary(True, "OAuth")
+    )
+    row = controller.selected_row()
+    assert row and row.option.spec == sustained
+    controller.set_query("astra")
+    result = controller.selected_result()
+    assert result and result.resolved_model == ordinary

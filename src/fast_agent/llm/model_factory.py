@@ -18,6 +18,7 @@ from fast_agent.llm.compaction_support import CompactAt, CompactionMode
 from fast_agent.llm.model_aliases import BUILTIN_MODEL_ALIASES, RETIRED_HF_PICKER_NAMES
 from fast_agent.llm.model_database import GPT_63_ASTRA_MODEL, ModelDatabase
 from fast_agent.llm.model_overlays import (
+    LoadedModelOverlay,
     load_model_overlay_registry,
     resolve_profile_model_params,
 )
@@ -774,6 +775,22 @@ def _split_model_suffix(model_spec: str) -> tuple[str, str | None]:
     return base, suffix
 
 
+def _selection_overlay(model_string: str) -> LoadedModelOverlay | None:
+    registry = load_model_overlay_registry()
+    overlay = registry.resolve_model_string(model_string)
+    if overlay is not None:
+        return overlay
+
+    # Expanding an overlay as a plain preset loses its endpoint and auth.
+    base, suffix = _split_model_suffix(model_string.partition("?")[0].strip())
+    if suffix is not None and registry.resolve_model_string(base) is not None:
+        raise ModelConfigError(
+            f"Cannot override the backend of model overlay '{base}' with a suffix. "
+            "Configure the served model in the overlay instead."
+        )
+    return None
+
+
 def _expand_model_preset(
     model_spec: str,
     presets: Mapping[str, str],
@@ -1212,7 +1229,8 @@ class ModelFactory:
             presets: Optional custom parser preset map.
         """
         if presets is None:
-            presets = cls.get_runtime_presets()
+            overlay = _selection_overlay(model_string)
+            presets = {overlay.name: overlay.compiled_model_spec} if overlay else cls.MODEL_PRESETS
 
         raw_input = model_string
         model_spec, explicit_overrides = _split_model_spec_and_query(model_string)
@@ -1299,8 +1317,7 @@ class ModelFactory:
     ) -> ResolvedModelSpec:
         """Hydrate a model selection into a single resolved specification."""
         selected_model_name = model_string.strip()
-        overlay_registry = load_model_overlay_registry()
-        selected_overlay = overlay_registry.resolve_model_string(model_string)
+        selected_overlay = _selection_overlay(model_string)
 
         if selected_overlay is not None:
             source: Literal["overlay", "preset", "direct"] = "overlay"
@@ -1347,11 +1364,11 @@ class ModelFactory:
                     default_profile=selected_overlay.manifest.profile,
                 )
         else:
+            selected_token = selected_model_name.partition("?")[0].strip()
             if presets is None:
-                presets = cls.get_runtime_presets()
+                presets = cls.MODEL_PRESETS
 
             parsed = cls.parse_model_spec(model_string, presets=presets)
-            selected_token = selected_model_name.partition("?")[0].strip()
             source = "preset" if selected_token in presets else "direct"
 
         model_config = parsed.to_model_config()
