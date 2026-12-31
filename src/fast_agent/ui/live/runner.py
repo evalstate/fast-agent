@@ -55,7 +55,6 @@ from fast_agent.ui.session_exit import format_session_exit_message
 from fast_agent.ui.startup_screen import startup_screen
 from fast_agent.ui.terminal_streams import (
     ensure_blocking_tty_outputs,
-    preserve_tty_blocking,
     supports_interactive_scrollback,
     unwrap_tty_stream,
     use_tty_control_stream,
@@ -65,7 +64,6 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
     from contextlib import AbstractContextManager
 
-    from fast_agent.commands.results import CommandMessage
     from fast_agent.config import Settings
     from fast_agent.llm.response_telemetry import RequestTimingCapture
     from fast_agent.llm.turn_summary import ReceiptWatermark
@@ -129,6 +127,10 @@ def _drain_queued_startup_notices(reducer: ActivityReducer) -> None:
         if isinstance(notice, Text):
             plain = notice.plain.strip()
         elif isinstance(notice, StartupNotice):
+            if notice.kind == "warning":
+                for line in notice.text.splitlines():
+                    reducer.add_notice("warning", line)
+                continue
             title = (notice.title or "").strip()
             body = notice.text.strip()
             first_line = body.splitlines()[0].strip() if body else ""
@@ -469,80 +471,6 @@ def _print_exit_reply(response: str, settings: Settings) -> None:
     rich_print()
 
 
-async def _read_plain_line() -> str:
-    if os.name == "posix" and sys.stdin.isatty():
-        # Canonical terminals report readability once a line (or EOF) is ready.
-        # Unregister on Ctrl+C so a cancelled prompt cannot steal the next line.
-        loop = asyncio.get_running_loop()
-        fd = sys.stdin.fileno()
-        ready = asyncio.Event()
-        with preserve_tty_blocking(fd):
-            loop.add_reader(fd, ready.set)
-            try:
-                await ready.wait()
-            finally:
-                loop.remove_reader(fd)
-        return sys.stdin.readline()
-
-    from fast_agent.utils.async_utils import run_in_daemon_thread
-
-    return await run_in_daemon_thread(sys.stdin.readline, name="fast-agent-input")
-
-
-async def _run_plain_input(
-    controller: LiveSessionController, default_prompt: str, settings: Settings
-) -> str:
-    """Read complete lines without taking terminal control or rendering frames."""
-    from fast_agent.integrations.herdr_lifecycle import report_prompt_mark
-    from fast_agent.ui.display_suppression import suppress_interactive_display
-
-    store = controller.store
-    terminal = sys.stdin.isatty() and sys.stdout.isatty()
-    report_status = terminal and bool(store.world.herdr_terminal_id)
-    pending = default_prompt
-
-    def emit(message: CommandMessage) -> None:
-        stream = sys.stderr if message.channel in {"warning", "error"} else sys.stdout
-        print(message.plain_text(), file=stream, flush=True)
-
-    io = LiveCommandIO(agent_name=controller.current_agent, emit_callback=emit, settings=settings)
-    with suppress_interactive_display(), progress_display.paused():
-        while not controller.exit_requested:
-            if not pending:
-                if terminal:
-                    print("> ", end="", flush=True)
-                if report_status:
-                    report_prompt_mark("A")
-                pending = await _read_plain_line()
-                if not pending:
-                    break
-            line = pending.rstrip("\r\n")
-            pending = ""
-            if not line.strip():
-                continue
-            if line.strip().casefold() in {"exit", "stop"}:
-                break
-            controller.last_response_turn_id = None
-            turn_count = len(store.turns)
-            if report_status:
-                report_prompt_mark("C")
-            status = await controller.execute_turn(line, command_io=io)
-            if controller.last_response_turn_id is not None:
-                print(controller.last_response, flush=True)
-            elif status and len(store.turns) > turn_count:
-                receipt = store.turns[-1].receipt
-                if receipt and receipt.error_summary:
-                    print(receipt.error_summary, file=sys.stderr, flush=True)
-            for notice in store.pre_turn_notices:
-                if notice.kind == "error":
-                    print(notice.message, file=sys.stderr, flush=True)
-            controller.reducer.clear_transcript(notify=False)
-            if report_status:
-                report_prompt_mark(f"D;{status}")
-            pending = controller.pop_next_queued_text() or ""
-    return controller.last_response
-
-
 async def run_live_interactive(
     *,
     prompt_provider: Any,
@@ -712,8 +640,11 @@ async def run_live_interactive(
     )
 
     if plain:
+        from fast_agent.ui.live.plain import run_plain_input
+
         try:
-            return await _run_plain_input(controller, default_prompt, settings)
+            with progress_display.paused():
+                return await run_plain_input(controller, default_prompt, settings)
         finally:
             if store.world.herdr_terminal_id:
                 release_agent()

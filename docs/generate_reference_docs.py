@@ -1108,7 +1108,7 @@ def generate_tui_runtime_reference() -> str:
         field = model.model_fields[field_name]
         default = field.default
         if default is PydanticUndefined:
-            default = field.default_factory() if field.default_factory is not None else ""
+            default = field.get_default(call_default_factory=True) if field.default_factory else ""
         if isinstance(field.json_schema_extra, dict):
             default = field.json_schema_extra.get("default", default)
         description = descriptions.get(setting_path) or field.description or ""
@@ -1149,7 +1149,7 @@ def _format_structured_output(provider: str, json_mode: str | None) -> str:
 
 def generate_models_reference() -> str:
     from fast_agent.core.exceptions import ModelConfigError
-    from fast_agent.llm.model_database import ModelDatabase
+    from fast_agent.llm.model_database import GPT_63_ASTRA_MODEL, ModelDatabase
     from fast_agent.llm.model_factory import ModelFactory
     from fast_agent.llm.provider_types import Provider
     from fast_agent.llm.reasoning_effort import (
@@ -1285,12 +1285,17 @@ def generate_models_reference() -> str:
 
     rows: list[tuple[str, str, str, str, str, str, str]] = []
 
-    for model_name in ModelDatabase.list_models():
-        params = ModelDatabase.get_model_params(model_name)
+    models = [
+        (name, _choose_alias(name, canonical_to_aliases)) for name in ModelDatabase.list_models()
+    ]
+    # The shortest Astra alias uses Codex. Also show the public API route:
+    # its default effort, billing and Persistent protocol are different.
+    models.append((GPT_63_ASTRA_MODEL, "gpt63astra"))
+    for model_name, alias in models:
+        provider = infer_provider(model_name, alias)
+        params = ModelDatabase.get_model_params(model_name, provider=provider)
         if params is None:
             continue
-        alias = _choose_alias(model_name, canonical_to_aliases)
-        provider = infer_provider(model_name, alias)
         provider_label = _normalize_provider_label(provider.config_name)
         model_label = model_base_name(model_name, alias, provider)
 
@@ -1456,6 +1461,7 @@ def _load_model_factory_constants(
             isinstance(node, ast.AnnAssign)
             and isinstance(node.target, ast.Name)
             and node.target.id == "BUILTIN_MODEL_ALIASES"
+            and node.value is not None
         ):
             model_aliases = ast.literal_eval(node.value)
 

@@ -278,8 +278,16 @@ class LiveStreamingHandle:
         event = getattr(chunk, "event", "delta")
         reset = bool(getattr(chunk, "reset", False))
         if event == "commit":
-            self._reducer.seal_stream_text()
-            self._attempt_ids.clear()
+            if chunk.completed_message is not None:
+                # This response won't be returned to the caller for finalization.
+                self.finalize(chunk.completed_message)
+                self._prose_ids.clear()
+                self._provider_rows.clear()
+                self._last_tool_use_id = None
+                self._tool_names_by_id.clear()
+            else:
+                self._reducer.seal_stream_text()
+                self._attempt_ids.clear()
             return
         if event == "rollback":
             self._prose_ids.difference_update(self._attempt_ids)

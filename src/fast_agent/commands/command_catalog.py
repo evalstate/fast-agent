@@ -767,8 +767,8 @@ COMMAND_SPECS: Final[tuple[CommandSpec, ...]] = (
             CommandActionSpec(
                 action="reasoning",
                 help="Inspect or set reasoning effort",
-                usage="/model reasoning [adaptive|off|low|medium|high|xhigh|max|<budget>]",
-                examples=("/model reasoning high",),
+                usage="/model reasoning [adaptive|off|low|medium|high|xhigh|max|persistent|<budget>]",
+                examples=("/model reasoning high", "/model reasoning persistent"),
             ),
             CommandActionSpec(
                 action="task_budget",

@@ -18,6 +18,7 @@ from fast_agent.context import Context
 from fast_agent.core.agent_capabilities import AgentCapabilityMode, resolve_agent_capability_mode
 from fast_agent.llm.model_factory import ModelFactory
 from fast_agent.llm.provider_types import Provider
+from fast_agent.llm.reasoning_effort import parse_reasoning_setting
 from fast_agent.llm.request_params import RequestParams
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.session import (
@@ -885,6 +886,55 @@ async def test_hydrate_session_restores_capability_mode_or_warns_for_config_conf
 
     assert resolve_agent_capability_mode(agent) is expected_mode
     assert [warning.code for warning in result.warnings] == warning_codes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("launch", "choice", "provider"),
+    [
+        ("astra", "persistent", Provider.CODEX_RESPONSES),
+        ("persistent", "high", Provider.CODEX_RESPONSES),
+        ("codexresponses.gpt-6.3-astra?reasoning=low", "max", Provider.CODEX_RESPONSES),
+        ("responses.gpt-6.3-astra?reasoning=high", "persistent", Provider.RESPONSES),
+        ("responses.gpt-6.3-astra?reasoning=persistent", "medium", Provider.RESPONSES),
+        ("hf.moonshotai/Kimi-K2.6?instant=true", "on", Provider.HUGGINGFACE),
+        ("kimi26instant", "on", Provider.HUGGINGFACE),
+        ("anthropic.claude-sonnet-4-5", "16000", Provider.ANTHROPIC),
+    ],
+)
+async def test_resume_uses_runtime_reasoning_not_launch_effort(
+    tmp_path: Path, launch: str, choice: str, provider: Provider
+) -> None:
+    manager = SessionManager(
+        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
+    )
+    session = manager.create_session()
+    source = LlmAgent(AgentConfig("worker"), context=Context())
+    target = LlmAgent(AgentConfig("worker"), context=Context())
+    try:
+        sep = "&" if "?" in launch else "?"
+        factory = ModelFactory.create_factory(f"{launch}{sep}transport=sse")
+        llm = await source.attach_llm(factory)
+        selected = parse_reasoning_setting(choice)
+        assert selected is not None
+        llm.set_reasoning_effort(selected)
+        await session.save_history(source)
+        manager.release_session(session.session_id)
+        resumed = manager.load_session(session.session_id)
+        assert resumed is not None
+        await target.attach_llm(ModelFactory.create_factory("passthrough"))
+        result = await SessionHydrator().hydrate_session(
+            session=resumed, agents={"worker": target}, fallback_agent_name="worker"
+        )
+        assert not result.warnings
+        assert target.llm is not None
+        assert target.llm.provider is provider
+        assert target.llm.reasoning_effort == selected
+        assert target.llm.resolved_model.model_config.transport == "sse"
+    finally:
+        await source.shutdown()
+        await target.shutdown()
+        manager.release_session(session.session_id)
 
 
 @pytest.mark.asyncio

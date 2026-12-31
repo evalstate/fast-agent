@@ -126,8 +126,9 @@ def _copilot_pairs() -> list[tuple[str, str]]:
 def test_copilot_route_inherits_base_catalog_entry(public_id: str, base_id: str) -> None:
     """Same model, different route: everything but the route-specific fields is inherited."""
     copilot = ModelDatabase.get_model_params(public_id)
-    base = ModelDatabase.get_model_params(base_id)
-    assert copilot is not None and base is not None
+    # The default route can add provider-only abilities (e.g. Astra's hosted clock).
+    base = ModelDatabase.MODELS[base_id]
+    assert copilot is not None
     inherited = set(ModelParameters.model_fields) - COPILOT_ROUTE_OVERRIDE_FIELDS
     assert inherited, "invariant must cover fields"
     assert "cache_ttl" in inherited

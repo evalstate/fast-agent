@@ -189,6 +189,48 @@ def test_piped_repl_reads_until_exit_or_eof(cli: _Cli, args: tuple[str, ...]) ->
     assert result.stdout == b"third\n"
 
 
+@pytest.mark.parametrize("terminal", [False, True], ids=["pipe", "tty"])
+def test_plain_repl_stages_attachments_for_one_message(cli: _Cli, *, terminal: bool) -> None:
+    (cli.cwd / "one.txt").write_text("first document", encoding="utf-8")
+    (cli.cwd / "two.txt").write_text("second document", encoding="utf-8")
+    args = ("go", "--quiet", "--results", "history.json")
+    lines = (
+        b"/attach two.txt\n/attach clear\n/attach one.txt\n/status\n"
+        b"/attach two.txt\n\nSummarize this\nNext message\n/exit\n"
+    )
+    if terminal:
+        with cli.terminal(*args) as tty:
+            tty.expect(b"> ")
+            tty.send(lines.replace(b"\n", b"\r"))
+            tty.finish()
+    else:
+        result = cli.pipe(*args, input_data=lines)
+        assert result.returncode == 0, result.stderr
+
+    messages = json.loads((cli.cwd / "history.json").read_bytes())["messages"]
+    first, second = [m["content"] for m in messages if m["role"] == "user"]
+    assert first[0]["text"] == "Summarize this"
+    assert [block["resource"]["text"] for block in first[1:]] == [
+        "first document",
+        "second document",
+    ]
+    assert len(second) == 1 and second[0]["text"] == "Next message"
+
+
+def test_piped_repl_rejects_draft_commands_and_reports_bad_mentions(cli: _Cli) -> None:
+    result = cli.pipe(
+        "go",
+        "--quiet",
+        input_data=b"/attach\n!!!touch should-not-run\nCheck ^url:wrong\n",
+    )
+    assert result.returncode == 0, result.stderr
+    assert not (cli.cwd / "should-not-run").exists()
+    assert result.stdout == b"Check ^url:wrong\n"
+    assert b"Usage: /attach" in result.stderr
+    assert b"Live editor" in result.stderr
+    assert b"Malformed resource mention '^url:wrong'" in result.stderr
+
+
 def test_piped_commands_only_advertise_available_controls(cli: _Cli) -> None:
     result = cli.pipe("go", input_data=b"/help\n/inspector\n/exit\n")
     assert result.returncode == 0, result.stderr

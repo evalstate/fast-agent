@@ -42,6 +42,7 @@ from fast_agent.llm.reasoning_effort import (
     ReasoningEffortSpec,
     available_reasoning_values,
     format_reasoning_setting,
+    persistent_budget_label,
 )
 from fast_agent.llm.task_budget import format_task_budget_tokens
 from fast_agent.llm.terminal_output_limits import (
@@ -449,6 +450,14 @@ def _settings_rows(
                     hint=f"({format_reasoning_allowed_values(reasoning_spec)})",
                 )
             )
+            if current == "persistent":
+                rows.append(
+                    _DetailRow(
+                        "Time budget",
+                        persistent_budget_label(llm.provider),
+                        hint="/stop to interrupt",
+                    )
+                )
 
     if include_runtime_settings:
         text_verbosity_spec = resolve_text_verbosity_spec(llm)

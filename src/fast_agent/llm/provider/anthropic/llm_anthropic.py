@@ -158,6 +158,7 @@ _ADAPTIVE_ONLY_MODELS = {
 STRUCTURED_OUTPUT_TOOL_NAME = "return_structured_output"
 STRUCTURED_OUTPUT_BETA = "structured-outputs-2025-11-13"
 _SCHEMA_ENFORCEMENT_FAILED = "schema_enforcement_failed"
+_PAUSE_REASONS = ("pause", "pause_turn")
 INTERLEAVED_THINKING_BETA = "interleaved-thinking-2025-05-14"
 TASK_BUDGETS_BETA = "task-budgets-2026-03-13"
 THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
@@ -1542,19 +1543,20 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         if not tool_use_id:
             return
         payload = state.pending_server_tools.pop(tool_use_id, None)
-        if payload is not None:
-            outcome = hosted_tool_outcome(
-                {
-                    "is_error": getattr(block, "is_error", False),
-                    "content": getattr(block, "content", None),
-                }
-            )
-            self._finish_server_tool(payload, model, outcome)
+        if payload is None:
+            return
+        outcome = hosted_tool_outcome(
+            {
+                "is_error": getattr(block, "is_error", False),
+                "content": getattr(block, "content", None),
+            }
+        )
+        self._finish_server_tool(payload, model, outcome)
         if isinstance(block, BetaMCPToolResultBlock):
             preview = tool_event_payload(
-                tool_name=payload["tool_name"] if payload else "mcp_tool",
+                tool_name=payload["tool_name"],
                 tool_use_id=f"{tool_use_id}:result",
-                server_name=payload.get("server_name") if payload else None,
+                server_name=payload.get("server_name"),
                 family="remote_tool",
                 phase="result",
                 index=event.index,
@@ -1859,7 +1861,6 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         capture_filename: Path | None = None,
     ) -> tuple[BetaMessage, list[str], list[str]]:
         """Process the streaming response and display real-time token usage."""
-        # Track estimated output tokens by counting text chunks
         state = _AnthropicStreamState()
         pending_status: str | None = "failed"
         message_started = False
@@ -1904,8 +1905,9 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                     f"Streaming complete - Model: {model}, Input tokens: {message.usage.input_tokens}, Output tokens: {message.usage.output_tokens}"
                 )
 
-            # Some providers finish without a separate result block.
-            pending_status = None
+            # A pause ends this prompt. Only normal completion can imply success
+            # for a hosted call without a separate result block.
+            pending_status = "cancelled" if message.stop_reason in _PAUSE_REASONS else None
             return message, state.thinking_segments.parts(), state.streamed_text_segments
         except asyncio.CancelledError:
             pending_status = "cancelled"
@@ -2463,7 +2465,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                 return _AnthropicStopResult(LlmStopReason.MAX_TOKENS)
             case "refusal":
                 return _AnthropicStopResult(LlmStopReason.SAFETY)
-            case "pause" | "pause_turn":
+            case reason if reason in _PAUSE_REASONS:
                 return _AnthropicStopResult(LlmStopReason.PAUSE)
             case "compaction":
                 # Paused after server-side compaction; the turn continues from the block.

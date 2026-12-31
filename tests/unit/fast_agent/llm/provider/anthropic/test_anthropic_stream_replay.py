@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import importlib
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from anthropic.types.beta import (
@@ -13,11 +16,18 @@ from anthropic.types.beta import (
     BetaRawContentBlockStopEvent,
 )
 
+from fast_agent.acp.server.common import map_llm_stop_reason_to_acp
+from fast_agent.acp.tool_progress import ACPToolProgressManager
+from fast_agent.agents.agent_types import AgentConfig
+from fast_agent.agents.tool_agent import ToolAgent
+from fast_agent.config import Settings
+from fast_agent.context import Context
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.llm.provider.anthropic.llm_anthropic import (
     AnthropicLLM,
     _is_beta_text_block_validation_error,
 )
+from fast_agent.types.llm_stop_reason import LlmStopReason
 
 REPO_ROOT = next(
     parent for parent in Path(__file__).resolve().parents if (parent / "tests" / "support").is_dir()
@@ -74,7 +84,7 @@ class _SyntheticAnthropicStream:
         events: list[Any],
         *,
         final_message: BetaMessage | None = None,
-        final_error: Exception | None = None,
+        final_error: BaseException | None = None,
     ) -> None:
         self._events = events
         self._index = 0
@@ -218,37 +228,114 @@ async def test_anthropic_server_tool_start_stop_without_delta() -> None:
     ]
 
 
-@pytest.mark.asyncio
-async def test_hosted_call_waits_for_its_result_and_reports_failure() -> None:
-    harness = _AnthropicReplayHarness()
+def _hosted_stream(
+    *blocks: dict[str, Any], stop_reason: str = "end_turn", final_error: BaseException | None = None
+) -> _SyntheticAnthropicStream:
     events: list[Any] = []
-    for index, block in enumerate(
-        [
-            {"type": "server_tool_use", "name": "web_search", "id": "a", "input": {}},
-            {"type": "server_tool_use", "name": "web_search", "id": "b", "input": {}},
-            {"type": "web_search_tool_result", "tool_use_id": "b", "content": []},
-            {
-                "type": "web_search_tool_result",
-                "tool_use_id": "a",
-                "content": {"type": "web_search_tool_result_error", "error_code": "unavailable"},
-            },
-        ]
-    ):
-        events.append(
-            BetaRawContentBlockStartEvent.model_validate(
-                {"type": "content_block_start", "index": index, "content_block": block}
-            )
+    message = _anthropic_message().model_copy(update={"stop_reason": stop_reason})
+    for index, block in enumerate(blocks):
+        start = BetaRawContentBlockStartEvent.model_validate(
+            {"type": "content_block_start", "index": index, "content_block": block}
         )
+        message.content.append(start.content_block)
+        events.append(start)
         events.append(BetaRawContentBlockStopEvent(index=index, type="content_block_stop"))
+    return _SyntheticAnthropicStream(events, final_message=message, final_error=final_error)
 
-    stream = _SyntheticAnthropicStream(events, final_message=_anthropic_message())
-    await harness._process_stream(cast("Any", stream), model="claude-sonnet-4-6")
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stop_reason, unresolved_status", [("end_turn", None), ("pause_turn", "cancelled")]
+)
+async def test_hosted_call_outcomes_at_response_end(
+    stop_reason: str, unresolved_status: str | None
+) -> None:
+    harness = _AnthropicReplayHarness()
+    calls = [
+        {"type": "server_tool_use", "name": "web_search", "id": "a", "input": {}},
+        {"type": "server_tool_use", "name": "web_search", "id": "b", "input": {}},
+        {"type": "mcp_tool_use", "name": "query", "server_name": "docs", "id": "c", "input": {}},
+    ]
+    results = [
+        {"type": "web_search_tool_result", "tool_use_id": "b", "content": []},
+        {
+            "type": "web_search_tool_result",
+            "tool_use_id": "a",
+            "content": {"type": "web_search_tool_result_error", "error_code": "unavailable"},
+        },
+    ]
+    model = "claude-sonnet-4-6"
+    await harness._process_stream(_hosted_stream(*calls, *results, stop_reason=stop_reason), model)
 
     assert [
-        (event["event_type"], event["payload"]["tool_use_id"]) for event in harness.tool_events
-    ] == [("start", "a"), ("start", "b"), ("stop", "b"), ("stop", "a")]
-    assert harness.tool_events[-2]["payload"].get("status", "completed") == "completed"
-    assert harness.tool_events[-1]["payload"]["status"] == "failed"
+        (event["event_type"], event["payload"]["tool_use_id"], event["payload"].get("status"))
+        for event in harness.tool_events
+    ] == [
+        ("start", "a", None),
+        ("start", "b", None),
+        ("start", "c", None),
+        ("stop", "b", None),
+        ("stop", "a", "failed"),
+        ("stop", "c", unresolved_status),
+    ]
+
+    harness.tool_events.clear()
+    late_result = {"type": "mcp_tool_result", "tool_use_id": "c", "content": [], "is_error": False}
+    await harness._process_stream(_hosted_stream(late_result), model)
+    assert harness.tool_events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error, expected",
+    [(RuntimeError("interrupted"), "failed"), (asyncio.CancelledError(), "cancelled")],
+)
+async def test_interrupted_hosted_call_ignores_late_results(
+    error: BaseException, expected: str
+) -> None:
+    harness = _AnthropicReplayHarness()
+    model = "claude-sonnet-4-6"
+    call = {"type": "server_tool_use", "name": "web_search", "id": "a", "input": {}}
+    result = {"type": "web_search_tool_result", "tool_use_id": "a", "content": []}
+    stream = _hosted_stream(call, final_error=error)
+    with pytest.raises(type(error)):
+        await harness._process_stream(stream, model)
+    await harness._process_stream(_hosted_stream(result), model)
+    assert [event["event_type"] for event in harness.tool_events] == ["start", "stop"]
+    assert harness.tool_events[-1]["payload"]["status"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_reason", ["pause", "pause_turn"])
+async def test_pause_closes_hosted_call_for_current_acp_prompt(
+    monkeypatch: pytest.MonkeyPatch, stop_reason: str
+) -> None:
+    agent = ToolAgent(
+        AgentConfig(name="test"), context=Context(config=Settings(session_history=False))
+    )
+    llm = await agent.attach_llm(
+        lambda agent, **kwargs: AnthropicLLM(agent=agent, **kwargs), model="claude-sonnet-4-6"
+    )
+    call = {"type": "server_tool_use", "name": "web_search", "id": "a", "input": {}}
+    client = Mock(timeout=3)
+    client.beta.messages.stream.return_value = nullcontext(
+        _hosted_stream(call, stop_reason=stop_reason)
+    )
+    monkeypatch.setattr(llm, "_initialize_anthropic_client", lambda: client)
+
+    connection = AsyncMock()
+    manager = ACPToolProgressManager(connection, "test")
+    llm.add_tool_stream_listener(manager.handle_tool_stream_event)
+    response = await agent.generate("Do a search")
+
+    client.beta.messages.stream.assert_called_once()
+    assert response.stop_reason == LlmStopReason.PAUSE
+    assert map_llm_stop_reason_to_acp(response.stop_reason) == "end_turn"
+    # Drain the writer for this call without a second prompt or session cleanup.
+    assert await manager.get_tool_call_id_for_tool_use("a") is None
+    updates = [call.kwargs["update"] for call in connection.session_update.await_args_list]
+    assert [update.status for update in updates] == ["pending", "failed"]
+    assert updates[0].tool_call_id == updates[1].tool_call_id
 
 
 @pytest.mark.unit

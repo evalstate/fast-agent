@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import difflib
 import hashlib
 import json
@@ -19,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 from urllib.parse import unquote, urlparse
 
 from fast_agent.core.logging.logger import get_logger
+from fast_agent.core.queued_input import QueuedSteer
 from fast_agent.history.tool_activities import provider_tool_uses
 from fast_agent.integrations.herdr_lifecycle import report_queued_input
 from fast_agent.io.path_uri import file_uri_to_path
@@ -1903,11 +1905,19 @@ class ActivityReducer:
         self.set_phase(restore_phase, detail=restore_detail, notify=notify)
 
     def enqueue_input(self, message: QueuedInputMessage, *, notify: bool = True) -> int:
+        # Capture the author's choice on Enter. Undo/reorder uses insert_queued_input
+        # directly and must not reinterpret it using a later session preference.
+        if message.source == "user" and (
+            not self.store.steering_enabled or self.store.mid_turn_input_blocked
+        ):
+            message.new_turn_only = True
         return self.insert_queued_input(len(self.store.queued_inputs), message, notify=notify)
 
     def insert_queued_input(
         self, index: int, message: QueuedInputMessage, *, notify: bool = True
     ) -> int:
+        if self.store.queued_inputs and self.store.queued_inputs[0].steer_pending:
+            index = max(1, index)
         self.store.queued_inputs.insert(index, message)
         count = len(self.store.queued_inputs)
         report_queued_input(count)
@@ -1938,6 +1948,8 @@ class ActivityReducer:
         notify: bool = True,
     ) -> QueuedInputMessage | None:
         if index < 0 or index >= len(self.store.queued_inputs):
+            return None
+        if self.store.queued_inputs[index].steer_pending:
             return None
         removed = self.store.queued_inputs.pop(index)
         report_queued_input(len(self.store.queued_inputs))
@@ -1971,6 +1983,8 @@ class ActivityReducer:
             if item.queue_id == queue_id:
                 target = idx + delta
                 if target < 0 or target >= len(queued):
+                    return False
+                if item.steer_pending or queued[target].steer_pending:
                     return False
                 queued[idx], queued[target] = queued[target], queued[idx]
                 if notify:
@@ -2046,38 +2060,55 @@ class ActivityReducer:
             self.store.notify()
         return added
 
+    def toggle_steering(self) -> str | None:
+        """Change the session preference only while new input has both options."""
+        if self.store.steering_choice is None:
+            return None
+        self.store.steering_enabled = not self.store.steering_enabled
+        self.store.notify()
+        return "Steer this turn" if self.store.steering_enabled else "Queue for next turn"
+
+    async def reserve_steer(self) -> QueuedSteer:
+        """Reserve only plain user text at the head. Never skip a command or attachment."""
+        changed = asyncio.Event()
+        unsubscribe = self.store.subscribe(lambda _: changed.set())
+        try:
+            while True:
+                changed.clear()
+                if self.store.input_targets_active_turn and self.store.queued_inputs:
+                    head = self.store.queued_inputs[0]
+                    if is_editable_queued_input(head) and not head.new_turn_only:
+                        # Keep the draft visible in its original position until the
+                        # successor actually starts. It is not editable while in flight.
+                        head.steer_pending = True
+                        self.store.notify()
+
+                        def deliver() -> None:
+                            head.steer_pending = False
+                            self.remove_queued_input(0, notify=False)
+                            self.append_mid_turn_input(head.text)
+
+                        def restore() -> None:
+                            head.steer_pending = False
+                            self.store.notify()
+
+                        return QueuedSteer(head.text, deliver, restore)
+                await changed.wait()
+        finally:
+            unsubscribe()
+
     def take_mid_turn_messages(self) -> list[str]:
         """Drain an eligible FIFO prefix of queued inputs at a tool-loop continuation boundary."""
-        from fast_agent.integrations.hc_children import is_hc_message
-        from fast_agent.ui.prompt.pasted_paths import pasted_image_paths
-
-        if not self.store.queued_inputs:
+        if not self.store.input_targets_active_turn or not self.store.queued_inputs:
             return []
 
         messages: list[str] = []
         consumed_count = 0
         for qmsg in self.store.queued_inputs:
-            # A prompt queued before any turn started is not an interruption
-            # for the first tool loop: preserve its own turn and FIFO position.
-            if (
-                qmsg.new_turn_only
-                or qmsg.source == "mcp_wake"
-                or (qmsg.payload is not None and not isinstance(qmsg.payload, str))
-            ):
+            if qmsg.new_turn_only or qmsg.steer_pending:
                 break
-            text = qmsg.text
-            stripped = text.lstrip()
-            is_hc = qmsg.source in ("hc_peer", "hc_notice") or is_hc_message(text)
-            if not is_hc and stripped:
-                if (
-                    stripped.startswith(("/", "!", "@", "#"))
-                    or stripped.strip().casefold() in {"stop", "exit"}
-                    or any(word.startswith("^") for word in text.split())
-                    or pasted_image_paths(text)
-                ):
-                    break
-            if stripped:
-                messages.append(text)
+            if qmsg.text.strip():
+                messages.append(qmsg.text)
             consumed_count += 1
 
         if consumed_count == 0:
@@ -2328,6 +2359,12 @@ class ActivityReducer:
                 cancelled=cancelled,
                 error_summary=error_summary,
             )
+
+        # An update that missed its turn becomes a follow-up, not an
+        # interruption of whichever unrelated request runs next.
+        for message in self.store.queued_inputs:
+            if message.source == "user":
+                message.new_turn_only = True
 
         turn.receipt = receipt
         turn.ended_at = now

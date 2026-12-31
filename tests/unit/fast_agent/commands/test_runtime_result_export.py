@@ -1835,6 +1835,9 @@ def _make_shell_preflight_fast(policy: str, cwd: str) -> SimpleNamespace:
         pytest.param(
             "warn", "missing-shell-cwd", False, False, "Shell cwd policy (warn):", id="warn-policy"
         ),
+        pytest.param(
+            "ask", "missing-shell-cwd", False, False, "Shell cwd policy (warn):", id="ask-no-tty"
+        ),
         pytest.param("create", "missing-shell-cwd", False, False, None, id="create-policy"),
         pytest.param(
             "create", "not-a-dir", True, True, None, id="create-policy-errors-on-blocking-file"
@@ -1852,7 +1855,8 @@ def test_apply_shell_cwd_policy_preflight_interactive(
     expected_notice: str | None,
 ) -> None:
     notices: list[str] = []
-    monkeypatch.setattr("fast_agent.ui.startup_notices.queue_startup_notice", notices.append)
+    monkeypatch.setattr("fast_agent.ui.startup_notices.queue_startup_warning", notices.append)
+    monkeypatch.setattr("fast_agent.ui.startup_notices.queue_startup_notice", lambda text: None)
     if create_blocking_file:
         (tmp_path / cwd).write_text("content", encoding="utf-8")
     fast = _make_shell_preflight_fast(policy, cwd)
@@ -1868,6 +1872,7 @@ def test_apply_shell_cwd_policy_preflight_interactive(
         _apply_shell_cwd_policy_preflight(fast, request)
         if expected_notice is not None:
             assert notices and expected_notice in notices[0]
+            assert not (tmp_path / cwd).exists()
         else:
             assert (tmp_path / cwd).is_dir()
 

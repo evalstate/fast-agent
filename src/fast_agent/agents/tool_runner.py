@@ -20,12 +20,16 @@ from fast_agent.constants import (
     FAST_AGENT_PENDING_MEDIA_ATTACHMENTS,
     FAST_AGENT_SYNTHETIC_FINAL_CHANNEL,
     FAST_AGENT_TIMING,
-    FAST_AGENT_TOOL_LOOP_MESSAGE,
     FAST_AGENT_TOOL_MEDIA_MESSAGE,
     FAST_AGENT_USAGE,
 )
 from fast_agent.core.logging.logger import get_logger
-from fast_agent.core.queued_input import report_background_wake_delivery, take_queued_messages
+from fast_agent.core.queued_input import (
+    report_background_wake_delivery,
+    take_applied_steering,
+    take_queued_messages,
+)
+from fast_agent.history.turns import tool_loop_message
 from fast_agent.integrations.hc_children import is_hc_message
 from fast_agent.interfaces import (
     BackgroundWakeCapable,
@@ -97,14 +101,6 @@ _HOOK_STATUS_BUCKET_AFTER_LLM_CALL = "after_llm_call"
 _HOOK_STATUS_BUCKET_BEFORE_TOOL_CALL = "before_tool_call"
 _HOOK_STATUS_BUCKET_AFTER_TOOL_RESULTS = "after_tool_results"
 _HOOK_STATUS_BUCKET_AFTER_TURN_COMPLETE = "after_turn_complete"
-
-
-def _tool_loop_message(message: PromptMessageExtended) -> PromptMessageExtended:
-    """Mark a message added inside the tool loop so history never reads it as a new turn."""
-    marker = [TextContent(type="text", text="Tool loop message")]
-    return message.model_copy(
-        update={"channels": {**(message.channels or {}), FAST_AGENT_TOOL_LOOP_MESSAGE: marker}}
-    )
 
 
 HistoryRollbackStatus = Literal[
@@ -312,6 +308,7 @@ class ToolRunner:
             )
             self._last_llm_tools = tools
         finally:
+            self._turn_messages.extend(take_applied_steering(self._agent))
             # Rendering can fail or be cancelled after the LLM step commits history.
             # Those inputs (including any tool response) already belong to history,
             # even if the step never returns.
@@ -801,7 +798,7 @@ class ToolRunner:
                     role="user", content=[TextContent(type="text", text=message)]
                 )
             trace.input_message(message)
-            self._delta_messages.append(_tool_loop_message(message))
+            self._delta_messages.append(tool_loop_message(message))
 
     @property
     def delta_messages(self) -> list[PromptMessageExtended]:
@@ -895,7 +892,7 @@ class ToolRunner:
     ) -> None:
         self._deferred_structured_finalization_started = True
         trace.note("structured_finalization")
-        finalizer = _tool_loop_message(
+        finalizer = tool_loop_message(
             PromptMessageExtended(
                 role="user",
                 content=[

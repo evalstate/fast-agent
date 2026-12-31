@@ -13,6 +13,7 @@ from fast_agent.event_progress import ProgressAction
 from fast_agent.llm.provider.openai.compaction_replay import capture_compaction_replay
 from fast_agent.llm.provider.openai.reasoning_replay import capture_reasoning_replay
 from fast_agent.llm.provider.openai.responses_events import is_responses_terminal_event
+from fast_agent.llm.provider.openai.responses_persistent import DEADLINE_EXCEEDED
 from fast_agent.llm.provider.openai.tool_event_helpers import (
     first_nonempty_string,
     item_type_is_responses_function_tool_call,
@@ -502,6 +503,8 @@ class ResponsesOutputMixin:
             reason = getattr(details, "reason", None) if details else None
             if reason == "content_filter":
                 return LlmStopReason.SAFETY
+            if reason == DEADLINE_EXCEEDED:
+                return LlmStopReason.TIMEOUT
             if reason == "max_output_tokens":
                 return LlmStopReason.MAX_TOKENS
         # Provider extension: response completion need not finish the agent turn.

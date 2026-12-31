@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import ReasoningEffortSetting, ReasoningEffortSpec
 from fast_agent.llm.text_verbosity import TextVerbositySpec
 from fast_agent.ui.live import renderers as renderers_mod
@@ -25,8 +26,11 @@ from fast_agent.ui.live.renderers import (
 from fast_agent.ui.live.runner import build_live_shortcut_callbacks
 from fast_agent.ui.live.stream_renderer import PrimaryStreamRenderer
 from fast_agent.ui.live.stream_session import StreamSession
-from fast_agent.ui.live.styles import UNICODE_GLYPHS
+from fast_agent.ui.live.styles import ASCII_GLYPHS, UNICODE_GLYPHS
 from tests.unit.fast_agent.ui.live.test_stream_renderer import RecordingStream, VirtualVT
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_spinner_cadence_is_110ms_monotonic_and_immune_to_token_rate(
@@ -66,7 +70,7 @@ def test_spinner_cadence_is_110ms_monotonic_and_immune_to_token_rate(
 class _ConfigurableFakeLLM:
     def __init__(self) -> None:
         self.model_name = "gpt-5"
-        self.provider = "responses"
+        self.provider = Provider.RESPONSES
         self.service_tier_supported = True
         self.available_service_tiers = ("fast", "flex")
         self.service_tier: str | None = None
@@ -135,6 +139,75 @@ def test_reasoning_gauge_counts_only_the_active_models_supported_levels() -> Non
     assert gauge() == "⠰⠆"
     llm.reasoning_effort = ReasoningEffortSetting(kind="effort", value="high")
     assert gauge() == "⠰⠶"
+
+    llm.model_name = "gpt-6.3-astra"
+    llm.reasoning_effort = ReasoningEffortSetting(kind="effort", value="persistent")
+    for route in (Provider.RESPONSES, Provider.CODEX_RESPONSES):
+        llm.provider = route
+        reducer.sync_world_from_provider(provider, "fast-agent")
+        for glyphs in (ASCII_GLYPHS, UNICODE_GLYPHS):
+            bar = render_status_bar(store.world, cols=100, glyphs=glyphs)
+            prefix = ""
+            if route is Provider.CODEX_RESPONSES:
+                prefix = "inf:" if glyphs is ASCII_GLYPHS else "∞"
+            assert f" {prefix}gpt-6.3-astra persistent" in bar.plain
+            assert "Codex" not in bar.plain
+            assert "API" not in bar.plain
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_save", [False, True])
+async def test_f6_updates_resume_without_another_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during_save: bool
+) -> None:
+    from fast_agent.agents.agent_types import AgentConfig
+    from fast_agent.agents.llm_agent import LlmAgent
+    from fast_agent.context import Context
+    from fast_agent.history.history_exporter import HistoryExporter
+    from fast_agent.llm.model_factory import ModelFactory
+    from fast_agent.mcp.prompt import Prompt
+    from fast_agent.session import SessionManager
+
+    manager = SessionManager(
+        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
+    )
+    session = manager.create_session()
+    agent = LlmAgent(AgentConfig("worker"), context=Context())
+    try:
+        await agent.attach_llm(ModelFactory.create_factory("astra?reasoning=max"))
+        agent.load_message_history([Prompt.user("first question")])
+        cycle = build_live_shortcut_callbacks(
+            prompt_provider=SimpleNamespace(agents={"worker": agent}),
+            reducer=ActivityReducer(SessionActivityStore()),
+            get_agent_name=lambda: "worker",
+            session_manager=manager,
+        )["on_cycle_reasoning"]
+        if during_save:
+            save = HistoryExporter.save
+
+            async def change_during_export(*args: Any, **kwargs: Any) -> str:
+                cycle()
+                return await save(*args, **kwargs)
+
+            monkeypatch.setattr(HistoryExporter, "save", change_during_export)
+        await session.save_history(agent)
+        if not during_save:
+            cycle()
+
+        manager.release_session(session)
+        resumed = manager.load_session(session.session_id)
+        assert resumed is not None
+        saved = resumed.snapshot.continuation.agents["worker"]
+        assert saved.model_spec is not None
+        resolved = ModelFactory.resolve_model_spec(saved.model_spec)
+        assert resolved.provider is Provider.CODEX_RESPONSES
+        assert resolved.model_config.reasoning_effort == ReasoningEffortSetting(
+            kind="effort", value="persistent"
+        )
+        assert not list(resumed.directory.glob("*_previous.json"))
+    finally:
+        await agent.shutdown()
+        manager.close()
 
 
 @pytest.mark.asyncio

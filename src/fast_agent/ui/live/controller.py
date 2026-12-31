@@ -253,13 +253,10 @@ def build_live_shortcut_callbacks(
 ) -> ShortcutCallbacks:
     """Build model and session shortcuts synced to ``store.world``."""
 
+    eff_sm = session_manager or getattr(harness_session, "session_manager", None)
+
     def _sync() -> None:
         sid, stitle = _current_session_meta(session_manager, harness_session)
-        eff_sm = session_manager or (
-            getattr(harness_session, "session_manager", None)
-            if harness_session is not None
-            else None
-        )
         reducer.sync_world_from_provider(
             prompt_provider,
             get_agent_name(),
@@ -319,6 +316,7 @@ def build_live_shortcut_callbacks(
             resolve_reasoning_effort_spec,
             set_reasoning_effort,
         )
+        from fast_agent.llm.reasoning_effort import persistent_budget_label
         from fast_agent.ui.model_shortcuts import cycle_reasoning_setting
 
         _, llm = _resolve_active_agent_and_llm(prompt_provider, get_agent_name())
@@ -332,8 +330,13 @@ def build_live_shortcut_callbacks(
             return "reasoning not configurable"
         with suppress(ValueError):
             set_reasoning_effort(llm, next_setting)
+            session = getattr(eff_sm, "current_session", None)
+            if session is not None:
+                session.remember_reasoning(get_agent_name(), llm)
         _sync()
         label = reducer.store.world.reasoning_effort or "default"
+        if label == "persistent":
+            return f"{persistent_budget_label(llm.provider)} · higher usage possible · Esc to stop"
         return f"reasoning: {'adaptive' if label == 'auto' else label}"
 
     def on_cycle_verbosity() -> str | None:
@@ -1020,6 +1023,7 @@ class LiveSessionController:
                     self.store.notify()
                     return int(outcome.shell_exit_code or 0)
                 if forwarded is not None:
+                    target_agent_name = self.current_agent
                     raw_input = forwarded
                 elif outcome.handled:
                     self.store.world.phase = "idle"
@@ -1035,6 +1039,7 @@ class LiveSessionController:
         authored_text: str | None = None
         if not is_wake and isinstance(raw_input, str):
             authored_text = raw_input
+            raw_input = command_io.prepare_prompt(raw_input)
             try:
                 (
                     send_payload,
@@ -1088,13 +1093,20 @@ class LiveSessionController:
                         target_agent.background_wake.record_wake_turn()
                     elif authored_text is not None and not is_hc_message(authored_text):
                         target_agent.background_wake.reset_wake_budget()
+                # The turn, not an individual inference or tool call, owns this input path.
+                turn.accepts_mid_turn_input = (
+                    target_agent is not None and target_agent_name == self.current_agent
+                )
+                if turn.accepts_mid_turn_input:
+                    self.store.notify()
                 input_source = (
                     queued_input_source(
                         target_agent,
                         self.reducer.take_mid_turn_messages,
                         on_background_wake=self.reducer.record_mcp_wake_delivery,
+                        reserve_steer=self.reducer.reserve_steer,
                     )
-                    if target_agent is not None
+                    if turn.accepts_mid_turn_input
                     else nullcontext()
                 )
                 sig = inspect.signature(self.send_func)

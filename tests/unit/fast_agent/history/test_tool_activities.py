@@ -2,6 +2,7 @@ import json
 
 from mcp_types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent
 
+from fast_agent.commands.history_summaries import history_tool_steps
 from fast_agent.constants import (
     ANTHROPIC_ASSISTANT_RAW_CONTENT,
     ANTHROPIC_SERVER_TOOLS_CHANNEL,
@@ -211,6 +212,39 @@ def test_mixed_tool_activities_have_contiguous_order_without_mutating_message() 
     assert message.model_dump() == original
     assert tool_activities_for_message(message, tool_name_lookup={"local": "lookup"}) == activities
     assert [activity.order for activity in remote_tool_activities(message)] == [1, 2]
+
+
+def test_legacy_mcp_listings_are_terminal_but_resultless_calls_stay_pending() -> None:
+    listing = {
+        "type": "mcp_tool_use",
+        "provider_tool_type": "mcp_list_tools",
+        "name": "mcp_list_tools",
+        "server_name": "docs",
+        "id": "legacy",
+    }
+    blocks = [
+        listing,
+        {**listing, "id": "current", "status": "completed"},
+        {**listing, "id": "error", "status": "failed"},
+        {**listing, "id": "legacy-error", "error": {"message": "unavailable"}},
+        {**listing, "id": "lookup", "provider_tool_type": "mcp_call"},
+    ]
+    message = PromptMessageExtended(
+        role="assistant",
+        channels={
+            ANTHROPIC_SERVER_TOOLS_CHANNEL: [TextContent(type="text", text=json.dumps(blocks))]
+        },
+    )
+
+    steps = history_tool_steps([message])[0]
+    assert [(step.call.tool_use_id, step.status) for step in steps] == [
+        ("legacy", "completed"),
+        ("current", "completed"),
+        ("error", "failed"),
+        ("legacy-error", "failed"),
+        ("lookup", "pending"),
+    ]
+    assert message_tool_counts(message) == (5, 2)
 
 
 def test_count_hosted_tool_search_once_and_preserve_a_single_mcp_failure() -> None:

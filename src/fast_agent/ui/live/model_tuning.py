@@ -84,9 +84,7 @@ def _reasoning_value(raw: str) -> str:
     setting = parse_reasoning_setting(value)
     if setting is None:
         return value
-    if setting.kind == "toggle":
-        return "on" if setting.value else "off"
-    return str(setting.value)
+    return setting.query_value()
 
 
 def _step_effort(levels: tuple[str, ...], current: str, direction: int) -> str:
@@ -121,9 +119,7 @@ def _effective_effort(resolved: ResolvedModelSpec | None, default: str) -> str:
     setting = resolved.model_config.reasoning_effort if resolved is not None else None
     if setting is None:
         return _reasoning_value(default)
-    if setting.kind == "toggle":
-        return "on" if setting.value else "off"
-    return str(setting.value)
+    return setting.query_value()
 
 
 def cycle_effort(spec: str, caps: ModelCapabilities | None, direction: int = 1) -> str:

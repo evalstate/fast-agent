@@ -103,6 +103,150 @@ async def test_plain_session_prints_each_reply_and_recovers_after_error(
     assert output.err == "provider unavailable\n"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("line", "target"),
+    [("Summarize this\n", "coder"), ("@other Summarize this\n", "other"), ("", None)],
+    ids=["prompt", "switch-and-prompt", "eof"],
+)
+async def test_plain_wake_keeps_pending_read_and_attachments(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, line: str, target: str | None
+) -> None:
+    from fast_agent.mcp.background_wake import BackgroundWake
+    from fast_agent.mcp.prompt import Prompt
+    from fast_agent.ui.live import plain, runner
+    from tests.unit.fast_agent.mcp.test_background_wake import _FakeWakeSource
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "document.txt").write_text("staged data", encoding="utf-8")
+    agent = _make_fake_agent()
+    agent.background_wake = BackgroundWake()
+    source = _FakeWakeSource("event", "test")
+    agent.background_wake.register_source(source)
+    agents = {"coder": agent, "other": _make_fake_agent("other")}
+    provider = SimpleNamespace(registered_agents=lambda: agents, _agent=agents.get)
+    wake = Prompt.user("wake up")
+    sending = asyncio.Event()
+    sent = []
+    reads = 0
+
+    async def read() -> str:
+        nonlocal reads
+        reads += 1
+        if reads > 1:
+            return ""
+        source.trigger(wake)
+        await sending.wait()
+        return line
+
+    async def send(message: Any, name: str) -> str:
+        sent.append((name, message))
+        sending.set()
+        await asyncio.sleep(0)  # Let the pending read finish during the wake turn.
+        return "ok"
+
+    monkeypatch.setattr(plain, "_read_plain_line", read)
+    async with asyncio.timeout(3):
+        await runner.run_live_interactive(
+            prompt_provider=provider,
+            send_func=send,
+            default_agent="coder",
+            default_prompt="/attach document.txt",
+            available_agents=list(agents),
+            plain=True,
+        )
+
+    assert sent[0] == ("coder", wake)
+    assert reads == len(sent) == (2 if target else 1)
+    if target:
+        assert sent[1][0] == target
+        text, attachment = sent[1][1].content
+        assert text.text == "Summarize this"
+        assert attachment.resource.text == "staged data"
+    assert agent.background_wake.consecutive_wakes == (0 if target == "coder" else 1)
+
+
+@pytest.mark.asyncio
+async def test_plain_interrupt_reuses_blocking_pipe_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from fast_agent.ui.live.runner import run_live_interactive
+
+    agent = _make_fake_agent()
+    provider = SimpleNamespace(registered_agents=lambda: {"coder": agent}, _agent=lambda n: agent)
+    loop = asyncio.get_running_loop()
+    blocked = asyncio.Event()
+    resume = threading.Event()
+    sent = []
+
+    class Pipe(io.StringIO):
+        def readline(self, size: int = -1) -> str:
+            value = super().readline(size)
+            loop.call_soon_threadsafe(blocked.set)
+            resume.wait(timeout=3)
+            return value
+
+    monkeypatch.setattr(sys, "stdin", Pipe("next line\n"))
+
+    async def send(message: str, name: str) -> str:
+        sent.append(message)
+        return "ok"
+
+    async def run() -> str:
+        return await run_live_interactive(
+            prompt_provider=provider,
+            send_func=send,
+            default_agent="coder",
+            available_agents=["coder"],
+            plain=True,
+        )
+
+    # The CLI restarts the session on the same task after a single Ctrl+C.
+    async def restart() -> None:
+        try:
+            await run()
+        except asyncio.CancelledError:
+            resume.set()
+            await run()
+
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(restart())
+        await blocked.wait()
+        task.cancel()
+        await task
+    assert sent == ["next line"]
+
+
+@pytest.mark.asyncio
+async def test_plain_startup_warnings_precede_input_and_survive_eof(
+    monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    from fast_agent.ui import startup_notices
+    from fast_agent.ui.live.runner import run_live_interactive
+
+    monkeypatch.setattr(startup_notices, "_startup_notices", [])
+    startup_notices.queue_startup_notice("ordinary startup info")
+    startup_notices.queue_startup_warning("Missing directory:\n - [literal]path")
+    agent = _make_fake_agent()
+    agent.warnings = ["[yellow]Agent warning[/yellow]"]
+    provider = SimpleNamespace(registered_agents=lambda: {"coder": agent}, _agent=lambda n: agent)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+
+    async def unexpected_send(message: Any, name: str) -> str:
+        pytest.fail("Unexpected turn at EOF")
+
+    await run_live_interactive(
+        prompt_provider=provider,
+        send_func=unexpected_send,
+        default_agent="coder",
+        available_agents=["coder"],
+        plain=True,
+    )
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert output.err == "Missing directory:\n - [literal]path\nAgent warning\n"
+
+
 def test_scrollback_completions_do_not_load_prompt_toolkit() -> None:
     # A fresh interpreter makes this independent of other tests importing standalone pickers.
     script = dedent("""\

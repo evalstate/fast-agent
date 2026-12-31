@@ -61,6 +61,7 @@ from fast_agent.ui.live.model import (
     SandboxCellItem,
     SandboxChildCall,
     SessionActivityStore,
+    SteeringChoice,
     SubagentGroupItem,
     ToolRowItem,
     TranscriptItem,
@@ -76,6 +77,7 @@ from fast_agent.ui.live.output_display import (
     render_output_preview,
 )
 from fast_agent.ui.live.queue_preview import queue_rail_previews
+from fast_agent.ui.live.queue_state import busy_input_hint
 from fast_agent.ui.live.renderers import (
     _build_live_code_rule,
     _flashing_cursor_visible,
@@ -5078,6 +5080,7 @@ class LiveComposer(Widget):
         )
         self._enable_clipboard_image_paste = enable_clipboard_image_paste
         self._busy = False
+        self._steering_choice: SteeringChoice | None = None
         self._multiline = False
         self._navigating_transcript = False
         self._ctrl_x_pending = False
@@ -5274,7 +5277,11 @@ class LiveComposer(Widget):
             if is_ascii:
                 return f"up/dn navigate . {action} . Shift+Down prompt"
             return f"↑↓ navigate · {action} · ⇧↓ prompt"
-        return "type to queue…" if self._busy else ""
+        if not self._busy:
+            return ""
+        return busy_input_hint(
+            choice=self._steering_choice, ascii_mode=resolve_glyph_set().prompt == ">"
+        )
 
     @property
     def image_paste_enabled(self) -> bool:
@@ -5292,8 +5299,9 @@ class LiveComposer(Widget):
             self._update_prompt()
             self._refresh_top_rule()
 
-    def set_busy(self, busy: bool) -> None:
+    def set_busy(self, busy: bool, *, steering_choice: SteeringChoice | None = None) -> None:
         self._busy = busy
+        self._steering_choice = steering_choice
         if self.is_mounted:
             self._update_prompt()
             ta = self.query_one("#composer-input", _ComposerTextArea)

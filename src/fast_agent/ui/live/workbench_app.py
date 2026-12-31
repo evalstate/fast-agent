@@ -555,6 +555,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
             "open_external_editor",
             "search_history",
             "open_queue_sheet",
+            "toggle_steering",
         }
     )
 
@@ -1827,7 +1828,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
             inspector.refresh_view()
 
         composer = self.query_one("#live-composer", LiveComposer)
-        composer.set_busy(self.is_turn_active)
+        composer.set_busy(self.is_turn_active, steering_choice=self.store.steering_choice)
         composer.set_multiline(self.multiline_mode)
 
         self._refresh_header_and_phase()
@@ -3178,6 +3179,10 @@ class WorkbenchApp(FullscreenApp[str | None]):
                 else:
                     comp.apply_external_edit(sel.text, len(sel.text))
                 comp.focus_input()
+
+    def action_toggle_steering(self) -> None:
+        if toast := self.reducer.toggle_steering():
+            self.set_toast(toast)
 
     def action_open_queue_sheet(self) -> None:
         if self._open_sheet() is not None:

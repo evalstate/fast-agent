@@ -481,6 +481,85 @@ async def test_model_reasoning_hf_disable_reports_effective_setting(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("alias", "billing", "budget"),
+    [("astra", "Codex subscription", "rolling 24h"), ("gpt63astra", "OpenAI API", "24h deadline")],
+)
+async def test_model_reasoning_astra_shows_guidance_only_when_enabling_persistent(
+    alias: str, billing: str, budget: str
+) -> None:
+    settings = Settings()
+    agent = LlmAgent(AgentConfig(name="test"), context=Context(config=settings))
+    await agent.attach_llm(ModelFactory.create_factory(alias))
+    ctx = _ctx(agent, settings=settings)
+
+    enabled = await handle_model_reasoning(ctx, agent_name="test", value="persistent")
+
+    assert agent.llm is not None
+    assert agent.llm.reasoning_effort is not None
+    assert agent.llm.reasoning_effort.value == "persistent"
+    text = "\n".join(str(message.text) for message in enabled.messages)
+    assert "persistent" in text
+    assert billing in text and "24-hour" in text
+    assert "more tokens" in text
+    assert "message to steer" in text
+    assert "/stop" in text
+    assert "/model reasoning high" in text
+
+    status = await handle_model_reasoning(ctx, agent_name="test", value=None)
+    assert any(
+        budget in str(message.text) and billing in str(message.text) for message in status.messages
+    )
+
+    disabled = await handle_model_reasoning(ctx, agent_name="test", value="high")
+
+    assert agent.llm.reasoning_effort is not None
+    assert agent.llm.reasoning_effort.value == "high"
+    text = "\n".join(str(message.text) for message in disabled.messages)
+    assert "effort=high" in text
+    assert billing not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("save_next_turn", [False, True])
+async def test_model_reasoning_restores_explicit_default_over_persistent_config(
+    tmp_path: Path, save_next_turn: bool
+) -> None:
+    settings = Settings.model_validate({"responses": {"reasoning": "persistent"}})
+    manager = SessionManager(
+        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
+    )
+    session = manager.create_session()
+    agent = LlmAgent(AgentConfig("test"), context=Context(config=settings))
+    try:
+        llm = await agent.attach_llm(ModelFactory.create_factory("responses.gpt-6.3-astra"))
+        assert llm.reasoning_effort == ReasoningEffortSetting(kind="effort", value="persistent")
+        agent.load_message_history([Prompt.user("first question")])
+        await session.save_history(agent)
+        ctx = CommandContext(
+            agent_provider=_StubAgentProvider(agent),
+            current_agent_name="test",
+            io=_StubIO(),
+            settings=settings,
+            session_manager=manager,
+        )
+        await handle_model_reasoning(ctx, agent_name="test", value="medium")
+        if save_next_turn:
+            await session.save_history(agent)
+        manager.release_session(session)
+        resumed = manager.load_session(session.session_id)
+        assert resumed is not None
+        saved = resumed.snapshot.continuation.agents["test"]
+        assert saved.model_spec is not None
+        await agent.set_model(saved.model_spec)
+        assert agent.llm is not None
+        assert agent.llm.reasoning_effort == ReasoningEffortSetting(kind="effort", value="medium")
+    finally:
+        await agent.shutdown()
+        manager.close()
+
+
+@pytest.mark.asyncio
 async def test_model_reasoning_includes_shell_budget_details() -> None:
     llm = _StubLLM("claude-opus-4-6")
     ctx = _ctx(llm, shell_limit=21120)

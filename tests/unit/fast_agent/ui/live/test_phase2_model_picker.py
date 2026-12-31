@@ -250,21 +250,38 @@ def test_typing_claude_keeps_the_current_provider_and_catalog() -> None:
 
 
 def _astra_picker(initial: str) -> ModelPickerController:
-    codex = ProviderOption(
-        provider=Provider.CODEX_RESPONSES,
+    public = initial.startswith("responses.")
+    route = Provider.RESPONSES if public else Provider.CODEX_RESPONSES
+    provider = ProviderOption(
+        provider=route,
         active=True,
         curated_entries=(
             CatalogModelEntry(
-                alias="astra",
-                model="codexresponses.gpt-6.3-astra?reasoning=high",
+                alias="gpt63astra" if public else "astra",
+                model=f"{route.config_name}.gpt-6.3-astra?reasoning={'medium' if public else 'high'}",
                 current=True,
             ),
         ),
     )
     return ModelPickerController(
-        ModelPickerSnapshot(providers=(codex,), config_payload={}),
+        ModelPickerSnapshot(providers=(provider,), config_payload={}),
         initial_model_spec=initial,
     )
+
+
+@pytest.mark.parametrize(
+    "route, billing", [("responses", "OpenAI API"), ("codexresponses", "Codex subscription")]
+)
+def test_live_picker_selects_persistent_and_explains_its_budget(route: str, billing: str) -> None:
+    model = f"{route}.gpt-6.3-astra"
+    sheet = ModelPickerSheet(_astra_picker(f"{model}?reasoning=max"))
+    sheet.handle(KeyEvent("f6"))
+    frame = sheet.frame()
+    assert any(billing in line.plain for line in frame.preview)
+    assert any("[persistent]" in line.plain for line in frame.preview)
+    assert any("24h" in line.plain and "/stop" in line.plain for line in frame.preview)
+    step = sheet.handle(KeyEvent("enter"))
+    assert step and step.result and step.result.resolved_model == f"{model}?reasoning=persistent"
 
 
 @pytest.mark.asyncio

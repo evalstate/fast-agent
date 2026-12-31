@@ -79,7 +79,10 @@ class ModelSelectionCatalog:
 
     CATALOG_ENTRIES_BY_PROVIDER: ClassVar[dict[Provider, tuple[CatalogModelEntry, ...]]] = {
         Provider.RESPONSES: (
-            _builtin_entry("gpt-6.3-astra"),
+            _builtin_entry(
+                "gpt-6.3-astra",
+                description="Optional Persistent beta: 24h deadline, metered OpenAI API usage.",
+            ),
             _builtin_entry("gpt-6.2-sol"),
             _builtin_entry("gpt-6.2-astra", current=False),
             _builtin_entry("gpt-6-astra", current=False),
@@ -356,6 +359,11 @@ class ModelSelectionCatalog:
         ),
         Provider.CODEX_RESPONSES: (
             _builtin_entry("astra", display_label="GPT-6.3-Astra"),
+            _builtin_entry(
+                "persistent",
+                display_label="GPT-6.3-Astra (Persistent)",
+                description="Rolling 24-hour budget for sustained work. Can use more tokens.",
+            ),
             _builtin_entry("sol", display_label="GPT-6.2-Sol"),
             _builtin_entry("astra62", display_label="GPT-6.2-Astra", current=False),
             _builtin_entry("astra6", display_label="GPT-6-Astra", current=False),

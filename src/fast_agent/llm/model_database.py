@@ -797,6 +797,9 @@ class ModelDatabase:
     OPENAI_GPT_63_ASTRA_RESPONSES = _model_variant(
         OPENAI_GPT_63_ASTRA,
         tokenizes=[*OPENAI_MULTIMODAL, *RESPONSES_AUDIO_MIME_TYPES],
+        reasoning_effort_spec=_effort_spec(
+            ["low", "medium", "high", "xhigh", "max", "persistent"], default="medium"
+        ),
     )
 
     # Terra supports none through max effort, with medium as the API default.

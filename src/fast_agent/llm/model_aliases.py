@@ -50,6 +50,7 @@ BUILTIN_MODEL_ALIASES: Final[dict[str, str]] = {
     "terra56": "codexresponses.gpt-5.6-terra?reasoning=high",
     "luna56": "codexresponses.gpt-5.6-luna?reasoning=medium",
     "astra": "codexresponses.gpt-6.3-astra?reasoning=high",
+    "persistent": "codexresponses.gpt-6.3-astra?reasoning=persistent",
     "astra62": "codexresponses.gpt-6.2-astra?reasoning=high",
     "astra6": "codexresponses.gpt-6-astra?reasoning=high",
     "codexplan": "codexresponses.gpt-6.3-astra?reasoning=high",

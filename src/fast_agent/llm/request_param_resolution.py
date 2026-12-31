@@ -161,7 +161,7 @@ def apply_reasoning_streaming_timeout(
     extended = (
         reasoning is not None
         and reasoning.kind == "effort"
-        and reasoning.value in ("high", "xhigh", "max")
+        and reasoning.value in ("high", "xhigh", "max", "persistent")
     )
     result = params.model_copy(
         update={

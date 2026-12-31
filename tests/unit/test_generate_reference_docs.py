@@ -108,6 +108,10 @@ def test_models_reference_uses_reasoning_query_parameter() -> None:
 
     assert "Example: `grok?reasoning=high`" in reference
     assert "Example: `grok.high`" not in reference
+    astra = next(line for line in reference.splitlines() if line.startswith("| `astra` |"))
+    assert "`codexresponses`" in astra and "`persistent`" in astra
+    public = next(line for line in reference.splitlines() if line.startswith("| `gpt63astra` |"))
+    assert "`responses`" in public and "`persistent`" in public
 
 
 def test_compaction_snippets_use_compaction_settings_defaults() -> None:

@@ -21,6 +21,7 @@ from fast_agent.llm.provider.google.vertex_config import (
     vertex_project,
 )
 from fast_agent.llm.provider_types import Provider
+from fast_agent.llm.reasoning_effort import persistent_budget_label
 from fast_agent.ui.live.model_connection import LocalServer, find_local_servers, local_choices
 from fast_agent.ui.live.sheet_host import (
     InputEvent,
@@ -946,6 +947,13 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
                     else:
                         r_line.append(f"{level} ", style=muted_s)
                 lines.append(r_line)
+                if setting == "persistent":
+                    lines.append(
+                        Text(
+                            f"{persistent_budget_label(caps.provider)} · /stop to end",
+                            style=attn_s,
+                        )
+                    )
             if caps.web_search_supported:
                 ws_line = Text()
                 ws_line.append("web search  ", style=muted_s)

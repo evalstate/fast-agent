@@ -32,6 +32,8 @@ if TYPE_CHECKING:
     from fast_agent.mcp.background_wake import BackgroundWake
     from fast_agent.ui.live.keymap_spec import InspectorTab
 
+type SteeringChoice = Literal["steer", "queue"]
+
 type TurnKind = Literal["user", "command", "wake", "peer"]
 
 type LivePhase = Literal[
@@ -597,6 +599,7 @@ class TurnRecord:
     receipt: TurnReceiptItem | None = None
     exit_code: int = 0
     sealed_revision: int = 0
+    accepts_mid_turn_input: bool = False
 
     def sealed_item_identity(self) -> tuple[int, ...]:
         """Key both the widget budget and receipt-only sync, including late updates."""
@@ -676,6 +679,18 @@ class QueuedInputMessage:
     payload: Any = None
     new_turn_only: bool = False
     compact_text: str | None = None
+    steer_pending: bool = False
+
+    def __post_init__(self) -> None:
+        from fast_agent.ui.live.queue_state import is_plain_steer
+
+        # Classify once, not on every composer redraw or tool continuation.
+        if (
+            self.source == "mcp_wake"
+            or (self.payload is not None and not isinstance(self.payload, str))
+            or (self.source == "user" and not is_plain_steer(self.text))
+        ):
+            self.new_turn_only = True
 
 
 @dataclass(slots=True)
@@ -786,6 +801,7 @@ class SessionActivityStore:
         self.turns: list[TurnRecord] = []
         self.pre_turn_notices: list[LifecycleNoticeItem] = []
         self.queued_inputs: list[QueuedInputMessage] = []
+        self.steering_enabled = True
         self.active_elicitation: ElicitationSheetRequest | None = None
         self.inspector_open: bool = False
         self.inspector_tab: InspectorTab = "inference"
@@ -799,6 +815,29 @@ class SessionActivityStore:
         self.stream_rollbacks: int = 0
         self._items_by_id: dict[str, TranscriptItem] = {}
         self._listeners: list[Callable[[int], None]] = []
+
+    @property
+    def input_targets_active_turn(self) -> bool:
+        return self.active_turn is None or self.active_turn.agent_name == self.world.agent_name
+
+    @property
+    def mid_turn_input_blocked(self) -> bool:
+        """New updates cannot overtake an input that must wait for turn retirement."""
+        return not self.input_targets_active_turn or any(
+            item.new_turn_only for item in self.queued_inputs
+        )
+
+    @property
+    def steering_choice(self) -> SteeringChoice | None:
+        """A turn can take updates even when no model response is streaming."""
+        turn = self.active_turn
+        if turn is None or not turn.accepts_mid_turn_input or self.mid_turn_input_blocked:
+            return None
+        return "steer" if self.steering_enabled else "queue"
+
+    @property
+    def can_steer(self) -> bool:
+        return self.steering_choice == "steer"
 
     @property
     def queue_rail_items(self) -> Sequence[QueuedInputMessage]:

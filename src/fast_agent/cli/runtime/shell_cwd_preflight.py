@@ -41,38 +41,22 @@ def apply_shell_cwd_policy_preflight(fast: Any, request: AgentRunRequest) -> Non
         cli_override=request.missing_shell_cwd_policy,
         configured_policy=configured_policy,
     )
-    interactive_startup_context = request.mode == "interactive" and request.is_repl
     can_prompt = can_prompt_for_missing_cwd(
         mode=request.mode,
         execution_mode=request.execution_mode or "repl",
         stdin_is_tty=sys.stdin.isatty(),
         tty_device_available=False,
-    )
+    ) and any(issue.kind == "missing" for issue in issues)
     policy = effective_missing_shell_cwd_policy(resolved_policy, can_prompt=can_prompt)
-    issue_lines = format_shell_cwd_issues(issues)
+    message = format_shell_cwd_policy_message(policy=policy, lines=format_shell_cwd_issues(issues))
 
     if policy == "warn":
-        emit_startup_notice(
-            request,
-            format_shell_cwd_policy_message(policy=policy, lines=issue_lines),
-        )
+        emit_startup_notice(request, message, warning=True)
         return
-
     if policy == "error":
-        typer.echo(format_shell_cwd_policy_message(policy=policy, lines=issue_lines), err=True)
+        typer.echo(message, err=True)
         raise typer.Exit(1)
-
-    if policy == "ask":
-        if interactive_startup_context:
-            # Keep interactive confirmation inside the prompt lifecycle for ask mode.
-            return
-        policy = "warn"
-
-    if policy == "warn":
-        emit_startup_notice(
-            request,
-            format_shell_cwd_policy_message(policy=policy, lines=issue_lines),
-        )
+    if policy == "ask" and not _confirm_creation(message):
         return
 
     creation_result = create_missing_shell_cwd_directories(issues)
@@ -106,14 +90,28 @@ def apply_shell_cwd_policy_preflight(fast: Any, request: AgentRunRequest) -> Non
         raise typer.Exit(1)
 
 
-def emit_startup_notice(request: AgentRunRequest, message: str) -> None:
-    if request.mode == "interactive" and request.is_repl:
-        from fast_agent.ui.startup_notices import queue_startup_notice
+def _confirm_creation(message: str) -> bool:
+    from fast_agent.integrations.herdr_lifecycle import herdr_blocked
+    from fast_agent.ui.startup_screen import startup_screen
 
-        queue_startup_notice(message)
-        return
-
+    # The model picker may still be holding the alternate screen. Ask before
+    # the workbench or plain REPL takes ownership of stdin.
+    screen = startup_screen.get()
+    if screen is not None:
+        screen.fallback()
     typer.echo(message, err=True)
+    with herdr_blocked(kind="question", activate=True):
+        return typer.confirm("Create missing shell directories now?", default=False, err=True)
+
+
+def emit_startup_notice(request: AgentRunRequest, message: str, *, warning: bool = False) -> None:
+    if request.mode == "interactive" and request.is_repl:
+        from fast_agent.ui.startup_notices import queue_startup_notice, queue_startup_warning
+
+        enqueue = queue_startup_warning if warning else queue_startup_notice
+        enqueue(message)
+    else:
+        typer.echo(message, err=True)
 
 
 def format_shell_cwd_policy_message(

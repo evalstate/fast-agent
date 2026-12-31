@@ -98,6 +98,11 @@ class _ToolStream:
     closed: bool = False
     success: bool = True
 
+    @property
+    def terminal(self) -> bool:
+        # For local tools a closed stream means only that the input is complete.
+        return self.hosted and self.closed
+
 
 @dataclass(slots=True)
 class _ToolCall:
@@ -148,8 +153,8 @@ class ACPToolProgressManager:
         if self._by_call_id.pop(call.call_id, None) is None:
             return
         self._tracker.forget(call.tracker_id)
-        if call.tool_use_id:
-            self._by_use_id.pop(call.tool_use_id, None)
+        if call.tool_use_id and self._by_use_id.get(call.tool_use_id) is call:
+            del self._by_use_id[call.tool_use_id]
 
     async def _pending_call(self, tool_use_id: str) -> _ToolCall | None:
         call = self._by_use_id.get(tool_use_id)
@@ -212,7 +217,9 @@ class ACPToolProgressManager:
         call = self._by_use_id.get(tool_use_id)
         if event_type == "start":
             name = info.get("tool_name")
-            if not name or call is not None:
+            # A resumed or retried request can reuse an ID while the previous
+            # hosted call's terminal notification is still draining.
+            if not name or (call is not None and not (call.stream and call.stream.terminal)):
                 return
             server = info.get("server_name")
             if is_namespaced_name(name):
@@ -272,7 +279,7 @@ class ACPToolProgressManager:
                     update, what="stream delta", error_name="acp_tool_stream_delta_error"
                 )
 
-            if stream.closed and stream.hosted:
+            if stream.terminal:
                 await self.on_tool_complete(call.call_id, stream.success)
         except Exception as e:
             logger.error(

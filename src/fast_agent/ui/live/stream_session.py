@@ -87,7 +87,7 @@ from fast_agent.ui.live.plugin_keymap import (
     format_chord_pending,
     lookup_ctrl_x_plugin_binding,
 )
-from fast_agent.ui.live.queue_state import pop_queued_delivery
+from fast_agent.ui.live.queue_state import busy_input_hint, pop_queued_delivery
 from fast_agent.ui.live.renderers import render_shortcuts_card, render_status_bar
 from fast_agent.ui.live.sheet_host import (
     ElicitationInteractiveSheet,
@@ -846,6 +846,7 @@ class StreamSession(ScrollbackTerminal):
             clamped_cursor,
             safe_cols,
             busy,
+            self.store.steering_choice,
             self._multiline_mode,
             external_wake_idle,
             self._missing_file_refs,
@@ -874,7 +875,7 @@ class StreamSession(ScrollbackTerminal):
             prefix_t = Text(f"{prompt_glyph} ", style=prompt_style)
             prefix_ansi = render_text_ansi16(prefix_t, no_color=self._no_color)
             if busy:
-                ph_txt = "type to queue..." if ascii_mode else "type to queue…"
+                ph_txt = busy_input_hint(choice=self.store.steering_choice, ascii_mode=ascii_mode)
                 ph = truncate_text_cells(Text(ph_txt, style=muted), max(1, safe_cols - 2))
                 ph_ansi = render_text_ansi16(ph, no_color=self._no_color)
                 out: list[TailLine] = [(f"{prefix_ansi}{CURSOR_MARKER}{ph_ansi}", True)]
@@ -1583,6 +1584,10 @@ class StreamSession(ScrollbackTerminal):
                 self._redraw()
 
         asyncio.create_task(_pick())
+
+    def _handle_toggle_steering(self) -> None:
+        if self.reducer is not None and (toast := self.reducer.toggle_steering()):
+            self.set_toast(toast)
 
     def _handle_toggle_inspector(self) -> None:
         if self.reducer is not None:
@@ -2381,6 +2386,10 @@ class StreamSession(ScrollbackTerminal):
             self._handle_open_history_search()
             return True
 
+        if name == "alt_s":
+            self._handle_toggle_steering()
+            return True
+
         if name == "alt_q":
             self._handle_open_queue_sheet()
             return True
@@ -2640,6 +2649,8 @@ class StreamSession(ScrollbackTerminal):
             self._handle_open_copy_picker()
         elif action_name == "stage_tools":
             self._handle_open_tool_staging()
+        elif action_name == "toggle_steering":
+            self._handle_toggle_steering()
         elif action_name == "open_queue_sheet":
             self._handle_open_queue_sheet()
         elif action_name == "paste_clipboard_image":

@@ -189,7 +189,7 @@ class RequestParams(CreateMessageRequestParams):
             "Maximum idle time between provider stream events. Without an explicit override, "
             f"the default is {DEFAULT_STREAMING_TIMEOUT:g} seconds, or "
             f"{DEFAULT_HIGH_REASONING_STREAMING_TIMEOUT:g} seconds for effective named reasoning "
-            "effort `high`, `xhigh`, or `max` (including model defaults and runtime changes). "
+            "effort `high`, `xhigh`, `max`, or `persistent` (including defaults and runtime changes). "
             "Numeric budgets and on/off reasoning retain the base default. "
             "Explicit values always win; `None` disables idle timeout enforcement. "
             "Provider-specific service tiers may have longer automatic defaults."

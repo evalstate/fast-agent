@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
@@ -14,6 +15,7 @@ from fast_agent.agents.llm_agent import LlmAgent
 from fast_agent.config import CompactionSettings, Settings
 from fast_agent.constants import FAST_AGENT_COMPACTION_CHANNEL
 from fast_agent.context import Context
+from fast_agent.core.queued_input import QueuedSteer, active_steering, queued_input_source
 from fast_agent.history.atif_reconstruction import COMPACTION_BOUNDARY, reconstruct_history
 from fast_agent.history.compaction import is_compaction_message
 from fast_agent.llm.compaction_support import (
@@ -170,6 +172,56 @@ def _make_agent(llm: _ReactiveFakeLLM, *, auto: bool = True, no_home: bool = Tru
 
 
 class TestReactiveCompactionEndToEnd:
+    @pytest.mark.asyncio
+    async def test_cancel_during_summary_keeps_applied_input_for_resume(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        llm = _ReactiveFakeLLM(responses=[])
+        agent = _make_agent(llm)
+        delegate = _make_agent(llm)
+        agent.load_message_history(
+            [
+                Prompt.user("old"),
+                Prompt.assistant("old answer"),
+                Prompt.user("recent"),
+                Prompt.assistant("recent answer"),
+            ]
+        )
+        queue = ["Do not deploy", "Still queued"]
+
+        async def reserve() -> QueuedSteer:
+            return QueuedSteer(queue[0], lambda: queue.pop(0), lambda: None)
+
+        async def generate(
+            messages: list[PromptMessageExtended], *args: Any, **kwargs: Any
+        ) -> PromptMessageExtended:
+            steering = active_steering(llm)
+            if messages[-1].first_text() == "Start":
+                assert steering is not None
+                item = await steering.reserve()
+                steering.messages.extend([Prompt.assistant("Working"), Prompt.user(item.text)])
+                item.delivered()
+                raise _openai_400("maximum context length is 65536 tokens")
+
+            # A client-side summary and a delegated agent use the same provider.
+            assert steering is None
+            if messages[-1].first_text() == "Delegate":
+                return Prompt.assistant("Done")
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(llm, "generate", generate)
+        with queued_input_source(agent, lambda: [], reserve_steer=reserve):
+            await delegate.generate("Delegate")
+            with pytest.raises(asyncio.CancelledError):
+                await agent.generate("Start")
+
+        assert [m.first_text() for m in agent.message_history][-3:] == [
+            "Start",
+            "Working",
+            "Do not deploy",
+        ]
+        assert queue == ["Still queued"]
+
     @pytest.mark.asyncio
     async def test_turn_start_overflow_compacts_once_retries_and_ratchets_window(self) -> None:
         overflow = _openai_400(

@@ -66,6 +66,25 @@ Type `^` to attach a file or insert a reference:
 - Inside Herdr, `^h:review` finds [live terminals](../ref/terminal.md#mention-or-visit-a-herdr-terminal).
   **Tab** inserts an address, **Ctrl+P** peeks and **Ctrl+G** goes to the terminal.
 
+## Steer this turn or queue the next one
+
+While the agent is working, press **Alt+S** (or **Ctrl+X**, then **A**) to
+switch how Live sends plain text. The prompt shows your choice in both layouts.
+It doesn't switch when the agent goes from reasoning to running a tool.
+
+| Prompt | When the agent gets your message | Example |
+| --- | --- | --- |
+| `type to steer…` (default) | In the current turn, immediately when supported or after the next tool results. | “Use SQLite instead.” |
+| `type to queue…` | In a new turn, after the current one finishes. | “Then update the README.” |
+
+You can switch while drafting. Live remembers the setting for this session
+and records it when you send. Changing it later won't redirect earlier messages.
+If the agent finishes before it can take a steer, the message starts a new turn.
+
+Messages keep their order. If a command, attachment or other input waiting for
+a new turn is ahead of you, the prompt shows only `type to queue…`. Use
+**Alt+Q** or `/queue` to review waiting messages.
+
 ## Navigate history
 
 At an empty prompt, **↑** recalls your last message. **↓** moves forward again.

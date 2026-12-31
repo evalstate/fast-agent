@@ -380,6 +380,9 @@ class LlmAgent(LlmDecorator):
         stop_reason = message.stop_reason
         if stop_reason in (None, LlmStopReason.END_TURN, LlmStopReason.CONTINUE):
             return segments
+        if stop_reason == LlmStopReason.TIMEOUT and message.content:
+            # The provider already supplied the reason and how to continue.
+            return segments
         if stop_reason == LlmStopReason.TOOL_USE:
             if getattr(self.display, "manages_terminal_viewport", False):
                 return segments
@@ -899,19 +902,6 @@ class LlmAgent(LlmDecorator):
 
         self._display_trailing_user_messages(messages, request_params=request_params)
 
-        return await self._with_reactive_compaction(
-            messages,
-            request_params,
-            lambda: self._run_generate_once(messages, request_params, tools),
-        )
-
-    async def _run_generate_once(
-        self,
-        messages: list[PromptMessageExtended],
-        request_params: RequestParams | None = None,
-        tools: list[Tool] | None = None,
-    ) -> PromptMessageExtended:
-        # TODO - manage error catch, recovery, pause
         summary_text: Text | None = None
 
         if self._should_stream():

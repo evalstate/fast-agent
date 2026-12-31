@@ -145,6 +145,15 @@ class LiveCommandIO:
         self._session_manager: Any | None = None
         self._is_turn_active_fn: Callable[[], bool] | None = None
 
+    async def execute_payload(
+        self, payload: CommandPayload, *, args: _LiveDispatchArgs
+    ) -> CommandOutcome | None:
+        return await _execute_payload(payload, args=args)
+
+    def prepare_prompt(self, text: str) -> str:
+        """Complete the user prompt after command routing. Live editors submit the full draft."""
+        return text
+
     def resolve_settings(self) -> Settings:
         return self._settings or get_settings()
 
@@ -772,11 +781,13 @@ def _live_help_markdown(
         return (
             "Send one message or command per line. Use `/exit` or end of input to quit.\n"
             "- `/status` show the current agent and workspace · `/clear` clear history\n"
+            "- `/attach <file-or-url>` add to the next message · `/attach clear` remove all\n"
             + commands.rstrip()
         )
     common_cmds = (
         "- Input (`Ctrl+T` toggles multiline): in normal mode, `Enter` sends and `Ctrl+J` inserts a newline; in multiline mode, `Enter` inserts a newline and `Ctrl+J` sends.\n"
         "- `/clear` clear transcript · `/inspector` or `F4` toggle inspector · `/copy` or `Ctrl+Y` copy latest · `/queue` or `Alt+Q` mid-turn queue · `/exit` quit\n"
+        "- While busy, `Alt+S` or `Ctrl+X A` switches between steering this turn and queueing a new turn.\n"
         f"- View Mode: `{_VIEW_USAGE}` (default: {VIEW_MODE_NAMES[DEFAULT_VIEW_MODE]}) · `F3` or `Ctrl+x 3` cycles forward · `Shift+F3` cycles backwards\n"
         "- Model references: `^m:` / `^model:` or `Ctrl+Space` after “model ” · `^delegate:` Herdr snippet · `Ctrl+x i` insert a model · `Ctrl+x m` switch chat model\n"
         "- Herdr terminals: `^h:` / `^herdr:` · `Tab` insert address · `Ctrl+P` peek · `Ctrl+G` go to\n"
@@ -1813,7 +1824,7 @@ async def dispatch_live_slash_command(
         actions=emitted,
     )
     try:
-        outcome = await _execute_payload(parsed, args=args)
+        outcome = await io.execute_payload(parsed, args=args)
     except Exception as exc:
         await io.emit(CommandMessage(text=f"Command failed: {exc}", channel="error"))
         return LiveSlashOutcome(handled=True)

@@ -16,6 +16,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from fast_agent.interfaces import AgentBackedToolProvider
 from fast_agent.llm.pricing import aggregate_priced_attempts
+from fast_agent.llm.reasoning_effort import ReasoningEffortSetting
 from fast_agent.llm.usage_tracking import UsageAccumulator
 from fast_agent.ptc.catalog import PtcBindings  # noqa: TC001 - Pydantic validates the snapshot field
 
@@ -1167,6 +1168,34 @@ def _request_settings_snapshot_from_params(
     return snapshot if snapshot.model_dump(exclude_none=True) else None
 
 
+def _set_reasoning_query(query: dict[str, str], setting: ReasoningEffortSetting) -> None:
+    if "instant" in query:
+        # Kimi's instant flag is the inverse of reasoning, and mutually exclusive.
+        query["instant"] = "off" if setting.value else "on"
+    else:
+        query["reasoning"] = setting.query_value()
+
+
+@dataclass(frozen=True, slots=True)
+class SessionReasoningChoice:
+    """An explicit choice for one model, including a return to its default level."""
+
+    provider: str
+    model: str | None
+    setting: ReasoningEffortSetting
+
+    def apply(self, saved: SessionAgentSnapshot | None) -> None:
+        if saved is None or saved.provider != self.provider or saved.model != self.model:
+            return
+        spec = saved.model_spec or saved.model
+        if not spec:
+            return
+        base, _, query = spec.partition("?")
+        options = dict(parse_qsl(query, keep_blank_values=True))
+        _set_reasoning_query(options, self.setting)
+        saved.model_spec = f"{base}?{urlencode(options)}"
+
+
 def _apply_request_settings_to_model_spec(
     model_spec: str | None,
     request_settings: SessionRequestSettingsSnapshot | None,
@@ -1184,6 +1213,15 @@ def _apply_request_settings_to_model_spec(
     if request_settings is not None and request_settings.service_tier is not None:
         query_params["service_tier"] = request_settings.service_tier
     if llm is not None:
+        # The selected model (including presets) reflects launch, not later F6 or
+        # /model reasoning changes. Resume must use the live selection instead.
+        setting = getattr(llm, "reasoning_effort", None)
+        if isinstance(setting, ReasoningEffortSetting):
+            configured = llm.resolved_model.model_config.reasoning_effort
+            spec = llm.reasoning_effort_spec
+            initial = configured or (spec.default if spec else None)
+            if setting != initial:
+                _set_reasoning_query(query_params, setting)
         explicit_context_window = getattr(llm, "_explicit_context_window", None)
         if isinstance(explicit_context_window, int) and "context_window" not in query_params:
             query_params["context_window"] = str(explicit_context_window)

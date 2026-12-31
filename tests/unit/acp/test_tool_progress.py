@@ -858,6 +858,24 @@ async def test_provider_search_finishes_after_delayed_start(status: str, expecte
 
 
 @pytest.mark.asyncio
+async def test_cancelled_hosted_call_can_be_reissued_before_notifications_drain() -> None:
+    connection = DelayedAgentSideConnection()
+    manager = ACPToolProgressManager(connection, "test")
+    payload = {"tool_name": "web_search", "tool_use_id": "a", "provider_hosted": True}
+    manager.handle_tool_stream_event("start", payload)
+    manager.handle_tool_stream_event("stop", {**payload, "status": "cancelled"})
+    manager.handle_tool_stream_event("start", payload)
+    manager.handle_tool_stream_event("stop", payload)
+    connection.release.set()
+    assert await manager.get_tool_call_id_for_tool_use("a") is None
+
+    first, cancelled, second, completed = connection.notifications
+    assert first.tool_call_id == cancelled.tool_call_id
+    assert second.tool_call_id == completed.tool_call_id != first.tool_call_id
+    assert (cancelled.status, completed.status) == ("failed", "completed")
+
+
+@pytest.mark.asyncio
 async def test_local_web_search_stop_waits_for_execution() -> None:
     connection = FakeAgentSideConnection()
     manager = ACPToolProgressManager(connection, "test")

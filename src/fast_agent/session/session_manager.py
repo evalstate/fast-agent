@@ -53,6 +53,7 @@ from fast_agent.session.snapshot import (
     SessionChildLinkSnapshot,
     SessionExecutionSnapshot,
     SessionExecutionStatus,
+    SessionReasoningChoice,
     SessionSnapshot,
     SessionTerminalAttachmentSnapshot,
     StoredSession,
@@ -85,7 +86,7 @@ from fast_agent.utils.text import strip_to_none
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping, Sequence
 
-    from fast_agent.interfaces import AgentProtocol
+    from fast_agent.interfaces import AgentProtocol, FastAgentLLMProtocol
     from fast_agent.ptc.store import SandboxStore
     from fast_agent.session.hydrator import SessionHydrationResult, SessionHydrationWarning
     from fast_agent.session.identity import SessionSaveIdentity
@@ -788,6 +789,7 @@ class Session:
         self._close_error: BaseException | None = None
         self._deleted: bool = False
         self._last_save_prompt: str | None = snapshot.metadata.last_user_prompt
+        self._reasoning_choices: dict[str, SessionReasoningChoice] = {}
         self._saved_ptc_stores: dict[str, tuple[weakref.ref[SandboxStore], int]] = {}
 
     def enter_auxiliary_write(self) -> None:
@@ -905,6 +907,7 @@ class Session:
                     ptc_state = ptc_store.to_state()
 
         effective_identity = identity or self._default_save_identity()
+        previous_choice = self._reasoning_choices.get(agent.name)
         stage1 = capture_save_stage1(
             session=self,
             active_agent=agent,
@@ -913,6 +916,14 @@ class Session:
             resolved_prompts=resolved_prompts,
             refresh_git=not checkpoint,
         )
+
+        # An explicit choice of the catalog default must still override provider config.
+        if (
+            previous_choice is not None
+            and agent.llm is not None
+            and agent.llm.reasoning_effort == previous_choice.setting
+        ):
+            previous_choice.apply(stage1.saved_agent_snapshot)
 
         # --- Acquire _SaveGate FIFO slot ---
         entered = await self._gate.enter_save()
@@ -1025,6 +1036,12 @@ class Session:
                             checkpoint=checkpoint,
                             live_receipt_watermark=session_receipt_watermark(self),
                         )
+                        # Don't overwrite a newer F6 or /model choice made while staging.
+                        choice = self._reasoning_choices.get(stage1.saved_agent_name)
+                        if choice is not None and choice is not previous_choice:
+                            choice.apply(
+                                committed_snapshot.continuation.agents[stage1.saved_agent_name]
+                            )
                         atomic_write_json(
                             self.directory / "session.json",
                             committed_snapshot.model_dump(mode="json"),
@@ -1099,6 +1116,20 @@ class Session:
     def patch_snapshot(self, fn: Callable[[SessionSnapshot], None]) -> SessionSnapshot:
         """Atomically read-modify-write ``session.json`` under ``checkpoint.lock``."""
         return self._patch_snapshot_internal(fn, allow_draining=False)
+
+    def remember_reasoning(self, agent_name: str, llm: FastAgentLLMProtocol) -> None:
+        """Persist a selection made between turns, without saving another history."""
+        setting = llm.reasoning_effort
+        if setting is None:
+            return
+        choice = SessionReasoningChoice(llm.provider.config_name, llm.model_name, setting)
+        self._reasoning_choices[agent_name] = choice
+        if agent_name not in self._snapshot.continuation.agents:
+            return  # The first history save will capture it.
+        try:
+            self.patch_snapshot(lambda snap: choice.apply(snap.continuation.agents.get(agent_name)))
+        except (SessionClosedError, SessionCheckpointBusyError, OSError) as exc:
+            logger.warning(f"Could not save reasoning selection for {agent_name}: {exc}")
 
     def set_title(self, title: str) -> None:
         """Set or clear the session title."""

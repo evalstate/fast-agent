@@ -22,6 +22,7 @@ from fast_agent.constants import (
     OPENAI_COMPACTION_ITEMS,
     OPENAI_COMPACTION_TRIGGER,
     OPENAI_MCP_LIST_TOOLS_ITEMS,
+    OPENAI_PERSISTENT_OUTPUT,
     OPENAI_REASONING_ENCRYPTED,
     OPENAI_TOOL_CALL_METADATA,
     REASONING,
@@ -31,6 +32,8 @@ from fast_agent.core.exceptions import (
     ProviderKeyError,
 )
 from fast_agent.core.logging.logger import get_logger
+from fast_agent.core.queued_input import active_steering
+from fast_agent.history.turns import tool_loop_message
 from fast_agent.llm.compaction_support import (
     CompactionStrategy,
     CompactionSupport,
@@ -61,6 +64,7 @@ from fast_agent.llm.provider.openai._stream_capture import (
 from fast_agent.llm.provider.openai._stream_capture import (
     stream_capture_filename as _stream_capture_filename,
 )
+from fast_agent.llm.provider.openai.codex_steering import read_steerable, supports_steering
 from fast_agent.llm.provider.openai.provider_profiles import (
     ProfiledOpenAIProvider,
     ResponsesProviderProfile,
@@ -69,8 +73,10 @@ from fast_agent.llm.provider.openai.provider_profiles import (
 )
 from fast_agent.llm.provider.openai.responses_cache import (
     ASTRA_MODEL,
+    CACHE_STATE_CHANNEL,
     prepare_cached_input,
     prepare_cached_request,
+    read_cache_state,
     requested_astra_effort,
     requested_model,
 )
@@ -83,6 +89,13 @@ from fast_agent.llm.provider.openai.responses_guard import guarded_arguments
 from fast_agent.llm.provider.openai.responses_output import (
     ResponsesOutputMixin,
     raw_response_output_text,
+)
+from fast_agent.llm.provider.openai.responses_persistent import (
+    DEADLINE_EXCEEDED,
+    DEADLINE_MESSAGE,
+    capture_output,
+    hosted_reasoning,
+    is_hosted_request,
 )
 from fast_agent.llm.provider.openai.responses_streaming import ResponsesStreamingMixin
 from fast_agent.llm.provider.openai.responses_websocket import (
@@ -195,6 +208,7 @@ class _ResponsesCompletionContext:
     transport: ResponsesTransport
     display_model: str
     requested_service_tier: ResponsesServiceTier | None
+    hosted_persistent: bool = False
 
 
 @dataclass(slots=True)
@@ -209,6 +223,7 @@ class _ResponsesSseRequest:
 @dataclass(slots=True)
 class _ResponsesWsContext:
     model_name: str
+    requested_service_tier: ResponsesServiceTier | None
     normalized_input: list[dict[str, Any]]
     arguments: dict[str, Any]
     capture_filename: Any
@@ -218,6 +233,10 @@ class _ResponsesWsContext:
     started_at: float
     phase_timings: dict[str, float]
     image_report: ImageFitReport | None = None
+
+    @property
+    def hosted_persistent(self) -> bool:
+        return is_hosted_request(self.arguments)
 
 
 @dataclass(slots=True)
@@ -447,6 +466,8 @@ class ResponsesLLM(
             try:
                 self.set_reasoning_effort(setting)
             except ValueError as exc:
+                if setting.value == "persistent":
+                    raise ModelConfigError(str(exc)) from exc
                 self.logger.warning(f"Invalid reasoning setting: {exc}")
 
     def _configure_text_verbosity(self, kwargs: dict[str, Any], settings: Any) -> None:
@@ -1053,6 +1074,11 @@ class ResponsesLLM(
         is_template: bool = False,
     ) -> PromptMessageExtended:
         req_params = self.get_request_params(request_params)
+        steering = active_steering(self)
+        already_applied = len(steering.messages) if steering else 0
+        if steering and already_applied:
+            # A transport retry must include already applied user instructions.
+            multipart_messages = [*multipart_messages, *steering.messages]
 
         last_message = multipart_messages[-1]
         if (
@@ -1070,6 +1096,7 @@ class ResponsesLLM(
                 req_params,
                 key=self._responses_prompt_cache_key,
                 default_effort=self._resolve_reasoning_effort(),
+                provider=self.provider,
                 convert=partial(
                     self._convert_message_to_items, native_audio=self._supports_native_audio(model)
                 ),
@@ -1104,7 +1131,15 @@ class ResponsesLLM(
                 }
             ]
 
-        response = await self._responses_completion(input_items, req_params, tools)
+        try:
+            response = await self._responses_completion(input_items, req_params, tools)
+        finally:
+            # Each automatic continuation inherits this request's settings.
+            # Preserve them even if the successor disconnects and we retry.
+            if steering and cache_state:
+                for message in steering.messages[already_applied:]:
+                    if message.role == "assistant":
+                        cache_state.attach(message)
         if cache_state is not None:
             cache_state.attach(response)
         return response
@@ -1182,7 +1217,8 @@ class ResponsesLLM(
             },
         )
         response = await self.generate([*messages, trigger], None, tools=None)
-        items = (response.channels or {}).get(OPENAI_COMPACTION_ITEMS)
+        channels = response.channels or {}
+        items = channels.get(OPENAI_COMPACTION_ITEMS)
         if not items:
             raise RuntimeError(
                 f"{self.NATIVE_COMPACTION_VENDOR} compaction returned no compaction item"
@@ -1190,12 +1226,16 @@ class ResponsesLLM(
             )
         parsed_items = self._compaction_input_items({OPENAI_COMPACTION_ITEMS: items})
         opaque_bytes = sum(len(item["encrypted_content"]) for item in parsed_items)
+        checkpoint = {OPENAI_COMPACTION_ITEMS: list(items)}
+        state = read_cache_state(response)
+        if state and state.deadline:
+            checkpoint[CACHE_STATE_CHANNEL] = list(channels[CACHE_STATE_CHANNEL])
         return NativeCompaction(
             strategy=CompactionStrategy.OPENAI_COMPACTION,
             opaque_bytes=opaque_bytes,
             request=self.NATIVE_COMPACTION_REQUEST,
             response=response,
-            checkpoint_channels={OPENAI_COMPACTION_ITEMS: list(items)},
+            checkpoint_channels=checkpoint,
             description=(
                 f"{self.NATIVE_COMPACTION_VENDOR} compaction checkpoint ({len(items)} encrypted item"
                 f"{'s' if len(items) != 1 else ''}). The provider restores the compacted "
@@ -1290,10 +1330,12 @@ class ResponsesLLM(
 
         effort = self._resolve_reasoning_effort()
         if effort:
-            base_args["reasoning"] = {
-                "summary": "auto",
-                "effort": effort,
-            }
+            setting = (
+                hosted_reasoning()
+                if self.provider is Provider.RESPONSES and effort == "persistent"
+                else {"effort": effort}
+            )
+            base_args["reasoning"] = {"summary": "auto", **setting}
 
     def _apply_response_max_tokens(
         self,
@@ -1387,6 +1429,10 @@ class ResponsesLLM(
         arguments = self.prepare_provider_arguments(
             base_args, request_params, self.RESPONSES_EXCLUDE_FIELDS
         )
+        if self.provider is Provider.RESPONSES and is_hosted_request(arguments):
+            self._tools_payload(arguments).append({"type": "clock"})
+            if RESPONSE_INCLUDE_REASONING not in arguments["include"]:
+                arguments["include"].append(RESPONSE_INCLUDE_REASONING)
         if request_params.sampling_tool_choice is not None and tools_payload:
             arguments["tool_choice"] = request_params.sampling_tool_choice
         return arguments
@@ -1408,6 +1454,8 @@ class ResponsesLLM(
             transport=transport,
             display_model=display_model,
             requested_service_tier=self._resolve_service_tier(request_params, model_name),
+            hosted_persistent=self.provider is Provider.RESPONSES
+            and is_hosted_request(request_params.metadata or {}),
         )
 
     def _reset_responses_transport_diagnostics(self) -> None:
@@ -1435,6 +1483,8 @@ class ResponsesLLM(
             self._last_transport_used = RESPONSES_TRANSPORT_SSE
             return _ResponsesCompletionResult(response, streamed_summary, normalized_input)
 
+        # A server-created continuation can finalize a response before this call returns.
+        self._last_transport_used = RESPONSES_TRANSPORT_WEBSOCKET
         try:
             response, streamed_summary, normalized_input = await self._responses_completion_ws(
                 input_items=input_items,
@@ -1442,13 +1492,13 @@ class ResponsesLLM(
                 tools=tools,
                 model_name=context.model_name,
             )
-            self._last_transport_used = RESPONSES_TRANSPORT_WEBSOCKET
             return _ResponsesCompletionResult(response, streamed_summary, normalized_input)
         except ResponsesWebSocketError as error:
             if (
                 context.transport != RESPONSES_TRANSPORT_AUTO
                 or self._responses_replacement_pending()
                 or error.stream_started
+                or error.error_code == DEADLINE_EXCEEDED
                 or provider_policy_code(error)
             ):
                 raise
@@ -1616,23 +1666,23 @@ class ResponsesLLM(
                 response_content_blocks.append(TextContent(type="text", text=output_text))
         return response_content_blocks
 
-    def _finalize_responses_completion(
+    def _finalize_response(
         self,
-        *,
-        result: _ResponsesCompletionResult,
-        context: _ResponsesCompletionContext,
+        response: Any,
+        streamed_summary: list[str],
+        context: _ResponsesCompletionContext | _ResponsesWsContext,
     ) -> PromptMessageExtended:
-        response = result.response
-        if response is None:
-            raise RuntimeError("Responses stream did not return a final response")
-
-        self._log_chat_finished(model=context.model_name)
-        channels = self._responses_reasoning_channels(response, result.streamed_summary)
+        """Build the assistant message and record the receipt for one billed response."""
+        channels = self._responses_reasoning_channels(response, streamed_summary)
         stop_reason = self._map_response_stop_reason(response)
+        if context.hosted_persistent:
+            channels = self._add_response_channel(
+                channels, OPENAI_PERSISTENT_OUTPUT, capture_output(response.output)
+            )
         tool_call_metadata: list[ContentBlock] = []
         tool_calls = (
             None
-            if stop_reason == LlmStopReason.SAFETY
+            if stop_reason in (LlmStopReason.SAFETY, LlmStopReason.TIMEOUT)
             else self._extract_tool_calls(response, replay_metadata=tool_call_metadata)
         )
         channels = self._add_response_channel(
@@ -1653,16 +1703,31 @@ class ResponsesLLM(
                 requested_service_tier=context.requested_service_tier,
                 service_tier=getattr(response, "service_tier", None),
             )
-        self.history.set(result.input_items)
-
-        message = PromptMessageExtended(
+        content = self._responses_content_blocks(response)
+        if stop_reason == LlmStopReason.TIMEOUT:
+            content.append(TextContent(type="text", text=DEADLINE_MESSAGE))
+        return PromptMessageExtended(
             role="assistant",
-            content=self._responses_content_blocks(response),
+            content=content,
             tool_calls=tool_calls,
             channels=channels,
             stop_reason=(LlmStopReason.TOOL_USE if tool_calls else stop_reason),
             phase=message_phase,
         )
+
+    def _finalize_responses_completion(
+        self,
+        *,
+        result: _ResponsesCompletionResult,
+        context: _ResponsesCompletionContext,
+    ) -> PromptMessageExtended:
+        response = result.response
+        if response is None:
+            raise RuntimeError("Responses stream did not return a final response")
+
+        self._log_chat_finished(model=context.model_name)
+        message = self._finalize_response(response, result.streamed_summary, context)
+        self.history.set(result.input_items)
 
         if is_empty_completion(message):
             usage = response.usage
@@ -1686,7 +1751,7 @@ class ResponsesLLM(
                         if result.streamed_summary
                         else sum(
                             len(block.text)
-                            for block in (channels or {}).get(REASONING, ())
+                            for block in (message.channels or {}).get(REASONING, ())
                             if isinstance(block, TextContent)
                         )
                     ),
@@ -1738,6 +1803,11 @@ class ResponsesLLM(
                 tools=tools,
                 context=context,
             )
+        except (ResponsesWebSocketError, APIError) as error:
+            code = error.error_code if isinstance(error, ResponsesWebSocketError) else error.code
+            if not context.hosted_persistent or code != DEADLINE_EXCEEDED:
+                raise
+            return Prompt.assistant(DEADLINE_MESSAGE, stop_reason=LlmStopReason.TIMEOUT)
         except asyncio.CancelledError:
             return Prompt.assistant(
                 TextContent(type="text", text=""),
@@ -1747,7 +1817,9 @@ class ResponsesLLM(
         if self._keep_warm_request or not self._is_empty_responses_completion(message):
             return message
 
-        if self._responses_replacement_pending():
+        # Repeating the original input would discard an applied steer.
+        steering = active_steering(self)
+        if self._responses_replacement_pending() or (steering and steering.messages):
             return self._empty_responses_error(
                 context=context, attempts=(empty_completion_diagnostics(message),)
             )
@@ -2115,6 +2187,7 @@ class ResponsesLLM(
 
         return _ResponsesWsContext(
             model_name=model_name,
+            requested_service_tier=self._resolve_service_tier(request_params, model_name),
             normalized_input=normalized_input,
             arguments=arguments,
             capture_filename=capture_filename,
@@ -2225,15 +2298,16 @@ class ResponsesLLM(
         response, streamed_summary = await self._process_responses_ws_stream(
             context, attempt_state.stream
         )
-        # A temporary note must never become a server-side continuation prefix.
-        # Retire incomplete turns before deciding whether to replay the original.
-        if not (
-            usage
-            and usage.guard
-            and (
-                usage.guard.hint
-                or self._map_response_stop_reason(response) == LlmStopReason.MAX_TOKENS
-            )
+        # Don't inherit a pending steer, an expired response or a temporary
+        # recovery note. Only committed history is safe on the next request.
+        stop = self._map_response_stop_reason(response)
+        guarded_retry = (
+            usage and usage.guard and (usage.guard.hint or stop == LlmStopReason.MAX_TOKENS)
+        )
+        if (
+            not attempt_state.stream.steer_sent
+            and stop != LlmStopReason.TIMEOUT
+            and not guarded_retry
         ):
             attempt_state.planner.commit(context.arguments, planned_request, response)
             attempt_state.keep_connection = True
@@ -2245,6 +2319,34 @@ class ResponsesLLM(
         )
 
     async def _process_responses_ws_stream(
+        self, context: _ResponsesWsContext, stream: WebSocketResponsesStream
+    ) -> tuple[Any, list[str]]:
+        read = partial(self._read_responses_ws_stream, context)
+        steering = active_steering(self)
+        if (
+            not steering
+            or self._keep_warm_request
+            or not supports_steering(self.provider, context.arguments["model"])
+        ):
+            return await read(stream)
+
+        def record(response: Any, summary: list[str], text: str) -> None:
+            assistant = self._finalize_response(response, summary, context).ensure_timestamp()
+            assistant.stop_reason = LlmStopReason.CONTINUE
+            self._notify_stream_listeners(StreamChunk(event="commit", completed_message=assistant))
+            update = tool_loop_message(Prompt.user(text).ensure_timestamp())
+            if request := self.usage_accumulator.current_request():
+                self._record_inference(request, assistant)
+                trace.input_message(update)
+                request.begin_attempt(cause="steer")
+                if request.guard:
+                    request.guard.unsafe_replay = True
+                request.guard_dispatched()
+            steering.messages.extend([assistant, update])
+
+        return await read_steerable(stream, reserve=steering.reserve, read=read, record=record)
+
+    async def _read_responses_ws_stream(
         self,
         context: _ResponsesWsContext,
         stream: WebSocketResponsesStream,
@@ -2297,6 +2399,7 @@ class ResponsesLLM(
             attempt_state.attempt == 0
             and not error.stream_started
             and not error.response_failed
+            and error.error_code != DEADLINE_EXCEEDED
             and not provider_policy_code(error)
             and (
                 attempt_state.reused_existing_connection

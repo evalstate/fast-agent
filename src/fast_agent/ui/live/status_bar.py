@@ -515,9 +515,13 @@ class _StatusBarContext:
     tdv_alert_str: str
 
 
-def _reasoning_gauge(world: WorldStateSnapshot) -> str:
-    """Count only the effort levels the current model actually offers."""
+def _reasoning_gauge(world: WorldStateSnapshot, *, ascii_mode: bool = False) -> str:
+    """Show Persistent mode or count the effort levels the current model offers."""
     effort = (world.reasoning_effort or "").casefold()
+    if effort == "persistent":
+        return " persistent"
+    if ascii_mode:
+        return ""
     if effort in ("off", "none"):
         return _REASONING_GAUGE_MAP[0]
     if effort == "on":
@@ -691,7 +695,7 @@ def _build_status_bar_context(
         narrow=narrow,
         inner_w=inner_w,
         model_label=model_label,
-        reasoning_gauge="" if ascii_mode else _reasoning_gauge(world),
+        reasoning_gauge=_reasoning_gauge(world, ascii_mode=ascii_mode),
         ctx_alert=ctx_alert,
         warm_token=warm_token,
         gauge_tokens=gauge_tokens,

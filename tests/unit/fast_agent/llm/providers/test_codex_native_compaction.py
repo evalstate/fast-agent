@@ -8,11 +8,12 @@ Stream replays use sanitized live captures from
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from mcp_types import CallToolRequest, CallToolRequestParams, TextContent
+from mcp_types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent
 
 from fast_agent.config import (
     CodexResponsesSettings,
@@ -300,6 +301,65 @@ def test_astra_effort_is_resent_after_a_checkpoint(next_turn: str) -> None:
     else:
         assert _effort_updates(items) == []
     assert state.effort == "medium"
+
+
+def test_persistent_mode_restarts_after_a_native_checkpoint() -> None:
+    llm = CodexResponsesLLM(model="gpt-6.3-astra", reasoning_effort="persistent")
+    items, state, _ = prepare_cached_request(
+        [_checkpoint_with_item(), _user("Continue")],
+        RequestParams(model=llm.model_name),
+        key="key",
+        default_effort="persistent",
+        provider=Provider.CODEX_RESPONSES,
+        convert=llm._convert_message_to_items,
+    )
+    assert items[0]["type"] == "compaction"
+    assert _effort_updates(items) == [(1, "disabled")]
+    assert items[2]["role"] == "user"
+    assert items[3]["role"] == "developer"
+    assert "<persistent_mode>" in items[3]["content"][0]["text"]
+    assert state.persistent is not None
+
+
+def test_persistent_checkpoint_retaining_pending_call_preserves_request_prefix() -> None:
+    llm = CodexResponsesLLM(model="gpt-6.3-astra", reasoning_effort="persistent")
+
+    def prepare(messages: list[PromptMessageExtended]):
+        return prepare_cached_request(
+            messages,
+            RequestParams(model=llm.model_name),
+            key="key",
+            default_effort="persistent",
+            provider=Provider.CODEX_RESPONSES,
+            convert=llm._convert_message_to_items,
+        )
+
+    _, state, _ = prepare([_user("Read notes")])
+    assert state.persistent
+    state.persistent.at -= timedelta(hours=1)
+    state.persistent.deadline -= timedelta(hours=1)
+    call = PromptMessageExtended(
+        role="assistant",
+        tool_calls={"call_1": CallToolRequest(params=CallToolRequestParams(name="read_file"))},
+        stop_reason=LlmStopReason.TOOL_USE,
+    )
+    state.attach(call)
+    result = PromptMessageExtended(
+        role="user",
+        tool_results={"call_1": CallToolResult(content=[TextContent(type="text", text="notes")])},
+    )
+    # The prompt has been compacted away but its pending tool exchange survives.
+    history = [_checkpoint_with_item(), call, result]
+    original, resumed, _ = prepare(history)
+    assert not _effort_updates(original)
+    assert resumed.persistent
+    assert resumed.persistent.deadline == state.persistent.deadline
+
+    answer = PromptMessageExtended(role="assistant", content=[TextContent(type="text", text="OK")])
+    resumed.attach(answer)
+    replay, _, _ = prepare([*history, answer, _user("Next task")])
+    assert replay[: len(original)] == original
+    assert _effort_updates(replay) == [(len(original) + 1, "disabled")]
 
 
 def _checkpoint_with_item(origin: str | None = "codexresponses") -> PromptMessageExtended:

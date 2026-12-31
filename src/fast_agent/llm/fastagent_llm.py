@@ -71,6 +71,7 @@ from fast_agent.llm.provider.tls_errors import (
 )
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import (
+    PERSISTENT_REQUIREMENT,
     ReasoningEffortSetting,
     ReasoningEffortSpec,
     reasoning_setting_telemetry_value,
@@ -585,6 +586,15 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         return bool(params.anthropic_thinking_disable_supported) if params is not None else False
 
     def set_reasoning_effort(self, setting: ReasoningEffortSetting | None) -> None:
+        if (
+            setting
+            and setting.value == "persistent"
+            and (
+                self.provider not in {Provider.RESPONSES, Provider.CODEX_RESPONSES}
+                or not self._reasoning_effort_spec
+            )
+        ):
+            raise ValueError(PERSISTENT_REQUIREMENT)
         if setting is None:
             self._reasoning_effort = None
             return
@@ -855,6 +865,9 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                 # The provider already rolled back and sealed the interrupted attempt.
                 raise
             except Exception as e:
+                # Discard this attempt even if the exception propagates to the
+                # caller for reactive compaction instead of a transport retry.
+                self._notify_stream_listeners(StreamChunk(event="rollback"))
                 if self._classify_provider_tls_errors and (
                     tls_error := normalize_provider_tls_error(e, outer_context=outer_context)
                 ):
@@ -880,7 +893,6 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                     if request and request.guard and request.guard.prevent_transport_retry:
                         # Do not rebuild a replacement or switch its transport after failure.
                         break
-                    self._notify_stream_listeners(StreamChunk(event="rollback"))
                     wait_seconds = self._retry_wait_seconds(attempt)
                     retry_records.append(
                         provider_retry(
@@ -907,7 +919,6 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             if request := self.usage_accumulator.current_request():
                 request.failure = last_error
             result = await self._handle_exhausted_retries(last_error, on_final_error)
-            self._notify_stream_listeners(StreamChunk(event="rollback"))
             self._append_retry_telemetry(result, retry_records)
             return result
 

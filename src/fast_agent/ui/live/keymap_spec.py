@@ -285,6 +285,12 @@ WORKBENCH_KEY_SPECS: tuple[KeySpec, ...] = (
         description="Queue",
         aliases=("alt+q",),
     ),
+    KeySpec(
+        keys=(),
+        action="toggle_steering",
+        description="Toggle steering",
+        aliases=("alt+s",),
+    ),
     # Transcript scrolling
     KeySpec(
         keys=("pageup",),
@@ -359,6 +365,14 @@ CTRL_X_SPECS: tuple[CtrlXSpec, ...] = (
     CtrlXSpec("c", "open_copy_picker", "copy…", "Open copy picker"),
     CtrlXSpec("t", "stage_tools", "tools", "Stage tools / MCP"),
     CtrlXSpec("q", "open_queue_sheet", "queue", "Open queue sheet"),
+    CtrlXSpec(
+        "a",
+        "toggle_steering",
+        "steer",
+        "Toggle automatic steering",
+        strip_visible=False,
+        card_visible=False,
+    ),
     CtrlXSpec("v", "paste_clipboard_image", "image", "Paste clipboard image"),
     CtrlXSpec("m", "open_model_picker", "model", "Switch chat model"),
     CtrlXSpec("i", "insert_model", "insert model", "Insert model into draft"),

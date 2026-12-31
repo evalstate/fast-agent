@@ -181,6 +181,9 @@ def _history_tool_payloads(
     for order, call in enumerate(calls):
         tool_id = _provider_call_id(call, order)
         result = results.get(tool_id)
+        # Older traces omitted the status of final MCP listings, which are their own result.
+        if call.get("provider_tool_type") == "mcp_list_tools" and call.get("status") is None:
+            call["status"] = "failed" if call.get("error") else "completed"
         outcome = hosted_tool_outcome(call)
         if result is not None and outcome != "failed":
             outcome = hosted_tool_outcome(result)

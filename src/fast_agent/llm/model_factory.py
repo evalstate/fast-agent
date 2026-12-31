@@ -16,7 +16,7 @@ from fast_agent.core.exceptions import ModelConfigError
 from fast_agent.interfaces import AgentProtocol, FastAgentLLMProtocol, LLMFactoryProtocol
 from fast_agent.llm.compaction_support import CompactAt, CompactionMode
 from fast_agent.llm.model_aliases import BUILTIN_MODEL_ALIASES, RETIRED_HF_PICKER_NAMES
-from fast_agent.llm.model_database import ModelDatabase
+from fast_agent.llm.model_database import GPT_63_ASTRA_MODEL, ModelDatabase
 from fast_agent.llm.model_overlays import (
     load_model_overlay_registry,
     resolve_profile_model_params,
@@ -24,6 +24,7 @@ from fast_agent.llm.model_overlays import (
 from fast_agent.llm.provider.copilot.models import get_copilot_model
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import (
+    PERSISTENT_REQUIREMENT,
     ReasoningEffortSetting,
     parse_reasoning_setting,
     validate_reasoning_setting,
@@ -1146,6 +1147,15 @@ def _validation_model_name(
 def _validate_query_constraints(
     provider: Provider, model_name: str, overrides: ModelQueryOverrides
 ) -> None:
+    if (
+        overrides.reasoning_effort is not None
+        and overrides.reasoning_effort.value == "persistent"
+        and (
+            provider not in {Provider.RESPONSES, Provider.CODEX_RESPONSES}
+            or model_name != GPT_63_ASTRA_MODEL
+        )
+    ):
+        raise ModelConfigError(PERSISTENT_REQUIREMENT)
     _validate_transport_constraints(provider, model_name, overrides.transport)
     _validate_service_tier_constraints(provider, model_name, overrides.service_tier)
     _validate_lite_constraints(provider, model_name, overrides.lite)

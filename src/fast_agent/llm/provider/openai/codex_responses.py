@@ -10,9 +10,11 @@ from PIL import Image, UnidentifiedImageError
 
 from fast_agent.core.exceptions import ModelConfigError, ProviderKeyError
 from fast_agent.core.logging.logger import get_logger
+from fast_agent.core.queued_input import active_steering
+from fast_agent.history.turns import is_request_continuation
 from fast_agent.llm.provider.openai.codex_oauth import parse_chatgpt_account_id
+from fast_agent.llm.provider.openai.codex_persistent import wire_effort
 from fast_agent.llm.provider.openai.responses import ResponsesLLM
-from fast_agent.llm.provider.openai.responses_cache import is_tool_continuation
 from fast_agent.llm.provider.openai.responses_content import developer_message_item
 from fast_agent.llm.provider.openai.responses_files import read_local_response_image
 from fast_agent.llm.provider.openai.responses_websocket import (
@@ -65,6 +67,11 @@ class CodexResponsesLLM(ResponsesLLM):
     def _replays_native_compaction(self) -> bool:
         return True
 
+    def _apply_response_reasoning(self, base_args: dict[str, Any]) -> None:
+        super()._apply_response_reasoning(base_args)
+        if reasoning := base_args.get("reasoning"):
+            reasoning["effort"] = wire_effort(reasoning["effort"])
+
     def __init__(self, provider: Provider = Provider.CODEX_RESPONSES, **kwargs: Any) -> None:
         kwargs.pop("provider", None)
         # Responses Lite is opt-in (`?lite=on`); the standard contract keeps hosted
@@ -82,7 +89,8 @@ class CodexResponsesLLM(ResponsesLLM):
         tools: list[Tool] | None = None,
         is_template: bool = False,
     ) -> PromptMessageExtended:
-        if not is_tool_continuation(multipart_messages[-1]):
+        steering = active_steering(self)
+        if not (steering and steering.messages) and not is_request_continuation(multipart_messages):
             self._turn_state = None
         return await super()._apply_prompt_provider_specific(
             multipart_messages, request_params, tools, is_template

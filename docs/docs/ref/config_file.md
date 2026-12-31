@@ -560,8 +560,13 @@ responses:
 - `responses.gpt-5-mini?web_search=off`
 - `responses.gpt-5.3-codex?transport=ws`
 
-Websocket transport is available for all models used through the `responses` provider. When
-websocket transport is active, follow-up turns may be sent incrementally for efficiency.
+WebSocket transport allows incremental follow-ups and, on GPT-6 models,
+[Live steering](../models/providers/openai.md#steering-in-live). SSE queues input instead.
+
+Only GPT-6.3 Astra supports [Persistent reasoning](../models/providers/openai.md#persistent-reasoning).
+Set `responses.reasoning: persistent` with `responses.gpt-6.3-astra` for **metered API**
+usage or `codexresponses.reasoning: persistent` with `codexresponses.gpt-6.3-astra`
+for **Codex subscription** usage. Explicit effort in a model string or alias wins.
 
 ### Azure OpenAI
 
