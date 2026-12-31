@@ -302,20 +302,21 @@ def test_star_uses_gh_and_missing_or_failed_gh_prints_url(
     monkeypatch.setattr(update.sys, "stdout", SimpleNamespace(isatty=lambda: True))
     output: list[str] = []
     monkeypatch.setattr(update.typer, "echo", output.append)
-    calls: list[list[str]] = []
+    calls: list[tuple[list[str], dict[str, object]]] = []
     monkeypatch.setattr(update.shutil, "which", lambda command: "/bin/gh")
     monkeypatch.setattr(
         update.subprocess,
         "run",
-        lambda command, **kwargs: calls.append(command) or SimpleNamespace(returncode=1),
+        lambda command, **kwargs: calls.append((command, kwargs)) or SimpleNamespace(returncode=1),
     )
 
     update._offer_star()
 
-    assert calls == [
+    assert [command for command, _ in calls] == [
         ["gh", "api", update.STAR_ENDPOINT],
         ["gh", "api", "-X", "PUT", update.STAR_ENDPOINT],
     ]
+    assert calls[1][1]["stdout"] is update.subprocess.DEVNULL
     assert any(update.STAR_URL in message for message in output)
     monkeypatch.setattr(update.shutil, "which", lambda command: None)
     update._offer_star()

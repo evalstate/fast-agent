@@ -168,7 +168,11 @@ def _offer_star() -> None:
         typer.echo(f"Star fast-agent manually: {STAR_URL}")
         return
     try:
-        result = subprocess.run(["gh", "api", "-X", "PUT", STAR_ENDPOINT], check=False)
+        result = subprocess.run(
+            ["gh", "api", "-X", "PUT", STAR_ENDPOINT],
+            check=False,
+            stdout=subprocess.DEVNULL,
+        )
     except OSError:
         typer.echo(f"Could not run GitHub CLI. Star manually: {STAR_URL}")
         return
