@@ -483,7 +483,9 @@ class ACPPromptFlow:
                 stream_listener=stream_context["stream_listener"],
                 remove_listener=stream_context["remove_listener"],
             )
-            await self._drain_stream_updates(stream_context["streaming_tasks"])
+            manager = session_state.progress_manager if session_state else None
+            tool_updates = manager.pending_stream_updates() if manager else []
+            await self._drain_stream_updates([*stream_context["streaming_tasks"], *tool_updates])
 
         await self._finalize_prompt_delivery(
             session_id=session_id,

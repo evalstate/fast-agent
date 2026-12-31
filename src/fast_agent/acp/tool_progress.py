@@ -126,9 +126,14 @@ class ACPToolProgressManager:
         # late/duplicate stream deltas do not mutate a tool call after execution begins.
         self._stream_tool_use_ids: dict[str, str] = {}  # tool_use_id → external_id
         self._stream_tasks: dict[str, asyncio.Task[None]] = {}  # tool_use_id → task
+        self._stream_delta_tasks: set[asyncio.Task[None]] = set()
         self._stream_chunk_counts: dict[str, int] = {}  # tool_use_id → chunk count
         self._stream_base_titles: dict[str, str] = {}  # tool_use_id → base title
         self._lock = asyncio.Lock()
+
+    def pending_stream_updates(self) -> list[asyncio.Task[None]]:
+        """Snapshot the session's tool writers before releasing the prompt lock."""
+        return [*self._stream_tasks.values(), *self._stream_delta_tasks]
 
     def _track_stream_task(self, tool_use_id: str, task: asyncio.Task[None]) -> None:
         self._stream_tasks[tool_use_id] = task
@@ -185,17 +190,13 @@ class ACPToolProgressManager:
             self._tool_use_id_to_external_id.pop(tool_use_id, None)
             self._drop_stream_state(tool_use_id)
 
-    async def _await_stream_start_task(
-        self, tool_use_id: str, *, propagate_cancel: bool = False
-    ) -> None:
+    async def _await_stream_start_task(self, tool_use_id: str) -> None:
         task = self._stream_tasks.get(tool_use_id)
         if task is None or task.done():
             return
         try:
-            await task
-        except asyncio.CancelledError:
-            if propagate_cancel:
-                raise
+            # Cancelling a permission lookup or tool must not cancel the session's writer.
+            await asyncio.shield(task)
         except Exception as e:
             logger.warning(
                 f"Stream notification task failed: {e}",
@@ -307,7 +308,9 @@ class ACPToolProgressManager:
             # deltas never mutate a tool call after execution has started. Delta tasks
             # must not replace the tracked stream-start task.
             if chunk and tool_use_id in self._stream_tool_use_ids:
-                asyncio.create_task(self._send_stream_delta_notification(tool_use_id, chunk))
+                task = asyncio.create_task(self._send_stream_delta_notification(tool_use_id, chunk))
+                self._stream_delta_tasks.add(task)
+                task.add_done_callback(self._stream_delta_tasks.discard)
 
         elif event_type == "stop":
             self._stream_tool_use_ids.pop(tool_use_id, None)
@@ -416,7 +419,7 @@ class ACPToolProgressManager:
         """Start (or upgrade a streamed) tool call notification; returns the ACP tool_call_id."""
         existing_external_id = None
         if tool_use_id:
-            await self._await_stream_start_task(tool_use_id, propagate_cancel=True)
+            await self._await_stream_start_task(tool_use_id)
             async with self._lock:
                 existing_external_id = self._tool_use_id_to_external_id.get(tool_use_id)
 
@@ -471,7 +474,7 @@ class ACPToolProgressManager:
         if not tool_use_id:
             return
 
-        await self._await_stream_start_task(tool_use_id, propagate_cancel=True)
+        await self._await_stream_start_task(tool_use_id)
 
         async with self._lock:
             external_id = self._tool_use_id_to_external_id.get(tool_use_id)
@@ -618,11 +621,12 @@ class ACPToolProgressManager:
     async def cleanup_session_tools(self, session_id: str) -> None:
         """Forget all tracked tool calls and cancel pending stream tasks for a session."""
         async with self._lock:
-            stream_tasks = list(self._stream_tasks.values())
+            stream_tasks = self.pending_stream_updates()
             for task in stream_tasks:
                 if not task.done():
                     task.cancel()
             self._stream_tasks.clear()
+            self._stream_delta_tasks.clear()
             # The SDK tracker doesn't maintain session associations; forget every
             # external id we started (each tracker.start() records its tool_call_id).
             tracked_external_ids = {
