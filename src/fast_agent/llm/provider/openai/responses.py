@@ -2095,13 +2095,19 @@ class ResponsesLLM(
                             first_event_timeout_seconds=start_timeout,
                             is_startup_event=lambda event: event.type in _RESPONSE_STARTUP_EVENTS,
                         )
-                        return await self._read_responses_attempt(
-                            timed_stream,
-                            model_name,
-                            capture_filename,
-                            timeout,
-                            RESPONSES_TRANSPORT_SSE,
-                        )
+                        try:
+                            return await self._read_responses_attempt(
+                                timed_stream,
+                                model_name,
+                                capture_filename,
+                                timeout,
+                                RESPONSES_TRANSPORT_SSE,
+                            )
+                        except RepetitionDetected as hit:
+                            # The SDK suppresses close errors during exception unwinding.
+                            # Exit normally so a failed close still prevents replay.
+                            rejected = hit
+                    raise rejected
 
                 response, summary = await self._guarded_responses(send, request_params, model_name)
                 return response, summary, normalized_input

@@ -250,6 +250,15 @@ When upgrading any dependency listed below:
 
 ## `openai`
 
+- **Responses SSE cleanup (`src/fast_agent/llm/provider/openai/responses.py`)**
+  - In SDK 3.77.0, both raw and accumulated async streams suppress transport
+    errors on close when another exception is propagating. Let the SDK close
+    normally before re-raising `RepetitionDetected`: fast-agent must not retry
+    a rejected generation if closing it failed.
+  - On upgrade, run `test_cleanup_failure_does_not_resend_rejected_stream`
+    and `test_copilot_sse_early_exit_releases_buffered_events`. Closing only
+    the underlying HTTP response leaves paused SDK readers alive.
+
 - **Responses WebSocket TLS (`src/fast_agent/llm/provider/openai/responses_websocket.py`)**
   - The public `responses.connect(websocket_connection_options=...)` forwards
     `ssl` to `websockets.connect` even though the SDK's TypedDict omits it.
@@ -260,7 +269,9 @@ When upgrading any dependency listed below:
   - Imports `openai.lib._pydantic._ensure_strict_json_schema` (private, mutates
     in place; wrapped in `sanitize_response_format_schema` with `deepcopy`).
   - Check on upgrade: verify location/signature or migrate if OpenAI exposes a
-    public strict-schema normalizer.
+    public strict-schema normalizer. Check `test_openai_schema_sanitizer.py`
+    for required fields, typed mappings and disjoint tagged unions (`anyOf`
+    since 3.75.0).
 - **Private `_custom_headers` & `_enforce_credentials` (`src/fast_agent/llm/provider/openai/llm_openai.py`, `src/fast_agent/llm/provider/copilot/openai_client.py`)**
   - Mutates `client._custom_headers` after `AsyncOpenAI(...)` construction to
     isolate/strip ambient `OPENAI_CUSTOM_HEADERS` and `Authorization` headers;

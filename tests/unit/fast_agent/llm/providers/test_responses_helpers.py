@@ -232,18 +232,15 @@ def test_openresponses_tool_item_classifier_uses_known_responses_tool_types() ->
     assert harness._is_tool_item(SimpleNamespace(type="future_provider_call")) is False
 
 
-class _FakeAcloseResponse:
-    def __init__(self) -> None:
-        self.closed = False
-
-    async def aclose(self) -> None:
-        self.closed = True
-
-
 class _FakeRawResponsesSequence:
     def __init__(self, events: list[Any]) -> None:
         self._events = list(events)
-        self.response = _FakeAcloseResponse()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args: Any) -> None:
+        self._events.clear()
 
     def __aiter__(self):
         return self

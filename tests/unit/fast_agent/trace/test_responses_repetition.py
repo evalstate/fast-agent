@@ -505,15 +505,16 @@ async def test_failed_exact_replacement_cannot_rebuild_request(
     assert calls == 2
 
 
+@pytest.mark.parametrize("provider", [ResponsesLLM, OpenResponsesLLM])
 async def test_cleanup_failure_does_not_resend_rejected_stream(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: type[ResponsesLLM]
 ) -> None:
     async def fail_close(self: _Stream) -> None:
         raise OSError("cannot confirm stream closure")
 
     monkeypatch.setattr(_Stream, "aclose", fail_close)
     server = _Responses("loop", "accept")
-    llm = _llm(server, monkeypatch)
+    llm = _llm(server, monkeypatch, provider=provider)
     llm.retry_count = 1
     monkeypatch.setattr(llm, "_retry_wait_seconds", lambda attempt: 0.0)
     output = tmp_path / "close.atif.jsonl"

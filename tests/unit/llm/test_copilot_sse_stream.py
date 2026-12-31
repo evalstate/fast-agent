@@ -136,6 +136,17 @@ async def test_copilot_sse_completes_when_lifecycle_response_id_changes(
     assert response.output[0].content[0].text == "hello"
 
 
+async def test_copilot_sse_early_exit_releases_buffered_events(copilot_context: Context) -> None:
+    llm = CopilotResponsesLLM(context=copilot_context, model=_MODEL, transport="sse")
+    async with AsyncOpenAI(api_key="test", base_url="https://responses.invalid/v1") as client:
+        async with llm._response_sse_stream(
+            client=client, arguments={"model": _MODEL, "input": "hi"}
+        ) as stream:
+            assert (await anext(stream)).type == "response.created"
+        # Closing just the HTTP response leaves the SDK decoding buffered events.
+        assert await anext(stream, None) is None
+
+
 async def test_default_responses_sse_keeps_sdk_accumulator() -> None:
     llm = ResponsesLLM(model="gpt-5.4", api_key="test")
     async with AsyncOpenAI(api_key="test", base_url="https://responses.invalid/v1") as client:
