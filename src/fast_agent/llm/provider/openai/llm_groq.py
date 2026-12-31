@@ -7,7 +7,7 @@ from fast_agent.llm.reasoning_effort import ReasoningEffortSetting
 from fast_agent.types import RequestParams
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
-DEFAULT_GROQ_MODEL = "qwen/qwen3-32b"
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
 
 # Groq accepts only `reasoning_effort="default"` (thinking on) or `"none"` (off);
 # standard low/medium/high levels are rejected by the API.

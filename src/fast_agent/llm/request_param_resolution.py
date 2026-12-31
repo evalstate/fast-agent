@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from fast_agent.context import Context
+    from fast_agent.llm.provider_types import Provider
     from fast_agent.llm.reasoning_effort import ReasoningEffortSetting
     from fast_agent.llm.resolved_model import ResolvedModelSpec
 
@@ -109,6 +110,7 @@ def initialize_base_default_params(
     *,
     instruction: str | None,
     kwargs: Mapping[str, Any],
+    provider: Provider | None = None,
     resolved_model_spec: "ResolvedModelSpec | None" = None,
 ) -> RequestParams:
     """Build provider-agnostic default request params."""
@@ -121,7 +123,10 @@ def initialize_base_default_params(
     ):
         max_tokens = resolved_model_spec.max_output_tokens
     else:
-        max_tokens = ModelDatabase.get_default_max_tokens(model) if model else None
+        # Provider-only selections fill in the wire model before the spec is hydrated.
+        max_tokens = (
+            ModelDatabase.get_default_max_tokens(model, provider=provider) if model else None
+        )
 
     return RequestParams(
         model=model,

@@ -34,7 +34,7 @@ Run `fast-agent check` after adding credentials to confirm they are visible to f
 | Provider | Config key | API key environment variable | Default endpoint | Model string examples |
 | --- | --- | --- | --- | --- |
 | Groq | `groq` | `GROQ_API_KEY` | `https://api.groq.com/openai/v1` | `groq.openai/gpt-oss-120b` |
-| Aliyun | `aliyun` | `ALIYUN_API_KEY` | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` | `qwen-turbo`, `aliyun.qwen3-max` |
+| Aliyun | `aliyun` | `ALIYUN_API_KEY` | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` | `aliyun.qwen3.8-flash` |
 | OpenRouter | `openrouter` | `OPENROUTER_API_KEY` | `https://openrouter.ai/api/v1` | `openrouter.google/gemini-2.5-pro-exp-03-25:free` |
 | Open Responses | `openresponses` | `OPENRESPONSES_API_KEY` | Your Open Responses endpoint | `openresponses.openai/gpt-oss-120b:groq` |
 | Generic OpenAI-compatible | `generic` | `GENERIC_API_KEY` | `http://localhost:11434/v1` for Ollama-style local use | `generic.llama3.2:latest` |
@@ -56,12 +56,14 @@ groq:
 ```
 
 ```bash
-fast-agent --model groq.openai/gpt-oss-120b
+fast-agent --model groq
+fast-agent --model groq-gpt-oss
 ```
 
-Groq is optimized for fast hosted inference. It uses OpenAI-compatible request handling in fast-agent.
-The shortcut `gpt-oss` currently resolves through the Hugging Face provider; use the explicit
-`groq.` prefix when you want Groq.
+`groq` defaults to `groq.openai/gpt-oss-120b` unless you set `groq.default_model`.
+Use `groq-gpt-oss` to select it explicitly. The existing `gpt-oss` alias still uses
+Hugging Face. [Groq retired `qwen3-32b`](https://console.groq.com/docs/deprecations)
+and restricted `qwen3.6-27b` to enterprise customers with committed spend.
 
 --8<-- "_generated/model_aliases_groq.md"
 
@@ -73,11 +75,32 @@ aliyun:
 ```
 
 ```bash
-fast-agent --model qwen-turbo
-fast-agent --model aliyun.qwen3-max
+fast-agent --model aliyun
+fast-agent --model 'qwen3.8-flash?reasoning=on'
 ```
 
-Aliyun uses the DashScope compatible-mode endpoint by default. Override `base_url` only when you need a different Aliyun region, gateway, or compatible endpoint.
+`aliyun` defaults to `aliyun.qwen3.8-flash` unless you set `aliyun.default_model`.
+For this model, fast-agent turns [thinking](https://www.alibabacloud.com/help/en/model-studio/deep-thinking)
+off by default. Use `?reasoning=on` to enable it.
+
+[Qwen 3.8 Flash](https://www.alibabacloud.com/help/en/model-studio/qwen3-8-flash)
+accepts text, images, and video and supports tool calls and structured output.
+It has a 1,000,000-token context window and a 131,072-token output limit.
+The input limit is 991,808 tokens with thinking off or 983,616 with thinking on.
+
+The default DashScope endpoint is in Singapore. Check your workspace's
+[deployment scope](https://www.alibabacloud.com/help/en/model-studio/regions)
+for inference location, model availability, and [pricing](https://www.alibabacloud.com/help/en/model-studio/model-pricing).
+Set `aliyun.base_url` for a different region or a dedicated workspace endpoint.
+
+Alibaba's [model guide](https://www.alibabacloud.com/help/en/model-studio/models)
+also recommends `aliyun.qwen3.7-plus` for general use and `aliyun.qwen4-max`
+for complex coding and reasoning. You can select these IDs explicitly, but
+fast-agent does not yet have built-in capability profiles for them.
+
+`qwen-turbo` and `qwen3-max` are legacy aliases. Alibaba has [scheduled retirements](https://www.alibabacloud.com/help/en/model-studio/model-depreciation)
+for `qwen3.5-plus` on January 19, 2027, and `qwen-long`, `qwen-max`, `qwen-plus`,
+and `qwen-flash` on March 1, 2027. The latter is a different model from `qwen3.8-flash`.
 
 --8<-- "_generated/model_aliases_aliyun.md"
 

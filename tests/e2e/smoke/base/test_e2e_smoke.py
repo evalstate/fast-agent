@@ -317,7 +317,7 @@ async def test_generic_model_textual_prompting(fast_agent, model_name):
         "azure.gpt-4.1",
         "grok-4.3",
         "groq.moonshotai/kimi-k2-instruct",
-        "groq.qwen/qwen3-32b",
+        "groq.openai/gpt-oss-120b",
         "gpt-oss",
         "gpt-5-mini?reasoning=minimal",
     ],

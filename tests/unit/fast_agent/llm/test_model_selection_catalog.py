@@ -60,12 +60,31 @@ def test_list_current_aliases_for_provider() -> None:
     assert aliases.index("opus") < aliases.index("opus48") < aliases.index("opus46")
 
 
-def test_metaai_picker_lists_muse_tiers_in_release_order() -> None:
+def test_metaai_picker_lists_standard_muse_models_in_release_order() -> None:
     assert ModelSelectionCatalog.list_current_aliases(Provider.META_AI) == [
         "Muse Spark 1.3",
-        "Muse Spark 1.3 (Contributor)",
         "Muse Spark 1.1",
     ]
+
+
+def test_retired_routes_remain_listed_but_are_not_recommended() -> None:
+    retired = {
+        "openai.gpt-4.1-nano",
+        "google.gemini-3.1-flash-lite-preview",
+        "groq.qwen/qwen3-32b",
+        "aliyun.qwen3-max",
+        "aliyun.qwen-turbo",
+        "copilot.grok-4.6",
+        "copilot.gemini-4-argon",
+        "metaai.muse-spark-1.3-contributor",
+    }
+    current = ModelSelectionCatalog.list_current_models()
+    assert retired.isdisjoint(current)
+    assert retired.isdisjoint(ModelSelectionCatalog.list_fast_models())
+    assert retired <= {entry.model for entry in ModelSelectionCatalog.list_non_current_entries()}
+    # Retiring a gateway or API route must not remove another provider's offer.
+    assert "xai.grok-4.6" in current
+    assert "google-vertex.gemini-3.1-flash-lite-preview" in current
 
 
 def test_xai_picker_omits_unsupported_instant_grok() -> None:
@@ -226,11 +245,30 @@ def test_catalog_filters_and_deduplicates_without_reordering(
     assert ModelSelectionCatalog.list_fast_models(Provider.ANTHROPIC) == ["model-b"]
 
 
-def test_groq_current_aliases_drop_deprecated_kimi_entry() -> None:
+@pytest.mark.parametrize("provider", [Provider.GROQ, Provider.ALIYUN])
+def test_current_picker_leads_with_provider_default(provider: Provider) -> None:
+    from fast_agent.agents.agent_types import AgentConfig
+    from fast_agent.agents.llm_agent import LlmAgent
+    from fast_agent.config import Settings
+    from fast_agent.context import Context
+
+    first = ModelSelectionCatalog.list_current_entries(provider)[0]
+    selected = ModelFactory.resolve_model_spec(first.alias)
+    context = Context(config=Settings())
+    agent = LlmAgent(AgentConfig(name="picker-test"), context=context)
+    default = ModelFactory.create_factory(provider.config_name)(agent=agent, context=context)
+    assert selected.provider is provider
+    assert selected.wire_model_name == default.default_request_params.model
+    assert selected.max_output_tokens == default.default_request_params.max_tokens
+    assert ModelSelectionCatalog.is_fast_model(first.alias)
+
+
+def test_groq_current_aliases_exclude_retired_models() -> None:
     aliases = ModelSelectionCatalog.list_current_aliases(Provider.GROQ)
 
     assert "kimigroq" not in aliases
-    assert "qwen3-32b" in aliases
+    assert "qwen3-32b" not in aliases
+    assert "qwen3.6-27b" in aliases
 
 
 def test_is_fast_model_normalizes_provider_prefix() -> None:
@@ -375,7 +413,7 @@ def test_configured_providers_does_not_treat_overlay_only_provider_as_ready(
 
 def test_google_catalog_exposes_curated_and_fast_models() -> None:
     assert ModelSelectionCatalog.list_current_aliases(Provider.GOOGLE)
-    assert ModelSelectionCatalog.list_non_current_aliases(Provider.GOOGLE) == []
+    assert "gemini3.1flashlite" in ModelSelectionCatalog.list_non_current_aliases(Provider.GOOGLE)
     assert ModelSelectionCatalog.list_current_models(Provider.GOOGLE)
     assert ModelSelectionCatalog.list_fast_models(Provider.GOOGLE)
     assert ModelSelectionCatalog.list_all_models(Provider.GOOGLE)

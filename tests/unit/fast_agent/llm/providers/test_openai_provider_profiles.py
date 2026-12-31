@@ -2,6 +2,8 @@ from typing import get_type_hints
 
 import pytest
 
+from fast_agent.agents.agent_types import AgentConfig
+from fast_agent.agents.llm_agent import LlmAgent
 from fast_agent.config import (
     GenericSettings,
     MetaAISettings,
@@ -10,11 +12,8 @@ from fast_agent.config import (
     TencentEvalSettings,
 )
 from fast_agent.context import Context
-from fast_agent.llm.provider.openai.llm_aliyun import (
-    ALIYUN_BASE_URL,
-    DEFAULT_QWEN_MODEL,
-    AliyunLLM,
-)
+from fast_agent.llm.model_factory import ModelFactory
+from fast_agent.llm.provider.openai.llm_aliyun import ALIYUN_BASE_URL, AliyunLLM
 from fast_agent.llm.provider.openai.llm_deepseek import DeepSeekResponsesLLM
 from fast_agent.llm.provider.openai.llm_generic import (
     DEFAULT_OLLAMA_BASE_URL,
@@ -56,9 +55,51 @@ def test_aliyun_preserves_groq_mro_and_profile_defaults() -> None:
 
     llm = AliyunLLM(context=Context(config=Settings()))
     assert llm.provider is Provider.ALIYUN
-    assert llm.default_request_params.model == DEFAULT_QWEN_MODEL
+    assert llm.default_request_params.model == "qwen3.8-flash"
     assert llm.default_request_params.parallel_tool_calls is True
     assert llm._base_url() == ALIYUN_BASE_URL
+
+
+def test_groq_default_uses_gpt_oss_without_qwen_reasoning_fields() -> None:
+    llm = GroqLLM(context=Context(config=Settings()))
+    args = llm._prepare_api_request([], None, llm.default_request_params)
+    assert args["model"] == "openai/gpt-oss-120b"
+    assert args["max_tokens"] == llm.resolved_model.max_output_tokens == 65_536
+    assert "reasoning_effort" not in args
+    assert "reasoning_format" not in args.get("extra_body", {})
+
+
+@pytest.mark.parametrize(
+    ("selection", "thinking"),
+    [
+        ("aliyun", False),
+        ("qwen3.8-flash", False),
+        ("aliyun.qwen3.8-flash?reasoning=on", True),
+        ("aliyun.qwen3.8-flash?reasoning=off", False),
+    ],
+)
+def test_aliyun_flash_sends_dashscope_thinking_toggle(selection: str, thinking: bool) -> None:
+    context = Context(config=Settings(openai=OpenAISettings(reasoning="high")))
+    agent = LlmAgent(AgentConfig(name="flash-test"), context=context)
+    llm = ModelFactory.create_factory(selection)(agent=agent, context=context)
+    assert isinstance(llm, AliyunLLM)
+    assert llm.resolved_model.context_window == 1_000_000
+    assert llm.resolved_model.max_output_tokens == 131_072
+    params = llm.default_request_params.model_copy(
+        update={"metadata": {"extra_body": {"preserved": True}}}
+    )
+    args = llm._prepare_api_request([], None, params)
+    assert args["model"] == "qwen3.8-flash"
+    assert args["extra_body"] == {"preserved": True, "enable_thinking": thinking}
+    assert "reasoning_effort" not in args
+
+
+def test_aliyun_flash_settings_do_not_leak_to_other_models() -> None:
+    llm = AliyunLLM(context=Context(config=Settings()))
+    params = llm.default_request_params.model_copy(update={"model": "qwen-plus"})
+    args = llm._prepare_api_request([], None, params)
+    assert args["model"] == "qwen-plus"
+    assert "enable_thinking" not in args.get("extra_body", {})
 
 
 def test_config_section_exposed_on_profiled_classes() -> None:

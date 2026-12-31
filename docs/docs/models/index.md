@@ -298,7 +298,7 @@ Start with the native providers for common use, or use additional providers for 
 | DeepSeek             | `deepseek`, `deepseekpro`                                | Native stateless Responses API, reasoning, function tools, JSON Schema structured output, and web search                                       |
 | xAI / Grok           | `grok`, `grok43`, `grok45`, `grok46`, `grok47`, `grok47fast` (OAuth required), `grok-4.3`, `grok-4.5`, `grok-4.6`, `grok-4.7` | Grok models, reasoning controls, `web_search`, `x_search`, SSE/WebSocket transports                                                      |
 | Hugging Face         | `kimi`, `kimi26instant`, `deepseek-hf`, `glm`            | Hugging Face Inference Providers routing, curated aliases, and HF MCP authentication                                                            |
-| Additional providers | `qwen-turbo`, `gpt-oss`                                  | Groq, Aliyun, OpenRouter, Open Responses, TensorZero, and generic OpenAI-compatible endpoints                                                   |
+| Additional providers | `groq.openai/gpt-oss-120b`                               | Groq, Aliyun, OpenRouter, Open Responses, TensorZero, and generic OpenAI-compatible endpoints                                                   |
 
 ### OpenAI Responses
 
@@ -442,8 +442,8 @@ fast-agent --model "hf.moonshotai/Kimi-K2.6:deepinfra?reasoning=on"
 Use [Additional Providers](providers/additional/) for hosted OpenAI-compatible APIs, routers, and local endpoints such as Groq, Aliyun, OpenRouter, Open Responses, TensorZero, and generic endpoints.
 
 ```bash
-fast-agent --model qwen-turbo
-fast-agent --model groq.openai/gpt-oss-120b
+fast-agent --model groq-gpt-oss
+fast-agent --model qwen3.8-flash
 fast-agent --model openrouter.google/gemini-2.5-pro-exp-03-25:free
 fast-agent --model generic.llama3.2:latest
 ```

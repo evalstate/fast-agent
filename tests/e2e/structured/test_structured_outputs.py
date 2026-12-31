@@ -33,7 +33,7 @@ class FormattedResponse(BaseModel):
         "openrouter.google/gemini-2.0-flash-001",
         "gemini25",
         "groq.moonshotai/kimi-k2-instruct",
-        "groq.qwen/qwen3-32b",
+        "groq.openai/gpt-oss-120b",
         "gpt-oss",
         "gpt-5-mini?reasoning=minimal",
     ],

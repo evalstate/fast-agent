@@ -10,6 +10,7 @@
 | `qwen-plus` | `aliyun` | Text, Vision | `json` (object) | — | — | — |
 | `qwen-turbo` | `aliyun` | Text, Vision | `json` (object) | — | — | — |
 | `qwen3-max` | `aliyun` | Text | `json` (schema) | — | — | — |
+| `qwen3.8-flash` | `aliyun` | Text, Vision, Video | `json` (schema) | toggle: `on`, `off`<br>Example: `qwen3.8-flash?reasoning=off` | — | — |
 | `claude-3-5-haiku-20241022` | `anthropic` | Text, Vision, Document | `tool_use` | — | — | `web_search` (web_search_20250305)<br>`web_fetch` (web_fetch_20250910) |
 | `claude-3-5-haiku-latest` | `anthropic` | Text, Vision, Document | `tool_use` | — | — | `web_search` (web_search_20250305)<br>`web_fetch` (web_fetch_20250910) |
 | `claude-3-5-haiku` | `anthropic` | Text, Vision, Document | `tool_use` | — | — | `web_search` (web_search_20250305)<br>`web_fetch` (web_fetch_20250910) |

@@ -56,12 +56,14 @@ def test_picker_contract(source):
     last_claude_or_gpt = max(
         i for i, spec in enumerate(specs) if spec.startswith(("copilot.claude-", "copilot.gpt-"))
     )
-    assert specs[last_claude_or_gpt + 1 : last_claude_or_gpt + 5] == [
+    assert specs[last_claude_or_gpt + 1 : last_claude_or_gpt + 4] == [
         "copilot.gemini-4-carbon",
         "copilot.gemini-4-neon",
         "copilot.gemini-helium",
-        "copilot.gemini-4-argon",
     ]
+    assert "copilot.grok-4.7" in specs
+    for legacy in ("copilot.gemini-4-argon", "copilot.grok-4.6"):
+        assert (legacy in specs) == (source == "all")
     assert all(option.activation_action is not None for option in options)
     summary = provider_credential_summary(Provider.COPILOT, {})
     assert not summary.active

@@ -111,7 +111,7 @@ class ModelSelectionCatalog:
             _builtin_entry("gpt-4.1"),
             _builtin_entry("gpt-4o"),
             _builtin_entry("gpt-4.1-mini", fast=True),
-            _builtin_entry("gpt-4.1-nano", fast=True),
+            _builtin_entry("gpt-4.1-nano", current=False, fast=True),
         ),
         Provider.ANTHROPIC: (
             _builtin_entry("fable"),
@@ -184,6 +184,7 @@ class ModelSelectionCatalog:
                 alias="gemini3.1flashlite",
                 display_label="Gemini 3.1 Flash Lite",
                 model="google.gemini-3.1-flash-lite-preview",
+                current=False,
                 fast=True,
             ),
             CatalogModelEntry(
@@ -205,7 +206,11 @@ class ModelSelectionCatalog:
             _google_vertex_entry("gemini3flash", "Gemini 3 Flash"),
         ),
         Provider.COPILOT: tuple(
-            CatalogModelEntry(alias=spec.model_id, model=f"copilot.{spec.model_id}")
+            CatalogModelEntry(
+                alias=spec.model_id,
+                model=f"copilot.{spec.model_id}",
+                current=spec.model_id not in {"gemini-4-argon", "grok-4.6"},
+            )
             for spec in COPILOT_PICKER_MODELS
         ),
         Provider.XAI: (
@@ -221,7 +226,7 @@ class ModelSelectionCatalog:
         ),
         Provider.META_AI: (
             _builtin_entry("Muse Spark 1.3"),
-            _builtin_entry("Muse Spark 1.3 (Contributor)"),
+            _builtin_entry("Muse Spark 1.3 (Contributor)", current=False),
             _builtin_entry("Muse Spark 1.1"),
         ),
         Provider.DEEPSEEK: (
@@ -246,8 +251,9 @@ class ModelSelectionCatalog:
         ),
         Provider.OPENROUTER: (),
         Provider.ALIYUN: (
-            _builtin_entry("qwen-turbo", fast=True),
-            _builtin_entry("qwen3-max"),
+            _builtin_entry("qwen3.8-flash", display_label="Qwen 3.8 Flash", fast=True),
+            _builtin_entry("qwen-turbo", current=False, fast=True),
+            _builtin_entry("qwen3-max", current=False),
         ),
         Provider.HUGGINGFACE: (
             _builtin_entry(
@@ -388,8 +394,9 @@ class ModelSelectionCatalog:
             ),
         ),
         Provider.GROQ: (
+            _builtin_entry("groq-gpt-oss", display_label="GPT-OSS 120B", fast=True),
             _builtin_entry("qwen3.6-27b", fast=True),
-            _builtin_entry("qwen3-32b", fast=True),
+            _builtin_entry("qwen3-32b", current=False, fast=True),
         ),
         Provider.FAST_AGENT: (
             _builtin_entry("passthrough"),

@@ -1567,6 +1567,20 @@ class ModelDatabase:
         ),
     )
 
+    # https://www.alibabacloud.com/help/en/model-studio/qwen3-8-flash
+    ALIYUN_QWEN38_FLASH = ModelParameters(
+        context_window=1_000_000,
+        max_output_tokens=131_072,
+        tokenizes=QWEN38_MULTIMODAL,
+        json_mode="schema",
+        reasoning="reasoning_content",
+        reasoning_effort_spec=ReasoningEffortSpec(
+            kind="toggle",
+            default=ReasoningEffortSetting(kind="toggle", value=False),
+        ),
+        default_provider=Provider.ALIYUN,
+        fast=True,
+    )
     ALIYUN_QWEN3_MODERN = ModelParameters(
         context_window=256_000,
         max_output_tokens=64_000,
@@ -1814,6 +1828,7 @@ class ModelDatabase:
         "deepseek-ai/deepseek-v3.2": HF_PROVIDER_DEEPSEEK32,
         "deepseek-ai/deepseek-v4-pro": HF_PROVIDER_DEEPSEEK4_PRO,
         # aliyun modern
+        "qwen3.8-flash": ALIYUN_QWEN38_FLASH,
         "qwen3-max": ALIYUN_QWEN3_MODERN,
     }
     _PROVIDER_MODEL_OVERRIDES: ClassVar[dict[tuple[Provider, str], ModelParameters]] = {
@@ -1875,6 +1890,10 @@ class ModelDatabase:
         GLM_5_2,
         default_provider=Provider.ZAI,
         process_poll_default_wait_seconds=240,
+    )
+    # https://console.groq.com/docs/model/openai/gpt-oss-120b
+    _PROVIDER_MODEL_OVERRIDES[Provider.GROQ, "openai/gpt-oss-120b"] = _model_variant(
+        OPENAI_GPT_OSS_SERIES, max_output_tokens=65_536, fast=True
     )
     # These HF routes can skip the tool or reject combined schema+tools requests.
     # Defer structured output: tools first, then a schema-only turn.

@@ -804,6 +804,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         return initialize_base_default_params(
             instruction=self.instruction,
             kwargs=kwargs,
+            provider=self._provider,
             resolved_model_spec=self._resolved_model_spec,
         )
 

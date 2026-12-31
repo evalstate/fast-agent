@@ -34,12 +34,14 @@ Environment variables:
 ```bash
 fast-agent --model "metaai.muse-spark-1.3"
 fast-agent --model "metaai.muse-spark-1.3?web_search=on"
-fast-agent --model "metaai.muse-spark-1.3-contributor"
 ```
 
-Muse Spark 1.3, Muse Spark 1.3 Contributor, and Muse Spark 1.1 support text,
-image, video, and PDF input with a 1,048,576 token context window. The
-Contributor tier lets Meta use prompts and completions to train future models.
+Muse Spark 1.3 and Muse Spark 1.1 support text, image, video, and PDF input
+with a 1,048,576 token context window.
+
+[Meta removed Contributor mode from the Model API](https://dev.meta.ai/docs/pricing-rate-limits#contributor-mode)
+on December 16, 2026. `musecontrib` still resolves to the retired ID, not the
+standard tier.
 
 ## Search grounding
 
