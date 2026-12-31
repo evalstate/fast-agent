@@ -193,11 +193,8 @@ def _merge_global_mcp_servers(
 
 
 def _expand_user_path(path: Path, *, home: Path) -> Path:
-    text = str(path)
-    if text == "~":
-        return home
-    if text.startswith("~/"):
-        return home / text[2:]
+    if path.parts[:1] == ("~",):
+        return home.joinpath(*path.parts[1:])
     return path
 
 
