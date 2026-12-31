@@ -865,9 +865,6 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                 # The provider already rolled back and sealed the interrupted attempt.
                 raise
             except Exception as e:
-                # Discard this attempt even if the exception propagates to the
-                # caller for reactive compaction instead of a transport retry.
-                self._notify_stream_listeners(StreamChunk(event="rollback"))
                 if self._classify_provider_tls_errors and (
                     tls_error := normalize_provider_tls_error(e, outer_context=outer_context)
                 ):
@@ -883,6 +880,10 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                     provider=getattr(self, "provider", None),
                     stream_events_received=self._stream_failure_events_received,
                 ):
+                    # The caller can retry an overflow after compaction. Other fatal
+                    # errors should leave any useful partial output visible.
+                    if is_context_length_overflow_error(e):
+                        self._notify_stream_listeners(StreamChunk(event="rollback"))
                     raise
 
                 last_error = e
@@ -893,6 +894,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                     if request and request.guard and request.guard.prevent_transport_retry:
                         # Do not rebuild a replacement or switch its transport after failure.
                         break
+                    self._notify_stream_listeners(StreamChunk(event="rollback"))
                     wait_seconds = self._retry_wait_seconds(attempt)
                     retry_records.append(
                         provider_retry(
@@ -916,6 +918,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                 return result
 
         if last_error:
+            self._notify_stream_listeners(StreamChunk(event="rollback"))
             if request := self.usage_accumulator.current_request():
                 request.failure = last_error
             result = await self._handle_exhausted_retries(last_error, on_final_error)
