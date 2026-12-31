@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -89,10 +90,66 @@ def test_prompt_input_policy(answer: str, expected: bool) -> None:
 
 def test_prompt_timeout_counts_down_to_one_and_declines() -> None:
     countdown: list[str] = []
-    assert not update._ask_to_star(read_line=lambda timeout: None, emit=countdown.append)
-    assert len(countdown) == 16
-    assert "15s" in countdown[0]
+    now = [0.0]
+
+    def read_line(timeout: float) -> None:
+        now[0] += timeout
+        return None
+
+    assert not update._ask_to_star(read_line=read_line, emit=countdown.append, clock=lambda: now[0])
     assert "1s" in countdown[-2]
+
+
+def test_prompt_obeys_overall_monotonic_deadline() -> None:
+    now = [0.0]
+    timeouts: list[float] = []
+
+    def emit(message: str) -> None:
+        if message:
+            now[0] += 0.2
+
+    def read_line(timeout: float) -> None:
+        timeouts.append(timeout)
+        now[0] += timeout
+        return None
+
+    assert not update._ask_to_star(read_line=read_line, emit=emit, clock=lambda: now[0])
+
+    assert now[0] == pytest.approx(update.PROMPT_SECONDS)
+    assert sum(timeouts) < update.PROMPT_SECONDS
+    assert all(timeout <= 1.0 for timeout in timeouts)
+
+
+def test_windows_keeps_typed_response_across_read_intervals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    update._windows_pending_chars.clear()
+    now = [0.0]
+    chars = iter(["n", "\r"])
+
+    class MockMsvcrt:
+        waiting = False
+
+        def kbhit(self) -> bool:
+            if not self.waiting:
+                self.waiting = True
+                return True
+            return False
+
+        def getwch(self) -> str:
+            return next(chars)
+
+    def advance(seconds: float) -> None:
+        now[0] += seconds
+
+    monkeypatch.setattr(update.time, "sleep", advance)
+    reader = MockMsvcrt()
+
+    assert update._read_windows_line(0.1, reader, lambda: now[0]) is None
+    assert update._windows_pending_chars == ["n"]
+    reader.waiting = False
+    assert update._read_windows_line(0.1, reader, lambda: now[0]) == "n"
+    assert update._windows_pending_chars == []
 
 
 def test_non_tty_skips_prompt_and_does_not_consume_marker(
@@ -125,6 +182,14 @@ def test_marker_is_home_scoped_and_one_time_independent_of_cwd_and_env(
     assert update._record_prompt_attempt(marker)
     assert json.loads(marker.read_text())[update.MARKER_KEY]
     assert not update._record_prompt_attempt(marker)
+
+
+def test_marker_claim_is_atomic_across_concurrent_process_attempts(tmp_path: Path) -> None:
+    marker = tmp_path / "star-prompt.json"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: update._record_prompt_attempt(marker), range(2)))
+
+    assert sorted(results) == [False, True]
 
 
 def test_marker_errors_warn_and_skip(
@@ -169,10 +234,10 @@ def test_marker_write_error_warns_and_skips(
 ) -> None:
     path = tmp_path / "star-prompt.json"
 
-    def fail_write(*args: object, **kwargs: object) -> int:
+    def fail_write(*args: object, **kwargs: object) -> object:
         raise OSError("read only")
 
-    monkeypatch.setattr(Path, "write_text", fail_write)
+    monkeypatch.setattr(update.os, "fdopen", fail_write)
 
     assert not update._record_prompt_attempt(path)
     assert "Warning:" in capsys.readouterr().out

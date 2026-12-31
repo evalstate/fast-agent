@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -16,6 +17,13 @@ import typer
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from typing import Protocol
+
+    class _WindowsConsole(Protocol):
+        def kbhit(self) -> bool: ...
+
+        def getwch(self) -> str: ...
+
 
 app = typer.Typer(help="Update fast-agent to the latest version.", add_completion=False)
 
@@ -25,6 +33,7 @@ STAR_ENDPOINT = "/user/starred/evalstate/fast-agent"
 PROMPT = "Give fast-agent.ai a star boost on GitHub? [Y/n]"
 PROMPT_SECONDS = 15
 MARKER_KEY = "star_prompt_attempted_at"
+_windows_pending_chars: list[str] = []
 
 
 def _marker_path() -> Path:
@@ -32,21 +41,53 @@ def _marker_path() -> Path:
 
 
 def _record_prompt_attempt(path: Path) -> bool:
+    descriptor: int | None = None
     try:
-        if path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
             state = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(state, dict):
-                raise ValueError("marker must contain a JSON object")
+                raise ValueError("marker must contain a JSON object") from None
             if MARKER_KEY in state:
                 return False
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps({MARKER_KEY: int(time.time())}, indent=2) + "\n", encoding="utf-8"
-        )
+            raise ValueError("marker exists without a completed prompt claim") from None
+        with os.fdopen(descriptor, "w", encoding="utf-8") as marker_file:
+            descriptor = None
+            json.dump({MARKER_KEY: int(time.time())}, marker_file, indent=2)
+            marker_file.write("\n")
+            marker_file.flush()
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         typer.echo(f"Warning: could not read or write star prompt state ({exc}); skipping prompt.")
         return False
+    finally:
+        if descriptor is not None:
+            with suppress(OSError):
+                os.close(descriptor)
     return True
+
+
+def _read_windows_line(
+    timeout: float, msvcrt: _WindowsConsole, clock: Callable[[], float]
+) -> str | None:
+    """Keep typed Windows characters until Enter completes a line."""
+    deadline = clock() + timeout
+    while clock() < deadline:
+        if msvcrt.kbhit():
+            char = msvcrt.getwch()
+            if char in ("\r", "\n"):
+                answer = "".join(_windows_pending_chars)
+                _windows_pending_chars.clear()
+                return answer
+            if char == "\b":
+                if _windows_pending_chars:
+                    _windows_pending_chars.pop()
+            elif char.isprintable():
+                _windows_pending_chars.append(char)
+        else:
+            time.sleep(min(0.05, max(0, deadline - clock())))
+    return None
 
 
 def _read_line(timeout: float) -> str | None:
@@ -54,20 +95,7 @@ def _read_line(timeout: float) -> str | None:
     if os.name == "nt":
         import msvcrt
 
-        deadline = time.monotonic() + timeout
-        chars: list[str] = []
-        while time.monotonic() < deadline:
-            if msvcrt.kbhit():
-                char = msvcrt.getwch()
-                if char in ("\r", "\n"):
-                    return "".join(chars)
-                if char == "\b":
-                    chars = chars[:-1]
-                elif char.isprintable():
-                    chars.append(char)
-            else:
-                time.sleep(min(0.05, max(0, deadline - time.monotonic())))
-        return None
+        return _read_windows_line(timeout, msvcrt, time.monotonic)
 
     ready, _, _ = select.select([sys.stdin], [], [], timeout)
     return sys.stdin.readline().rstrip("\r\n") if ready else None
@@ -77,11 +105,17 @@ def _ask_to_star(
     *,
     read_line: Callable[[float], str | None] = _read_line,
     emit: Callable[[str], None] = typer.echo,
+    clock: Callable[[], float] = time.monotonic,
 ) -> bool:
-    for remaining in range(PROMPT_SECONDS, 0, -1):
+    deadline = clock() + PROMPT_SECONDS
+    while (remaining_time := deadline - clock()) > 0:
+        remaining = min(PROMPT_SECONDS, int(remaining_time + 0.999999))
         emit(f"\r{PROMPT} ({remaining}s) ")
-        answer = read_line(1.0)
-        if answer is not None:
+        remaining_time = deadline - clock()
+        if remaining_time <= 0:
+            break
+        answer = read_line(min(1.0, remaining_time))
+        if answer is not None and clock() < deadline:
             emit("")
             return answer.strip().lower() in ("", "y", "yes")
     emit("")
