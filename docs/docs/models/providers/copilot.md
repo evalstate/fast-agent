@@ -170,6 +170,10 @@ schema output with and without tools. Audio works inline (tested with WAV);
 use embedded audio rather than remote URLs. Multiple inline images also worked
 despite the single-image limit listed in the catalog.
 
+Astra can also listen to audio returned by fast-agent's MCP tools, both
+directly and through PTC. Try the [local audio demo](openai.md#gpt-63-astra)
+with `--model 'copilot.astra?reasoning=low'`.
+
 ## Gemini Chat Completions
 
 Copilot's `/models` catalog lists `gemini-helium` on `/chat/completions`.

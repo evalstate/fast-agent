@@ -31,7 +31,6 @@ from fast_agent.llm.provider.openai.compaction_replay import (
 )
 from fast_agent.llm.provider.openai.reasoning_replay import parse_reasoning_replay
 from fast_agent.llm.provider.openai.tool_event_helpers import first_nonempty_string
-from fast_agent.llm.provider_types import Provider
 from fast_agent.mcp.helpers.content_helpers import (
     canonicalize_tool_result_content_for_llm,
     get_image_data,
@@ -94,9 +93,6 @@ class ResponsesContentMixin:
         _tool_call_id_map: dict[str, str]
         _tool_name_map: dict[str, str]
         _tool_kind_map: dict[str, str]
-
-        @property
-        def provider(self) -> Provider: ...
 
     def _tool_kind_state(self) -> dict[str, str]:
         tool_kind_map = getattr(self, "_tool_kind_map", None)
@@ -197,12 +193,7 @@ class ResponsesContentMixin:
         raw_assistant_items = self._extract_assistant_message_items(msg)
 
         if msg.tool_results:
-            # Support for user audio doesn't imply support for audio in tool outputs.
-            tool_audio = native_audio and self.provider in {
-                Provider.RESPONSES,
-                Provider.CODEX_RESPONSES,
-            }
-            items.extend(self._convert_tool_results(msg.tool_results, native_audio=tool_audio))
+            items.extend(self._convert_tool_results(msg.tool_results, native_audio=native_audio))
         if raw_assistant_items:
             items.extend(raw_assistant_items)
         else:

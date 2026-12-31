@@ -6,6 +6,8 @@ from mcp_types import AudioContent, CallToolResult, ResourceLink, TextContent
 from openai import AsyncOpenAI
 
 from fast_agent.core.exceptions import ModelConfigError
+from fast_agent.llm.provider.copilot.broker import CopilotEndpoint
+from fast_agent.llm.provider.copilot.responses import CopilotResponsesLLM
 from fast_agent.llm.provider.openai.codex_responses import CodexResponsesLLM
 from fast_agent.llm.provider.openai.responses import ResponsesLLM
 from fast_agent.llm.provider_types import Provider
@@ -17,13 +19,17 @@ MODEL = "gpt-6.3-astra"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("llm_type", [ResponsesLLM, CodexResponsesLLM])
+@pytest.mark.parametrize("llm_type", [ResponsesLLM, CodexResponsesLLM, CopilotResponsesLLM])
 @pytest.mark.parametrize("kind", ["function", "custom"])
 async def test_responses_sdk_sends_message_and_tool_audio_inline(
     llm_type: type[ResponsesLLM],
     kind: str,
 ) -> None:
     llm = llm_type(model=MODEL)
+    if isinstance(llm, CopilotResponsesLLM):
+        llm._copilot_endpoint.set(
+            CopilotEndpoint(MODEL, "responses", "sse", "https://example.invalid/v1", {})
+        )
     attached = build_attach_media_from_bytes(
         source="clip.wav", data=b"RIFF", model_info=llm.model_info
     )
@@ -107,7 +113,7 @@ def test_native_audio_not_sent_on_other_routes(provider: Provider, model: str) -
 
 @pytest.mark.parametrize(
     ("provider", "model"),
-    [(Provider.RESPONSES, "gpt-6.2-astra"), (Provider.COPILOT, MODEL)],
+    [(Provider.RESPONSES, "gpt-6.2-astra"), (Provider.OPENRESPONSES, MODEL)],
 )
 def test_tool_audio_requires_a_supported_route_and_model(provider: Provider, model: str) -> None:
     llm = ResponsesLLM(provider=provider, model=model)
