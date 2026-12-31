@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import platform
+import shutil
 import subprocess
 import tempfile
 import uuid
@@ -43,6 +44,8 @@ def paste_clipboard_image_to_temp_png() -> PastedClipboardImage:
         if _is_probably_wsl():
             try:
                 return _paste_clipboard_image_with_wsl_powershell()
+            except ClipboardNoImageError:
+                raise
             except ClipboardImagePasteError as powershell_error:
                 raise ClipboardImagePasteError(
                     f"{pillow_error}; WSL fallback failed: {powershell_error}"
@@ -139,18 +142,19 @@ def _is_probably_wsl() -> bool:
 
 def _paste_clipboard_image_with_wsl_powershell() -> PastedClipboardImage:
     script = (
+        "$ErrorActionPreference = 'Stop'; "
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
         "$img = Get-Clipboard -Format Image; "
-        "if ($img -eq $null) { exit 1 }; "
+        "if ($null -eq $img) { return }; "
+        # Write PNG bytes into the allocated file instead of leaving an empty .tmp behind.
         "$p = [System.IO.Path]::GetTempFileName(); "
-        "$p = [System.IO.Path]::ChangeExtension($p, 'png'); "
         "$img.Save($p, [System.Drawing.Imaging.ImageFormat]::Png); "
         "Write-Output $p"
     )
     completed = _run_powershell_clipboard_script(script)
     windows_path = completed.stdout.strip()
     if not windows_path:
-        raise ClipboardImagePasteError("PowerShell did not return an image path")
+        raise ClipboardNoImageError("no image on clipboard")
 
     image_path = _wslpath_to_linux(windows_path)
     if not image_path.is_file():
@@ -160,12 +164,12 @@ def _paste_clipboard_image_with_wsl_powershell() -> PastedClipboardImage:
         from PIL import Image
 
         with Image.open(image_path) as image:
-            pasted = _save_image_as_png(image)
-        with suppress(OSError):
-            image_path.unlink()
-        return pasted
+            return _save_image_as_png(image)
     except Exception as exc:
         raise ClipboardImagePasteError(f"failed to inspect PowerShell image file: {exc}") from exc
+    finally:
+        with suppress(OSError):
+            image_path.unlink()
 
 
 def _wslpath_to_linux(windows_path: str) -> Path:
@@ -184,12 +188,15 @@ def _wslpath_to_linux(windows_path: str) -> Path:
 
 
 def _run_powershell_clipboard_script(script: str) -> subprocess.CompletedProcess[str]:
-    commands = (["powershell.exe"], ["pwsh"], ["powershell"])
+    # WSL sessions launched by a background terminal host may lack the Windows PATH.
+    windows_powershell = shutil.which("powershell.exe") or (
+        "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+    )
     last_error = "PowerShell unavailable"
-    for command in commands:
+    for command in (windows_powershell, "pwsh", "powershell"):
         try:
             return subprocess.run(
-                [*command, "-NoProfile", "-Command", script],
+                [command, "-NoProfile", "-NonInteractive", "-Command", script],
                 check=True,
                 capture_output=True,
                 text=True,

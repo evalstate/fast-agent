@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import stat
+import subprocess
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -75,6 +76,46 @@ def test_wsl_detection_normalizes_kernel_release(
     monkeypatch.setattr(clipboard_image, "Path", KernelReleasePath)
 
     assert clipboard_image._is_probably_wsl() is True
+
+
+def test_wsl_paste_without_display_or_windows_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A Herdr core running under WSL can inherit neither WSLg nor the Windows PATH.
+    monkeypatch.setattr(clipboard_image, "_is_probably_wsl", lambda: True)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+
+    def no_display() -> None:
+        raise OSError("Can't open display")
+
+    monkeypatch.setattr(ImageGrab, "grabclipboard", no_display)
+    windows_temp = tmp_path / "win.tmp"
+    Image.new("RGB", (7, 3)).save(windows_temp, format="PNG")
+
+    def run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if args[0] == "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe":
+            return subprocess.CompletedProcess(args, 0, stdout="C:\\Temp\\win.tmp\r\n")
+        if args == ["wslpath", "-u", "C:\\Temp\\win.tmp"]:
+            return subprocess.CompletedProcess(args, 0, stdout=f"{windows_temp}\n")
+        raise FileNotFoundError(args[0])
+
+    monkeypatch.setattr(subprocess, "run", run)
+    pasted = paste_clipboard_image_to_temp_png()
+    assert (pasted.width, pasted.height) == (7, 3)
+    assert pasted.path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert not windows_temp.exists()
+
+
+def test_wsl_empty_clipboard_is_not_a_powershell_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(clipboard_image, "_is_probably_wsl", lambda: True)
+    monkeypatch.setattr(ImageGrab, "grabclipboard", lambda: None)
+    monkeypatch.setattr(
+        clipboard_image, "_run_powershell_clipboard_script", lambda _: SimpleNamespace(stdout="")
+    )
+
+    with pytest.raises(clipboard_image.ClipboardNoImageError, match="no image"):
+        paste_clipboard_image_to_temp_png()
 
 
 def test_wsl_powershell_fallback_maps_windows_temp_file(
