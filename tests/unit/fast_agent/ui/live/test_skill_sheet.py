@@ -746,6 +746,38 @@ async def test_fold_detail_scroll_mcp_badge_local_modifications_and_reload(
     assert sheet.frame().status == "skills reloaded"
 
 
+def test_skill_sheet_reader_hides_frontmatter_after_a_byte_order_mark(tmp_path: Path) -> None:
+    managed_root = tmp_path / ".fast-agent" / "skills"
+    skill_dir = _write_skill_dir(
+        managed_root,
+        "bom-skill",
+        description="Skill saved with a byte order mark.",
+        body="# Instructions\n\nFollow the steps.",
+    )
+    manifest_path = skill_dir / "SKILL.md"
+    manifest_path.write_text(manifest_path.read_text(encoding="utf-8"), encoding="utf-8-sig")
+
+    settings = Settings()
+    settings.skills.directories = [str(managed_root)]
+    model = build_skill_capability_model(
+        settings,
+        managed_directory_override=managed_root,
+        cwd=tmp_path,
+    )
+    sheet = SkillCapabilitySheet(model)
+
+    sheet.handle(TextEvent("v"))
+    assert sheet.view == "reader"
+    detail = sheet.frame().detail
+    assert detail is not None
+    reader_lines = [line.plain.lstrip("\ufeff") for line in detail.lines]
+
+    assert "# Instructions" in reader_lines
+    assert "Follow the steps." in reader_lines
+    assert "---" not in reader_lines
+    assert "name: bom-skill" not in reader_lines
+
+
 def test_layout_responsive_120_72_40_ansi16_and_honest_folds(tmp_path: Path) -> None:
     """All tabs, reader mode, and custom input render cleanly at 120/72/40 cols with strict ANSI-16."""
     model = _build_fixture_model(tmp_path, load_catalog=True)
