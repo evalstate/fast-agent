@@ -240,6 +240,19 @@ class ACPPromptFlow:
                     )
                     return PromptResponse(stop_reason=REFUSAL)
 
+                if prompt and not turn.mcp_content_blocks:
+                    logger.info(
+                        "ACP prompt contained no assistant-visible content blocks",
+                        name="acp_prompt_empty_after_filtering",
+                        session_id=session_id,
+                    )
+                    return PromptResponse(
+                        stop_reason=END_TURN,
+                        field_meta=(
+                            {"user_message_id": message_id} if message_id is not None else None
+                        ),
+                    )
+
                 slash_response = await self._maybe_handle_slash_command(
                     turn=turn,
                     session_id=session_id,
