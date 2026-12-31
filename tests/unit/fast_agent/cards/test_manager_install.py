@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 import yaml
 
+from fast_agent.cards import install as card_install
 from fast_agent.cards import manager
 from fast_agent.paths import resolve_home_paths
 from tests.support.git_fixtures import (
@@ -366,3 +367,81 @@ def test_install_rejects_unmanaged_env_config_when_it_contains_more_than_last_us
             False,
             None,
         )
+
+
+@pytest.mark.parametrize("pack_name", ["../outside", "nested/pack", "..", "/abs"])
+def test_install_marketplace_card_pack_rejects_install_path_escape(
+    tmp_path,
+    pack_name: str,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _write_pack(repo, pack_subdir="packs/alpha", pack_name="alpha", files=["shared/helper.txt"])
+    _commit_all(repo, "initial")
+
+    home_paths = resolve_home_paths(override=tmp_path / ".fast-agent", cwd=tmp_path)
+
+    with pytest.raises(ValueError, match="Invalid marketplace install directory"):
+        manager._install_marketplace_card_pack_sync(
+            _pack(repo, name=pack_name, path="packs/alpha"),
+            home_paths,
+            False,
+            False,
+            None,
+        )
+
+    assert not (tmp_path / "outside").exists()
+
+
+def test_install_marketplace_card_pack_rejects_symlink_escape(tmp_path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _write_pack(repo, pack_subdir="packs/alpha", pack_name="alpha", files=["shared/helper.txt"])
+    _commit_all(repo, "initial")
+
+    outside = tmp_path / "outside"
+    outside.mkdir(parents=True)
+    home_paths = resolve_home_paths(override=tmp_path / ".fast-agent", cwd=tmp_path)
+    home_paths.card_packs.mkdir(parents=True, exist_ok=True)
+    symlink_target = home_paths.card_packs / "alpha"
+    try:
+        symlink_target.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks are not supported in this environment")
+
+    with pytest.raises(ValueError, match="outside of the managed directory"):
+        manager._install_marketplace_card_pack_sync(
+            _pack(repo, name="alpha", path="packs/alpha"),
+            home_paths,
+            True,
+            True,
+            None,
+        )
+
+
+def test_revoke_overwritten_ownership_skips_escaping_owner(tmp_path) -> None:
+    repo = tmp_path / "repo"
+    outside = tmp_path / "outside"
+    outside.mkdir(parents=True)
+    home_paths = resolve_home_paths(override=tmp_path / ".fast-agent", cwd=tmp_path)
+    home_paths.card_packs.mkdir(parents=True, exist_ok=True)
+
+    outside_source = card_install.build_installed_card_pack_source(
+        pack=_pack(repo, name="outside", path="packs/alpha"),
+        source_origin="remote",
+        installed_commit=None,
+        installed_path_oid=None,
+        fingerprint=card_install.compute_card_pack_content_fingerprint(tmp_path, ()),
+        installed_files=("agent-cards/alpha.md",),
+    )
+    card_install.write_installed_card_pack_source(outside, outside_source)
+
+    card_install._revoke_overwritten_ownership(
+        home_paths=home_paths,
+        overwritten_by_owner={"../outside": {"agent-cards/alpha.md"}},
+    )
+
+    loaded, error = manager.read_installed_card_pack_source(outside)
+    assert error is None
+    assert loaded is not None
+    assert loaded.installed_files == ("agent-cards/alpha.md",)
