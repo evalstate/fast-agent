@@ -1,0 +1,13 @@
+# Fail-closed remote Streamable HTTP MCP configuration for battle.training.
+# Uses fast-agent's built-in private-network SSRF guard and pairs with an
+# explicit read-only tool allowlist in agent.py (excluding set_payout_wallet).
+mcp:
+  servers:
+    battle_training:
+      description: "battle.training remote Streamable HTTP MCP arena (read-only allowlist by default)"
+      transport: http
+      url: "https://api.battle.training/mcp"
+      disallow_private_networks: true
+      http_timeout_seconds: 30
+      http_read_timeout_seconds: 60
+      read_timeout_seconds: 60
