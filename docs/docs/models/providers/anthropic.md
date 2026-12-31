@@ -9,6 +9,8 @@ social:
 
 Anthropic models support Text, Vision and PDF content. Caching is enabled by default, and Remote MCP is supported.
 
+For Claude on Google Cloud, see [Claude on Vertex AI](vertex.md#claude-on-vertex).
+
 ## Streaming timeout
 
 `streaming_timeout` limits HTTP read inactivity for Anthropic Messages, including
@@ -20,9 +22,47 @@ recorded for diagnostics.
 connect/write/pool limits remain unchanged. A numeric value also bounds stream
 startup as before.
 
+## Claude Opus 5.6 and Sonnet 5.6
+
+| Model | Aliases | Claude API ID | Input / output per million tokens |
+| --- | --- | --- | --- |
+| Opus 5.6 | `opus`, `opus56` | `claude-opus-5-6` | $4 / $20 |
+| Sonnet 5.6 | `sonnet`, `claude`, `sonnet56` | `claude-sonnet-5-6` | $2 / $10 |
+
+Both models have a 1M-token context and 128K maximum output. Use
+`anthropic-vertex.opus56` or `anthropic-vertex.sonnet56` on [Vertex](vertex.md).
+On [Copilot](copilot.md), select 5.6 in the picker or use `copilot.opus56` or `copilot.sonnet56`.
+`copilot.opus` still selects 5.5.
+
+Programmatic tool calling (PTC) is on by default for both 5.6 models in supported
+local POSIX environments. Use `sonnet?ptc=off`, `opus?ptc=off` or `--no-ptc`
+to use direct tools instead. The 5.5 models still default to direct tools.
+
+Before switching from 5.5:
+
+- [Opus 5.6 requires 30-day data retention](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide#data-retention)
+  unless your organization qualifies for zero data retention. Pin `opus55` if needed.
+- Both models always use adaptive thinking at `medium` effort by default.
+  Use `sonnet?reasoning=high` to keep Sonnet 5.5's default effort, or
+  `sonnet?reasoning=low` to minimize thinking. Stay on `sonnet55` for `between_tools`
+  via `reasoning=off`. Thinking summaries arrive **after** reasoning finishes.
+- Keep the system prompt, tools and conversation prefix unchanged when replaying
+  signed thinking. On direct Anthropic and Vertex, fast-agent asks the API to drop
+  mismatched thinking blocks rather than reject an edited conversation. This can
+  increase token usage.
+- For provider-managed MCP, use short server names made of ASCII letters, digits,
+  hyphens and underscores. A name like `localhost:8080` can cause a 400 error.
+- Use native JSON schema and `auto` or `none` tool choice. Both models reject
+  forced tools, fixed thinking budgets and sampling controls. A successful HTTP
+  response can still report `schema_enforcement_failed`; fast-agent treats it as
+  a failure and does not dispatch the accompanying tools.
+
+See the [Opus migration guide](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide)
+and [Sonnet migration guide](https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide).
+
 ## Claude Sonnet 5.5
 
-`sonnet`, `claude`, and `sonnet55` select `claude-sonnet-5-5`.
+`sonnet55` selects `claude-sonnet-5-5`.
 `sonnet5` remains pinned to Sonnet 5.
 
 ```bash
@@ -44,13 +84,13 @@ are removed. Preserve signed thinking blocks unchanged and keep history append-o
 
 See Anthropic's [Sonnet 5.5 migration notes](https://platform.claude.com/docs/en/models/sonnet-5-5/whats-new-sonnet-5-5).
 
-### Structured output: current models
+## Structured output: current models
 
-GPT-6 Astra/Sol/Luna, Opus 5.5, and Sonnet 5.5 use JSON-schema output by
-default on their API-key and Copilot routes. GPT-6 uses Responses `text.format`;
+GPT-6 Astra/Sol/Luna and Opus and Sonnet 5.5/5.6 use JSON-schema output by
+default on the routes that offer them. GPT-6 uses Responses `text.format`;
 Claude uses Messages `output_config.format`. Regular tools may coexist with the
 schema (`structured_tool_policy: always`). Request-level `no_tools` and `defer`
-remain available. Do not select legacy `tool_use` output mode for Claude 5.5:
+remain available. Do not select legacy `tool_use` output mode for Opus or Sonnet 5.5/5.6:
 those models reject forced tool choice.
 
 Local mocked-HTTP tests cover schema payloads, tool coexistence, tool suppression,
@@ -70,8 +110,8 @@ To verify real responses with your configured credentials and Copilot account
 
 ```bash
 uv run pytest tests/e2e/structured/test_current_model_structured_outputs.py -q
-# Or test only the Sonnet routes:
-uv run pytest tests/e2e/structured/test_current_model_structured_outputs.py -q -k sonnet55
+# Or test only the 5.6 routes:
+uv run pytest tests/e2e/structured/test_current_model_structured_outputs.py -q -k "opus56 or sonnet56"
 ```
 
 ## Claude Haiku 5.5
@@ -106,7 +146,7 @@ and [migration guide](https://platform.claude.com/docs/en/models/haiku-5-5/migra
 
 ## Claude Opus 5.5
 
-Released September 22, 2026. `opus` and `opus55` select `claude-opus-5-5`;
+Released September 22, 2026. `opus55` selects `claude-opus-5-5`;
 `opus5` remains pinned to Opus 5. Copilot uses `copilot.claude-opus-5.5`
 (or `copilot.opus` / `copilot.opus55`).
 
@@ -265,12 +305,15 @@ Claude reasoning support depends on the model family:
 
 | Model family | fast-agent aliases | Reasoning mode | Effort values | Task budget |
 | --- | --- | --- | --- | --- |
-| Claude Opus 5.5 | `opus`, `opus55` | adaptive, always on | `auto`, `low`, `medium`, `high`, `xhigh`, `max` | not enabled |
+| Claude Opus 5.6 | `opus`, `opus56` | adaptive, always on | `auto`, `low`, `medium`, `high`, `xhigh`, `max` | supported |
+| Claude Opus 5.5 | `opus55` | adaptive, always on | `auto`, `low`, `medium`, `high`, `xhigh`, `max` | not enabled |
 | Claude Opus 5 | `opus5` | adaptive, on by default | `auto`, `low`, `medium`, `high`, `xhigh`, `max`, `off` | supported |
 | Claude Opus 4.8 | `opus4`, `opus48` | adaptive | `auto`, `low`, `medium`, `high`, `xhigh`, `max`, `off` | supported |
 | Claude Opus 4.7 | `opus47` | adaptive | `auto`, `low`, `medium`, `high`, `xhigh`, `max`, `off` | supported |
 | Claude Opus 4.6 | `opus46` | adaptive | `auto`, `low`, `medium`, `high`, `max`, `off` | not supported |
-| Claude Sonnet 5 | `sonnet`, `sonnet5` | adaptive | `auto`, `low`, `medium`, `high`, `xhigh`, `max`, `off` | not supported |
+| Claude Sonnet 5.6 | `sonnet`, `claude`, `sonnet56` | adaptive, always on | `auto`, `low`, `medium`, `high`, `xhigh`, `max` | supported |
+| Claude Sonnet 5.5 | `sonnet55` | adaptive or `between_tools` | `auto`, `low`, `medium`, `high`, `xhigh`, `max`, `off` | not enabled |
+| Claude Sonnet 5 | `sonnet5` | adaptive | `auto`, `low`, `medium`, `high`, `xhigh`, `max`, `off` | not supported |
 | Claude Sonnet 4.6 | `sonnet46` | adaptive | `auto`, `low`, `medium`, `high`, `max`, `off` | not supported |
 | Older Claude 4.x / Haiku | `haiku`, pinned older IDs | token budget | `1024+` token budgets, or preset aliases | not supported |
 
@@ -284,10 +327,10 @@ anthropic:
   reasoning: "high"
 ```
 
-Adaptive models default to `auto` (provider-chosen). Do not configure fixed thinking budgets for
+`auto` leaves the effort level to the provider. Do not configure fixed thinking budgets for
 these models; use effort levels instead.
 
-`task_budget` is available for Claude Opus 4.7+ in **fast-agent**. It gives the model a visible token
+`task_budget` is available on the models marked **supported** above. It gives the model a visible token
 budget for a full agentic loop, so the model can self-moderate. It is different from `max_tokens`,
 which is still the enforced ceiling for one response:
 
@@ -312,7 +355,7 @@ anthropic:
 
 You can also set reasoning per run using the model string:
 
-- `sonnet?reasoning=4096`
+- `sonnet?reasoning=low`
 - `opus5?reasoning=xhigh&task_budget=128k`
 - `opus47?reasoning=auto&task_budget=64k`
 - `claude-opus-4-6?reasoning=auto`
@@ -323,8 +366,9 @@ You can also set reasoning per run using the model string:
   (`structured_output_mode: json`). This mode **is compatible with reasoning**.
 - Older models default to the legacy `tool_use` structured output flow. `tool_use` **is not compatible
   with reasoning** — **fast-agent** disables reasoning when tool-forced structured output is selected.
-- Anthropic on Vertex does not support modern structured outputs in **fast-agent**; choose
-  `structured_output_mode: tool_use` / `?structured=tool_use` there.
+- On [Vertex AI](vertex.md#optional-claude-features), native JSON schema requires
+  Google Cloud policy approval. `auto` uses it for models that reject forced tools
+  and uses non-strict `tool_use` otherwise.
 
 You can override the structured output mode explicitly:
 

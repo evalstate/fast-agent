@@ -104,7 +104,6 @@ class LiveFrontendView(Protocol):
         on_receipt: Callable[[str], None] | None = None,
         kind: Literal["user", "blocking"] = "user",
     ) -> Any: ...
-    def open_external_url(self, url: str) -> bool: ...
     def copy_text(self, text: str) -> bool: ...
     async def edit_text_externally(
         self,
@@ -190,8 +189,8 @@ async def resolve_live_turn_input(
     Returns ``(send_payload, display_text, attachment_labels, warnings)``.
     """
     from pathlib import Path
-    from urllib.parse import urlparse
 
+    from fast_agent.mcp.helpers.content_helpers import _extract_name_from_url
     from fast_agent.ptc.mentions import TOOL_MENTION_SERVER
     from fast_agent.ui.prompt.attachment_tokens import FILE_MENTION_SERVER, URL_MENTION_SERVER
     from fast_agent.ui.prompt.resource_mentions import (
@@ -206,7 +205,7 @@ async def resolve_live_turn_input(
     cwd: Path | None = None
     if prompt_provider is not None:
         with suppress(Exception):
-            from fast_agent.ui.prompt.input import resolve_shell_working_dir
+            from fast_agent.ui.prompt.shell_context import resolve_shell_working_dir
 
             cwd = resolve_shell_working_dir(agent_name=agent_name, agent_provider=prompt_provider)
     if cwd is None:
@@ -238,8 +237,7 @@ async def resolve_live_turn_input(
             )
             labels.append(label)
         elif mention.server_name == URL_MENTION_SERVER:
-            fname = Path(urlparse(mention.resource_uri).path).name
-            labels.append(fname or mention.resource_uri[:40])
+            labels.append(_extract_name_from_url(mention.resource_uri))
         else:
             labels.append(f"{mention.server_name}:{mention.resource_uri}")
 
@@ -506,6 +504,7 @@ class LiveSessionController:
         if self.current_agent not in self.available_agents:
             self.available_agents.insert(0, self.current_agent)
         self.last_response: str = ""
+        self.last_response_turn_id: str | None = None
         self.active_view: LiveFrontendView | None = None
         self.review_rules: ToolReviewSessionRules = ToolReviewSessionRules()
         self.plugin_keymap: PluginKeymap = PluginKeymap(bindings=())
@@ -596,7 +595,7 @@ class LiveSessionController:
         target = agent_name or self.current_agent
         if self.prompt_provider is not None:
             with suppress(Exception):
-                from fast_agent.ui.prompt.input import resolve_shell_working_dir
+                from fast_agent.ui.prompt.shell_context import resolve_shell_working_dir
 
                 resolved = resolve_shell_working_dir(
                     agent_name=target,
@@ -736,7 +735,8 @@ class LiveSessionController:
         """Open ``OAuthCallbackSheet`` in the active live view without touching raw stdin."""
         view = self.active_view
         if view is None:
-            return None
+            # Not a dismissal: let the caller show the link another way.
+            raise RuntimeError("No live view can show the authorization prompt")
 
         from fast_agent.ui.live.oauth_sheet import OAuthCallbackSheet
 
@@ -746,9 +746,11 @@ class LiveSessionController:
             try:
                 sheet = OAuthCallbackSheet(
                     request,
-                    open_url_fn=view.open_external_url,
                     copy_fn=view.copy_text,
+                    show_url_fn=lambda url: self.reducer.add_notice("info", url),
                 )
+                if request.on_shown is not None:
+                    request.on_shown()
                 result = await view.run_sheet(sheet, kind="blocking")
                 return str(result) if isinstance(result, str) and result.strip() else None
             finally:
@@ -896,7 +898,9 @@ class LiveSessionController:
                 view.set_buffer(append_attachment_tokens(view.get_buffer(), [prefill]))
             else:
                 view.set_buffer(prefill)
-        if outcome.disclosure in ("minimal", "calm", "detail") and view is not None:
+        if outcome.toast and view is not None:
+            view.set_toast(outcome.toast)
+        if outcome.disclosure is not None and view is not None:
             view.set_disclosure(outcome.disclosure)
         if outcome.copy_latest and view is not None:
             view.copy_latest_artifact()
@@ -1086,14 +1090,14 @@ class LiveSessionController:
                 return 1
 
         if is_wake:
-            self.reducer.begin_wake_turn(send_payload, agent_name=target_agent_name)
+            turn = self.reducer.begin_wake_turn(send_payload, agent_name=target_agent_name)
         else:
             if isinstance(raw_input, PromptMessageExtended):
                 prompt_label, structured_attachments = build_user_message_display([raw_input])
                 attachment_labels = structured_attachments or []
                 if raw_input.role == "user":
                     authored_text = raw_input.first_text()
-            self.reducer.begin_turn(
+            turn = self.reducer.begin_turn(
                 prompt_label,
                 agent_name=target_agent_name,
                 attachments=attachment_labels,
@@ -1143,6 +1147,7 @@ class LiveSessionController:
                     self.reducer.add_notice("error", error_summary)
                 elif isinstance(res, str):
                     self.last_response = res
+                    self.last_response_turn_id = turn.turn_id
         except asyncio.CancelledError:
             if cancel_uncancels_task:
                 cur = asyncio.current_task()

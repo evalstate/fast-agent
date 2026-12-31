@@ -585,6 +585,7 @@ async def test_a2a_bare_opens_sheet_and_subcommands_delegate() -> None:
 @pytest.mark.parametrize(
     ("raw_cmd", "expected_mode"),
     [
+        ("/none", "immediate_disclosure"),
         ("/minimal", "immediate_disclosure"),
         ("/tools", "immediate_sheet"),
         ("/clear", "queued"),
@@ -620,8 +621,8 @@ async def test_mid_turn_slash_policy_parity_stream_and_workbench(
 
     async def _stream_immediate_slash(cmd: str) -> None:
         stream_immediate_cmds.append(cmd)
-        if cmd == "/minimal":
-            session.renderer.disclosure = "minimal"
+        if cmd in ("/none", "/minimal"):
+            session.renderer.disclosure = cmd[1:]
         elif cmd == "/tools":
             sheet = await build_live_tool_capability_sheet(
                 provider, "dev", store=session.store, intent="explore"
@@ -645,7 +646,7 @@ async def test_mid_turn_slash_policy_parity_stream_and_workbench(
         await asyncio.sleep(0.05)
 
         if expected_mode == "immediate_disclosure":
-            assert session.renderer.disclosure == "minimal"
+            assert session.renderer.disclosure == raw_cmd[1:]
             assert not session.store.queued_inputs
         elif expected_mode == "immediate_sheet":
             await asyncio.wait_for(stream_sheet_opened.wait(), timeout=2.0)
@@ -683,7 +684,7 @@ async def test_mid_turn_slash_policy_parity_stream_and_workbench(
             await pilot.pause()
 
             if expected_mode == "immediate_disclosure":
-                assert app.disclosure == "minimal"
+                assert app.disclosure == raw_cmd[1:]
                 assert not app.store.queued_inputs
             elif expected_mode == "immediate_sheet":
                 host = await _wait_for_workbench_sheet(app)
@@ -812,8 +813,6 @@ async def test_tool_sheet_prefers_cached_surface_and_reports_refresh_failure_and
                 ToolCacheRefreshResult(
                     server_name=server_name,
                     ok=False,
-                    old_list_tag="v1",
-                    new_list_tag=None,
                     tool_count=0,
                     error="upstream timeout",
                 )
@@ -930,20 +929,7 @@ async def test_mid_turn_model_switch_commit_time_transition_runs_immediately(
 
 
 @pytest.mark.asyncio
-async def test_mid_turn_slash_policy_tightening_and_models_alias() -> None:
-    from fast_agent.ui.live.slash_policy import classify_live_slash_input
-
-    assert classify_live_slash_input("/model", is_turn_active=True) == "DEFER"
-    assert classify_live_slash_input("/model status", is_turn_active=True) == "DEFER"
-    assert classify_live_slash_input("/model switch", is_turn_active=True) == "IMMEDIATE"
-    assert classify_live_slash_input("/model switch gpt-5", is_turn_active=True) == "DEFER"
-    assert classify_live_slash_input("/model reasoning high", is_turn_active=True) == "DEFER"
-    assert classify_live_slash_input("/model verbosity low", is_turn_active=True) == "DEFER"
-    assert classify_live_slash_input("/model fast on", is_turn_active=True) == "DEFER"
-    assert classify_live_slash_input("/models", is_turn_active=True) == "IMMEDIATE"
-    assert classify_live_slash_input("/models doctor", is_turn_active=True) == "DEFER"
-
-    # Bare /models routes directly to ModelPickerSheet
+async def test_models_alias_opens_picker_and_queues_selection_mid_turn() -> None:
     store = SessionActivityStore()
     store.world.agent_name = "dev"
     opened_sheets: list[Any] = []

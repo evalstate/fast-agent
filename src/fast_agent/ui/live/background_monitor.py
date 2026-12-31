@@ -161,12 +161,13 @@ async def idle_cache_and_wake_status_pump(
     transition = asyncio.Event()
     last_report: str | None = None
     next_tick = 0.0
+    next_health_check = 0.0
 
     def current_agent() -> Any:
         return _resolve_provider_agent(prompt_provider, get_agent_name())
 
     async def inventory() -> None:
-        nonlocal desired, last_report, next_tick
+        nonlocal desired, last_report, next_tick, next_health_check
         name = get_agent_name()
         agent = current_agent()
         events, tasks, paused = hc.active_background_waits(agent)
@@ -178,6 +179,17 @@ async def idle_cache_and_wake_status_pump(
         )
         changed = _project_inventory(reducer, agent, attachments)
         now = time.monotonic()
+        inspecting = reducer.store.inspector_open and reducer.store.inspector_tab == "mcp"
+        if inspecting or (world.mcp_servers and now >= next_health_check):
+            # Health also drives status-bar warnings while F4 is closed.
+            # Reuse the inventory tick; no diagnostics or discovery RPCs.
+            next_health_check = now + 1.0
+            inspected = (
+                agent
+                if world.agent_name == name
+                else _resolve_provider_agent(prompt_provider, world.agent_name)
+            )
+            changed |= reducer.sync_mcp_and_ptc(inspected, notify=False)
         idle = is_idle()
         if changed or (idle and world.external_wake_active and now >= next_tick):
             reducer.store.notify()

@@ -6,10 +6,6 @@ import os
 from contextlib import ExitStack, contextmanager, suppress
 from typing import TYPE_CHECKING
 
-from prompt_toolkit.application import create_app_session
-from prompt_toolkit.input import create_input
-from prompt_toolkit.output import create_output
-
 from fast_agent.command_actions.models import TerminalInteractionUnavailable
 from fast_agent.ui.terminal_streams import unwrap_tty_stream
 
@@ -44,6 +40,10 @@ def terminal_app_session(
         raise TerminalInteractionUnavailable(
             "Terminal interaction requires an interactive POSIX TTY"
         )
+
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input import create_input
+    from prompt_toolkit.output import create_output
 
     # Borrow the host's descriptors without going through its capture streams.
     with ExitStack() as streams:

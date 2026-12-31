@@ -44,10 +44,12 @@ from fast_agent.core.exceptions import (
     EnvironmentStartupError,
     ModelConfigError,
     PromptExitError,
+    ProviderAccessError,
     ProviderKeyError,
     ServerConfigError,
     ServerInitializationError,
 )
+from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.core.instruction_utils import apply_instruction_context
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.managed_runtime import ManagedRuntimeMixin
@@ -76,6 +78,7 @@ if TYPE_CHECKING:
     from fast_agent.core.harness import AgentHarness
     from fast_agent.interfaces import AgentProtocol, ModelFactoryFunctionProtocol
     from fast_agent.mcp.mcp_aggregator import MCPAttachOptions, MCPAttachResult, MCPDetachResult
+    from fast_agent.session.hydrator import SessionHydrationPolicy
     from fast_agent.session.terminal_pointers import HcParentSessionTarget
     from fast_agent.tools.environment_registry import EnvironmentRegistry, EnvironmentSelection
     from fast_agent.tools.execution_environment import ShellEnvironment
@@ -309,6 +312,11 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
             action="store_true",
             help="Disable progress display, tool and message logging for cleaner output",
         )
+        parser.add_argument(
+            "--tui",
+            action="store_true",
+            help="Use the legacy interactive TUI (removed in 0.12.0)",
+        )
         parser.add_argument("--version", action="store_true", help="Show version and exit")
         parser.add_argument(
             "--transport",
@@ -450,6 +458,9 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
         return instance_settings
 
     def _apply_constructor_config_overrides(self, settings: config.Settings) -> None:
+        if getattr(self.args, "tui", False) or getattr(self.args, "quiet", False):
+            settings.tui.live = False
+
         if self._programmatic_quiet:
             settings.logger.progress_display = False
             settings.logger.show_chat = False
@@ -996,11 +1007,18 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
         model: str | None = None,
         environment: "EnvironmentSelection" = None,
         hc_parent: "HcParentSessionTarget | None" = None,
+        hydration_policy: "SessionHydrationPolicy | None" = None,
     ) -> "AgentHarness":
         """Create a headless session harness for this fast-agent app."""
         from fast_agent.core.harness import AgentHarness
 
-        return AgentHarness(self, model=model, environment=environment, hc_parent=hc_parent)
+        return AgentHarness(
+            self,
+            model=model,
+            environment=environment,
+            hc_parent=hc_parent,
+            hydration_policy=hydration_policy,
+        )
 
     @property
     def environments(self) -> "EnvironmentRegistry":
@@ -1237,6 +1255,8 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
                 "Server Configuration Error",
                 "Please check your 'fast-agent.yaml' configuration file and add the missing server definitions.",
             )
+        elif isinstance(e, ProviderAccessError):
+            handle_error(e, "Provider Access Error")
         elif isinstance(e, ProviderKeyError):
             handle_error(
                 e,
@@ -1312,4 +1332,4 @@ class AgentInstance:
                 if inspect.isawaitable(result):
                     await result
             except Exception:
-                pass
+                block_fast_exit("agent.shutdown.failed")

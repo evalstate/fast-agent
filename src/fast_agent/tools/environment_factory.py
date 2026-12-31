@@ -6,6 +6,7 @@ import importlib
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.paths import resolve_settings_start_path
 from fast_agent.tools.environment_config import (
@@ -191,6 +192,7 @@ def _build_custom_environment(spec: CustomEnvironmentSpec) -> ShellEnvironment:
             "Custom environment class must use 'module.path:ClassName' format."
         )
 
+    block_fast_exit("python.environment")
     try:
         module = importlib.import_module(module_name.strip())
     except Exception as exc:

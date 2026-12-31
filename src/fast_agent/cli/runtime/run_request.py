@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from fast_agent.config import MCPServerSettings
+    from fast_agent.config import MCPServerSettings, TUISettings
+    from fast_agent.config.logging import LiveUIMode
     from fast_agent.llm.request_params import StructuredToolPolicy
+    from fast_agent.trace.propagation import TraceContext
 
 Mode = Literal["interactive", "serve"]
 ExecutionMode = Literal["repl", "one_shot_message", "one_shot_prompt_file"]
@@ -27,6 +29,19 @@ def resolve_execution_mode(
     if prompt_file is not None:
         return "one_shot_prompt_file"
     return "repl"
+
+
+@dataclass(frozen=True, slots=True)
+class ResumeEndpoint:
+    """Original connection options, including launches resumed through hc recovery."""
+
+    requested_model: str | None = None
+    local: bool = False
+    base_url: str | None = None
+    model_url: str | None = None
+    model_api: Literal["chat", "responses"] | None = None
+    model_auth: str | None = field(default=None, repr=False)
+    model_api_key_env: str | None = None
 
 
 @dataclass(slots=True)
@@ -77,12 +92,21 @@ class AgentRunRequest:
     environment: str | None = None
     workspace: Path | None = None
     trajectory_output: Path | None = None
+    atif2_output: Path | None = None
+    atif2_exclude_tool_errors: bool = False
+    atif_parent: TraceContext | None = field(default=None, init=False, repr=False, compare=False)
+    # Execution-only correlation for dual output, including isolated runs.
+    atif_session_id: str | None = field(default=None, init=False, repr=False, compare=False)
     trajectory_format: Literal["atif"] = "atif"
     subagents: bool | None = None
     subagent_model: str | None = None
+    herdr: bool | None = None
+    herdr_worker_parent: str | None = None
     image_gen: bool | None = None
     image_gen_model: str | None = None
     model_base_url: str | None = None
+    resume_endpoint: ResumeEndpoint | None = None
+    resume_model_override: str | None = None
     isolated: bool = False
     ptc: bool | None = None
     ptc_search: bool | None = None
@@ -98,6 +122,8 @@ class AgentRunRequest:
         self._resolve_execution_mode()
         self._validate_force_model_picker()
         self._validate_live_options()
+        if self.atif2_output is not None and self.mode != "interactive":
+            raise ValueError("--atif2-output is only supported by go")
         self._validate_structured_options()
 
     def _validate_environment_options(self) -> None:
@@ -214,6 +240,14 @@ class AgentRunRequest:
     def is_repl(self) -> bool:
         return self.execution_mode == "repl"
 
+    def repl_live_mode(self, tui: TUISettings) -> LiveUIMode | None:
+        """Choose the configured REPL layout before checking terminal capabilities."""
+        if self.mode != "interactive" or not self.is_repl or self.quiet:
+            return None
+        if not (tui.live if self.live is None else self.live):
+            return None
+        return self.live_mode or tui.live_mode
+
     def to_agent_setup_kwargs(self) -> dict[str, Any]:
         """Convert to the legacy kwargs shape used by `_run_agent` wrappers."""
         return {
@@ -232,6 +266,8 @@ class AgentRunRequest:
             "structured_tool_policy": self.structured_tool_policy,
             "result_file": self.result_file,
             "trajectory_output": self.trajectory_output,
+            "atif2_output": self.atif2_output,
+            "atif2_exclude_tool_errors": self.atif2_exclude_tool_errors,
             "trajectory_format": self.trajectory_format,
             "resume": self.resume,
             "startup_mcp_servers": self.startup_mcp_servers,
@@ -248,6 +284,8 @@ class AgentRunRequest:
             "no_shell": self.no_shell,
             "subagents": self.subagents,
             "subagent_model": self.subagent_model,
+            "herdr": self.herdr,
+            "herdr_worker_parent": self.herdr_worker_parent,
             "image_gen": self.image_gen,
             "image_gen_model": self.image_gen_model,
             "model_base_url": self.model_base_url,

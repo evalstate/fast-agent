@@ -23,14 +23,15 @@ from fast_agent.tools.durable_processes import (
     DurableProcessStream,
 )
 from fast_agent.tools.local_shell_executor import LocalShellExecutor
+from fast_agent.tools.output_paging import OutputPage, read_output_page
 from fast_agent.tools.output_truncation import (
     format_output_truncation_notice,
+    select_output_preview,
     split_output_byte_limit,
 )
 from fast_agent.tools.shell_output import (
     RUNNING_OUTPUT_GUIDANCE,
     process_output_preview,
-    running_output_window,
 )
 from fast_agent.tools.shell_polling import (
     ProcessTerminationOutcome,
@@ -44,6 +45,7 @@ from fast_agent.tools.shell_polling import (
 from fast_agent.tools.shell_process import (
     ManagedProcessSnapshot,
     ProcessResultMetadata,
+    process_preview_result,
     process_result,
 )
 from fast_agent.tools.shell_program_value import PTC_STREAM_CHAR_LIMIT, StreamText
@@ -114,16 +116,6 @@ def _durable_output_metadata(snapshot: DurableProcessSnapshot) -> ProcessResultM
         "retained_output_bytes": snapshot.output_bytes,
         "dropped_output_bytes": snapshot.output_dropped_bytes,
         "output_truncated": snapshot.output_dropped_bytes > 0,
-    }
-
-
-def _durable_output_payload(output: DurableProcessOutput) -> dict[str, object]:
-    return {
-        "offset": output.offset,
-        "next_offset": output.next_offset,
-        "at_end": output.at_end,
-        "content": output.text,
-        **({"match_count": output.match_count} if output.match_count is not None else {}),
     }
 
 
@@ -502,6 +494,7 @@ class DurableProcessBridge:
         *,
         running_output_byte_limit: int | None,
         output_preview_limit: int | None = None,
+        model_byte_limit: int | None = None,
     ) -> tuple[str, int]:
         store = self._store
         if store is None:
@@ -512,67 +505,72 @@ class DurableProcessBridge:
             cursor.total_output_offset = snapshot.output_total_bytes
             cursor.dropped_output_offset = snapshot.output_dropped_bytes
             return "", 0
-        output_limit = min(
-            snapshot.spec.output_byte_limit,
-            MAX_TERMINAL_OUTPUT_BYTE_LIMIT,
-        )
-        running_window = running_output_window(
+        preview = select_output_preview(
             total_bytes=unread_bytes,
-            output_byte_limit=output_limit,
+            output_byte_limit=min(snapshot.spec.output_byte_limit, MAX_TERMINAL_OUTPUT_BYTE_LIMIT),
             running_byte_limit=(
                 running_output_byte_limit if durable_status(snapshot) == "running" else None
             ),
             preview_limit=output_preview_limit,
+            model_byte_limit=model_byte_limit,
         )
-        if output_preview_limit is not None:
-            output = await asyncio.to_thread(
-                store.read_output,
-                process_id,
-                stream=DurableProcessStream.COMBINED,
-                offset=offset,
-                # Read through a possible UTF-8 boundary before capping the preview.
-                limit=min(unread_bytes, min(output_preview_limit, output_limit) + 3),
-            )
-            text = process_output_preview(
-                output.text.encode("utf-8"),
-                limit=min(output_preview_limit, output_limit),
-                total_bytes=unread_bytes,
-            )
-        elif running_window is None and unread_bytes <= output_limit:
-            output = await asyncio.to_thread(
-                store.read_output,
-                process_id,
-                stream=DurableProcessStream.COMBINED,
-                offset=offset,
-                limit=unread_bytes,
-            )
-            text = output.text
-        else:
-            window = running_window or split_output_byte_limit(output_limit)
+        if preview.tail_bytes:
             head, tail = await _read_spool_head_tail(
                 store,
                 process_id,
                 DurableProcessStream.COMBINED,
                 offset=offset,
                 end=snapshot.output_bytes,
-                head_bytes=max(window.head_bytes, 1),
-                tail_bytes=max(window.tail_bytes, 1),
+                # Decode complete code points before slicing at each preview edge.
+                head_bytes=min(unread_bytes, preview.head_bytes + 3),
+                tail_bytes=min(unread_bytes, preview.tail_bytes + 3),
             )
+            head_blob = head.text.encode("utf-8")
+            tail_blob = tail.text.encode("utf-8")[-preview.tail_bytes :]
+        else:
+            output = await asyncio.to_thread(
+                store.read_output,
+                process_id,
+                stream=DurableProcessStream.COMBINED,
+                offset=offset,
+                # Read through a possible UTF-8 boundary before capping a prefix.
+                limit=min(unread_bytes, preview.head_bytes + 3),
+            )
+            head_blob = output.text.encode("utf-8")
+            tail_blob = b""
+
+        if preview.kind == "complete":
+            # Replacement decoding can expand malformed bytes. Don't slice the
+            # decoded text back to its original raw length and lose its suffix.
+            text = process_output_preview(
+                head_blob,
+                limit=model_byte_limit if model_byte_limit is not None else len(head_blob),
+                total_bytes=len(head_blob),
+            )
+        elif preview.kind == "prefix":
+            text = process_output_preview(
+                head_blob,
+                limit=preview.head_bytes,
+                total_bytes=unread_bytes,
+            )
+        else:
+            head_text = head_blob[: preview.head_bytes].decode("utf-8", errors="ignore")
+            tail_text = tail_blob.decode("utf-8", errors="ignore")
             text = (
-                head.text
+                (head_text if not head_text or head_text.endswith("\n") else head_text + "\n")
                 + format_output_truncation_notice(
                     label="Output",
                     total_bytes=unread_bytes,
-                    head_bytes=window.head_bytes,
-                    tail_bytes=window.tail_bytes,
+                    head_bytes=len(head_text.encode("utf-8")),
+                    tail_bytes=len(tail_text.encode("utf-8")),
                     guidance=(
-                        (RUNNING_OUTPUT_GUIDANCE if running_window is not None else "")
+                        (RUNNING_OUTPUT_GUIDANCE if preview.kind == "running" else "")
                         + "Use the process tool with action='read_output' to inspect "
                         "the durable output spool."
                     ),
                 )
                 + "\n"
-                + tail.text
+                + tail_text
             )
         cursor.output_offset = snapshot.output_bytes
         cursor.total_output_offset = snapshot.output_total_bytes
@@ -628,6 +626,7 @@ class DurableProcessBridge:
         debounce_seconds: float,
         running_output_byte_limit: int | None,
         output_preview_limit: int | None = None,
+        model_byte_limit: int | None = None,
     ) -> CallToolResult:
         store = self._store
         cursor = self._cursors.get(process_id)
@@ -667,6 +666,7 @@ class DurableProcessBridge:
                 snapshot,
                 running_output_byte_limit=running_output_byte_limit,
                 output_preview_limit=output_preview_limit,
+                model_byte_limit=model_byte_limit,
             )
         except (DurableProcessRecordError, OSError) as exc:
             return text_result(
@@ -698,7 +698,7 @@ class DurableProcessBridge:
             lines.append(f"process exit code was {snapshot.status.exit_code}")
         elif status == "running":
             lines.append("This durable process remains available across fast-agent invocations.")
-        result = process_result(
+        result = process_preview_result(
             "\n".join(lines),
             is_error=status in {"failed", "unavailable"},
             metadata={
@@ -738,6 +738,7 @@ class DurableProcessBridge:
         parsed: MinimalProcessReadOutputArguments,
         *,
         default_output_byte_limit: int,
+        model_byte_limit: int | None = None,
     ) -> CallToolResult:
         store = self._store
         if store is None or parsed.process_id not in self._cursors:
@@ -748,41 +749,66 @@ class DurableProcessBridge:
         )
         try:
             snapshot = await asyncio.to_thread(store.get, parsed.process_id)
-            output = await asyncio.to_thread(
-                store.read_output,
-                parsed.process_id,
-                stream=DurableProcessStream.COMBINED,
-                offset=parsed.offset,
-                limit=limit,
-                query=parsed.query,
-            )
+            status = durable_status(snapshot)
+
+            def payload(page: DurableProcessOutput | OutputPage) -> dict[str, object]:
+                return {
+                    "process_id": parsed.process_id,
+                    "process_status": status,
+                    "retained_output_bytes": (
+                        page.total_bytes if isinstance(page, OutputPage) else snapshot.output_bytes
+                    ),
+                    "dropped_output_bytes": snapshot.output_dropped_bytes,
+                    "output_truncated": snapshot.output_dropped_bytes > 0,
+                    "offset": page.offset,
+                    "next_offset": page.next_offset,
+                    "at_end": page.at_end,
+                    "content": page.text,
+                    **({"match_count": page.match_count} if page.match_count is not None else {}),
+                }
+
+            stream = DurableProcessStream.COMBINED
+            output: DurableProcessOutput | OutputPage
+            if model_byte_limit is None:
+                output = await asyncio.to_thread(
+                    store.read_output,
+                    parsed.process_id,
+                    stream=stream,
+                    offset=parsed.offset,
+                    limit=limit,
+                    query=parsed.query,
+                )
+                rendered = json.dumps(payload(output), indent=2)
+            else:
+                output, rendered = await asyncio.to_thread(
+                    read_output_page,
+                    store.output_path(parsed.process_id, stream),
+                    offset=parsed.offset,
+                    limit=limit,
+                    query=parsed.query,
+                    model_byte_limit=model_byte_limit,
+                    payload=payload,
+                )
         except (DurableProcessRecordError, OSError, ValueError) as exc:
             return text_result(
                 f"Error: durable process output could not be read: {exc}",
                 is_error=True,
             )
-        status = durable_status(snapshot)
-        payload = {
-            "process_id": parsed.process_id,
-            "process_status": status,
-            "retained_output_bytes": snapshot.output_bytes,
-            "dropped_output_bytes": snapshot.output_dropped_bytes,
-            "output_truncated": snapshot.output_dropped_bytes > 0,
-            **_durable_output_payload(output),
-        }
         return process_result(
-            json.dumps(payload, indent=2),
+            rendered,
             is_error=False,
             metadata={
                 "process_id": parsed.process_id,
                 "process_status": status,
-                "retained_output_bytes": snapshot.output_bytes,
+                "retained_output_bytes": (
+                    output.total_bytes if isinstance(output, OutputPage) else snapshot.output_bytes
+                ),
                 "retained_output_complete": (
                     status != "running" and snapshot.output_dropped_bytes == 0
                 ),
                 "dropped_output_bytes": snapshot.output_dropped_bytes,
                 "output_truncated": snapshot.output_dropped_bytes > 0,
-                "output_read_offset": parsed.offset,
+                "output_read_offset": output.offset,
                 "output_read_bytes": output.returned_bytes,
                 "output_read_has_more": not output.at_end,
                 **(

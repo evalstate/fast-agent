@@ -18,10 +18,10 @@ from fast_agent.command_actions import (
     PluginCommandActionSpec,
     PluginRuntimeFacade,
 )
-from fast_agent.command_actions.config import normalize_plugin_command_name
 from fast_agent.commands.handlers import a2a as a2a_handlers
 from fast_agent.commands.handlers import agent_cards as agent_card_handlers
 from fast_agent.commands.handlers import compact as compact_handlers
+from fast_agent.commands.handlers import discover as discover_handlers
 from fast_agent.commands.handlers import history as history_handlers
 from fast_agent.commands.handlers import prompts as prompt_handlers
 from fast_agent.commands.handlers import session_export as session_export_handlers
@@ -54,6 +54,7 @@ from fast_agent.ui.command_payloads import (
     CommandPayload,
     CompactCommand,
     CreateSessionCommand,
+    DiscoverCommand,
     ExportSessionCommand,
     ForkSessionCommand,
     HashAgentCommand,
@@ -97,7 +98,7 @@ from fast_agent.ui.prompt.attachment_tokens import (
     normalize_local_attachment_reference,
     strip_local_attachment_tokens,
 )
-from fast_agent.utils.slash_commands import parse_slash_command_line
+from fast_agent.ui.prompt.parser import plugin_command_parts
 
 from .command_context import build_command_context, emit_command_outcome
 from .mcp_connect_flow import handle_mcp_connect
@@ -524,6 +525,30 @@ async def _dispatch_a2a_payload(
         )
         result.available_agents_set = set(result.available_agents)
     return result
+
+
+async def _dispatch_discover_payload(
+    payload: CommandPayload,
+    req: _DispatchRequest,
+) -> DispatchResult | None:
+    if not isinstance(payload, DiscoverCommand):
+        return None
+    if payload.error:
+        error_outcome = CommandOutcome()
+        error_outcome.add_message(payload.error, channel="error", right_info="discover")
+        await emit_command_outcome(req.command_context(), error_outcome)
+        return DispatchResult(handled=True)
+
+    handler = partial(
+        discover_handlers.handle_discover_command,
+        agent_name=req.agent,
+        argument=payload.argument,
+        preset_kind=payload.preset_kind,
+        authority="human_interactive",
+        manager=req.prompt_provider,
+    )
+    outcome = await req.run_handler(handler)
+    return DispatchResult(handled=True, buffer_prefill=outcome.buffer_prefill)
 
 
 async def _dispatch_image_gen_payload(
@@ -1166,18 +1191,6 @@ async def dispatch_command_payload(
     return result or DispatchResult(handled=False)
 
 
-def _parse_unknown_plugin_command(payload: UnknownCommand) -> tuple[str, str] | None:
-    parsed = parse_slash_command_line(payload.command)
-    if parsed is None:
-        return None
-
-    command_name, arguments = parsed
-    command_name = normalize_plugin_command_name(command_name)
-    if not command_name:
-        return None
-    return command_name, arguments
-
-
 def _resolve_plugin_command_spec(
     *,
     current_agent: "PluginCommandAgentProtocol",
@@ -1208,10 +1221,7 @@ def _plugin_command_request(
     prompt_provider: "AgentApp",
     agent: str,
 ) -> _PluginCommandRequest | None:
-    if not isinstance(payload, UnknownCommand):
-        return None
-
-    parsed_command = _parse_unknown_plugin_command(payload)
+    parsed_command = plugin_command_parts(payload)
     if parsed_command is None:
         return None
     command_name, arguments = parsed_command
@@ -1235,6 +1245,18 @@ def _plugin_command_request(
         agent=plugin_agent,
         spec=spec,
         base_path=base_path,
+    )
+
+
+def has_plugin_command_action(
+    payload: CommandPayload,
+    *,
+    prompt_provider: "AgentApp",
+    agent: str,
+) -> bool:
+    """Check whether dispatch would route this payload to a plugin."""
+    return (
+        _plugin_command_request(payload, prompt_provider=prompt_provider, agent=agent) is not None
     )
 
 
@@ -1437,6 +1459,7 @@ _PAYLOAD_DISPATCHERS: tuple[_PayloadDispatcher, ...] = (
     _dispatch_plugin_command_payload,
     _dispatch_local_ui_payload,
     _dispatch_prompt_payload,
+    _dispatch_discover_payload,
     _dispatch_catalog_payload,
     _dispatch_a2a_payload,
     _dispatch_image_gen_payload,

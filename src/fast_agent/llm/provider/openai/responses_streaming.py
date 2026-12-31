@@ -733,8 +733,10 @@ class ResponsesStreamingMixin(ResponsesStreamingBaseMixin):
     ) -> tuple[Any, list[str]]:
         state = _ResponsesStreamState(tool_input_limit=self._tool_input_stream_delta_limit(model))
         await self._consume_responses_stream(
+            state=state,
             stream=stream,
             capture_filename=capture_filename,
+            model=model,
             handle_event=lambda event: self._handle_responses_stream_event(event, model, state),
         )
         final_response = await self._finalize_responses_stream(

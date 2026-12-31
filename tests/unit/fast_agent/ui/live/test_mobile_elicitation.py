@@ -139,8 +139,7 @@ async def test_mobile_multiline_focus_and_decline_at_nonfinal_caret() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("size", [(40, 16), (45, 18), (48, 18)])
-async def test_mobile_url_consent_taps_copy_open_done_or_cancel(size: tuple[int, int]) -> None:
-    opened: list[str] = []
+async def test_mobile_url_consent_link_copy_review_accept_or_cancel(size: tuple[int, int]) -> None:
     copied: list[str] = []
     url = "https://accounts.example.com/authorize/device"
     request = ElicitationSheetRequest(
@@ -154,30 +153,34 @@ async def test_mobile_url_consent_taps_copy_open_done_or_cancel(size: tuple[int,
     app = WorkbenchApp(
         store=SessionActivityStore(),
         default_agent="dev",
-        open_url_fn=lambda value: opened.append(value) or True,
         copy_fn=lambda value: copied.append(value) or True,
     )
     async with app.run_test(size=size) as pilot:
         task = asyncio.create_task(app.request_elicitation(request))
         await pilot.pause()
-        _target(app, "accounts.example.com")
-        _target(app, "authorize access")
+        body = app.query_one(WorkbenchSheetWidget).query_one(".wb-sheet-body")
+        assert any(
+            segment.style and segment.style.link == url
+            for y in range(body.size.height)
+            for segment in body.render_line(y)
+        )
+        _target(app, "Open this page in your browser")
         await _tap(app, pilot, "accounts.example.com")
-        assert not task.done()
-        assert opened == []
+        assert copied == [] and not task.done()
         await _tap(app, pilot, "copy")
         assert copied == [url]
-        assert opened == []
         assert not task.done()
-        # Tap the Open control, not the similarly named content in the header or status.
-        await _tap(app, pilot, "open", footer=True)
-        assert opened == [url]
+
+        review_offset = _target(app, "review", footer=True)
+        await _tap(app, pilot, "review", footer=True)
         assert not task.done()
-        await _tap(app, pilot, "done", footer=True)
+        await pilot.click(offset=review_offset)
+        assert not task.done()
+        await _tap(app, pilot, "accept", footer=True)
         assert (await asyncio.wait_for(task, timeout=2)).action == "accept"
 
         task = asyncio.create_task(app.request_elicitation(request))
         await pilot.pause()
         await _tap(app, pilot, "cancel")
         assert (await asyncio.wait_for(task, timeout=2)).action == "cancel"
-        assert opened == [url]
+        assert copied == [url]

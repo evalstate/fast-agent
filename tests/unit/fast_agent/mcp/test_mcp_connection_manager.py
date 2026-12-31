@@ -1,12 +1,14 @@
 import asyncio
-import logging
+import sys
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import MagicMock
 
 import httpx2
 import pytest
 from anyio import CancelScope
+from mcp.client.oauth import OAuthError, PreRegistrationRequiredError
 from mcp.client.streamable_http import streamable_http_client
 from mcp.client.subscriptions import (
     ResourcesListChanged,
@@ -14,11 +16,12 @@ from mcp.client.subscriptions import (
     SubscriptionLost,
 )
 from mcp.shared.exceptions import MCPError
-from mcp_types import DiscoverResult, SubscriptionFilter
+from mcp_types import DiscoverResult, SubscriptionFilter, TextContent
 
 from fast_agent.config import MCPServerAuthSettings, MCPServerSettings, Settings
 from fast_agent.context import Context
 from fast_agent.core.exceptions import ServerInitializationError
+from fast_agent.core.exit_status import ExitStatus, exit_status
 from fast_agent.mcp.auth.context import request_bearer_token
 from fast_agent.mcp.client_callback_runtime import MCPClientCallbackRuntime
 from fast_agent.mcp.client_gateway import (
@@ -31,9 +34,9 @@ from fast_agent.mcp.client_gateway import (
 from fast_agent.mcp.mcp_connection_manager import (
     MCPConnectionManager,
     ServerConnection,
-    _format_oauth_registration_404_details,
-    _is_oauth_registration_404_message,
+    _format_oauth_registration_details,
     _is_oauth_timeout_message,
+    _requires_oauth_pre_registration,
     _run_subscription_loop,
     _server_lifecycle_task,
     _wait_for_initialized_with_startup_budget,
@@ -270,6 +273,33 @@ async def test_server_lifecycle_sets_initialized_on_startup_failure():
         await lifecycle_task
 
     assert server_conn._error_occurred is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("http_error", [True, False])
+async def test_auth_link_stays_out_of_lifecycle_diagnostics(
+    monkeypatch: pytest.MonkeyPatch, http_error: bool
+) -> None:
+    from fast_agent.mcp import mcp_connection_manager as manager
+
+    url = "https://example.invalid/authorize?state=private-state&code=private-code"
+    logs = []
+    monkeypatch.setattr(manager.logger, "event", lambda *args, **kw: logs.append((args, kw)))
+
+    def fail_startup() -> "MCPClientConnection":
+        if http_error:
+            httpx2.Response(403, request=httpx2.Request("GET", url)).raise_for_status()
+        raise RuntimeError(f"Authorization failed: {url}")
+
+    connection = _make_server_connection()
+    connection._client_connection_factory = fail_startup
+    await _server_lifecycle_task(connection)
+
+    assert connection._lifecycle_error is not None
+    for diagnostic in (str(connection._error_message), str(logs)):
+        assert "example.invalid" in diagnostic
+        assert "private-state" not in diagnostic
+        assert "private-code" not in diagnostic
 
 
 def _make_server_connection() -> ServerConnection:
@@ -779,6 +809,73 @@ async def test_get_server_stdio_timeout_includes_recent_stderr(
     assert "npm warn request took longer than expected" in details
 
 
+_EXITING_STDIO_SERVER = """
+import os
+
+from mcp.server.mcpserver import MCPServer
+from mcp.shared.exceptions import MCPError
+
+server = MCPServer("exiting")
+
+
+@server.tool()
+def echo(text: str) -> str:
+    return f"{os.getpid()}:{text}"
+
+
+@server.tool()
+def busy() -> str:
+    raise MCPError(code=-32000, message="Rate limit exceeded")
+
+
+@server.tool()
+def exit_server() -> str:
+    os._exit(1)
+
+
+server.run("stdio")
+"""
+
+
+@pytest.mark.asyncio
+async def test_stdio_server_exit_marks_runtime_disconnected_and_reconnects(tmp_path) -> None:
+    script = tmp_path / "exiting_server.py"
+    script.write_text(_EXITING_STDIO_SERVER)
+    config = MCPServerSettings(
+        name="demo", transport="stdio", command=sys.executable, args=[str(script)]
+    )
+    manager = MCPConnectionManager(server_registry=cast("Any", _DummyStdioRegistry(config)))
+
+    async def echo(server_conn: ServerConnection) -> str:
+        assert server_conn.client is not None
+        result = await server_conn.client.call_tool("echo", {"text": "hi"})
+        content = result.content[0]
+        assert isinstance(content, TextContent)
+        return content.text
+
+    async with manager:
+        first = await manager.get_server("demo", callback_runtime=_callback_runtime())
+        first_pid = (await echo(first)).split(":")[0]
+
+        # A healthy server may answer with the same -32000 code the SDK uses for a closed
+        # connection; that must not retire the runtime.
+        assert first.client is not None
+        with pytest.raises(MCPError) as busy_error:
+            await first.client.call_tool("busy", {})
+        assert busy_error.value.code == -32000
+        assert await manager.get_server("demo", callback_runtime=_callback_runtime()) is first
+        assert first.is_healthy()
+
+        with pytest.raises(MCPError, match="Connection closed"):
+            await first.client.call_tool("exit_server", {})
+        await asyncio.wait_for(_wait_until(lambda: not first.is_healthy()), timeout=5)
+        assert "Transport closed" in str(first._error_message)
+
+        second = await manager.get_server("demo", callback_runtime=_callback_runtime())
+        assert second is not first
+        assert (await echo(second)).split(":")[0] != first_pid
+
+
 @pytest.mark.asyncio
 async def test_connection_manager_exit_skips_grace_sleep_without_running_servers(
     monkeypatch: pytest.MonkeyPatch,
@@ -1155,6 +1252,30 @@ async def test_connection_manager_does_not_leak_cancel_scope_into_caller() -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [None, RuntimeError, asyncio.CancelledError])
+async def test_client_cleanup_in_lifecycle_task_vetoes_fast_exit_on_failure(
+    failure: type[BaseException] | None,
+) -> None:
+    connection = _make_server_connection()
+    client = MagicMock(discover_result=None, wait_for_transport_closed=None)
+    client.__aexit__.side_effect = failure
+    connection._client_connection_factory = lambda: client
+
+    status = ExitStatus(policy="fast")
+    token = exit_status.set(status)
+    try:
+        async with asyncio.timeout(1), asyncio.TaskGroup() as group:
+            group.create_task(_server_lifecycle_task(connection))
+            await connection.wait_for_initialized()
+            connection.shutdown_lifecycle()
+    finally:
+        exit_status.reset(token)
+
+    client.__aexit__.assert_awaited_once()
+    assert bool(status.blockers) == (failure is not None)
+
+
+@pytest.mark.asyncio
 async def test_shutdown_before_lifecycle_start_completes_initialization() -> None:
     connection = _make_server_connection()
     connection.shutdown_lifecycle()
@@ -1293,14 +1414,11 @@ def test_is_oauth_timeout_message_requires_real_timeout_markers() -> None:
     )
 
 
-def test_is_oauth_registration_404_message_detects_registration_failures() -> None:
-    assert (
-        _is_oauth_registration_404_message(
-            "OAuthRegistrationError: Registration failed: 404 404 page not found"
-        )
-        is True
-    )
-    assert _is_oauth_registration_404_message("HTTP Error: 404 Not Found for URL: /mcp") is False
+def test_requires_oauth_pre_registration_finds_nested_registration_failures() -> None:
+    nested = ExceptionGroup("startup", [PreRegistrationRequiredError()])
+    assert _requires_oauth_pre_registration(nested) is True
+    assert _requires_oauth_pre_registration(OAuthError("Login failed")) is False
+    assert _requires_oauth_pre_registration(None) is False
 
 
 def test_is_http_auth_challenge_error_detects_401_responses() -> None:
@@ -1310,46 +1428,15 @@ def test_is_http_auth_challenge_error_detects_401_responses() -> None:
     assert _is_http_auth_challenge_error("HTTP Error: 404 Not Found for URL: /mcp") is False
 
 
-def test_format_oauth_registration_404_details_includes_copilot_hint() -> None:
-    details = _format_oauth_registration_404_details(
-        "OAuthRegistrationError: Registration failed: 404 404 page not found",
+def test_format_oauth_registration_details_includes_copilot_hint() -> None:
+    details = _format_oauth_registration_details(
+        "PreRegistrationRequiredError: Dynamic Client Registration is not allowed",
         "https://githubcopilot.com/mcp/",
     )
     assert "dynamic client registration" in details
     assert "--client-metadata-url" in details
     assert "--auth <token>" in details
     assert "GitHub Copilot MCP" in details
-
-
-def test_oauth_traceback_filter_suppresses_non_debug_oauth_flow_errors() -> None:
-    manager = MCPConnectionManager(server_registry=cast("Any", _DummyRegistry()))
-    oauth_logger = logging.getLogger("mcp.client.auth.oauth2")
-    initial_filter_count = len(oauth_logger.filters)
-    root_logger = logging.getLogger()
-    original_level = root_logger.level
-
-    try:
-        root_logger.setLevel(logging.INFO)
-        manager._suppress_mcp_oauth_cancel_errors()
-        added_filters = oauth_logger.filters[initial_filter_count:]
-        assert added_filters
-        oauth_filter = added_filters[-1]
-        assert isinstance(oauth_filter, logging.Filter)
-
-        record = logging.LogRecord(
-            name="mcp.client.auth.oauth2",
-            level=logging.ERROR,
-            pathname=__file__,
-            lineno=1,
-            msg="OAuth flow error",
-            args=(),
-            exc_info=(RuntimeError, RuntimeError("boom"), None),
-        )
-        assert oauth_filter.filter(record) is False
-    finally:
-        root_logger.setLevel(original_level)
-        for filt in oauth_logger.filters[initial_filter_count:]:
-            oauth_logger.removeFilter(filt)
 
 
 def test_apply_transport_status_refreshes_last_activity_for_push_notifications() -> None:

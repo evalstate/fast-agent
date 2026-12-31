@@ -7,6 +7,8 @@ import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 from fast_agent.core.logging.events import Event
 from fast_agent.core.queued_input import take_queued_messages
 from fast_agent.event_progress import ProgressAction
@@ -195,6 +197,115 @@ def test_attach_to_active_user_prompt_targets_latest_prompt_and_no_duplicate() -
     assert len(user_items) == 2
     assert user_items[0].attachments == []
     assert user_items[1].attachments == ["notes.md"]
+
+
+def test_attach_to_active_user_prompt_dedupes_verbose_uri_labels() -> None:
+    """show_user_message URI labels do not duplicate compact chips set by begin_turn."""
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    display = LiveDisplay(store, reducer)
+
+    reducer.begin_turn(
+        "inspect attachments",
+        attachments=[
+            "1000001749.jpg",
+            "clipboard.png",
+            "notes.txt",
+            "docs:resource://spec",
+            "fs:file:///srv/docs/guide.md",
+            "docs:urn:example:123",
+        ],
+    )
+    display.show_user_message(
+        "inspect attachments",
+        attachments=[
+            "image (file:///tmp/files/1000001749.jpg)",
+            "image (file:///tmp/fast-agent-clipboard-abc123.png)",
+            "file:///tmp/notes.txt",
+            "resource://spec",
+            "file:///srv/docs/guide.md",
+            "urn:example:123",
+            "tool:generate_image",
+        ],
+    )
+
+    turn = store.active_turn
+    assert turn is not None
+    user_items = [it for it in turn.items if isinstance(it, UserPromptItem)]
+    assert len(user_items) == 1
+    assert user_items[0].attachments == [
+        "1000001749.jpg",
+        "clipboard.png",
+        "notes.txt",
+        "docs:resource://spec",
+        "fs:file:///srv/docs/guide.md",
+        "docs:urn:example:123",
+        "tool:generate_image",
+    ]
+
+
+def test_attach_to_active_user_prompt_preserves_duplicate_filenames() -> None:
+    """Distinct attachments sharing a basename stay visible and remain idempotent on replay."""
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    display = LiveDisplay(store, reducer)
+
+    reducer.begin_turn("compare reports")
+    attachments = ["file:///tmp/a/report.txt", "file:///tmp/b/report.txt"]
+    display.show_user_message("compare reports", attachments=attachments)
+    display.show_user_message("compare reports", attachments=attachments)
+
+    turn = store.active_turn
+    assert turn is not None
+    user_items = [it for it in turn.items if isinstance(it, UserPromptItem)]
+    assert len(user_items) == 1
+    assert user_items[0].attachments == ["report.txt", "report.txt"]
+
+
+def test_begin_turn_normalizes_hydrated_uri_attachments() -> None:
+    """Hydrated user turns compact file/image URIs and sanitize percent-decoded control chars."""
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+
+    turn = reducer.begin_turn(
+        "inspect this",
+        attachments=[
+            "image (file:///tmp/my%20photo.png)",
+            "file:///tmp/report.pdf",
+            "file:///tmp/bad%0Aname.txt",
+        ],
+    )
+
+    user_items = [it for it in turn.items if isinstance(it, UserPromptItem)]
+    assert len(user_items) == 1
+    assert user_items[0].attachments == ["my photo.png", "report.pdf", "bad name.txt"]
+
+
+@pytest.mark.asyncio
+async def test_live_url_mentions_dedupe_with_show_user_message() -> None:
+    """Encoded and host-only ^url: mentions produce matching labels across live and display paths."""
+    from fast_agent.ui.live.controller import resolve_live_turn_input
+    from fast_agent.ui.message_display_helpers import extract_user_attachments
+
+    payload, display_text, labels, warnings = await resolve_live_turn_input(
+        "check ^url:https://example.test/my%20report.pdf and ^url:https://example.com",
+        prompt_provider=None,
+        agent_name="fast-agent",
+    )
+    assert not warnings
+    assert not isinstance(payload, str)
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    display = LiveDisplay(store, reducer)
+    reducer.begin_turn(display_text, attachments=labels)
+    display.show_user_message(display_text, attachments=extract_user_attachments(payload))
+
+    turn = store.active_turn
+    assert turn is not None
+    user_items = [it for it in turn.items if isinstance(it, UserPromptItem)]
+    assert len(user_items) == 1
+    assert user_items[0].attachments == ["my report.pdf", "example.com"]
 
 
 def test_live_ptc_start_shell_with_arguments_renders_hc_status_immediately() -> None:

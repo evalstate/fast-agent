@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from fastmcp.tools import FunctionTool, ToolResult
 from mcp_types import CallToolResult, ContentBlock, ListToolsResult, Tool
 
+from fast_agent import trace
 from fast_agent.agents.current_user_message import (
     reset_current_user_message,
     set_current_user_message,
@@ -62,6 +63,7 @@ if TYPE_CHECKING:
     from fast_agent.mcp.definition_tags import PreparedToolTagContext
     from fast_agent.mcp.tool_execution_handler import ToolExecutionHandler
     from fast_agent.tools.execution_environment import EnvironmentTemporaryArtifacts
+    from fast_agent.trace.mapping import RejectionReason
 
 logger = get_logger(__name__)
 
@@ -457,7 +459,8 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
                 if not hooks_set:
                     await emit_progress("run")
                 clone.load_message_history([])
-                response = await clone.generate([Prompt.user(input_text)], None)
+                with trace.child(clone.name, prompt=input_text):
+                    response = await clone.generate([Prompt.user(input_text)], None)
                 return response.last_text() or ""
             finally:
                 await self._shutdown_agent_tool_clone(child, clone)
@@ -519,9 +522,7 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
                         },
                     )
 
-            resolved_prepared_tags: Mapping[str, PreparedToolTagContext] = (
-                prepared_tool_tags if prepared_tool_tags is not None else MappingProxyType({})
-            )
+            resolved_prepared_tags = prepared_tool_tags
             if tools is None:
                 refresh_tools = True
                 list_result, resolved_prepared_tags = await self.list_tools_with_prepared_tags()
@@ -764,6 +765,8 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
             logger.warning(error_message)
             self._record_tool_error_result(
                 correlation_id=unavailable_call.correlation_id,
+                name=unavailable_call.name,
+                reason="unavailable",
                 error_message=error_message,
                 tool_results=tool_results,
                 tool_call_id=unavailable_call.correlation_id if should_parallel else None,
@@ -782,9 +785,15 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
         if request is self._prereviewed_tool_request:
             return planned_calls
         denials = await self._review_tool_calls(request, planned_calls)
+        if not denials:
+            return planned_calls
+        # Reviewers see resolved names; the rejection identifies the original request.
+        tool_calls = request.tool_calls or {}
         for correlation_id, message in denials.items():
             self._record_tool_error_result(
                 correlation_id=correlation_id,
+                name=tool_calls[correlation_id].params.name,
+                reason="review",
                 error_message=message,
                 tool_results=tool_results,
                 tool_call_id=correlation_id if should_parallel else None,
@@ -1180,6 +1189,8 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
         self,
         *,
         correlation_id: str,
+        name: str,
+        reason: RejectionReason,
         error_message: str,
         tool_results: dict[str, CallToolResult],
         tool_call_id: str | None = None,
@@ -1189,6 +1200,7 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
             is_error=True,
         )
         tool_results[correlation_id] = error_result
+        trace.reject_action(correlation_id, name, error_result, reason=reason)
         self.display.show_tool_result(
             name=self.name,
             result=error_result,

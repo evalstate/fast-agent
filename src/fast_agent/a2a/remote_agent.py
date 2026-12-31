@@ -14,6 +14,7 @@ from a2a.types import Message, Part, Role, SendMessageRequest, TaskState
 from google.protobuf.json_format import MessageToDict
 from mcp_types import TextContent
 
+from fast_agent.a2a.connect import startup_card_headers
 from fast_agent.a2a.content import part_from_content
 from fast_agent.agents.agent_types import AgentConfig, AgentType
 from fast_agent.agents.llm_decorator import LlmDecorator
@@ -116,6 +117,11 @@ class A2ARemoteAgent(LlmDecorator):
     ) -> None:
         super().__init__(config=config, context=context)
         self.a2a_config = a2a_config
+        self._explicit_headers = a2a_config.headers
+        if config.source_path and (credentials := startup_card_headers.get()):
+            self._explicit_headers = credentials.get(
+                (config.source_path, a2a_config.url), self._explicit_headers
+            )
         self.context_id: str | None = None
         self.current_task_id: str | None = None
         self.last_task_state: str | None = None
@@ -133,7 +139,7 @@ class A2ARemoteAgent(LlmDecorator):
 
     async def initialize(self) -> None:
         await super().initialize()
-        headers = add_hf_auth_header(self.a2a_config.url, self.a2a_config.headers)
+        headers = add_hf_auth_header(self.a2a_config.url, self._explicit_headers)
         self._httpx_client = httpx.AsyncClient(
             headers=headers or None,
             timeout=self.a2a_config.request_timeout_seconds,
@@ -164,7 +170,7 @@ class A2ARemoteAgent(LlmDecorator):
         card_headers = _headers_for_resolved_card(
             url=self.a2a_config.url,
             headers=headers,
-            explicit_headers=bool(self.a2a_config.headers),
+            explicit_headers=bool(self._explicit_headers),
             card=self.remote_card,
         )
         if card_headers != headers:
@@ -228,7 +234,7 @@ class A2ARemoteAgent(LlmDecorator):
         )
         if auth_config is None and not (_card_advertises_oauth(card) or hf_space_bearer):
             return None
-        if self.a2a_config.headers:
+        if self._explicit_headers:
             return None
         if _headers_for_resolved_card(
             url=self.a2a_config.url,

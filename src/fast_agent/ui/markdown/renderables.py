@@ -30,6 +30,7 @@ from rich.text import Text
 from fast_agent.ui.apply_patch_preview import style_apply_patch_preview_text
 from fast_agent.ui.markdown.content import prepare_markdown_content
 from fast_agent.ui.message_styles import SHORT_RULE_WIDTH, build_code_rule
+from fast_agent.utils.links import normalize_link_target, parse_link_uri
 from fast_agent.utils.text import strip_casefold
 
 if TYPE_CHECKING:
@@ -1009,7 +1010,7 @@ def build_rich_markdown(
     markdown_cls = (
         _ReflowSafeMarkdown if syntax_theme_has_background(code_theme) else _FramedMarkdown
     )
-    return markdown_cls(
+    markdown = markdown_cls(
         text,
         code_theme=code_theme,
         style=style,
@@ -1017,6 +1018,15 @@ def build_rich_markdown(
         cursor_suffix=cursor_suffix,
         reference_definitions=reference_definitions,
     )
+    # Work on parsed inline tokens so reference links work and code samples stay literal.
+    for block in markdown.parsed:
+        for token in block.children or ():
+            if token.type in ("link_open", "image"):
+                key = "href" if token.type == "link_open" else "src"
+                target = normalize_link_target(str(token.attrs[key]))
+                if parse_link_uri(target):
+                    token.attrs[key] = target
+    return markdown
 
 
 def _render_markdown_chunk(

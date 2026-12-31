@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 from mcp_types import CallToolResult, TextContent
@@ -1803,6 +1804,47 @@ async def test_runtime_close_during_foreground_auto_await_records_termination() 
 
 
 @pytest.mark.asyncio
+async def test_runtime_close_releases_resource_observers_without_disrupting_sibling(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import shutil
+    import threading
+
+    # Identify only workers that actually sample this test's directory.
+    workers: set[threading.Thread] = set()
+    disk_usage = shutil.disk_usage
+
+    def record_disk_usage(path: str):
+        if path == str(tmp_path):
+            workers.add(threading.current_thread())
+        return disk_usage(path)
+
+    monkeypatch.setattr(shutil, "disk_usage", record_disk_usage)
+    first = _runtime(shell_environment=_LocalManagedShellEnvironment(), working_directory=tmp_path)
+    sibling = _runtime(
+        shell_environment=_LocalManagedShellEnvironment(), working_directory=tmp_path
+    )
+    with suppress_interactive_display("monitor_only"):
+        try:
+            try:
+                await first.execute({"command": "build", "background": True})
+                assert workers
+                await sibling.execute({"command": "install", "background": True})
+            finally:
+                await first.close()
+
+            result = await sibling.poll_process({"process_id": "process-1"})
+            metadata = (result.meta or {})[FAST_AGENT_SHELL_PROCESS_METADATA]
+            assert "disk_free_bytes" in metadata["resource_snapshot"]
+        finally:
+            await sibling.close()
+
+    for worker in workers:
+        await asyncio.to_thread(worker.join, timeout=1)
+        assert not worker.is_alive(), f"Idle resource observer survived close: {worker}"
+
+
+@pytest.mark.asyncio
 async def test_poll_resource_warning_is_anchored_to_same_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2948,16 +2990,24 @@ async def test_direct_executor_timeout_with_inherited_pipe_does_not_hang(
         encoding="utf-8",
     )
 
-    started = time.monotonic()
+    async def wait_for_descendant(_pid: int | None) -> None:
+        # on_started runs before the idle watchdog. Don't charge interpreter
+        # startup to the 100 ms timeout intended for the inherited pipe.
+        while not pid_path.exists() or not pid_path.read_text():
+            await asyncio.sleep(0.01)
+        deadline.reschedule(asyncio.get_running_loop().time() + 1)
+
+    callbacks = Mock(spec=ShellExecutionCallbacks)
+    callbacks.on_started.side_effect = wait_for_descendant
     try:
-        execution = await executor.execute(
-            ShellExecutionRequest(command=f'"{sys.executable}" "{script_path}"')
-        )
+        async with asyncio.timeout(5) as deadline:
+            execution = await executor.execute(
+                ShellExecutionRequest(command=f'"{sys.executable}" "{script_path}"'),
+                callbacks=callbacks,
+            )
     finally:
         _terminate_pid(pid_path)
-    elapsed = time.monotonic() - started
 
-    assert elapsed < 1
     assert execution.timed_out is True
     assert execution.io_drain_timed_out is True
     assert "before idle timeout" in execution.result.stdout

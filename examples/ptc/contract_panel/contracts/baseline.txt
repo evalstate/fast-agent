@@ -1,0 +1,108 @@
+Run a Python script in a sandbox: a restricted Python 3.14 interpreter (Monty), separate from the machine's Python. Use `print()` or the final expression for text output (capped at about 16 KB; longer output loses its middle): compute counts, sorts, filters, and compact per-item summaries in code rather than printing raw dumps.
+This is a FREEFORM tool: send the Python source itself, not JSON, quotes or markdown fences.
+- Sandbox Python: the only importable modules are annotationlib, asyncio, base64, binascii, bisect, collections, colorsys, copy, csv, dataclasses, datetime, decimal, fnmatch, functools, hashlib, itertools, json, keyword, math, os, os.path, pathlib, posixpath, random, re, stat, statistics, sys, time, tomllib, typing and unicodedata. No other standard library (difflib, heapq, io, string, struct, subprocess, ...), no packages. Module APIs are partial. `os.environ` and `os.getenv()` see only allowlisted variables. Unsupported syntax: `super()`, subclassing built-ins (except `object`), `@staticmethod`/`@classmethod`/`@property`, `yield`, `del`, `async with`/`async for`, `except*`.
+- Python string syntax only: use `'...'`, `"..."`, or `'''...'''`/`"""..."""`, never backticks (`` `...` ``); avoid nesting the same triple-quote delimiter inside a string (write multi-line scripts to a file instead of embedding heredocs).
+- For other modules, packages or heavy computation, use the machine's Python: write the script to a file, then run it with `await shell(command="python3 script.py")` or the project's Python command.
+- The functions below are defined in the sandbox, and code is the only way to call them. Call them as `r = await name(arg="value")` (no import). After `*`, use keyword arguments only. In signatures `= ...` means optional; in examples replace `...` with a value. Pass `None` only where the type allows it. Where other instructions say to use a tool of the same name (e.g. "use the `shell` tool"), call `await shell(command=...)` here.
+- Additional functions are searchable on demand: `print(await search_tools(query="operation object"))` to inspect signatures, then call them in the next run. If you know the signature, call it in code without searching.
+- Independent calls can run concurrently: `a, b = await asyncio.gather(f(x=1), g(y=2))` (asyncio, collections, datetime, itertools, json, math, os, pathlib and re are pre-imported). `settle(aw)` returns an exception instead of raising, so `await asyncio.gather(*[settle(f(x=x)) for x in xs])` collects every result (`return_exceptions=` is unsupported).
+- Run independent shell commands as separate gathered `shell` calls rather than chained with `;` or `&&`, so each keeps its own stdout, stderr and exit_code: `cmds = [...]` then `rs = await asyncio.gather(*[shell(command=c) for c in cmds])`.
+- Shell: `r = await shell(command=...)` returns a dict of stdout, stderr, exit_code, status ('completed', 'failed', 'running', ...), process_id and truncated (True if output was dropped; up to a million characters per stream). Print `show(r)`, not `r` (a dict prints as one escaped line): it gives exit_code and status, then stderr and stdout, each in full up to `2*n` lines (default `n=40`, otherwise first `n//4` and last `n` lines around an omitted-lines marker); pass `n=200` for more lines, `pattern='error|fail'` for numbered matches, or a list/`{label: r}` dict for a batch. You see at most about 16 KB of printed output; a longer print loses its middle. If still 'running', `print(show(await process(action='wait', process_id=r['process_id'])))` shows new output; recheck status. To use `r` in a later run, `await store("r", r)`. `await process(action='read_output', process_id=..., query='error')` searches kept output, if any.
+- Files are the machine's real files, relative to the working directory. Use `open()`, `pathlib.Path` and `os` for reading and writing (`os.listdir`, `os.walk`, `os.path.exists`, `os.makedirs`). Use `print(slice_file(path, start=1, end=None))` (pre-defined, no `await`) to inspect 1-based inclusive numbered line ranges with a header instead of writing your own reader. Use functions for commands and network access.
+- A read loads the whole file (at most 512 KB binary or 4 MB text), even for `read(n)` or `seek()`. For larger or binary files, use commands such as `head -c` or `xxd` via `shell`.
+- Use structured results directly. Text is `str` unless it parses as a JSON object or array. Multiple unstructured blocks give a list, none give `None`. Call failures raise `RuntimeError`; a shell command that exits non-zero does not raise: check `r['exit_code']`, or pass `check=True`.
+- Inside `exec_sandbox`, `await attach_media(source=...)` automatically stages media for your next turn. It returns a receipt, not a media handle. No need to print or return it.
+- If a function returns `{"media_id": ...}` handles for images, audio or binary resources, include those handles in the final expression to see the media. Printing handles does not attach them. A structured result with such blocks is `{"structured_content": ..., "content": [...]}`.
+- Each run starts in a fresh sandbox; variables, functions and imports do not carry over. Use `await store("rows", rows)` then `rows = await load("rows")` in a later run. `await stored()` lists saved keys and sizes. Type-check failures prevent execution. Runtime errors do not undo earlier side effects.
+
+Available functions:
+```python
+async def shell(*, command: str, working_directory: str = ..., background: bool = ..., timeout: int = ..., check: bool = ...) -> dict[str, Any]:
+    """Run one shell command in bash. Keep finite commands whose result or exit status matters in the foreground. Omit `timeout` for ordinary commands, including builds, tests, installs, downloads, compilation, training, and scripts, even when they may be slow; the runtime auto-awaits them up to a bounded total-runtime cap and returns a managed process ID only if they remain active at that cap; those auto-yielded foreground (`background=False`) processes are session-scoped and terminated when the agent session exits. Set `background=True` for any server, daemon, VM, or service that must remain running: it runs in a detached persistent session that survives when the agent session exits (stop it with the stop action of `process` when no longer needed). Use `timeout` only when the user explicitly requests a hard deadline or when intentionally bounding disposable exploratory work whose termination is acceptable. Timeout expiry terminates the process group; inspect useful partial output or artifacts, and complete required work without blindly repeating the destructive deadline. Do not use shell `&`, `nohup`, or `disown`. For longer work, omit timeout and follow the returned process ID with the wait action of `process` (session-scoped; terminated on exit); use background=True for servers or services (including daemons and VMs) that must survive session exit.
+
+    Args:
+        command: Shell command string without a shell executable prefix.
+        working_directory: Optional working directory for this command only.
+        background: Only for a server or service (including daemons and VMs) that must remain running. Runs in a detached persistent session that survives when the agent session exits; stop with the stop action of `process`. Do not combine with timeout.
+        timeout: Optional foreground hard deadline in seconds. Suppresses normal auto-yield and terminates the process group on expiry.
+        check: Wait until the command finishes, then raise RuntimeError if it failed, timed out or was stopped. By default a command still running at the foreground limit is returned with status 'running', and a non-zero exit is returned in exit_code and does not raise.
+
+    Returns: {
+        stdout: str,
+        stderr: str,
+        exit_code: int | None,  # Null while running, or when timed out or stopped.
+        status: "completed" | "failed" | "running" | "timed_out" | "terminated" | "cancelled",  # completed means exit code 0; failed means a non-zero exit code.
+        process_id: str | None,  # Managed process handle, for a command that is still running.
+        truncated: bool,  # True when the middle of a very large stdout/stderr was omitted.
+    }"""
+    ...
+
+async def process(*, process_id: str = ..., action: Literal["list", "status", "wait", "stop", "read_output"] = ..., wait_sec: int = ..., offset: int = ..., limit: int = ..., query: str = ...) -> str | Any:
+    """Manage processes returned by shell. `list` needs no process ID; `status` returns immediately; `wait` defaults to 300 seconds; parallel waits on one process do not extend it, so wait again after it returns. `stop` terminates the process group. `read_output` reads kept process output, if any, not files.
+
+    Returns: status/wait (and polling) give the same dict as the shell function, with the stdout/stderr produced since the previous read of that process; stop gives {"process_id", "status"}; list gives a list of process dicts; read_output gives a dict whose "content" holds kept combined output.
+
+    Args:
+        process_id: Managed process ID returned by shell. Required for status, wait, stop, and read_output; omit for list.
+        wait_sec: Optional wait in seconds for action='wait', from 0 through 300. Values below 10 are clamped to 10. Giving wait_sec without action means wait.
+        offset: Optional retained-output byte offset for action='read_output'. Defaults to 0. Omit when using query unless the search should start after a known byte offset.
+        limit: Optional output preview byte cap for wait/status, or read_output byte limit. Does not limit execution or retained output. Omit for the default preview; capped at 33000.
+        query: Optional case-sensitive literal search for action='read_output'. Returns matching retained-output lines within limit."""
+    ...
+
+async def write_text_file(*, path: str, content: str) -> str | Any:
+    """Write content to a text file. Creates or overwrites the file.
+
+    Args:
+        path: Absolute path to the file to write.
+        content: The text content to write to the file."""
+    ...
+
+async def edit_file(*, path: str, new_string: str, old_string: str = ..., replace_all: bool = ...) -> str | Any:
+    """Create a missing text file or edit an existing one by replacing an exact string match with new text. Omit old_string or use an empty string only when creating. Returns the changed line range and replacement count, or an error with match locations.
+
+    Args:
+        path: Absolute or relative file path.
+        new_string: Complete contents for a new file, or replacement text for an edit. Use an empty string to create an empty file or delete matched text.
+        old_string: Exact text to replace in an existing file. Omit or use an empty string to create a missing file; creation fails if the path exists.
+        replace_all: When true, replace all non-overlapping occurrences in a single pass. When false, replace only one occurrence and fail on ambiguity."""
+    ...
+
+async def attach_media(*, source: str, mime_type: str = ..., name: str = ..., description: str = ...) -> str | Any:
+    """Stage a file from the active filesystem, file:// URI, or provider-fetchable media/document URL as multimodal user input for the next model call. Supported MIME types for the current model: application/pdf, image/jpeg, image/png, image/webp. Local embedded files must be no larger than 20971520 bytes. Convert unsupported image formats to a supported format and unsupported video to image frames. Do not use this for internal:// or MCP resource URIs; use get_resource for those. Use `open()` for plain text/code files.
+
+    Args:
+        source: Active filesystem path, file:// URI, or provider-fetchable remote URI/URL to attach.
+        mime_type: Optional MIME type override. If omitted, inferred from extension/URL.
+        name: Optional display name for linked resources.
+        description: Optional short context label for linked resources. Ignored for most local embedded media."""
+    ...
+
+async def search_tools(
+    *,
+    query: str | None = None,
+    server: str | None = None,
+    limit: int = 5,
+    exclude: list[str] | tuple[str, ...] | set[str] | None = None,
+    offset: int = 0,
+) -> str:
+    """Search deferred sandbox functions by task keywords (e.g. "list repository files") or exact function name.
+    Pass `server` only when certain which source from <fastagent:tool-sources> owns the capability (omit `server` to search all sources), or `exclude` to skip function names already seen.
+    Without `query`, list sources or, with `server`, that source's signatures.
+    Print or return results. For more, repeat with the supplied `offset`; search an exact name for details."""
+    ...
+
+async def store(key: str, value: Any) -> None:
+    """Keep a value for later runs, replacing any value under the same key. Plain data only:
+    str, bytes, int, float, bool, None and lists, tuples, dicts and sets of them."""
+    ...
+
+async def load(key: str, default: Any = ...) -> Any:
+    """Return a value kept by `store`, or `default`; raises KeyError when it is missing and
+    no default is given."""
+    ...
+
+async def stored() -> dict[str, int]:
+    """Return the stored keys with the size of each value in bytes."""
+    ...
+```

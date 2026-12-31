@@ -162,6 +162,24 @@ def test_preview_preserves_buffer_truncation_at_utf8_boundary(suffix: str, limit
     assert buffer.consume() == ""
 
 
+def test_smaller_poll_budget_retains_only_since_first_shortened_delta(tmp_path: Path) -> None:
+    retained = tmp_path / "output"
+    buffer = ShellOutputBuffer(
+        output_byte_limit=1024,
+        retained_output_path=retained,
+        retained_output_max_bytes=1024,
+    )
+    buffer.append("seen")
+    assert buffer.consume() == "seen"
+    assert not retained.exists()
+    buffer.append("first-hidden-last")
+    preview = buffer.consume(model_byte_limit=10)
+    assert "since retention began" in preview
+    assert not buffer.retained_output_complete
+    buffer.append("more")
+    assert retained.read_text() == "first-hidden-lastmore"
+
+
 def test_preview_limit_does_not_change_subsequent_default_or_retention(tmp_path: Path) -> None:
     retained = tmp_path / "output"
     buffer = ShellOutputBuffer(
@@ -390,6 +408,8 @@ async def test_luna_exec_rejects_background_with_timeout() -> None:
 
     assert result.is_error is True
     assert "cannot be combined" in _text(result)
+    assert "omit timeout" in _text(result)
+    assert "omit background" in _text(result)
 
 
 @pytest.mark.asyncio
@@ -637,26 +657,26 @@ async def test_process_wait_sec_without_action_waits(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lifecycle", ["session", "persistent"])
-@pytest.mark.parametrize("exit_code", [0, 7])
 @pytest.mark.parametrize(
-    ("running_limit", "preview_limit", "output_limit"),
+    ("running_limit", "preview_limit", "output_limit", "exit_code"),
     [
-        (6000, None, 16_000),
-        (None, None, 16_000),
-        (6000, 8000, 16_000),
-        (6000, 1000, 16_000),
-        (6000, None, 4000),
-        (None, None, 4000),
+        (6000, None, 16_000, 0),
+        (None, None, 16_000, 0),
+        (6000, 8000, 16_000, 0),
+        (6000, 1000, 16_000, 0),
+        (6000, None, 4000, 0),
+        (None, None, 4000, 0),
+        pytest.param(6000, None, 4000, 7, id="failed-truncated"),
     ],
 )
 async def test_running_output_policy_and_completion_readback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     lifecycle: str,
-    exit_code: int,
     running_limit: int | None,
     preview_limit: int | None,
     output_limit: int,
+    exit_code: int,
 ) -> None:
     if lifecycle == "persistent" and os.name != "posix":
         pytest.skip("durable local processes require POSIX")

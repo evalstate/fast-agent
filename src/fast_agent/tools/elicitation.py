@@ -11,7 +11,6 @@ from mcp_types import Tool as McpTool
 from pydantic import BaseModel, Field
 
 from fast_agent.constants import HUMAN_INPUT_TOOL_NAME
-from fast_agent.tools.function_tool_loader import build_default_function_tool
 from fast_agent.utils.text import split_lines
 
 if TYPE_CHECKING:
@@ -453,6 +452,8 @@ async def run_elicitation_form(arguments: dict | str, agent_name: str | None = N
 
 
 def get_elicitation_fastmcp_tool() -> FunctionTool:
+    from fast_agent.tools.function_tool_loader import build_default_function_tool
+
     async def elicit(
         title: str | None = None,
         description: str | None = None,

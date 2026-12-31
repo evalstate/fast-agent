@@ -118,7 +118,9 @@ def test_skills_override_section_preserves_first_source_order(tmp_path: Path) ->
 async def test_handle_skills_accepts_help_alias() -> None:
     message = await handle_skills(cast("SlashCommandHandler", None), "--help")
 
-    assert "Usage: /skills [list|available|search|add|remove|update|registry|help]" in message
+    assert (
+        "Usage: /skills [list|available|search|discover|add|remove|update|registry|help]" in message
+    )
     assert "- /skills registry" in message
 
 
@@ -143,7 +145,7 @@ async def test_handle_skills_unknown_action_uses_catalog_message() -> None:
     message = await handle_skills(cast("SlashCommandHandler", None), "availabl value")
 
     assert message.startswith("Unknown /skills action: availabl. Use ")
-    assert "list/available/search/add/remove/update/registry/help" in message
+    assert "list/available/search/discover/add/remove/update/registry/help" in message
     assert "Did you mean: `available`" in message
 
 
@@ -348,3 +350,34 @@ async def test_skills_remove_and_update_preserve_acp_slash_options(tmp_path: Pat
 
     parse_error = await handle_skills(handler, "update --skills-dir")
     assert parse_error == "# skills update\n\nMissing value for --skills-dir"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "argument", "kind"),
+    [
+        ("discover", "example.test weather", None),
+        ("skills", "discover example.test weather", "skill"),
+        ("mcp", "discover example.test weather", "mcp"),
+    ],
+)
+async def test_acp_discovery_routes_use_configured_authority(
+    monkeypatch: pytest.MonkeyPatch, command: str, argument: str, kind: str | None
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from fast_agent.commands.handlers import discover
+    from fast_agent.commands.results import CommandOutcome
+
+    result = CommandOutcome()
+    result.add_message("discovery response")
+    handle = AsyncMock(return_value=result)
+    monkeypatch.setattr(discover, "handle_discover_command", handle)
+    output = await _slash_handler().execute_command(command, argument)
+    assert "discovery response" in output
+    handle.assert_awaited_once()
+    assert handle.await_args is not None
+    kwargs = handle.await_args.kwargs
+    assert kwargs["authority"] == "configured_only"
+    assert kwargs["argument"] == "example.test weather"
+    assert kwargs.get("preset_kind") == kind

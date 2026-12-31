@@ -503,6 +503,11 @@ class SessionCommandIntent:
     export_error: str | None = None
     raw_subcommand: str | None = None
 
+    @property
+    def allows_browser(self) -> bool:
+        # Never delegate a management action or its parse errors to a plugin.
+        return self.action in {"help", "unknown"}
+
 
 def should_default_export_agent(target: str | None, *, current_session_id: str | None) -> bool:
     return target is None and current_session_id is not None

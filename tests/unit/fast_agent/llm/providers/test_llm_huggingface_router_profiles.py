@@ -11,9 +11,10 @@ from openai.types.chat import ChatCompletionChunk
 
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.llm_agent import LlmAgent
-from fast_agent.config import HuggingFaceSettings, Settings
+from fast_agent.config import CompactionSettings, HuggingFaceSettings, Settings
 from fast_agent.constants import REASONING
 from fast_agent.context import Context
+from fast_agent.llm.compaction_support import compaction_trigger_tokens
 from fast_agent.llm.model_factory import ModelFactory
 from fast_agent.llm.provider.openai.huggingface_router_profiles import (
     HUGGINGFACE_CUSTOM_ENDPOINT_BACKEND,
@@ -74,6 +75,19 @@ def test_deepseek_0731_routes_by_model_id_apply_route_profiles(
     assert request["reasoning_effort"] == effort
 
 
+@pytest.mark.parametrize("effort", [None, "low", "high", "max"])
+def test_nemochonk_mistral_only_sends_explicit_effort(effort: str | None) -> None:
+    model = "mistralai/NemoChonk-Nano-95B-A7B-Preview:mistral"
+    query = f"?reasoning={effort}" if effort else ""
+    request = _factory_request(f"hf.{model}{query}")
+    assert request["model"] == model
+    assert "max_tokens" not in request
+    if effort is None:
+        assert "reasoning_effort" not in request
+    else:
+        assert request["reasoning_effort"] == effort
+
+
 @pytest.mark.parametrize(
     ("model", "reasoning_strength"),
     (
@@ -84,14 +98,14 @@ def test_deepseek_0731_routes_by_model_id_apply_route_profiles(
         ("glimmer?reasoning=high", "high"),
     ),
 )
-def test_muse_glimmer_together_applies_top_level_effort(
+def test_muse_glimmer_deepinfra_applies_top_level_effort(
     model: str,
     reasoning_strength: str,
 ) -> None:
     request = _factory_request(model)
     extra_body = request.get("extra_body")
 
-    assert request["model"] == "meta-models/Muse-Glimmer-30B:together"
+    assert request["model"] == "meta-models/Muse-Glimmer-30B:deepinfra"
     assert request["temperature"] == 1.0
     assert request["top_p"] == 0.95
     assert "max_tokens" not in request
@@ -99,9 +113,77 @@ def test_muse_glimmer_together_applies_top_level_effort(
     assert extra_body == {"top_k": 64}
 
 
-@pytest.mark.parametrize("model", ["glimmer", "hf.meta-models/Muse-Glimmer-30B:novita"])
 @pytest.mark.parametrize(
-    "query, window", [("", 98_304), ("?max_tokens=4096", 126_976)], ids=["default", "explicit-cap"]
+    ("model", "thinking", "ptc"),
+    [
+        ("cascade3", True, True),
+        ("cascade3?reasoning=off&ptc=off", False, False),
+        ("hf.nvidia/nemotron-labs-cascade-3-30b-a3b", True, True),
+    ],
+)
+def test_cascade_3_dedicated_endpoint(model: str, thinking: bool, ptc: bool) -> None:
+    resolved = ModelFactory.resolve_model_spec(model)
+    assert resolved.context_window == 1_048_576
+    assert resolved.resolve_ptc_enabled() is ptc
+    llm = ModelFactory.create_factory_for_resolved_model(resolved)(
+        agent=LlmAgent(AgentConfig(name="cascade-3")),
+        context=Context(
+            config=Settings(
+                hf=HuggingFaceSettings(base_url="https://test.endpoints.huggingface.cloud/v1")
+            )
+        ),
+    )
+    assert isinstance(llm, HuggingFaceLLM)
+    request = llm._prepare_api_request(
+        [{"role": "user", "content": "hello"}], None, llm.default_request_params
+    )
+    assert request["model"] == "nvidia/Nemotron-Labs-Cascade-3-30B-A3B"
+    assert request["extra_body"]["chat_template_kwargs"] == {"enable_thinking": thinking}
+    assert "reasoning_effort" not in request
+    assert "max_tokens" not in request
+    if model.startswith("cascade3"):
+        assert request["temperature"] == 1.0
+        assert request["top_p"] == 0.95
+    assert llm._preserves_raw_reasoning_history(request["model"])
+
+
+@pytest.mark.parametrize("suffix", ["", "-NVFP4"])
+def test_glimmer_15_dedicated_endpoint_defaults_and_overrides(suffix: str) -> None:
+    wire_id = f"meta-models/Muse-Glimmer-1.5-30B{suffix}"
+    model = f"hf.{wire_id.lower()}"
+    resolved = ModelFactory.resolve_model_spec(model)
+    assert resolved.context_window == 1_048_576
+    assert resolved.model_params is not None
+    assert {"image/png", "video/mp4"} <= set(resolved.model_params.tokenizes)
+    assert resolved.resolve_ptc_enabled() is False
+    assert ModelFactory.resolve_model_spec(f"{model}?ptc=on").resolve_ptc_enabled() is True
+    llm = ModelFactory.create_factory_for_resolved_model(resolved)(
+        agent=LlmAgent(AgentConfig(name="glimmer-15")),
+        context=Context(
+            config=Settings(
+                hf=HuggingFaceSettings(base_url="https://test.endpoints.huggingface.cloud/v1")
+            )
+        ),
+    )
+    assert isinstance(llm, HuggingFaceLLM)
+    request = llm._prepare_api_request(
+        [{"role": "user", "content": "hello"}], None, llm.default_request_params
+    )
+    assert request["model"] == wire_id
+    assert request["extra_body"]["chat_template_kwargs"] == {"reasoning_effort": "xhigh"}
+    assert "max_tokens" not in request
+    assert llm._preserves_raw_reasoning_history(wire_id)
+
+
+@pytest.mark.parametrize(
+    "model, query, window",
+    [
+        ("glimmer", "", 114_688),
+        ("glimmer", "?max_tokens=100000", 114_688),
+        ("glimmer", "?max_tokens=4096", 126_976),
+        ("hf.meta-models/Muse-Glimmer-30B:novita", "", 98_304),
+        ("hf.meta-models/Muse-Glimmer-30B:novita", "?max_tokens=4096", 126_976),
+    ],
 )
 def test_muse_glimmer_effective_prompt_context_window(model: str, query: str, window: int) -> None:
     agent = LlmAgent(AgentConfig(name="router-profile-test"))
@@ -115,7 +197,7 @@ def test_muse_glimmer_effective_prompt_context_window(model: str, query: str, wi
     [
         "glimmer",
         "hf.meta-models/Muse-Glimmer-30B:novita",
-        "Inkling 2 Small (together)",
+        "hf.thinkingmachines/Inkling-2-Small:together",
         "inkling",
         "hf.thinkingmachines/Inkling-2-Small:deepinfra",
         "hf.thinkingmachines/Inkling-2-Small",
@@ -123,6 +205,51 @@ def test_muse_glimmer_effective_prompt_context_window(model: str, query: str, wi
 )
 def test_route_preserves_explicit_max_tokens(model: str) -> None:
     assert _factory_request(f"{model}?max_tokens=4096")["max_tokens"] == 4096
+
+
+@pytest.mark.parametrize("model, limit", [("glimmer", 16_384), ("minimax2.5", 58_982)])
+def test_hf_backend_caps_explicit_output_without_forcing_default(model: str, limit: int) -> None:
+    assert "max_tokens" not in _factory_request(model)
+    assert _factory_request(f"{model}?max_tokens=100000")["max_tokens"] == limit
+    assert _factory_request(f"{model}?max_tokens=4096")["max_tokens"] == 4096
+
+
+@pytest.mark.parametrize("alias", ["minimax2.5", "glm5", "glimmer"])
+def test_hf_explicit_window_drives_usage_and_compaction(alias: str) -> None:
+    model = f"{alias}?context_window=32k&compaction=client&compact_at=80%"
+    llm = ModelFactory.create_factory(model)(agent=LlmAgent(AgentConfig(name="window")))
+    assert isinstance(llm, HuggingFaceLLM)
+    window = llm.usage_accumulator.context_window_size
+    assert window == llm.resolved_model.context_window == 32_000
+    assert compaction_trigger_tokens(llm, CompactionSettings(), window) == 25_600
+
+
+def test_hf_backend_limits_reach_picker_and_active_model_without_changing_other_routes() -> None:
+    resolved = ModelFactory.resolve_model_spec("minimax2.5")
+    assert resolved.context_window == 65_536
+    assert resolved.max_output_tokens == 58_982
+    assert ModelFactory.resolve_model_spec("glimmer").max_output_tokens == 16_384
+    assert ModelFactory.resolve_model_spec("minimax2.5:novita").context_window == 202_752
+
+    # A configuration default is only known when binding the LLM.
+    llm = HuggingFaceLLM(
+        context=Context(config=Settings(hf=HuggingFaceSettings(default_provider="digitalocean"))),
+        model="MiniMaxAI/MiniMax-M2.5",
+    )
+    assert llm.model_info.context_window == llm.usage_accumulator.context_window_size == 65_536
+    assert llm.resolved_model.max_output_tokens == 58_982
+
+
+def test_glimmer_outbound_clamp_does_not_reserve_output_twice() -> None:
+    llm = ModelFactory.create_factory("glimmer?max_tokens=16384")(
+        agent=LlmAgent(AgentConfig(name="glimmer"))
+    )
+    assert isinstance(llm, HuggingFaceLLM)
+    # Estimated ~106k prompt + safety margin + 16k output fits the full 131k window.
+    request = llm._prepare_api_request(
+        [{"role": "user", "content": " hello" * 62_000}], None, llm.default_request_params
+    )
+    assert request["max_tokens"] == 16_384
 
 
 def test_muse_glimmer_other_backend_omits_default_max_tokens() -> None:
@@ -135,9 +262,9 @@ def test_muse_glimmer_other_backend_omits_default_max_tokens() -> None:
 @pytest.mark.parametrize(
     ("model", "reasoning_effort"),
     (
-        ("Inkling 2 Small (together)", "high"),
-        ("Inkling 2 Small (together)?reasoning=low", "low"),
-        ("Inkling 2 Small (together)?reasoning=minimal", "minimal"),
+        ("hf.thinkingmachines/Inkling-2-Small:together", "high"),
+        ("hf.thinkingmachines/Inkling-2-Small:together?reasoning=low", "low"),
+        ("hf.thinkingmachines/Inkling-2-Small:together?reasoning=minimal", "minimal"),
         ("hf.thinkingmachines/Inkling-2-Small:together?reasoning=max", "max"),
         ("hf.thinkingmachines/inkling-2-small:together", "high"),
     ),
@@ -222,7 +349,7 @@ def test_inkling_deepinfra_and_unpinned_request_contract(
 def test_inkling_deepinfra_clamps_max_tokens_to_the_backend_output_cap() -> None:
     """DeepInfra stops at 65,536 output tokens whatever is requested; Together does not."""
     assert _factory_request("inkling?max_tokens=100000")["max_tokens"] == 65_536
-    together = _factory_request("Inkling 2 Small (together)?max_tokens=100000")
+    together = _factory_request("hf.thinkingmachines/Inkling-2-Small:together?max_tokens=100000")
     assert together["max_tokens"] == 100_000
 
 
@@ -337,7 +464,11 @@ def test_inkling_custom_endpoint_uses_direct_profile_and_openai_streaming(
     (
         # Maintainer decision: DeepInfra is the default Inkling backend.
         ("inkling", "thinkingmachines/Inkling-2-Small:deepinfra", "manual"),
-        ("Inkling 2 Small (together)", "thinkingmachines/Inkling-2-Small:together", "openai"),
+        (
+            "hf.thinkingmachines/Inkling-2-Small:together",
+            "thinkingmachines/Inkling-2-Small:together",
+            "openai",
+        ),
     ),
 )
 def test_inkling_aliases_select_backend_and_stream_path(
@@ -961,7 +1092,7 @@ def test_deepseek_v41_hf_model_profile_fallback(backend: str, query: str, effort
     request = _factory_request(f"hf.{wire_model}{query}")
 
     assert request["model"] == wire_model
-    if backend == ":novita":
+    if backend in {":novita", ":fireworks-ai"}:
         assert "max_tokens" not in request
     else:
         assert request["max_tokens"] == 393_216
@@ -980,13 +1111,28 @@ def test_deepseek_v41_hf_model_profile_fallback(backend: str, query: str, effort
         ("?reasoning=off", "none"),
     ),
 )
-def test_deepseek_f1017_novita_request_contract(query: str, effort: str) -> None:
+@pytest.mark.parametrize(
+    "route, max_tokens",
+    (
+        ("1017:novita", None),
+        ("1017:fireworks-ai", 393_216),
+        ("1214:fireworks-ai", None),
+        ("1214:coreweave", None),
+        ("1214", None),
+    ),
+)
+def test_deepseek_dated_flash_request_contract(
+    query: str, effort: str, route: str, max_tokens: int | None
+) -> None:
     # Lowercase input must reach the case-sensitive provider with its canonical ID.
-    request = _factory_request(f"hf.deepseek-ai/deepseek-v4.1-flash-1017:novita{query}")
+    request = _factory_request(f"hf.deepseek-ai/deepseek-v4.1-flash-{route}{query}")
 
-    assert request["model"] == "deepseek-ai/DeepSeek-V4.1-Flash-1017:novita"
+    assert request["model"] == f"deepseek-ai/DeepSeek-V4.1-Flash-{route}"
     assert request["reasoning_effort"] == effort
-    assert "max_tokens" not in request
+    if max_tokens is None:
+        assert "max_tokens" not in request
+    else:
+        assert request["max_tokens"] == max_tokens
     assert "max_completion_tokens" not in request
     assert "extra_body" not in request
 
@@ -1059,8 +1205,9 @@ def _structured_phase_request(
 @pytest.mark.parametrize(
     ("model", "deferred", "max_tokens"),
     (
-        ("deepseek-hf", True, 393_216),
-        ("deepseek-hf?structured_tools=always", False, 393_216),
+        ("deepseek-hf", True, None),
+        ("deepseek-hf-coreweave", True, None),
+        ("deepseek-hf?structured_tools=always", False, None),
         ("deepseek41-hf", True, None),
         ("deepseek-v41-hf", True, None),
         ("deepseek41-hf?structured_tools=always", False, None),
@@ -1094,11 +1241,14 @@ def test_deepseek_flash_hf_structured_request_phases(
 @pytest.mark.parametrize(
     ("model", "policy"),
     (
-        # HF routes from the 2026-11-15 sweep: one per family.
-        ("GLM 5.3 (novita)", "defer"),
+        ("GLM 5.4 (primeintellect)", "defer"),
+        ("GLM 5.4 (modal)", "defer"),
+        ("GLM 5.3 (deepinfra)", "defer"),
         ("glm5", "defer"),
         ("kimi26", "defer"),
         ("minimax2.5", "defer"),
+        ("glimmer", "defer"),
+        ("hy4", "defer"),
         # Native providers share the catalog constants and keep their policy.
         ("zai.glm-5.3", "always"),
         ("moonshot.moonshotai/kimi-k2.6", "no_tools"),
@@ -1148,7 +1298,14 @@ def test_structured_with_tool_request_model_override_keeps_provider_policy(
     (
         # Novita rejects (GLM 5, MiniMax M2.5) or ignores (Kimi K2.6) json_schema.
         ("glm5", "json_object"),
-        ("minimax2.5", "json_object"),
+        ("hf.MiniMaxAI/MiniMax-M2.5:novita", "json_object"),
+        ("minimax2.5", "json_schema"),
+        ("glimmer", "json_object"),
+        ("glm", "json_schema"),
+        ("glm53", "json_schema"),
+        ("hf.zai-org/GLM-5.4:baseten", "json_object"),
+        ("glm53flash", "json_schema"),
+        ("hf.zai-org/GLM-5.3:together", "json_object"),
         ("hf.moonshotai/Kimi-K2.6:novita", "json_object"),
         ("hf.zai-org/GLM-5:together", "json_schema"),
         ("hf.moonshotai/Kimi-K2.6:together", "json_schema"),
@@ -1204,7 +1361,8 @@ async def test_deepseek_flash_hf_image_input_reaches_wire_only_from_v41(
 @pytest.mark.asyncio
 async def test_deepseek_f1017_novita_image_stream_cumulative_usage() -> None:
     agent = LlmAgent(AgentConfig(name="router-profile-test"))
-    llm = ModelFactory.create_factory("deepseek-hf")(agent=agent)
+    model = "deepseek-ai/DeepSeek-V4.1-Flash-1017:novita"
+    llm = ModelFactory.create_factory(f"hf.{model}")(agent=agent)
     assert isinstance(llm, HuggingFaceLLM)
     # Synthetic values/text based only on the sanitised conformance report (D11),
     # not captured traces: role-only lead, reasoning then text, usage on every chunk,
@@ -1246,7 +1404,6 @@ async def test_deepseek_f1017_novita_image_stream_cumulative_usage() -> None:
         for index, delta in enumerate(deltas)
     ]
     # Use the selected SDK stream path, not the manual accumulator.
-    model = "deepseek-ai/DeepSeek-V4.1-Flash-1017:novita"
     completion, reasoning = await llm._process_stream(_stream_chunks(chunks), model)
 
     assert completion.choices[0].message.content == "A blue square."
@@ -1271,13 +1428,11 @@ async def test_deepseek_f1017_novita_image_stream_cumulative_usage() -> None:
     assert turn.timing is None
 
 
-@pytest.mark.parametrize(
-    "alias", ("deepseek41-hf", "deepseek-v41-hf", "DeepSeek V4.1 Flash (novita)")
-)
+@pytest.mark.parametrize("alias", ("deepseek41-hf", "deepseek-v41-hf"))
 def test_deepseek_v41_hf_alias_request(alias: str) -> None:
     request = _factory_request(f"{alias}?reasoning=low&max_tokens=128")
 
-    assert request["model"] == "deepseek-ai/DeepSeek-V4.1-Flash:novita"
+    assert request["model"] == "deepseek-ai/DeepSeek-V4.1-Flash:fireworks-ai"
     assert request["reasoning_effort"] == "low"
     assert request["max_tokens"] == 128
 
@@ -1302,6 +1457,8 @@ def test_deepseek_v41_configured_backend_uses_model_profile(backend: str) -> Non
     (
         "deepseek-ai/DeepSeek-V4-Flash-0731:together",
         "deepseek-ai/DeepSeek-V4.1-Flash:novita",
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214:fireworks-ai",
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214:coreweave",
     ),
 )
 @pytest.mark.parametrize("limit", (None, 4096, 393216))
@@ -1343,6 +1500,8 @@ def test_scaleway_deepseek_uses_backend_context_for_compaction(explicit_backend:
         "deepseek-ai/DeepSeek-V4-Flash-0731:together",
         "deepseek-ai/DeepSeek-V4-Flash-0731:deepinfra",
         "deepseek-ai/DeepSeek-V4.1-Flash:novita",
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214:fireworks-ai",
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214:coreweave",
     ),
 )
 def test_deepseek_route_defaults_preserve_per_call_output_override(model: str) -> None:
@@ -1372,7 +1531,7 @@ def test_routed_toggles_use_only_top_level_effort(model: str, setting: str | Non
         "glm52",
         "glimmer",
         "inkling",
-        "Inkling 2 Small (together)",
+        "hf.thinkingmachines/Inkling-2-Small:together",
         "deepseek41-hf",
         "hf.zai-org/GLM-5.3:zai-org",
         "hf.zai-org/GLM-5.3-Flash:zai-org",
@@ -1385,8 +1544,8 @@ def test_routed_effort_ladders_reach_wire_without_backend_controls(model: str) -
     for setting in (None, *spec.allowed_efforts):
         request = _factory_request(model + (f"?reasoning={setting}" if setting else ""))
         expected = setting or spec.default.value
-        if model == "glm52" and expected == "minimal":
-            expected = "none"
+        if model == "glm52":
+            expected = {"minimal": "none", "max": "xhigh"}.get(expected, expected)
         assert request["reasoning_effort"] == expected
         extra = request.get("extra_body", {})
         assert isinstance(extra, dict)
@@ -1406,9 +1565,10 @@ def test_glm52_disabled_efforts_use_none(setting: str) -> None:
     "model, lowest",
     (
         ("inkling", "minimal"),
-        ("Inkling 2 Small (together)", "minimal"),
+        ("hf.thinkingmachines/Inkling-2-Small:together", "minimal"),
         ("hf.thinkingmachines/Inkling-2-Small", "minimal"),
         ("deepseek41-hf", "low"),
+        ("glm54", "low"),
         ("glm53", "low"),
         ("glm53flash", "low"),
         ("kimi", "low"),
@@ -1554,9 +1714,9 @@ def test_disable_capable_hf_routes_keep_reasoning_disabled(
 )
 def test_beam_request_contract(query: str, effort: str) -> None:
     # Lowercase input must recover the case-sensitive HF wire identifier.
-    request = _factory_request(f"hf.reflection/beam-1.0-501b-a23b:together{query}")
+    request = _factory_request(f"hf.reflection/beam-1.0-501b-a23b:reflection{query}")
 
-    assert request["model"] == "reflection/Beam-1.0-501B-A23B:together"
+    assert request["model"] == "reflection/Beam-1.0-501B-A23B:reflection"
     assert request["reasoning_effort"] == effort
     assert "max_tokens" not in request
     assert "max_completion_tokens" not in request

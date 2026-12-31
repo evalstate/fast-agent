@@ -19,11 +19,12 @@ When running a **fast-agent** application (typically `uv run agent.py`), you hav
 
 | Option | Description | Example |
 |--------|-------------|---------|
-| `--model MODEL` | Override the default model for the agent | `--model gpt-4o` |
+| `--model MODEL` | Override the default model for the agent | `--model "$MODEL"` |
 | `--agent AGENT` | Specify which agent to use (default: "default") | `--agent researcher` |
 | `-m, --message MESSAGE` | Send a single message to the agent and exit | `--message "Hello world"` |
 | `-p, --prompt-file <path-or-uri>` | Load and apply a prompt file from a path, HTTP(S) URL, `file://` URI, or `hf://` URI | `--prompt-file conversation.txt` |
 | `--quiet` | Disable progress display, tool and message logging | `--quiet` |
+| `--tui` | Use the classic interactive interface (removed in 0.12.0) | `--tui` |
 | `--version` | Show version and exit | `--version` |
 | `--transport {http,stdio,acp,a2a}` | Transport protocol; enabling it also turns on server mode | `--transport http` |
 | `--port PORT` | Port for HTTP server (default: 8000) | `--port 8080` |
@@ -35,19 +36,23 @@ When running a **fast-agent** application (typically `uv run agent.py`), you hav
 | `--dump DIR` | Export loaded agents as Markdown AgentCards | `--dump ./agent-cards` |
 | `--dump-yaml DIR` | Export loaded agents as YAML AgentCards | `--dump-yaml ./agent-cards` |
 
-`--transport` implies server mode when running a Python module directly. Without `--transport`, the module runs in interactive/message mode.
+`--transport` implies server mode when running a Python module directly. Without
+`--transport`, the module runs in interactive/message mode. One-shot script runs
+with `-m` or `-p` can use Live scrollback on a capable terminal; a script's
+redirected output is unchanged. For the packaged CLI's output rules, see
+[`fast-agent go`](go_command.md#terminal-display).
 
 ### Examples
 
 ```bash
-# Run interactively with specified model
-uv run agent.py --model sonnet
+# Run interactively with the model string in the MODEL shell variable
+uv run agent.py --model "$MODEL"
 
 # Run specific agent
 uv run agent.py --agent researcher
 
 # Run with specific agent and model
-uv run agent.py --agent researcher --model gpt-4o
+uv run agent.py --agent researcher --model "$MODEL"
 
 # Send a message to an agent and exit
 uv run agent.py --agent summarizer --message "Summarize this document"
@@ -82,12 +87,32 @@ This is particularly useful when:
 - Building GUI applications where command line arguments aren't relevant
 - Creating applications with custom argument parsing requirements
 
+For the classic prompt from Python during 0.11.x, call
+`await agent.interactive(live=False)` on the agent app.
+
 
 ## fast-agent go Command
 
-The `fast-agent go` command lets you run an interactive agent directly without creating a Python file. Read the guide [here](go_command/)
+The `fast-agent go` command runs interactive agents and one-shot prompts
+without creating a Python file. On a capable interactive terminal it defaults
+to Live fullscreen; use `--live-mode scrollback` for native terminal history
+or `--tui` for the classic interactive interface during 0.11.x. See the
+[`go` terminal display options](go_command.md#terminal-display).
 
 For ephemeral runs with no implicit home side effects, use `--no-home`.
+
+To [connect directly to a model endpoint](go_command.md#connecting-directly-to-a-model-endpoint-model-url):
+
+```bash
+# Auto-configure a vLLM, llama.cpp, or OpenAI-compatible endpoint by URL
+fast-agent --model-url http://localhost:8000
+
+# Opt in to Responses on a server that supports it (default: Chat Completions)
+fast-agent --model-url http://localhost:8000 --model-api responses --model '?reasoning=high'
+
+# Read the endpoint token from an environment variable
+fast-agent --model-url "https://<endpoint>.endpoints.huggingface.cloud" --model-api-key-env HF_TOKEN
+```
 
 Select a configured execution environment with `--environment` / `-E`:
 
@@ -118,8 +143,8 @@ For card-based loading and the distinction between `--agent-cards` and `--card-t
 
 ## fast-agent export Command
 
-Use `fast-agent export` to list persisted sessions or export one as a Codex-style
-JSONL trace.
+Use `fast-agent export` to list saved sessions or export one as a Codex-style
+JSONL trace or an [ATIF v1.8 trajectory](../guides/agent-traces.md#export-atif-v18).
 
 ```bash
 # List recent sessions
@@ -185,10 +210,6 @@ fast-agent model doctor
 # Connect directly to a running local llama.cpp server (probes :9931 then :8080)
 fast-agent local
 fast-agent --local --attach screenshot.png -m "Describe this image"
-
-# Auto-configure a vLLM, llama.cpp, or OpenAI-compatible endpoint by URL
-fast-agent --model-url http://localhost:8000
-fast-agent --model-url "https://<endpoint>.endpoints.huggingface.cloud" --model-api-key-env HF_TOKEN
 
 # Interactively discover llama.cpp models (probes LLAMA_ARG_HOST/PORT, :9931, :8080 when --url is omitted)
 fast-agent model llamacpp

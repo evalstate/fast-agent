@@ -467,11 +467,10 @@ def show_image_gen_startup(
         )
 
 
-def show_live_tui_hint() -> None:
+def show_legacy_tui_notice() -> None:
     rich_print(
-        "[yellow]Experimental:[/yellow] "
-        "[dim]Try the new live view with[/dim] "
-        "[cyan]fast-agent -x --live[/cyan]"
+        "[yellow]Legacy TUI:[/yellow] "
+        "[dim]Will be removed in 0.12.0. Live is now the default on supported terminals.[/dim]"
     )
 
 
@@ -503,7 +502,7 @@ __all__ = [
     "show_fast_agent_home_summary",
     "show_image_gen_startup",
     "show_input_help_banner",
-    "show_live_tui_hint",
+    "show_legacy_tui_notice",
     "show_model_shortcut_hints",
     "show_shell_startup",
     "show_stop_hint_message",

@@ -724,7 +724,11 @@ def test_refresh_rotates_and_persists(
     [
         httpx.Response(400, text=TOKEN),
         httpx.Response(302, headers={"Location": "https://example.invalid/"}),
-        httpx.Response(200, json={"error": TOKEN, "error_description": TOKEN}),
+        httpx.Response(200, json={"error": "temporarily_unavailable", "error_description": TOKEN}),
+        httpx.Response(400, json={"error": "slow_down"}),
+        httpx.Response(429, json={"error": TOKEN}),
+        httpx.Response(503, json={"error": TOKEN}),
+        httpx.Response(401, json={"access_token": TOKEN, "token_type": "bearer"}),
         httpx.Response(200, text=TOKEN),
         token_response(refresh_token=""),
         httpx.ReadTimeout(TOKEN),
@@ -834,7 +838,42 @@ def test_no_refresh_network(
     assert not refresh_http
 
 
-@pytest.mark.parametrize("error_code", ["bad_refresh_token", "invalid_grant", "expired_token"])
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [200, 400])
+async def test_picker_reauthenticates_after_unrecognized_refresh_rejection(
+    monkeypatch: pytest.MonkeyPatch, github: GitHub, clock: Clock, status: int
+) -> None:
+    from fast_agent.cli.runtime.copilot_activation import activate_copilot
+    from fast_agent.config import CopilotSettings
+    from fast_agent.ui.model_picker import _preflight_copilot_auth
+
+    credentials.save_oauth_credential(
+        "copilot",
+        OAuthCredential(access_token="old-secret", refresh_token="refresh-secret", expires_at=1),
+    )
+    client_type = httpx.Client
+    monkeypatch.setattr(
+        oauth.httpx,
+        "Client",
+        lambda **kwargs: client_type(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(status, json={"error": "unknown_rejection"})
+            ),
+            **kwargs,
+        ),
+    )
+    github.responses.extend([device_response(), token_response()])
+
+    assert not await _preflight_copilot_auth({})
+    assert not github.requests
+    assert await activate_copilot(CopilotSettings())
+    assert oauth.get_copilot_access_token() == TOKEN
+    assert not github.responses
+
+
+@pytest.mark.parametrize(
+    "error_code", ["bad_refresh_token", "invalid_grant", "expired_token", TOKEN]
+)
 def test_rejected_refresh_requires_login_without_deleting_credentials(
     monkeypatch: pytest.MonkeyPatch, auth_file: Path, error_code: str
 ) -> None:
@@ -853,6 +892,9 @@ def test_rejected_refresh_requires_login_without_deleting_credentials(
             **kwargs,
         ),
     )
-    with pytest.raises(oauth.CopilotAuthenticationError):
+    with pytest.raises(
+        oauth.CopilotAuthenticationError, match="auth provider login copilot"
+    ) as error:
         oauth.get_copilot_credential()
+    assert_safe(error.value, "refresh-secret")
     assert auth_file.read_bytes() == original

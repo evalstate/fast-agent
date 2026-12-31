@@ -37,6 +37,7 @@ from mcp_types import (
     Implementation,
     TextContent,
 )
+from pydantic import RootModel
 
 from fast_agent.mcp.tasks_extension import (
     GET_TASK_RESULT_ADAPTER,
@@ -62,8 +63,6 @@ from fast_agent.mcp.tasks_extension import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-
-    from mcp.shared.dispatcher import CallOptions
 
 PLAYGROUND_DIR = Path(__file__).resolve().parents[3] / "examples" / "mcp" / "tasks" / "playground"
 PROTOCOL_VERSION = "2026-07-28"
@@ -153,10 +152,8 @@ async def _call_tool_raw_task(
 ) -> tuple[dict[str, Any], ModernCreateTaskResult]:
     """Send ``tools/call`` and return both the raw JSON dict and validated ModernCreateTaskResult."""
     req = CallToolRequest(params=CallToolRequestParams(name=name, arguments=arguments))
-    data = req.model_dump(by_alias=True, mode="json", exclude_none=True)
-    opts: CallOptions = {}
-    client.session._stamp(data, opts)
-    raw = await client.session._dispatcher.send_raw_request("tools/call", data["params"], opts)
+    # Let the session stamp routing headers, but preserve absent fields vs. explicit nulls.
+    raw = (await client.session.send_request(req, RootModel[dict[str, Any]])).root
     return raw, ModernCreateTaskResult.model_validate(raw)
 
 

@@ -171,6 +171,25 @@ def test_deepseek_catalog_exposes_native_responses_models() -> None:
     assert aliases == ["DeepSeek V4.1 Flash", "DeepSeek V4 Pro"]
 
 
+def test_glm54_routes_remain_distinct_in_hf_picker() -> None:
+    entries = ModelSelectionCatalog.list_current_entries(Provider.HUGGINGFACE)
+    default, alternative = [entry for entry in entries if entry.alias.startswith("GLM 5.4 (")]
+    assert default.model == BUILTIN_MODEL_ALIASES["glm"]
+    assert alternative.model == "hf.zai-org/GLM-5.4:modal"
+
+
+def test_deepseek_flash_routes_are_distinct_in_hf_picker() -> None:
+    entries = ModelSelectionCatalog.list_current_entries(Provider.HUGGINGFACE)
+    default, alternative = [entry for entry in entries if entry.alias.startswith("deepseek-hf")]
+    assert default.alias == "deepseek-hf"
+    assert alternative.alias == "deepseek-hf-coreweave"
+    assert default.display_label != alternative.display_label
+    for entry, backend in ((default, "fireworks-ai"), (alternative, "coreweave")):
+        model = ModelFactory.resolve_model_spec(entry.alias)
+        assert model.provider == Provider.HUGGINGFACE
+        assert model.wire_model_name == f"deepseek-ai/DeepSeek-V4.1-Flash-1214:{backend}"
+
+
 def test_non_current_aliases_are_listed_but_not_current() -> None:
     for provider in Provider:
         current_aliases = ModelSelectionCatalog.list_current_aliases(provider)
@@ -271,6 +290,23 @@ def test_configured_providers_reads_anthropic_vertex_env_only_setup(
     assert Provider.ANTHROPIC_VERTEX in providers
 
 
+def test_configured_providers_distinguishes_google_key_from_vertex_adc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "fast_agent.llm.provider.google.vertex_config.google_vertex_ready",
+        lambda _: (True, None),
+    )
+    config = {"google": {"api_key": "test-google-key"}}
+
+    assert {Provider.GOOGLE, Provider.GOOGLE_VERTEX} <= set(
+        ModelSelectionCatalog.configured_providers(config)
+    )
+    assert Provider.GOOGLE_VERTEX not in ModelSelectionCatalog.configured_providers(
+        config, defer_adc=True
+    )
+
+
 def test_configured_providers_reads_environment_keys() -> None:
     original = os.environ.get("OPENAI_API_KEY")
 
@@ -345,11 +381,44 @@ def test_google_catalog_exposes_curated_and_fast_models() -> None:
     assert ModelSelectionCatalog.list_all_models(Provider.GOOGLE)
 
 
-def test_google_picker_leads_with_the_gemini4_short_aliases() -> None:
+def test_anthropic_vertex_catalog_recommends_sonnet_first() -> None:
+    entries = ModelSelectionCatalog.list_current_entries(Provider.ANTHROPIC_VERTEX)
+
+    assert entries[0].alias == "anthropic-vertex.sonnet"
+    assert entries[0].display_label == "Claude Sonnet 5.6 · Vertex"
+    assert entries[0].model == "anthropic-vertex.claude-sonnet-5-6"
+    assert [entry.alias for entry in entries if entry.fast] == ["anthropic-vertex.haiku"]
+    for entry in entries:
+        resolved = ModelFactory.resolve_model_spec(entry.alias)
+        assert resolved.provider is Provider.ANTHROPIC_VERTEX
+        assert f"anthropic-vertex.{resolved.wire_model_name}" == entry.model
+
+
+def test_anthropic_vertex_catalog_lists_publisher_ids_not_direct_snapshots() -> None:
+    models = ModelSelectionCatalog.list_all_models(Provider.ANTHROPIC_VERTEX)
+    assert "anthropic-vertex.claude-haiku-4-5@20251001" in models
+    assert "anthropic-vertex.claude-haiku-4-5-20251001" not in models
+    for entry in ModelSelectionCatalog.list_current_entries(Provider.ANTHROPIC_VERTEX):
+        assert entry.model in models
+
+
+def test_vertex_default_is_neon_without_changing_developer_api() -> None:
+    first = ModelSelectionCatalog.list_entries(Provider.GOOGLE_VERTEX)[0]
+    assert first.alias == "google-vertex.neon"
+    assert first.model == "google-vertex.gemini-4-neon"
+    for alias in ("google-vertex.gemini", "google-vertex/gemini", first.alias):
+        resolved = ModelFactory.resolve_model_spec(alias)
+        assert resolved.provider is Provider.GOOGLE_VERTEX
+        assert resolved.wire_model_name == "gemini-4-neon"
+    assert ModelFactory.resolve_model_spec("gemini").wire_model_name == "gemini-helium"
+
+
+def test_google_picker_leads_with_the_gemini_short_aliases() -> None:
     entries = ModelSelectionCatalog.list_entries(Provider.GOOGLE)
     current_entries = [entry for entry in entries if entry.current]
 
-    assert [entry.alias for entry in current_entries[:4]] == ["carbon", "neon", "hydrogen", "argon"]
+    assert [entry.alias for entry in current_entries[:4]] == ["carbon", "neon", "helium", "argon"]
+    assert all(entry.alias != "hydrogen" for entry in entries)
     legacy_flash = next(entry for entry in entries if entry.alias == "gemini38flash")
     assert legacy_flash.model == "google.gemini-3.8-flash"
     assert "$0.75/M input" in (legacy_flash.description or "")
@@ -361,8 +430,8 @@ def test_catalog_lists_legacy_aliases_when_configured() -> None:
     non_current_aliases = ModelSelectionCatalog.list_non_current_aliases(Provider.HUGGINGFACE)
 
     assert "kimi26" in current_aliases
-    assert "Kimi K3 (together)" in non_current_aliases
-    assert "Kimi K3 (together)" not in current_aliases
+    assert "Kimi K3 (fireworks-ai)" in non_current_aliases
+    assert "Kimi K3 (fireworks-ai)" not in current_aliases
 
 
 def test_list_all_models_for_provider() -> None:
@@ -493,12 +562,13 @@ def test_overlay_catalog_uses_explicit_environment_context(
     assert "ambientoverlay" not in current_aliases
 
 
-def test_opus_55_picker_defaults_and_limits() -> None:
+def test_current_opus_picker_defaults_and_limits() -> None:
     anthropic = ModelSelectionCatalog.list_current_models(Provider.ANTHROPIC)
     copilot = ModelSelectionCatalog.list_current_models(Provider.COPILOT)
-    assert "claude-opus-5-5" in anthropic
+    assert "claude-opus-5-6" in anthropic
     assert "copilot.claude-opus-5.5" in copilot
-    for model in ("claude-opus-5-5", "copilot.claude-opus-5.5"):
+    assert "copilot.claude-opus-5.6" in copilot
+    for model in ("claude-opus-5-6", "copilot.claude-opus-5.5", "copilot.claude-opus-5.6"):
         params = ModelDatabase.get_model_params(model)
         assert params is not None
         assert params.context_window == 1_000_000
@@ -518,11 +588,12 @@ def test_catalog_entries_resolve_to_known_models() -> None:
     assert unresolved == []
 
 
-def test_sonnet_55_picker_defaults_and_limits() -> None:
-    assert "claude-sonnet-5-5" in ModelSelectionCatalog.list_current_models(Provider.ANTHROPIC)
+def test_current_sonnet_picker_defaults_and_limits() -> None:
+    assert "claude-sonnet-5-6" in ModelSelectionCatalog.list_current_models(Provider.ANTHROPIC)
     copilot = ModelSelectionCatalog.list_current_models(Provider.COPILOT)
     assert "copilot.claude-sonnet-5.5" in copilot
-    for model in ("claude-sonnet-5-5", "copilot.claude-sonnet-5.5"):
+    assert "copilot.claude-sonnet-5.6" in copilot
+    for model in ("claude-sonnet-5-6", "copilot.claude-sonnet-5.6"):
         params = ModelDatabase.get_model_params(model)
         assert params is not None
         assert params.context_window == 1_000_000

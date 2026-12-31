@@ -55,6 +55,7 @@ class SessionHydrationPolicy:
     restore_usage: bool = True
     restore_prompt: bool = True
     restore_runtime_state: bool = True
+    active_model_override: str | None = None
 
     @classmethod
     def for_refresh(cls) -> "SessionHydrationPolicy":
@@ -217,7 +218,18 @@ class SessionHydrator:
                                     )
                                 )
 
+        active_name = snapshot.continuation.active_agent or fallback_agent_name
         for agent_name, agent_snapshot in agent_snapshots.items():
+            if effective_policy.active_model_override and agent_name == active_name:
+                # Restore history and tools, but not the previous provider's
+                # route or sampling defaults. Leave the checkpoint untouched.
+                agent_snapshot = agent_snapshot.model_copy(
+                    update={
+                        "model_spec": effective_policy.active_model_override,
+                        "model_overlay_refs": [],
+                        "request_settings": None,
+                    }
+                )
             await self._hydrate_agent(
                 session=session,
                 snapshot=snapshot,
@@ -1069,7 +1081,12 @@ class SessionHydrator:
         if not agent_snapshot.model_overlay_refs:
             return None
 
-        overlay_ref = agent_snapshot.model_overlay_refs[0].ref
+        ref = agent_snapshot.model_overlay_refs[0]
+        if ref.ephemeral_source:
+            # All ephemeral overlays from a connector share the same pseudo-path.
+            # Resolve by the saved alias, never the first overlay with this marker.
+            return agent_snapshot.model_spec
+        overlay_ref = ref.ref
         overlay_path = Path(overlay_ref).expanduser().resolve()
         source_path = agent.config.source_path
         start_path = source_path.parent if source_path is not None else Path.cwd()

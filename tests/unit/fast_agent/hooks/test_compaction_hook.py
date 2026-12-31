@@ -111,6 +111,83 @@ async def test_copied_auto_compaction_hook_uses_runner_agent(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mid_turn,suppress", [(True, False), (False, False), (False, True)])
+async def test_auto_summary_reuses_advertised_glimmer_schemas_without_relisting(
+    monkeypatch: pytest.MonkeyPatch, mid_turn: bool, suppress: bool
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from mcp_types import CallToolRequest, CallToolRequestParams, CallToolResult, Tool
+
+    from fast_agent.agents.tool_agent import ToolAgent
+    from fast_agent.agents.tool_runner import ToolRunner, ToolRunnerHooks
+    from fast_agent.history.compaction import is_compaction_message
+    from fast_agent.llm.provider.openai.llm_huggingface import HuggingFaceLLM
+    from fast_agent.mcp.prompt import Prompt
+
+    ctx = Context(
+        config=Settings(session_history=False, compaction=CompactionSettings(threshold=0.5))
+    )
+    llm = HuggingFaceLLM(context=ctx, model="meta-models/Muse-Glimmer-30B:together")
+    agent = ToolAgent(AgentConfig("glimmer"), context=ctx)
+    agent._llm = llm
+    agent.load_message_history([Prompt.user("old"), Prompt.assistant("reply")])
+    llm.usage_accumulator.set_context_window_size(10_000)
+    llm.usage_accumulator.set_context_estimate(9000)
+    tools = [
+        Tool(name=name, description="caller supplied", input_schema={"type": "object"})
+        for name in ("search", "lookup")
+    ]
+    run_tools = AsyncMock(
+        return_value=PromptMessageExtended(
+            role="user", content=[], tool_results={"id": CallToolResult(content=[])}
+        )
+    )
+    monkeypatch.setattr(agent, "run_tools", run_tools)
+    list_tools = AsyncMock()
+    monkeypatch.setattr(agent, "list_tools", list_tools)
+    if suppress:
+        monkeypatch.setattr(agent, "should_suppress_tools_for_structured_turn", lambda *_: True)
+
+    first = Prompt.assistant("done", stop_reason=LlmStopReason.END_TURN)
+    if mid_turn:
+        first = _tool_use_message()
+        first.tool_calls = {
+            "id": CallToolRequest(method="tools/call", params=CallToolRequestParams(name="search"))
+        }
+    replies = iter([first, Prompt.assistant("checkpoint"), Prompt.assistant("done")])
+    requests = []
+
+    async def generate(messages, request_params=None, tools=None):
+        requests.append(llm._openai_completion_request([], request_params, tools).arguments)
+        return next(replies)
+
+    monkeypatch.setattr(llm, "generate", generate)
+    runner = ToolRunner(
+        agent=agent,
+        tools=tools,
+        messages=[Prompt.user("current")],
+        hooks=ToolRunnerHooks(after_turn_complete=_auto_compaction_after_turn_hook(agent, None)),
+    )
+    await runner.until_done()
+
+    list_tools.assert_not_awaited()
+    assert run_tools.await_count == int(mid_turn)
+    assert any(is_compaction_message(m) for m in agent.message_history)
+    assert len(requests) == (3 if mid_turn else 2)
+    if suppress:
+        assert not requests[1].get("tools")
+        assert "tool_choice" not in requests[1]
+    else:
+        assert requests[1]["tools"] == requests[0]["tools"]
+        assert [t["function"]["name"] for t in requests[1]["tools"]] == ["search", "lookup"]
+        assert requests[1]["tool_choice"] == "none"
+        assert requests[0].get("tool_choice") != "none"
+        if mid_turn:
+            assert requests[2].get("tool_choice") != "none"
+
+
+@pytest.mark.asyncio
 async def test_mid_turn_auto_compaction_preserves_active_turn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

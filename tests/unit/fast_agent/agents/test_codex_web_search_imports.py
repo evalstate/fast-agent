@@ -1,10 +1,10 @@
-"""Non-Codex tool discovery must not load the OpenAI provider stack."""
+"""Non-Codex tool discovery must not load the provider or search stack."""
 
 import subprocess
 import sys
 
 
-def test_non_codex_tool_listing_and_stale_run_do_not_import_openai() -> None:
+def test_non_codex_tool_listing_and_stale_run_leave_search_stack_unloaded() -> None:
     result = subprocess.run(
         [
             sys.executable,
@@ -27,11 +27,12 @@ async def main():
         result = await CodexWebSearchAdapter(agent).run()
         assert result.is_error
         assert result.content[0].text == "Web search is disabled."
-    loaded = [name for name in sys.modules if (
-        name == "openai" or name.startswith("openai.")
-        or name.startswith("fast_agent.llm.provider.openai")
-    )]
-    assert not loaded, f"Non-Codex tool discovery loaded OpenAI: {loaded}"
+    unused = ("openai", "fast_agent.llm.provider.openai", "fast_agent.tools.web_search")
+    loaded = [
+        name for name in sys.modules
+        if any(name == root or name.startswith(root + ".") for root in unused)
+    ]
+    assert not loaded, f"Non-Codex tool discovery loaded the search stack: {loaded}"
 
 asyncio.run(main())
 """,

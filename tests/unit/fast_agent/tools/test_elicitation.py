@@ -1,4 +1,7 @@
 import json
+import subprocess
+import sys
+from textwrap import dedent
 
 import pytest
 
@@ -414,6 +417,29 @@ async def test_run_elicitation_form_rejects_more_than_seven_fields() -> None:
 
     with pytest.raises(ValueError, match="maximum allowed is 7"):
         await run_elicitation_form({"fields": fields}, agent_name="planner")
+
+
+def test_registering_elicitation_and_building_schema_needs_no_ui_or_server() -> None:
+    script = dedent("""\
+        import sys
+        from fast_agent.human_input import elicitation_handler
+        from fast_agent.tools.elicitation import (
+            get_elicitation_fastmcp_tool,
+            get_elicitation_input_callback,
+            get_elicitation_tool,
+        )
+
+        assert get_elicitation_input_callback() is not None
+        schema = get_elicitation_tool().input_schema
+        assert "prompt_toolkit" not in sys.modules
+        assert "fastmcp" not in sys.modules
+        assert "mcp.server" not in sys.modules
+        assert get_elicitation_fastmcp_tool().parameters == schema
+        """)
+    proc = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=False, timeout=30
+    )
+    assert proc.returncode == 0, proc.stderr
 
 
 def test_get_elicitation_tool_builds_sanitized_schema_without_refs() -> None:

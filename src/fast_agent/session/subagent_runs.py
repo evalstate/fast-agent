@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import ValidationError
 
+import fast_agent.trace as trace
 from fast_agent.constants import FAST_AGENT_SYNTHETIC_FINAL_CHANNEL, FAST_AGENT_USAGE
 from fast_agent.llm.pricing import aggregate_priced_attempts
 from fast_agent.llm.usage_tracking import TurnUsage, UsageLedger, UsageReport, UserTurnUsage
@@ -21,7 +22,11 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from fast_agent.session.session_manager import Session, SessionManager
-    from fast_agent.session.snapshot import SessionExecutionStatus, SessionSnapshot
+    from fast_agent.session.snapshot import (
+        SessionChildLinkSnapshot,
+        SessionExecutionStatus,
+        SessionSnapshot,
+    )
 
 type SessionLike = Session | StoredSession
 
@@ -121,6 +126,52 @@ def _is_hc_child_owned(parent: SessionLike, child: SessionLike) -> bool:
     return SessionLockStore(_sessions_dir_for_child(child.directory)).is_owned(child.directory)
 
 
+def _hc_status(
+    status: SessionExecutionStatus, *, owned: bool
+) -> SessionExecutionStatus | Literal["interrupted"]:
+    if owned and status == "completed":
+        return "running"
+    if not owned and status == "running":
+        return "interrupted"
+    return status
+
+
+def _trace_hc_worker(
+    link: SessionChildLinkSnapshot,
+    child_session_id: str,
+    status: SessionExecutionStatus | Literal["interrupted"],
+) -> None:
+    """Link cross-process sessions without importing worker histories or charging usage twice."""
+    if not trace.enabled():
+        return
+    if not all(
+        re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", value)
+        for value in (link.parent_session_id, child_session_id)
+    ):
+        return
+    terminal = link.hc_terminal_id
+    trace.note_changed(
+        "hc.worker",
+        key=f"{link.parent_session_id}:{child_session_id}",
+        parent_session_id=link.parent_session_id,
+        child_session_id=child_session_id,
+        terminal_id=terminal if terminal and re.fullmatch(r"t[0-9a-z]{1,16}", terminal) else None,
+        status=status,
+    )
+
+
+def trace_active_hc_worker(manager: SessionManager | None) -> None:
+    """Link a worker opened before CLI capture began, using its in-memory session only."""
+    if not trace.enabled() or manager is None:
+        return
+    child = manager.current_session
+    if child is None:
+        return
+    link = child.snapshot.execution.child_link
+    if link is not None and link.tool_name == "hc":
+        _trace_hc_worker(link, child.session_id, "running")
+
+
 def subagent_run_from_session(parent: SessionLike, child: SessionLike) -> SubagentRun | None:
     snapshot = _snapshot_of(child)
     link = snapshot.execution.child_link
@@ -139,10 +190,8 @@ def subagent_run_from_session(parent: SessionLike, child: SessionLike) -> Subage
     status: SessionExecutionStatus | Literal["interrupted"] = snapshot.execution.status
     if link.tool_name == "hc":
         owned = _is_hc_child_owned(parent, child)
-        if owned and status == "completed":
-            status = "running"
-        elif not owned and status == "running":
-            status = "interrupted"
+        status = _hc_status(snapshot.execution.status, owned=owned)
+        _trace_hc_worker(link, child.session_id, status)
 
     return SubagentRun(
         alias=alias,
@@ -444,6 +493,10 @@ def collect_hc_child_ledger_snapshots(
         running = snapshot.execution.status in ("running", "completed") and (
             manager.is_session_owned(child.directory)
         )
+        if link is not None and trace.enabled():
+            _trace_hc_worker(
+                link, child.session_id, _hc_status(snapshot.execution.status, owned=running)
+            )
         ledgers.append(
             HcChildLedgerSnapshot(
                 child_session_id=child.session_id,

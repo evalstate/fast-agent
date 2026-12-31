@@ -97,6 +97,10 @@ class HuggingFaceLLM(OpenAICompatibleLLM):
             # default during request shaping.
             self.set_reasoning_effort(None)
 
+    def clear(self, *, clear_prompts: bool = False) -> None:
+        super().clear(clear_prompts=clear_prompts)
+        self._image_fitter.reset_watermark()
+
     def set_reasoning_effort(self, setting: ReasoningEffortSetting | None) -> None:
         spec = self.reasoning_effort_spec
         if (
@@ -125,18 +129,31 @@ class HuggingFaceLLM(OpenAICompatibleLLM):
                         self._reasoning_disable_warning_emitted = True
         super().set_reasoning_effort(setting)
 
+    def _ensure_resolved_model_spec(self, provider: Provider) -> None:
+        super()._ensure_resolved_model_spec(provider)
+        # Direct construction and hf.default_provider can select the route at bind time.
+        spec = self._resolved_model_spec
+        profile = self._route_profile(self._model_name)
+        if profile and spec.model_params is not None:
+            params = profile.limit_model_params(spec.model_params)
+            if params is not spec.model_params:
+                self._resolved_model_spec = replace(spec, model_params=params)
+
     def _apply_prompt_context_window(self) -> None:
-        profile = self._route_profile(self.default_request_params.model)
-        if profile is None:
+        if self._explicit_context_window is not None:
             return
-        if profile.context_window is not None:
-            self._usage_accumulator.set_context_window_size(profile.context_window)
-        if profile.prompt_context_window is None:
+        profile = self._route_profile(self.default_request_params.model)
+        if profile is None or profile.prompt_context_window is None:
             return
         prompt_context_window = profile.prompt_context_window
         max_tokens = self.default_request_params.max_tokens
-        model_context_window = profile.context_window or self._resolved_model_spec.context_window
+        # Reserve output for compaction only. The outbound clamp subtracts the
+        # prompt itself and needs the full window, not the remaining prompt budget.
+        model_context_window = self._resolved_model_spec.context_window
+        self._context_window_override = model_context_window
         if max_tokens is not None and model_context_window is not None:
+            if profile.max_output_tokens is not None:
+                max_tokens = min(max_tokens, profile.max_output_tokens)
             prompt_context_window = max(model_context_window - max_tokens, 1)
         self._usage_accumulator.set_context_window_size(prompt_context_window)
 
@@ -232,30 +249,43 @@ class HuggingFaceLLM(OpenAICompatibleLLM):
         self, request: _OpenAICompletionRequest
     ) -> _OpenAICompletionResponse:
         if not self._uses_huggingface_router():
-            # The size limit is the router's; custom endpoints get requests unchanged.
+            # Custom endpoints use only the shared Chat image-count policy.
             return await super()._run_openai_completion_request(request)
         budget = self._image_budget()
         fitted, report = self._fit_request_images(request, budget)
+        self._record_image_fit(report, wire_format="chat_completions")
         try:
             return await super()._run_openai_completion_request(fitted)
         except APIStatusError as error:
             if error.status_code != 413 or not report.images:
                 raise
-            # The router's limit is on the body (~5 MB): shrink the image share and resend once.
+            # Shrink the body by dropping older images, without re-encoding survivors.
             sent = request_bytes(fitted.arguments)
-            retry_budget = replace(budget, max_request_bytes=sent // 2)
-            retry, retry_report = self._fit_request_images(fitted, retry_budget)
-            if not retry_report.changed:
+            retry_budget = ImageBudget(
+                max_dimension=None,
+                reencode_min_bytes=None,
+                max_request_bytes=sent // 2,
+                soft_request_limit=True,
+            )
+            retry_args, retry_report = self._image_fitter.fit(
+                fitted.arguments, retry_budget, update_watermark=False
+            )
+            if not retry_report.changed or retry_report.request_bytes_after >= sent:
                 raise
+            self._image_fitter.record_retry(retry_report)
+            retry = replace(fitted, arguments=retry_args)
             self.logger.warning(
-                "HuggingFace rejected the request as too large (413); resending with fewer "
-                "or smaller images",
+                "HuggingFace rejected the request as too large (413); resending with fewer images",
                 data={
                     "model": request.model_name,
                     "request_bytes": sent,
                     "retry_request_bytes": retry_report.request_bytes_after,
                     "omitted": retry_report.omitted,
                 },
+            )
+            self._record_provider_retry(error)
+            self._record_image_fit(
+                retry_report, wire_format="chat_completions", trigger="http_413", previous=report
             )
             return await super()._run_openai_completion_request(retry)
 
@@ -425,6 +455,9 @@ class HuggingFaceLLM(OpenAICompatibleLLM):
             model=normalized_model,
             backend=backend,
         )
+
+    def _uses_prompt_image_limits(self) -> bool:
+        return not self._uses_huggingface_router()
 
     def _uses_extended_stream_timeouts(self) -> bool:
         return not self._uses_huggingface_router()

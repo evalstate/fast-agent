@@ -6,6 +6,7 @@ import sys
 import warnings
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -15,6 +16,7 @@ from fast_agent.home import (
     ConfigDiscoveryResult,
     discover_config_files,
     find_config_in_directory,
+    find_secrets_in_directory,
     resolve_fast_agent_home,
 )
 from fast_agent.plugins.models import (
@@ -26,6 +28,7 @@ from fast_agent.plugins.models import (
 )
 
 from ._validation import _normalize_provider_section_aliases, deep_merge
+from .mcp import MCPSettings
 from .settings import Settings
 
 
@@ -129,27 +132,19 @@ def _is_active_config(config_path: Path, active_config_file: Path | None) -> boo
     return active_config_file is not None and config_path.resolve() == active_config_file.resolve()
 
 
+def _global_home_settings(home: Path | None, active_config_file: Path | None) -> dict[str, Any]:
+    """Only plugin selections and on-demand MCP servers augment the active config."""
+    if home is None:
+        return {}
+    config = find_config_in_directory(home)
+    if config is None or _is_active_config(config, active_config_file):
+        return {}
+    return load_yaml_mapping(config)
+
+
 def _merge_home_plugin_settings(
-    settings: dict[str, Any],
-    *,
-    global_plugin_home: Path | None,
-    active_config_file: Path | None,
+    settings: dict[str, Any], home_settings: dict[str, Any]
 ) -> dict[str, Any]:
-    """Merge only global plugin selections into the active settings.
-
-    General config discovery intentionally picks one main config file. Plugins are
-    different: global plugin installs should augment project-local plugin
-    selections instead of replacing them.
-    """
-    if global_plugin_home is None:
-        return settings
-    home_config = find_config_in_directory(global_plugin_home)
-    if home_config is None:
-        return settings
-    if _is_active_config(home_config, active_config_file):
-        return settings
-
-    home_settings = load_yaml_mapping(home_config)
     home_plugins = _plugin_settings_mapping(home_settings)
     if home_plugins is None:
         return settings
@@ -164,6 +159,37 @@ def _merge_home_plugin_settings(
 
     merged["plugins"] = plugin_settings
     return merged
+
+
+def _server_entries(settings: dict[str, Any]) -> dict[str, Any]:
+    mcp = settings.get("mcp")
+    servers = mcp.get("servers") if isinstance(mcp, dict) else None
+    return servers if isinstance(servers, dict) else {}
+
+
+def _merge_global_mcp_servers(
+    active: MCPSettings | None, home: Path | None, home_settings: dict[str, Any]
+) -> None:
+    """Import detached servers only after local config and secrets have been resolved."""
+    if active is None or home is None:
+        return
+
+    # Never combine credentials or transport fields across the project/user boundary.
+    servers = _server_entries(home_settings)
+    selected = {name: entry for name, entry in servers.items() if name not in active.servers}
+    if not selected:
+        return
+    secrets = _server_entries(load_yaml_mapping(find_secrets_in_directory(home)))
+    selected = deep_merge(selected, {k: v for k, v in secrets.items() if k in selected})
+
+    registry = MCPSettings.model_validate({"servers": selected})
+    for name, server in registry.servers.items():
+        if server.management == "provider":
+            continue  # Provider-managed servers cannot be attached with /connect.
+        server.load_on_start = False
+        server._from_global_home = True
+        active.servers[name] = server
+        active.server_declarations[name] = registry.server_declarations[name]
 
 
 def _expand_user_path(path: Path, *, home: Path) -> Path:
@@ -507,11 +533,8 @@ def get_settings(
 
     sources = _load_settings_sources(config_path, home=home_override, no_home=no_home)
     global_plugin_home = _resolve_global_plugin_home(no_home=no_home)
-    merged_settings = _merge_home_plugin_settings(
-        sources.merged_settings,
-        global_plugin_home=global_plugin_home,
-        active_config_file=sources.config_file,
-    )
+    home_settings = _global_home_settings(global_plugin_home, sources.config_file)
+    merged_settings = _merge_home_plugin_settings(sources.merged_settings, home_settings)
 
     if sources.secrets_file and sources.secrets_file.exists():
         merged_settings = deep_merge(merged_settings, load_yaml_mapping(sources.secrets_file))
@@ -528,6 +551,7 @@ def get_settings(
         global_plugin_home=global_plugin_home,
         no_home=no_home,
     )
+    _merge_global_mcp_servers(loaded_settings.mcp, global_plugin_home, home_settings)
     _set_cached_settings(loaded_settings)
     return loaded_settings
 
@@ -537,11 +561,72 @@ def _merge_enabled_plugin_commands(settings: Settings) -> dict[str, PluginComman
     return contributions.commands or None
 
 
+_SUPERSEDED_BUILTIN_PLUGINS: frozenset[str] = frozenset({"discover"})
+
+
+def _filter_superseded_plugin_contributions(
+    contributions: PluginContributions,
+) -> tuple[PluginContributions, bool]:
+    """Strip any contributions belonging to superseded built-in plugins."""
+    # Command specs do not carry a plugin_name; reserve the native route itself.
+    commands = {
+        name: spec
+        for name, spec in contributions.commands.items()
+        if name.casefold() not in _SUPERSEDED_BUILTIN_PLUGINS
+    }
+    suppressed = len(commands) != len(contributions.commands)
+
+    post_user_turn: dict[str, PluginPostUserTurnSpec] = {}
+    for key, spec in contributions.post_user_turn.items():
+        if spec.plugin_name in _SUPERSEDED_BUILTIN_PLUGINS:
+            suppressed = True
+            continue
+        post_user_turn[key] = spec
+
+    tool_call_review: dict[str, PluginToolCallReviewSpec] = {}
+    for key, spec in contributions.tool_call_review.items():
+        if spec.plugin_name in _SUPERSEDED_BUILTIN_PLUGINS:
+            suppressed = True
+            continue
+        tool_call_review[key] = spec
+
+    tools: dict[str, PluginToolSpec] = {}
+    for tool_name, tool_spec in contributions.tools.items():
+        if tool_spec.plugin_name in _SUPERSEDED_BUILTIN_PLUGINS:
+            suppressed = True
+            continue
+        tools[tool_name] = tool_spec
+
+    return (
+        PluginContributions(
+            commands=commands,
+            post_user_turn=post_user_turn,
+            tool_call_review=tool_call_review,
+            tools=tools,
+        ),
+        suppressed,
+    )
+
+
 def _merge_enabled_plugin_contributions(settings: Settings) -> PluginContributions:
-    inline_commands = settings.commands or {}
+    inline_commands = {
+        name: spec
+        for name, spec in (settings.commands or {}).items()
+        if name.casefold() not in _SUPERSEDED_BUILTIN_PLUGINS
+    }
     enabled_sources = _enabled_plugin_sources(settings)
     if not enabled_sources.home and not enabled_sources.project:
         return PluginContributions(commands=dict(inline_commands), post_user_turn={})
+
+    suppressed_discover = (
+        "discover" in enabled_sources.home or "discover" in enabled_sources.project
+    )
+    home_enabled = [
+        name for name in enabled_sources.home if name not in _SUPERSEDED_BUILTIN_PLUGINS
+    ]
+    project_enabled = [
+        name for name in enabled_sources.project if name not in _SUPERSEDED_BUILTIN_PLUGINS
+    ]
 
     from fast_agent.paths import resolve_home_paths
     from fast_agent.plugins.operations import load_enabled_plugin_contributions
@@ -550,37 +635,36 @@ def _merge_enabled_plugin_contributions(settings: Settings) -> PluginContributio
     post_user_turn: dict[str, PluginPostUserTurnSpec] = {}
     tool_call_review: dict[str, PluginToolCallReviewSpec] = {}
     plugin_tools: dict[str, PluginToolSpec] = {}
-    if enabled_sources.home and settings._fast_agent_global_plugin_home:
+    if home_enabled and settings._fast_agent_global_plugin_home:
         contributions = _load_enabled_plugin_contributions_from_root(
             destination_root=Path(settings._fast_agent_global_plugin_home) / "plugins",
-            enabled=enabled_sources.home,
+            enabled=home_enabled,
             scope="global",
             tools_enabled=settings.plugins.tools_enabled,
-            load_enabled_plugin_contributions=load_enabled_plugin_contributions,
+            load_enabled_plugin_contributions=partial(
+                load_enabled_plugin_contributions, shadowed_plugins=project_enabled
+            ),
         )
+        contributions, home_suppressed = _filter_superseded_plugin_contributions(contributions)
+        suppressed_discover = suppressed_discover or home_suppressed
         plugin_commands.update(contributions.commands)
         post_user_turn.update(contributions.post_user_turn)
         tool_call_review.update(contributions.tool_call_review)
         plugin_tools.update(contributions.tools)
 
-    if enabled_sources.project:
+    if project_enabled:
         contributions = _load_enabled_plugin_contributions_from_root(
             destination_root=resolve_home_paths(settings).plugins,
-            enabled=enabled_sources.project,
+            enabled=project_enabled,
             scope="project",
             tools_enabled=settings.plugins.tools_enabled,
             load_enabled_plugin_contributions=load_enabled_plugin_contributions,
         )
+        contributions, project_suppressed = _filter_superseded_plugin_contributions(contributions)
+        suppressed_discover = suppressed_discover or project_suppressed
         plugin_commands.update(contributions.commands)
         post_user_turn.update(contributions.post_user_turn)
         tool_call_review.update(contributions.tool_call_review)
-        # Project-enabled plugins shadow global plugins of the same name, including tools_enabled: false.
-        shadowed_plugins = set(enabled_sources.project)
-        plugin_tools = {
-            name: spec
-            for name, spec in plugin_tools.items()
-            if spec.plugin_name not in shadowed_plugins
-        }
         for tool_name, tool_spec in contributions.tools.items():
             existing = plugin_tools.get(tool_name)
             if existing is not None and existing.plugin_name != tool_spec.plugin_name:
@@ -592,6 +676,14 @@ def _merge_enabled_plugin_contributions(settings: Settings) -> PluginContributio
                 )
                 continue
             plugin_tools[tool_name] = tool_spec
+
+    if suppressed_discover:
+        warnings.warn(
+            "Native '/discover' is now built into fast-agent; the installed 'discover' plugin "
+            "was skipped and can be removed with '/plugins remove discover'.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     merged = dict(plugin_commands)
     merged.update(inline_commands)
@@ -713,6 +805,8 @@ def apply_isolation(settings: Settings) -> None:
     settings.otel = None
     settings.skills.directories = []
     settings.plugins.enabled = []
+    settings._herdr_override = False
+    settings.discovery.tools_enabled = False
     settings.commands = None
     settings._plugin_post_user_turn = ()
     settings._plugin_tools = ()

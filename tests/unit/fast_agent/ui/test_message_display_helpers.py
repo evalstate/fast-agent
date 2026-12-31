@@ -223,6 +223,7 @@ def test_extract_user_local_image_previews_only_includes_file_sources() -> None:
     previews = extract_user_local_image_previews(message)
     assert len(previews) == 1
     assert previews[0].artifact.mime_type == "image/png"
+    assert previews[0].artifact.uri == "file:///tmp/photo.png"
 
 
 def test_build_user_message_image_previews_combines_messages() -> None:

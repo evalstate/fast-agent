@@ -16,10 +16,12 @@ from rich.errors import MarkupError
 from rich.style import Style
 from rich.text import Span, Text
 
+from fast_agent.types.view_mode import VIEW_MODE_NAMES, LiveDetailLevel
 from fast_agent.ui.context_usage_display import (
     resolve_compaction_trigger_fraction,
     resolve_context_severity,
 )
+from fast_agent.utils.links import parse_link_uri
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -28,16 +30,20 @@ if TYPE_CHECKING:
 
 type WidthTier = Literal["xs", "s", "m", "l"]
 type GlyphMode = Literal["auto", "unicode", "ascii"]
-type DisclosureLevel = Literal["minimal", "calm", "detail"]
+type DisclosureLevel = LiveDetailLevel
 
 
-def cycle_disclosure_level(current: DisclosureLevel) -> DisclosureLevel:
-    """Cycle progressive disclosure: ``minimal`` -> ``calm`` -> ``detail`` -> ``minimal``."""
-    if current == "minimal":
-        return "calm"
-    if current == "calm":
-        return "detail"
-    return "minimal"
+_DISCLOSURE_LEVELS = tuple(VIEW_MODE_NAMES)
+
+
+def view_mode_toast(level: DisclosureLevel) -> str:
+    return f"View Mode: {VIEW_MODE_NAMES[level]}"
+
+
+def cycle_disclosure_level(current: DisclosureLevel, *, reverse: bool = False) -> DisclosureLevel:
+    """Cycle through Live view modes, wrapping in either direction."""
+    index = _DISCLOSURE_LEVELS.index(current) + (-1 if reverse else 1)
+    return _DISCLOSURE_LEVELS[index % len(_DISCLOSURE_LEVELS)]
 
 
 # Semantic ANSI-16 + SGR style table (zero 24-bit RGB, zero background fills except focus/needs_you).
@@ -78,6 +84,8 @@ LIVE_STYLES: dict[str, str] = {
     "code.pill": "bright_black reverse",
     "pill.idle": "bright_black reverse",
     "pill.active": "bold cyan reverse",
+    "attachment.tile": "cyan reverse",
+    "attachment.tile_missing": "red reverse",
     "tab.active": "bold cyan underline",
     "tree.branch": "dim magenta",
     "needs_you": "reverse yellow",
@@ -456,11 +464,10 @@ def sanitize_display_text(value: str, *, preserve_newlines: bool = True, tab_siz
 
 
 def format_osc8_link(uri: str, label: str) -> str:
-    safe_uri = sanitize_osc_text(uri)
     safe_label = sanitize_osc_text(label)
-    if not safe_uri or not safe_label:
+    if not safe_label or parse_link_uri(uri) is None:
         return safe_label
-    return f"\x1b]8;;{safe_uri}\x1b\\{safe_label}\x1b]8;;\x1b\\"
+    return f"\x1b]8;;{uri}\x1b\\{safe_label}\x1b]8;;\x1b\\"
 
 
 _ALLOWED_ANSI16_COLOR_NAMES = frozenset(
@@ -496,11 +503,10 @@ def make_link_style(
 ) -> Style:
     """Create an ANSI-16 link ``Style`` with a sanitized OSC-8 target URI."""
     is_no_color = no_color_enabled() if no_color is None else no_color
-    safe_uri = sanitize_osc_text(uri).strip()
     visual = base_style if base_style is not None else resolve_style("link", no_color=is_no_color)
-    if not safe_uri:
+    if parse_link_uri(uri) is None:
         return visual
-    return visual + Style(underline=True, link=safe_uri)
+    return visual + Style(underline=True, link=uri)
 
 
 def sanitize_style_ansi16(style: Style | str | None, *, no_color: bool = False) -> Style:
@@ -517,7 +523,7 @@ def sanitize_style_ansi16(style: Style | str | None, *, no_color: bool = False) 
     else:
         parsed = style
 
-    safe_link = sanitize_osc_text(parsed.link).strip() if parsed.link else None
+    safe_link = parsed.link if parsed.link and parse_link_uri(parsed.link) else None
     fg_color: str | None = None
     if not no_color and parsed.color is not None:
         cname = parsed.color.name

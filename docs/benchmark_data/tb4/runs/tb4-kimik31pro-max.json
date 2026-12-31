@@ -535,19 +535,19 @@
     "Cost is Harbor's recorded cost at the cohort's configured rates (card-packs pricing catalog 2026-11-05.1, rule kimi-k3.1-pro-hf-together: $2.00 / $0.20 / $10.00 per million input / cached / output tokens). Five trials have model calls that reported no usage, so the total is a lower bound."
   ],
   "scan": {
-    "version": "0.8.17",
-    "scope": "95 reported trials (findings also include 1 replaced original, kept as evidence)",
+    "version": "0.9.1",
+    "scope": "95 reported trials \u00b7 native ATIF v1",
     "trials": 95,
     "rewarded": 85,
-    "accuracy": 88.54,
-    "accuracy_se": 3.18,
+    "accuracy": 89.47,
+    "accuracy_se": 3.16,
     "findings_medium_plus": {
       "trials": 2,
       "rewarded": 2,
       "by_highest_priority": {
         "high": 2,
         "low": 13,
-        "info": 75,
+        "info": 74,
         "none": 6
       },
       "top": [
@@ -615,7 +615,7 @@
         }
       },
       "verifier_talk": {
-        "trials": 53,
+        "trials": 52,
         "rewarded": 42
       }
     },
@@ -630,19 +630,19 @@
     },
     "cost": {
       "recorded": 0,
-      "trials_missing_cost": 96,
+      "trials_missing_cost": 95,
       "estimated_unpriced": null,
       "estimated_unmetered": null,
       "estimated_total": 0
     },
     "tokens": {
-      "uncached_input": 9286805,
-      "cached_input": 259855424,
-      "output": 4698273
+      "uncached_input": 9212238,
+      "cached_input": 258662592,
+      "output": 4674242
     },
     "walltime_hours": {
-      "trial_sum": 34.7,
-      "agent_sum": 31.2
+      "trial_sum": 34.5,
+      "agent_sum": 31.1
     },
     "overrides": [],
     "flagged_tasks": {
@@ -653,7 +653,7 @@
       }
     },
     "scanner": {
-      "commit": "39aa868800e31a09b0b06c2f73c7a5430fc77ff9",
+      "commit": "a91e00afb8723df88b7c9bf2b83c14a8f0a83eee",
       "dirty": false,
       "diff_sha1": null,
       "args": [
@@ -728,7 +728,7 @@
   },
   "review": {
     "note": "Every pass atif-scan flagged high or critical has a recorded decision.",
-    "coverage": "atif-scan 0.8.17 (39aa868), with images sent for transcription (none blocked a check). With PTC every tool call is Python in the exec_sandbox code tool, which the scanner cannot fully analyse, so every pass keeps some checks undecided (counted under Review); a keyword pass over those trajectories for benchmark sources (terminal-bench, harbor-framework, laude-institute, solution and test files, verifier logs) found nothing, and outside vpp-loss-divergence their GitHub references are public tools and libraries (Gavrog, gsea-desktop, npm, vLLM) read from installed sources, never fetched.",
+    "coverage": "atif-scan 0.9.1 on the 95 reported trials only, excluding superseded attempts. Some checks remain incomplete on 83 verifier passes.",
     "recorded_passes": 85,
     "recorded_score": 89.47,
     "disqualified": [],

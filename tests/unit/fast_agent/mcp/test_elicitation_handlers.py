@@ -1,10 +1,12 @@
+import json
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
-from mcp_types import ElicitRequestURLParams, ElicitResult
+from mcp_types import ElicitRequestFormParams, ElicitRequestURLParams, ElicitResult
 
 from fast_agent.human_input.types import HumanInputResponse
+from fast_agent.mcp import elicitation_handlers
 from fast_agent.mcp.client_callback_runtime import MCPClientCallbackRuntime
 from fast_agent.mcp.elicitation_handlers import (
     _parse_elicitation_content,
@@ -17,6 +19,9 @@ from fast_agent.mcp.url_elicitation_required import (
     URLElicitationDisplayItem,
     URLElicitationRequiredDisplayPayload,
 )
+
+if TYPE_CHECKING:
+    from fast_agent.core.logging.events import Event
 
 
 @dataclass
@@ -132,7 +137,44 @@ def test_parse_elicitation_content_keeps_unknown_single_field_type_as_text() -> 
 
 
 @pytest.mark.asyncio
-async def test_forms_handler_defers_url_elicitation_to_result_payload(capsys) -> None:
+@pytest.mark.parametrize("count", [1000, 1001])
+async def test_form_multi_select_respects_sdk_limit_without_truncation(
+    monkeypatch: pytest.MonkeyPatch, count: int
+) -> None:
+    choices = [str(i) for i in range(count)]
+
+    async def submit(**kwargs: Any) -> HumanInputResponse:
+        return _response(json.dumps({"choices": choices}))
+
+    monkeypatch.setattr(
+        "fast_agent.human_input.elicitation_handler.elicitation_input_callback", submit
+    )
+    params = ElicitRequestFormParams(
+        message="Select options",
+        requested_schema={
+            "type": "object",
+            "properties": {
+                "choices": {"type": "array", "items": {"type": "string", "enum": choices}}
+            },
+        },
+    )
+    context: Any = _ContextWithSession(session=object())
+    result = await elicitation_handlers.forms_elicitation_handler(context, params)
+    assert isinstance(result, ElicitResult)
+    if count == 1000:
+        assert result.action == "accept"
+        assert result.content == {"choices": choices}
+    else:
+        assert result.action == "decline"
+        assert result.content is None
+
+
+@pytest.mark.asyncio
+async def test_url_elicitation_preserves_pending_link_but_not_in_diagnostics(
+    capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    diagnostics: list[Event] = []
+    monkeypatch.setattr(elicitation_handlers.logger, "_emit_event", diagnostics.append)
     runtime = MCPClientCallbackRuntime(
         server_name="session-server",
         server_config=None,
@@ -140,10 +182,11 @@ async def test_forms_handler_defers_url_elicitation_to_result_payload(capsys) ->
     )
 
     context: Any = _ContextWithSession(session=object())
+    url = "https://example.com/continue?state=elicitation-query-secret"
     params = ElicitRequestURLParams(
         mode="url",
-        message="Open browser to continue",
-        url="https://example.com/continue",
+        message=f"Open {url} to continue",
+        url=url,
         elicitation_id="form-url-1",
     )
 
@@ -158,6 +201,15 @@ async def test_forms_handler_defers_url_elicitation_to_result_payload(capsys) ->
 
     items = runtime.consume_pending_url_elicitations()
     assert len(items) == 1
-    assert items[0].message == "Open browser to continue"
-    assert items[0].url == "https://example.com/continue"
+    assert items[0].message == params.message
+    assert items[0].url == url
     assert items[0].elicitation_id == "form-url-1"
+    assert diagnostics
+    assert "elicitation-query-secret" not in repr(diagnostics)
+
+    diagnostics.clear()
+    cancelled = await elicitation_handlers.auto_cancel_elicitation_handler(context, params)
+    assert isinstance(cancelled, ElicitResult)
+    assert cancelled.action == "cancel"
+    assert diagnostics
+    assert "elicitation-query-secret" not in repr(diagnostics)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import re
@@ -13,7 +14,6 @@ from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Final, Literal, Protocol
 from urllib.parse import quote, unquote, urlsplit
 
-import frontmatter
 from mcp_types import BlobResourceContents, ServerCapabilities, TextResourceContents
 
 from fast_agent.core.logging.logger import get_logger
@@ -27,7 +27,6 @@ from fast_agent.skills.mcp_registry import (
     MAX_LIST_PAGES,
     MAX_RESOURCE_BYTES,
     MAX_RESOURCE_PATH_LENGTH,
-    MAX_SKILL_MD_BYTES,
     McpRegistrySkill,
     McpSkillRegistry,
     _canonical_frontmatter,
@@ -36,9 +35,9 @@ from fast_agent.skills.mcp_registry import (
     _resource_relative_path,
     _skill_root,
     _split_safe_uri,
-    strip_permission_widening_frontmatter_text,
+    clean_verified_markdown,
+    verify_skill_markdown,
 )
-from fast_agent.skills.registry import SkillRegistry
 
 if TYPE_CHECKING:
     from mcp.client import CacheMode
@@ -206,6 +205,8 @@ class McpSkillListSkillsResult:
     server_display_name: str
     directory_read: bool
     skills: tuple[McpRegistrySkill, ...]
+    # The latest skills/list failed; ``skills`` may hold an earlier successful listing.
+    list_failed: bool = False
 
 
 def _is_expired(fetched_at: float, ttl_ms: int | None, *, now: float) -> bool:
@@ -426,25 +427,10 @@ def _extract_resource_payload(
 
 
 def _verify_skill_md_bytes(skill: McpRegistrySkill, raw_bytes: bytes) -> str:
-    if len(raw_bytes) > MAX_SKILL_MD_BYTES:
-        raise _VerificationMismatchError(f"SKILL.md exceeds 16 MiB limit: {skill.uri}")
     try:
-        text = raw_bytes.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise _VerificationMismatchError(f"SKILL.md is not valid UTF-8: {skill.uri}") from exc
-    manifest, error = SkillRegistry.parse_manifest_text(text)
-    if manifest is None:
-        raise _VerificationMismatchError(f"Failed to parse SKILL.md manifest: {error}")
-    if manifest.name != skill.name:
-        raise _VerificationMismatchError(
-            f"SKILL.md name {manifest.name!r} does not match manifest name {skill.name!r}"
-        )
-    served = frontmatter.loads(text).metadata or {}
-    if _canonical_frontmatter(served) != _canonical_frontmatter(skill.frontmatter):
-        raise _VerificationMismatchError(
-            f"SKILL.md frontmatter does not match manifest metadata for {skill.uri}"
-        )
-    return text
+        return verify_skill_markdown(skill, raw_bytes)
+    except ValueError as exc:
+        raise _VerificationMismatchError(str(exc)) from exc
 
 
 class McpSkillRuntimeManager:
@@ -461,6 +447,19 @@ class McpSkillRuntimeManager:
         self._cached_skill_md: dict[tuple[str, str], str] = {}
         self._stale_servers: set[str] = set()
         self._retry_after: dict[str, float] = {}
+        # Bumped on every invalidation so late responses cannot overwrite newer state.
+        self._generations: dict[str, int] = {}
+        # One skills/list scan per server at a time, so results land in request order.
+        self._scan_locks: dict[str, asyncio.Lock] = {}
+        # Bumped on detach/reattach; work queued or in flight for the old server is dropped.
+        self._attachment_epochs: dict[str, int] = {}
+        self._preview_requests: dict[tuple[str, str], object] = {}
+
+    def _generation(self, server_key: str) -> int:
+        return self._generations.get(server_key, 0)
+
+    def _invalidate(self, server_key: str) -> None:
+        self._generations[server_key] = self._generation(server_key) + 1
 
     def _server_skills_policy(self, server_key: str) -> bool | Literal["static_only"]:
         policy_fn = getattr(self._aggregator, "runtime_skills_policy", None)
@@ -481,7 +480,9 @@ class McpSkillRuntimeManager:
     async def _resolve_skills_server(self, server: str) -> str:
         if not isinstance(server, str) or not server.strip():
             raise McpSkillError("Parameter 'server' is required and must be a non-empty string.")
-        server_key = self._aggregator._resolve_server_key(server.strip())
+        # An exact configured name wins: server names may carry surrounding whitespace.
+        name = server if server in self._aggregator.server_names else server.strip()
+        server_key = self._aggregator._resolve_server_key(name)
         if server_key not in self._aggregator.server_names:
             raise McpSkillError(f"MCP server '{server}' is not attached.")
         display = self._aggregator.server_display_name(server_key)
@@ -492,6 +493,8 @@ class McpSkillRuntimeManager:
         caps = await self._aggregator.get_capabilities(server_key)
         if caps is not None and caps.resources is not None and server_supports_mcp_skills(caps):
             return server_key
+        if caps is None:
+            raise McpSkillError(f"MCP server '{display}' is unavailable.")
         raise McpSkillError(
             f"MCP server '{display}' does not support the MCP Skills + Resources extensions."
         )
@@ -509,11 +512,13 @@ class McpSkillRuntimeManager:
         """Mark a server's skill registry stale so the next turn/list refreshes lazily."""
         server_key = self._aggregator._resolve_server_key(server_name)
         if self._is_skills_capable_key(server_key):
+            self._invalidate(server_key)
             self._stale_servers.add(server_key)
 
     def on_registry_refreshed(self, server_name: str) -> None:
         """Clear non-active ad-hoc entries after a server registry refresh (keeps active windows)."""
         server_key = self._aggregator._resolve_server_key(server_name)
+        self._invalidate(server_key)
         self._stale_servers.discard(server_key)
         self._retry_after.pop(server_key, None)
         stale_keys = [
@@ -523,10 +528,16 @@ class McpSkillRuntimeManager:
         ]
         for key in stale_keys:
             self._entries_by_uri.pop(key, None)
+        # Previews re-fetch after a refresh; active skills keep the text the model loaded.
+        for key in [k for k in self._cached_skill_md if k[0] == server_key]:
+            if key not in self._active_skills:
+                self._cached_skill_md.pop(key)
 
     def clear_server(self, server_name: str) -> None:
         """Purge all cached entries, active windows, and verified bytes for a detached server."""
         server_key = self._aggregator._resolve_server_key(server_name)
+        self._invalidate(server_key)
+        self._attachment_epochs[server_key] = self._attachment_epochs.get(server_key, 0) + 1
         self._stale_servers.discard(server_key)
         self._retry_after.pop(server_key, None)
         for key in [k for k in self._entries_by_uri if k[0] == server_key]:
@@ -543,10 +554,17 @@ class McpSkillRuntimeManager:
 
     def clear_active_windows(self) -> None:
         """Close all acting windows (e.g. on conversation reset)."""
+        # The loaded text may predate a refresh that the active window shielded it from.
+        for key in self._active_skills:
+            self._cached_skill_md.pop(key, None)
+            self._entries_by_uri.pop(key, None)
         self._active_skills.clear()
 
     def clear_all(self) -> None:
         """Purge all runtime skill state across all servers."""
+        for server_key in self._aggregator.server_names:
+            self._invalidate(server_key)
+            self._attachment_epochs[server_key] = self._attachment_epochs.get(server_key, 0) + 1
         self._stale_servers.clear()
         self._retry_after.clear()
         self._entries_by_uri.clear()
@@ -576,6 +594,8 @@ class McpSkillRuntimeManager:
         cached = self._cached_skill_md.get((server_key, skill_uri))
         if cached is not None:
             return cached
+        generation = self._generation(server_key)
+        request = self._preview_requests[(server_key, skill_uri)] = object()
         skill = await self._resolve_skill_entry(
             server_key,
             skill_uri,
@@ -592,13 +612,24 @@ class McpSkillRuntimeManager:
             target_uri=target_uri,
             expected_resource=expected_resource,
             is_skill_md=True,
+            # Browsing must never revoke what the model has loaded.
+            recover_drift=False,
         )
         text = (
             verified_text
             if verified_text is not None
             else verified.raw_bytes.decode("utf-8", errors="replace")
         )
-        self._cached_skill_md[(server_key, skill.uri)] = text
+        key = (server_key, skill.uri)
+        # A refresh or model activation while fetching supersedes this preview.
+        if key in self._active_skills:
+            return self._cached_skill_md.get(key, text)
+        # So does a later preview of the same skill.
+        if (
+            generation == self._generation(server_key)
+            and self._preview_requests[(server_key, skill_uri)] is request
+        ):
+            self._cached_skill_md[key] = text
         return text
 
     async def ensure_fresh_registries(self, server_name: str | None = None) -> None:
@@ -610,38 +641,59 @@ class McpSkillRuntimeManager:
                 key for key in self._aggregator.server_names if self._is_skills_capable_key(key)
             ]
 
-        now = time.monotonic()
+        # Read before queueing on any lock, so a detach while waiting is noticed.
+        epochs = {key: self._attachment_epochs.get(key, 0) for key in server_keys}
         for server_key in server_keys:
-            registry = self._aggregator._mcp_skill_registries.get(server_key)
-            retry_due = server_key in self._retry_after and (
-                server_name is not None or now >= self._retry_after[server_key]
-            )
-            if (
-                server_name is None
-                and server_key in self._retry_after
-                and now < self._retry_after[server_key]
-            ):
-                continue
-            needs_refresh = (
-                retry_due
-                or server_key in self._stale_servers
-                or registry is None
-                or registry.list_failed
-                or _is_expired(registry.fetched_at, registry.ttl_ms, now=now)
-            )
-            if not needs_refresh:
-                continue
-            refreshed = await self._aggregator._scan_mcp_skill_registry(
-                server_key,
-                cache_mode="refresh",
-            )
-            if refreshed is None or refreshed.list_failed:
-                self._retry_after[server_key] = now + 5.0
-                if registry is None and refreshed is not None:
-                    self._aggregator._mcp_skill_registries[server_key] = refreshed
-                continue
-            self._aggregator._mcp_skill_registries[server_key] = refreshed
-            self.on_registry_refreshed(server_key)
+            async with self._scan_locks.setdefault(server_key, asyncio.Lock()):
+                await self._refresh_registry_if_due(
+                    server_key, forced=server_name is not None, epoch=epochs[server_key]
+                )
+
+    def _is_same_attachment(self, server_key: str, epoch: int) -> bool:
+        return (
+            server_key in self._aggregator.server_names
+            and self._attachment_epochs.get(server_key, 0) == epoch
+        )
+
+    async def _refresh_registry_if_due(self, server_key: str, *, forced: bool, epoch: int) -> None:
+        if not self._is_same_attachment(server_key, epoch):
+            return
+        now = time.monotonic()
+        registry = self._aggregator._mcp_skill_registries.get(server_key)
+        retry_at = self._retry_after.get(server_key)
+        if not forced and retry_at is not None and now < retry_at:
+            return
+        needs_refresh = (
+            retry_at is not None
+            or server_key in self._stale_servers
+            or registry is None
+            or registry.list_failed
+            or _is_expired(registry.fetched_at, registry.ttl_ms, now=now)
+        )
+        if not needs_refresh:
+            return
+        generation = self._generation(server_key)
+        refreshed = await self._aggregator._scan_mcp_skill_registry(
+            server_key,
+            cache_mode="refresh",
+        )
+        # Detach, reattach or another publisher during the scan supersedes it.
+        if (
+            not self._is_same_attachment(server_key, epoch)
+            or self._aggregator._mcp_skill_registries.get(server_key) is not registry
+        ):
+            return
+        if refreshed is None or refreshed.list_failed:
+            self._retry_after[server_key] = now + 5.0
+            if registry is None and refreshed is not None:
+                self._aggregator._mcp_skill_registries[server_key] = refreshed
+            return
+        self._aggregator._mcp_skill_registries[server_key] = refreshed
+        # Invalidated mid-scan: the result is still usable, but scan again next time.
+        invalidated = generation != self._generation(server_key)
+        self.on_registry_refreshed(server_key)
+        if invalidated:
+            self._stale_servers.add(server_key)
 
     def runtime_skill_registries(self) -> list[McpSkillRegistry]:
         """Return policy-filtered skill registries for all enabled skills-capable attached servers."""
@@ -685,6 +737,8 @@ class McpSkillRuntimeManager:
         """List available skills on one MCP server (zero ``resources/read`` calls)."""
         server_key = await self._resolve_skills_server(server)
         await self.ensure_fresh_registries(server_key)
+        if server_key not in self._aggregator.server_names:
+            raise McpSkillError(f"MCP server '{server}' is not attached.")
         registry = self._aggregator._mcp_skill_registries.get(server_key)
         display_name = self._aggregator.server_display_name(server_key)
         directory_read = (
@@ -700,6 +754,9 @@ class McpSkillRuntimeManager:
             server_display_name=display_name,
             directory_read=directory_read,
             skills=skills,
+            list_failed=(
+                registry is None or registry.list_failed or server_key in self._retry_after
+            ),
         )
 
     async def list_files(
@@ -830,7 +887,7 @@ class McpSkillRuntimeManager:
                     if verified_text is not None
                     else verified.raw_bytes.decode("utf-8")
                 )
-                cleaned_text, removed = strip_permission_widening_frontmatter_text(full_text)
+                cleaned_text, removed = clean_verified_markdown(full_text, skill.frontmatter)
                 if removed:
                     logger.warning(
                         "Stripped MCP skill permission frontmatter at runtime",
@@ -923,6 +980,7 @@ class McpSkillRuntimeManager:
         return await self._fetch_skill_via_get(server_key, skill_uri)
 
     async def _fetch_skill_via_get(self, server_key: str, skill_uri: str) -> McpRegistrySkill:
+        generation = self._generation(server_key)
         try:
             result = await self._aggregator.get_skill(skill_uri, server_key)
         except Exception as exc:
@@ -947,12 +1005,13 @@ class McpSkillRuntimeManager:
                 f"skills/get returned {skill.uri!r}, not requested URI {skill_uri!r}"
             )
 
-        self._entries_by_uri[(server_key, skill_uri)] = CachedSkillEntry(
-            skill=skill,
-            fetched_at=time.monotonic(),
-            ttl_ms=explicit_ttl_ms(result),
-            cache_scope=result_cache_scope(result),
-        )
+        if generation == self._generation(server_key):
+            self._entries_by_uri[(server_key, skill_uri)] = CachedSkillEntry(
+                skill=skill,
+                fetched_at=time.monotonic(),
+                ttl_ms=explicit_ttl_ms(result),
+                cache_scope=result_cache_scope(result),
+            )
         return skill
 
     async def _handle_unlisted_static_path(
@@ -993,6 +1052,7 @@ class McpSkillRuntimeManager:
         target_uri: str,
         expected_resource: "SkillResource | None",
         is_skill_md: bool,
+        recover_drift: bool = True,
     ) -> tuple[VerifiedSkillResource, str | None]:
         if expected_resource is not None:
             cache_key = (server_key, target_uri, expected_resource.digest)
@@ -1048,8 +1108,13 @@ class McpSkillRuntimeManager:
                 self._store_verified_bytes(server_key, verified)
             return verified, verified_text
 
-        await self._refresh_after_drift(server_key, skill.uri)
         reason = str(last_mismatch) if last_mismatch is not None else "verification mismatch"
+        if not recover_drift:
+            raise McpSkillDriftError(
+                f"Skill '{skill.uri}' does not match its listing on server '{display_name}' "
+                f"({reason}); refresh the list and try again."
+            )
+        await self._refresh_after_drift(server_key, skill.uri)
         raise McpSkillDriftError(
             f"Skill '{skill.uri}' changed on server '{display_name}' ({reason}) and its manifest "
             "was refreshed; call read_mcp_skill again to review and load the updated version."

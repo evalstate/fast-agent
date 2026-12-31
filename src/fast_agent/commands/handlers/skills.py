@@ -1328,6 +1328,25 @@ async def _handle_skills_catalog_action(
     )
 
 
+async def _handle_skills_discover(
+    ctx: CommandContext,
+    *,
+    agent_name: str,
+    argument: str | None,
+) -> CommandOutcome:
+    from fast_agent.commands.handlers import discover as discover_handlers
+
+    return await discover_handlers.handle_discover_command(
+        ctx,
+        agent_name=agent_name,
+        argument=argument,
+        preset_kind="skill",
+        # Terminal discovery uses DiscoverCommand directly. This fallback is
+        # also called by ACP and the command harness, never grant it overrides.
+        authority="configured_only",
+    )
+
+
 async def handle_skills_command(
     ctx: CommandContext,
     *,
@@ -1358,6 +1377,9 @@ async def handle_skills_command(
                 argument=argument,
                 interactive=interactive,
                 action="search",
+            ),
+            "discover": lambda: _handle_skills_discover(
+                ctx, agent_name=agent_name, argument=argument
             ),
             "add": lambda: handle_add_skill(
                 ctx, agent_name=agent_name, argument=argument, interactive=interactive

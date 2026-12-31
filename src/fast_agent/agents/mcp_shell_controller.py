@@ -420,6 +420,14 @@ class McpShellController:
             runtime_type=type(runtime).__name__,
         )
 
+    def shell_targets_host(self, *, external_runtime: ExternalRuntime | None) -> bool:
+        """Check the execution target independently of whether shell access is enabled."""
+        from fast_agent.tools.local_shell_executor import LocalEnvironment
+
+        return external_runtime is None and (
+            self.shell_environment is None or type(self.shell_environment) is LocalEnvironment
+        )
+
     def supports_local_posix_ptc(self, *, external_runtime: ExternalRuntime | None) -> bool:
         """Return True when shell and filesystem runtimes only target the local POSIX host."""
         from fast_agent.tools.composite_filesystem_runtime import CompositeFilesystemRuntime
@@ -442,14 +450,10 @@ class McpShellController:
                 and runtime.filesystem is self.shell_environment
             )
 
-        return not (
-            os.name != "posix"
-            or (
-                self.shell_environment is not None
-                and type(self.shell_environment) is not LocalEnvironment
-            )
-            or external_runtime is not None
-            or not local_filesystem(self.filesystem_runtime)
+        return (
+            os.name == "posix"
+            and self.shell_targets_host(external_runtime=external_runtime)
+            and local_filesystem(self.filesystem_runtime)
         )
 
     def effective_working_directory(self) -> str:

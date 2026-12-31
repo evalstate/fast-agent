@@ -281,17 +281,6 @@ def test_go_ptc_flag_requests_programmatic_tool_calling(monkeypatch, flags, expe
             ["--model", "generic.one", "--base-url", "   "],
             "Cannot be empty",
         ),
-        (
-            [
-                "--model",
-                "generic.one",
-                "--base-url",
-                "https://gateway.example/v1",
-                "--resume",
-                "last",
-            ],
-            "Cannot be combined with --resume",
-        ),
     ),
 )
 def test_go_rejects_invalid_model_base_url_combinations(
@@ -803,6 +792,7 @@ def test_go_pack_skips_readme_notice_for_noninteractive_runs(
     )
 
     assert result.exit_code == 0, result.output
+    assert result.stdout == ""
 
 
 def test_go_quiet_skips_update_notice(monkeypatch: pytest.MonkeyPatch) -> None:

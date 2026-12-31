@@ -63,6 +63,16 @@ class _ChannelSummaryEntry:
     arrow: str
     channel: ChannelSnapshot | None
     availability: str | None = None
+    tracks_responses: bool = False
+
+    @property
+    def response_count(self) -> int | None:
+        # The HTTP hooks observe decoded POST JSON replies, not SSE stream bodies.
+        if self.channel is None:
+            return None
+        if self.tracks_responses or self.channel.response_count:
+            return self.channel.response_count
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,6 +203,13 @@ _CAPABILITY_STRING_STYLES: dict[Literal["blue", "red", "warn"], str] = {
 
 _format_compact_duration = format_compact_duration
 _format_timeline_label = format_two_unit_duration
+
+
+def format_mcp_activity(tool_call_count: int, operation_count: int) -> str:
+    """Keep tool invocations distinct from all aggregator operations."""
+    calls = tool_call_count
+    ops = operation_count
+    return f"{calls} tool call{'s' if calls != 1 else ''} · {ops} op{'s' if ops != 1 else ''}"
 
 
 def _summarise_call_counts(call_counts: dict[str, int]) -> str | None:
@@ -611,6 +628,7 @@ def _build_channel_entries(status: ServerStatus) -> list[_ChannelSummaryEntry]:
                 "▶",
                 post_json_channel,
                 "not observed" if post_json_channel is None else None,
+                tracks_responses=True,
             )
         )
     elif post_sse_channel is not None:
@@ -786,11 +804,12 @@ def _append_channel_timeline(
 
 def _append_channel_metrics(
     line: Text,
-    channel: ChannelSnapshot | None,
+    entry: _ChannelSummaryEntry,
     *,
     is_stdio: bool,
     show_ping: bool,
 ) -> None:
+    channel = entry.channel
     if is_stdio:
         if channel is not None and channel.message_count > 0:
             activity = str(channel.message_count).rjust(8)
@@ -812,7 +831,8 @@ def _append_channel_metrics(
             metrics_style = Colours.TEXT_DIM
         else:
             req = str(channel.request_count).rjust(5)
-            resp = str(channel.response_count).rjust(5)
+            replies = entry.response_count
+            resp = (str(replies) if replies is not None else "-").rjust(5)
             notif = str(channel.notification_count).rjust(5)
             ping = str(channel.ping_count).rjust(5) if channel.ping_count else "-".rjust(5)
             metrics_style = Colours.TEXT_DEFAULT
@@ -857,7 +877,7 @@ def _render_single_channel_row(
     _append_channel_timeline(line, entry.channel, layout=layout)
     _append_channel_metrics(
         line,
-        entry.channel,
+        entry,
         is_stdio=layout.is_stdio,
         show_ping=layout.show_ping,
     )
@@ -1146,7 +1166,8 @@ def _render_server_calls(status: ServerStatus, *, indent: str) -> None:
     calls = _summarise_call_counts(status.call_counts)
     if calls:
         calls_line = Text(indent + "  ")
-        calls_line.append("mcp calls: ", style=Colours.TEXT_DIM)
+        summary = format_mcp_activity(status.tool_call_count, status.operation_count)
+        calls_line.append(f"mcp calls: {summary} · ", style=Colours.TEXT_DIM)
         calls_line.append(calls, style=Colours.TEXT_DEFAULT)
         if status.reconnect_count > 0:
             calls_line.append("  |  ", style="dim")

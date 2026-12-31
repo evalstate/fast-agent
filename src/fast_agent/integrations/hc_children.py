@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 
+HERDR_WORKER_PARENT_LABEL = "fast-agent-worker-parent"
 _COMMAND_TIMEOUT_SECONDS = 2.0
 _LIST_COMMAND_TIMEOUT_SECONDS = 4.5
 _CACHE_SECONDS = 2.0
@@ -52,6 +53,7 @@ class HcSelfInfo:
     terminal_id: str
     parent: str | None = None
     name: str | None = None
+    delegated_worker: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,17 +156,31 @@ def _hc_json(
     return payload if is_str_object_dict(payload) else None
 
 
+def is_delegated_template(detail: dict[str, object]) -> bool:
+    """Only mark template workers whose launch label matches hc's actual parent."""
+    labels = detail.get("labels")
+    return (
+        bool(detail.get("template"))
+        and bool(detail.get("parent"))
+        and is_str_object_dict(labels)
+        and labels.get(HERDR_WORKER_PARENT_LABEL) == detail["parent"]
+    )
+
+
 def read_hc_self_info() -> HcSelfInfo | None:
     """Passively query ``hc get $HC_TERMINAL_ID`` for this terminal's parent and name."""
     env = hc_environment()
     if env is None:
         return None
     detail = _hc_json(env, "get", env.terminal_id, strip_caller=True)
-    if not detail:
+    if not detail or detail.get("address") != env.terminal_id:
+        return None
+    if detail.get("template") and not is_str_object_dict(detail.get("labels")):
         return None
     raw_parent = detail.get("parent")
     raw_name = detail.get("name")
     return HcSelfInfo(
+        delegated_worker=is_delegated_template(detail),
         terminal_id=env.terminal_id,
         parent=raw_parent.strip() if isinstance(raw_parent, str) and raw_parent.strip() else None,
         name=raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None,

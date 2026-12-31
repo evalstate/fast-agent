@@ -515,7 +515,7 @@ async def test_image_gen_ptc_stub_tool_handler_working_dir_and_fallback(
     from fast_agent.llm.internal.passthrough import PassthroughLLM
     from fast_agent.llm.provider_key_manager import ProviderKeyManager
     from fast_agent.mcp.tool_execution_handler import NoOpToolExecutionHandler
-    from fast_agent.ptc.stubs import build_functions, render_stubs
+    from fast_agent.ptc.stubs import build_functions
     from fast_agent.tools.local_shell_executor import LocalEnvironment
 
     # 1. PTC stub guidance + xAI output_path description
@@ -528,7 +528,7 @@ async def test_image_gen_ptc_stub_tool_handler_working_dir_and_fallback(
     xai_out_desc = xai_tools[0].input_schema["properties"]["output_path"]["description"]
     assert "default .png" not in xai_out_desc
     assert "Provider chooses" in xai_out_desc
-    ptc_stub = render_stubs(build_functions(xai_tools))
+    ptc_stub = build_functions(xai_tools)[GENERATE_IMAGE_TOOL_NAME].stub()
     assert "structured_content" in ptc_stub
 
     # 2. Expired Codex OAuth in ProviderKeyManager falls back cleanly to OPENAI_API_KEY

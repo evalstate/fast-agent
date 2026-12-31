@@ -42,6 +42,7 @@ from fast_agent.utils.type_narrowing import is_str_object_dict
 
 # Mapping from Bedrock's snake_case stop reasons to MCP's camelCase.
 BEDROCK_STOP_REASON_MAP: dict[str, LlmStopReason] = {
+    "error": LlmStopReason.ERROR,  # Synthetic response after local fallbacks are exhausted.
     "tool_use": LlmStopReason.TOOL_USE,
     "end_turn": LlmStopReason.END_TURN,
     "stop_sequence": LlmStopReason.STOP_SEQUENCE,
@@ -200,7 +201,7 @@ class BedrockStreamState:
     response_content: list[str] = field(default_factory=list)
     tool_uses: list[dict[str, Any]] = field(default_factory=list)
     stop_reason: str | None = None
-    usage: dict[str, Any] = field(default_factory=lambda: {"input_tokens": 0, "output_tokens": 0})
+    usage: dict[str, Any] = field(default_factory=dict)
 
 
 def _extract_tool_call_payload(value: object) -> tuple[str, dict[str, object]] | None:
@@ -453,7 +454,7 @@ class BedrockAttemptConfig:
 @dataclass
 class BedrockFallbackResult:
     processed_response: dict[str, Any] | None = None
-    last_error_msg: str | None = None
+    error: Exception | None = None
     handled: bool = False
     attempted: bool = False
 
@@ -1276,6 +1277,14 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
         for tool_use in state.tool_uses:
             self._apply_accumulated_tool_input(tool_use["toolUse"], final=final)
 
+    @staticmethod
+    def _normalize_bedrock_usage(usage: dict[str, Any]) -> dict[str, Any]:
+        return {
+            field: usage[key]
+            for field, key in (("input_tokens", "inputTokens"), ("output_tokens", "outputTokens"))
+            if key in usage
+        }
+
     def _handle_stream_metadata(
         self,
         event: dict[str, Any],
@@ -1286,8 +1295,9 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
         if "usage" not in metadata:
             return
 
-        state.usage = metadata["usage"]
-        actual_tokens = state.usage.get("outputTokens", 0)
+        state.usage = self._normalize_bedrock_usage(metadata["usage"])
+        self._track_bedrock_usage(model, state.usage, observe=True)
+        actual_tokens = state.usage.get("output_tokens", 0)
         if actual_tokens <= 0:
             return
 
@@ -1316,10 +1326,7 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
         return {
             "content": response_content_items,
             "stop_reason": state.stop_reason or "end_turn",
-            "usage": {
-                "input_tokens": state.usage.get("inputTokens", 0),
-                "output_tokens": state.usage.get("outputTokens", 0),
-            },
+            "usage": state.usage,
             "model": model,
             "role": "assistant",
         }
@@ -1378,10 +1385,7 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
         return {
             "content": content,
             "stop_reason": stop_reason,
-            "usage": {
-                "input_tokens": usage.get("inputTokens", 0),
-                "output_tokens": usage.get("outputTokens", 0),
-            },
+            "usage": self._normalize_bedrock_usage(usage),
             "model": model,
             "role": "assistant",
         }
@@ -1431,15 +1435,19 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
     def _track_bedrock_usage(
         self,
         model: str,
-        processed_response: dict[str, Any],
+        usage: object,
+        *,
+        observe: bool = False,
     ) -> None:
-        usage = processed_response.get("usage")
-        if not isinstance(usage, dict):
+        if not isinstance(usage, dict) or not usage:
             return
 
         try:
             turn_usage = usage_from_bedrock(usage, model=model)
-            self._finalize_turn_usage(turn_usage)
+            if observe:
+                self._observe_stream_usage(turn_usage)
+            else:
+                self._finalize_turn_usage(turn_usage)
         except Exception as exc:
             self.logger.warning(f"Failed to track usage: {exc}")
 
@@ -1529,7 +1537,7 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
         model: str,
         tools: list[Tool] | None,
     ) -> PromptMessageExtended:
-        self._track_bedrock_usage(model, processed_response)
+        self._track_bedrock_usage(model, processed_response.get("usage"))
         self.logger.debug(f"{model} response:", data=processed_response)
 
         response_message_param = self.convert_message_to_message_param(processed_response)
@@ -1983,6 +1991,7 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
                     converse_args["inferenceConfig"] = retry_inference_config
                 retry_inference_config["temperature"] = params.temperature
 
+            self._record_provider_retry(exc)
             return await invoke(), False
 
     def _cache_successful_bedrock_attempt(
@@ -2106,6 +2115,7 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
         schema_choice: ToolSchemaType,
         *,
         has_tools: bool,
+        previous_error: Exception,
     ) -> BedrockFallbackResult:
         if not has_tools or caps.stream_with_tools is not None:
             return BedrockFallbackResult()
@@ -2114,6 +2124,7 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
             self.logger.debug(
                 f"Falling back to non-streaming API for {model} after streaming error"
             )
+            self._record_provider_retry(previous_error)
             response = client.converse(**attempt.converse_args)
             processed_response = self._process_non_streaming_response(response, model)
             caps.stream_with_tools = StreamPreference.NON_STREAM
@@ -2126,9 +2137,8 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
                 attempted=True,
             )
         except _BOTOCORE_ERRORS as exc:
-            last_error_msg = str(exc)
-            self.logger.debug(f"Bedrock API error after non-streaming fallback: {last_error_msg}")
-            return BedrockFallbackResult(last_error_msg=last_error_msg, attempted=True)
+            self.logger.debug(f"Bedrock API error after non-streaming fallback: {exc}")
+            return BedrockFallbackResult(error=exc, attempted=True)
 
     async def _try_system_inject_fallback(
         self,
@@ -2140,6 +2150,7 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
         attempt: BedrockAttemptConfig,
         *,
         error_msg: str,
+        previous_error: Exception,
         tried_system_fallback: bool,
     ) -> BedrockFallbackResult:
         if (
@@ -2173,6 +2184,7 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
 
             has_tools = self._bedrock_has_tools_payload(attempt.tools_payload)
             cache_pref = (self.capabilities.get(model) or ModelCapabilities()).stream_with_tools
+            self._record_provider_retry(previous_error)
             if cache_pref == StreamPreference.NON_STREAM or not has_tools:
                 response = client.converse(**converse_args)
                 processed_response = self._process_non_streaming_response(response, model)
@@ -2189,9 +2201,8 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
                 attempted=True,
             )
         except _BOTOCORE_ERRORS as exc:
-            last_error_msg = str(exc)
-            self.logger.debug(f"Bedrock API error after system inject fallback: {last_error_msg}")
-            return BedrockFallbackResult(last_error_msg=last_error_msg, attempted=True)
+            self.logger.debug(f"Bedrock API error after system inject fallback: {exc}")
+            return BedrockFallbackResult(error=exc, attempted=True)
 
     def _bedrock_completion_inputs(
         self,
@@ -2232,7 +2243,6 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
         return {
             "content": [{"text": f"Error during generation: {last_error_msg or 'Unknown error'}"}],
             "stop_reason": "error",
-            "usage": {"input_tokens": 0, "output_tokens": 0},
             "model": model,
             "role": "assistant",
         }
@@ -2277,7 +2287,7 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
         tried_system_fallback = False
 
         processed_response: dict[str, Any] | None = None
-        last_error_msg = None
+        last_error: Exception | None = None
 
         for schema_choice in schema_order:
             attempt = self._prepare_bedrock_attempt(
@@ -2303,6 +2313,8 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
                 attempted_streaming = use_streaming
 
                 # Try API call with reasoning fallback
+                if last_error is not None:
+                    self._record_provider_retry(last_error)
                 (
                     processed_response,
                     reasoning_applied,
@@ -2331,7 +2343,7 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
                 break
             except _BOTOCORE_ERRORS as e:
                 error_msg = str(e)
-                last_error_msg = error_msg
+                last_error = e
                 self.logger.debug(f"Bedrock API error (schema={schema_choice}): {error_msg}")
 
                 # If streaming with tools failed and cache undecided, fallback to non-streaming and cache
@@ -2342,9 +2354,10 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
                     caps,
                     schema_choice,
                     has_tools=has_tools,
+                    previous_error=last_error,
                 )
-                if fallback_result.last_error_msg is not None:
-                    last_error_msg = fallback_result.last_error_msg
+                if fallback_result.error is not None:
+                    last_error = fallback_result.error
                 if fallback_result.handled:
                     processed_response = fallback_result.processed_response
                     break
@@ -2358,10 +2371,11 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
                     schema_choice,
                     attempt,
                     error_msg=error_msg,
+                    previous_error=last_error,
                     tried_system_fallback=tried_system_fallback,
                 )
-                if system_fallback_result.last_error_msg is not None:
-                    last_error_msg = system_fallback_result.last_error_msg
+                if system_fallback_result.error is not None:
+                    last_error = system_fallback_result.error
                 if system_fallback_result.attempted:
                     tried_system_fallback = True
                 if system_fallback_result.handled:
@@ -2375,7 +2389,9 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
                 continue
 
         if processed_response is None:
-            processed_response = self._bedrock_error_response(model, caps, last_error_msg)
+            processed_response = self._bedrock_error_response(
+                model, caps, str(last_error) if last_error is not None else None
+            )
 
         return self._bedrock_assistant_response(processed_response, messages, model, tools)
 
@@ -2531,6 +2547,7 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
                     self._structured_from_multipart(result, model)
                 ), result
             except Exception:
+                self._record_retried_completion(result)
                 # One retry with stricter JSON-only guidance and simplified schema
                 try:
                     simplified_schema_text = self._generate_simplified_schema(model)
@@ -2575,6 +2592,7 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
             _bedrock_structured_json_prompt(self._structured_raw_schema_text(schema)),
         )
 
+        result = None
         try:
             result = await self._apply_prompt_provider_specific(
                 structured_messages,
@@ -2587,6 +2605,8 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
                 self._structured_schema_from_multipart(result, schema)
             ), result
         except Exception:
+            if result is not None:
+                self._record_retried_completion(result)
             retry_messages = self._structured_messages_with_prompt(
                 multipart_messages,
                 _bedrock_structured_retry_prompt("JSON Schema:", json.dumps(schema, indent=2)),

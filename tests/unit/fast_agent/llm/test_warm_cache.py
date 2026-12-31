@@ -140,6 +140,7 @@ async def test_keep_warm_request_without_reported_usage_is_an_error() -> None:
     ("model", "expected_retention"),
     [
         ("gemini-4-neon", 240),
+        ("gemini-helium", 240),
         ("gemini-4-hydrogen", 240),
         ("gemini-4-carbon", 240),
         ("gemini-4-argon", 240),

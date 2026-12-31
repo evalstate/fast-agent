@@ -85,7 +85,7 @@ COMMAND_SPECS: Final[tuple[CommandSpec, ...]] = (
     CommandSpec(
         command="skills",
         summary="Manage installed skills and skill registries",
-        usage="/skills [list|available|search|add|remove|update|registry|help] [args]",
+        usage="/skills [list|available|search|discover|add|remove|update|registry|help] [args]",
         actions=(
             CommandActionSpec(action="list", help="List local skills", usage="/skills list"),
             CommandActionSpec(
@@ -179,6 +179,25 @@ COMMAND_SPECS: Final[tuple[CommandSpec, ...]] = (
                     CommandOptionSpec(
                         name="--json",
                         summary="Return a machine-readable catalog page.",
+                    ),
+                ),
+            ),
+            CommandActionSpec(
+                action="discover",
+                help="Discover remote skills from websites and ARD registries",
+                usage=(
+                    "/skills discover [url-or-query] [--registry url] "
+                    "[--federation auto|referrals|none] [--follow-referrals] [--json]"
+                ),
+                examples=(
+                    "/skills discover huggingface.co",
+                    "/skills discover pdf",
+                ),
+                arguments=(
+                    CommandArgumentSpec(
+                        name="target-or-query",
+                        value_name="url-or-query",
+                        summary="Website URL/domain to inspect or ARD search query.",
                     ),
                 ),
             ),
@@ -1099,6 +1118,136 @@ COMMAND_SPECS: Final[tuple[CommandSpec, ...]] = (
         ),
         default_action="list",
         examples=("/prompt", "/prompt load prompt.md"),
+    ),
+    CommandSpec(
+        command="discover",
+        summary="Discover MCP servers, skills, docs, agents, and registries from a URL or ARD search",
+        usage=(
+            "/discover [url-or-domain] [query] [--kind ...] | "
+            "tools [on|off|status] | allow [list|add|remove]"
+        ),
+        default_action="search",
+        actions=(
+            CommandActionSpec(
+                action="search",
+                aliases=("site", "browse"),
+                help="Inspect a site storefront or search ARD registries",
+                usage=(
+                    "/discover [url-or-domain] [query] "
+                    "[--kind mcp|skill|doc|a2a|plugin|catalog|registry] "
+                    "[--registry <url>] [--federation auto|referrals|none] "
+                    "[--follow-referrals] [--json]"
+                ),
+                examples=(
+                    "/discover huggingface.co",
+                    "/discover huggingface.co flux",
+                    "/discover --kind mcp weather",
+                ),
+                arguments=(
+                    CommandArgumentSpec(
+                        name="target-or-query",
+                        value_name="url-or-domain",
+                        summary="Website URL/domain to inspect or ARD search query.",
+                    ),
+                ),
+                options=(
+                    CommandOptionSpec(
+                        name="--kind",
+                        value_name="mcp|skill|doc|a2a|plugin|catalog|registry",
+                        summary="Filter by resource kind (repeatable).",
+                    ),
+                    CommandOptionSpec(
+                        name="--registry",
+                        aliases=("-r",),
+                        value_name="url",
+                        summary="Query a specific ARD registry endpoint.",
+                    ),
+                    CommandOptionSpec(
+                        name="--federation",
+                        value_name="auto|referrals|none",
+                        summary="Control ARD registry federation mode.",
+                    ),
+                    CommandOptionSpec(
+                        name="--follow-referrals",
+                        summary="Follow one level of ARD referrals.",
+                    ),
+                    CommandOptionSpec(
+                        name="--url",
+                        value_name="url",
+                        summary="Explicitly inspect a URL or domain.",
+                    ),
+                    CommandOptionSpec(
+                        name="--query",
+                        value_name="text",
+                        summary="Explicit ARD search query text.",
+                    ),
+                    CommandOptionSpec(
+                        name="--publisher",
+                        value_name="fqdn",
+                        summary="Filter by publisher domain (repeatable).",
+                    ),
+                    CommandOptionSpec(
+                        name="--tag",
+                        value_name="tag",
+                        summary="Filter by tag (repeatable).",
+                    ),
+                    CommandOptionSpec(
+                        name="--capability",
+                        value_name="cap",
+                        summary="Filter by capability (repeatable).",
+                    ),
+                    CommandOptionSpec(
+                        name="--json",
+                        summary="Output structured JSON instead of Markdown.",
+                    ),
+                ),
+            ),
+            CommandActionSpec(
+                action="tools",
+                help="Inspect or toggle live native discover_* model tools",
+                usage="/discover tools [on|off|status]",
+                examples=(
+                    "/discover tools status",
+                    "/discover tools on",
+                    "/discover tools off",
+                ),
+                arguments=(
+                    CommandArgumentSpec(
+                        name="state",
+                        value_name="on|off|status",
+                        summary="Enable, disable, or inspect model tool exposure.",
+                    ),
+                ),
+            ),
+            CommandActionSpec(
+                action="allow",
+                help="Manage exact private HTTPS origins allowlisted for discovery",
+                usage="/discover allow [list|add <https://origin>|remove <https://origin>]",
+                examples=(
+                    "/discover allow list",
+                    "/discover allow add https://registry.internal",
+                    "/discover allow remove https://registry.internal",
+                ),
+                arguments=(
+                    CommandArgumentSpec(
+                        name="operation",
+                        value_name="list|add|remove",
+                        summary="List, add, or remove an allowlisted private origin.",
+                    ),
+                ),
+            ),
+            CommandActionSpec(
+                action="help",
+                help="Show /discover usage and examples",
+                usage="/discover help",
+            ),
+        ),
+        examples=(
+            "/discover huggingface.co",
+            "/discover huggingface.co flux",
+            "/discover --kind mcp weather",
+            "/discover tools on",
+        ),
     ),
 )
 

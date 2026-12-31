@@ -48,7 +48,7 @@ _FULL_GROUPS: tuple[tuple[str, tuple[tuple[str, str, str], ...]], ...] = (
         (
             ("model", "agent", "switch agent"),
             ("model", "effort", "reasoning effort"),
-            ("view", "view", "view mode"),
+            ("view", "view mode", "view mode"),
             ("view", "stats & mcp", "stats & MCP"),
         ),
     ),
@@ -62,9 +62,9 @@ _COMPACT_PICKS: tuple[tuple[str, str, str], ...] = (
 _FOOTER_PICKS: tuple[tuple[str, str, str], ...] = (("exit", "ctrl+c", "quit"),)
 
 
-def _registry() -> dict[tuple[str, str], str]:
+def _registry(*, multiline: bool = False) -> dict[tuple[str, str], str]:
     table: dict[tuple[str, str], str] = {}
-    for row, items in build_shortcuts_card_rows():
+    for row, items in build_shortcuts_card_rows(multiline=multiline):
         for key, label, _state in items:
             table.setdefault((row, label), key)
     return table
@@ -82,13 +82,15 @@ def _shortcuts_key() -> str:
     return "? / F1"
 
 
-def pick_pairs(picks: Sequence[tuple[str, str, str]]) -> list[tuple[str, str]]:
+def pick_pairs(
+    picks: Sequence[tuple[str, str, str]], *, multiline: bool = False
+) -> list[tuple[str, str]]:
     """Resolve ``(card row, card label, wording)`` picks to ``(key, wording)`` via the registry.
 
-    ``("help", "", wording)`` yields the shortcuts key; ``^X`` row keys get their chord prefix.
+    ``("help", "", wording)`` yields the shortcuts key; ``^x`` row keys get their chord prefix.
     Picks whose binding is not on the shortcuts card are dropped rather than invented.
     """
-    table = _registry()
+    table = _registry(multiline=multiline)
     out: list[tuple[str, str]] = []
     for row, label, wording in picks:
         if row == "help":
@@ -96,7 +98,7 @@ def pick_pairs(picks: Sequence[tuple[str, str, str]]) -> list[tuple[str, str]]:
             continue
         key = _key_for(table, row, label)
         if key:
-            out.append((f"^X {key}" if row == "^X" else key, wording))
+            out.append((f"^x {key}" if row == "^x" else key, wording))
     return out
 
 

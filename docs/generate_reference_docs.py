@@ -139,18 +139,37 @@ def _compact_signature_defaults(sig: inspect.Signature) -> inspect.Signature:
     return sig.replace(parameters=params)
 
 
-def _prefixed_signature_width(name: str) -> int:
-    # `inspect.Signature.format()` only sees the parenthesized signature, not the
-    # callable name we prepend in the generated docs. Account for that prefix so
-    # reference signatures wrap before the rendered code block needs horizontal
-    # scrolling.
-    return max(1, SIGNATURE_MAX_WIDTH - len(name))
+def _render_signature(name: str, sig: inspect.Signature) -> str:
+    # The callable name is prepended after rendering.
+    width = max(1, SIGNATURE_MAX_WIDTH - len(name))
+    if sys.version_info >= (3, 13):
+        return sig.format(max_width=width)
+
+    # Python 3.12 lacks Signature.format. Wrap whole parameters so commas
+    # inside annotations and defaults stay intact.
+    text = str(sig)
+    if len(text) <= width or not sig.parameters:
+        return text
+
+    parts = []
+    keyword_only = False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.KEYWORD_ONLY and not keyword_only:
+            parts.append("*")
+        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.KEYWORD_ONLY):
+            keyword_only = True
+        parts.append(str(param))
+    positional_only = sum(
+        p.kind == inspect.Parameter.POSITIONAL_ONLY for p in sig.parameters.values()
+    )
+    if positional_only:
+        parts.insert(positional_only, "/")
+    suffix = str(sig.replace(parameters=[])).removeprefix("()")
+    return "(\n" + "".join(f"    {part},\n" for part in parts) + ")" + suffix
 
 
 def _format_signature(name: str, func: Any) -> str:
-    sig = _compact_signature_defaults(inspect.signature(func)).format(
-        max_width=_prefixed_signature_width(name)
-    )
+    sig = _render_signature(name, _compact_signature_defaults(inspect.signature(func)))
     sig = _wrap_workflow_return_annotation(_clean_signature_text(sig))
     return f"{name}{sig}"
 
@@ -248,7 +267,7 @@ def _signature_without_self(func: Any) -> inspect.Signature:
 
 
 def _format_method_signature(name: str, func: Any) -> str:
-    sig = _signature_without_self(func).format(max_width=_prefixed_signature_width(name))
+    sig = _render_signature(name, _signature_without_self(func))
     text = _clean_signature_text(sig)
     text = re.sub(r" -> \"'([^']+)'\"", r" -> \1", text)
     text = re.sub(r": '([^']+)'", r": \1", text)
@@ -1014,6 +1033,8 @@ def generate_tui_runtime_reference() -> str:
         "shell_execution.process_poll_max_wait_seconds",
         "shell_execution.foreground_auto_await_max_seconds",
         "shell_execution.managed_process_poll_history_folding",
+        "tui.live_mode",
+        "tui.detail",
         "tui.completion_menu_reserved_lines",
     ]
     descriptions = {
@@ -1063,6 +1084,7 @@ def generate_tui_runtime_reference() -> str:
             "Maximum total foreground runtime before returning a live process."
         ),
         "shell_execution.managed_process_poll_history_folding": "Fold repetitive quiet managed-process polling.",
+        "tui.live_mode": "Starting Live view for interactive sessions: alternate screen or native scrollback.",
         "tui.completion_menu_reserved_lines": "Prompt-toolkit lines reserved below the input for completion menus.",
     }
 
@@ -1089,6 +1111,8 @@ def generate_tui_runtime_reference() -> str:
         default = field.default
         if default is PydanticUndefined:
             default = field.default_factory() if field.default_factory is not None else ""
+        if isinstance(field.json_schema_extra, dict):
+            default = field.json_schema_extra.get("default", default)
         description = descriptions.get(setting_path) or field.description or ""
         lines.append(
             f"| `{setting_path}` | `{_env_name(setting_path)}` | "

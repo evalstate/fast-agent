@@ -10,33 +10,13 @@ if TYPE_CHECKING:
 
 from fast_agent.tools.filesystem_tool_definitions import READ_TEXT_FILE_TOOL_NAME
 from fast_agent.tools.output_truncation import (
-    OutputByteWindow,
     format_output_truncation_notice,
-    split_output_byte_limit,
+    select_output_preview,
 )
 from fast_agent.tools.transient_artifacts import format_retained_artifact_notice
 
-# Head share of the still-running view: 1/8 head, 7/8 tail.
-RUNNING_VIEW_HEAD_DIVISOR = 8
 RUNNING_OUTPUT_GUIDANCE = "The command is still running, so mostly its latest output is shown. "
 _OUTPUT_LIMIT_GUIDANCE = "Increase shell_execution.output_byte_limit to retain more."
-
-
-def running_output_window(
-    *,
-    total_bytes: int,
-    output_byte_limit: int,
-    running_byte_limit: int | None,
-    preview_limit: int | None,
-) -> OutputByteWindow | None:
-    """Select the running head/tail policy only when no explicit preview overrides it."""
-    if preview_limit is not None or running_byte_limit is None:
-        return None
-    byte_limit = min(running_byte_limit, output_byte_limit)
-    if total_bytes <= byte_limit:
-        return None
-    head_bytes = max(byte_limit // RUNNING_VIEW_HEAD_DIVISOR, 1)
-    return OutputByteWindow(head_bytes=head_bytes, tail_bytes=byte_limit - head_bytes)
 
 
 def process_output_preview(
@@ -74,13 +54,18 @@ class ShellOutputBuffer:
     retained_output_path: Path | None = None
     retained_output_max_bytes: int = 0
     retained_output_bytes: int = 0
-    retained_output_complete: bool = True
+    _retention_limit_reached: bool = False
     retained_output_via_process: bool = False
     extended_guidance: bool = False
     text_file_reader: str = READ_TEXT_FILE_TOOL_NAME
     """How the retained-output notice names the model's file reader."""
     # Separate stdout/stderr for sandbox code; only set for programmatic shell calls.
     streams: ShellStreamCapture | None = None
+
+    @property
+    def retained_output_complete(self) -> bool:
+        """Earlier complete polls may have been consumed before retention began."""
+        return self.retained_output_bytes == self.lifetime_output_bytes
 
     def append(self, text: str) -> None:
         output_blob = text.encode("utf-8", errors="replace")
@@ -103,7 +88,7 @@ class ShellOutputBuffer:
             self.output_bytes += len(output_blob)
             return
 
-        truncated_text = output_blob[:remaining].decode("utf-8", errors="replace")
+        truncated_text = output_blob[:remaining].decode("utf-8", errors="ignore")
         if truncated_text:
             self.output_segments.append(truncated_text)
         self.output_bytes += remaining
@@ -134,54 +119,42 @@ class ShellOutputBuffer:
             self.lifetime_stdout_bytes += byte_count
 
     def combined(self) -> str:
-        if not self.output_truncated:
-            return "".join(self.output_segments)
-
-        window = split_output_byte_limit(self.output_byte_limit)
-        return self._render_window(
-            head_bytes=window.head_bytes,
-            tail_bytes=window.tail_bytes,
-            guidance=self._truncation_guidance(),
+        preview = select_output_preview(
+            total_bytes=self.total_output_bytes,
+            output_byte_limit=self.output_byte_limit,
+            running_byte_limit=None,
+            preview_limit=None,
         )
-
-    def _running_view(self, window: OutputByteWindow) -> str:
-        """A short head and long tail for a command that is still running.
-
-        While a command runs the model mostly waits on it, and what it acts on is the
-        latest output (progress, errors, prompts), so most of the budget goes to the
-        tail. When retention is enabled the complete output stays retrievable.
-        """
-        if self.retained_output_path is not None and not self.retained_output_path.exists():
-            # Below the normal preview limit retention has not started; keep the full output.
-            self._start_retained(b"")
+        if preview.kind == "complete":
+            return "".join(self.output_segments)
         return self._render_window(
-            head_bytes=window.head_bytes,
-            tail_bytes=window.tail_bytes,
-            guidance=RUNNING_OUTPUT_GUIDANCE + self._truncation_guidance(running=True),
+            head_bytes=preview.head_bytes,
+            tail_bytes=preview.tail_bytes,
+            guidance=self._truncation_guidance(),
         )
 
     def _render_window(self, *, head_bytes: int, tail_bytes: int, guidance: str) -> str:
         head_blob = "".join(self.output_segments).encode("utf-8", errors="replace")[:head_bytes]
         tail_blob = bytes(self.output_tail_bytes)[-tail_bytes:] if tail_bytes else b""
 
+        head_text = head_blob.decode("utf-8", errors="ignore")
+        tail_text = tail_blob.decode("utf-8", errors="ignore")
         parts: list[str] = []
-        if head_blob:
-            head_text = head_blob.decode("utf-8", errors="replace")
+        if head_text:
             parts.append(head_text if head_text.endswith("\n") else f"{head_text}\n")
 
         parts.append(
             format_output_truncation_notice(
                 label="Output",
                 total_bytes=self.total_output_bytes,
-                head_bytes=len(head_blob),
-                tail_bytes=len(tail_blob),
+                head_bytes=len(head_text.encode("utf-8")),
+                tail_bytes=len(tail_text.encode("utf-8")),
                 guidance=guidance,
             )
             + "\n"
         )
 
-        if tail_blob:
-            tail_text = tail_blob.decode("utf-8", errors="replace")
+        if tail_text:
             parts.append(tail_text if tail_text.endswith("\n") else f"{tail_text}\n")
 
         return "".join(parts)
@@ -191,31 +164,41 @@ class ShellOutputBuffer:
         limit: int | None = None,
         *,
         running_byte_limit: int | None = None,
+        model_byte_limit: int | None = None,
     ) -> str:
-        window = running_output_window(
+        preview = select_output_preview(
             total_bytes=self.total_output_bytes,
             output_byte_limit=self.output_byte_limit,
             running_byte_limit=running_byte_limit,
             preview_limit=limit,
+            model_byte_limit=model_byte_limit,
         )
-        if window is not None:
-            combined_output = self._running_view(window)
-        elif limit is None:
-            combined_output = self.combined()
-        else:
-            blob = "".join(self.output_segments).encode("utf-8")
-            if self.total_output_bytes > limit and (
-                self.retained_output_path is not None and not self.retained_output_path.exists()
-            ):
-                self._start_retained(b"")
+        if preview.kind != "complete" and (
+            self.retained_output_path is not None and not self.retained_output_path.exists()
+        ):
+            # A smaller poll budget can shorten output before launch-time retention starts.
+            self._start_retained(b"")
+        if preview.kind == "complete":
+            combined_output = "".join(self.output_segments)
+        elif preview.kind == "prefix":
             combined_output = process_output_preview(
-                blob,
-                limit=min(limit, self.output_bytes),
+                "".join(self.output_segments).encode("utf-8", errors="replace"),
+                limit=preview.head_bytes,
                 total_bytes=self.total_output_bytes,
                 guidance=(
                     "Use action='read_output' for retained output."
                     if self.retained_output_path is not None and self.retained_output_path.exists()
                     else self._truncation_guidance()
+                ),
+            )
+        else:
+            running = preview.kind == "running"
+            combined_output = self._render_window(
+                head_bytes=preview.head_bytes,
+                tail_bytes=preview.tail_bytes,
+                guidance=(
+                    (RUNNING_OUTPUT_GUIDANCE if running else "")
+                    + self._truncation_guidance(running=running)
                 ),
             )
         self.output_segments.clear()
@@ -236,10 +219,11 @@ class ShellOutputBuffer:
                     "to relax the running cap; shell_execution.output_byte_limit still applies."
                 )
             return _OUTPUT_LIMIT_GUIDANCE
+        description = "output" if self.retained_output_complete else "output since retention began"
         if self.retained_output_via_process:
             completeness = (
-                "The complete output"
-                if self.retained_output_complete
+                f"The complete {description}"
+                if not self._retention_limit_reached
                 else (
                     f"The first {self.retained_output_bytes} bytes retained before "
                     "the temporary-output quota was reached"
@@ -253,8 +237,8 @@ class ShellOutputBuffer:
         notice = format_retained_artifact_notice(
             path=str(self.retained_output_path),
             retained_bytes=self.retained_output_bytes,
-            complete=self.retained_output_complete,
-            description="output",
+            complete=not self._retention_limit_reached,
+            description=description,
             reader=self.text_file_reader,
         )
         if self.extended_guidance:
@@ -278,12 +262,12 @@ class ShellOutputBuffer:
         if (
             self.retained_output_path is None
             or not self.retained_output_path.exists()
-            or not self.retained_output_complete
+            or self._retention_limit_reached
         ):
             return
         remaining = self.retained_output_max_bytes - self.retained_output_bytes
         if remaining <= 0:
-            self.retained_output_complete = False
+            self._retention_limit_reached = True
             return
         retained_blob = output_blob[:remaining]
         if retained_blob:
@@ -291,7 +275,7 @@ class ShellOutputBuffer:
                 retained_file.write(retained_blob)
             self.retained_output_bytes += len(retained_blob)
         if len(output_blob) > remaining:
-            self.retained_output_complete = False
+            self._retention_limit_reached = True
 
     def _append_tail(self, output_blob: bytes) -> None:
         # Keep a full preview's worth: the running view gives most of its budget to the tail.

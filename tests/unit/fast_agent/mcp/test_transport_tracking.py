@@ -283,6 +283,24 @@ def test_response_channel_ignores_requests_until_response_arrives() -> None:
     assert metrics.consume_response_channel(42) == "get"
 
 
+def test_response_channel_expires_old_attribution_without_losing_counts() -> None:
+    metrics = TransportChannelMetrics()
+    for request_id in range(2048):
+        metrics.record_event(
+            ChannelEvent(
+                channel="post-json",
+                event_type="message",
+                message=JSONRPCResponse(jsonrpc="2.0", id=request_id, result={}),
+            )
+        )
+
+    assert metrics.consume_response_channel(0) is None
+    assert metrics.consume_response_channel(2047) == "post-json"
+    channel = metrics.snapshot().post_json
+    assert channel is not None
+    assert channel.response_count == 2048
+
+
 def test_response_channel_records_error_response() -> None:
     metrics = TransportChannelMetrics()
 

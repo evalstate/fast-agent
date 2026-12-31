@@ -18,7 +18,7 @@ from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.llm_agent import LlmAgent
 from fast_agent.agents.mcp_agent import McpAgent
 from fast_agent.agents.workflow.agents_as_tools_agent import AgentsAsToolsAgent
-from fast_agent.config import Settings, _load_enabled_plugin_contributions_from_root
+from fast_agent.config import Settings, _load_enabled_plugin_contributions_from_root, get_settings
 from fast_agent.context import Context
 from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.mcp.helpers.content_helpers import get_text
@@ -237,6 +237,73 @@ async def _review(reviewers, calls: list[PluginToolCall], config=None) -> dict[s
 
 
 CALLS = [PluginToolCall("a", "run", {"cmd": "ls"}), PluginToolCall("b", "run", {"cmd": "rm"})]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("project_post_hook", "reviewer_available"),
+    [(False, True), (True, True), (False, False)],
+    ids=["no-project-hook", "project-hook", "unloadable-global-reviewer"],
+)
+async def test_project_plugin_shadows_global_post_hook_but_keeps_reviewer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    project_post_hook: bool,
+    reviewer_available: bool,
+) -> None:
+    global_home = tmp_path / "global"
+    project_home = tmp_path / "project" / ".fast-agent"
+    global_plugin = global_home / "plugins" / "guard"
+    project_plugin = project_home / "plugins" / "guard"
+    unrelated_plugin = global_home / "plugins" / "observer"
+    for plugin in (global_plugin, project_plugin, unrelated_plugin):
+        plugin.mkdir(parents=True)
+
+    (global_plugin / "plugin.yaml").write_text(
+        "schema_version: 3\nname: guard\nhooks:\n"
+        "  post_user_turn: ./hooks.py:post\n"
+        "  tool_call_review: ./hooks.py:review\n",
+        encoding="utf-8",
+    )
+    if reviewer_available:
+        (global_plugin / "hooks.py").write_text(
+            "def review(ctx):\n    return {call.id: 'global guard' for call in ctx.tool_calls}\n",
+            encoding="utf-8",
+        )
+    (unrelated_plugin / "plugin.yaml").write_text(
+        "schema_version: 3\nname: observer\nhooks:\n  post_user_turn: ./hooks.py:post\n",
+        encoding="utf-8",
+    )
+    (global_home / "fastagent.config.yaml").write_text(
+        "plugins:\n  enabled: [guard, observer]\n", encoding="utf-8"
+    )
+    (project_plugin / "plugin.yaml").write_text(
+        "schema_version: 3\nname: guard\n"
+        + ("hooks:\n  post_user_turn: ./hooks.py:post\n" if project_post_hook else ""),
+        encoding="utf-8",
+    )
+    project_config = project_home.parent / "fastagent.config.yaml"
+    project_config.write_text(
+        f"home: '{project_home.as_posix()}'\nplugins:\n  enabled: [guard]\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("FAST_AGENT_HOME", str(global_home))
+    settings = get_settings(config_path=project_config)
+    expected_hooks = {"observer": f"{unrelated_plugin / 'hooks.py'}:post"}
+    if project_post_hook:
+        expected_hooks["guard"] = f"{project_plugin / 'hooks.py'}:post"
+    assert {spec.plugin_name: spec.handler for spec in settings._plugin_post_user_turn} == (
+        expected_hooks
+    )
+
+    reviewers = load_plugin_tool_call_reviewers(settings._plugin_tool_call_review)
+    denials = await _review(reviewers, CALLS)
+    if reviewer_available:
+        assert denials == {"a": "global guard", "b": "global guard"}
+    else:
+        assert denials.keys() == {"a", "b"}
+        assert all("plugin 'guard' failed to load" in reason for reason in denials.values())
 
 
 @pytest.mark.asyncio

@@ -491,3 +491,28 @@ async def test_gemini4_stream_preserves_empty_signature_part(
     assert signature_content is not None
     assert signature_content.parts is not None
     assert content.parts[-1] == signature_content.parts[0]
+
+
+@pytest.mark.asyncio
+async def test_usage_only_tail_keeps_signed_candidate_finish_reason() -> None:
+    response = await _GoogleReplayHarness()._consume_google_stream(
+        _SyntheticGoogleStream(
+            [
+                _google_chunk(
+                    text="partial", thought_signature=b"opaque", finish_reason="MAX_TOKENS"
+                ),
+                google_types.GenerateContentResponse(
+                    usage_metadata=google_types.GenerateContentResponseUsageMetadata(
+                        prompt_token_count=5000, cached_content_token_count=2000
+                    )
+                ),
+            ]
+        ),
+        model="gemini-helium",
+    )
+    assert response and response.candidates and response.usage_metadata
+    assert response.usage_metadata.cached_content_token_count == 2000
+    candidate = response.candidates[0]
+    assert candidate.finish_reason == google_types.FinishReason.MAX_TOKENS
+    assert candidate.content and candidate.content.parts
+    assert candidate.content.parts[0].thought_signature == b"opaque"

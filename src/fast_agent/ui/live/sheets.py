@@ -7,9 +7,9 @@ from typing import TYPE_CHECKING, Any
 
 from rich.text import Text
 from textual.widget import Widget
-from textual.widgets import Static
 
 from fast_agent.integrations.hc_children import is_hc_message
+from fast_agent.ui.live.chrome import ChromeStatic, DetailStatic
 from fast_agent.ui.live.sheet_host import (
     CARET_SENTINEL,
     InputEvent,
@@ -118,12 +118,6 @@ def render_caret_text_for_textual(line: Text, *, no_color: bool = False) -> Text
 _SHEET_WIDGET_SEQ = itertools.count(1)
 
 
-class _SheetBodyStatic(Static):
-    """Non-selectable chrome body inside ``WorkbenchSheetWidget``."""
-
-    ALLOW_SELECT = False
-
-
 class WorkbenchSheetWidget(Widget):
     """Single docked bottom-sheet widget hosting any ``SheetHost`` in ``WorkbenchApp``."""
 
@@ -139,6 +133,10 @@ class WorkbenchSheetWidget(Widget):
         background: ansi_default;
         padding: 0;
     }
+    WorkbenchSheetWidget > .wb-sheet-detail {
+        position: absolute;
+        background: ansi_default;
+    }
     WorkbenchSheetWidget > .wb-sheet-body {
         width: 100%;
         height: auto;
@@ -153,9 +151,11 @@ class WorkbenchSheetWidget(Widget):
         self.host = host
         self._reserved_rows = reserved_rows
         self._compact_controls = False
+        self._detail = DetailStatic(classes="wb-sheet-detail")
 
     def compose(self) -> ComposeResult:
-        yield _SheetBodyStatic(self._build_sheet_content(), classes="wb-sheet-body")
+        yield ChromeStatic(self._build_sheet_content(), classes="wb-sheet-body")
+        yield self._detail
 
     def on_mount(self) -> None:
         if self.display:
@@ -179,7 +179,21 @@ class WorkbenchSheetWidget(Widget):
         self._compact_controls = frame.compact_controls
         cap = 26 if frame.tall else 18
         max_rows = min(cap, max(5, app_h - self._reserved_rows))
-        lines = layout_frame(frame, cols, max_rows)
+
+        # A separate Static keeps multi-line selections out of the list and gutter.
+        detail = self._detail
+        detail_text: Text | None = None
+
+        def place_detail(x: int, y: int, width: int, text: Text) -> None:
+            nonlocal detail_text
+            detail_text = text
+            detail.styles.offset = (x, y)
+            detail.styles.width = width
+
+        lines = layout_frame(frame, cols, max_rows, place_detail=place_detail)
+        detail.display = detail_text is not None
+        if detail_text is not None:
+            detail.update_detail(detail_text)
         self.host.note_rendered_rows(len(lines), cols=cols, max_rows=max_rows)
         out = Text()
         for idx, (ln, has_caret) in enumerate(lines):
@@ -191,7 +205,7 @@ class WorkbenchSheetWidget(Widget):
     def refresh_sheet(self) -> None:
         if not self.is_mounted:
             return
-        self.query_one(".wb-sheet-body", _SheetBodyStatic).update(self._build_sheet_content())
+        self.query_one(".wb-sheet-body", ChromeStatic).update(self._build_sheet_content())
 
     def action_cancel(self) -> None:
         self.host.handle_event(KeyEvent("escape"))

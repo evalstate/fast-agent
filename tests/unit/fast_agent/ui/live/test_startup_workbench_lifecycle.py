@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import sys
 from types import SimpleNamespace
 from typing import Any
@@ -8,7 +9,12 @@ from typing import Any
 import pytest
 
 from fast_agent.cli.runtime.agent_setup import _early_workbench_status
+from fast_agent.config import LoggerSettings, Settings, TUISettings
 from fast_agent.config.mcp import MCPServerSettings
+from fast_agent.core.logging.events import Event
+from fast_agent.core.logging.listeners import EventListener
+from fast_agent.core.logging.transport import AsyncEventBus
+from fast_agent.event_progress import ProgressAction
 from fast_agent.ui.console import console, error_console
 from fast_agent.ui.live.startup_workbench import startup_workbench
 from fast_agent.ui.live.workbench_app import WorkbenchApp
@@ -75,19 +81,19 @@ def test_early_workbench_status_gating() -> None:
         )
         assert _early_workbench_status(fast_cfg_stdio, _make_request()) == "Connecting tools"
 
-        # Remote HTTP server (avoid OAuth stdin prompt race)
+        # Remote servers authenticate inside the workbench, so they start there too
         http_cfg = MCPServerSettings(transport="http", url="https://example.com/mcp")
         req_mixed = _make_request(
             server_list=["local", "remote"],
             startup_mcp_servers={"local": stdio_cfg, "remote": http_cfg},
         )
-        assert _early_workbench_status(_make_fast(), req_mixed) is None
+        assert _early_workbench_status(_make_fast(), req_mixed) == "Connecting tools"
 
         url_only = _make_fast(
             agent_servers=["remote"],
             config_servers={"remote": {"url": "https://example.com/mcp"}},
         )
-        assert _early_workbench_status(url_only, _make_request()) is None
+        assert _early_workbench_status(url_only, _make_request()) == "Connecting tools"
 
         # load_on_start=False only
         deferred = _make_fast(
@@ -133,11 +139,16 @@ def headless(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.asyncio
 async def test_startup_workbench_handoff_lifecycle(headless: None) -> None:
+    settings = Settings(
+        tui=TUISettings(detail="calm"), logger=LoggerSettings(code_theme="ansi_dark")
+    )
     with startup_screen_scope():
         initial_stdout = sys.stdout
         loop = asyncio.get_running_loop()
         original_factory = loop.get_task_factory()
-        async with startup_workbench(default_agent="main") as wb:
+        async with startup_workbench(default_agent="main", settings=settings) as wb:
+            assert wb.app.disclosure == "calm"
+            assert wb.app.theme == "ansi-dark"
             # Textual must not change task scheduling for the agent and MCP runtime.
             assert loop.get_task_factory() is original_factory
             assert wb.stdout is initial_stdout
@@ -191,3 +202,84 @@ async def test_failure_without_input_exits_and_replays_stderr(
     assert exc.value.code == 1
     assert wb.task.done()
     assert "Server Initialization Error: boom" in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_startup_status_names_the_connecting_server(headless: None) -> None:
+    def progress(action: ProgressAction, **data: str) -> Event:
+        return Event(
+            type="info",
+            namespace="test",
+            message="progress",
+            data={"data": {"progress_action": action, **data}},
+        )
+
+    with startup_screen_scope():
+        async with startup_workbench(default_agent="main") as wb:
+            wb.capture_prompts()
+            bus = AsyncEventBus.get()
+            listener = next(
+                value for name, value in bus.listeners.items() if name.startswith("startup-status-")
+            )
+            assert isinstance(listener, EventListener)
+
+            await listener.handle_event(progress(ProgressAction.CONNECTING, server_name="hf_co"))
+            assert "connecting hf_co" in _status_bar(wb.app)
+            await listener.handle_event(progress(ProgressAction.INITIALIZED))
+            assert "starting agent" in _status_bar(wb.app)
+
+            wb.stop_capture()
+            assert listener not in bus.listeners.values()
+            wb.adopt()
+            wb.app.exit("ctrl_d")
+            await wb.task
+
+
+def _status_bar(app: WorkbenchApp) -> str:
+    # The label is deliberately withheld for fast launches.
+    app._startup_started_at -= 10
+    return app._render_keybar(cols=120).plain
+
+
+@pytest.mark.asyncio
+async def test_startup_login_signals_herdr_while_textual_captures_stdout(
+    headless: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fast_agent.integrations import herdr_lifecycle
+    from fast_agent.mcp.oauth_client import _capture_pasted_oauth_callback, _OAuthCallbackContext
+    from fast_agent.mcp.oauth_prompt import (
+        OAuthCallbackPromptRequest,
+        use_live_oauth_callback_prompt,
+    )
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    terminal = Terminal()
+    monkeypatch.setattr(sys, "stdout", terminal)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.delenv("FAST_AGENT_DISABLE_PROGRAM_STATUS", raising=False)
+
+    async def prompt(request: OAuthCallbackPromptRequest) -> str:
+        assert "7501;state=blocked:app=fast-agent:kind=auth" in terminal.getvalue()
+        return request.redirect_uri + "?code=test&state=state"
+
+    context = _OAuthCallbackContext(
+        event_handler=None,
+        server_name="startup",
+        emit_console_output=False,
+        abort_event=None,
+        selected_redirect_port=3030,
+        redirect_path="/callback",
+        allow_paste_fallback=True,
+    )
+    herdr_lifecycle._reset_for_tests()
+    try:
+        with startup_screen_scope():
+            async with startup_workbench(default_agent="main"):
+                with use_live_oauth_callback_prompt(prompt):
+                    await _capture_pasted_oauth_callback(context)
+                assert "7501;state=working:app=fast-agent" in terminal.getvalue()
+    finally:
+        herdr_lifecycle._reset_for_tests()

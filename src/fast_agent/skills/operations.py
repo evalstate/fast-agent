@@ -354,6 +354,17 @@ def _evaluate_managed_skill_update(
             available_revision=source.installed_revision,
             managed_source=source,
         )
+    if source.source_origin == "web":
+        return SkillUpdateInfo(
+            index=index,
+            name=name,
+            skill_dir=skill_dir,
+            status="unknown_revision",
+            detail="Installed from a web artifact URL; automatic updates are not yet supported",
+            current_revision=source.installed_revision,
+            available_revision=source.installed_revision,
+            managed_source=source,
+        )
 
     evaluation = marketplace_git_sources.evaluate_installed_source_update(
         source,

@@ -15,6 +15,7 @@ _interactive_display_mode: ContextVar[InteractiveDisplayMode] = ContextVar(
     "interactive_display_mode",
     default="normal",
 )
+_tool_display_suppressed = ContextVar("tool_display_suppressed", default=False)
 
 
 def interactive_display_mode() -> InteractiveDisplayMode:
@@ -43,9 +44,19 @@ def display_chat_enabled() -> bool:
     return _interactive_transcript_enabled()
 
 
+@contextmanager
+def suppress_tool_display() -> Generator[None]:
+    """Hide tool activity without changing chat or general status output."""
+    token = _tool_display_suppressed.set(True)
+    try:
+        yield
+    finally:
+        _tool_display_suppressed.reset(token)
+
+
 def display_tools_enabled() -> bool:
     """Return True when tool call/result rendering is enabled."""
-    return _interactive_transcript_enabled()
+    return _interactive_transcript_enabled() and not _tool_display_suppressed.get()
 
 
 def display_status_enabled() -> bool:

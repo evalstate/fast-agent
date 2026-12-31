@@ -52,15 +52,16 @@ def _build_rich_session() -> tuple[SessionActivityStore, ActivityReducer]:
         state="connected",
         transport="stdio",
         tool_count=12,
-        call_count=5,
-        avg_latency_ms=44.0,
+        tool_call_count=5,
+        operation_count=7,
     )
     store.world.mcp_servers["jira"] = MCPServerHealth(
         server_name="jira",
         state="degraded",
         transport="http",
         tool_count=4,
-        call_count=1,
+        tool_call_count=1,
+        operation_count=1,
     )
     store.world.background_tasks["proc-1"] = BackgroundTaskSnapshot(
         task_id="proc-1",
@@ -414,6 +415,55 @@ def test_markdown_gfm_tables_alignment_and_narrow_reflow() -> None:
     pill.append(" ✓ done")
     assert pill.style == "" or "reverse" not in str(pill.style)
     assert any("reverse" in str(sp.style) for sp in pill.spans)
+
+
+def test_markdown_gfm_table_leaves_room_for_long_explanations() -> None:
+    from fast_agent.ui.live.model import AssistantProseItem
+
+    reopened_streams = (
+        "Reopened each standard stream on its own controlling device instead of duplicating stdout "
+        "onto stderr when nonblocking flags were cleared."
+    )
+    restored_handler = (
+        "Saved and restored the active event-loop callback before installing the prompt SIGHUP "
+        "handler, verified with an end-to-end regression test."
+    )
+    table_md = (
+        "| Priority | Finding | Verdict | Verification & Fix |\n"
+        "| --- | --- | --- | --- |\n"
+        "| P1 | Legacy output can go to the wrong terminal (`console.py:162`) | Confirmed | "
+        f"{reopened_streams} |\n"
+        "| P2 | Legacy prompt drops an existing asyncio `SIGHUP` handler (`input_runtime.py:350`) | "
+        f"Confirmed | {restored_handler} |"
+    )
+    item = AssistantProseItem(
+        item_id="p-tbl", turn_id="t-tbl", markdown_text=table_md, finalized=True
+    )
+    cols = 110
+    parts = render_item_parts(item, cols=cols, detail="calm", no_color=True)
+    lines = "\n".join(part.text.plain for part in parts).splitlines()
+
+    # Wrapping must stay compact, with enough room for prose in the last column.
+    assert len(lines) <= 12
+    assert all(cell_len(line) <= cols for line in lines)
+    assert [cell.strip() for cell in lines[0].split("│")] == [
+        "Priority",
+        "Finding",
+        "Verdict",
+        "Verification & Fix",
+    ]
+    separator_cells = lines[1].split("─┼─")
+    assert len(separator_cells) == 4
+    assert cell_len(separator_cells[-1]) >= 40
+
+    body_cells = [line.split("│") for line in lines[2:] if "│" in line]
+    assert [(row[0].strip(), row[2].strip()) for row in body_cells if row[0].strip()] == [
+        ("P1", "Confirmed"),
+        ("P2", "Confirmed"),
+    ]
+    rendered_explanations = " ".join(row[-1].strip() for row in body_cells)
+    assert reopened_streams in rendered_explanations
+    assert restored_handler in rendered_explanations
 
 
 def test_status_bar_cache_warmth_and_context_use_dim_semantic_colors() -> None:
@@ -966,7 +1016,7 @@ def test_payload_capping_cache_and_expanded_ceiling() -> None:
     )
     widget = ToolRowWidget(item)
     rendered = widget._render_body().plain
-    assert "1,000 lines omitted — c copies full" in rendered
+    assert "1,000 lines omitted · c copy full result" in rendered
     assert "line-0000" in rendered
     assert "line-2999" in rendered
     assert item.result_text == big_lines
@@ -992,6 +1042,46 @@ def test_payload_capping_cache_and_expanded_ceiling() -> None:
     bar.update_queue([])
     bar.update_queue([])
     assert len(updates) == 2
+
+
+def test_mcp_event_disclosure_in_scrollback_and_fullscreen() -> None:
+    from fast_agent.mcp.events_extension import EventOccurrence
+    from fast_agent.mcp.events_subscriptions import EventInboxItem, build_event_prompt_message
+    from fast_agent.ui.live.model import LifecycleNoticeItem
+    from fast_agent.ui.live.widgets import LifecycleWhisperWidget
+
+    event = EventInboxItem(
+        "event",
+        "sub-123",
+        "jobs",
+        "job.done",
+        occurrence=EventOccurrence(
+            event_id="ev-1",
+            name="job.done",
+            timestamp="2026-12-12T00:00:00Z",
+            data={"result": "finished"},
+        ),
+    )
+    reducer = ActivityReducer(SessionActivityStore())
+    turn = reducer.begin_wake_turn(build_event_prompt_message([event]), agent_name="dev")
+    [notice] = turn.items
+    assert isinstance(notice, LifecycleNoticeItem)
+    widget = LifecycleWhisperWidget(notice)
+    for mode in ("minimal", "detail", "calm"):
+        widget.disclosure = mode
+        [part] = render_item_parts(notice, cols=80, detail=mode)
+        for text in (part.text.plain, widget._render_header().plain):
+            assert "events · jobs/job.done" in text
+            if mode == "detail":
+                assert '"result": "finished"' in text
+                assert "subscription sub-123" in text
+            else:
+                assert "\n" not in text
+                assert text.endswith("events · jobs/job.done")
+
+    [narrow] = render_item_parts(notice, cols=18, detail="minimal")
+    assert "\n" not in narrow.text.plain
+    assert cell_len(narrow.text.plain) <= 18
 
 
 def test_auto_compact_notice_is_yellow_tidy_and_replaces_in_progress_line() -> None:

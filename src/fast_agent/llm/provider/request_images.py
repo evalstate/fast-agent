@@ -11,8 +11,8 @@ history is never mutated.
 
 Fitting is deterministic per image digest so prefix-based prompt caches see
 identical image bytes on consecutive turns. When a low-water mark is configured,
-request-budget overflow omits oldest images in a single batch down to the
-low-water mark and remembers that evicted prefix while conversation history
+request-budget overflow omits images that save bytes, oldest first, toward the
+low-water mark. It remembers those evictions while conversation history
 continues monotonically, avoiding per-turn cache invalidation.
 """
 
@@ -23,11 +23,15 @@ import binascii
 import hashlib
 import io
 import json
+import re
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from itertools import islice
 from typing import Any, Final, Literal
 
 from PIL import Image, ImageOps
+
+from fast_agent import trace
 
 IMAGE_OMITTED_PLACEHOLDER: Final = (
     "[Earlier image omitted from this request to stay within the provider's "
@@ -45,6 +49,7 @@ _KEEP_FORMATS: Final[dict[str, str]] = {
 }
 
 WireImageFormat = Literal["chat_completions", "messages", "responses"]
+IMAGE_DESCRIPTOR_FIELDS = ("sha256", "mime_type", "size_bytes", "width", "height")
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,17 +64,41 @@ class ImageBudget:
     max_image_bytes: int | None = None
     url_image_slots: int = 0
     max_url_images: int | None = None
+    # A 413 retry aims for a smaller body without knowing the provider's actual limit.
+    soft_request_limit: bool = False
 
 
 @dataclass(slots=True)
 class ImageFitReport:
+    """Final outcomes in input-slot order, without inline data or remote references."""
+
     images: int = 0
     resized: int = 0
     reencoded: int = 0
     omitted: int = 0
     request_bytes_before: int = 0
     request_bytes_after: int = 0
-    dimensions: list[str] = field(default_factory=list)
+    decisions: list[dict[str, object]] = field(default_factory=list)
+    # Best-effort wire projection, including anticipated URL uploads. None if disabled.
+    over_budget: bool | None = None
+    upload_fallback: bool = False
+    max_images: int | None = None
+    # When mapping is uncertain, preserve independently observed input and wire slots.
+    uncorrelated: dict[str, list[dict[str, object]]] | None = None
+
+    @property
+    def images_after(self) -> int:
+        if self.uncorrelated is not None:
+            return len(self.uncorrelated["wire"])
+        return self.images - self.omitted
+
+    @property
+    def dimensions(self) -> list[str]:
+        return [
+            f"{d['width']}x{d['height']}->{d['output_width']}x{d['output_height']}"
+            for d in self.decisions
+            if d["action"] == "resized" and "width" in d and "output_width" in d
+        ]
 
     @property
     def changed(self) -> bool:
@@ -89,9 +118,12 @@ class _CacheKey:
 class _NormalizedImage:
     mime: str
     b64: str
-    resized: bool
-    reencoded: bool
-    dimensions: str | None
+    size_bytes: int | None = None
+    dimensions: tuple[int, int] | None = None
+    action: Literal["unchanged", "resized", "reencoded"] = "unchanged"
+    reason: str | None = None
+    output_size_bytes: int | None = None
+    output_dimensions: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,20 +134,29 @@ class _ImagePath:
     nested_key: str | None = None
     nested_index: int | None = None
 
+    def position(self) -> list[int | str]:
+        """JSON array path relative to the request's messages/input list."""
+        position: list[int | str] = [self.item_index, self.slot_key, self.part_index]
+        if self.nested_key is not None and self.nested_index is not None:
+            position.extend((self.nested_key, self.nested_index))
+        return position
+
 
 @dataclass(slots=True)
 class _ImageSlot:
     path: _ImagePath
     block: dict[str, Any]
     digest: str
-    mime: str | None
-    b64: str | None
-    wire_bytes: int = 0
+    source_kind: Literal["inline", "url", "file"]
+    mime: str | None = None
+    b64: str | None = None
     orig_index: int = 0
 
-    @property
-    def is_url(self) -> bool:
-        return self.mime is None or self.b64 is None
+    def observation(self) -> dict[str, object]:
+        """Describe this unmodified wire image without exposing its payload or reference."""
+        decision = _image_decision(self, None, None, include_digests=True)
+        decision.update(wire_slot=self.orig_index, wire_position=self.path.position())
+        return decision
 
 
 class RequestImageFitter:
@@ -125,25 +166,38 @@ class RequestImageFitter:
         self._wire_format: WireImageFormat = wire_format
         self._cache: OrderedDict[_CacheKey, _NormalizedImage] = OrderedDict()
         self._evicted_prefix: tuple[str, ...] = ()
+        self._evicted_nonprefix: tuple[int, ...] = ()
         self._last_input_digests: tuple[str, ...] = ()
         self._last_kept_orig_indices: tuple[int, ...] = ()
 
     def reset_watermark(self) -> None:
         """Clear batch-eviction history (for example after ``/clear``)."""
         self._evicted_prefix = ()
+        self._evicted_nonprefix = ()
         self._last_input_digests = ()
         self._last_kept_orig_indices = ()
 
-    def record_extra_evictions(self, extra_omitted: int) -> None:
-        """Persist additional leading omissions (e.g. from a 413 resend) against canonical digests."""
-        if extra_omitted <= 0 or not self._last_input_digests:
-            return
-        if extra_omitted >= len(self._last_kept_orig_indices):
-            new_prefix_end = len(self._last_input_digests)
-        else:
-            new_prefix_end = self._last_kept_orig_indices[extra_omitted]
-        self._evicted_prefix = self._last_input_digests[:new_prefix_end]
-        self._last_kept_orig_indices = self._last_kept_orig_indices[extra_omitted:]
+    def _remember_evictions(self, omitted: set[int]) -> None:
+        prefix_end = next(
+            (index for index in range(len(self._last_input_digests)) if index not in omitted),
+            len(self._last_input_digests),
+        )
+        self._evicted_prefix = self._last_input_digests[:prefix_end]
+        self._evicted_nonprefix = tuple(sorted(index for index in omitted if index >= prefix_end))
+
+    def record_retry(self, report: ImageFitReport) -> None:
+        """Persist leading retry omissions, but track all actual survivors for later retries."""
+        if len(report.decisions) != len(self._last_kept_orig_indices):
+            return  # This report does not describe the preceding fitted request.
+        remembered = set(range(len(self._evicted_prefix))) | set(self._evicted_nonprefix)
+        kept: list[int] = []
+        for index, decision in zip(self._last_kept_orig_indices, report.decisions, strict=True):
+            if decision["action"] != "omitted":
+                kept.append(index)
+            elif not kept:
+                remembered.add(index)
+        self._remember_evictions(remembered)
+        self._last_kept_orig_indices = tuple(kept)
 
     def fit(
         self,
@@ -152,136 +206,175 @@ class RequestImageFitter:
         *,
         update_watermark: bool = True,
     ) -> tuple[dict[str, Any], ImageFitReport]:
-        report = ImageFitReport()
+        # Mixed byte/count budgets (Copilot) keep their existing notices and trace shape.
+        report = ImageFitReport(
+            max_images=budget.max_images if budget.max_request_bytes is None else None
+        )
         list_key = "input" if self._wire_format == "responses" else "messages"
         items = arguments.get(list_key)
-        if not isinstance(items, list):
-            return arguments, report
-
-        slots = _scan_images(items, self._wire_format)
-        if not slots:
+        if not isinstance(items, list) or not (slots := image_slots(items, self._wire_format)):
+            if update_watermark:
+                self.reset_watermark()
             return arguments, report
 
         report.images = len(slots)
         report.request_bytes_before = request_bytes(arguments)
 
-        new_items = list(items)
-        fitted = {**arguments, list_key: new_items}
-
-        all_digests = tuple(slot.digest for slot in slots)
-        pre_evicted = 0
-        if update_watermark and self._evicted_prefix:
-            if (
-                self._last_input_digests
-                and len(all_digests) >= len(self._last_input_digests)
-                and all_digests[: len(self._last_input_digests)] == self._last_input_digests
-            ):
-                pre_evicted = len(self._evicted_prefix)
+        all_digests = tuple(f"{slot.source_kind}:{slot.mime}:{slot.digest}" for slot in slots)
+        omitted: dict[int, str] = {}
+        if update_watermark:
+            if all_digests[: len(self._last_input_digests)] == self._last_input_digests:
+                omitted.update(dict.fromkeys(range(len(self._evicted_prefix)), "watermark"))
+                omitted.update(dict.fromkeys(self._evicted_nonprefix, "watermark"))
             else:
-                self._evicted_prefix = ()
+                self.reset_watermark()
 
-        for slot in slots[:pre_evicted]:
-            _replace_at(new_items, slot.path, _build_placeholder(self._wire_format, slot.block))
-            report.omitted += 1
-
-        surviving = slots[pre_evicted:]
-
-        for slot in surviving:
-            if slot.mime is not None and slot.b64 is not None:
-                norm = self._normalize(slot.digest, slot.mime, slot.b64, budget)
-                if norm.b64 != slot.b64 or norm.mime != slot.mime:
-                    updated_block = _build_inline_block(
-                        self._wire_format, slot.block, norm.mime, norm.b64
-                    )
-                    _replace_at(new_items, slot.path, updated_block)
-                    slot.block = updated_block
-                    slot.mime = norm.mime
-                    slot.b64 = norm.b64
-                    if norm.resized:
-                        report.resized += 1
-                    if norm.reencoded:
-                        report.reencoded += 1
-                    if norm.dimensions:
-                        report.dimensions.append(norm.dimensions)
-            slot.wire_bytes = request_bytes(slot.block)
-
+        surviving = [slot for slot in slots if slot.orig_index not in omitted]
         count_omitted = 0
-        if budget.max_images is not None and len(surviving) > budget.max_images:
-            count_omitted = len(surviving) - budget.max_images
-            for slot in surviving[:count_omitted]:
-                _replace_at(new_items, slot.path, _build_placeholder(self._wire_format, slot.block))
-                report.omitted += 1
+        if budget.max_images is not None:
+            count_omitted = max(0, len(surviving) - budget.max_images)
+            omitted.update((slot.orig_index, "image_count") for slot in surviving[:count_omitted])
             surviving = surviving[count_omitted:]
 
         if budget.max_url_images is not None:
-            url_slots = [slot for slot in surviving if slot.is_url]
-            if len(url_slots) > budget.max_url_images:
-                excess_urls = len(url_slots) - budget.max_url_images
-                dropped_urls = {id(slot) for slot in url_slots[:excess_urls]}
-                for slot in url_slots[:excess_urls]:
-                    _replace_at(
-                        new_items, slot.path, _build_placeholder(self._wire_format, slot.block)
-                    )
-                    report.omitted += 1
-                surviving = [slot for slot in surviving if id(slot) not in dropped_urls]
+            urls = [slot for slot in surviving if slot.source_kind == "url"]
+            excess_urls = max(0, len(urls) - budget.max_url_images)
+            omitted.update((slot.orig_index, "url_count") for slot in urls[:excess_urls])
+            surviving = [slot for slot in surviving if slot.orig_index not in omitted]
 
-        raw_size = request_bytes(fitted)
-        limit = budget.max_request_bytes
-        budget_omitted = 0
-        if limit is not None and surviving:
-            placeholder_bytes = request_bytes(_build_placeholder(self._wire_format, {}))
-
-            def projected_wire_bytes(omit_count: int) -> int:
-                kept = surviving[omit_count:]
-                omitted_delta = sum(
-                    max(0, s.wire_bytes - placeholder_bytes) for s in surviving[:omit_count]
-                )
-                projected = raw_size - omitted_delta
-                if budget.url_image_slots > 0 and kept:
-                    existing_urls = sum(1 for s in kept if s.is_url)
-                    free_url_slots = max(0, budget.url_image_slots - existing_urls)
-                    if free_url_slots > 0:
-                        inline_kept = [s for s in kept if not s.is_url]
-                        upload_savings = sum(
-                            max(0, s.wire_bytes - _URL_WIRE_ALLOWANCE)
-                            for s in inline_kept[:free_url_slots]
+        replacements = {}
+        for index, reason in omitted.items():
+            text = IMAGE_OMITTED_PLACEHOLDER
+            if reason == "image_count" and report.max_images is not None:
+                text = _count_notice(index, report.max_images)
+            replacements[index] = _build_placeholder(self._wire_format, slots[index].block, text)
+        normalized: dict[int, _NormalizedImage] = {}
+        for slot in surviving:
+            if slot.mime is not None and slot.b64 is not None:
+                norm = self._normalize(slot.digest, slot.mime, slot.b64, budget)
+                if norm is not None:
+                    normalized[slot.orig_index] = norm
+                    if norm.action != "unchanged":
+                        replacements[slot.orig_index] = _build_inline_block(
+                            self._wire_format, slot.block, norm.mime, norm.b64
                         )
-                        projected -= upload_savings
-                return projected
 
-            if projected_wire_bytes(0) > limit:
-                target = (
-                    min(limit, budget.low_water_request_bytes)
-                    if budget.low_water_request_bytes is not None
-                    else limit
-                )
-                max_keep_newest = len(surviving) - 1
-                while (
-                    budget_omitted < max_keep_newest
-                    and projected_wire_bytes(budget_omitted) > target
-                ):
-                    budget_omitted += 1
-                if projected_wire_bytes(budget_omitted) > limit:
-                    budget_omitted = len(surviving)
+        raw_size = report.request_bytes_before + sum(
+            request_bytes(block) - request_bytes(slots[index].block)
+            for index, block in replacements.items()
+        )
+        limit = budget.max_request_bytes
+        byte_omitted = 0
+        if limit is not None:
+            raw_size, report.over_budget = self._fit_bytes(
+                surviving, budget, limit, raw_size, replacements, omitted
+            )
+            byte_omitted = sum(reason == "request_bytes" for reason in omitted.values())
 
-                for slot in surviving[:budget_omitted]:
-                    _replace_at(
-                        new_items, slot.path, _build_placeholder(self._wire_format, slot.block)
-                    )
-                    report.omitted += 1
+        include_digests = trace.enabled()
+        wire_index = 0
+        for slot in slots:
+            idx = slot.orig_index
+            norm = normalized.get(idx)
+            decision = _image_decision(slot, norm, omitted.get(idx), include_digests)
+            report.decisions.append(decision)
+            if include_digests:
+                if idx in omitted:
+                    decision["placeholder"] = slot.path.position()
+                else:
+                    decision.update(wire_slot=wire_index, wire_position=slot.path.position())
+                    wire_index += 1
+            if decision["action"] == "omitted":
+                report.omitted += 1
+            elif decision["action"] == "resized":
+                report.resized += 1
+            elif decision["action"] == "reencoded":
+                report.reencoded += 1
 
-        final_surviving = surviving[budget_omitted:]
-        prefix_evicted = final_surviving[0].orig_index if final_surviving else len(slots)
         if update_watermark:
-            if budget.low_water_request_bytes is not None and (
-                count_omitted > 0 or budget_omitted > 0
-            ):
-                self._evicted_prefix = all_digests[:prefix_evicted]
             self._last_input_digests = all_digests
-            self._last_kept_orig_indices = tuple(slot.orig_index for slot in final_surviving)
+            if budget.low_water_request_bytes is not None and (count_omitted or byte_omitted):
+                self._remember_evictions(set(omitted))
+            self._last_kept_orig_indices = tuple(
+                slot.orig_index for slot in surviving if slot.orig_index not in omitted
+            )
 
-        report.request_bytes_after = request_bytes(fitted) if report.changed else raw_size
-        return (fitted if report.changed else arguments), report
+        report.request_bytes_after = raw_size
+        if not replacements:
+            return arguments, report
+        new_items = list(items)
+        for index, block in replacements.items():
+            _replace_at(new_items, slots[index].path, block)
+        return {**arguments, list_key: new_items}, report
+
+    def _fit_bytes(
+        self,
+        surviving: list[_ImageSlot],
+        budget: ImageBudget,
+        limit: int,
+        raw_size: int,
+        replacements: dict[int, dict[str, Any]],
+        omitted: dict[int, str],
+    ) -> tuple[int, bool]:
+        if not budget.url_image_slots and raw_size <= limit:
+            return raw_size, False
+        wire_sizes = {
+            slot.orig_index: request_bytes(replacements.get(slot.orig_index, slot.block))
+            for slot in surviving
+        }
+        existing_urls = sum(slot.source_kind == "url" for slot in surviving)
+        inline_savings = {
+            slot.orig_index: max(0, wire_sizes[slot.orig_index] - _URL_WIRE_ALLOWANCE)
+            for slot in surviving
+            if slot.source_kind == "inline" and budget.url_image_slots > 0
+        }
+
+        def upload_savings(urls: int, exclude: int | None = None) -> int:
+            if not inline_savings:
+                return 0
+            free = max(0, budget.url_image_slots - urls)
+            return sum(
+                islice((size for index, size in inline_savings.items() if index != exclude), free)
+            )
+
+        projected = raw_size - upload_savings(existing_urls)
+        if projected <= limit:
+            return raw_size, False
+
+        target = (
+            min(limit, budget.low_water_request_bytes)
+            if budget.low_water_request_bytes is not None
+            else limit
+        )
+        for order, slot in enumerate(surviving):
+            if projected <= target:
+                break
+            newest = order == len(surviving) - 1
+            if newest and projected <= limit:
+                break  # Prefer to keep the newest image to reaching the low-water target.
+            index = slot.orig_index
+            placeholder = _build_placeholder(self._wire_format, slot.block)
+            saving = wire_sizes[index] - request_bytes(placeholder)
+            # A short URL can free a slot for an upload even if its placeholder grows the raw request.
+            next_urls = existing_urls - (slot.source_kind == "url")
+            next_projected = raw_size - saving - upload_savings(next_urls, exclude=index)
+            if next_projected >= projected:
+                continue  # E.g. a cached inline block projected to upload for less than its placeholder.
+            if (
+                newest
+                and not budget.soft_request_limit
+                and next_projected > limit
+                and all(prior.orig_index in omitted for prior in surviving[:-1])
+            ):
+                break  # Don't drop the final image if that still cannot make the request fit.
+            replacements[index] = placeholder
+            omitted[index] = "request_bytes"
+            inline_savings.pop(index, None)
+            existing_urls = next_urls
+            raw_size -= saving
+            projected = next_projected
+
+        return raw_size, projected > limit
 
     def _normalize(
         self,
@@ -289,13 +382,13 @@ class RequestImageFitter:
         mime: str,
         b64: str,
         budget: ImageBudget,
-    ) -> _NormalizedImage:
+    ) -> _NormalizedImage | None:
         if (
             budget.max_dimension is None
             and budget.reencode_min_bytes is None
             and budget.max_image_bytes is None
         ):
-            return _NormalizedImage(mime, b64, False, False, None)
+            return None
         key = _CacheKey(
             digest=digest,
             mime=mime,
@@ -337,67 +430,28 @@ class ResponsesRequestImageFitter(RequestImageFitter):
 
 def has_responses_images(items: list[Any]) -> bool:
     """Return whether ``items`` carries any ``input_image`` payload."""
-    return bool(_scan_images(items, "responses"))
+    return bool(image_slots(items, "responses"))
 
 
-def _index_slots(slots: list[_ImageSlot]) -> list[_ImageSlot]:
-    for idx, slot in enumerate(slots):
-        slot.orig_index = idx
-    return slots
-
-
-def _scan_images(items: list[Any], wire_format: WireImageFormat) -> list[_ImageSlot]:
+def image_slots(items: list[Any], wire_format: WireImageFormat) -> list[_ImageSlot]:
+    """Enumerate supported wire image blocks in request order."""
     slots: list[_ImageSlot] = []
-    if wire_format == "chat_completions":
-        for item_idx, msg in enumerate(items):
-            if not isinstance(msg, dict):
+    for item_idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        keys = ("content", "output") if wire_format == "responses" else ("content",)
+        for key in keys:
+            parts = item.get(key)
+            if not isinstance(parts, list):
                 continue
-            content = msg.get("content")
-            if not isinstance(content, list):
-                continue
-            for part_idx, part in enumerate(content):
-                if not isinstance(part, dict) or part.get("type") != "image_url":
-                    continue
-                image_url = part.get("image_url")
-                url = image_url.get("url") if isinstance(image_url, dict) else None
-                if not isinstance(url, str):
-                    continue
-                if parsed := _parse_data_url(url):
-                    mime, b64 = parsed
-                    slots.append(
-                        _ImageSlot(
-                            path=_ImagePath(item_idx, "content", part_idx),
-                            block=part,
-                            digest=_sha256_str(b64),
-                            mime=mime,
-                            b64=b64,
-                        )
-                    )
-                else:
-                    slots.append(
-                        _ImageSlot(
-                            path=_ImagePath(item_idx, "content", part_idx),
-                            block=part,
-                            digest=_sha256_str(url),
-                            mime=None,
-                            b64=None,
-                        )
-                    )
-        return _index_slots(slots)
-
-    if wire_format == "messages":
-        for item_idx, msg in enumerate(items):
-            if not isinstance(msg, dict):
-                continue
-            content = msg.get("content")
-            if not isinstance(content, list):
-                continue
-            for part_idx, part in enumerate(content):
+            for part_idx, part in enumerate(parts):
                 if not isinstance(part, dict):
                     continue
-                if slot := _messages_image_slot(part, _ImagePath(item_idx, "content", part_idx)):
+                path = _ImagePath(item_idx, key, part_idx)
+                slot = _image_slot(part, path, wire_format)
+                if slot is not None:
                     slots.append(slot)
-                elif part.get("type") == "tool_result":
+                elif wire_format == "messages" and part.get("type") == "tool_result":
                     for nested_key in ("content", "output"):
                         nested = part.get(nested_key)
                         if not isinstance(nested, list):
@@ -405,79 +459,52 @@ def _scan_images(items: list[Any], wire_format: WireImageFormat) -> list[_ImageS
                         for nested_idx, inner in enumerate(nested):
                             if not isinstance(inner, dict):
                                 continue
-                            if slot := _messages_image_slot(
+                            slot = _image_slot(
                                 inner,
-                                _ImagePath(item_idx, "content", part_idx, nested_key, nested_idx),
-                            ):
+                                _ImagePath(item_idx, key, part_idx, nested_key, nested_idx),
+                                wire_format,
+                            )
+                            if slot is not None:
                                 slots.append(slot)
-        return _index_slots(slots)
-
-    for item_idx, item in enumerate(items):
-        if not isinstance(item, dict):
-            continue
-        for slot_key in ("content", "output"):
-            parts = item.get(slot_key)
-            if not isinstance(parts, list):
-                continue
-            for part_idx, part in enumerate(parts):
-                if not isinstance(part, dict) or part.get("type") != "input_image":
-                    continue
-                url = part.get("image_url")
-                if not isinstance(url, str):
-                    continue
-                if parsed := _parse_data_url(url):
-                    mime, b64 = parsed
-                    slots.append(
-                        _ImageSlot(
-                            path=_ImagePath(item_idx, slot_key, part_idx),
-                            block=part,
-                            digest=_sha256_str(b64),
-                            mime=mime,
-                            b64=b64,
-                        )
-                    )
-                else:
-                    slots.append(
-                        _ImageSlot(
-                            path=_ImagePath(item_idx, slot_key, part_idx),
-                            block=part,
-                            digest=_sha256_str(url),
-                            mime=None,
-                            b64=None,
-                        )
-                    )
-    return _index_slots(slots)
+    for idx, slot in enumerate(slots):
+        slot.orig_index = idx
+    return slots
 
 
-def _messages_image_slot(part: dict[str, Any], path: _ImagePath) -> _ImageSlot | None:
-    if part.get("type") != "image":
+def _image_slot(
+    part: dict[str, Any], path: _ImagePath, wire_format: WireImageFormat
+) -> _ImageSlot | None:
+    part_type = part.get("type")
+    if wire_format == "messages" and part_type == "image":
+        source = part.get("source")
+        if not isinstance(source, dict):
+            return None
+        source_type = source.get("type")
+        if source_type == "base64":
+            mime, data = source.get("media_type"), source.get("data")
+            if isinstance(mime, str) and isinstance(data, str):
+                return _ImageSlot(path, part, _sha256_str(data), "inline", mime, data)
+        if source_type == "file" and isinstance(file_id := source.get("file_id"), str):
+            return _ImageSlot(path, part, _sha256_str(file_id), "file")
+        if source_type == "url" and isinstance(url := source.get("url"), str):
+            return _ImageSlot(path, part, _sha256_str(url), "url")
         return None
-    source = part.get("source")
-    if not isinstance(source, dict):
+
+    if wire_format == "responses" and part_type == "input_image":
+        url = part.get("image_url")
+        if not isinstance(url, str) and isinstance(file_id := part.get("file_id"), str):
+            return _ImageSlot(path, part, _sha256_str(file_id), "file")
+    elif wire_format == "chat_completions" and part_type == "image_url":
+        image_url = part.get("image_url")
+        url = image_url.get("url") if isinstance(image_url, dict) else None
+    else:
         return None
-    source_type = source.get("type")
-    if source_type == "base64":
-        media_type = source.get("media_type")
-        data = source.get("data")
-        if isinstance(media_type, str) and isinstance(data, str):
-            return _ImageSlot(
-                path=path,
-                block=part,
-                digest=_sha256_str(data),
-                mime=media_type,
-                b64=data,
-            )
-    elif source_type == "url":
-        url = source.get("url")
-        if isinstance(url, str):
-            return _ImageSlot(
-                path=path,
-                block=part,
-                digest=_sha256_str(url),
-                mime=None,
-                b64=None,
-            )
-    return None
+    if not isinstance(url, str):
+        return None
+    if parsed := _parse_data_url(url):
+        mime, b64 = parsed
+        return _ImageSlot(path, part, _sha256_str(b64), "inline", mime, b64)
+    return _ImageSlot(path, part, _sha256_str(url), "url")
 
 
 def _replace_at(items: list[Any], path: _ImagePath, new_block: dict[str, Any]) -> None:
@@ -516,40 +543,107 @@ def _build_inline_block(
     return {**original_block, "image_url": {**base_url_obj, "url": data_url}}
 
 
+def _count_notice(index: int, limit: int) -> str:
+    # Prompt-relative ordinals stay stable as new frames are appended.
+    return (
+        f"[Image {index + 1} omitted from this prompt (image limit: {limit}). "
+        f"Re-attach at most {limit} per turn if needed.]"
+    )
+
+
 def _build_placeholder(
     wire_format: WireImageFormat,
     original_block: dict[str, Any],
+    text: str = IMAGE_OMITTED_PLACEHOLDER,
 ) -> dict[str, Any]:
     if wire_format == "responses":
-        return {"type": "input_text", "text": IMAGE_OMITTED_PLACEHOLDER}
-    placeholder: dict[str, Any] = {"type": "text", "text": IMAGE_OMITTED_PLACEHOLDER}
+        return {"type": "input_text", "text": text}
+    placeholder: dict[str, Any] = {"type": "text", "text": text}
     if wire_format == "messages" and "cache_control" in original_block:
         placeholder["cache_control"] = original_block["cache_control"]
     return placeholder
 
 
 def _sha256_str(value: str) -> str:
-    return hashlib.sha256(value.encode("ascii", errors="ignore")).hexdigest()
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _image_decision(
+    slot: _ImageSlot,
+    norm: _NormalizedImage | None,
+    omit_reason: str | None,
+    include_digests: bool,
+) -> dict[str, object]:
+    action = "omitted" if omit_reason else norm.action if norm else "unchanged"
+    decision: dict[str, object] = {
+        "slot": slot.orig_index,
+        "source_kind": slot.source_kind,
+        "action": action,
+    }
+    if reason := omit_reason or (norm.reason if norm else None):
+        decision["reason"] = reason
+    if slot.mime and re.fullmatch(r"image/[a-zA-Z0-9][a-zA-Z0-9.+_-]*", slot.mime):
+        decision["mime_type"] = slot.mime
+    size = norm.size_bytes if norm else None
+    dimensions = norm.dimensions if norm else None
+    if include_digests:
+        from fast_agent.llm.usage_tracking import current_inference
+
+        request = current_inference()
+        include_digests = not (request and request.withhold_media)
+    if include_digests and slot.b64 is not None:
+        try:
+            raw = base64.b64decode(slot.b64, validate=True)
+        except (ValueError, binascii.Error):
+            pass
+        else:
+            decision["sha256"] = hashlib.sha256(raw).hexdigest()
+            size = len(raw)
+            if dimensions is None:
+                try:
+                    with Image.open(io.BytesIO(raw)) as opened:
+                        dimensions = opened.size
+                except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+                    pass
+    if size is not None:
+        decision["size_bytes"] = size
+    if dimensions is not None:
+        decision["width"], decision["height"] = dimensions
+    if norm is not None and action in ("resized", "reencoded"):
+        decision["output_mime_type"] = norm.mime
+        if norm.output_size_bytes is not None:
+            decision["output_size_bytes"] = norm.output_size_bytes
+        if norm.output_dimensions is not None:
+            decision["output_width"], decision["output_height"] = norm.output_dimensions
+        if include_digests:
+            decision["output_sha256"] = hashlib.sha256(base64.b64decode(norm.b64)).hexdigest()
+    elif action == "unchanged" and "sha256" in decision:
+        for key in IMAGE_DESCRIPTOR_FIELDS:
+            if key in decision:
+                decision[f"output_{key}"] = decision[key]
+    return decision
 
 
 def _normalize_image_data(mime: str, b64: str, budget: ImageBudget) -> _NormalizedImage:
-    unchanged = _NormalizedImage(
-        mime=mime, b64=b64, resized=False, reencoded=False, dimensions=None
-    )
     try:
         raw = base64.b64decode(b64, validate=True)
+    except (ValueError, binascii.Error):
+        return _NormalizedImage(mime, b64, reason="invalid_base64")
+
+    original = None
+    try:
         with Image.open(io.BytesIO(raw)) as opened:
-            if _is_animated(opened):
-                return unchanged
-            image_format = opened.format or "PNG"
-            too_large = budget.max_dimension is not None and max(opened.size) > budget.max_dimension
+            original = opened.size
+            too_large = budget.max_dimension is not None and max(original) > budget.max_dimension
             over_cap = budget.max_image_bytes is not None and len(raw) > budget.max_image_bytes
             heavy = budget.reencode_min_bytes is not None and len(raw) > budget.reencode_min_bytes
             if not too_large and not over_cap and not heavy:
-                return unchanged
+                return _NormalizedImage(mime, b64, len(raw), original)
+            if _is_animated(opened):
+                return _NormalizedImage(mime, b64, len(raw), original, reason="animated")
 
+            image_format = opened.format or "PNG"
             image = ImageOps.exif_transpose(opened)
-            original = image.size
             resized = False
             if budget.max_dimension is not None and max(image.size) > budget.max_dimension:
                 image.thumbnail(
@@ -568,19 +662,23 @@ def _normalize_image_data(mime: str, b64: str, budget: ImageBudget) -> _Normaliz
                 resized = True
                 candidates = _encode_candidates(image, image_format)
                 out_mime, encoded = min(candidates, key=lambda candidate: len(candidate[1]))
-    except (OSError, SyntaxError, ValueError, binascii.Error, Image.DecompressionBombError):
-        return unchanged
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+        return _NormalizedImage(mime, b64, len(raw), original, reason="unreadable_image")
 
     if not resized and len(encoded) >= len(raw):
-        return unchanged
-
-    note = f"{original[0]}x{original[1]}->{image.width}x{image.height}" if resized else None
+        return _NormalizedImage(mime, b64, len(raw), original)
+    reason = (
+        "max_dimension" if too_large else "max_image_bytes" if over_cap else "reencode_min_bytes"
+    )
     return _NormalizedImage(
         mime=out_mime,
         b64=base64.b64encode(encoded).decode("ascii"),
-        resized=resized,
-        reencoded=not resized or out_mime != Image.MIME.get(image_format, mime),
-        dimensions=note,
+        size_bytes=len(raw),
+        dimensions=original,
+        action="resized" if resized else "reencoded",
+        reason=reason,
+        output_size_bytes=len(encoded),
+        output_dimensions=image.size,
     )
 
 

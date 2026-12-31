@@ -8,6 +8,7 @@ import logging
 import re
 from collections import OrderedDict
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
@@ -17,12 +18,14 @@ from textual.css.query import NoMatches
 from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import Static, TextArea
+from textual.widgets.text_area import Edit
 
 from fast_agent.integrations.hc_children import (
     hc_message_heading,
     is_hc_message,
     unwrap_hc_message,
 )
+from fast_agent.ui.live.chrome import ChromeStatic, DetailStatic
 from fast_agent.ui.live.command_io import (
     LIVE_EXTRA_COMMANDS,
     draft_token_style_slot,
@@ -30,6 +33,7 @@ from fast_agent.ui.live.command_io import (
     resolve_missing_draft_file_refs,
     scan_draft_tokens,
 )
+from fast_agent.ui.live.draft_tokens import DraftFileAliases
 from fast_agent.ui.live.host_services import text_cache_key as _text_cache_key
 from fast_agent.ui.live.inspector_view import (
     inference_turns,
@@ -37,6 +41,7 @@ from fast_agent.ui.live.inspector_view import (
     selected_turn_index,
     step_inference_turn,
 )
+from fast_agent.ui.live.json_display import format_json_result
 from fast_agent.ui.live.keymap_spec import INSPECTOR_SCROLL_KEYS, INSPECTOR_TAB_KEYS
 from fast_agent.ui.live.markdown import (
     _append_inline_md,
@@ -54,6 +59,7 @@ from fast_agent.ui.live.model import (
     QueuedInputMessage,
     ReasoningItem,
     SandboxCellItem,
+    SandboxChildCall,
     SessionActivityStore,
     SubagentGroupItem,
     ToolRowItem,
@@ -62,6 +68,12 @@ from fast_agent.ui.live.model import (
     TurnRecord,
     UserPromptItem,
     WorldStateSnapshot,
+)
+from fast_agent.ui.live.output_display import (
+    _payload_lines,
+    _render_sandbox_result,
+    cap_detail_payload,
+    render_output_preview,
 )
 from fast_agent.ui.live.queue_preview import queue_rail_previews
 from fast_agent.ui.live.renderers import (
@@ -73,6 +85,7 @@ from fast_agent.ui.live.renderers import (
     build_expandable_pill,
     format_tool_progress,
     is_minimal_machinery_item,
+    notice_message,
     render_assistant_turn_header,
     render_compaction_notice_lines,
     render_composer_rule,
@@ -90,6 +103,7 @@ from fast_agent.ui.live.renderers import (
     tool_row_body_text,
 )
 from fast_agent.ui.live.rollup import _decorate_step_rows, render_minimal_disclosure_header
+from fast_agent.ui.live.search_display import search_heading, search_sources
 from fast_agent.ui.live.sheet_host import layout_frame, should_keep_completion_dir_drill
 from fast_agent.ui.live.styles import (
     DisclosureLevel,
@@ -106,11 +120,13 @@ from fast_agent.ui.live.styles import (
     width_tier,
 )
 from fast_agent.ui.prompt.completion_adapter import (
+    COMPLETION_DRAFT_ROWS,
     CompletionAdapter,
     CompletionCandidate,
     CompletionQuery,
     completion_frame,
 )
+from fast_agent.ui.prompt.herdr_completion import herdr_reference
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -120,16 +136,16 @@ if TYPE_CHECKING:
     from textual.app import ComposeResult
     from textual.geometry import Size
     from textual.timer import Timer
+    from textual.widgets.text_area import Document, EditResult
 
     from fast_agent.config import TerminalImageSettings
+    from fast_agent.ui.live.draft_tokens import DraftAliasSnapshot
     from fast_agent.ui.terminal_images.renderer import ImageArtifact
 
 logger = logging.getLogger(__name__)
 
 
-_DETAIL_PAYLOAD_CACHE_MAX = 256
-_DETAIL_PAYLOAD_CACHE: OrderedDict[tuple[int, int, int, int, int], tuple[str, int]] = OrderedDict()
-
+_AUTO_CALL_ROWS = 40
 _EXPANDED_BODY_MAX_LINES = 2000
 _EXPANDED_BODY_MAX_CHARS = 256 * 1024
 _EXPANDED_PAYLOAD_CACHE_MAX = 16
@@ -153,7 +169,7 @@ def _cap_expanded_payload(
 
     Returns ``(head_text, tail_text, omitted_lines, omitted_chars)``. When no
     truncation is required, returns ``(text, "", 0, 0)``. Full fidelity remains
-    in the store for ``c`` / ``o`` / ``/copy``.
+    in the store for ``c`` / ``o`` / ``r`` / ``/copy``.
     """
     key = (id(text), len(text), hash(text), max_lines, max_chars)
     cached = _EXPANDED_PAYLOAD_CACHE.get(key)
@@ -172,11 +188,11 @@ def _cap_expanded_payload(
         if len(text) > max_chars:
             raw_head = text[:head_chars_cap]
             raw_tail = text[-tail_chars_cap:]
-            h_lines = raw_head.splitlines()
+            h_lines = _payload_lines(raw_head)
             head_text = (
                 "\n".join(h_lines[:head_lines_cap]) if len(h_lines) > head_lines_cap else raw_head
             )
-            t_lines = raw_tail.splitlines()
+            t_lines = _payload_lines(raw_tail)
             tail_text = (
                 "\n".join(t_lines[-tail_lines_cap:]) if len(t_lines) > tail_lines_cap else raw_tail
             )
@@ -185,7 +201,7 @@ def _cap_expanded_payload(
             omitted_lines = text.count("\n", mid_start, mid_end)
             omitted_chars = max(0, mid_end - mid_start)
         else:
-            lines = text.splitlines()
+            lines = _payload_lines(text)
             head_text = "\n".join(lines[:head_lines_cap])
             tail_text = "\n".join(lines[-tail_lines_cap:])
             omitted_lines = max(0, len(lines) - head_lines_cap - tail_lines_cap)
@@ -226,20 +242,6 @@ def _widget_ready(widget: Widget, required_selector: str) -> bool:
     return bool(widget.query(required_selector))
 
 
-def _maybe_open_clicked_link(widget: Widget, event: events.Click) -> bool:
-    """Open external/local ``http(s)://`` or ``file://`` links on click when no drag selection is active."""
-    link = getattr(event.style, "link", None)
-    if not isinstance(link, str) or not link.startswith(("http://", "https://", "file://")):
-        return False
-    with suppress(Exception):
-        if getattr(widget.screen, "selections", None):
-            return False
-    with suppress(Exception):
-        widget.app.open_url(link)
-        return True
-    return False
-
-
 def _fmt_duration(seconds: float | None, *, omit_tiny: bool = False) -> str:
     if seconds is None:
         return ""
@@ -261,32 +263,6 @@ class CopyArtifactRequested(Message):
     def __init__(self, artifact: CopyArtifact) -> None:
         super().__init__()
         self.artifact = artifact
-
-
-class ChromeStatic(Static):
-    """Non-selectable structural chrome (headers, chips, footers, receipts, hints)."""
-
-    ALLOW_SELECT = False
-
-    DEFAULT_CSS = """
-    ChromeStatic {
-        width: 100%;
-        height: auto;
-        padding: 0;
-        margin: 0;
-        background: ansi_default;
-        text-wrap: nowrap;
-        text-overflow: ellipsis;
-    }
-    ChromeStatic.multiline-chrome {
-        text-wrap: wrap;
-        text-overflow: fold;
-    }
-    """
-
-    def on_click(self, event: events.Click) -> None:
-        if _maybe_open_clicked_link(self, event):
-            event.stop()
 
 
 def _apply_hover_state(
@@ -329,14 +305,14 @@ def _handle_expandable_card_key(
         event.stop()
         return True
     if event.key in ("right", "l"):
-        if not is_open:
+        if not is_open or widget.has_result_preview():
             widget.toggle_expanded()
         event.prevent_default()
         event.stop()
         return True
     if event.key in ("left", "h"):
         if is_open:
-            widget.toggle_expanded()
+            widget.fold()
         elif collapse_group_item_id is not None and isinstance(
             widget.parent, TranscriptTurnContainer
         ):
@@ -344,6 +320,10 @@ def _handle_expandable_card_key(
         event.prevent_default()
         event.stop()
         return True
+    return _handle_transcript_movement(widget, event)
+
+
+def _handle_transcript_movement(widget: Widget, event: events.Key) -> bool:
     if event.key in ("up", "k", "tab"):
         stepper = getattr(widget.app, "action_step_expandable", None)
         if callable(stepper):
@@ -394,10 +374,17 @@ class ExpandableCard(Widget):
     _hovered: bool = False
     _tick: int = 0
     _last_state_key: Any = None
+    _last_render_width: int | None = None
 
     def _effective_width(self) -> int:
         app_w = getattr(self.app.size, "width", 80) if self.is_attached else 80
         return max(24, self.content_region.width or self.size.width or app_w or 80)
+
+    def _set_open_margin(self, opened: bool) -> None:
+        # Keep the marker for queries without rematching CSS across every descendant.
+        if self.has_class("-open") != opened:
+            self.set_class(opened, "-open", update=False)
+            self.styles.margin = (0, 0, 1, 0) if opened else None
 
     def _is_card_open(self) -> bool:
         return False
@@ -407,6 +394,16 @@ class ExpandableCard(Widget):
 
     def _state_key(self, *, focused: bool | None = None) -> Any:
         return None
+
+    def _begin_refresh(self, *, force: bool) -> bool:
+        state_key = self._state_key()
+        if not force and state_key == self._last_state_key:
+            return False
+        self._last_state_key = state_key
+        # An offscreen card can render at fallback width without receiving Hide.
+        # Compare resizes with the last full render, not the last Resize event.
+        self._last_render_width = self.size.width
+        return True
 
     def _render_header(self, *, focused: bool | None = None) -> Text:
         return Text()
@@ -444,6 +441,14 @@ class ExpandableCard(Widget):
     def toggle_expanded(self) -> None:
         pass
 
+    def has_result_preview(self) -> bool:
+        """Whether toggling this open card reveals more of its result."""
+        return False
+
+    def fold(self) -> None:
+        """Close an open card without promoting a clipped preview."""
+        self.toggle_expanded()
+
     def _handle_card_extra_key(self, event: events.Key) -> None:
         """Hook for subclass-specific keyboard shortcuts (copy, stdout toggle, etc.)."""
 
@@ -454,7 +459,7 @@ class ExpandableCard(Widget):
 
     def on_resize(self, _event: events.Resize) -> None:
         item = getattr(self, "item", None)
-        if item is not None:
+        if item is not None and self._last_render_width != self.size.width:
             self.refresh_from_item(item, disclosure=getattr(self, "disclosure", None), force=True)
 
     def on_enter(self, _event: events.Enter) -> None:
@@ -506,10 +511,6 @@ class PayloadStatic(Static):
         background: ansi_default;
     }
     """
-
-    def on_click(self, event: events.Click) -> None:
-        if _maybe_open_clicked_link(self, event):
-            event.stop()
 
 
 _USER_BLOCKQUOTE_RE = re.compile(r"^\s*(>+)\s?(.*)$")
@@ -672,10 +673,291 @@ class UserPromptWidget(Widget):
         self.query_one(".prompt-body", PayloadStatic).update(body_t)
 
 
+def _cap_sandbox_result(text: str) -> tuple[str, str]:
+    head, tail, omitted_lines, _ = _cap_expanded_payload(text)
+    # At exactly the line cap a final newline can trigger a split with no rows lost.
+    if tail and not omitted_lines and len(text) <= _EXPANDED_BODY_MAX_CHARS:
+        return text, ""
+    return head, tail
+
+
+def _render_output(
+    value: str, *, automatic: bool, copy_hint: str, expand_key: str = "Enter"
+) -> tuple[Text, Text, bool]:
+    """Render the view only. Copy targets always point to the original payload."""
+    glyphs = resolve_glyph_set()
+    no_color = no_color_enabled()
+    if automatic:
+        return render_output_preview(
+            value, copy_hint=copy_hint, glyphs=glyphs, no_color=no_color, expand_key=expand_key
+        )
+
+    head, tail = _cap_sandbox_result(value)
+    label, body = _render_sandbox_result(
+        value,
+        head,
+        tail=tail,
+        copy_hint=copy_hint,
+        glyphs=glyphs,
+        muted=resolve_style("muted", no_color=no_color),
+    )
+    clipped = len(value) != len(head) + len(tail)
+    if not clipped:
+        pretty = format_json_result(value, no_color=no_color)
+        if pretty is not None:
+            body = pretty
+    return label, body, clipped
+
+
+def _sandbox_call_key(call: SandboxChildCall) -> tuple[Any, ...]:
+    return (
+        call.call_id,
+        call.state,
+        call.verb,
+        call.tool_name,
+        call.server_name,
+        call.subject,
+        call.result_summary,
+        call.search,
+        call.full_result,
+        call.duration_s,
+        call.progress_current,
+        call.progress_total,
+        call.progress_message,
+    )
+
+
+def _sandbox_call_line(
+    call: SandboxChildCall,
+    *,
+    last: bool,
+    recovered: bool,
+    cols: int,
+    number: int | None = None,
+    expanded: bool | None = None,
+    copy_hint: str = "",
+) -> Text:
+    g = resolve_glyph_set()
+    branch = g.tree_last if last else g.tree_mid
+    row = Text()
+    row.append(f" {branch} ", style=resolve_style("tree.branch"))
+    if expanded is not None:
+        arrow = g.expand_open if expanded else g.expand_closed
+        row.append(f"{arrow} ", style=resolve_style("focus"))
+    if call.state == "failed":
+        row.append(f"{g.fail} ", style=resolve_style("muted" if recovered else "state.fail"))
+    if number is not None:
+        row.append(f"#{number} ", style=resolve_style("muted"))
+        name = f"{call.server_name}.{call.tool_name}" if call.server_name else call.tool_name
+    else:
+        name = call.verb or call.tool_name
+    if call.search is not None:
+        no_color = no_color_enabled()
+        hint = Text(f" · {copy_hint}") if copy_hint else Text()
+        available = cols - row.cell_len - hint.cell_len
+        row.append_text(search_heading(call.search, cols=available, no_color=no_color))
+        row.append_text(hint)
+        if number is not None:
+            # A numbered call is inside an open cell. Keep its source list in the
+            # non-selectable header even before the signature payload is opened.
+            for source in search_sources(call.search, cols=cols - 5, no_color=no_color):
+                row.append("\n     ")
+                row.append_text(source)
+        return row
+    row.append(name, style=resolve_style("text" if expanded is not None else "strong"))
+    if call.subject and call.subject != name:
+        subject = call.subject.removeprefix(f"{name} ") if number is not None else call.subject
+        row.append(f" {subject}")
+    if copy_hint:
+        row.append(f" · {copy_hint}", style=resolve_style("text"))
+    elif expanded:
+        row.append(" · result", style=resolve_style("muted"))
+    if not expanded and call.result_summary:
+        row.append(f" · {call.result_summary}", style=resolve_style("muted"))
+    if call.duration_s is not None and call.duration_s >= 0.1:
+        row.append(f" · {_fmt_duration(call.duration_s)}", style=resolve_style("muted"))
+    elif call.state in ("queued", "running"):
+        progress = format_tool_progress(
+            call.progress_current, call.progress_total, call.progress_message
+        )
+        if progress:
+            row.append(f" · {progress}", style=resolve_style("muted"))
+    return row
+
+
+class SandboxChildWidget(ExpandableCard):
+    """One inline call. Only a retained result participates in transcript navigation."""
+
+    _click_toggle_ids = ("sbx-child-header",)
+
+    DEFAULT_CSS = """
+    SandboxChildWidget {
+        height: auto;
+        background: ansi_default;
+    }
+    SandboxChildWidget > #sbx-child-result {
+        padding-left: 5;
+    }
+    """
+
+    def __init__(self, call: SandboxChildCall, number: int) -> None:
+        self._header = ChromeStatic(Text(), id="sbx-child-header")
+        # Most results are never opened. Mount the payload once, on first inspection.
+        self._body: PayloadStatic | None = None
+        super().__init__(self._header)
+        self.call = call
+        self.number = number
+        self.expanded = False
+        self._rendered_result = ""
+        self._copy_hint = ""
+
+    def _is_card_open(self) -> bool:
+        return self.expanded
+
+    def has_expandable_body(self) -> bool:
+        return self.can_focus
+
+    def sync_call(self, call: SandboxChildCall, *, last: bool, recovered: bool) -> None:
+        self.call = call
+        key = (_sandbox_call_key(call), last, recovered)
+        if key == self._last_state_key:
+            return
+        self._last_state_key = key
+        self._last = last
+        self._recovered = recovered
+        self.can_focus = call.result_artifact is not None
+        self._header.styles.pointer = "pointer" if self.can_focus else "default"
+        if not self.can_focus:
+            self.expanded = False
+            if isinstance(self.parent, SandboxCellWidget) and self.screen.focused is self:
+                self.screen.set_focus(self.parent)
+        self._refresh_result()
+
+    def toggle_expanded(self) -> None:
+        if self.can_focus:
+            self.expanded = not self.expanded
+            self._refresh_result()
+            if self.expanded:
+                # Short bottom-anchored transcripts can retain a negative scroll offset.
+                # Reclaim that space even when the expanded turn needs no scrollbar.
+                self.call_after_refresh(self.scroll_visible, animate=False, force=True)
+
+    def on_resize(self, _event: events.Resize) -> None:
+        if self.call.search is not None:
+            self._refresh_result()
+
+    def _refresh_result(self) -> None:
+        result = self.call.full_result if self.expanded else ""
+        if result != self._rendered_result:
+            self._rendered_result = result
+            _, body, clipped = _render_output(
+                result, automatic=False, copy_hint="c copy full result"
+            )
+            self._copy_hint = "c copy full result" if clipped else ""
+            if self._body is None:
+                self._body = PayloadStatic(body, id="sbx-child-result")
+                self.mount(self._body)
+            else:
+                self._body.update(body)
+        if self._body is not None:
+            _set_display(self._body, self.expanded)
+        self._header.update(
+            _sandbox_call_line(
+                self.call,
+                last=self._last,
+                recovered=self._recovered,
+                cols=self._effective_width(),
+                number=self.number,
+                expanded=self.expanded if self.can_focus else None,
+                copy_hint=self._copy_hint,
+            )
+        )
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key in ("left", "h") and not self.expanded:
+            if isinstance(self.parent, SandboxCellWidget):
+                self.parent.focus()
+            event.prevent_default()
+            event.stop()
+
+    def _handle_card_extra_key(self, event: events.Key) -> None:
+        if event.key == "c":
+            if artifact := self.call.result_artifact:
+                self.post_message(CopyArtifactRequested(artifact))
+            event.stop()
+        elif event.key in ("s", "o", "r"):
+            # Do not bubble parent-only shortcuts out of a focused result.
+            event.stop()
+
+
+class SandboxStdoutWidget(ExpandableCard):
+    """Printed output is a sibling of the nested calls, not part of the last result."""
+
+    _click_toggle_ids = ("sbx-stdout-lbl",)
+
+    DEFAULT_CSS = """
+    SandboxStdoutWidget {
+        height: auto;
+        background: ansi_default;
+    }
+    SandboxStdoutWidget > #sbx-stdout {
+        padding-left: 5;
+    }
+    """
+
+    def __init__(self, cell: SandboxCellWidget) -> None:
+        self._cell = cell
+        self.label = ChromeStatic(
+            Text(), id="sbx-stdout-lbl", classes="sandbox-output-label multiline-chrome"
+        )
+        self.body = PayloadStatic(Text(), id="sbx-stdout", classes="sandbox-stdout")
+        super().__init__(self.label, self.body)
+        self.can_focus = False
+
+    def sync_visibility(self) -> None:
+        self.can_focus = self.label.display and self._cell.item.state != "executing"
+        self.label.styles.pointer = "pointer" if self.can_focus else "default"
+        if not self.can_focus and self.screen.focused is self:
+            self.screen.set_focus(self._cell)
+        _set_display(self, self.label.display)
+
+    def has_expandable_body(self) -> bool:
+        return self.can_focus
+
+    def _is_card_open(self) -> bool:
+        return self.body.display
+
+    def has_result_preview(self) -> bool:
+        return self._cell.has_stdout_preview()
+
+    def toggle_expanded(self) -> None:
+        self._cell.toggle_stdout()
+
+    def fold(self) -> None:
+        self._cell.toggle_stdout(fold=True)
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key in ("left", "h") and not self._is_card_open():
+            self._cell.focus()
+            event.prevent_default()
+            event.stop()
+
+    def _handle_card_extra_key(self, event: events.Key) -> None:
+        if event.key in ("c", "o"):
+            self._cell.copy_stdout()
+            event.stop()
+        elif event.key == "s":
+            self.toggle_expanded()
+            event.stop()
+        elif event.key == "r":
+            event.stop()
+
+
 class SandboxCellWidget(ExpandableCard):
     """Interactive first-class PTC ``exec_sandbox`` cell with zero-chrome script selection."""
 
     _header_selector = "#sbx-header"
+    _sync_state_key_on_chrome_change = False
     _click_toggle_ids = ("sbx-header", "sbx-seal")
 
     DEFAULT_CSS = """
@@ -686,13 +968,11 @@ class SandboxCellWidget(ExpandableCard):
         padding: 0;
         background: ansi_default;
     }
-    SandboxCellWidget.-open {
-        margin: 0 0 1 0;
-    }
     SandboxCellWidget > .sandbox-header {
         pointer: pointer;
     }
-    SandboxCellWidget > #sbx-stdout-lbl {
+    SandboxCellWidget > #sbx-calls.-preview,
+    SandboxCellWidget > #sbx-result-lbl.-preview {
         pointer: pointer;
     }
     SandboxCellWidget .step-body {
@@ -716,8 +996,12 @@ class SandboxCellWidget(ExpandableCard):
         self._tick = 0
         self._hovered = False
         self._folded_by_user = False
+        self._child_rows: list[SandboxChildWidget] = []
+        self._calls_preview = False
         self._stdout_expanded: bool = False
         self._stdout_folded_by_user: bool = False
+        self._result_preview = False
+        self._stdout_preview = False
         self._last_state_key: tuple[Any, ...] | None = None
 
     @property
@@ -731,6 +1015,7 @@ class SandboxCellWidget(ExpandableCard):
             or item.calls
             or item.batches
             or item.stdout_text.strip()
+            or item.return_text
             or item.return_preview
             or item.error_traceback
             or item.error_headline
@@ -744,9 +1029,9 @@ class SandboxCellWidget(ExpandableCard):
         yield ChromeStatic(Text(), id="sbx-code-elision", classes="sandbox-elision step-body")
         yield PayloadStatic(Text(), id="sbx-code-tail", classes="sandbox-code-tail step-body")
         yield ChromeStatic(Text(), id="sbx-calls", classes="sandbox-calls step-body")
-        yield ChromeStatic(Text(), id="sbx-stdout-lbl", classes="sandbox-output-label step-body")
-        yield PayloadStatic(Text(), id="sbx-stdout", classes="sandbox-stdout step-body")
-        yield ChromeStatic(Text(), id="sbx-result-lbl", classes="sandbox-output-label step-body")
+        output_label = "sandbox-output-label step-body multiline-chrome"
+        yield SandboxStdoutWidget(self)
+        yield ChromeStatic(Text(), id="sbx-result-lbl", classes=output_label)
         yield PayloadStatic(Text(), id="sbx-result", classes="sandbox-result step-body")
         yield ChromeStatic(Text(), id="sbx-error-lbl", classes="sandbox-output-label step-body")
         yield PayloadStatic(Text(), id="sbx-error", classes="sandbox-error step-body")
@@ -754,6 +1039,12 @@ class SandboxCellWidget(ExpandableCard):
 
     def _is_card_open(self) -> bool:
         return self._is_visually_open()
+
+    def has_result_preview(self) -> bool:
+        return self._result_preview or self._calls_preview
+
+    def has_stdout_preview(self) -> bool:
+        return self._stdout_preview
 
     def _collapse_group_item_id(self) -> str | None:
         return self.item.item_id
@@ -768,32 +1059,7 @@ class SandboxCellWidget(ExpandableCard):
             and all(len(ln) <= max_line for ln in stdout_lines)
         )
 
-    @staticmethod
-    def _cap_detail_payload(
-        text: str, *, max_lines: int = 40, max_chars: int = 2400
-    ) -> tuple[str, int]:
-        """Bound automatic detail-mode payloads so giant MCP/JSON dumps stay navigable."""
-        key = (id(text), len(text), hash(text), max_lines, max_chars)
-        cached = _DETAIL_PAYLOAD_CACHE.get(key)
-        if cached is not None:
-            _DETAIL_PAYLOAD_CACHE.move_to_end(key)
-            return cached
-
-        sample = (
-            text if len(text) <= max_chars + max_lines + 1 else text[: max_chars + max_lines + 1]
-        )
-        lines = sample.splitlines()
-        clipped = text
-        if len(lines) > max_lines:
-            clipped = "\n".join(lines[:max_lines])
-        if len(clipped) > max_chars:
-            clipped = clipped[:max_chars]
-        omitted = max(0, len(text) - len(clipped))
-        result = (clipped, omitted)
-        _DETAIL_PAYLOAD_CACHE[key] = result
-        if len(_DETAIL_PAYLOAD_CACHE) > _DETAIL_PAYLOAD_CACHE_MAX:
-            _DETAIL_PAYLOAD_CACHE.popitem(last=False)
-        return result
+    _cap_detail_payload = staticmethod(cap_detail_payload)
 
     def _has_calm_elision(self) -> bool:
         cols = max(24, self.size.width or 80)
@@ -803,7 +1069,7 @@ class SandboxCellWidget(ExpandableCard):
         return (
             len(code_lines) > 12
             or bool(self.item.calls)
-            or bool(self.item.return_preview)
+            or bool(self.item.return_text or self.item.return_preview)
             or (
                 bool(stdout_lines) and not self._stdout_is_compact(stdout_clean, stdout_lines, cols)
             )
@@ -838,8 +1104,6 @@ class SandboxCellWidget(ExpandableCard):
     def _state_key(self, *, focused: bool | None = None) -> tuple[Any, ...]:
         item = self.item
         cols = max(24, self.size.width or 80)
-        animating = item.state in ("streaming_code", "executing")
-        is_focused = self.has_focus if focused is None else focused
         return (
             self.disclosure,
             self._folded_by_user,
@@ -859,24 +1123,11 @@ class SandboxCellWidget(ExpandableCard):
             len(item.stdout_text),
             hash(item.stdout_text),
             item.return_preview,
+            item.return_text,
             item.error_headline,
             id(item.error_traceback) if item.error_traceback else 0,
             len(item.error_traceback) if item.error_traceback else 0,
-            tuple(
-                (
-                    c.call_id,
-                    c.state,
-                    c.verb,
-                    c.tool_name,
-                    c.subject,
-                    c.result_summary,
-                    c.duration_s,
-                    c.progress_current,
-                    c.progress_total,
-                    c.progress_message,
-                )
-                for c in item.calls
-            ),
+            tuple((id(c), _sandbox_call_key(c)) for c in item.calls),
             tuple(
                 (
                     b.batch_index,
@@ -890,10 +1141,6 @@ class SandboxCellWidget(ExpandableCard):
                 for b in item.batches
             ),
             self._depth,
-            self._hovered,
-            is_focused,
-            self._tick if animating else 0,
-            _flashing_cursor_visible() if item.state == "streaming_code" else False,
         )
 
     def refresh_from_item(
@@ -912,15 +1159,13 @@ class SandboxCellWidget(ExpandableCard):
                 self.item.auto_expanded_reason = None
         if not _widget_ready(self, "#sbx-header"):
             return
-        state_key = self._state_key()
-        if not force and state_key == self._last_state_key:
+        if not self._begin_refresh(force=force):
             return
-        self._last_state_key = state_key
 
         g = resolve_glyph_set()
         collapsed = self._is_collapsed()
         expanded = self._is_expanded()
-        self.set_class((not collapsed) and self.has_expandable_body(), "-open")
+        self._set_open_margin(not collapsed and self.has_expandable_body())
 
         self.query_one("#sbx-header", ChromeStatic).update(self._render_header())
 
@@ -956,11 +1201,12 @@ class SandboxCellWidget(ExpandableCard):
             _set_display(elision_widget, False)
             _set_display(tail_widget, False)
 
-        # Distinct output payloads (stdout / return_preview / error) — computed first so child call
+        # Distinct output payloads (stdout / return / error) — computed first so child call
         # tree branches know whether a closing `╰─ stdout` branch follows underneath.
         cols = max(24, self.size.width or 80)
-        stdout_lbl = self.query_one("#sbx-stdout-lbl", ChromeStatic)
-        stdout_w = self.query_one("#sbx-stdout", PayloadStatic)
+        stdout = self.query_one(SandboxStdoutWidget)
+        stdout_lbl = stdout.label
+        stdout_w = stdout.body
         stdout_clean = item.stdout_text.rstrip("\n")
         stdout_lines = stdout_clean.splitlines() if stdout_clean.strip() else []
 
@@ -972,6 +1218,7 @@ class SandboxCellWidget(ExpandableCard):
             hdr.append(label_text, style=resolve_style("muted"))
             return hdr
 
+        self._stdout_preview = False
         if (not collapsed) and bool(stdout_lines):
             word = "line" if len(stdout_lines) == 1 else "lines"
             if item.state == "executing":
@@ -984,29 +1231,20 @@ class SandboxCellWidget(ExpandableCard):
                 _set_display(stdout_lbl, True)
                 _set_display(stdout_w, True)
             elif self._is_stdout_open():
-                stdout_lbl.update(
-                    _stdout_branch_header(
-                        f"stdout · {len(stdout_lines)} {word}",
-                        chevron=g.expand_open,
-                    )
+                hint = "o copy full stdout"
+                _, stdout_body, clipped = _render_output(
+                    stdout_clean,
+                    automatic=not self._stdout_expanded,
+                    copy_hint=hint,
+                    expand_key="s",
                 )
-                if self._stdout_expanded:
-                    stdout_w.update(
-                        _build_expanded_body_text(
-                            stdout_clean,
-                            copy_hint="o copies full",
-                            no_wrap=False,
-                        )
-                    )
-                else:
-                    clipped_out, omitted_chars = self._cap_detail_payload(stdout_clean)
-                    body_t = Text(clipped_out, no_wrap=False)
-                    if omitted_chars > 0:
-                        body_t.append(
-                            f"\n {g.elision} +{omitted_chars} chars (click stdout or press s for full, or press o / /copy)",
-                            style=resolve_style("muted"),
-                        )
-                    stdout_w.update(body_t)
+                self._stdout_preview = clipped and not self._stdout_expanded
+                label_text = f"stdout · {len(stdout_lines)} {word}"
+                if clipped:
+                    label_text += " · s expand" if self._stdout_preview else ""
+                    label_text += f" · {hint}"
+                stdout_lbl.update(_stdout_branch_header(label_text, chevron=g.expand_open))
+                stdout_w.update(stdout_body)
                 _set_display(stdout_lbl, True)
                 _set_display(stdout_w, True)
             elif expanded or item.state == "failed" or not item.return_preview:
@@ -1028,9 +1266,24 @@ class SandboxCellWidget(ExpandableCard):
             _set_display(stdout_lbl, False)
             _set_display(stdout_w, False)
 
+        stdout.sync_visibility()
+
         # Child calls / folded batches (uses `╰─` on final row unless `╰─ stdout` follows below)
         calls_widget = self.query_one("#sbx-calls", ChromeStatic)
-        show_calls = not collapsed
+        # Bound automatic disclosure, including while a large batch is streaming.
+        # Explicit expansion still makes every retained result navigable.
+        self._calls_preview = (
+            expanded and item.auto_expanded_reason != "user" and len(item.calls) > _AUTO_CALL_ROWS
+        )
+        calls_widget.set_class(self._calls_preview, "-preview")
+        calls = item.calls[:_AUTO_CALL_ROWS] if self._calls_preview else item.calls
+        inspect_calls = expanded and any(call.has_result for call in calls)
+        self._sync_child_rows(
+            calls if inspect_calls else [],
+            before=calls_widget,
+            following=stdout.display or self._calls_preview,
+        )
+        show_calls = not collapsed and (not inspect_calls or self._calls_preview)
         calls_text = (
             self._render_calls(has_following_branch=bool(stdout_lbl.display))
             if show_calls
@@ -1044,9 +1297,16 @@ class SandboxCellWidget(ExpandableCard):
 
         result_lbl = self.query_one("#sbx-result-lbl", ChromeStatic)
         result_w = self.query_one("#sbx-result", PayloadStatic)
-        if (not collapsed) and item.return_preview and (expanded or item.state == "failed"):
-            result_lbl.update(Text(" result", style=resolve_style("muted")))
-            result_w.update(Text(item.return_preview.rstrip(), no_wrap=False))
+        self._result_preview = False
+        if expanded and item.return_text:
+            automatic = item.auto_expanded_reason != "user"
+            label, result_body, clipped = _render_output(
+                item.return_text, automatic=automatic, copy_hint="r copy full result"
+            )
+            self._result_preview = automatic and clipped
+            result_lbl.set_class(self._result_preview, "-preview")
+            result_lbl.update(label)
+            result_w.update(result_body)
             _set_display(result_lbl, True)
             _set_display(result_w, True)
         else:
@@ -1068,7 +1328,7 @@ class SandboxCellWidget(ExpandableCard):
             error_w.update(
                 _build_expanded_body_text(
                     err_text,
-                    copy_hint="o copies full",
+                    copy_hint="/copy for full error" if item.error_traceback else "error clipped",
                     style=resolve_style("state.fail"),
                     no_wrap=False,
                 )
@@ -1097,6 +1357,7 @@ class SandboxCellWidget(ExpandableCard):
             depth=self._depth,
             detail=self.disclosure,
             open_=self._is_visually_open(),
+            child_rows_visible=not self._is_collapsed(),
             interactive=True,
             active=bool(self._hovered or is_focused),
             focused=is_focused,
@@ -1155,6 +1416,35 @@ class SandboxCellWidget(ExpandableCard):
             _append_seg(f"printed {len(stdout_lines)} {word}")
         return seal
 
+    def _sync_child_rows(
+        self, calls: list[SandboxChildCall], *, before: Widget, following: bool
+    ) -> None:
+        if not calls and not self._child_rows:
+            return
+        # Calls append in invocation order; progress and completion mutate them in place.
+        # Keep already-mounted rows (including open siblings) on each incremental sync.
+        rows = self._child_rows
+        keep = min(len(rows), len(calls))
+        for i in range(keep):
+            if rows[i].call.call_id != calls[i].call_id:
+                keep = i
+                break
+        if stale := rows[keep:]:
+            if self.screen.focused in stale:
+                self.screen.set_focus(self)
+            self.remove_children(stale)
+            del rows[keep:]
+        for i, call in enumerate(calls):
+            if i >= keep:
+                rows.append(SandboxChildWidget(call, i + 1))
+            rows[i].sync_call(
+                call,
+                last=i == len(calls) - 1 and not following,
+                recovered=self.item.state == "completed",
+            )
+        if len(rows) > keep:
+            self.mount(*rows[keep:], before=before)
+
     def _render_calls(self, *, has_following_branch: bool = False) -> Text:
         g = resolve_glyph_set()
         cols = max(20, self.size.width or 80)
@@ -1165,13 +1455,15 @@ class SandboxCellWidget(ExpandableCard):
                 if idx > 0:
                     out.append("\n")
                 is_last_batch = (idx == n_batches - 1) and not has_following_branch
+                # Reserve step-body padding so Textual doesn't clip a fitted outcome.
+                search = batch.calls[-1].search
                 out.append_text(
                     _render_sandbox_batch_line(
                         batch,
-                        cols=cols,
+                        cols=cols - 1 - self._depth if search else cols,
                         glyphs=g,
                         tick=self._tick,
-                        no_color=False,
+                        no_color=no_color_enabled() if search else False,
                         is_last=is_last_batch,
                         cell_completed=(self.item.state == "completed"),
                     )
@@ -1182,58 +1474,29 @@ class SandboxCellWidget(ExpandableCard):
             return Text()
         tier = width_tier(cols)
         out = Text()
-        max_rows = 4 if tier in ("xs", "s") and not self._is_expanded() else 12
-        calls = self.item.calls[:max_rows]
+        expanded = self._is_expanded()
+        max_rows = len(self.item.calls) if expanded else (4 if tier in ("xs", "s") else 12)
+        if self._calls_preview:
+            max_rows = _AUTO_CALL_ROWS
+        # When there are interactive rows this static block is just the overflow hint.
+        calls = [] if self._child_rows else self.item.calls[:max_rows]
         for idx, call in enumerate(calls):
             if idx > 0:
                 out.append("\n")
-            branch = (
-                g.tree_last
-                if (
-                    idx == len(calls) - 1
-                    and len(self.item.calls) <= max_rows
-                    and not has_following_branch
-                )
-                else g.tree_mid
+            row = _sandbox_call_line(
+                call,
+                last=idx == len(self.item.calls) - 1 and not has_following_branch,
+                recovered=self.item.state == "completed",
+                cols=cols - 1 - self._depth,
+                number=idx + 1 if expanded else None,
             )
-            state_glyph = {
-                "running": g.running,
-                "completed": g.done,
-                "failed": g.fail,
-                "cancelled": g.cancelled,
-                "queued": g.queued,
-            }.get(call.state, g.done)
-            recovered = call.state == "failed" and self.item.state == "completed"
-            state_slot = {
-                "running": "state.running",
-                "completed": "muted",
-                "failed": "muted" if recovered else "state.fail",
-                "cancelled": "muted",
-                "queued": "muted",
-            }.get(call.state, "muted")
-            row = Text()
-            row.append(f" {branch} ", style=resolve_style("tree.branch"))
-            if call.state == "failed":
-                row.append(f"{state_glyph} ", style=resolve_style(state_slot))
-            row.append(call.verb or call.tool_name, style=resolve_style("strong"))
-            if call.subject:
-                row.append(f" {call.subject}")
-            if call.result_summary:
-                row.append(f" · {call.result_summary}", style=resolve_style("muted"))
-            if call.duration_s is not None and call.duration_s >= 0.1:
-                row.append(f" · {_fmt_duration(call.duration_s)}", style=resolve_style("muted"))
-            elif call.state in ("queued", "running"):
-                prog_text = format_tool_progress(
-                    call.progress_current,
-                    call.progress_total,
-                    call.progress_message,
-                )
-                if prog_text:
-                    row.append(f" · {prog_text}", style=resolve_style("muted"))
-            out.append_text(truncate_text_cells(row, max(20, cols - 1)))
+            out.append_text(row if call.search else truncate_text_cells(row, max(20, cols - 1)))
         if len(self.item.calls) > max_rows:
+            if calls:
+                out.append("\n")
+            hint = " · Enter on sandbox to expand" if self._calls_preview else ""
             out.append(
-                f"\n {g.elision} {len(self.item.calls) - max_rows} more calls",
+                f" {g.elision} {len(self.item.calls) - max_rows} more calls{hint}",
                 style=resolve_style("muted"),
             )
         return out
@@ -1246,7 +1509,11 @@ class SandboxCellWidget(ExpandableCard):
             self.query_one("#sbx-header", ChromeStatic).update(self._render_header())
             calls_widget = self.query_one("#sbx-calls", ChromeStatic)
             if calls_widget.display:
-                calls_widget.update(self._render_calls())
+                calls_widget.update(
+                    self._render_calls(
+                        has_following_branch=self.query_one("#sbx-stdout-lbl").display
+                    )
+                )
             if (
                 not self._is_collapsed()
                 and self.item.state == "streaming_code"
@@ -1256,38 +1523,92 @@ class SandboxCellWidget(ExpandableCard):
                 code_t = highlight_python_ansi16(self.item.code.rstrip("\n"))
                 append_streaming_cursor(code_t, glyphs=g, no_color=False)
                 self.query_one("#sbx-code", PayloadStatic).update(code_t)
-            self._last_state_key = self._state_key()
 
-    def toggle_stdout(self) -> None:
+    def _reveal_output(self, name: str) -> None:
+        # The screen runs this callback after layout, even if a transcript
+        # replacement or window eviction has since pruned the originating cell.
+        if not self.is_attached or not _widget_ready(self, f"#sbx-{name}-lbl"):
+            return
+        # The code or another payload can be taller than the whole viewport.
+        label = self.query_one(f"#sbx-{name}-lbl")
+        body = self.query_one(f"#sbx-{name}")
+        if body.display and not (
+            self.screen.can_view_entire(label) and self.screen.can_view_partial(body)
+        ):
+            label.scroll_visible(animate=False, top=True, force=True)
+
+    def copy_stdout(self) -> None:
+        content = self.item.stdout_text
+        if content.strip():
+            self.post_message(
+                CopyArtifactRequested(
+                    CopyArtifact(
+                        item_id=f"{self.item.item_id}:stdout",
+                        kind="output",
+                        label=f"sandbox {self.item.cell_number} stdout",
+                        content=content,
+                    )
+                )
+            )
+
+    def toggle_stdout(self, *, fold: bool = False) -> None:
         if not self.item.stdout_text.strip():
             return
-        if self._is_stdout_open():
-            self._stdout_expanded = False
-            self._stdout_folded_by_user = True
-        else:
-            self._stdout_folded_by_user = False
-            self._stdout_expanded = True
-        self.refresh_from_item(self.item, force=True)
-
-    def toggle_expanded(self) -> None:
-        if self._is_visually_open():
-            self.item.expanded = False
-            self.item.auto_expanded_reason = None
-            self._folded_by_user = True
-            self._stdout_expanded = False
-            self._stdout_folded_by_user = False
-        else:
+        collapsed = self._is_collapsed()
+        if collapsed:
             self._folded_by_user = False
-            self.item.expanded = True
-            self.item.auto_expanded_reason = "user"
+            # Detail already exposes the card. Don't promote its separate result.
+            if self.disclosure != "detail":
+                self.item.expanded = True
+                self.item.auto_expanded_reason = "user"
+        if self.item.state != "executing":
+            self._stdout_expanded = not fold and (
+                collapsed or not self._is_stdout_open() or self.has_stdout_preview()
+            )
+            self._stdout_folded_by_user = not self._stdout_expanded
+        self.refresh_from_item(self.item)
+        if self._stdout_expanded or collapsed:
+            self.call_after_refresh(self._reveal_output, "stdout")
+
+    def fold(self) -> None:
+        self.item.expanded = False
+        self.item.auto_expanded_reason = None
+        self._folded_by_user = True
+        self._stdout_expanded = False
+        self._stdout_folded_by_user = False
         self.refresh_from_item(self.item)
 
-    def on_click(self, event: events.Click) -> None:
-        if getattr(event.widget, "id", None) == "sbx-stdout-lbl":
-            self.toggle_stdout()
-            event.stop()
+    def toggle_expanded(self) -> None:
+        reveal_result = self._result_preview
+        if self._is_card_open() and not self.has_result_preview():
+            self.fold()
             return
-        super().on_click(event)
+        self._folded_by_user = False
+        self.item.expanded = True
+        self.item.auto_expanded_reason = "user"
+        self.refresh_from_item(self.item)
+        if reveal_result:
+            self.call_after_refresh(self._reveal_output, "result")
+        else:
+            self.call_after_refresh(self.scroll_visible, animate=False, force=True)
+
+    def on_click(self, event: events.Click) -> None:
+        # Textual also dispatches to ExpandableCard.on_click for the header/seal.
+        target = getattr(event.widget, "id", None)
+        if (target == "sbx-result-lbl" and self._result_preview) or (
+            target == "sbx-calls" and self._calls_preview
+        ):
+            self.toggle_expanded()
+            event.stop()
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key in ("right", "l") and not self.has_result_preview():
+            for row in self._child_rows:
+                if row.can_focus:
+                    row.focus()
+                    event.prevent_default()
+                    event.stop()
+                    break
 
     def _handle_card_extra_key(self, event: events.Key) -> None:
         if event.key == "s":
@@ -1309,32 +1630,11 @@ class SandboxCellWidget(ExpandableCard):
                 )
             event.stop()
         elif event.key == "o":
-            content = self.item.stdout_text
-            if content.strip():
-                self.post_message(
-                    CopyArtifactRequested(
-                        CopyArtifact(
-                            item_id=f"{self.item.item_id}:stdout",
-                            kind="output",
-                            label=f"sandbox {self.item.cell_number} stdout",
-                            content=content,
-                        )
-                    )
-                )
+            self.copy_stdout()
             event.stop()
         elif event.key == "r":
-            content = self.item.return_preview or ""
-            if content.strip():
-                self.post_message(
-                    CopyArtifactRequested(
-                        CopyArtifact(
-                            item_id=f"{self.item.item_id}:result",
-                            kind="output",
-                            label=f"sandbox {self.item.cell_number} result",
-                            content=content,
-                        )
-                    )
-                )
+            if artifact := self.item.result_artifact:
+                self.post_message(CopyArtifactRequested(artifact))
             event.stop()
 
 
@@ -1351,9 +1651,6 @@ class ToolRowWidget(ExpandableCard):
         margin: 0;
         padding: 0;
         background: ansi_default;
-    }
-    ToolRowWidget.-open {
-        margin: 0 0 1 0;
     }
     ToolRowWidget > .tool-header {
         pointer: pointer;
@@ -1379,6 +1676,7 @@ class ToolRowWidget(ExpandableCard):
         self._tick = 0
         self._hovered = False
         self._fold_override: bool | None = None
+        self._result_clipped = False
         self._last_state_key: tuple[Any, ...] | None = None
         self._last_body_key: tuple[Any, ...] | None = None
 
@@ -1393,11 +1691,15 @@ class ToolRowWidget(ExpandableCard):
             or tool_row_body_text(item)
         )
 
+    def _body_cols(self) -> int:
+        return max(24, (self.size.width or 80) - (5 if self._depth else 3))
+
     def _body_key(self, *, focused: bool | None = None) -> tuple[Any, ...]:
         item = self.item
         is_focused = self.has_focus if focused is None else focused
         return (
             self.disclosure,
+            item.state,
             id(item.error_text) if item.error_text else 0,
             len(item.error_text) if item.error_text else 0,
             hash(item.error_text) if item.error_text else 0,
@@ -1408,6 +1710,7 @@ class ToolRowWidget(ExpandableCard):
             item.anchor_line,
             item.expanded,
             is_focused if item.file_edit is not None else False,
+            self._body_cols() if item.file_edit is not None else None,
         )
 
     def _state_key(self, *, focused: bool | None = None) -> tuple[Any, ...]:
@@ -1426,6 +1729,7 @@ class ToolRowWidget(ExpandableCard):
             item.server_name,
             item.result_summary,
             item.result_preview,
+            item.search,
             item.file_edit,
             item.anchor_line,
             item.duration_s,
@@ -1450,9 +1754,6 @@ class ToolRowWidget(ExpandableCard):
         )
 
     def compose(self) -> ComposeResult:
-        yield ChromeStatic(
-            self._render_header(), id="tool-header", classes="tool-header multiline-chrome"
-        )
         has_body = self.has_expandable_body()
         if self._show_body() and has_body:
             body_text = self._render_body()
@@ -1461,10 +1762,24 @@ class ToolRowWidget(ExpandableCard):
             body_text = Text()
             self._last_body_key = None
         self._last_state_key = self._state_key()
+        yield ChromeStatic(
+            self._render_header(), id="tool-header", classes="tool-header multiline-chrome"
+        )
         yield PayloadStatic(body_text, id="tool-body", classes="tool-body step-body")
 
     def _is_card_open(self) -> bool:
         return self._show_body()
+
+    def _auto_preview(self) -> bool:
+        return not self.item.expanded and self.item.state != "failed"
+
+    def has_result_preview(self) -> bool:
+        return self._result_clipped and self._show_body() and self._auto_preview()
+
+    def _result_hint(self) -> str:
+        if self.has_result_preview():
+            return "Enter expand · c copy full result"
+        return "c copy full result"
 
     def _collapse_group_item_id(self) -> str | None:
         return self.item.item_id
@@ -1484,20 +1799,21 @@ class ToolRowWidget(ExpandableCard):
             self.disclosure = disclosure
         if not _widget_ready(self, "#tool-header"):
             return
-        state_key = self._state_key()
-        if not force and state_key == self._last_state_key:
+        if not self._begin_refresh(force=force):
             return
-        self._last_state_key = state_key
-        self.query_one("#tool-header", ChromeStatic).update(self._render_header())
         has_body = self.has_expandable_body()
         want_body = bool(self._show_body() and has_body)
-        self.set_class(want_body, "-open")
+        self._set_open_margin(want_body)
         body_widget = self.query_one("#tool-body", PayloadStatic)
         if want_body:
             body_key = self._body_key()
             if force or body_key != self._last_body_key:
                 body_widget.update(self._render_body())
                 self._last_body_key = body_key
+        else:
+            self._last_body_key = None
+            self._result_clipped = False
+        self.query_one("#tool-header", ChromeStatic).update(self._render_header())
         _set_display(body_widget, want_body)
 
     def _show_body(self) -> bool:
@@ -1512,7 +1828,7 @@ class ToolRowWidget(ExpandableCard):
 
     def _sync_visibility(self) -> None:
         want_body = bool(self._show_body() and self.has_expandable_body())
-        self.set_class(want_body, "-open")
+        self._set_open_margin(want_body)
         _set_display(self.query_one("#tool-body", PayloadStatic), want_body)
 
     def _render_header(self, *, focused: bool | None = None) -> Text:
@@ -1530,6 +1846,8 @@ class ToolRowWidget(ExpandableCard):
             tick=self._tick,
             no_color=False,
         )
+        if self._show_body() and self._result_clipped:
+            rows.append(Text(f"  {self._result_hint()}", style=resolve_style("muted")))
         return Text("\n").join(rows)
 
     def tick_animation(self, tick: int) -> None:
@@ -1539,9 +1857,10 @@ class ToolRowWidget(ExpandableCard):
             self._last_state_key = self._state_key()
 
     def _render_body(self, *, focused: bool | None = None) -> Text:
-        cols = max(24, (self.size.width or 80) - (5 if self._depth else 3))
+        cols = self._body_cols()
         is_focused = self.has_focus if focused is None else focused
         if self.item.file_edit is not None and self.item.file_edit.diff_lines:
+            self._result_clipped = False
             chunks: list[Text] = []
             if self.item.state == "failed" and self.item.error_text:
                 chunks.append(
@@ -1563,34 +1882,28 @@ class ToolRowWidget(ExpandableCard):
             for p in diff_parts:
                 chunks.append(p.text)
             return Text("\n").join(chunks)
-        body_raw = tool_row_body_text(self.item)
-        if not body_raw:
-            return Text()
-        clean = body_raw.rstrip()
+        clean = tool_row_body_text(self.item).rstrip()
+        _, body, self._result_clipped = _render_output(
+            clean, automatic=self._auto_preview(), copy_hint="c copy full result"
+        )
         if self.item.state == "failed":
-            return _build_expanded_body_text(
-                clean,
-                copy_hint="c copies full",
-                style=resolve_style("state.fail"),
-            )
-        if self.item.expanded:
-            return _build_expanded_body_text(clean, copy_hint="c copies full")
-        clipped, omitted = SandboxCellWidget._cap_detail_payload(clean)
-        out = Text(clipped)
-        if omitted > 0:
-            g = resolve_glyph_set()
-            out.append(
-                f"\n  {g.elision} +{omitted} chars (click row for full result, or press c / /copy)",
-                style=resolve_style("muted"),
-            )
-        return out
+            body.style = resolve_style("state.fail")
+        return body
 
     def toggle_expanded(self) -> None:
         if not self.has_expandable_body():
             return
-        new_open = not self._show_body()
-        self._fold_override = new_open
-        self.item.expanded = new_open
+        if self._show_body() and not self.has_result_preview():
+            self.fold()
+            return
+        self._fold_override = True
+        self.item.expanded = True
+        self.refresh_from_item(self.item, force=True)
+        self.call_after_refresh(self.scroll_visible, animate=False, force=True)
+
+    def fold(self) -> None:
+        self._fold_override = False
+        self.item.expanded = False
         self.refresh_from_item(self.item, force=True)
 
     def _sync_focus_chrome(self, focused: bool) -> None:
@@ -1655,9 +1968,6 @@ class ReasoningWidget(ExpandableCard):
         margin: 0;
         padding: 0;
         background: ansi_default;
-    }
-    ReasoningWidget.-open {
-        margin: 0 0 1 0;
     }
     ReasoningWidget > .thought-header {
         pointer: pointer;
@@ -1746,10 +2056,8 @@ class ReasoningWidget(ExpandableCard):
             self.disclosure = disclosure
         if not _widget_ready(self, "#thought-header"):
             return
-        state_key = self._state_key()
-        if not force and state_key == self._last_state_key:
+        if not self._begin_refresh(force=force):
             return
-        self._last_state_key = state_key
         self.query_one("#thought-header", ChromeStatic).update(self._render_header())
         if self._show_body():
             self.query_one("#thought-body", PayloadStatic).update(self._render_body())
@@ -1760,7 +2068,7 @@ class ReasoningWidget(ExpandableCard):
 
     def _sync_visibility(self) -> None:
         want_body = bool(self._show_body() and self.item.text.strip())
-        self.set_class(want_body, "-open")
+        self._set_open_margin(want_body)
         _set_display(self.query_one("#thought-body", PayloadStatic), want_body)
 
     def _render_header(self, *, focused: bool | None = None) -> Text:
@@ -1821,6 +2129,9 @@ class ReasoningWidget(ExpandableCard):
 class AssistantProseWidget(Widget):
     """Assistant prose & fenced code blocks with zero-chrome selection on every block."""
 
+    can_focus = True
+    FOCUS_ON_CLICK = False  # Mouse selection must not enter keyboard navigation.
+
     DEFAULT_CSS = """
     AssistantProseWidget {
         width: 100%;
@@ -1851,6 +2162,20 @@ class AssistantProseWidget(Widget):
         self._segment_keys: list[tuple[Any, ...]] = []
         self._segment_widgets: list[Static] = []
         self._segment_render_cache: dict[tuple[Any, ...], Text] = {}
+
+    def allow_focus(self) -> bool:
+        return self.item.has_response and not (
+            isinstance(self.parent, TranscriptTurnContainer) and self.parent.turn.is_command_turn
+        )
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key == "c":
+            if response := self.item.response_artifact:
+                self.post_message(CopyArtifactRequested(response))
+            event.prevent_default()
+            event.stop()
+            return
+        _handle_transcript_movement(self, event)
 
     def set_prose_context(self, subdued: bool, hosted_steps: set[str]) -> None:
         if self._subdued != subdued or self._hosted_steps != hosted_steps:
@@ -2225,6 +2550,7 @@ class SourcesWidget(ExpandableCard):
         if disclosure is not None:
             self.disclosure = disclosure
         if _widget_ready(self, self._header_selector):
+            self._last_render_width = self.size.width
             self.query_one(self._header_selector, ChromeStatic).update(self._render_header())
 
     def _render_header(self, *, focused: bool | None = None) -> Text:
@@ -2332,6 +2658,7 @@ class PeerCardWidget(ExpandableCard):
             self.disclosure = disclosure
         if not _widget_ready(self, "#peer-header"):
             return
+        self._last_render_width = self.size.width
         header = self.query_one("#peer-header", ChromeStatic)
         body_w = self.query_one("#peer-body", PayloadStatic)
         elision = self.query_one("#peer-elision", ChromeStatic)
@@ -2496,6 +2823,7 @@ class LifecycleWhisperWidget(ExpandableCard):
             cols,
             self.item.kind,
             self.item.message,
+            self.item.compact_message,
             self.item.count,
             self.item.expanded,
             delta,
@@ -2543,10 +2871,8 @@ class LifecycleWhisperWidget(ExpandableCard):
             self.disclosure = disclosure
         if not _widget_ready(self, "#whisper-header"):
             return
-        state_key = self._state_key()
-        if not force and state_key == self._last_state_key:
+        if not self._begin_refresh(force=force):
             return
-        self._last_state_key = state_key
         self.query_one("#whisper-header", ChromeStatic).update(self._render_header())
         if self._show_body():
             self.query_one("#whisper-body", PayloadStatic).update(self._render_body())
@@ -2579,7 +2905,7 @@ class LifecycleWhisperWidget(ExpandableCard):
         out = Text()
         out.append(f"{glyph} ", style=resolve_style(slot))
         out.append(
-            item.message,
+            notice_message(item, disclosure, cols - 2),
             style=resolve_style(
                 "role.system"
                 if item.kind == "compaction"
@@ -2617,8 +2943,9 @@ class LifecycleWhisperWidget(ExpandableCard):
                 "warning": (g.needs_you, "state.attention"),
                 "error": (g.fail, "state.fail"),
             }.get(self.item.kind, (g.done_dot, "muted"))
+            hang_w = depth + 3
             msg_text = Text(
-                self.item.message,
+                notice_message(self.item, self.disclosure, cols - hang_w),
                 style=resolve_style(
                     "role.system"
                     if self.item.kind == "compaction"
@@ -2628,7 +2955,6 @@ class LifecycleWhisperWidget(ExpandableCard):
             if self.item.count > 1:
                 msg_text.append(f" ×{self.item.count}", style=resolve_style("muted"))
             gutter_pad = " " * (depth + 1)
-            hang_w = depth + 3
             wrapped = _wrap_cell_text(msg_text, max(8, cols - hang_w)) or [Text()]
             out = Text()
             for idx_ln, ln in enumerate(wrapped):
@@ -3184,10 +3510,8 @@ class SubagentGroupWidget(ExpandableCard):
             self.disclosure = disclosure
         if not _widget_ready(self, "#subagent-body"):
             return
-        state_key = self._state_key()
-        if not force and state_key == self._last_state_key:
+        if not self._begin_refresh(force=force):
             return
-        self._last_state_key = state_key
         self.set_class(self._is_open(), "-open")
         self.query_one("#subagent-body", ChromeStatic).update(self._render_group_text())
 
@@ -3226,12 +3550,70 @@ class SubagentGroupWidget(ExpandableCard):
             event.stop()
 
 
+def _prose_dom_nodes(item: AssistantProseItem) -> int:
+    if item.source_count:
+        return 3  # Sources card, header and body
+    # Prose widget, segment group and at least one segment. Reserve the footer
+    # even if Clean hides hosted tools or the last streaming chunk is pending.
+    count = 3 + bool(item.footer_chips)
+    raw = item.markdown_text
+    if item.rich_text is None and ("```" in raw or "~~~" in raw):
+        segments = split_markdown_fences(raw, streaming=item.streaming and not item.finalized)
+        count += max(0, len(segments) - 1)
+        count += sum(bool(seg.language or seg.title) for seg in segments)
+    return count
+
+
+def turn_dom_node_budget(turn: TurnRecord) -> int:
+    """Reserve widgets before mounting, independent of the current View Mode.
+
+    Count hidden children too. Clean/Compact add rollups; Detailed instead
+    mounts inspectable call rows. Reserve the larger automatic footprint so
+    cycling modes doesn't evict history. Explicitly opened payloads are extra.
+    """
+    target, _, _ = TranscriptTurnContainer._compute_answer_target(turn)
+    nodes = 1 + (target is not None)  # turn container and optional answer header
+    rollups = child_rows = 0
+    in_group = False
+    for item in turn.items:
+        # Failed tools and always-visible reasoning can split adjacent rollups.
+        machinery = is_minimal_machinery_item(item)
+        if machinery and not in_group:
+            rollups += 1
+        in_group = machinery
+
+        if isinstance(item, SandboxCellItem):
+            # Cell + header, three code parts, calls, stdout (three nodes),
+            # result and error pairs, and seal.
+            nodes += 14
+            calls = item.calls[:_AUTO_CALL_ROWS]
+            if any(call.has_result for call in calls):
+                child_rows += len(calls)
+        elif isinstance(item, AssistantProseItem):
+            nodes += _prose_dom_nodes(item)
+        elif isinstance(item, UserPromptItem):
+            nodes += 2 + is_hc_message(item.text)
+        elif isinstance(item, PeerReportItem):
+            nodes += 4  # card, header, body and elision
+        elif isinstance(item, SubagentGroupItem):
+            nodes += 2  # group and body
+        elif isinstance(item, (TurnReceiptItem, PluginPostTurnItem)):
+            nodes += 1
+        else:
+            # Tool, reasoning and lifecycle cards have a header and body.
+            # Reserve both the caption and optional image for image blocks.
+            nodes += 3
+    return nodes + 2 * max(rollups, child_rows)  # each row has one child
+
+
 def build_item_widget(
     item: TranscriptItem,
     *,
     disclosure: DisclosureLevel = "calm",
 ) -> Widget:
     """Create the appropriate Textual widget for a ``TranscriptItem``."""
+    if disclosure == "none" and not isinstance(item, (TurnReceiptItem, PluginPostTurnItem)):
+        disclosure = "minimal"
     if isinstance(item, UserPromptItem):
         return UserPromptWidget(item)
     if isinstance(item, SandboxCellItem):
@@ -3429,8 +3811,14 @@ class TranscriptTurnContainer(Vertical):
         self._widgets_by_id: dict[str, Widget] = {}
         self._rollup_widgets: dict[str, MinimalRollupWidget] = {}
         self._expanded_minimal_groups: set[str] = set()
+        self._sealed_item_identity: tuple[int, ...] | None = None
+        self._last_resize_width: int | None = None
         self._header_target_item_id: str | None = None
         self._last_answer_hdr_key: tuple[str, str, tuple[tuple[int, int, str], ...]] | None = None
+
+    @property
+    def _nonreceipt_disclosure(self) -> DisclosureLevel:
+        return "minimal" if self.disclosure == "none" else self.disclosure
 
     @staticmethod
     def _compute_answer_target(turn: TurnRecord) -> tuple[str | None, bool, set[str]]:
@@ -3486,7 +3874,7 @@ class TranscriptTurnContainer(Vertical):
         )
 
     def _minimal_hosted_steps(self) -> set[str]:
-        if self.disclosure != "minimal":
+        if self._nonreceipt_disclosure != "minimal":
             return set()
         return {
             item.tool_name
@@ -3509,7 +3897,12 @@ class TranscriptTurnContainer(Vertical):
                 self._header_target_item_id = target_id
                 self._last_answer_hdr_key = _text_cache_key(hdr_t)
                 yield hdr_w
-            widget = build_item_widget(item, disclosure=self.disclosure)
+            item_disclosure = (
+                self._nonreceipt_disclosure
+                if not isinstance(item, (TurnReceiptItem, PluginPostTurnItem))
+                else self.disclosure
+            )
+            widget = build_item_widget(item, disclosure=item_disclosure)
             if isinstance(widget, AssistantProseWidget):
                 widget.set_prose_context(item.item_id in intermediate_ids, hosted_steps)
                 if item.item_id == target_id and bool(
@@ -3539,7 +3932,12 @@ class TranscriptTurnContainer(Vertical):
         if not target_id or target_id not in self._widgets_by_id:
             self._header_target_item_id = None
             if hdr_matches:
-                _set_display(hdr_matches.first(ChromeStatic), False)
+                # A streamed answer can become narration or be rolled back.
+                # A hidden header still consumes a node after the target is gone.
+                hdr_matches.first(ChromeStatic).remove()
+                # Textual prunes asynchronously. A replacement answer can arrive
+                # in the same frame and reuse the header pending removal.
+                self.call_after_refresh(self._sync_answer_header_and_prose_roles)
             return
 
         target_w = self._widgets_by_id[target_id]
@@ -3595,16 +3993,16 @@ class TranscriptTurnContainer(Vertical):
                         w._folded_by_user = False
                         w._stdout_expanded = False
                         w._stdout_folded_by_user = False
-                        w.refresh_from_item(it, disclosure=self.disclosure, force=True)
+                        w.refresh_from_item(it, disclosure=self._nonreceipt_disclosure, force=True)
                 elif isinstance(it, ToolRowItem):
                     it.expanded = False
                     if isinstance(w, ToolRowWidget):
                         w._fold_override = None
-                        w.refresh_from_item(it, disclosure=self.disclosure, force=True)
+                        w.refresh_from_item(it, disclosure=self._nonreceipt_disclosure, force=True)
                 elif isinstance(it, ReasoningItem):
                     it.expanded = False
                     if isinstance(w, ReasoningWidget):
-                        w.refresh_from_item(it, disclosure=self.disclosure, force=True)
+                        w.refresh_from_item(it, disclosure=self._nonreceipt_disclosure, force=True)
         self._expanded_minimal_groups.discard(group_key)
         self._sync_minimal_rollups()
         rw = self._rollup_widgets.get(group_key)
@@ -3613,7 +4011,8 @@ class TranscriptTurnContainer(Vertical):
             rw.scroll_visible(animate=False)
 
     def collapse_minimal_group_for_item(self, item_id: str) -> bool:
-        if self.disclosure != "minimal":
+        detail = self._nonreceipt_disclosure
+        if detail != "minimal":
             return False
         for group_key, rw in self._rollup_widgets.items():
             if group_key in self._expanded_minimal_groups and any(
@@ -3651,7 +4050,8 @@ class TranscriptTurnContainer(Vertical):
     def _sync_minimal_rollups(self) -> None:
         if not self.is_mounted:
             return
-        if self.disclosure != "minimal":
+        detail = self._nonreceipt_disclosure
+        if self._nonreceipt_disclosure != "minimal":
             self._expanded_minimal_groups.clear()
             for rw in list(self._rollup_widgets.values()):
                 rw.remove()
@@ -3660,7 +4060,7 @@ class TranscriptTurnContainer(Vertical):
                 w = self._widgets_by_id.get(item.item_id)
                 if w is None:
                     continue
-                self._set_step_nested(w, item, nested=False, disclosure=self.disclosure)
+                self._set_step_nested(w, item, nested=False, disclosure=detail)
                 if isinstance(w, LifecycleWhisperWidget):
                     w.set_class(False, "-after-block")
                 if isinstance(w, (SandboxCellWidget, ToolRowWidget)):
@@ -3728,6 +4128,12 @@ class TranscriptTurnContainer(Vertical):
                 rw.set_class(continues_machinery, "-continues-machinery")
                 has_rows = rw.update_items(grp, expanded=is_expanded)
                 rw.display = has_rows or is_expanded
+                if not is_expanded and rw.display:
+                    focused = self.screen.focused
+                    if isinstance(focused, SandboxCellWidget) and any(
+                        focused.item is it for it in grp
+                    ):
+                        self.screen.set_focus(rw)
             else:
                 idx += 1
 
@@ -3742,7 +4148,7 @@ class TranscriptTurnContainer(Vertical):
                 w,
                 item,
                 nested=item.item_id in nested_item_ids,
-                disclosure=self.disclosure,
+                disclosure=detail,
             )
             if isinstance(w, LifecycleWhisperWidget):
                 after_block = item_idx > 0 and isinstance(
@@ -3758,9 +4164,29 @@ class TranscriptTurnContainer(Vertical):
                 w.display = self._reasoning_has_visible_content(item)
 
     def on_resize(self, _event: events.Resize) -> None:
+        # Showing or hiding receipts changes height, not how the turn's steps fit.
+        width = self.size.width
+        if self._last_resize_width == width:
+            return
+        self._last_resize_width = width
         self._sync_answer_header_and_prose_roles()
-        if self.disclosure == "minimal":
+        if self._nonreceipt_disclosure == "minimal":
             self._sync_minimal_rollups()
+
+    def try_sync_receipts(self, disclosure: DisclosureLevel, model_label: str | None) -> bool:
+        """Only receipt and plugin chrome differ between these two sealed-turn views."""
+        if (
+            {self.disclosure, disclosure} != {"minimal", "none"}
+            or self.model_label != model_label
+            or not self.is_mounted
+            or self._sealed_item_identity != self.turn.sealed_item_identity()
+        ):
+            return False
+        self.disclosure = disclosure
+        for widget in self._widgets_by_id.values():
+            if isinstance(widget, TurnReceiptWidget):
+                widget.refresh_from_item(widget.item, disclosure=disclosure)
+        return True
 
     def sync_turn(
         self,
@@ -3782,6 +4208,12 @@ class TranscriptTurnContainer(Vertical):
             stale_w.remove()
         target_id, after_mach, _ = self._compute_answer_target(turn)
         for index, item in enumerate(turn.items):
+            item_disclosure = (
+                "minimal"
+                if self.disclosure == "none"
+                and not isinstance(item, (TurnReceiptItem, PluginPostTurnItem))
+                else self.disclosure
+            )
             existing = self._widgets_by_id.get(item.item_id)
             if existing is None:
                 if item.item_id == target_id and not self.query(f"#asst-hdr-{self.turn.turn_id}"):
@@ -3795,7 +4227,7 @@ class TranscriptTurnContainer(Vertical):
                     self._header_target_item_id = target_id
                     self._last_answer_hdr_key = _text_cache_key(hdr_t)
                     self.mount(hdr_w)
-                widget = build_item_widget(item, disclosure=self.disclosure)
+                widget = build_item_widget(item, disclosure=item_disclosure)
                 self._widgets_by_id[item.item_id] = widget
                 # Calls reported only at completion can precede an already mounted answer.
                 before = None
@@ -3818,9 +4250,14 @@ class TranscriptTurnContainer(Vertical):
                     TurnReceiptWidget,
                 ),
             ):
-                cast("Any", existing).refresh_from_item(item, disclosure=self.disclosure)
+                cast("Any", existing).refresh_from_item(item, disclosure=item_disclosure)
         self._sync_minimal_rollups()
         self._sync_answer_header_and_prose_roles()
+        # The receipt may precede an already mounted plugin, so widget insertion order
+        # isn't a record of the sealed turn's item order.
+        self._sealed_item_identity = (
+            turn.sealed_item_identity() if turn.ended_at is not None else None
+        )
 
     def tick_active(self, tick: int) -> None:
         if not self.is_mounted:
@@ -3891,7 +4328,7 @@ class InspectorPanel(Widget):
     def compose(self) -> ComposeResult:
         yield ChromeStatic("", id="inspector-tabs", classes="inspector-tabs")
         with VerticalScroll(id="inspector-scroll", can_focus=False):
-            yield ChromeStatic("", id="inspector-body")
+            yield DetailStatic("", id="inspector-body")
         yield ChromeStatic("", id="inspector-footer", classes="inspector-footer")
 
     def on_resize(self, _event: events.Resize) -> None:
@@ -3942,7 +4379,7 @@ class InspectorPanel(Widget):
             glyphs=resolve_glyph_set(),
         )
         self.query_one("#inspector-tabs", ChromeStatic).update(tabs)
-        self.query_one("#inspector-body", ChromeStatic).update(Text("\n").join(body))
+        self.query_one("#inspector-body", DetailStatic).update_detail(Text("\n").join(body))
         self.query_one("#inspector-footer", ChromeStatic).update(self._render_footer())
 
     def _selected_turn(self) -> TurnRecord | None:
@@ -4021,7 +4458,7 @@ class QueuedInputBar(ChromeStatic):
     }
     """
 
-    def update_queue(self, queued: Sequence[QueuedInputMessage]) -> None:
+    def update_queue(self, queued: Sequence[QueuedInputMessage], *, detail: bool = False) -> None:
         if not queued:
             if not self.display and self._last_queue_sig in (None, ()):
                 self._last_queue_sig = ()
@@ -4030,7 +4467,7 @@ class QueuedInputBar(ChromeStatic):
             _set_display(self, False)
             self.update("")
             return
-        previews = queue_rail_previews(queued)
+        previews = queue_rail_previews(queued, detail=detail)
         if previews == self._last_queue_sig and self.display:
             return
         self._last_queue_sig = previews
@@ -4043,21 +4480,35 @@ class QueuedInputBar(ChromeStatic):
         )
 
 
+@dataclass
+class _ComposerEdit(Edit):
+    """Let Textual batch, discard and replay bindings with the exact same edits as text."""
+
+    aliases: DraftFileAliases
+    before: DraftAliasSnapshot
+    after_edit: DraftAliasSnapshot
+
+    def do(self, text_area: TextArea, record_selection: bool = True) -> EditResult:
+        self.aliases.restore(self.after_edit)
+        return super().do(text_area, record_selection)
+
+    def undo(self, text_area: TextArea) -> EditResult:
+        self.aliases.restore(self.before)
+        return super().undo(text_area)
+
+
+# Textual splits with str.splitlines() but only preserves a trailing CR/LF.
+# Normalize the other breaks before computing tile and caret offsets.
+_COMPOSER_LINE_BREAK = re.compile(r"\r\n|[\r\v\f\x1c-\x1e\x85\u2028\u2029]")
+
+
 class _ComposerTextArea(TextArea):
-    """Multi-line TextArea where Enter submits, Shift+Enter/Ctrl+J inserts newline, and <hc> paste is intercepted."""
+    """Composer with mode-dependent Enter/Ctrl+J submission and <hc> paste interception."""
 
     class HcPasteIntercepted(Message):
         def __init__(self, raw_text: str) -> None:
             super().__init__()
             self.raw_text = raw_text
-
-    class HistoryRequested(Message):
-        def __init__(self, direction: Literal["up", "down"]) -> None:
-            super().__init__()
-            self.direction = direction
-
-    class CompletionRequested(Message):
-        pass
 
     DEFAULT_CSS = """
     _ComposerTextArea, _ComposerTextArea:focus {
@@ -4086,6 +4537,125 @@ class _ComposerTextArea(TextArea):
                 return anc
         return None
 
+    @property
+    def draft_document(self) -> Document:
+        # The plain-text document supports character offsets, unlike DocumentBase.
+        return cast("Document", self.document)
+
+    def load_text(
+        self,
+        text: str,
+        *,
+        snapshot: DraftAliasSnapshot | None = None,
+        undoable: bool = False,
+        cursor: int | None = None,
+    ) -> None:
+        comp = self._composer_parent()
+        if comp is None:
+            super().load_text(text)
+            return
+        aliases = comp._file_aliases
+        before = aliases.clone()
+        if snapshot is None:
+            if cursor is not None:
+                cursor -= text.count("\r\n", 0, cursor)
+            text = _COMPOSER_LINE_BREAK.sub("\n", text)
+            text, cursor = aliases.load(text, cursor=cursor)
+        else:
+            aliases.restore(snapshot)
+        after = aliases.clone()
+        if not undoable:
+            super().load_text(text)
+        elif self.text != text or before != after:
+            super().edit(
+                _ComposerEdit(text, (0, 0), self.document.end, False, aliases, before, after)
+            )
+        target = len(text) if cursor is None else max(0, min(cursor, len(text)))
+        self.move_cursor(self.draft_document.get_location_from_index(target))
+
+    def edit(self, edit: Edit, *, compact: bool | Literal["paste"] = False) -> EditResult:
+        """Track exact edits, including keyboard, selection, cut and paste operations."""
+        edit.text = _COMPOSER_LINE_BREAK.sub("\n", edit.text)
+        comp = self._composer_parent()
+        if comp is None or not (comp._file_aliases or compact):
+            return super().edit(edit)
+        aliases = comp._file_aliases
+        doc = self.draft_document
+        text = self.text
+        start = doc.get_index_from_location(edit.top)
+        end = doc.get_index_from_location(min(edit.bottom, doc.end))
+        atomic = aliases.atomic_edit_range(text, start, end)
+        if atomic:
+            start, end = atomic
+
+        before = aliases.clone()
+        display, caret = aliases.replace(text, start, end, edit.text, compact=compact)
+        tracked = _ComposerEdit(
+            display[start:caret],
+            doc.get_location_from_index(start),
+            doc.get_location_from_index(end),
+            edit.maintain_selection_offset,
+            aliases,
+            before,
+            aliases.clone(),
+        )
+        if atomic:
+            self.history.checkpoint()
+        result = super().edit(tracked)
+        if atomic:
+            self.history.checkpoint()
+        return result
+
+    def _clipboard_selection(self, *, cut: bool) -> str | None:
+        comp = self._composer_parent()
+        if comp is None or not comp._file_aliases:
+            return None
+        aliases = comp._file_aliases
+        text = self.text
+        doc = self.draft_document
+        if self.selection.is_empty:
+            if not cut:
+                return None
+            # Textual cuts the cursor line, including its terminator when present.
+            row, _ = self.cursor_location
+            start = doc.get_index_from_location((row, 0))
+            end = doc.get_index_from_location(min((row + 1, 0), doc.end))
+        else:
+            start, end = sorted(map(doc.get_index_from_location, self.selection))
+            if cut:
+                # Match the atomic deletion performed by edit(), even for a partial tile.
+                start, end = aliases.atomic_edit_range(text, start, end) or (start, end)
+        selected, _ = aliases.expand_range(text, start, end)
+        return selected
+
+    def action_copy(self) -> None:
+        selected = self._clipboard_selection(cut=False)
+        if selected is None:
+            super().action_copy()
+        else:
+            self.app.copy_to_clipboard(selected)
+
+    def action_cut(self) -> None:
+        if self.read_only:
+            return
+        selected = self._clipboard_selection(cut=True)
+        if selected is None:
+            super().action_cut()
+            return
+        if self.selection.is_empty:
+            self.action_delete_line()
+        else:
+            self.delete(*self.selection, maintain_selection_offset=False)
+        self.app.copy_to_clipboard(selected)
+
+    def action_paste(self) -> None:
+        if not self.read_only and not self.handle_pasted_text(self.app.clipboard):
+            super().action_paste()
+
+    def replace_draft(self, start: int, end: int, text: str, *, compact: bool = True) -> None:
+        location = self.draft_document.get_location_from_index
+        self.edit(Edit(text, location(start), location(end), False), compact=compact)
+
     def get_line(self, line_index: int) -> Text:
         line = super().get_line(line_index)
         plain = line.plain
@@ -4093,13 +4663,26 @@ class _ComposerTextArea(TextArea):
             return line
         comp = self._composer_parent()
         missing_refs = comp._missing_file_refs if comp is not None else None
+        file_aliases = comp._file_aliases if comp is not None else None
         cur_row, cur_col = self.cursor_location
         line_cursor = cur_col if cur_row == line_index else None
+        code_spans = None
+        line_offset = 0
+        if file_aliases or "^" in plain:
+            line_offset = self.draft_document.get_index_from_location((line_index, 0))
+            full_text = self.text
+            if "`" in full_text or "~" in full_text:
+                from fast_agent.ptc.mentions import markdown_code_spans
+
+                code_spans = markdown_code_spans(full_text)
         for tok in scan_draft_tokens(
             plain,
             is_first_line=(line_index == 0),
             cursor_offset=line_cursor,
             missing_refs=missing_refs,
+            file_aliases=file_aliases,
+            code_spans=code_spans,
+            line_offset=line_offset,
         ):
             line.stylize(resolve_style(draft_token_style_slot(tok.kind)), tok.start, tok.end)
         return line
@@ -4107,29 +4690,22 @@ class _ComposerTextArea(TextArea):
     async def _on_key(self, event: events.Key) -> None:
         multiline = bool(getattr(self.app, "multiline_mode", False))
         comp = self._composer_parent()
-        if event.key == "enter":
+        if event.key in ("enter", "ctrl+j", "shift+enter", "alt+enter", "ctrl+m"):
             event.prevent_default()
             event.stop()
-            checker = getattr(self.app, "consume_suppressed_hc_enter", None)
-            if callable(checker) and checker():
-                return
-            if comp is not None and comp.has_selected_completion():
-                comp.accept_completion()
-                return
-            if multiline:
-                self.insert("\n")
-                return
-            if comp is not None:
-                comp.submit()
-            return
-        if event.key in ("shift+enter", "ctrl+j", "alt+enter"):
-            event.prevent_default()
-            event.stop()
-            if multiline:
+            if event.key == "enter":
+                checker = getattr(self.app, "consume_suppressed_hc_enter", None)
+                if callable(checker) and checker():
+                    return
+                if comp is not None and comp.has_selected_completion():
+                    comp.accept_completion()
+                    return
+            submit_key = "ctrl+j" if multiline else "enter"
+            if event.key == submit_key:
                 if comp is not None:
                     comp.submit()
             else:
-                self.insert("\n")
+                self.replace("\n", *self.selection, maintain_selection_offset=False)
             return
         if (event.character == "?" or event.key == "question_mark") and not self.text:
             toggle_help = getattr(self.app, "action_toggle_shortcuts", None)
@@ -4167,7 +4743,7 @@ class _ComposerTextArea(TextArea):
                 if callable(ctrl_d_fn):
                     ctrl_d_fn()
                 return
-            # Non-empty composer: fall through to TextArea delete_right.
+            # Non-empty composer: fall through to inline delete_right.
         if event.key in ("ctrl+e", "end"):
             row, col = self.cursor_location
             lines = self.text.split("\n")
@@ -4183,22 +4759,17 @@ class _ComposerTextArea(TextArea):
             if event.key == "ctrl+e" and at_eol:
                 notify_mig = getattr(self.app, "notify_migration_toast", None)
                 if callable(notify_mig):
-                    notify_mig("ctrl+e", "editor is now ^X e")
+                    notify_mig("ctrl+e", "editor is now ^x e")
         if event.key == "ctrl+y":
             if not getattr(self.history, "redo_stack", None):
                 notify_mig = getattr(self.app, "notify_migration_toast", None)
                 if callable(notify_mig):
-                    notify_mig("ctrl+y", "copy latest is now ^X y")
+                    notify_mig("ctrl+y", "copy latest is now ^x y")
         if event.key in ("alt+v", "ctrl+alt+v"):
             event.prevent_default()
             event.stop()
             self.run_worker(self._paste_clipboard_image_async(), exclusive=False)
             return
-        if event.key == "ctrl+v" and not getattr(self.app, "clipboard", ""):
-            if comp is not None and comp.image_paste_enabled:
-                self.run_worker(
-                    self._paste_clipboard_image_async(quiet_if_empty=True), exclusive=False
-                )
         if event.key == "f10":
             event.prevent_default()
             event.stop()
@@ -4210,21 +4781,24 @@ class _ComposerTextArea(TextArea):
                     event.prevent_default()
                     event.stop()
                     return
-        if event.key == "ctrl+w":
+        if event.key == "ctrl+w" and self.selection.is_empty:
             cur = LiveComposer._cursor_offset(self)
-            new_buf, new_cur, consumed = CompletionAdapter.pop_path_segment_backward(self.text, cur)
+            if comp is not None and comp._file_aliases:
+                # Ctrl+W also consumes whitespace between the caret and the previous tile.
+                probe = len(self.text[:cur].rstrip())
+                span = comp._file_aliases.atomic_edit_range(self.text, probe - 1, probe)
+                if span is not None:
+                    event.prevent_default()
+                    event.stop()
+                    self.replace_draft(span[0], cur, "", compact=False)
+                    return
+            _, new_cur, consumed = CompletionAdapter.pop_path_segment_backward(self.text, cur)
             if consumed:
                 event.prevent_default()
                 event.stop()
-                old_text = self.text
                 if comp is not None:
                     comp.keep_sticky_path_menu()
-                self.replace(
-                    "",
-                    LiveComposer._offset_to_location(old_text, new_cur),
-                    LiveComposer._offset_to_location(old_text, cur),
-                )
-                self.move_cursor(LiveComposer._offset_to_location(self.text, new_cur))
+                self.replace_draft(new_cur, cur, "", compact=False)
                 if comp is not None:
                     comp._update_completion_hint(self.text)
                 return
@@ -4258,7 +4832,8 @@ class _ComposerTextArea(TextArea):
         if event.key in ("tab", "ctrl+i"):
             event.prevent_default()
             event.stop()
-            self.post_message(self.CompletionRequested())
+            if comp is not None:
+                comp.request_completion()
             return
         if event.key == "up":
             if comp is not None and comp.has_open_completion_menu():
@@ -4269,7 +4844,8 @@ class _ComposerTextArea(TextArea):
             if self.cursor_location[0] == 0:
                 event.prevent_default()
                 event.stop()
-                self.post_message(self.HistoryRequested("up"))
+                if comp is not None:
+                    comp.step_history("up")
                 return
         if event.key == "down":
             if comp is not None and comp.has_open_completion_menu():
@@ -4280,18 +4856,33 @@ class _ComposerTextArea(TextArea):
             if self.cursor_location[0] >= self.document.line_count - 1:
                 event.prevent_default()
                 event.stop()
-                self.post_message(self.HistoryRequested("down"))
+                if comp is not None:
+                    comp.step_history("down")
                 return
+        if await self._dispatch_inline_edit_key(event.key):
+            event.prevent_default()
+            event.stop()
+            return
+
+    async def _dispatch_inline_edit_key(self, key: str) -> bool:
+        """Run TextArea's own non-priority key bindings inline to preserve FIFO order.
+
+        See docs/update-exceptions.md.
+        """
+        for binding in self._bindings.key_to_bindings.get(key, ()):
+            if not binding.priority and await self.app.run_action(binding.action, self):
+                return True
+        return False
 
     def clear_attachments(self) -> bool:
-        try:
-            from fast_agent.ui.prompt.attachment_tokens import strip_local_attachment_tokens
-
-            cleaned = strip_local_attachment_tokens(self.text)
-        except Exception:
-            cleaned = re.sub(r"\s*\^(?:file|url):\S+", "", self.text)
+        comp = self._composer_parent()
+        if comp is None:
+            return False
+        cleaned = comp._file_aliases.strip_tokens(self.text)
         if cleaned != self.text:
+            self.history.checkpoint()
             self.replace(cleaned, (0, 0), self.document.end)
+            self.history.checkpoint()
             toast_fn = getattr(self.app, "set_toast", None)
             if callable(toast_fn):
                 toast_fn("attachments cleared")
@@ -4304,16 +4895,9 @@ class _ComposerTextArea(TextArea):
         comp = self._composer_parent()
         if comp is not None:
             comp.mark_paste_in_progress()
-        row, col = self.cursor_location
-        lines = self.text.split("\n")
-        before_char = (
-            lines[row][col - 1]
-            if (0 <= row < len(lines) and col > 0 and col <= len(lines[row]))
-            else ""
-        )
-        lead = " " if before_char and not before_char.isspace() else ""
-        snippet = f"{lead}{' '.join(tokens)} "
-        self.insert(snippet)
+        start = self.draft_document.get_index_from_location(min(self.selection))
+        lead = " " if start and not self.text[start - 1].isspace() else ""
+        self.edit(Edit(f"{lead}{' '.join(tokens)} ", *self.selection, False), compact=True)
 
     async def _paste_clipboard_image_async(self, *, quiet_if_empty: bool = False) -> None:
         comp = self._composer_parent()
@@ -4330,8 +4914,7 @@ class _ComposerTextArea(TextArea):
             )
 
             pasted = await asyncio.to_thread(paste_clipboard_image_to_temp_png)
-            token = build_local_attachment_token(pasted.path)
-            self._insert_attachment_tokens([token])
+            self._insert_attachment_tokens([build_local_attachment_token(pasted.path)])
             if callable(toast_fn):
                 toast_fn("attached clipboard image")
         except ClipboardNoImageError:
@@ -4341,43 +4924,63 @@ class _ComposerTextArea(TextArea):
             if not quiet_if_empty and callable(toast_fn):
                 toast_fn(f"clipboard image: {exc}")
 
+    def handle_pasted_text(self, text: str) -> bool:
+        """Handle image paths or compactable ``^file:`` tokens in pasted text.
+
+        Returns True if the paste was fully handled and inserted.
+        """
+        draft = self.text.lstrip()
+        if draft.startswith(("/", "!")):
+            return False
+        comp = self._composer_parent()
+        # Hash-led prompts accept explicit file tokens, but keep bare paths literal.
+        allow_image_paste = not draft.startswith("#")
+        if not text:
+            if allow_image_paste and (comp is None or comp.image_paste_enabled):
+                self.run_worker(
+                    self._paste_clipboard_image_async(quiet_if_empty=True), exclusive=False
+                )
+                return True
+            return False
+        if allow_image_paste:
+            with suppress(Exception):
+                from fast_agent.ui.prompt.attachment_tokens import build_local_attachment_token
+                from fast_agent.ui.prompt.pasted_paths import (
+                    pasted_image_paths,
+                    unsupported_image_paste_message,
+                )
+
+                toast_fn = getattr(self.app, "set_toast", None)
+                if comp is None or comp.image_paste_enabled:
+                    img_paths = pasted_image_paths(text)
+                    if img_paths:
+                        self._insert_attachment_tokens(
+                            [build_local_attachment_token(p) for p in img_paths]
+                        )
+                        if callable(toast_fn):
+                            toast_fn("attached image")
+                        return True
+                elif callable(toast_fn):
+                    msg = unsupported_image_paste_message(text)
+                    if msg:
+                        toast_fn(msg)
+        if comp is not None and "^file:" in text.lower():
+            comp.mark_paste_in_progress()
+            self.edit(Edit(text, *self.selection, False), compact="paste")
+            return True
+        return False
+
     def _on_paste(self, event: events.Paste) -> None:  # ty: ignore[incompatible-method-override]
         if is_hc_message(event.text):
             event.prevent_default()
             event.stop()
             self.post_message(self.HcPasteIntercepted(event.text))
             return
-        comp = self._composer_parent()
-        literal_context = self.text.lstrip().startswith(("/", "!", "#"))
-        if not event.text:
-            if not literal_context and (comp is None or comp.image_paste_enabled):
-                event.prevent_default()
-                event.stop()
-                self.run_worker(
-                    self._paste_clipboard_image_async(quiet_if_empty=True), exclusive=False
-                )
+        if self.handle_pasted_text(event.text):
+            event.prevent_default()
+            event.stop()
             return
-        if not literal_context:
-            with suppress(Exception):
-                from fast_agent.ui.prompt.pasted_paths import (
-                    pasted_image_tokens,
-                    unsupported_image_paste_message,
-                )
-
-                toast_fn = getattr(self.app, "set_toast", None)
-                if comp is None or comp.image_paste_enabled:
-                    img_tokens = pasted_image_tokens(event.text)
-                    if img_tokens:
-                        event.prevent_default()
-                        event.stop()
-                        self._insert_attachment_tokens(img_tokens)
-                        if callable(toast_fn):
-                            toast_fn("attached image")
-                        return
-                elif callable(toast_fn):
-                    msg = unsupported_image_paste_message(event.text)
-                    if msg:
-                        toast_fn(msg)
+        comp = self._composer_parent()
         if comp is not None:
             comp.mark_paste_in_progress()
         event.stop()
@@ -4441,7 +5044,7 @@ class LiveComposer(Widget):
         height: auto;
         max-height: 8;
         background: ansi_default;
-        color: ansi_bright_black;
+        color: ansi_default;
     }
     LiveComposer TextArea, LiveComposer TextArea:focus {
         border: none;
@@ -4485,13 +5088,16 @@ class LiveComposer(Widget):
         self._history: list[str] = []
         self._history_index: int | None = None
         self._draft_before_history: str = ""
+        self._aliases_before_history: DraftAliasSnapshot = ()
         self._current_candidates: list[CompletionCandidate] = []
+        self._completion_snapshot: tuple[str, int] | None = None
         self._menu_idx: int | None = None
         self._menu_dismissed_buf: str | None = None
         self._force_open: bool = False
         self._completion_menu_rows: int = 0
         self._pasting: bool = False
         self._no_color: bool = no_color_enabled()
+        self._file_aliases = DraftFileAliases()
         self._missing_file_refs: frozenset[str] = frozenset()
         self._missing_checked_text: str = ""
         self._missing_check_task: Any | None = None
@@ -4522,11 +5128,15 @@ class LiveComposer(Widget):
         self._last_prompt_key = (prompt_t.plain, str(prompt_t.style))
         with Horizontal(classes="composer-row"):
             yield ChromeStatic(prompt_t, id="composer-prompt", classes="composer-prompt")
-            yield _ComposerTextArea(
+            editor = _ComposerTextArea(
                 soft_wrap=True,
                 show_line_numbers=False,
+                highlight_cursor_line=False,
                 id="composer-input",
             )
+            # A steady cursor keeps a ready terminal silent until input arrives.
+            editor.cursor_blink = False
+            yield editor
 
     def _refresh_top_rule(self) -> None:
         rule_t = self._render_top_rule()
@@ -4582,6 +5192,7 @@ class LiveComposer(Widget):
             no_color=self._no_color,
             cursor_offset=cur_offset,
             missing_refs=self._missing_file_refs,
+            file_aliases=self._file_aliases,
         )
         if pill is None:
             return base
@@ -4621,7 +5232,7 @@ class LiveComposer(Widget):
         g = resolve_glyph_set()
         prompt_glyph = g.prompt_multiline if self._multiline else g.prompt
         if self._ctrl_x_pending:
-            return Text("^X", style=resolve_style("structure"))
+            return Text("^x", style=resolve_style("structure"))
         if self._navigating_transcript:
             return Text(f"{prompt_glyph}", style=resolve_style("structure"))
         if input_text is None:
@@ -4657,17 +5268,16 @@ class LiveComposer(Widget):
     def _render_placeholder(self) -> str:
         if self._navigating_transcript:
             is_ascii = resolve_glyph_set().prompt == ">"
-            if self._busy:
-                return (
-                    "up/dn/Tab step . Enter toggle . Esc to queue"
-                    if is_ascii
-                    else "↑↓/Tab step · Enter toggle · Esc to queue"
-                )
-            return (
-                "up/dn/Tab step . Enter toggle . Esc prompt"
-                if is_ascii
-                else "↑↓/Tab step · Enter toggle · Esc back to prompt"
-            )
+            focused = self.app.focused
+            if isinstance(focused, AssistantProseWidget):
+                action = "c copy"
+            elif isinstance(focused, ExpandableCard):
+                action = "Enter toggle" if is_ascii else "←→ toggle"
+            else:
+                action = "Enter load earlier"
+            if is_ascii:
+                return f"up/dn navigate . {action} . Shift+Down prompt"
+            return f"↑↓ navigate · {action} · ⇧↓ prompt"
         return "type to queue…" if self._busy else ""
 
     @property
@@ -4696,7 +5306,8 @@ class LiveComposer(Widget):
 
     def set_transcript_navigation_active(self, active: bool) -> None:
         active = bool(active)
-        if self._navigating_transcript == active and self.is_mounted:
+        # Moving between a response and a card changes the action hint.
+        if not active and not self._navigating_transcript and self.is_mounted:
             return
         self._navigating_transcript = active
         if self.is_mounted:
@@ -4711,6 +5322,7 @@ class LiveComposer(Widget):
         if self._async_comp_task is not None and not self._async_comp_task.done():
             self._async_comp_task.cancel()
         self._current_candidates = []
+        self._completion_snapshot = None
         self._menu_idx = None
         self._force_open = False
         self._menu_dismissed_buf = None
@@ -4743,24 +5355,19 @@ class LiveComposer(Widget):
     def text(self) -> str:
         return self.query_one("#composer-input", _ComposerTextArea).text
 
-    @staticmethod
-    def _cursor_offset(ta: _ComposerTextArea) -> int:
-        row, col = ta.cursor_location
-        lines = ta.text.split("\n")
-        if not lines:
-            return 0
-        clamped_row = max(0, min(row, len(lines) - 1))
-        offset = sum(len(lines[i]) + 1 for i in range(clamped_row))
-        return offset + max(0, min(col, len(lines[clamped_row])))
+    @property
+    def expanded_text(self) -> str:
+        return self._file_aliases.expand(self.text)
+
+    def expand_draft_with_cursor(self) -> tuple[str, int]:
+        ta = self.query_one("#composer-input", _ComposerTextArea)
+        cur = self._cursor_offset(ta)
+        expanded, mapped = self._file_aliases.expand_text(ta.text, cursor=cur)
+        return expanded, cur if mapped is None else mapped
 
     @staticmethod
-    def _offset_to_location(text: str, offset: int) -> tuple[int, int]:
-        clamped = max(0, min(offset, len(text)))
-        before = text[:clamped]
-        row = before.count("\n")
-        last_nl = before.rfind("\n")
-        col = clamped if last_nl == -1 else clamped - last_nl - 1
-        return (row, col)
+    def _cursor_offset(ta: _ComposerTextArea) -> int:
+        return ta.draft_document.get_index_from_location(ta.cursor_location)
 
     def mark_paste_in_progress(self) -> None:
         self._pasting = True
@@ -4770,6 +5377,14 @@ class LiveComposer(Widget):
 
     def has_selected_completion(self) -> bool:
         return bool(self._current_candidates) and self._menu_idx is not None
+
+    def selected_herdr_address(self) -> str:
+        if self._menu_idx is None or not self._current_candidates:
+            return ""
+        selected = self._current_candidates[self._menu_idx]
+        if selected.herdr_address and self.get_caret() == selected.end:
+            return selected.herdr_address
+        return ""
 
     def dismiss_completion_menu(self) -> bool:
         if not self._current_candidates:
@@ -4812,38 +5427,41 @@ class LiveComposer(Widget):
     def _schedule_missing_file_check(self, text: str) -> None:
         import asyncio
 
-        if "^file:" not in text.lower():
+        expanded = self._file_aliases.expand(text)
+        if "^file:" not in expanded.lower():
             if self._missing_check_task is not None and not self._missing_check_task.done():
                 self._missing_check_task.cancel()
             changed = bool(self._missing_file_refs)
             self._missing_file_refs = frozenset()
-            self._missing_checked_text = text
+            self._missing_checked_text = expanded
             if changed and self.is_mounted:
                 self._refresh_top_rule()
                 with suppress(NoMatches):
-                    self.query_one("#composer-input", _ComposerTextArea).refresh()
+                    ta_clear = self.query_one("#composer-input", _ComposerTextArea)
+                    ta_clear.notify_style_update()
+                    ta_clear.refresh()
             return
-        if text == self._missing_checked_text:
+        if expanded == self._missing_checked_text:
             return
         if self._missing_check_task is not None and not self._missing_check_task.done():
             self._missing_check_task.cancel()
-        snap = text
         cwd = self._completion_adapter.path_index.cwd
 
         async def _check() -> None:
-            missing = await asyncio.to_thread(resolve_missing_draft_file_refs, snap, cwd=cwd)
+            missing = await asyncio.to_thread(resolve_missing_draft_file_refs, expanded, cwd=cwd)
             if not self.is_mounted:
                 return
             try:
                 ta = self.query_one("#composer-input", _ComposerTextArea)
             except NoMatches:
                 return
-            if ta.text != snap:
+            if self.expanded_text != expanded:
                 return
-            self._missing_checked_text = snap
+            self._missing_checked_text = expanded
             if missing != self._missing_file_refs:
                 self._missing_file_refs = missing
                 self._refresh_top_rule()
+                ta.notify_style_update()
                 ta.refresh()
 
         with suppress(RuntimeError):
@@ -4877,16 +5495,10 @@ class LiveComposer(Widget):
         if edit is None:
             return False
         rep_start, rep_end, replacement = edit
-        new_cur = rep_start + len(replacement)
         self._menu_idx = None
         self._menu_dismissed_buf = None
         self._force_open = False
-        ta.replace(
-            replacement,
-            self._offset_to_location(old_text, rep_start),
-            self._offset_to_location(old_text, rep_end),
-        )
-        ta.move_cursor(self._offset_to_location(ta.text, new_cur))
+        ta.replace_draft(rep_start, rep_end, replacement)
         self._schedule_missing_file_check(ta.text)
         self._update_completion_hint(ta.text)
         if self.is_mounted:
@@ -4896,18 +5508,17 @@ class LiveComposer(Widget):
             toast_fn("attached as ^file: · Ctrl+Z undo")
         return True
 
-    def insert_token_at_cursor(self, token: str) -> None:
+    def insert_token_at_cursor(self, token: str, *, replace_from: int | None = None) -> None:
         ta = self.query_one("#composer-input", _ComposerTextArea)
-        cur_offset = self._cursor_offset(ta)
-        old_text = ta.text
-        lead = " " if cur_offset > 0 and not old_text[cur_offset - 1].isspace() else ""
-        insert = f"{lead}{token}"
-        loc = self._offset_to_location(old_text, cur_offset)
+        if replace_from is None:
+            start, end = sorted(map(ta.draft_document.get_index_from_location, ta.selection))
+        else:
+            start, end = replace_from, self._cursor_offset(ta)
+        lead = " " if start > 0 and not ta.text[start - 1].isspace() else ""
         self._menu_idx = None
         self._menu_dismissed_buf = None
         self._force_open = False
-        ta.replace(insert, loc, loc)
-        ta.move_cursor(self._offset_to_location(ta.text, cur_offset + len(insert)))
+        ta.replace_draft(start, end, lead + token)
         self._update_completion_hint(ta.text)
         if self.is_mounted:
             self._refresh_top_rule()
@@ -4922,10 +5533,7 @@ class LiveComposer(Widget):
         self._menu_idx = None
         self._menu_dismissed_buf = None
         self._force_open = False
-        if ta.text != value:
-            ta.replace(value, (0, 0), ta.document.end)
-        target_cur = len(value) if cursor is None else max(0, min(cursor, len(value)))
-        ta.move_cursor(self._offset_to_location(ta.text, target_cur))
+        ta.load_text(value, undoable=True, cursor=cursor)
         self._update_completion_hint(ta.text)
         if self.is_mounted:
             self._refresh_top_rule()
@@ -4942,6 +5550,7 @@ class LiveComposer(Widget):
         if self._completion_adapter.context_gen != self._last_context_gen:
             self._last_context_gen = self._completion_adapter.context_gen
             self._current_candidates = []
+            self._completion_snapshot = None
             self._menu_idx = None
         cands = self._current_candidates
         if not cands:
@@ -4949,39 +5558,36 @@ class LiveComposer(Widget):
                 CompletionQuery(text_before_cursor=before, requested=True, inserted=False)
             )
         if not cands:
-            if before and self._completion_adapter.needs_async_warmup(before):
+            if before and self._completion_adapter.needs_async_warmup(before, requested=True):
+                self._force_open = True
                 self._schedule_async_warmup(before)
                 return True
             return False
         old_text = ta.text
-        edit = CompletionAdapter.resolve_edit(old_text, cur_offset, cands, self._menu_idx)
+        edit = self._completion_adapter.accept_edit(old_text, cur_offset, cands, self._menu_idx)
         if edit is None:
             return False
         rep_start, rep_end, replacement = edit
         keep_dir_drill = should_keep_completion_dir_drill(cands, self._menu_idx, replacement)
-        new_cur = rep_start + len(replacement)
         self._menu_idx = None
         self._menu_dismissed_buf = None
         self._force_open = bool(keep_dir_drill)
-        if old_text[rep_start:rep_end] != replacement:
-            ta.replace(
-                replacement,
-                self._offset_to_location(old_text, rep_start),
-                self._offset_to_location(old_text, rep_end),
-            )
-        ta.move_cursor(self._offset_to_location(ta.text, new_cur))
+        compact = not keep_dir_drill and "^file:" in replacement.lower()
+        if compact or old_text[rep_start:rep_end] != replacement:
+            ta.replace_draft(rep_start, rep_end, replacement, compact=compact)
+        else:
+            ta.move_cursor(ta.draft_document.get_location_from_index(rep_end))
         self._update_completion_hint(ta.text)
-        self._schedule_async_warmup(ta.text[:new_cur])
+        self._schedule_async_warmup(ta.text[: self._cursor_offset(ta)])
         return True
 
-    def set_text(self, value: str) -> None:
+    def set_text(self, value: str, *, snapshot: DraftAliasSnapshot | None = None) -> None:
         ta = self.query_one("#composer-input", _ComposerTextArea)
-        ta.text = value
-        ta.move_cursor(self._offset_to_location(value, len(value)))
-        self._update_completion_hint(value)
+        ta.load_text(value, snapshot=snapshot)
+        self._update_completion_hint(ta.text)
         if self.is_mounted:
             self._refresh_top_rule()
-            self._update_prompt(value)
+            self._update_prompt(ta.text)
 
     def clear_text(self, *, undoable: bool = False) -> None:
         self._menu_idx = None
@@ -5015,6 +5621,17 @@ class LiveComposer(Widget):
     def focus_input(self) -> None:
         if self.is_mounted:
             self.query_one("#composer-input", _ComposerTextArea).focus()
+
+    def on_text_area_selection_changed(self, event: TextArea.SelectionChanged) -> None:
+        ta = event.text_area
+        if not isinstance(ta, _ComposerTextArea):
+            return
+        # TextArea.Changed does not fire on cursor movement or mouse clicks.
+        before = ta.text[: self._cursor_offset(ta)]
+        if (
+            self._current_candidates and self._current_candidates[0].herdr_address
+        ) or herdr_reference(before):
+            self._update_completion_hint(ta.text)
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         if event.text_area.id == "composer-input":
@@ -5065,7 +5682,10 @@ class LiveComposer(Widget):
         ):
             cands = []
         self._current_candidates = cands
+        self._completion_snapshot = (text, len(before)) if cands else None
         if cands:
+            if cands[0].is_reference and self._menu_idx is None:
+                self._menu_idx = 0
             if self._menu_idx is not None:
                 self._menu_idx = self._menu_idx % len(cands)
         else:
@@ -5077,7 +5697,9 @@ class LiveComposer(Widget):
 
         if self._async_comp_task is not None and not self._async_comp_task.done():
             self._async_comp_task.cancel()
-        if not before or not self._completion_adapter.needs_async_warmup(before):
+        if not before or not self._completion_adapter.needs_async_warmup(
+            before, requested=self._force_open
+        ):
             return
         ta = self.query_one("#composer-input", _ComposerTextArea)
         snap = ta.text
@@ -5132,6 +5754,7 @@ class LiveComposer(Widget):
         self._last_context_gen = self._completion_adapter.context_gen
         if not text and not self._force_open:
             self._current_candidates = []
+            self._completion_snapshot = None
             self._render_completion_box([], None, text)
             return
         cands, ghost = self._completion_adapter.query(
@@ -5142,6 +5765,8 @@ class LiveComposer(Widget):
             )
         )
         self._apply_completion_results(cands, ghost, text=text, before=before)
+        if not cands and herdr_reference(before) and self._menu_dismissed_buf != text:
+            self._schedule_async_warmup(before)
 
     def _render_completion_box(
         self,
@@ -5155,6 +5780,10 @@ class LiveComposer(Widget):
             hint = self.query_one("#composer-hint", ChromeStatic)
         except NoMatches:
             return
+        if bool(cands) != bool(self._completion_menu_rows):
+            editor = self.query_one("#composer-input", _ComposerTextArea)
+            editor.styles.max_height = COMPLETION_DRAFT_ROWS if cands else None
+            self.call_after_refresh(editor.scroll_cursor_visible)
         cols = max(32, self._effective_width())
         if cands:
             natural_rows = min(7, len(cands) + 1 + (1 if len(cands) > 6 else 0))
@@ -5206,11 +5835,16 @@ class LiveComposer(Widget):
             hint.display = False
         hint.update("", layout=False)
 
-    def on__composer_text_area_completion_requested(
-        self,
-        _event: _ComposerTextArea.CompletionRequested,
-    ) -> None:
+    def request_completion(self) -> None:
+        # Run inline in the key handler so follow-up keys in the same burst see the completion.
         ta = self.query_one("#composer-input", _ComposerTextArea)
+        # Inline Tab can overtake TextArea.Changed. Candidate replacement spans
+        # and the selected row are only valid for the draft and caret that produced them.
+        if self._completion_snapshot is not None and self._completion_snapshot != (
+            ta.text,
+            self._cursor_offset(ta),
+        ):
+            self.invalidate_completions()
         # 1. Completion menu open -> accept selected item.
         if self.has_open_completion_menu():
             self.accept_completion()
@@ -5237,12 +5871,10 @@ class LiveComposer(Widget):
             )
             toast_fn(hint, duration_s=1.8)
 
-    def on__composer_text_area_history_requested(
-        self,
-        event: _ComposerTextArea.HistoryRequested,
-    ) -> None:
+    def step_history(self, direction: Literal["up", "down"]) -> None:
+        # Run inline in the key handler so edits right after Up/Down apply to the recalled entry.
         ta = self.query_one("#composer-input", _ComposerTextArea)
-        if event.direction == "up" and not ta.text and self.is_attached:
+        if direction == "up" and not ta.text and self.is_attached:
             pop_fn = getattr(self.app, "pop_last_user_queued_input", None)
             if callable(pop_fn):
                 popped = pop_fn()
@@ -5251,9 +5883,10 @@ class LiveComposer(Widget):
                     return
         if not self._history:
             return
-        if event.direction == "up":
+        if direction == "up":
             if self._history_index is None:
                 self._draft_before_history = ta.text
+                self._aliases_before_history = self._file_aliases.clone()
                 self._history_index = len(self._history) - 1
             elif self._history_index > 0:
                 self._history_index -= 1
@@ -5266,12 +5899,12 @@ class LiveComposer(Widget):
                 self.set_text(self._history[self._history_index])
             else:
                 self._history_index = None
-                self.set_text(self._draft_before_history)
+                self.set_text(self._draft_before_history, snapshot=self._aliases_before_history)
 
     def submit(self) -> None:
         # Clear in the key handler, not a later message: the next draft may
         # already be arriving in the same terminal read as the Enter key.
-        cleaned = self.text.strip()
+        cleaned = self._file_aliases.expand(self.text).strip()
         if not cleaned:
             return
         if not self._history or self._history[-1] != cleaned:
@@ -5310,7 +5943,9 @@ def render_header_line(
     if world.mcp_servers and tier in ("m", "l"):
         out.append(" · mcp ", style=resolve_style("muted"))
         for srv in list(world.mcp_servers.values())[:6]:
-            dot_slot = "role.assistant" if srv.state == "connected" else "state.attention"
+            dot_slot = (
+                "role.assistant" if srv.state in ("connected", "on-demand") else "state.attention"
+            )
             out.append(g.done_dot, style=resolve_style(dot_slot))
 
     if world.context_used_pct is not None and tier in ("m", "l"):

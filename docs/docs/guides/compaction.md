@@ -38,7 +38,10 @@ A compaction does three things:
 2. **Summarizes.** The compact region is sent to the agent's model with a
    summarization prompt asking for a handoff summary for "another LLM that will
    resume the work." This is a side-channel call — it does not add the request to
-   your history, and uses no tools.
+   your history or execute tools. On supported Chat Completions providers,
+   automatic summaries reuse the previous step's tool definitions with
+   `tool_choice: "none"` to preserve the prompt prefix for caching. If the
+   model requests a tool anyway, the summary is rejected.
 3. **Replaces.** History becomes `templates + summary + recent turns`. The
    summary is a clearly-marked message (it shows as `compacted` in `/history`),
    not an ordinary user message. The original pre-compaction history is archived
@@ -229,8 +232,8 @@ To recover the full pre-compaction transcript, load the archive:
 
 ## ATIF export after compaction
 
-Live ATIF output and persisted session ATIF export reconstruct archived history
-through the same verifier. Original messages and tool results appear once, in
+In [ATIF v1.8](agent-traces.md#export-atif-v18), `--trajectory-output` and `fast-agent export --format atif`
+reconstruct archived history through the same verifier. Original messages and tool results appear once, in
 their original positions. Each summary becomes an ATIF `context_management`
 boundary (`type: "compaction"`, `boundary: "replace"`) following the ATIF v1.7
 convention:
@@ -240,7 +243,9 @@ convention:
   model's context follow the boundary as `is_copied_context` steps, which carry
   no usage and are excluded from SFT by spec-following consumers;
 - `extra.context_management` lists `removed_step_ids`, `retained_step_ids`, and
-  `copied_step_ids`, and each copy records `copied_from_step_id`;
+  `copied_step_ids`, and each copy records `copied_from_step_id`. When compaction
+  happens mid-turn, the original prompt can be both an input to the summary and
+  a retained step, even if intervening tool exchanges were removed;
 - the summarization model call is embedded in `subagent_trajectories`, referenced
   from the boundary observation, and included in final metrics.
 
@@ -262,6 +267,12 @@ five seconds before the summary. Missing, malformed, conflicting, or ambiguous
 evidence fails the full export rather than silently producing a partial trace.
 This includes legacy summary-only histories and retained tails whose exact
 overlap can no longer be verified.
+
+A session fork copies the verified archive chain for each saved agent. Deleting
+the source session does not break the fork's full export. A broken archive link
+or ambiguous match stops the fork. If archiving was disabled or a legacy
+checkpoint has no matching archive, the fork logs a warning and can still
+resume, but full export remains unavailable.
 
 Disabling session history still permits ordinary compaction, but a full ATIF
 export cannot recover discarded history. Persisted recovery covers saved

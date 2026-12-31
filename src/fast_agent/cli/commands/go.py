@@ -9,7 +9,12 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import typer
 
-from fast_agent.a2a.connect import normalize_a2a_transport, normalize_a2a_url
+from fast_agent.a2a.connect import (
+    CardHeaders,
+    normalize_a2a_transport,
+    normalize_a2a_url,
+    startup_card_headers,
+)
 from fast_agent.cli.command_support import ensure_context_object
 from fast_agent.cli.constants import MODEL_PICKER_SENTINEL
 from fast_agent.cli.home_helpers import resolve_workspace_and_home_options
@@ -33,6 +38,7 @@ from fast_agent.cli.runtime.request_builders import (
 from fast_agent.cli.runtime.request_builders import (
     resolve_instruction_option as _resolve_instruction_option,
 )
+from fast_agent.cli.runtime.run_request import ResumeEndpoint
 from fast_agent.cli.runtime.runner import run_request
 from fast_agent.cli.shared_options import (
     CommonAgentOptions,
@@ -109,7 +115,7 @@ def _materialize_a2a_agent_cards(
     transport: str | None,
     oauth: bool | None = None,
     auth_token: str | None = None,
-) -> tuple[tempfile.TemporaryDirectory[str], list[str]]:
+) -> tuple[tempfile.TemporaryDirectory[str], list[str], CardHeaders]:
     normalized_transport = None
     if transport:
         normalized_transport = normalize_a2a_transport(transport)
@@ -121,12 +127,14 @@ def _materialize_a2a_agent_cards(
 
     tempdir = tempfile.TemporaryDirectory(prefix="fast-agent-a2a-")
     paths: list[str] = []
+    credentials: CardHeaders = {}
     for index, raw_url in enumerate(urls, start=1):
         url, card_path, error = normalize_a2a_url(raw_url)
         if error:
             tempdir.cleanup()
             raise typer.BadParameter(error, param_hint="--a2a")
         name = "a2a_remote" if index == 1 else f"a2a_remote_{index}"
+        path = Path(tempdir.name) / f"{name}.yaml"
         lines = [
             "type: a2a",
             f"name: {name}",
@@ -139,25 +147,18 @@ def _materialize_a2a_agent_cards(
             if not normalized_token:
                 tempdir.cleanup()
                 raise typer.BadParameter("Auth token cannot be empty", param_hint="--auth")
-            headers = add_explicit_bearer_auth_header(url, None, normalized_token)
-            lines.append("headers:")
-            for key, value in headers.items():
-                lines.append(f"  {key}: {value!r}")
+            credentials[path.resolve(), url] = add_explicit_bearer_auth_header(
+                url, None, normalized_token
+            )
         if normalized_transport:
             lines.append(f"transport: {normalized_transport}")
         if oauth is not None:
-            lines.extend(
-                [
-                    "auth:",
-                    f"  oauth: {str(oauth).lower()}",
-                ]
-            )
+            lines.extend(["auth:", "  oauth: true" if oauth else "  oauth: false"])
         if card_path:
             lines.append(f"relative_card_path: {card_path}")
-        path = Path(tempdir.name) / f"{name}.yaml"
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         paths.append(str(path))
-    return tempdir, paths
+    return tempdir, paths, credentials
 
 
 def _resolve_effective_home(
@@ -284,7 +285,6 @@ def _resolve_model_base_url_option(
     base_url: str | None,
     *,
     model: str | None,
-    resume: str | None,
 ) -> str | None:
     if base_url is None:
         return None
@@ -294,11 +294,6 @@ def _resolve_model_base_url_option(
     if model is not None and "," in model:
         raise typer.BadParameter(
             "Cannot be combined with multiple models.",
-            param_hint="--base-url",
-        )
-    if resume is not None:
-        raise typer.BadParameter(
-            "Cannot be combined with --resume.",
             param_hint="--base-url",
         )
     return normalized
@@ -361,6 +356,8 @@ def _resolve_local_llamacpp_model(
     base_url: str | None,
     requested_model: str | None,
     quiet: bool,
+    allow_model_picker: bool,
+    force_model_picker: bool = False,
     explicit_profile: str | None = None,
 ) -> str:
     import asyncio
@@ -384,12 +381,23 @@ def _resolve_local_llamacpp_model(
     async def _discover_and_interrogate():
         catalog = await discover_local_llamacpp_catalog(url=base_url)
         selected = None
+        interactive = sys.stdin.isatty() and sys.stdout.isatty()
+        if force_model_picker and not interactive:
+            raise typer.BadParameter(
+                "The local model picker requires a terminal. Pass --model <model-id>.",
+                param_hint="--model",
+            )
         if (
-            selector is None
-            and len(catalog.models) > 1
-            and sum(1 for item in catalog.models if item.status == "loaded") != 1
-            and sys.stdin.isatty()
-            and sys.stdout.isatty()
+            allow_model_picker
+            and interactive
+            and selector is None
+            and (
+                force_model_picker
+                or (
+                    len(catalog.models) > 1
+                    and sum(1 for item in catalog.models if item.status == "loaded") != 1
+                )
+            )
         ):
             from fast_agent.ui.llamacpp_model_picker import (
                 LlamaCppModelPickerContext,
@@ -483,9 +491,11 @@ def _resolve_model_url_options(
     base_url: str | None,
     model: str | None,
     force_model_picker: bool,
-    resume: str | None,
+    model_api: str | None = None,
 ) -> str | None:
     if model_url is None:
+        if model_api is not None:
+            raise typer.BadParameter("Requires --model-url.", param_hint="--model-api")
         if model_auth is not None:
             raise typer.BadParameter(
                 "Requires --model-url.",
@@ -524,11 +534,6 @@ def _resolve_model_url_options(
     if model is not None and "," in model:
         raise typer.BadParameter(
             "Cannot be combined with multiple models.",
-            param_hint="--model-url",
-        )
-    if resume is not None:
-        raise typer.BadParameter(
-            "Cannot be combined with --resume.",
             param_hint="--model-url",
         )
     return normalized
@@ -611,6 +616,7 @@ def _select_model_url_listing(
 def _resolve_model_url_model(
     *,
     model_url: str,
+    model_api: str | None = None,
     model_auth: str | None,
     model_api_key_env: str | None,
     requested_model: str | None,
@@ -671,6 +677,7 @@ def _resolve_model_url_model(
         overlay = build_ephemeral_model_url_overlay(
             discovered=discovered,
             catalog=catalog,
+            use_responses=model_api == "responses",
         )
     except (
         ModelUrlDiscoveryError,
@@ -684,6 +691,8 @@ def _resolve_model_url_model(
 
     if not quiet:
         details: list[str] = []
+        if model_api == "responses":
+            details.append("Responses")
         if discovered.effective_context_window:
             details.append(f"ctx {discovered.effective_context_window:,}")
         tokenizes = discovered.tokenizes or ()
@@ -761,13 +770,18 @@ def go(
         None,
         "--base-url",
         metavar="<url>",
-        help="Override the selected model endpoint for this run without changing its provider route.",
+        help="Override the model endpoint for this run, or reconnect a --local session with --resume.",
     ),
     model_url: str | None = typer.Option(
         None,
         "--model-url",
         metavar="<url>",
-        help="Auto-configure a vLLM, llama.cpp, or OpenAI-compatible model endpoint for this run.",
+        help="Discover a vLLM, llama.cpp, or OpenAI-compatible endpoint, including on --resume.",
+    ),
+    model_api: Literal["chat", "responses"] | None = typer.Option(
+        None,
+        "--model-api",
+        help="API for --model-url: Chat Completions (default) or Responses (experimental).",
     ),
     model_auth: str | None = typer.Option(
         None,
@@ -834,6 +848,21 @@ def go(
         "--trajectory-output",
         help="Write a self-contained ATIF trajectory JSON document.",
     ),
+    atif2_output: Path | None = typer.Option(
+        None,
+        "--atif2-output",
+        "--atif2",
+        metavar="PATH.atif.jsonl",
+        help=(
+            "Capture ATIF v2 and retain the PATH.atif-e.jsonl event journal. "
+            "Both files must be new and may contain sensitive prompts and tool data."
+        ),
+    ),
+    atif2_exclude_tool_errors: bool = typer.Option(
+        False,
+        "--atif2-exclude-tool-errors",
+        help="Omit tool rejection messages and error output from both --atif2 files. Keep error codes.",
+    ),
     trajectory_format: str = typer.Option(
         "atif",
         "--trajectory-format",
@@ -856,6 +885,12 @@ def go(
     no_shell: bool = CommonAgentOptions.no_shell(),
     subagents: bool | None = CommonAgentOptions.subagents(),
     subagent_model: str | None = CommonAgentOptions.subagent_model(),
+    herdr: bool | None = typer.Option(
+        None,
+        "--herdr/--no-herdr",
+        help="Enable or disable native Herdr coordination tools.",
+    ),
+    herdr_worker_parent: str | None = typer.Option(None, "--herdr-worker-parent", hidden=True),
     image_gen: bool | None = CommonAgentOptions.image_gen(),
     image_gen_model: str | None = CommonAgentOptions.image_gen_model(),
     ptc: bool | None = CommonAgentOptions.ptc(),
@@ -867,8 +902,10 @@ def go(
         help="Enable manual AgentCard reloads (/reload)",
     ),
     watch: bool = CommonAgentOptions.watch(),
-    live: bool | None = CommonAgentOptions.live(),
+    live: bool = CommonAgentOptions.live(),
     live_mode: str | None = CommonAgentOptions.live_mode(),
+    tui: bool = CommonAgentOptions.tui(),
+    no_live: bool = typer.Option(False, "--no-live", hidden=True),
     quiet: bool = typer.Option(
         False,
         "--quiet",
@@ -892,9 +929,27 @@ def go(
         )
         raise typer.Exit(1)
 
+    one_shot = message is not None or prompt_file is not None
+    if tui:
+        if live or live_mode is not None:
+            raise typer.BadParameter(
+                "Cannot combine --tui with --live or --live-mode.", param_hint="--tui"
+            )
+        if one_shot:
+            raise typer.BadParameter(
+                "Cannot combine --tui with --message or --prompt-file.", param_hint="--tui"
+            )
+    if live and no_live:
+        raise typer.BadParameter("Cannot combine --no-live with --live.", param_hint="--no-live")
+
+    if herdr_worker_parent is not None:
+        herdr_worker_parent = herdr_worker_parent.strip()
+        if not herdr_worker_parent:
+            raise typer.BadParameter("Cannot be empty.", param_hint="--herdr-worker-parent")
+
     validate_isolated_conflicts(
         isolated=isolated,
-        one_shot=message is not None or prompt_file is not None,
+        one_shot=one_shot,
         conflicts={
             "--no-home": no_home,
             "--shell": shell,
@@ -906,6 +961,8 @@ def go(
             "--skills-dir": skills_dir is not None,
             "--subagents": subagents is True,
             "--subagent-model": subagent_model is not None,
+            "--herdr": herdr is True,
+            "--herdr-worker-parent": herdr_worker_parent is not None,
             "--image-gen": image_gen is True,
             "--image-gen-model": image_gen_model is not None,
             "--resume": resume is not None,
@@ -928,20 +985,18 @@ def go(
                 param_hint="--model",
             )
 
-    base_url = _resolve_model_base_url_option(
-        base_url,
-        model=model,
-        resume=resume,
-    )
+    if local and model and "," in model:
+        raise typer.BadParameter("Select one llama.cpp model with --local.", param_hint="--model")
+    base_url = _resolve_model_base_url_option(base_url, model=model)
     model_url = _resolve_model_url_options(
         model_url,
+        model_api=model_api,
         model_auth=model_auth,
         model_api_key_env=model_api_key_env,
         local=local,
         base_url=base_url,
         model=model,
         force_model_picker=force_model_picker,
-        resume=resume,
     )
     model_profile = validate_model_profile_option(
         model_profile,
@@ -959,6 +1014,34 @@ def go(
         no_home=no_home,
     )
     effective_home = resolved_home
+
+    if atif2_exclude_tool_errors and atif2_output is None:
+        raise typer.BadParameter(
+            "Requires --atif2-output.", param_hint="--atif2-exclude-tool-errors"
+        )
+    if atif2_output is not None:
+        from fast_agent.cli.runtime.output_paths import preflight_atif2
+
+        try:
+            atif2_output = preflight_atif2(
+                atif2_output,
+                trajectory=trajectory_output,
+                results=results,
+                model=model,
+                target_agent=agent,
+                inputs=[
+                    config_path,
+                    instruction,
+                    prompt_file,
+                    json_schema,
+                    pack_registry,
+                    *(attach or ()),
+                    *(agent_cards or ()),
+                    *(card_tools or ()),
+                ],
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise typer.BadParameter(str(exc), param_hint="--atif2-output") from exc
 
     if pack:
         from fast_agent.cards import service as card_service
@@ -1004,8 +1087,9 @@ def go(
         )
 
         status = "Installed" if ensured_pack.installed else "Using installed"
-        typer.echo(f"{status} card pack: {ensured_pack.name}")
-        typer.echo(f"Launching fast-agent go with home: {effective_home}")
+        if not (quiet or one_shot):
+            typer.echo(f"{status} card pack: {ensured_pack.name}")
+            typer.echo(f"Launching fast-agent go with home: {effective_home}")
         _maybe_queue_pack_readme_notice(
             pack_name=ensured_pack.name,
             readme=pack_readme,
@@ -1017,8 +1101,9 @@ def go(
         card_tools = _merge_pack_card_sources(card_tools, home_paths.tool_cards)
 
     a2a_tempdir: tempfile.TemporaryDirectory[str] | None = None
+    credentials: CardHeaders = {}
     if a2a:
-        a2a_tempdir, a2a_cards = _materialize_a2a_agent_cards(
+        a2a_tempdir, a2a_cards, credentials = _materialize_a2a_agent_cards(
             a2a,
             transport=a2a_transport,
             oauth=a2a_oauth,
@@ -1033,22 +1118,42 @@ def go(
             "Only 'atif' is currently supported.", param_hint="--trajectory-format"
         )
 
-    if local:
+    resume_endpoint = None
+    if local or model_url or (resume is not None and base_url):
+        # hc may offer recovery after discovery. Preserve the user's selector,
+        # not the generated alias (which may refer to a different loaded model).
+        resume_endpoint = ResumeEndpoint(
+            requested_model=model,
+            local=local,
+            base_url=base_url,
+            model_url=model_url,
+            model_api=model_api,
+            model_auth=model_auth,
+            model_api_key_env=model_api_key_env,
+        )
+    if resume is not None:
+        # Wait for the saved model ID before discovering an endpoint.
+        base_url = None
+    elif local:
         model = _resolve_local_llamacpp_model(
             base_url=base_url,
             requested_model=model,
-            quiet=quiet,
+            quiet=quiet or one_shot,
+            allow_model_picker=not one_shot,
+            force_model_picker=force_model_picker,
             explicit_profile=model_profile,
         )
+        force_model_picker = False
         base_url = None
     elif model_url is not None:
         model = _resolve_model_url_model(
             model_url=model_url,
+            model_api=model_api,
             model_auth=model_auth,
             model_api_key_env=model_api_key_env,
             requested_model=model,
             config_path=config_path,
-            quiet=quiet,
+            quiet=quiet or one_shot,
             explicit_profile=model_profile,
         )
 
@@ -1076,6 +1181,8 @@ def go(
         structured_tool_policy=structured_tool_policy,
         result_file=results,
         trajectory_output=trajectory_output,
+        atif2_output=atif2_output,
+        atif2_exclude_tool_errors=atif2_exclude_tool_errors,
         trajectory_format="atif",
         resume=resume,
         npx=npx,
@@ -1092,6 +1199,8 @@ def go(
         no_shell=no_shell,
         subagents=subagents,
         subagent_model=subagent_model,
+        herdr=herdr,
+        herdr_worker_parent=herdr_worker_parent,
         image_gen=image_gen,
         image_gen_model=image_gen_model,
         ptc=ptc,
@@ -1104,9 +1213,11 @@ def go(
         watch=watch,
         quiet=quiet,
         timeout_seconds=timeout,
-        live=live,
+        live=False if tui or no_live else (True if live else None),
         live_mode=live_mode,
     )
+
+    request.resume_endpoint = resume_endpoint
 
     from fast_agent.cli.runtime.hc_recovery import should_check_hc_recovery
     from fast_agent.integrations.herdr_lifecycle import herdr_startup_hold
@@ -1126,11 +1237,15 @@ def go(
 
         queue_startup_notice(update_notice)
 
+    from fast_agent.trace import TraceError
+
+    token = startup_card_headers.set(credentials)
     try:
         run_request(request)
-    except (AgentConfigError, EnvironmentStartupError) as exc:
+    except (AgentConfigError, EnvironmentStartupError, TraceError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
     finally:
+        startup_card_headers.reset(token)
         if a2a_tempdir is not None:
             a2a_tempdir.cleanup()

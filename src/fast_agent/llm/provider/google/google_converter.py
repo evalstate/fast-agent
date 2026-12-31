@@ -4,6 +4,7 @@ from typing import Any, TypeAlias
 # Import necessary types from google.genai
 from google.genai import types
 from mcp_types import (
+    AudioContent,
     BlobResourceContents,
     CallToolRequestParams,
     CallToolResult,
@@ -16,6 +17,8 @@ from mcp_types import (
     Tool,
 )
 
+from fast_agent.llm.provider.converter_media import record_converter_media
+from fast_agent.llm.provider.google.signed_parts import restore_signed_parts
 from fast_agent.mcp.helpers.content_helpers import (
     canonicalize_tool_result_content_for_llm,
     get_image_data,
@@ -50,11 +53,46 @@ class GoogleConverter:
         """
         google_contents: list[types.Content] = []
         for message in messages:
-            parts = [
-                google_part
-                for part_content in message.content
-                if (google_part := self._content_block_to_google_part(part_content)) is not None
-            ]
+            parts: list[types.Part] = []
+            for slot, part_content in enumerate(message.content):
+                google_part = self._content_block_to_google_part(part_content)
+                if google_part is None:
+                    record_converter_media(
+                        part_content,
+                        converter="google",
+                        action="omitted",
+                        reason=(
+                            "unsupported_audio"
+                            if isinstance(part_content, AudioContent)
+                            else "no_media_output"
+                        ),
+                        slot=slot,
+                    )
+                    continue
+                if google_part.text is not None:
+                    record_converter_media(
+                        part_content,
+                        converter="google",
+                        action="placeholder",
+                        reason="media_to_text",
+                        slot=slot,
+                        placeholder_slot=len(parts) if message.role != "assistant" else None,
+                    )
+                parts.append(google_part)
+            if message.role == "assistant" and message.tool_calls:
+                parts.extend(
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            id=call_id,
+                            name=call.params.name,
+                            args=call.params.arguments or {},
+                        )
+                    )
+                    for call_id, call in message.tool_calls.items()
+                )
+
+            if message.role == "assistant":
+                parts = restore_signed_parts(message, parts)
 
             if parts:
                 google_role = (
@@ -199,15 +237,14 @@ class GoogleConverter:
                 if tool_result.is_error
                 else {"result": output_text}
             )
-            fn_response_part = types.Part(
-                function_response=types.FunctionResponse(
+            parts.append(
+                types.Part.from_function_response(
                     name=tool_name,
                     id=tool_call_id,
                     response=function_response_payload,
                     parts=media_parts or None,
                 )
             )
-            parts.append(fn_response_part)
 
         return [types.Content(role="user", parts=parts)]
 
@@ -221,8 +258,20 @@ class GoogleConverter:
             source="google",
         )
 
-        for item in canonical_content:
+        for slot, item in enumerate(canonical_content):
             text, media_part = self._google_tool_result_item_part(item)
+            if media_part is None:
+                record_converter_media(
+                    item,
+                    converter="google",
+                    action="omitted" if text is None else "placeholder",
+                    reason=(
+                        "unsupported_audio"
+                        if isinstance(item, AudioContent)
+                        else ("no_media_output" if text is None else "media_to_text")
+                    ),
+                    slot=slot,
+                )
             if text is not None:
                 textual_outputs.append(text)
             if media_part is not None:
@@ -371,16 +420,17 @@ class GoogleConverter:
     ) -> dict[str, Any]:
         config_args: dict[str, Any] = {}
         model = strip_casefold(request_params.model or "")
-        uses_thinking_levels = "gemini-3" in model or "gemini-4" in model
+        high_by_default = any(
+            name in model for name in ("gemini-helium", "gemini-4-hydrogen", "gemini-4-neon")
+        )
+        uses_thinking_levels = high_by_default or "gemini-3" in model or "gemini-4" in model
         config_args.update(self._google_sampling_config_args(request_params, uses_thinking_levels))
         config_args.update(self._google_base_config_args(request_params))
 
         thinking_config = self._google_thinking_config(
             uses_thinking_levels=uses_thinking_levels,
             default_thinking_level=(
-                types.ThinkingLevel.HIGH
-                if "gemini-4-hydrogen" in model or "gemini-4-neon" in model
-                else types.ThinkingLevel.MEDIUM
+                types.ThinkingLevel.HIGH if high_by_default else types.ThinkingLevel.MEDIUM
             ),
             thinking_budget=thinking_budget,
             thinking_level=thinking_level,
@@ -400,7 +450,7 @@ class GoogleConverter:
     def _google_sampling_config_args(
         self, request_params: RequestParams, uses_thinking_levels: bool
     ) -> dict[str, Any]:
-        # Gemini 3/4 use fixed sampling; Gemini 4 ignores custom values.
+        # Models with named thinking levels use fixed sampling.
         if uses_thinking_levels:
             return {}
 

@@ -59,8 +59,10 @@ def emit_keyring_access_notice(
                 return False
 
             def _stderr_emitter(text: str) -> None:
-                sys.stderr.write(f"{text}\n")
-                sys.stderr.flush()
+                # Through the shared console, so a live UI can capture it.
+                from fast_agent.ui import console
+
+                console.error_console.print(text, markup=False, highlight=False, soft_wrap=True)
 
             emitter = _stderr_emitter
 

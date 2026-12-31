@@ -13,6 +13,7 @@ from typing import Any, Literal, TypedDict
 
 from mcp_types import CallToolResult, Tool
 
+from fast_agent import trace
 from fast_agent.config import Settings, ShellSettings
 from fast_agent.constants import (
     BACKGROUND_LAUNCH_SETTLE_SECONDS,
@@ -23,6 +24,7 @@ from fast_agent.constants import (
     MAX_TERMINAL_OUTPUT_BYTE_LIMIT,
     MIN_PROCESS_POLL_WAIT_SECONDS,
 )
+from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.event_progress import ProgressAction
 from fast_agent.ptc.vocabulary import PTC_SHELL_FUNCTION
 from fast_agent.tools.apply_patch_tool import APPLY_PATCH_INPUT_FIELD as FREEFORM_TOOL_INPUT_FIELD
@@ -39,8 +41,9 @@ from fast_agent.tools.execution_environment import (
     ShellRuntimeInfo as ShellRuntimeInfo,
 )
 from fast_agent.tools.filesystem_tool_definitions import READ_TEXT_FILE_TOOL_NAME
-from fast_agent.tools.invocation_context import is_programmatic_tool_call
+from fast_agent.tools.invocation_context import is_programmatic_tool_call, model_output_byte_limit
 from fast_agent.tools.local_shell_executor import LocalShellExecutor
+from fast_agent.tools.output_paging import OutputPage, OutputPageBudgetError, read_output_page
 from fast_agent.tools.process_resources import (
     ProcessResourceSnapshot,
     observe_resource_changes,
@@ -195,6 +198,22 @@ class _ProcessListResult(TypedDict):
 
 
 type _ProcessToolAction = Literal["list", "read_output", "stop", "poll"]
+
+
+def _trace_process_action(action: _ProcessToolAction | None, result: CallToolResult) -> None:
+    """Only model-facing lifecycle calls, not internal polls for a checked command."""
+    if action == "list":
+        trace.canonical("task_list", task_type="process", include_completed=True)
+        return
+    metadata = process_result_metadata(result)
+    if metadata is None or (task_id := metadata.get("process_id")) is None:
+        return
+    if action == "stop":
+        trace.canonical("task_stop", task_id=task_id)
+    elif action == "read_output":
+        trace.canonical("task_status", task_id=task_id, wait=False)
+    elif action == "poll" and (wait := metadata.get("poll_wait_sec")) is not None:
+        trace.canonical("task_status", task_id=task_id, wait=wait > 0, wait_timeout_sec=wait)
 
 
 def _coerce_output_byte_limit(output_byte_limit: int | None) -> int:
@@ -495,6 +514,11 @@ class ShellRuntime:
                     extended_guidance=False,
                 ),
             )
+            if canonical_ptc:
+                set_poll_process_tool_default_wait_seconds(
+                    self._poll_process_tool,
+                    default_wait_seconds=self._minimal_process_wait_seconds(),
+                )
             self._terminate_process_tool = None
         elif self._minimal_process_profile:
             self._build_minimal_profile_tools(shell_name=shell_name)
@@ -866,6 +890,8 @@ class ShellRuntime:
     async def read_process_output(
         self,
         parsed: MinimalProcessReadOutputArguments,
+        *,
+        model_byte_limit: int | None = None,
     ) -> CallToolResult:
         """Read bounded retained output owned by one managed process."""
         process = await self._get_managed_process(parsed.process_id)
@@ -874,6 +900,7 @@ class ShellRuntime:
                 return await self._durable_bridge.read_output(
                     parsed,
                     default_output_byte_limit=self._output_byte_limit,
+                    model_byte_limit=model_byte_limit,
                 )
             return process_not_found_result(parsed.process_id)
 
@@ -896,8 +923,56 @@ class ShellRuntime:
                 },
             )
 
+        snapshot = self._process_snapshot(process, now=time.monotonic())
+        limit = effective_read_output_limit(
+            parsed.limit, default_output_byte_limit=self._output_byte_limit
+        )
+
+        retained_complete = process.output_state.retained_output_complete
+
+        def payload(page: OutputPage) -> dict[str, object]:
+            return {
+                "process_id": parsed.process_id,
+                "process_status": snapshot.status,
+                "retained_output_bytes": page.total_bytes,
+                "retained_output_complete": retained_complete,
+                "offset": page.offset,
+                "returned_bytes": page.returned_bytes,
+                "next_offset": page.next_offset,
+                "has_more": not page.at_end,
+                "query": parsed.query,
+                "match_count": page.match_count,
+                "content": page.text,
+            }
+
         try:
-            retained_blob = retained_path.read_bytes()
+            if model_byte_limit is not None:
+                page, rendered = await asyncio.to_thread(
+                    read_output_page,
+                    retained_path,
+                    offset=parsed.offset,
+                    limit=limit,
+                    query=parsed.query,
+                    model_byte_limit=model_byte_limit,
+                    payload=payload,
+                )
+            else:
+                retained_blob = retained_path.read_bytes()
+                output_slice = slice_retained_output(
+                    retained_blob, offset=parsed.offset, limit=limit, query=parsed.query
+                )
+                page = OutputPage(
+                    offset=output_slice.offset,
+                    next_offset=output_slice.next_offset,
+                    returned_bytes=output_slice.returned_bytes,
+                    total_bytes=len(retained_blob),
+                    text=output_slice.content,
+                    at_end=not output_slice.has_more,
+                    match_count=output_slice.match_count,
+                )
+                rendered = json.dumps(payload(page), indent=2)
+        except OutputPageBudgetError as exc:
+            return text_result(f"Error: {exc}", is_error=True)
         except OSError as exc:
             return text_result(
                 f"Error: retained output for process {parsed.process_id!r} could not be read: "
@@ -905,44 +980,21 @@ class ShellRuntime:
                 is_error=True,
             )
 
-        output_slice = slice_retained_output(
-            retained_blob,
-            offset=parsed.offset,
-            limit=effective_read_output_limit(
-                parsed.limit,
-                default_output_byte_limit=self._output_byte_limit,
-            ),
-            query=parsed.query,
-        )
-        snapshot = self._process_snapshot(process, now=time.monotonic())
-        payload = {
-            "process_id": parsed.process_id,
-            "process_status": snapshot.status,
-            "retained_output_bytes": len(retained_blob),
-            "retained_output_complete": process.output_state.retained_output_complete,
-            "offset": output_slice.offset,
-            "returned_bytes": output_slice.returned_bytes,
-            "next_offset": output_slice.next_offset,
-            "has_more": output_slice.has_more,
-            "query": parsed.query,
-            "match_count": output_slice.match_count,
-            "content": output_slice.content,
-        }
         return process_result(
-            json.dumps(payload, indent=2),
+            rendered,
             is_error=False,
             metadata={
                 "process_id": parsed.process_id,
                 "process_status": snapshot.status,
-                "retained_output_bytes": len(retained_blob),
-                "retained_output_complete": process.output_state.retained_output_complete,
-                "output_read_offset": output_slice.offset,
-                "output_read_bytes": output_slice.returned_bytes,
-                "output_read_has_more": output_slice.has_more,
+                "retained_output_bytes": page.total_bytes,
+                "retained_output_complete": retained_complete,
+                "output_read_offset": page.offset,
+                "output_read_bytes": page.returned_bytes,
+                "output_read_has_more": not page.at_end,
                 **(
                     {
                         "output_query": parsed.query,
-                        "output_match_count": output_slice.match_count or 0,
+                        "output_match_count": page.match_count or 0,
                     }
                     if parsed.query
                     else {}
@@ -1390,6 +1442,7 @@ class ShellRuntime:
         *,
         yielded_reason: str | None = None,
         output_preview_limit: int | None = None,
+        model_byte_limit: int | None = None,
     ) -> CallToolResult:
         self._record_buffered_process_result(process)
         result = build_managed_process_result(
@@ -1406,6 +1459,7 @@ class ShellRuntime:
             io_drain_timeout_seconds=_IO_DRAIN_TIMEOUT_SECONDS,
             output_preview_limit=output_preview_limit,
             running_output_byte_limit=self._running_output_byte_limit,
+            model_byte_limit=model_byte_limit,
             background_option_hint=(
                 f'a first line `{FREEFORM_SHELL_PRAGMA} {{"background": true}}`'
                 if self._freeform_shell_profile
@@ -1470,6 +1524,7 @@ class ShellRuntime:
         progress_tool_use_id: str | None,
         output_preview_limit: int | None,
     ) -> CallToolResult:
+        model_limit = model_output_byte_limit(progress_tool_use_id)
         process = await self._get_managed_process(parsed.process_id)
         if process is None:
             async with self._processes_lock:
@@ -1483,6 +1538,7 @@ class ShellRuntime:
                         debounce_seconds=_PROCESS_OUTPUT_DEBOUNCE_SECONDS,
                         running_output_byte_limit=self._running_output_byte_limit,
                         output_preview_limit=output_preview_limit,
+                        model_byte_limit=model_limit,
                     )
             return process_not_found_result(parsed.process_id)
 
@@ -1541,7 +1597,7 @@ class ShellRuntime:
                 )
                 output_observed = process.output_state.had_stream_output
                 result = self._managed_process_result(
-                    process, output_preview_limit=output_preview_limit
+                    process, output_preview_limit=output_preview_limit, model_byte_limit=model_limit
                 )
                 metadata = process_result_metadata(result)
                 extra_lines: list[str] = []
@@ -1730,6 +1786,7 @@ class ShellRuntime:
         if process_call is None:
             return text_result(f"Error: unknown shell runtime tool {name!r}", is_error=True)
         action, result = process_call
+        _trace_process_action(action, result)
         if not programmatic:
             return result
         if action == "poll":
@@ -1763,6 +1820,8 @@ class ShellRuntime:
                 if process is not None and process.lifecycle == "session":
                     await self._terminate_managed_process_task(process)
                 raise
+        if metadata is not None and "exit_code" in metadata:
+            trace.canonical_update("shell_command", exit_code=metadata["exit_code"])
         return result
 
     async def _call_process_tool(
@@ -1786,7 +1845,9 @@ class ShellRuntime:
             if parsed_process.action == "list":
                 return "list", await self.list_processes(program_value=programmatic)
             if isinstance(parsed_process, MinimalProcessReadOutputArguments):
-                return "read_output", await self.read_process_output(parsed_process)
+                return "read_output", await self.read_process_output(
+                    parsed_process, model_byte_limit=model_output_byte_limit(tool_use_id)
+                )
             if parsed_process.action == "stop":
                 return "stop", await self._call_process_lifecycle_tool(
                     TERMINATE_PROCESS_TOOL_NAME,
@@ -1930,10 +1991,12 @@ class ShellRuntime:
                 process.terminated = process.lifecycle == "session"
                 process.task.cancel()
         if processes:
-            await asyncio.gather(
+            results = await asyncio.gather(
                 *(process.task for process in processes),
                 return_exceptions=True,
             )
+            if any(isinstance(result, Exception) for result in results):
+                block_fast_exit("shell.close")
         if self._retained_output_directory is not None:
             shutil.rmtree(self._retained_output_directory, ignore_errors=True)
             self._retained_output_directory = None
@@ -2049,10 +2112,18 @@ class ShellRuntime:
             )
             return text_result(f"Command execution failed: {exc}", is_error=True)
 
+        trace.canonical(
+            "shell_command",
+            command=parsed.command,
+            cwd=str(snapshot.spec.cwd),
+            task_id=snapshot.spec.process_id,
+        )
         settled, status, result = await self._durable_bridge.finalize_launch(
             snapshot,
             settle_seconds=BACKGROUND_LAUNCH_SETTLE_SECONDS,
         )
+        if settled.status.exit_code is not None:
+            trace.canonical_update("shell_command", exit_code=settled.status.exit_code)
         progress_details = (
             f"running ({settled.spec.process_id})"
             if status == "running"
@@ -2189,6 +2260,14 @@ class ShellRuntime:
                     defer_display_to_tool_result=defer_display_to_tool_result,
                     streams=streams,
                 )
+                # Idle/foreground yields return a live handle, not an execution timeout.
+                trace.canonical(
+                    "shell_command",
+                    command=process.command,
+                    cwd=process.working_directory,
+                    timeout_sec=parsed.hard_timeout_seconds,
+                    task_id=process.process_id if parsed.background else None,
+                )
                 initial_yield_reason: Literal["idle", "foreground"] | None = None
                 yielded_reason: str | None
                 if parsed.background:
@@ -2249,9 +2328,11 @@ class ShellRuntime:
                 result = self._managed_process_result(process, yielded_reason=yielded_reason)
                 if process.task.done() and not process.task.cancelled():
                     if process.task.exception() is None:
+                        shell_result = process.task.result().result
+                        trace.canonical_update("shell_command", exit_code=shell_result.exit_code)
                         result = self._display_controller.finalize_result(
                             result,
-                            shell_result=process.task.result().result,
+                            shell_result=shell_result,
                             output_state=process.output_state,
                             display_state=process.display_state,
                             tool_use_id=tool_use_id,
@@ -2273,6 +2354,7 @@ class ShellRuntime:
                 process_status = metadata["process_status"] if metadata is not None else "failed"
                 if process_status == "running" and not keep_foreground:
                     process.run_mode = "background"
+                    trace.canonical_update("shell_command", task_id=process.process_id)
                 reported_status = (
                     "foreground"
                     if keep_foreground and process_status == "running"

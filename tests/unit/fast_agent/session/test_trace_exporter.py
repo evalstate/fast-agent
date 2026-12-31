@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import base64
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from mcp_types import (
@@ -672,6 +674,159 @@ _ROOT_EXTRA = {
     "observed_completion_tokens_lower_bound": 12,
     "observed_cached_tokens_lower_bound": 10,
 }
+
+
+def test_atif_passthrough_final_does_not_meter_the_tool_call_twice() -> None:
+    from fast_agent.agents.tool_runner import ToolRunner
+
+    request = _tool_use(
+        "calling",
+        "c",
+        "echo",
+        channels={
+            FAST_AGENT_TIMING: _json_text({"duration_ms": 50}),
+            FAST_AGENT_USAGE: _usage(
+                _attempt({"total": 10}, {"total": 2}, tool_calls=1, cost_usd=0.01)
+            ),
+        },
+    )
+    result = _tool_result("c", "raw output")
+    runner = ToolRunner(agent=Mock(), messages=[])
+    runner._last_message = request
+    final = runner._synthesize_passthrough_assistant(result)
+    history = [_user("hello"), request, result, final]
+    source = AtifRunSource(
+        session_id="test",
+        agent_name="agent",
+        model_name="model",
+        provider="openai",
+        history=history,
+        message_timestamps=(None,) * len(history),
+    )
+    root = build_atif_fanout_trajectory(session_id="test", sources=[source]).to_json_dict()
+    [child] = root["subagent_trajectories"]
+    _, call, terminal = child["steps"]
+    assert call["extra"]["duration_ms"] == 50
+    assert call["llm_call_count"] == 1
+    assert terminal["message"] == "raw output"
+    assert terminal["llm_call_count"] == 0
+    assert terminal["extra"]["synthetic_final"] is True
+    assert "metrics" not in terminal and "duration_ms" not in terminal["extra"]
+    for trajectory in (child, root):
+        metrics = trajectory["final_metrics"]
+        assert metrics["total_prompt_tokens"] == 10
+        assert metrics["total_completion_tokens"] == 2
+        assert metrics["total_cost_usd"] == pytest.approx(0.01)
+        assert metrics["extra"]["llm_usage_expected_call_count"] == 1
+        assert metrics["extra"]["llm_usage_observed_call_count"] == 1
+        assert metrics["extra"]["observed_prompt_tokens_lower_bound"] == 10
+
+
+def test_atif_orphan_result_is_retained_and_sanitized_in_persisted_export(tmp_path: Path) -> None:
+    manager, session_dir = _session(tmp_path, [_tool_result("missing", "Alice", is_error=True)])
+    result = _export(
+        manager,
+        session_dir,
+        None,
+        format="atif",
+        privacy_filter=True,
+        privacy_sanitizer=_FakePrivacySanitizer(),
+    )
+    payload = json.loads(result.output_path.read_text())
+    [diagnostic] = payload["steps"]
+    assert diagnostic["source"] == "system"
+    assert "Incomplete history" in diagnostic["message"]
+    [evidence] = diagnostic["observation"]["results"]
+    assert "source_call_id" not in evidence
+    assert evidence["content"] == "<PRIVATE_PERSON>"
+    assert evidence["extra"]["unmatched_tool_call_id"] == "missing"
+    assert evidence["extra"]["is_error"] is True
+    assert payload["final_metrics"]["extra"]["llm_usage_expected_call_count"] == 0
+
+
+def test_atif_keeps_sibling_content_and_matched_results_in_an_incomplete_batch() -> None:
+    response = _user(
+        "Please inspect the parent directory too",
+        tool_results={
+            "known": CallToolResult(content=[_text("ok")]),
+            "unknown": CallToolResult(content=[_text("unattributed")]),
+        },
+    )
+    steps = _atif(_tool_use("run", "known", "echo"), response).to_json_dict()["steps"]
+    call, diagnostic, sibling = steps
+    assert call["observation"]["results"][0]["content"] == "ok"
+    [evidence] = diagnostic["observation"]["results"]
+    assert evidence["content"] == "unattributed"
+    assert sibling["source"] == "user"
+    assert sibling["message"] == "Please inspect the parent directory too"
+
+
+def test_atif_late_results_and_reused_call_ids_match_only_pending_calls() -> None:
+    steps = _atif(
+        _tool_use("first", "a", "echo"),
+        _tool_use("unrelated", "b", "echo"),
+        _tool_result("a", "late"),
+        _tool_use("second", "a", "echo"),
+        _tool_result("a", "new"),
+    ).to_json_dict()["steps"]
+    first, unrelated, second = steps
+    assert first["observation"]["results"][0]["content"] == "late"
+    assert "observation" not in unrelated
+    assert second["observation"]["results"][0]["content"] == "new"
+
+
+def test_atif_ambiguous_result_is_not_assigned_to_the_nearest_call() -> None:
+    first, second, *diagnostics, third = _atif(
+        _tool_use("first", "a", "echo"),
+        _tool_use("second", "a", "echo"),
+        _tool_result("a", "unknown origin"),
+        _tool_result("a", "also unknown"),
+        _tool_use("third", "a", "echo"),
+        _tool_result("a", "known"),
+    ).to_json_dict()["steps"]
+    assert "observation" not in first and "observation" not in second
+    evidence = [step["observation"]["results"][0] for step in diagnostics]
+    assert [result["content"] for result in evidence] == ["unknown origin", "also unknown"]
+    assert all(result["extra"]["reason"] == "ambiguous_call" for result in evidence)
+    assert third["observation"]["results"][0]["content"] == "known"
+
+
+def test_atif_preserves_interleaved_message_and_tool_result_content() -> None:
+    first = ImageContent(type="image", data="b25l", mime_type="image/png")
+    second = ImageContent(type="image", data="dHdv", mime_type="image/png")
+    user, call, final = _atif(
+        _user(first, "caption", WAV_AUDIO, "compare", second),
+        _tool_use("use tool", "c", "inspect"),
+        _tool_result("c", "start", first, "middle", WAV_AUDIO, "end"),
+        _assistant("plain", "text"),
+    ).to_json_dict()["steps"]
+
+    def parts(content: list[dict[str, Any]]) -> list[tuple[str, str | bytes]]:
+        return [
+            (
+                part["type"],
+                part["text"]
+                if "text" in part
+                else base64.b64decode(part["source"]["path"].split(",", 1)[1], validate=True),
+            )
+            for part in content
+        ]
+
+    assert parts(user["message"]) == [
+        ("image", b"one"),
+        ("text", "caption"),
+        ("audio", b"wav"),
+        ("text", "compare"),
+        ("image", b"two"),
+    ]
+    assert parts(call["observation"]["results"][0]["content"]) == [
+        ("text", "start"),
+        ("image", b"one"),
+        ("text", "middle"),
+        ("audio", b"wav"),
+        ("text", "end"),
+    ]
+    assert final["message"] == "plain\ntext"
 
 
 def test_atif_package_version_is_cached(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -27,6 +27,7 @@ from fast_agent.ui.model_picker_common import (
     ModelPickerSnapshot,
     ProviderOption,
     build_snapshot,
+    find_provider,
     format_catalog_model_entry_label,
     has_explicit_provider_prefix,
     infer_initial_picker_provider,
@@ -92,6 +93,52 @@ def test_format_catalog_model_entry_label_includes_tags_and_description() -> Non
         "Local Fast          → anthropic.local-fast?reasoning=low "
         "(local, fast, legacy) — test overlay"
     )
+
+
+def test_hf_picker_leads_with_deepseek_1214_and_replaces_hy4_flash() -> None:
+    snapshot = build_snapshot(defer_oauth=True, defer_adc=True)
+    for source in ("curated", "all"):
+        options = model_options_for_provider(snapshot, Provider.HUGGINGFACE, source=source)
+        assert options[0].spec == "hf.deepseek-ai/DeepSeek-V4.1-Flash-1214:fireworks-ai"
+        assert any(option.preset_token == "hy4.1-flash" for option in options)
+        assert not any("tencent/hy4-flash" in option.spec.lower() for option in options)
+
+
+def test_google_picker_offers_helium_instead_of_hydrogen() -> None:
+    snapshot = build_snapshot(config_payload={})
+    for source in ("curated", "all"):
+        options = model_options_for_provider(snapshot, Provider.GOOGLE, source=source)
+        specs = [option.spec for option in options]
+        assert specs.count("google.gemini-helium") == 1
+        assert "google.gemini-4-hydrogen" not in specs
+
+
+def test_google_vertex_picker_keeps_key_and_adc_routes_separate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "fast_agent.ui.model_picker_common.google_vertex_ready", lambda _: (True, None)
+    )
+    snapshot = build_snapshot(config_payload={"google": {"api_key": "test-key"}})
+    google = find_provider(snapshot, "google")
+    vertex = find_provider(snapshot, "google-vertex")
+    assert google.active and google.credential_label == "api key"
+    assert vertex.active and vertex.credential_label == "ADC"
+
+    for source in ("curated", "all"):
+        google_models = {
+            option.spec: option.label
+            for option in model_options_for_provider(snapshot, Provider.GOOGLE, source=source)
+        }
+        vertex_models = {
+            option.spec: option.label
+            for option in model_options_for_provider(
+                snapshot, Provider.GOOGLE_VERTEX, source=source
+            )
+        }
+        assert "google-vertex.gemini-4-hydrogen" in vertex_models
+        assert vertex_models["google-vertex.gemini-helium"].startswith("Gemini Helium · Vertex")
+        assert "Vertex" not in google_models["google.gemini-helium"]
 
 
 def test_picker_filters_legacy_presets_and_preserves_the_selected_route() -> None:
@@ -907,12 +954,12 @@ def test_snapshot_orders_active_providers_first_and_fast_agent_last(
     assert keys.index(Provider.OPENROUTER) < keys.index(Provider.RESPONSES)
 
 
-def test_claude55_picker_places_sonnet_immediately_after_opus() -> None:
+def test_current_claude_picker_places_sonnet_immediately_after_opus() -> None:
     """Keep the two current Claude tiers adjacent on both supported routes."""
     snapshot = build_snapshot()
     for provider, opus, sonnet in (
-        (Provider.ANTHROPIC, "claude-opus-5-5", "claude-sonnet-5-5"),
-        (Provider.COPILOT, "copilot.claude-opus-5.5", "copilot.claude-sonnet-5.5"),
+        (Provider.ANTHROPIC, "claude-opus-5-6", "claude-sonnet-5-6"),
+        (Provider.COPILOT, "copilot.claude-opus-5.6", "copilot.claude-sonnet-5.6"),
     ):
         options = model_options_for_provider(snapshot, provider, source="curated")
         specs = [option.spec for option in options]

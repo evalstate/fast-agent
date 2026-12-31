@@ -269,8 +269,10 @@ def test_anthropic_file_creation_guidance_is_limited_to_older_models(provider: P
     unguided = {
         "claude-opus-5",
         "claude-opus-5-5",
+        "claude-opus-5-6",
         "claude-sonnet-5",
         "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
         "claude-fable-5",
         "claude-haiku-5-5",
         "claude-fable-5-1",
@@ -383,6 +385,42 @@ def test_google_native_schema_tool_policy_matches_catalog_entries() -> None:
 def test_gemini38_supports_documented_inputs_and_structured_output(mime: str) -> None:
     assert ModelDatabase.supports_mime("gemini-3.8-flash", mime)
     assert ModelDatabase.get_json_mode("gemini-3.8-flash") == "schema"
+
+
+def test_vertex_helium_has_native_gemini_capabilities() -> None:
+    params = ModelDatabase.get_model_params("google-vertex.helium")
+
+    assert params is not None
+    assert params.default_provider == Provider.GOOGLE_VERTEX
+    assert params.context_window == 1_048_576
+    assert params.max_output_tokens == 65_536
+    assert params.reasoning == "google_thinking"
+    assert params.reasoning_effort_spec is not None
+    assert params.reasoning_effort_spec.allowed_efforts == [
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+    ]
+    assert params.ptc_enabled
+    assert params.google_search_supported
+
+
+def test_google_flex_eligibility_depends_on_the_route() -> None:
+    for model in ("gemini-3.7-flash", "gemini-3.8-flash"):
+        assert ModelDatabase.get_google_service_tiers(model, vertex=True) == ("flex",)
+
+    for model in ("helium", "hydrogen", "argon", "carbon", "neon"):
+        assert ModelDatabase.get_google_service_tiers(model) == ("flex",)
+        assert ModelDatabase.get_google_service_tiers(model, vertex=True) == ()
+
+    assert ModelDatabase.get_google_service_tiers("google-vertex.gemini35flash") == ("flex",)
+    assert ModelDatabase.get_google_service_tiers("gemini-3.5-flash") == ()
+    assert (
+        ModelDatabase.get_google_service_tiers("gemini-3.1-flash-lite-preview", vertex=True) == ()
+    )
+    assert ModelDatabase.get_google_service_tiers("unknown-model", vertex=True) == ()
 
 
 def test_huggingface_qwen35_structured_output_uses_prompted_json_object_mode() -> None:
@@ -504,25 +542,16 @@ def test_model_database_anthropic_task_budget_support() -> None:
     assert ModelDatabase.supports_anthropic_task_budget("claude-opus-4-6") is False
 
 
+@pytest.mark.parametrize("alias", ["sonnet", "opus", "haiku", "fable", "sonnet46", "haiku45"])
+def test_anthropic_vertex_search_is_basic_only(alias: str) -> None:
+    model = ModelDatabase.get_model_params(f"anthropic-vertex.{alias}")
+    assert model is not None
+    assert model.anthropic_web_search_version == "web_search_20250305"
+    assert model.anthropic_web_fetch_version is None
+    assert model.anthropic_required_betas is None
+
+
 def test_model_database_anthropic_vertex_caps_are_provider_aware() -> None:
-    assert (
-        ModelDatabase.get_anthropic_web_search_version(
-            "claude-sonnet-4-6",
-            provider=Provider.ANTHROPIC_VERTEX,
-        )
-        == "web_search_20260209"
-    )
-    assert (
-        ModelDatabase.get_anthropic_web_fetch_version(
-            "claude-sonnet-4-6",
-            provider=Provider.ANTHROPIC_VERTEX,
-        )
-        is None
-    )
-    assert ModelDatabase.get_anthropic_required_betas(
-        "claude-sonnet-4-6",
-        provider=Provider.ANTHROPIC_VERTEX,
-    ) == ("code-execution-web-tools-2026-02-09",)
     assert (
         ModelDatabase.get_long_context_window(
             "claude-sonnet-4-5",
@@ -633,18 +662,28 @@ def test_deepseek_v4_flash_uses_learned_shell_contract() -> None:
     for model_name in (
         "deepseek-flash",
         "deepseek-v4-flash",
-        "deepseek-v4-pro",
         "deepseek-ai/DeepSeek-V4-Flash-0731",
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214",
     ):
         params = ModelDatabase.get_model_params(model_name)
 
         assert params is not None
+        assert params.ptc_enabled is True
         assert params.managed_process_poll_folding is True
         assert params.shell_tool_name == "Shell"
         assert params.shell_tool_requires_description is False
         assert params.shell_edit_tool == "write_text_file"
-        assert params.model_specific == ModelDatabase.MODEL_PREFERS_WRITER_EDITOR
+        assert params.model_specific == ModelDatabase.PYTHON_SANDBOX_REMINDER
+        assert "When using `exec_sandbox`" in params.model_specific
+        assert "Python, not JavaScript" in params.model_specific
+        assert "write_text_file" not in params.model_specific
         assert "heredoc" not in params.model_specific.casefold()
+
+    pro = ModelDatabase.get_model_params("deepseek-v4-pro")
+    assert pro is not None
+    assert pro.ptc_enabled is False
+    assert pro.model_specific == ModelDatabase.MODEL_PREFERS_WRITER_EDITOR
+    assert "write_text_file" in pro.model_specific
 
 
 def test_gemini_37_flash_uses_validated_shell_contract() -> None:

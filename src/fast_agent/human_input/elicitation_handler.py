@@ -13,12 +13,6 @@ from fast_agent.human_input.types import (
 )
 from fast_agent.integrations.herdr_lifecycle import herdr_blocked
 from fast_agent.tools.elicitation import set_elicitation_input_callback
-from fast_agent.ui.elicitation_form import (
-    show_simple_elicitation_form,
-)
-from fast_agent.ui.elicitation_style import (
-    ELICITATION_STYLE,
-)
 from fast_agent.ui.progress_display import progress_display
 from fast_agent.ui.prompt.turn_input import suspend_turn_input
 
@@ -163,6 +157,8 @@ async def _prompt_for_schema(
     agent_name: str,
     server_name: str,
 ) -> str:
+    from fast_agent.ui.elicitation_form import show_simple_elicitation_form
+
     form_action, form_data = await show_simple_elicitation_form(
         schema=schema,
         message=request.prompt,
@@ -186,6 +182,8 @@ async def _prompt_for_text(
     server_name: str,
 ) -> str:
     from prompt_toolkit.shortcuts import input_dialog
+
+    from fast_agent.ui.elicitation_style import ELICITATION_STYLE
 
     response = await input_dialog(
         title="Input Requested",

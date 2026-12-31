@@ -23,9 +23,11 @@ PUBLIC_IDS = {
     "claude-haiku-5.5",
     "claude-sonnet-5",
     "claude-sonnet-5.5",
+    "claude-sonnet-5.6",
     "claude-opus-4-8",
     "claude-opus-5",
     "claude-opus-5.5",
+    "claude-opus-5.6",
     "claude-fable-5",
     "claude-fable-5.1",
     "claude-fable-5.2",
@@ -45,6 +47,7 @@ PUBLIC_IDS = {
     "gemini-4-neon",
     "gemini-4-argon",
     "gemini-4-carbon",
+    "gemini-helium",
     "gemini-4-hydrogen",
 }
 

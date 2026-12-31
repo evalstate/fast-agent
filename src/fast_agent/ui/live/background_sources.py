@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+import sys
+from typing import TYPE_CHECKING, Any, TypeGuard
 
-from fast_agent.a2a.remote_agent import A2ARemoteAgent
-from fast_agent.mcp.mcp_aggregator import MCPAggregator
 from fast_agent.session.history_agent import HistoryAgent
 from fast_agent.ui.live.model import BackgroundTaskSnapshot, BackgroundWatchSnapshot
 from fast_agent.ui.live.styles import sanitize_display_text
@@ -13,7 +12,9 @@ from fast_agent.ui.live.styles import sanitize_display_text
 if TYPE_CHECKING:
     from typing import Literal
 
+    from fast_agent.a2a.remote_agent import A2ARemoteAgent
     from fast_agent.integrations.hc_children import HcAttachments
+    from fast_agent.mcp.mcp_aggregator import MCPAggregator
     from fast_agent.mcp.tasks_manager import TaskEntry
 
 
@@ -85,6 +86,25 @@ def _mcp_watches(aggregator: MCPAggregator) -> list[BackgroundWatchSnapshot]:
     ]
 
 
+def _is_mcp_aggregator(aggregator: object) -> TypeGuard[MCPAggregator]:
+    # An existing aggregator already loaded the SDK; the idle inspector needn't.
+    if "fast_agent.mcp.mcp_aggregator" not in sys.modules:
+        return False
+    from fast_agent.mcp.mcp_aggregator import MCPAggregator
+
+    return isinstance(aggregator, MCPAggregator)
+
+
+def _is_a2a_remote_agent(agent: object) -> TypeGuard[A2ARemoteAgent]:
+    # A remote agent would already have loaded its class. Don't import the
+    # A2A SDK just to rule it out for a local workflow or tool agent.
+    if "fast_agent.a2a.remote_agent" not in sys.modules:
+        return False
+    from fast_agent.a2a.remote_agent import A2ARemoteAgent
+
+    return isinstance(agent, A2ARemoteAgent)
+
+
 def _a2a_tasks(agent: A2ARemoteAgent) -> list[BackgroundTaskSnapshot]:
     pending = set(agent.task_status_summary().pending_task_ids)
     tasks = []
@@ -114,10 +134,10 @@ def project_sources(
     if isinstance(agent, HistoryAgent):
         agent = agent.agent
     aggregator = getattr(agent, "aggregator", None)
-    if isinstance(aggregator, MCPAggregator):
+    if _is_mcp_aggregator(aggregator):
         tasks = _mcp_tasks(aggregator)
         watches = _mcp_watches(aggregator)
-    elif isinstance(agent, A2ARemoteAgent):
+    elif _is_a2a_remote_agent(agent):
         tasks, watches = _a2a_tasks(agent), []
     else:
         # The legacy labels may carry arguments or a task handle after the name.

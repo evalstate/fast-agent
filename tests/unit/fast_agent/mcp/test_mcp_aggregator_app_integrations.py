@@ -3,8 +3,10 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
-from mcp_types import Tool
+import pytest
+from mcp_types import ListToolsResult, ResourcesCapability, ServerCapabilities, Tool
 
+from fast_agent.config import MCPServerSettings
 from fast_agent.mcp.app_integrations import (
     AppIntegrationKind,
     AppResourceConfig,
@@ -15,7 +17,6 @@ from fast_agent.mcp.app_integrations import (
 from fast_agent.mcp.app_integrations.mcp_apps import MCP_APPS_MIME_TYPE
 from fast_agent.mcp.app_integrations.openai_apps_sdk import OPENAI_APPS_SDK_MIME_TYPE
 from fast_agent.mcp.mcp_aggregator import MCPAggregator, NamespacedTool
-from fast_agent.ui.console_display import ConsoleDisplay
 
 
 def _tool_with_meta(name: str, input_schema: dict[str, Any], meta: dict[str, Any]) -> Tool:
@@ -387,52 +388,6 @@ def test_list_tools_marks_mcp_apps_meta_and_hides_app_only_tools() -> None:
     }
 
 
-def test_tool_list_refresh_rebuilds_app_visibility_before_commit() -> None:
-    aggregator = _create_aggregator()
-    aggregator.initialized = True
-    aggregator.validate_server = AsyncMock(return_value=True)
-    aggregator.server_supports_feature = AsyncMock(return_value=True)
-    aggregator._execute_on_server = AsyncMock(
-        return_value=SimpleNamespace(
-            tools=[
-                _tool_with_meta(
-                    name="app_only",
-                    input_schema={"type": "object"},
-                    meta={
-                        "ui": {
-                            "resourceUri": "ui://component/app-only",
-                            "visibility": ["app"],
-                        }
-                    },
-                )
-            ]
-        )
-    )
-    aggregator._list_resources_from_server = AsyncMock(
-        return_value=[SimpleNamespace(uri="ui://component/app-only")]
-    )
-    aggregator._get_resource_from_server = AsyncMock(
-        return_value=SimpleNamespace(contents=[SimpleNamespace(mime_type=MCP_APPS_MIME_TYPE)])
-    )
-
-    class _SilentDisplay(ConsoleDisplay):
-        async def show_tool_update(
-            self,
-            updated_server: str,
-            agent_name: str | None = None,
-        ) -> None:
-            del updated_server, agent_name
-
-    aggregator.display = _SilentDisplay(config=None)
-
-    asyncio.run(aggregator._refresh_server_tools("test"))
-
-    config = aggregator._app_integration_configs["test"]
-    assert len(config.tools) == 1
-    assert config.tools[0].is_app_only
-    assert asyncio.run(aggregator.list_tools()).tools == []
-
-
 def test_app_resource_without_tool_warns() -> None:
     aggregator = _create_aggregator()
 
@@ -452,3 +407,58 @@ def test_app_resource_without_tool_warns() -> None:
     assert config.enabled is True
     assert not config.tools
     assert any("no tools expose them" in warning.lower() for warning in config.warnings)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("list_changed", [False, True])
+async def test_routine_tool_listing_avoids_resource_rescan_only_without_apps(
+    list_changed: bool,
+) -> None:
+    aggregator = _create_aggregator()
+    aggregator.initialized = True
+    aggregator._attached_server_names.append("test")
+    aggregator._attachment_configs["test"] = MCPServerSettings(zero_ttl_policy="step")
+    aggregator.get_capabilities = AsyncMock(
+        return_value=ServerCapabilities(resources=ResourcesCapability(list_changed=list_changed))
+    )
+    plain = Tool(name="ping", input_schema={"type": "object"})
+    tools_call = AsyncMock(return_value=ListToolsResult(tools=[plain], ttl_ms=0))
+    aggregator.run_on_server = tools_call
+    resources_call = AsyncMock(return_value=[SimpleNamespace(uri="file:///ordinary.txt")])
+    aggregator._list_resources_from_server = resources_call
+    aggregator._get_resource_from_server = AsyncMock(
+        return_value=SimpleNamespace(contents=[SimpleNamespace(mime_type=MCP_APPS_MIME_TYPE)])
+    )
+
+    # An explicit refresh and the first listing in each turn both inspect resources.
+    assert (await aggregator.refresh_tool_cache("test"))[0].ok
+    assert resources_call.await_count == 1
+    with aggregator.model_catalog_turn():
+        for _ in range(2):
+            listed = await aggregator.list_tools()
+            assert [tool.name for tool in listed.tools] == ["test__ping"]
+        assert tools_call.await_count == 3
+        assert resources_call.await_count == 2 + int(list_changed)
+
+    with aggregator.model_catalog_turn():
+        await aggregator.list_tools()
+        assert resources_call.await_count == 3 + int(list_changed)
+
+        # An existing tool can become app-only; validate its new resource before
+        # committing the catalogue, even if the previous discovery had no apps.
+        tools_call.return_value = ListToolsResult(
+            tools=[
+                plain.model_copy(
+                    update={
+                        "meta": {
+                            "ui": {"resourceUri": "ui://component/ping", "visibility": ["app"]},
+                        }
+                    }
+                )
+            ]
+        )
+        resources_call.return_value = [SimpleNamespace(uri="ui://component/ping")]
+        assert (await aggregator.list_tools()).tools == []
+        assert resources_call.await_count == 4 + int(list_changed)
+        app = await aggregator.get_app_integration_config("test")
+        assert app is not None and app.tools[0].is_valid and app.tools[0].is_app_only

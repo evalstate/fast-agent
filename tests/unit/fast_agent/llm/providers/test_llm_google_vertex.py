@@ -1,19 +1,31 @@
+from io import StringIO
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
+from unittest.mock import AsyncMock
 
 import pytest
+from google.auth.exceptions import DefaultCredentialsError, RefreshError
+from google.genai import errors as google_errors
 from google.genai import types as google_types
 from mcp import Tool
 from mcp_types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent
 from pydantic import BaseModel
+from rich.console import Console
 
-from fast_agent.config import GoogleSettings, Settings
-from fast_agent.constants import REASONING
+from fast_agent.config import GoogleSettings, GoogleVertexSettings, Settings
+from fast_agent.constants import GOOGLE_SIGNED_PARTS, REASONING
 from fast_agent.context import Context
-from fast_agent.core.exceptions import ModelConfigError
-from fast_agent.llm.provider.google.llm_google_native import GoogleNativeLLM
+from fast_agent.core.exceptions import ModelConfigError, ProviderKeyError
+from fast_agent.core.fastagent import FastAgent
+from fast_agent.llm.provider.google.llm_google_native import GoogleNativeLLM, GoogleVertexLLM
+from fast_agent.llm.provider.google.vertex_config import (
+    GoogleAdcStatus,
+    google_vertex_legacy_enabled,
+    google_vertex_ready,
+)
 from fast_agent.llm.provider_key_manager import ProviderKeyManager
 from fast_agent.mcp.prompt import Prompt
+from fast_agent.mcp.prompt_serialization import from_json, to_json
 from fast_agent.types import PromptMessageExtended, RequestParams
 from fast_agent.types.llm_stop_reason import LlmStopReason
 
@@ -30,6 +42,186 @@ class StructuredSample(BaseModel):
 def _build_llm(config: Settings) -> GoogleNativeLLM:
     """Create a Google LLM instance with the provided config."""
     return GoogleNativeLLM(context=Context(config=config))
+
+
+def test_vertex_and_developer_routes_are_independent(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "cloud")
+    monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "us")
+    settings = Settings(
+        google=GoogleSettings(
+            api_key="developer",
+            service_tier="flex",
+            base_url="https://developer.example",
+            default_headers={"X-Developer": "dev"},
+            vertex_ai=GoogleVertexSettings(
+                base_url="https://vertex.example", default_headers={"X-Vertex": "cloud"}
+            ),
+        )
+    )
+    ctx = Context(config=settings)
+    developer = GoogleNativeLLM(context=ctx, model="gemini-helium")
+    vertex = GoogleVertexLLM(context=ctx, model="gemini-helium")
+    assert developer._resolve_model_name("gemini-helium") == "gemini-helium"
+    assert developer.service_tier == "flex"
+    assert vertex.service_tier is None
+    assert vertex._resolve_model_name("gemini-helium") == (
+        "projects/cloud/locations/us/publishers/google/models/gemini-helium"
+    )
+    assert ProviderKeyManager.get_api_key("google-vertex", settings) == ""
+    assert ProviderKeyManager.get_env_key_name("google-vertex") is None
+    assert vertex._base_url() == "https://vertex.example"
+    assert vertex._default_headers() == {"X-Vertex": "cloud"}
+    assert developer._base_url() == "https://developer.example"
+    assert developer._default_headers() == {"X-Developer": "dev"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("project", [None, "cloud"])
+async def test_vertex_explains_missing_adc(
+    monkeypatch: pytest.MonkeyPatch, project: str | None
+) -> None:
+    def missing_adc(**kwargs: object) -> None:
+        raise DefaultCredentialsError("private credential filename")
+
+    monkeypatch.setattr("google.auth.default", missing_adc)
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    monkeypatch.delenv("GCLOUD_PROJECT", raising=False)
+    monkeypatch.setenv("GOOGLE_API_KEY", "developer-only")
+    monkeypatch.setenv("PATH", "")
+    google = GoogleSettings(vertex_ai=GoogleVertexSettings(project_id=project))
+    llm = GoogleVertexLLM(
+        context=Context(config=Settings(google=google)), model="gemini-4-hydrogen"
+    )
+    with pytest.raises(ProviderKeyError) as exc:
+        await llm.generate([Prompt.user("hello")])
+
+    output = _render_provider_error(monkeypatch, exc.value)
+    assert "could not load Application Default Credentials (ADC)" in output
+    assert "fast-agent model doctor --provider google-vertex" in output
+    assert "fast-agent.secrets.yaml" not in output
+    assert "private credential filename" not in output
+    assert "developer-only" not in output
+
+
+def _render_provider_error(monkeypatch: pytest.MonkeyPatch, error: ProviderKeyError) -> str:
+    output = StringIO()
+    monkeypatch.setattr(
+        "fast_agent.core.error_handling.error_console", Console(file=output, width=120)
+    )
+    FastAgent.__new__(FastAgent)._handle_error(error)
+    return output.getvalue()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "guidance"),
+    [
+        (None, "could not refresh Application Default Credentials (ADC)"),
+        (401, "could not authenticate the request (401)"),
+        (403, "Check IAM permissions and model access"),
+        (404, "Check the model, location, and project access"),
+    ],
+)
+async def test_vertex_request_access_errors(
+    monkeypatch: pytest.MonkeyPatch, status: int | None, guidance: str
+) -> None:
+    sdk_detail = "private SDK error detail"
+    error = (
+        RefreshError(sdk_detail)
+        if status is None
+        else google_errors.ClientError(status, {"error": {"message": sdk_detail}})
+    )
+    aio = AsyncMock()
+    aio.models.generate_content_stream = AsyncMock(side_effect=error)
+    aio.models.generate_content = AsyncMock()
+    monkeypatch.setattr(
+        "fast_agent.llm.provider.google.llm_google_native.genai.Client",
+        lambda **_kwargs: SimpleNamespace(aio=aio),
+    )
+    config = Settings(google=GoogleSettings(vertex_ai=GoogleVertexSettings(project_id="cloud")))
+    llm = GoogleVertexLLM(context=Context(config=config))
+
+    with pytest.raises(ProviderKeyError) as exc:
+        await llm.generate([Prompt.user("hello")])
+
+    aio.models.generate_content_stream.assert_awaited_once()
+    aio.models.generate_content.assert_not_awaited()
+    output = _render_provider_error(monkeypatch, exc.value)
+    assert guidance in output
+    assert "fast-agent model doctor --provider google-vertex" in output
+    assert "fast-agent.secrets.yaml" not in output
+    assert sdk_detail not in output
+
+
+@pytest.mark.asyncio
+async def test_developer_api_error_keeps_api_key_guidance(monkeypatch: pytest.MonkeyPatch) -> None:
+    aio = AsyncMock()
+    aio.models.generate_content_stream = AsyncMock(
+        side_effect=google_errors.ClientError(
+            403, {"error": {"message": "Developer denied access"}}
+        )
+    )
+    monkeypatch.setattr(
+        "fast_agent.llm.provider.google.llm_google_native.genai.Client",
+        lambda **_kwargs: SimpleNamespace(aio=aio),
+    )
+    llm = GoogleNativeLLM(context=Context(config=Settings(google=GoogleSettings(api_key="test"))))
+
+    with pytest.raises(ProviderKeyError) as exc:
+        await llm.generate([Prompt.user("hello")])
+
+    output = _render_provider_error(monkeypatch, exc.value)
+    assert "Developer denied access" in output
+    assert "fast-agent.secrets.yaml" in output
+    assert "doctor --provider google-vertex" not in output
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_neon_is_only_the_explicit_vertex_default(legacy: bool) -> None:
+    ctx = Context(
+        config=Settings(google=GoogleSettings(vertex_ai=GoogleVertexSettings(enabled=legacy)))
+    )
+    assert GoogleVertexLLM(context=ctx).default_request_params.model == "gemini-4-neon"
+    assert GoogleNativeLLM(context=ctx).default_request_params.model == "gemini3"
+
+
+def test_vertex_readiness_does_not_treat_a_developer_key_as_adc() -> None:
+    google = {"api_key": "developer", "vertex_ai": {"project_id": "cloud"}}
+    assert google_vertex_ready({"google": google}, adc_status=GoogleAdcStatus(available=False)) == (
+        False,
+        "Google ADC not found",
+    )
+    assert google_vertex_ready({"google": google}, adc_status=GoogleAdcStatus(available=True)) == (
+        True,
+        None,
+    )
+    assert not google_vertex_legacy_enabled({"google": google})
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_vertex_rejects_flex_for_hydrogen_at_runtime(legacy: bool) -> None:
+    ctx = Context(
+        config=Settings(google=GoogleSettings(vertex_ai=GoogleVertexSettings(enabled=legacy)))
+    )
+    cls = GoogleNativeLLM if legacy else GoogleVertexLLM
+    llm = cls(context=ctx, model="gemini-4-hydrogen")
+    assert not llm.service_tier_supported
+    with pytest.raises(ValueError, match="does not support service tier 'flex'"):
+        llm.set_service_tier("flex")
+    with pytest.raises(ModelConfigError, match="does not support service tier 'flex'"):
+        llm.get_request_params(RequestParams(service_tier="flex"))
+
+
+def test_explicit_vertex_flex_config_uses_global_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GOOGLE_CLOUD_LOCATION", raising=False)
+    google = GoogleSettings(vertex_ai=GoogleVertexSettings(project_id="cloud", service_tier="flex"))
+    ctx = Context(config=Settings(google=google))
+    llm = GoogleVertexLLM(context=ctx, model="gemini-3.8-flash")
+    assert llm._vertex_cfg() == (True, "cloud", "global")
+    assert llm.service_tier == "flex"
+    assert GoogleNativeLLM(context=ctx, model="gemini-3.8-flash").service_tier is None
 
 
 def test_vertex_cfg_accepts_model_object_and_expands_model_names() -> None:
@@ -194,18 +386,7 @@ def test_initialize_google_developer_client_uses_run_base_url_override(monkeypat
     assert isinstance(http_options, google_types.HttpOptions)
     assert http_options.base_url == "https://run.example"
     assert http_options.headers == {"X-Proxy": "developer"}
-
-
-@pytest.mark.parametrize(("override", "expected"), [(None, "v1beta"), ("v1", None)])
-def test_google_developer_api_version_default_and_sdk_override(monkeypatch, override, expected):
-    if override is None:
-        monkeypatch.delenv("GOOGLE_GENAI_API_VERSION", raising=False)
-    else:
-        monkeypatch.setenv("GOOGLE_GENAI_API_VERSION", override)
-    llm = _build_llm(Settings(google=GoogleSettings(base_url="https://proxy.example")))
-    options = llm._google_http_options()
-    assert options is not None
-    assert options.api_version == expected
+    assert http_options.api_version is None
 
 
 @pytest.mark.parametrize("model", ["gemini-3.7-flash", "gemini-3.8-flash"])
@@ -247,6 +428,7 @@ def test_current_flash_flex_service_tier_configures_developer_api(model: str) ->
     )
     assert http_options is not None
     assert http_options.timeout == 900_000
+    assert http_options.api_version is None
     assert http_options.headers == {"X-Test": "developer"}
 
     llm.set_service_tier(None)
@@ -613,7 +795,7 @@ async def test_structured_model_path_passes_pydantic_model_to_google_sdk() -> No
     llm = Harness(context=Context(config=Settings()), model="gemini-2.0-flash")
 
     parsed, response = await llm._apply_prompt_provider_specific_structured(
-        [Prompt.user("return json")],
+        [Prompt.user("remember Ada"), Prompt.assistant("OK"), Prompt.user("return json")],
         StructuredSample,
         RequestParams(model="gemini-2.0-flash"),
     )
@@ -621,6 +803,9 @@ async def test_structured_model_path_passes_pydantic_model_to_google_sdk() -> No
     config = cast("google_types.GenerateContentConfig", captured["config"])
     assert config.response_mime_type == "application/json"
     assert config.response_schema is StructuredSample
+    contents = cast("list[google_types.Content]", captured["contents"])
+    assert [c.role for c in contents[:3]] == ["user", "model", "user"]
+    assert contents[0].parts == [google_types.Part(text="remember Ada")]
     assert isinstance(parsed, StructuredSample)
     assert parsed.tags == {"role": "engineer"}
     assert response.last_text() == '{"name":"Ada","count":3,"tags":{"role":"engineer"}}'
@@ -677,52 +862,27 @@ async def test_structured_schema_in_generate_path_returns_google_tool_calls() ->
 async def test_tool_result_request_preserves_google_function_call_id_and_history() -> None:
     captured: dict[str, object] = {}
 
+    first_reply: list[dict[str, object]] = [
+        {"thought": True, "text": "thinking", "thought_signature": b"signature"},
+        {"function_call": {"id": "call_weather", "name": "weather", "args": {"city": "Paris"}}},
+    ]
+
     class Harness(GoogleNativeLLM):
         async def _stream_generate_content(self, **kwargs):
             return None
 
         def _initialize_google_client(self, **kwargs):
-            return _recording_google_client([{"text": "The weather is sunny."}], captured)
+            parts = [{"text": "The weather is sunny."}] if captured else first_reply
+            return _recording_google_client(parts, captured)
 
     llm = Harness(context=Context(config=Settings()), model="gemini-3.5-flash")
-    llm.history.set(
-        [
-            google_types.Content(role="user", parts=[google_types.Part.from_text(text="weather")]),
-            google_types.Content(
-                role="model",
-                parts=[
-                    google_types.Part(
-                        text="thinking",
-                        thought=True,
-                        thought_signature=b"signature",
-                    ),
-                    google_types.Part(
-                        function_call=google_types.FunctionCall(
-                            id="call_weather",
-                            name="weather",
-                            args={"city": "Paris"},
-                        )
-                    ),
-                ],
-            ),
-        ]
-    )
-
+    assistant = await llm._apply_prompt_provider_specific([Prompt.user("weather")])
+    # A side call or compaction can leave unrelated provider diagnostics in memory.
+    llm.history.set([google_types.Content(role="user", parts=[google_types.Part(text="stale")])])
     await llm._apply_prompt_provider_specific(
         [
             Prompt.user("weather"),
-            Prompt.assistant(
-                stop_reason=LlmStopReason.TOOL_USE,
-                tool_calls={
-                    "call_weather": CallToolRequest(
-                        method="tools/call",
-                        params=CallToolRequestParams(
-                            name="weather",
-                            arguments={"city": "Paris"},
-                        ),
-                    )
-                },
-            ),
+            assistant,
             PromptMessageExtended(
                 role="user",
                 content=[],
@@ -747,6 +907,7 @@ async def test_tool_result_request_preserves_google_function_call_id_and_history
     contents = cast("list[google_types.Content]", captured["contents"])
     assert [content.role for content in contents] == ["user", "model", "user", "model"]
 
+    assert contents[0].parts == [google_types.Part(text="weather")]
     model_parts = contents[1].parts or []
     assert model_parts[0].thought is True
     assert model_parts[0].thought_signature == b"signature"
@@ -784,3 +945,59 @@ async def test_google_thought_parts_are_preserved_as_reasoning_channel() -> None
     assert len(reasoning) == 1
     assert isinstance(reasoning[0], TextContent)
     assert reasoning[0].text == "private analysis"
+
+
+@pytest.mark.asyncio
+async def test_google_parallel_signed_calls_round_trip_and_reject_stale_replay() -> None:
+    # Include binary signatures, whitespace-sensitive thoughts, omitted arguments,
+    # a provider-generated ID, and both forms of empty signature parts.
+    parts: list[dict[str, object]] = [
+        {"text": " first ", "thought": True, "thought_signature": b"\xff\xfe"},
+        {"text": "next", "thought": True},
+        {"text": "Checking."},
+        {
+            "function_call": {"name": "weather", "args": {"city": "Paris"}, "id": "one"},
+            "thought_signature": b"\x80\x00",
+        },
+        {"function_call": {"name": "clock"}},
+        {"text": "", "thought": False, "thought_signature": b"empty"},
+        {"thought_signature": b"tail"},
+    ]
+
+    class Harness(GoogleNativeLLM):
+        async def _stream_generate_content(self, **kwargs):
+            return None
+
+        def _initialize_google_client(self, **kwargs):
+            return _recording_google_client(parts, {})
+
+    llm = Harness(context=Context(config=Settings()), model="gemini-helium")
+    message = await llm._apply_prompt_provider_specific([Prompt.user("Check both")])
+    original = llm.history.get()[-1]
+    [saved] = from_json(to_json([message]))
+    assert saved.all_text() == "Checking."
+    assert saved.tool_calls
+    first, second = saved.tool_calls
+    results = PromptMessageExtended(
+        role="user",
+        tool_results={second: CallToolResult(content=[]), first: CallToolResult(content=[])},
+    )
+    rebuilt, response = llm._convert_extended_messages_to_provider([saved, results])
+    assert rebuilt == original
+    assert response.parts
+    assert [p.function_response.id for p in response.parts if p.function_response] == [
+        first,
+        second,
+    ]
+
+    assert saved.channels
+    [layout] = saved.channels[GOOGLE_SIGNED_PARTS]
+    assert isinstance(layout, TextContent)
+    assert "Paris" not in layout.text
+    saved.tool_calls[first].params.arguments = {"city": "Rome"}
+    [edited] = llm._convert_extended_messages_to_provider([saved])
+    assert edited.parts and all(p.thought_signature is None for p in edited.parts)
+    assert edited.parts[1].function_call and edited.parts[1].function_call.args == {"city": "Rome"}
+
+    layout.text = "malformed"
+    assert llm._convert_extended_messages_to_provider([saved]) == [edited]

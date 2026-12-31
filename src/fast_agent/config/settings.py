@@ -16,6 +16,7 @@ from fast_agent.plugins.models import (
 from fast_agent.tools.environment_config import EnvironmentSpec
 
 from ._validation import _normalize_provider_section_aliases
+from .discovery import DiscoverySettings
 from .logging import LoggerSettings, OpenTelemetrySettings, TUISettings
 from .mcp import MCPSettings, _migrate_legacy_mcp_settings_values
 from .providers import (
@@ -145,6 +146,12 @@ class _WithoutAmbiguousHomeSource(PydanticBaseSettingsSource):
 DEFAULT_SESSION_HISTORY_WINDOW: Final = 30
 
 
+class HerdrSettings(BaseModel):
+    """Settings for native Herdr coordination tools."""
+
+    enabled: bool | Literal["auto"] = "auto"
+
+
 class ImageGenSettings(BaseModel):
     """Settings for the built-in image generation and editing tools."""
 
@@ -159,6 +166,29 @@ class ImageGenSettings(BaseModel):
 
     resolution: Literal["1k", "2k", "4k", "8k"] | None = None
     """Default image resolution for xAI Imagine (1k/2k) and Google Nano Banana (1k/2k/4k, plus 8k on gemini-nano-banana-3) models."""
+
+
+class RepetitionGuardSettings(BaseModel):
+    """Global policy for detecting runaway repetition on supported requests."""
+
+    enabled: bool = True
+    max_replacements: int = Field(default=3, strict=True, ge=0, le=3)
+    """Replacement generations, including the plain retry. Zero stops without retrying."""
+
+    recover_reasoning_exhaustion: bool = True
+    """Allow one recovery from an eligible reasoning-only output limit, independent of exact repetition."""
+
+    @field_validator("max_replacements", mode="before")
+    @classmethod
+    def _parse_max_replacements(cls, value: object) -> object:
+        # Nested environment settings arrive as strings.
+        if isinstance(value, str) and re.fullmatch(r"[0-9]+", value):
+            return int(value)
+        return value
+
+    def enabled_for_request(self, override: bool | None) -> bool:
+        """A request may opt out, but cannot override a global veto."""
+        return self.enabled and override is not False
 
 
 class Settings(BaseSettings):
@@ -215,6 +245,9 @@ class Settings(BaseSettings):
 
     acp: ACPSettings = Field(default_factory=ACPSettings)
     """ACP (Agent Client Protocol) server settings."""
+
+    herdr: HerdrSettings = Field(default_factory=HerdrSettings)
+    """Native Herdr coordination tool settings."""
 
     image_gen: ImageGenSettings = Field(default_factory=ImageGenSettings)
     """Built-in image generation and editing tool settings."""
@@ -344,6 +377,9 @@ class Settings(BaseSettings):
     plugins: PluginsSettings = Field(default_factory=PluginsSettings)
     """Command plugin selection and marketplace settings."""
 
+    discovery: DiscoverySettings = Field(default_factory=DiscoverySettings)
+    """Native /discover registry, site, and network policy settings."""
+
     tui: TUISettings = Field(default_factory=TUISettings)
     """Interactive TUI settings."""
 
@@ -355,6 +391,11 @@ class Settings(BaseSettings):
 
     ptc: ProgrammaticToolCallingSettings = Field(default_factory=ProgrammaticToolCallingSettings)
     """Programmatic tool calling: call tools from sandboxed Python code."""
+
+    repetition_guard: RepetitionGuardSettings = Field(default_factory=RepetitionGuardSettings)
+
+    provider_tls_trust: Literal["auto", "system", "certifi"] = "auto"
+    """CA trust for OpenAI-compatible, Azure OpenAI, Anthropic, Vertex Claude and Copilot inference."""
 
     llm_retries: int = 2
     """
@@ -368,12 +409,21 @@ class Settings(BaseSettings):
     _fast_agent_global_plugin_home: str | None = PrivateAttr(default=None)
     _fast_agent_no_home: bool = PrivateAttr(default=False)
     _fast_agent_settings_source: Literal["manual", "discovered"] = PrivateAttr(default="manual")
+    _parallel_stdio_startup: bool = PrivateAttr(default=False)
+    _herdr_interactive: bool = PrivateAttr(default=False)
+    _herdr_override: bool | None = PrivateAttr(default=None)
+    _herdr_worker_parent: str | None = PrivateAttr(default=None)
     _logger_path_explicit: bool = PrivateAttr(default=False)
     _plugin_post_user_turn: tuple[PluginPostUserTurnSpec, ...] = PrivateAttr(default=())
     _plugin_tool_call_review: tuple[PluginToolCallReviewSpec, ...] = PrivateAttr(default=())
     _plugin_tools: tuple[PluginToolSpec, ...] = PrivateAttr(default=())
 
     def __init__(self, **values: Any) -> None:
+        # BaseSettings expands nested models to all defaults before merging env
+        # values. Keep a policy-only section equivalent to its YAML form.
+        generic = values.get("generic")
+        if isinstance(generic, GenericSettings) and generic.image_policy_only:
+            values["generic"] = generic.model_dump(exclude_unset=True)
         raw_mcp = values.get("mcp")
         source_declarations = (
             dict(raw_mcp.server_declarations) if isinstance(raw_mcp, MCPSettings) else None
@@ -395,6 +445,16 @@ class Settings(BaseSettings):
             nested_model_path_explicit
             if nested_model_path_explicit is not None
             else "path" in self.logger.model_fields_set
+        )
+
+    def child_environment(self, *, base: dict[str, str]) -> dict[str, str]:
+        """Apply this configuration's home policy to an explicit child environment."""
+        from fast_agent.home import build_child_environment
+
+        return build_child_environment(
+            active_home=self._fast_agent_home,
+            no_home=self._fast_agent_no_home,
+            base=base,
         )
 
     @field_validator("commands", mode="before")

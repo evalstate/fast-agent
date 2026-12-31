@@ -64,6 +64,10 @@ credentials and connection settings. `/model switch` validates the replacement
 before starting a new conversation in the running harness. A run-level
 `--base-url` stays in effect only while the provider and overlay are unchanged.
 
+To trace a delegation, add `--atif2 review.atif.jsonl` to the parent command.
+See [ATIF v2](atif.md#record-in-process-subagents) for the fields that link
+each child trajectory to its calling action.
+
 ## 2. User defined
 
 Use [Agent Cards](../agents/defining/agent_cards.md) when you want named,

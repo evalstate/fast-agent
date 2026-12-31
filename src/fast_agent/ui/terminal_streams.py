@@ -168,6 +168,11 @@ def unwrap_tty_stream(
     return None
 
 
+def supports_one_shot_scrollback() -> bool:
+    """Whether stdout can paint scrollback frames without depending on stdin."""
+    return os.environ.get("TERM", "").lower() != "dumb" and unwrap_tty_stream() is not None
+
+
 @contextmanager
 def use_tty_control_stream(
     stream: object | None = None,

@@ -230,22 +230,25 @@ The second turn is sent with the pending A2A task id and completes the task:
 input received: blue
 ```
 
-Use `/a2a status` between those turns to inspect the preserved `Context`, `Task`,
-and `Last state` fields.
+Between turns, open `/a2a tasks` in Live to inspect the context ID, task ID and
+current state. In the classic interface, use `/a2a status`.
 
 ### Turn Continuation Recording
 
-This recording shows the task id being retained only while the remote task is in
-`TASK_STATE_INPUT_REQUIRED`; after the follow-up completes, the task id is
-cleared and the context id remains available for future turns.
+In the Live UI, `/a2a tasks` shows the pending task from the local fake server.
+Close the inspector and reply `blue`, then reopen it: the task is complete and
+the context ID is unchanged.
 
 <div
   class="fa-terminal-demo"
+  role="group"
+  aria-label="Live A2A client: inspect a pending task, reply, and verify completion"
   data-fa-asciinema-cast="../../assets/a2a/a2a-client-input-required.cast"
-  data-fa-asciinema-cols="96"
-  data-fa-asciinema-rows="18"
+  data-fa-asciinema-cols="82"
+  data-fa-asciinema-rows="22"
   data-fa-asciinema-speed="1"
-  data-fa-asciinema-idle-time-limit="1"
+  data-fa-asciinema-idle-time-limit="3"
+  data-fa-asciinema-poster="npt:0:04"
   data-fa-asciinema-fit="width"
 >
   <div class="fa-terminal-theme-switch" aria-label="Terminal theme">

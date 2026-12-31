@@ -83,6 +83,17 @@ def test_check_api_keys_google_vertex_adc():
     assert results["google"]["config"] == "Vertex AI ADC"
 
 
+def test_check_api_keys_does_not_treat_google_vertex_as_api_key_provider(monkeypatch):
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-google-key")
+    results = check_api_keys(
+        {},
+        {"status": "parsed", "config": {"google": {"vertex_ai": {"project_id": "test-project"}}}},
+    )
+    assert results["google"]["env"]
+    assert "google-vertex" not in results
+    assert not _should_warn_for_provider(Provider.GOOGLE_VERTEX, {})
+
+
 def test_check_api_keys_detects_anthropic_sdk_auth_token(monkeypatch):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "test-token")

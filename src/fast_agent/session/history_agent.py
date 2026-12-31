@@ -25,6 +25,7 @@ class HistoryAgent:
 
     agent: AgentProtocol
     message_history: list[PromptMessageExtended]
+    include_session_transcript: bool = False
 
     @property
     def name(self) -> str:

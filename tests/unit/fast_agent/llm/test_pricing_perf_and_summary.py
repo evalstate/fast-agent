@@ -337,6 +337,39 @@ def test_bundled_astra_63_has_no_price_for_unsupported_tier(tier: str) -> None:
     assert price_turn_usage(attempt, catalog=catalog).status == "unpriced"
 
 
+@pytest.mark.parametrize(
+    ("model", "standard_cost"),
+    [("claude-opus-5-6", 4.99), ("claude-sonnet-5-6", 2.495)],
+)
+@pytest.mark.parametrize(("tier", "factor"), [("standard", 1.0), ("batch", 0.5)])
+def test_bundled_claude_56_batch_discount_stacks_with_cache_pricing(
+    model: str, standard_cost: float, tier: str, factor: float
+) -> None:
+    catalog = pricing.load_catalog(pricing.BUNDLED_CATALOG_PATH)
+    assert catalog is not None
+    # 600k base input + 200k cache hits + 50k 5-minute writes + 100k 1-hour writes
+    # + 75k output. Anthropic's Batch API discounts every bucket by 50%.
+    attempt = _attempt(
+        model,
+        provider=Provider.ANTHROPIC,
+        service_tier=tier,
+        prompt=950_000,
+        completion=75_000,
+        cache_read=200_000,
+        cache_write=150_000,
+        raw_usage={
+            "cache_creation": {
+                "ephemeral_5m_input_tokens": 50_000,
+                "ephemeral_1h_input_tokens": 100_000,
+            }
+        },
+    )
+
+    priced = price_turn_usage(attempt, catalog=catalog)
+    assert priced.status == "priced"
+    assert priced.cost_usd == pytest.approx(standard_cost * factor)
+
+
 def test_rollup_statuses() -> None:
     def rollup(*attempts: TurnUsage) -> pricing.PricedRollup:
         return aggregate_priced_attempts(attempts, catalog=CATALOG)
@@ -351,6 +384,65 @@ def test_rollup_statuses() -> None:
     # Priced + unpriced is a lower bound, never a fabricated total.
     assert rollup(paid, approx, unknown) == pricing.PricedRollup(6.0, "partial", True, 2, 1, 3)
     assert rollup(gift, unknown).cost_usd is None
+
+
+def test_hy41_flash_prices_only_deepinfra_on_hf() -> None:
+    catalog = pricing.load_catalog(pricing.BUNDLED_CATALOG_PATH)
+    attempt = _attempt(
+        "tencent/Hy4.1-flash",
+        provider=Provider.HUGGINGFACE,
+        upstream_provider="deepinfra",
+        cache_read=400_000,
+    )
+    # 600k uncached, 400k cached, 100k output.
+    assert price_turn_usage(attempt, catalog=catalog).cost_usd == pytest.approx(0.05704)
+    unrouted = attempt.model_copy(update={"upstream_provider": None})
+    assert price_turn_usage(unrouted, catalog=catalog).cost_usd is None
+
+
+def test_glm54_pricing_uses_the_reported_hf_backend() -> None:
+    catalog = pricing.load_catalog(pricing.BUNDLED_CATALOG_PATH)
+    attempt = _attempt(
+        "zai-org/GLM-5.4", provider=Provider.HUGGINGFACE, cache_read=400_000, prompt=800_000
+    )
+    assert price_turn_usage(attempt, catalog=catalog).cost_usd is None
+    # 400k uncached, 400k cached and 100k output.
+    prime = attempt.model_copy(update={"upstream_provider": "primeintellect"})
+    modal = attempt.model_copy(update={"upstream_provider": "modal"})
+    assert price_turn_usage(prime, catalog=catalog).cost_usd == pytest.approx(0.968)
+    assert price_turn_usage(modal, catalog=catalog).cost_usd == pytest.approx(1.104)
+
+
+def test_deepseek_flash_1214_pricing_is_route_specific() -> None:
+    catalog = pricing.load_catalog(pricing.BUNDLED_CATALOG_PATH)
+    attempt = _attempt(
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        provider=Provider.HUGGINGFACE,
+        upstream_provider="fireworks-ai",
+        cache_read=400_000,
+    )
+    # 600k uncached, 400k cached, 100k output.
+    assert price_turn_usage(attempt, catalog=catalog).cost_usd == pytest.approx(0.0756)
+    coreweave = attempt.model_copy(update={"upstream_provider": "coreweave"})
+    assert price_turn_usage(coreweave, catalog=catalog).cost_usd == pytest.approx(0.1512)
+    unrouted = attempt.model_copy(update={"upstream_provider": None})
+    assert price_turn_usage(unrouted, catalog=catalog).cost_usd is None
+
+
+def test_hf_default_pricing_distinguishes_fireworks_from_legacy_together() -> None:
+    catalog = pricing.load_catalog(pricing.BUNDLED_CATALOG_PATH)
+    attempt = _attempt(
+        "moonshotai/Kimi-K3.1-Pro",
+        provider=Provider.HUGGINGFACE,
+        upstream_provider="fireworks-ai",
+        cache_read=400_000,
+    )
+    # Fireworks: 600k uncached @ $1 + 400k cached @ $0.10 + 100k output @ $5.
+    assert price_turn_usage(attempt, catalog=catalog).cost_usd == pytest.approx(1.14)
+    legacy = attempt.model_copy(update={"upstream_provider": "together"})
+    assert price_turn_usage(legacy, catalog=catalog).cost_usd == pytest.approx(2.28)
+    unknown = attempt.model_copy(update={"upstream_provider": None})
+    assert price_turn_usage(unknown, catalog=catalog).cost_usd is None
 
 
 def test_bundled_catalog_prices_a_shipped_model(

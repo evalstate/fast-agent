@@ -61,6 +61,8 @@
   disable it.
 - `subagent_model` — optional non-empty model spec that every built-in
   subagent run must use.
+- `herdr` — optional bool controlling native worker tools in a local `hc`
+  terminal. Independent of `subagents`; `false` also suppresses the Herdr prompt.
 - `harness_tools` — bool (default `false`). Adds the allow-listed
   `slash_command` and `get_resource` tools to a basic agent. The command surface
   includes model-controlled `/mcp` and `/skills` management.
@@ -137,7 +139,7 @@ You can insert these in the **body** or `instruction:`.
 | `\{{executionEnvironmentProvider}}` | Active environment provider (`docker`, `huggingface`, `wslc`, etc.) |
 | `\{{executionEnvironmentShell}}` | Shell used by the active environment |
 | `\{{executionEnvironmentCwd}}` | Working directory inside the active environment, if known |
-| `\{{herdrInstructions}}` | Herdr-core coordination guidance; empty outside a detected hc terminal with local execution and shell access |
+| `\{{herdrInstructions}}` | Role-specific coordination guidance when native Herdr tools are active; set `herdr: false` to disable both |
 | `\{{env}}` | Environment summary (host workspace, active execution environment, client and process ID, fast-agent Python runtime, client host platform) |
 | `\{{agentName}}` | Current agent name |
 | `\{{agentType}}` | Current agent type |
@@ -147,6 +149,7 @@ You can insert these in the **body** or `instruction:`.
 | `\{{modelProvider}}` | Active provider route (config name, e.g. `responses` or `copilot`) |
 | `\{{modelReferences}}` | Configured model references, including `$system.default` when resolved |
 | `\{{model_specific}}` | Model-specific prompt guidance from the resolved model catalog entry or model overlay |
+| `\{{ptcInstructions}}` | Batching guidance when programmatic tool calling is enabled. If omitted, the guidance is appended. |
 | `\{{serverInstructions}}` | MCP server instructions (if any) |
 | `\{{agentSkills}}` | Formatted skill descriptions |
 | `\{{agentInternalResources}}` | Bundled internal resource index |
@@ -177,8 +180,12 @@ You are a concise assistant.
 
 \{{env}}
 \{{herdrInstructions}}
-\{{currentDate}}
 \{{file:docs/house-style.md}}
+
+\{{model_specific}}
+\{{ptcInstructions}}
+
+The current date is \{{currentDate}}.
 ```
 
 ---

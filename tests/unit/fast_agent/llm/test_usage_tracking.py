@@ -169,6 +169,28 @@ def test_openai_chat_cache_and_reasoning_are_subsets() -> None:
     assert turn.total == 3_300
 
 
+def test_hf_invalid_reasoning_subset_keeps_totals_cost_and_raw_usage() -> None:
+    usage = CompletionUsage.model_validate(
+        {
+            "prompt_tokens": 100,
+            "completion_tokens": 426,
+            "total_tokens": 526,
+            "completion_tokens_details": {"reasoning_tokens": 449},
+        }
+    )
+    turn = usage_from_openai_chat(
+        usage,
+        provider=Provider.HUGGINGFACE,
+        upstream_provider="deepinfra",
+        model="meta-models/Muse-Glimmer-30B",
+        cost_usd=0.001,
+    )
+    assert turn.total == 526
+    assert turn.completion == CompletionTokenUsage(total=426, reasoning=None)
+    assert turn.cost_usd == 0.001
+    assert turn.raw_usage == usage.model_dump(mode="json")
+
+
 def test_openai_chat_preserves_absent_details_and_explicit_zero() -> None:
     absent = usage_from_openai_chat(
         CompletionUsage.model_validate(
@@ -555,6 +577,24 @@ def test_synthetic_usage_is_character_telemetry_not_turn_usage() -> None:
     assert usage.input_characters == 10
     with pytest.raises(ValidationError):
         TurnUsage.model_validate(usage.model_dump())
+
+
+@pytest.mark.parametrize(
+    ("tier", "traffic", "expected"),
+    [
+        ("flex", None, "flex"),
+        ("flex", "ON_DEMAND", "flex"),
+        ("unspecified", "ON_DEMAND_PRIORITY", "priority"),
+        ("unspecified", None, None),
+    ],
+)
+def test_google_reported_service_tier_precedes_traffic_type(
+    tier: str, traffic: str | None, expected: str | None
+) -> None:
+    usage = GenerateContentResponseUsageMetadata.model_validate(
+        {"serviceTier": tier, "trafficType": traffic}
+    )
+    assert usage_from_google_generate_content(usage, model="gemini-helium").service_tier == expected
 
 
 def test_google_generate_content_usage_tracks_flex_traffic_type() -> None:

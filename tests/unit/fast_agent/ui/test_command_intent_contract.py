@@ -13,14 +13,12 @@ from fast_agent.ui.command_payloads import (
     CreateSessionCommand,
     ForkSessionCommand,
     HashAgentCommand,
-    HistoryReviewCommand,
     HistoryViewCommand,
     ListPromptsCommand,
     ListToolsCommand,
     LoadHistoryCommand,
     LoadPromptCommand,
     McpConnectCommand,
-    McpListCommand,
     PacksCommand,
     ResumeSessionCommand,
     SaveHistoryCommand,
@@ -68,11 +66,6 @@ type ExpectedParseResult = str | CommandPayload | dict[str, object]
             id="history-show-target",
         ),
         pytest.param(
-            "/history 3",
-            HistoryReviewCommand(turn_index=3, error=None),
-            id="history-bare-turn-detail",
-        ),
-        pytest.param(
             "/history load",
             LoadHistoryCommand(
                 filename=None,
@@ -94,11 +87,6 @@ type ExpectedParseResult = str | CommandPayload | dict[str, object]
             '/prompt load "unterminated',
             CommandError(message="Invalid /prompt arguments: No closing quotation"),
             id="prompt-load-unterminated-quote",
-        ),
-        pytest.param(
-            "/mcp list",
-            McpListCommand(),
-            id="mcp-list",
         ),
         pytest.param(
             '/card load "card.yml" --as-tool',

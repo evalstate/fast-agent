@@ -14,6 +14,7 @@ from rich.cells import cell_len
 from rich.text import Text
 
 from fast_agent.llm.reasoning_effort import EFFORT_LEVELS
+from fast_agent.types.view_mode import DEFAULT_VIEW_MODE, VIEW_MODE_NAMES
 from fast_agent.ui.context_usage_display import resolve_context_severity
 from fast_agent.ui.live.animation import (
     TV_FRAME_SECONDS,
@@ -40,6 +41,7 @@ from fast_agent.ui.live.styles import (
     resolve_glyph_set,
     resolve_style,
     resolve_world_context_pct,
+    sanitize_display_text,
     truncate_text_cells,
     width_tier,
 )
@@ -1047,7 +1049,7 @@ def _render_idle_status_bar(
     ctrl_o_label = "ctrl+o scrollback" if view_mode == "fullscreen" else "ctrl+o fullscreen"
     startup_tiers = (
         [
-            f"? shortcuts{ctx.sep}/ commands{ctx.sep}F3 view{ctx.sep}F4 stats{ctx.sep}{ctrl_o_label}",
+            f"? shortcuts{ctx.sep}/ commands{ctx.sep}F3 view mode{ctx.sep}F4 stats{ctx.sep}{ctrl_o_label}",
             f"? shortcuts{ctx.sep}/ commands{ctx.sep}F3 view{ctx.sep}ctrl+o",
             f"? shortcuts{ctx.sep}/ cmds",
         ]
@@ -1276,7 +1278,7 @@ def render_status_bar(
     tick: int | None = None,
     active_elicitation: ElicitationSheetRequest | None = None,
     multiline: bool = False,
-    disclosure: DisclosureLevel = "minimal",
+    disclosure: DisclosureLevel = DEFAULT_VIEW_MODE,
     toast: str | None = None,
     show_startup_hints: bool = False,
     startup_exit_tick: int | None = None,
@@ -1312,7 +1314,7 @@ def render_shortcuts_card(
     world: WorldStateSnapshot,
     *,
     cols: int,
-    disclosure: DisclosureLevel = "calm",
+    disclosure: DisclosureLevel = DEFAULT_VIEW_MODE,
     multiline: bool = False,
     view_mode: Literal["scrollback", "fullscreen"] = "scrollback",
     glyphs: GlyphSet | None = None,
@@ -1412,7 +1414,7 @@ def render_shortcuts_card(
             grid_w = needed
             break
 
-    # Size the box snugly to the grid while leaving comfortable width for ^X and env lines.
+    # Size the box snugly to the grid while leaving comfortable width for ^x and env lines.
     target_inner = max(grid_w, min(max_inner, 72))
     inner_w = min(max_inner, target_inner)
     box_w = inner_w + 2 + (pad_x * 2)
@@ -1483,8 +1485,8 @@ def render_shortcuts_card(
                 row.append(" " * (col_widths[c_idx] - cell_len(cell.plain) + actual_gap))
         body_lines.append(_frame_line(row))
 
-    # ^X chords wrapped cleanly.
-    ctrl_x_items = sections.get("^X", [])
+    # ^x chords wrapped cleanly.
+    ctrl_x_items = sections.get("^x", [])
     ctrl_x_pieces: list[Text] = []
     for k_txt, desc_txt, _ in ctrl_x_items:
         piece = Text()
@@ -1495,16 +1497,23 @@ def render_shortcuts_card(
         ctrl_x_pieces.append(piece)
     if ctrl_x_pieces:
         body_lines.append(_divider())
-        body_lines.extend(_wrap_prefixed("^X", ctrl_x_pieces))
+        body_lines.extend(_wrap_prefixed("^x", ctrl_x_pieces))
 
     # Ambient environment footer wrapped cleanly.
     env_pieces: list[Text] = []
     if world.mcp_servers:
         mcp_piece = Text()
-        unhealthy = [s for s in world.mcp_servers.values() if s.state != "connected"]
+        unhealthy = [
+            s for s in world.mcp_servers.values() if s.state not in ("connected", "on-demand")
+        ]
         mcp_piece.append("mcp: ", style=muted)
         if not unhealthy:
-            mcp_piece.append(f"{len(world.mcp_servers)} healthy", style=ok_s)
+            on_demand = sum(s.state == "on-demand" for s in world.mcp_servers.values())
+            connected = len(world.mcp_servers) - on_demand
+            if connected:
+                mcp_piece.append(f"{connected} healthy", style=ok_s)
+            if on_demand:
+                mcp_piece.append(f"{' · ' if connected else ''}{on_demand} on-demand", style=muted)
         else:
             names = ", ".join(f"{s.server_name} ({s.state})" for s in unhealthy[:2])
             st = (
@@ -1533,6 +1542,10 @@ def render_shortcuts_card(
     short_cwd = _shorten_home_path(world.cwd)
     if short_cwd:
         env_pieces.append(Text(f"cwd: {short_cwd}", style=muted))
+
+    terminal = sanitize_display_text(world.herdr_terminal_id or "", preserve_newlines=False).strip()
+    if terminal:
+        env_pieces.append(Text(f"herdr: {terminal}", style=muted))
 
     if world.version:
         env_pieces.append(Text(f"fast-agent {world.version}", style=muted))
@@ -1656,7 +1669,7 @@ def render_header_bar(
         left.append(sep, style=muted)
         left.append("mcp ", style=muted)
         for srv in world.mcp_servers.values():
-            if srv.state == "connected":
+            if srv.state in ("connected", "on-demand"):
                 left.append(g.done_dot, style=muted)
             elif srv.state in ("disconnected", "auth_expired"):
                 left.append(g.fail, style=fail)
@@ -1670,8 +1683,10 @@ def render_header_bar(
     if disclosure is not None and tier in ("s", "m", "l"):
         left.append(sep, style=muted)
         disc_style = (
-            resolve_style("role.peer", no_color=is_no_color) if disclosure != "minimal" else muted
+            resolve_style("role.peer", no_color=is_no_color)
+            if disclosure != DEFAULT_VIEW_MODE
+            else muted
         )
-        left.append(disclosure, style=disc_style)
+        left.append(VIEW_MODE_NAMES[disclosure], style=disc_style)
 
     return _join_left_right(left, right, cols=cols)

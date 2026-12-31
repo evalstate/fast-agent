@@ -20,6 +20,7 @@ Context placeholders (set by caller):
     {{env}} - Environment description
     {{env:noninteractive}} - Conditional non-interactive (one-shot) execution guidance
     {{herdrInstructions}} - Conditional herdr-core coordination guidance
+    {{ptcInstructions}} - Batching guidance when programmatic tool calling is enabled
     {{agentName}} - Current agent name
     {{agentType}} - Current agent type
     {{agentCardPath}} - Source AgentCard path (if available)

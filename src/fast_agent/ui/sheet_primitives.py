@@ -31,6 +31,10 @@ class SheetRow:
     elide_meta_left: bool = False
     trail: str = ""
     trail_slot: str = "muted"
+    section: str = ""  # Optional non-selectable heading before this row.
+    square_mark: bool = False
+    # (text, style slot) pairs before the right-aligned trail.
+    trail_prefix: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +45,7 @@ class SheetTab:
     key: str = ""
     badge: str = ""
     badge_slot: str = "muted"
+    label_slot: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +70,7 @@ class SheetDetail:
     meta: str = ""
     scroll: int = 0
     keep_at_narrow: bool = False
+    selectable: bool = True  # Disable for sensitive content such as authorization prompts.
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +83,7 @@ class SheetFrame:
     cursor: int = 0  # -1 means no row highlighted in inverse video
     query: str | None = None
     query_placeholder: str = "type to filter…"
+    query_label: str = "filter"
     input_value: tuple[str, int] | None = None
     input_placeholder: str = ""
     preview: Sequence[Text] = ()
@@ -97,6 +104,10 @@ class SheetFrame:
     compact_controls: bool = False  # Full-row targets and tappable navigation / action bars
     compact_actions: Sequence[SheetHint] = ()
     enter_inspects: bool = False  # Enter opens the inspector instead of applying a change.
+    link_line: Text | None = None  # Terminal hyperlink; unlike a preview, keep on compact screens.
+    preview_selectable: bool = True
+    query_caret: int | None = None
+    fit_rows: bool = False  # Fit the list to its contents without narrowing the footer.
 
 
 __all__ = [

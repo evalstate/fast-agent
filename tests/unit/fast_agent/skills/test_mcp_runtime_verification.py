@@ -5,6 +5,7 @@ import time
 from hashlib import sha256
 from typing import Any
 
+import frontmatter
 import pytest
 from mcp_types import (
     AudioContent,
@@ -417,6 +418,7 @@ async def test_dynamic_skill_verifies_frontmatter_and_lists_via_paginated_read_d
         "---\n"
         "name: dynamic-demo\n"
         "description: dynamic description\n"
+        "on: yes\n"
         "allowed-tools: bash\n"
         "---\n"
         "# Dynamic Skill\n"
@@ -427,6 +429,7 @@ async def test_dynamic_skill_verifies_frontmatter_and_lists_via_paginated_read_d
         frontmatter={
             "name": "dynamic-demo",
             "description": "dynamic description",
+            "on": "yes",
             "allowed-tools": "bash",
         },
         dynamic=True,
@@ -462,6 +465,7 @@ async def test_dynamic_skill_verifies_frontmatter_and_lists_via_paginated_read_d
     read_res = await agg.mcp_skills.read_skill_or_file("dyn", uri=entry.uri)
     assert read_res.manifest_kind == "dynamic"
     assert read_res.text is not None and "allowed-tools" not in read_res.text
+    assert frontmatter.loads(read_res.text)["on"] == "yes"
 
     listed = await agg.mcp_skills.list_files("dyn", entry.uri)
     assert listed.manifest_kind == "dynamic"
@@ -826,3 +830,47 @@ async def test_failed_refresh_preserves_last_good_catalog_and_recovers() -> None
     server.list_pages[None] = ListSkillsResult(skills=[v2])
     listed = await agg.mcp_skills.list_skills("s1")
     assert [s.uri for s in listed.skills] == [v2.uri]
+
+
+@pytest.mark.asyncio
+async def test_registry_refresh_drops_previews_but_keeps_loaded_skill_text() -> None:
+    previewed, previewed_files = _entry(
+        "previewed",
+        "---\nname: previewed\ndescription: d\n---\nold\n",
+        frontmatter={"name": "previewed", "description": "d"},
+        dynamic=True,
+    )
+    loaded, loaded_files = _entry(
+        "loaded",
+        "---\nname: loaded\ndescription: d\n---\nold\n",
+        frontmatter={"name": "loaded", "description": "d"},
+        dynamic=True,
+    )
+    server = _FakeServer(
+        list_pages={None: ListSkillsResult(skills=[previewed, loaded])},
+        skills_by_uri={previewed.uri: previewed, loaded.uri: loaded},
+        resources={u: (v, "text/markdown") for u, v in (previewed_files | loaded_files).items()},
+    )
+    runtime = _FakeAggregator({"srv": server}).mcp_skills
+    await runtime.read_skill_or_file("srv", uri=loaded.uri)
+    await runtime.preview_skill_markdown("srv", previewed.uri)
+    for entry in (previewed, loaded):
+        server.resources[entry.uri] = (
+            f"---\nname: {entry.frontmatter['name']}\ndescription: d\n---\nnew\n",
+            "text/markdown",
+        )
+
+    runtime.mark_stale("srv")
+    await runtime.list_skills("srv")
+
+    assert "new" in await runtime.preview_skill_markdown("srv", previewed.uri)
+    assert "old" in await runtime.preview_skill_markdown("srv", loaded.uri)
+
+
+@pytest.mark.asyncio
+async def test_unreachable_server_is_not_reported_as_lacking_skills() -> None:
+    aggregator = _FakeAggregator({"srv": _FakeServer()})
+    aggregator.cached_capabilities = lambda server_name: None  # type: ignore[method-assign]
+
+    with pytest.raises(McpSkillError, match="is unavailable"):
+        await aggregator.mcp_skills.list_skills("srv")

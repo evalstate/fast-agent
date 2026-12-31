@@ -107,15 +107,21 @@ including when you run with `--home <dir>`. If `FAST_AGENT_HOME` is not set,
 `~/.fast-agent/fast-agent.yaml` is used as the global plugin layer when it
 exists.
 
-Only the global file's `plugins` block is merged; other settings still come
-from the normal active config. Global plugins are loaded from the global
+The global file contributes `plugins` and [on-demand MCP servers](../mcp/client-servers.md#global-shortcuts-for-connect).
+Other settings come from the active config. Global plugins are loaded from the global
 `plugins/` directory, while project plugins are loaded from the active
 environment's `plugins/` directory. This allows a central set of slash commands
 to be available across projects while still letting each project enable
 additional plugins.
 
-Project plugin commands override global commands with the same name. Inline
-`commands:` entries in the active config override both.
+If the same plugin is enabled globally and in the project, only the project
+copy supplies commands, tools, and `post_user_turn`. Removing or renaming a
+command in the project copy does not bring back the old global command.
+`tool_call_review` is different: the global reviewer stays active unless the
+project copy declares its own reviewer.
+
+When different plugins register the same command, the project command wins.
+Inline `commands:` entries in the active config override both.
 
 Plugin-specific configuration can be stored under `plugins.config`:
 
@@ -154,6 +160,11 @@ commands:
 Handlers use the same async command-action API as inline `commands:` entries.
 Relative handler paths resolve from the plugin directory, so published plugins
 can be moved between environments without editing command paths.
+
+A plugin tool accepting `ctx: PluginToolContext` can check `ctx.local_shell_enabled`
+before launching local commands. It is false without shell access or when execution
+is delegated to a remote or client runtime. This is a capability signal for trusted
+plugins, not a sandbox for plugin code.
 
 ### Post-user-turn display hooks
 
@@ -408,7 +419,24 @@ For publication, add the plugin directory under the card-packs repository's
 
 ## Interactive pickers
 
-In a TUI command, use `with ctx.terminal_interaction():` around both the
+When `ctx.run_sheet` is available, prefer a native Live sheet. Both scrollback and
+fullscreen own input, layout, and redraws for the lifetime of the sheet. Implement
+`frame()` and `handle(event)` from `fast_agent.ui.live.sheet_host.InteractiveSheet`.
+Return a `SheetStep(done=True, result=...)` to finish. Cancellation returns `None`;
+do not open another picker in that case. Import Live modules only on this path
+if your plugin supports older hosts:
+
+```python
+run_sheet = getattr(ctx, "run_sheet", None)
+if run_sheet is not None:
+    from fast_agent.ui.live.sheet_host import ListItem, ListSheet
+
+    choice = await run_sheet(
+        ListSheet(title="Choose", items=[ListItem(key="one", label="One", value=1)])
+    )
+```
+
+For a standalone terminal picker instead, use `with ctx.terminal_interaction():` around both the
 **construction** and the **run** of each terminal picker. The live display owns
 stdin and screen updates outside this block. Keep searches, network calls, and
 result formatting outside it so the host stays responsive.

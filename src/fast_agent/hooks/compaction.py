@@ -122,6 +122,7 @@ async def _auto_compact_history(ctx: "HookContext", *, mid_turn: bool) -> None:
         result = await compact_conversation(
             agent,
             settings=settings,
+            summary_tools=getattr(ctx.runner, "last_llm_tools", None),
             recent_tool_exchanges=MID_TURN_RECENT_TOOL_EXCHANGES if mid_turn else None,
             pending_context_tokens=_pending_context_tokens(ctx, mid_turn=mid_turn),
             on_start=announce,

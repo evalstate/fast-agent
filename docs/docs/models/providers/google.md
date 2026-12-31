@@ -15,6 +15,8 @@ Google models have support for attaching YouTube URLs for video and transcript u
 Gemini models that support Grounding with Google Search can also use provider-side web search via
 the standard `web_search` model-string option.
 
+## Gemini Developer API
+
 **YAML Configuration:**
 
 ```yaml
@@ -26,33 +28,44 @@ google:
 
 - `GOOGLE_API_KEY`: Your Google API key
 
-The generic `gemini` alias selects Gemini 3.8 Flash (`gemini38`, `gemini38flash`, or
-`gemini3.8flash`). Explicit older aliases, including `gemini37flash`, `gemini35flash`, and
-`gemini3flash`, retain their original models.
+Both `gemini` and `helium` select Gemini Helium (`google.gemini-helium`).
+Helium replaces Hydrogen in the picker. Use `hydrogen` to select Hydrogen explicitly,
+or `gemini38`, `gemini38flash`, or `gemini3.8flash` for Gemini 3.8 Flash.
 
 Gemini 3.8 Flash capabilities were verified against the official [Gemini model page](https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash),
 [Vertex model page](https://cloud.google.com/vertex-ai/generative-ai/docs/models/gemini/3-8-flash),
 [migration guide](https://ai.google.dev/gemini-api/docs/latest-model), and
 [pricing](https://ai.google.dev/gemini-api/docs/pricing#gemini-3.8-flash) on September 5, 2026.
 
-## Gemini 4 (native API)
+## Google Cloud Vertex AI
+
+To use Gemini with Google Cloud credentials, see the [Vertex AI provider guide](vertex.md).
+`google-vertex.gemini` defaults to Neon, while bare `gemini` selects Helium on
+the Developer API unless you enable the legacy Vertex redirect.
+
+## Gemini Helium and Gemini 4 (native API)
 
 | Native model | Short alias | Thinking levels | Default thinking |
 | --- | --- | --- | --- |
+| [`google.gemini-helium`](https://aistudio.google.com/docs/models/gemini-helium) | `helium` | minimal, low, medium, high, xhigh | high |
 | [`google.gemini-4-neon`](https://aistudio.google.com/docs/models/gemini-4-neon) | `neon` | low, medium, high, xhigh | high |
 | [`google.gemini-4-argon`](https://aistudio.google.com/docs/models/gemini-4-argon) | `argon` | low, medium, high | medium |
 | [`google.gemini-4-hydrogen`](https://aistudio.google.com/docs/models/gemini-4-hydrogen) | `hydrogen` | low, medium, high, xhigh | high |
 | [`google.gemini-4-carbon`](https://aistudio.google.com/docs/models/gemini-4-carbon) | `carbon` | low, medium, high | medium |
 
 ```bash
+fast-agent go --model 'helium?reasoning=minimal'
 fast-agent go --model 'neon?reasoning=xhigh'
 fast-agent go --model 'argon?reasoning=low'
 fast-agent go --model 'google.gemini-4-hydrogen?reasoning=xhigh'
 fast-agent go --model 'carbon?web_search=on'
 ```
 
-All four accept text, images, audio, video and PDFs, return text, and support function calling,
-JSON Schema output, Google Search grounding and Flex. They share a **1,048,576-token window
+Helium succeeds Hydrogen. Its API ID is `gemini-helium` (without `4`).
+`gemini-4-helium` and `google.gemini-4-helium` also resolve to the new ID.
+
+All five accept text, images, audio, video and PDFs, return text, and support function calling,
+JSON Schema output and Google Search grounding. All five support Flex on the Developer API only. They share a **1,048,576-token window
 for input and output combined**. fast-agent uses a 65,536-token output limit by default;
 a single non-streaming hop on Argon or Carbon is limited to 32,768. The separate
 [long decode](https://aistudio.google.com/docs/long-decode?generate-content=true) capability
@@ -60,14 +73,26 @@ does not make 1M the default output budget. Neon is paid-tier only (no Free tier
 rather than sampling controls or a numeric thinking budget.
 
 The native provider uses `generateContent` / `streamGenerateContent`, not a chat-completions
-proxy or a server-stored Interactions session. fast-agent keeps the Gemini Developer API on
-`v1beta` for compatibility with preview models and beta features. To opt into a different
-version, set `GOOGLE_GENAI_API_VERSION` (subject to model availability on that version).
+proxy or a server-stored Interactions session. fast-agent uses the Google GenAI SDK's
+default Gemini Developer API version (`v1` in SDK 3.x). For preview models or features
+that require the beta endpoint, set `GOOGLE_GENAI_API_VERSION=v1beta`.
 Copilot routes have [separate credentials and capabilities](copilot.md).
 
 **Tracing:** The current OpenTelemetry Google instrumentor requires `google-genai <3`;
 it skips SDK-level Google spans with SDK 3.4. fast-agent's agent and MCP spans do not
 depend on that instrumentor.
+
+## Resuming tool calls
+
+Native Google sessions and JSON history saves keep Gemini's opaque
+[thought signatures](https://aistudio.google.com/docs/thought-signatures?generate-content=true)
+with the original model parts. This lets Gemini accept a pending tool result after a reload
+or model switch, even before the next user prompt. Treat saved JSON as sensitive.
+ATIF traces are for diagnostics, not a substitute for resumable history.
+
+If an older transcript lacks signatures, or you edited the signed message, start a
+new user turn rather than continuing with just the tool result. Check whether the tool
+already ran before retrying it.
 
 ## Reasoning, search, and multimodal input
 
@@ -123,8 +148,8 @@ Flex targets latency-tolerant work and may take 1–15 minutes. Fast-agent uses 
 stream/request timeout by default while Flex is selected; an explicit `streaming_timeout` query
 still takes precedence. Capacity errors such as HTTP 503 remain retryable.
 
-Developer API requests use Google's native `serviceTier: flex` field. Vertex Flex requires the
-`global` location and uses the documented Vertex shared/Flex routing headers with API version `v1`.
+Developer API requests use Google's native `serviceTier: flex` field. For Google Cloud,
+see [Vertex service tiers and caching](vertex.md#service-tiers-and-caching).
 
 | Period | Input | Output including thinking | Cached input | Cache storage |
 | --- | ---: | ---: | ---: | ---: |

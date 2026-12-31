@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import random
+import re
 import time
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
@@ -29,6 +30,7 @@ from mcp_types import (
 )
 from pydantic import ValidationError
 
+import fast_agent.trace as trace
 from fast_agent.constants import MCP_TASKS_BLOCK_META
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.integrations.herdr_lifecycle import herdr_blocked
@@ -41,6 +43,10 @@ from fast_agent.mcp.background_wake import (
 )
 from fast_agent.mcp.elicitation_handlers import display_url_elicitations_now
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+from fast_agent.mcp.tasks_context import interactive_task_detach_enabled
+from fast_agent.mcp.tasks_context import (
+    use_interactive_task_detach as use_interactive_task_detach,
+)
 from fast_agent.mcp.tasks_extension import (
     CANCEL_TASK_RESULT_ADAPTER,
     GET_TASK_RESULT_ADAPTER,
@@ -95,25 +101,11 @@ mcp_task_call_mode: ContextVar[TaskCallMode] = ContextVar(
     "fast_agent_mcp_task_call_mode", default="detach_on_timeout"
 )
 
-_interactive_detach_aggregator: ContextVar[object | None] = ContextVar(
-    "fast_agent_interactive_task_detach_aggregator", default=None
-)
-
 type TaskProgressCallback = Callable[[float, float | None, str | None], Awaitable[None]]
 
 _mcp_task_progress_callback: ContextVar[TaskProgressCallback | None] = ContextVar(
     "fast_agent_mcp_task_progress_callback", default=None
 )
-
-
-@contextmanager
-def use_interactive_task_detach(aggregator: object | None) -> Generator[None]:
-    """Opt ``aggregator`` into detaching long-running MCP tasks during an interactive turn."""
-    token = _interactive_detach_aggregator.set(aggregator)
-    try:
-        yield
-    finally:
-        _interactive_detach_aggregator.reset(token)
 
 
 @contextmanager
@@ -495,6 +487,15 @@ class TaskInboxItem:
     input_keys: tuple[str, ...] = ()
 
 
+def _trace_task(phase: str, task: TaskEntry | TaskInboxItem) -> None:
+    # Remote task IDs are bearer credentials. Only export the local handle,
+    # including on resume where the handle comes from a persisted snapshot.
+    if not trace.enabled() or not re.fullmatch(r"task-[0-9]+", task.handle):
+        return
+    status = "expired" if isinstance(task, TaskEntry) and task.expired else task.status
+    trace.note(f"mcp.task.{phase}", handle=task.handle, status=status)
+
+
 def format_task_messages(items: Sequence[TaskInboxItem]) -> str:
     """Render queued task updates as one user message for the model (opaque handles only)."""
     blocks: list[str] = [TASK_MESSAGE_PREAMBLE]
@@ -788,6 +789,7 @@ class McpTaskManager(WakeSource):
         )
         self._entries[handle] = entry
         self._by_remote[remote_key] = handle
+        _trace_task("created", entry)
         return entry
 
     def _apply_common_fields(
@@ -923,9 +925,12 @@ class McpTaskManager(WakeSource):
             return False
         entry.pending_push_state = None
         try:
-            return await self._apply_task_state(
+            applied = await self._apply_task_state(
                 entry, pending, interactive=interactive, requests=requests
             )
+            if applied:
+                _trace_task("pushed", entry)
+            return applied
         except BaseException:
             # Keep the pushed result for a retry if validation was interrupted or hit a transport error.
             if entry.pending_push_state is None and not entry.is_terminal:
@@ -953,7 +958,8 @@ class McpTaskManager(WakeSource):
             return
         if entry.pending_push_state is not None:
             return  # A queued CompletedTask outranks any late non-terminal notification.
-        self._apply_non_completed_state(entry, params)
+        if self._apply_non_completed_state(entry, params):
+            _trace_task("pushed", entry)
 
     def _enqueue_item(self, entry: TaskEntry, item: TaskInboxItem) -> None:
         if entry.consumed:
@@ -965,6 +971,7 @@ class McpTaskManager(WakeSource):
             if evicted is not None and evicted.is_terminal:
                 evicted.consumed = True  # Let _prune_consumed_terminal_entries reclaim it.
         self._inbox.append(item)
+        _trace_task("queued", item)
         self._recompute_wake()
         self._sync_notification_count()
 
@@ -1051,6 +1058,7 @@ class McpTaskManager(WakeSource):
             reason, remote_task_id=entry.remote_task_id, handle=entry.handle
         )
         self._state_changed(entry)
+        _trace_task("expired", entry)
 
     def _expire_if_ttl_elapsed(self, entry: TaskEntry) -> bool:
         """TTL backstop: expire a task still unfinished after its latest observed TTL elapsed."""
@@ -1078,10 +1086,11 @@ class McpTaskManager(WakeSource):
             return
         if entry.watcher_task is not None and not entry.watcher_task.done():
             return
-        entry.watcher_task = asyncio.create_task(
-            self._watch_loop(entry),
-            name=f"mcp-task-watcher:{entry.handle}",
-        )
+        with trace.background():
+            entry.watcher_task = asyncio.create_task(
+                self._watch_loop(entry),
+                name=f"mcp-task-watcher:{entry.handle}",
+            )
 
     async def _stop_watcher(self, entry: TaskEntry) -> None:
         """Cancel and await ``entry``'s background watcher so only one loop polls the task."""
@@ -1187,7 +1196,10 @@ class McpTaskManager(WakeSource):
             await self._drain_pending_push(entry, interactive=interactive, requests=requests)
         # Discard a stale poll response if state advanced while awaiting the RPC.
         if not entry.is_terminal and entry.state_seq == seq_before:
-            await self._apply_task_state(entry, result, interactive=interactive, requests=requests)
+            if await self._apply_task_state(
+                entry, result, interactive=interactive, requests=requests
+            ):
+                _trace_task("polled", entry)
 
     async def refresh_task(self, handle: str, *, interactive: bool = True) -> TaskEntry:
         """Fetch latest task state from the server once and update the local entry."""
@@ -1406,6 +1418,7 @@ class McpTaskManager(WakeSource):
         except MCPError as exc:
             raise self._redacted_error(entry, exc) from exc
         entry.cancellation_requested = True
+        _trace_task("cancel_requested", entry)
         entry.last_updated_at = datetime.now(timezone.utc).isoformat()
         try:
             await self.refresh_task(handle, interactive=True)
@@ -1442,6 +1455,8 @@ class McpTaskManager(WakeSource):
         entry = self._entries.get(handle)
         if entry is None or not entry.is_terminal:
             return
+        if not entry.consumed:
+            _trace_task("acknowledged", entry)
         entry.consumed = True
         self._drop_queued_for_handle(handle)
         self._recompute_wake()
@@ -1581,6 +1596,7 @@ class McpTaskManager(WakeSource):
                     )
 
         self._entries[handle] = entry
+        _trace_task("resumed", entry)
         if not entry.is_terminal:
             self._by_remote[(canonical_server, remote_task_id)] = handle
         # Keep handle counter ahead of any restored task-<n> handles.
@@ -1625,6 +1641,7 @@ class McpTaskManager(WakeSource):
         self._wake.clear()
         self._sync_notification_count()
         for item in items:
+            _trace_task("delivered", item)
             entry = self._entries.get(item.handle)
             if entry is not None and entry.is_terminal:
                 entry.consumed = True
@@ -1809,6 +1826,7 @@ class TasksClientExtension(ClientExtension):
         entry.last_poll_error = safe_err
         if can_detach:
             task_manager.start_background_watcher(entry.handle)
+            _trace_task("detached", entry)
             return McpTaskDetached(entry)
         return McpTaskPollError(
             entry.handle,
@@ -1836,7 +1854,7 @@ class TasksClientExtension(ClientExtension):
         can_detach = (
             aggregator is not None
             and mcp_task_call_mode.get() == "detach_on_timeout"
-            and _interactive_detach_aggregator.get() is aggregator
+            and interactive_task_detach_enabled(aggregator)
             and raw_server_name is not None
             and aggregator.holds_persistent_connection(raw_server_name)
         )
@@ -1854,7 +1872,7 @@ class TasksClientExtension(ClientExtension):
             if (
                 not entry.is_terminal
                 and aggregator is not None
-                and _interactive_detach_aggregator.get() is aggregator
+                and interactive_task_detach_enabled(aggregator)
                 and raw_server_name is not None
                 and aggregator.holds_persistent_connection(raw_server_name)
             ):
@@ -1866,6 +1884,7 @@ class TasksClientExtension(ClientExtension):
             ) from exc
         if not finished:
             task_manager.start_background_watcher(entry.handle)
+            _trace_task("detached", entry)
             raise McpTaskDetached(entry)
 
         task_manager.acknowledge_terminal(entry.handle)

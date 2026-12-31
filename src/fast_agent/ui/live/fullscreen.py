@@ -8,6 +8,7 @@ import re
 import select
 import selectors
 import signal
+import socket
 import sys
 import time
 from codecs import getincrementaldecoder
@@ -19,6 +20,8 @@ from textual.app import App
 from fast_agent.ui.startup_screen import ENTER_SCREEN, LEAVE_SCREEN, startup_screen
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from textual.driver import Driver
     from textual.message import Message
 
@@ -40,6 +43,19 @@ def _build_hangup_safe_linux_driver_class() -> type[Driver] | None:
     except Exception:
         return None
 
+    class _FullscreenXTermParser(XTermParser):
+        def _sequence_to_key_events(
+            self, sequence: str, alt: bool = False
+        ) -> Iterable[textual_events.Key]:
+            # Textual 8.2.8 drops Alt from ESC CR/LF and misreads xterm
+            # modifyOtherKeys as Kitty text. Match complete key sequences
+            # here so Textual still handles split reads, lone ESC and paste.
+            if sequence in ("\x1b\r", "\x1b\n", "\x1b[27;3;13~"):
+                return (textual_events.Key("alt+enter", None),)
+            if sequence == "\x1b[27;2;13~":
+                return (textual_events.Key("shift+enter", None),)
+            return super()._sequence_to_key_events(sequence, alt=alt)
+
     class _HangupSafeLinuxDriver(LinuxDriver):
         """LinuxDriver subclass with PTY-hangup safety and reliable TIOCGWINSZ/SIGWINCH sync."""
 
@@ -48,6 +64,7 @@ def _build_hangup_safe_linux_driver_class() -> type[Driver] | None:
             self._image_probe = (
                 self._app.image_probe if isinstance(self._app, FullscreenApp) else None
             )
+            self._input_wakeup: socket.socket | None = None
             self._hung_up: bool = False
             self._suspended: bool = False
             self._loop: asyncio.AbstractEventLoop | None = None
@@ -230,9 +247,27 @@ def _build_hangup_safe_linux_driver_class() -> type[Driver] | None:
                 return
             super().close()
 
+        def disable_input(self) -> None:
+            # Textual sets exit_event and joins the reader synchronously. Wake
+            # select() first; the event alone can't interrupt its idle timeout.
+            if (wakeup := self._input_wakeup) is not None:
+                wakeup.close()
+            super().disable_input()
+
         def run_input_thread(self) -> None:
+            # Each resume starts a new thread, so don't reuse a closed wakeup.
+            reader, writer = socket.socketpair()
+            with reader, writer:
+                self._input_wakeup = writer
+                try:
+                    self._read_input(reader)
+                finally:
+                    self._input_wakeup = None
+
+        def _read_input(self, wakeup: socket.socket) -> None:
             selector = selectors.SelectSelector()
             try:
+                selector.register(wakeup, selectors.EVENT_READ)
                 selector.register(self.fileno, selectors.EVENT_READ)
             except (OSError, ValueError):
                 selector.close()
@@ -241,7 +276,7 @@ def _build_hangup_safe_linux_driver_class() -> type[Driver] | None:
 
             fileno = self.fileno
             event_read = selectors.EVENT_READ
-            parser = XTermParser(self._debug)
+            parser = _FullscreenXTermParser(self._debug)
 
             def dispatch(event: Message) -> None:
                 # A late CSI 48 reply from Stream can span reads or include subparameters.
@@ -284,7 +319,9 @@ def _build_hangup_safe_linux_driver_class() -> type[Driver] | None:
                         apc_carry = ""
                         for ev in parser.feed(carry):
                             dispatch(ev)
-                    for _idx, (_key, mask) in enumerate(ready):
+                    for key, mask in ready:
+                        if key.fileobj is wakeup:
+                            return
                         if mask & event_read:
                             try:
                                 raw = os.read(fileno, 4096)

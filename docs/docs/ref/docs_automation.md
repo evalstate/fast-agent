@@ -23,7 +23,7 @@ uv run scripts/docs.py assess
 ```
 
 - `generate` refreshes `_generated/` from the Python source tree.
-- `assets` verifies committed interactive docs assets, including vendored asciinema player files.
+- `assets` refreshes the cast index and verifies interactive docs assets, including the vendored player.
 - `social` renders per-page Open Graph PNGs from HTML using `google-chrome`.
 - `build` verifies the committed social PNGs exist, then runs a strict Zensical build.
 - `screenshot` captures the built local site and the live site for visual comparison with
@@ -53,107 +53,66 @@ embedded in docs:
 
 ```bash
 uv run scripts/docs_terminal_capture.py \
-  --command "uvx fast-agent-mcp@latest --help" \
-  --output docs/docs/ref/terminal-uvx.svg
+  --command "fast-agent check models --for-model haiku,deepseek" \
+  --title "Model requirements" \
+  --output docs/docs/ref/terminal-model-requirements.svg
 ```
 
 The script uses a pseudo-terminal through `script(1)` when available, then renders the captured ANSI
 output with Rich. This makes CLI examples reproducible while still looking close to what users see
 in a terminal.
 
-Example output:
+Use a clean environment with no provider credentials. This example shows which environment
+variables two models need, without making a model request. Use a cast instead for interactive
+sessions or output that repaints lines.
 
-![Terminal capture](terminal-fast-agent-go.svg)
+![Model requirements for Haiku and DeepSeek in a clean environment](terminal-model-requirements.svg)
 
 ## Interactive Terminal Assets
 
-Use `scripts/docs_assets.py` through the docs wrapper for interactive asciinema casts:
+The site plays checked-in `.cast` files with a vendored player. Normal builds
+don't need a model, a running server or recording tools. To refresh a demo,
+install `asciinema` (v2) and `tmux`, then run from the checkout:
 
 ```bash
-uv run scripts/docs.py assets
-uv run scripts/docs.py assets-record tui-shell
-uv run scripts/docs.py cast-build tui-shell
-uv run scripts/docs.py cast-build model-picker
-uv run scripts/docs.py cast-build skills-direct-install
-uv run scripts/docs.py cast-build skills-slash-commands
-uv run scripts/docs.py cast-build skills-over-mcp
-uv run scripts/docs.py cast-build mcp-tool-schema
-uv run scripts/docs.py cast-build hf-image-generation
-uv run scripts/docs.py cast-check
+uv run scripts/docs.py assets list          # scenarios and embed counts
+uv run scripts/docs.py cast-build tui-shell # record one scenario
+uv run scripts/docs.py assets              # refresh the index after editing embeds
+uv run scripts/docs.py cast-check          # check the committed assets and index
 ```
 
-The `tui-shell` scenario records `fast-agent` starting with shell access and a visible model
-selection, sends a short prompt, then runs `! git status` from inside the TUI. Recording requires
-`asciinema` and `tmux`; normal docs builds only need the committed `.cast` files and the vendored
-player assets. `cast-build` is an alias for recording a named cast. `cast-check` verifies the
-committed player support files, all embedded `.cast` references, and the internal recording index.
-That index is committed at `docs/docs/assets/asciinema-index.json`; use it to review which terminal
-recordings are present, where each one is embedded, the cast dimensions/timing, and the command that
-regenerates it.
-The `model-picker` scenario records `fast-agent go --live --model` opening the startup sheet, then
-navigates the provider/model lists with arrow keys.
-The skills scenarios record direct install and update-check flows from a temporary local git
-repository, using either CLI commands or `/skills` slash commands in the TUI.
-The `skills-over-mcp` scenario connects to `https://huggingface.co/mcp`, selects
-the `hf` MCP-backed registry, searches the registry, and installs a skill whose
-bytes are SHA-256-checked against the selected server's manifest. This
-demonstrates integrity checking, not publisher authentication or a safety
-endorsement; record only against a server you trust. Override
-`FAST_AGENT_SKILLS_MCP_DEMO_SERVER` to record against a local server compatible
-with the pinned SEP-2640 draft.
-The `mcp-tool-schema` scenario requires a Hugging Face MCP server running at
-`http://localhost:3000/mcp`, connects to it as `hf`, and runs
-`/tools hf__hf_whoami` to show both its input schema and declared structured
-output schema. Override `FAST_AGENT_TOOL_SCHEMA_DEMO_SERVER` when the server is
-available at a different URL.
-The `hf-image-generation` scenario records the Hugging Face dynamic Space flow with halfcell
-terminal-image rendering so the generated image is captured as ordinary terminal cells. It is more
-service-dependent than the other casts; use it when intentionally refreshing the image-viewer demo.
+`cast-build` is an alias for `assets-record`. The default recordings exercise
+the local CLI with temporary workspaces and sample data. They don't require
+account credentials. Choose the scenario by what you want to show:
 
-A2A recordings are managed by the A2A docs pipeline because the deterministic recordings share the
-fake A2A server and generated snippets:
+| Scenario | What it records |
+| --- | --- |
+| `tui-history` | Recall a prompt, filter history with **Ctrl+R** and edit the match without sending it. |
+| `tui-transcript` | Focus the transcript with **Shift+↑** and open the search and Python call for a local Hugging Face fixture. |
+| `tui-tools` | Filter the local catalog with **Ctrl+F** and add a tool definition to the draft without invoking the tool. |
+| `tui-shell` | Review Git changes, check inference with **F4**, then copy shell output into a draft. |
+| `model-picker` | Filter for `sol`, tune reasoning, context and compaction, then save `sol-focus` with placeholder credentials. |
+| `llamacpp-quickstart` | Start a chat with `fast-agent local`. Requires one active llama.cpp model on port `9931` or `8080`. The recorder warms up the model first. |
+| `llamacpp-local` | Connect through **My Models** and translate a greeting. Requires one model on `http://localhost:19931` (see [SSH forwarding](../models/providers/llamacpp.md#connect-through-ssh)). A separate prompt warms it up before capture. |
+| `skills-direct-install`, `skills-slash-commands` | Install and check for updates from a temporary Git repository using the CLI or fullscreen Live. |
+| `skills-over-mcp` | Browse and install from a local SEP-2640 server. The manifest digest checks integrity, not publisher identity. |
+| `mcp-tool-schema` | Browse `/tools` and inspect the input and output schemas of `hf__hf_whoami`. |
+| `hf-image-generation` | Replay an alpine landscape through a local MCP server and scripted model, then inspect transport activity. Half-cell rendering preserves the image in terminal cells. |
+| `elicitation-sandbox` | Review and submit a simulated sandbox request without provisioning infrastructure. |
+| `mcp-inspect-legacy` | Inspect session and health information on a local legacy Streamable HTTP connection. |
 
-```bash
-uv run scripts/a2a_docs_pipeline.py record
-```
+The [A2A guides](../a2a/client.md) have a separate batch recorder:
+`uv run scripts/a2a_docs_pipeline.py record`. It needs `curl`, `jq` and free
+loopback ports `41241` and `41242`. This refreshes both A2A casts and the index;
+use `generate` separately to update the example snippets. See
+`docs/docs/assets/asciinema-index.json` for the recording commands, dimensions
+and pages that embed each cast.
 
-`record` refreshes the deterministic A2A casts as a batch and updates the shared asciinema index.
-
-By default, cast recordings stop by killing the tmux session after the final demonstrated action,
-so the user-facing recording does not show a trailing `/exit`. Set
-`FAST_AGENT_TUI_DEMO_SHOW_EXIT=1` when you explicitly want the exit command included.
-Cast recordings also set `TUI__COMPLETION_MENU_RESERVED_LINES=4` by default to keep the prompt
-area compact; override it when a recording needs to demonstrate completion menus.
-The recording driver sets `FAST_AGENT_HOME` to a temporary directory with a tiny config file so
-project-local config, implicit cards, sessions, and permission-store state from the repository
-`.fast-agent` are not loaded. It runs `fast-agent` from a throwaway demo git repository rather than
-the docs checkout. It also unsets `FAST_AGENT_HOME`, `FAST_AGENT_RUNTIME_HOME`, and
-`VIRTUAL_ENV` to avoid environment overrides and `uv` active-environment warnings, and sets
-`FAST_AGENT_KEYRING_NOTICE=0` so the one-time OS keyring probe message does not appear in committed
-casts.
-
-The default recording command is:
-
-```bash
-fast-agent -x --model deepseek
-```
-
-Override it for local refreshes with:
-
-```bash
-FAST_AGENT_TUI_DEMO_MODEL=sonnet uv run scripts/docs.py assets-record tui-shell
-FAST_AGENT_TUI_DEMO_COMMAND="fast-agent -x --model deepseek" uv run scripts/docs.py assets-record tui-shell
-```
-
-For image-output refreshes, prefer a small halfcell render and a landscape prompt with broad shapes:
-
-```bash
-uv run scripts/docs.py cast-build hf-image-generation
-```
-
-Override `FAST_AGENT_HF_IMAGE_DEMO_COMMAND`, `FAST_AGENT_HF_IMAGE_DEMO_PROMPT`,
-`FAST_AGENT_HF_IMAGE_DEMO_RESPONSE_WAIT`, or the `LOGGER__TERMINAL_IMAGES__WIDTH`/`HEIGHT`
-environment variables when the service or model needs a different prompt, timing, or image size.
+Before publishing, replay the cast in the built guide. Choose a
+`data-fa-asciinema-poster` time when the feature is fully visible, not halfway
+through typing. Check both **Light** and **Dark**, including the last frame.
+Review the raw recording for private paths, credentials and unexpected terminal
+output, even if they aren't visible in the poster.
 
 ## Social Cards
 

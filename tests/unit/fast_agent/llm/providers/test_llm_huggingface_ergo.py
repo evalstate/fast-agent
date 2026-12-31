@@ -10,7 +10,6 @@ from fast_agent.config import HuggingFaceSettings, Settings
 from fast_agent.context import Context
 from fast_agent.llm.model_database import ModelDatabase
 from fast_agent.llm.model_factory import ModelFactory
-from fast_agent.llm.model_selection import ModelSelectionCatalog
 from fast_agent.llm.provider.openai.llm_huggingface import HuggingFaceLLM
 from fast_agent.llm.provider_types import Provider
 from fast_agent.types import RequestParams
@@ -61,16 +60,10 @@ def test_ergo_alias_resolves_and_shapes_default_request() -> None:
     assert "application/pdf" not in params.tokenizes
 
 
-def test_ergo_appears_at_top_of_hf_model_picker() -> None:
-    hf_entries = ModelSelectionCatalog.list_entries(provider=Provider.HUGGINGFACE)
-    assert hf_entries
-    assert hf_entries[0].alias == "ergo"
-    assert hf_entries[0].model == "hf.Amazon-FMR/Ergo:amazon-bedrock"
-
+def test_ergo_appears_in_hf_model_picker() -> None:
     options = model_options_for_provider(build_snapshot(), Provider.HUGGINGFACE, source="curated")
-    assert options
-    assert options[0].preset_token == "ergo"
-    assert options[0].spec == "hf.Amazon-FMR/Ergo:amazon-bedrock"
+    ergo = next(option for option in options if option.preset_token == "ergo")
+    assert ergo.spec == "hf.Amazon-FMR/Ergo:amazon-bedrock"
 
 
 def test_ergo_explicit_max_tokens_and_clamping() -> None:

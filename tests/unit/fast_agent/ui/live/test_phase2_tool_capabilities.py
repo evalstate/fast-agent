@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import time
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from mcp_types import Tool
+from mcp_types import CallToolRequest, CallToolRequestParams, CallToolResult, Tool
 from rich.cells import cell_len
 
 from fast_agent.command_actions.runtime import PluginToolsState
@@ -15,8 +18,12 @@ from fast_agent.commands.tool_summaries import (
     ProviderToolSummary,
     ToolsListing,
     ToolSummary,
+    build_tools_listing,
 )
+from fast_agent.constants import FAST_AGENT_PTC_CALLS
 from fast_agent.mcp.definition_tags import ServerToolCacheState
+from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+from fast_agent.mcp.prompt_serialization import load_messages, save_messages
 from fast_agent.tools.tool_surface import (
     LARGE_STUB_TOKENS,
     ProgrammaticSurface,
@@ -24,6 +31,7 @@ from fast_agent.tools.tool_surface import (
     ToolExposure,
     ToolSurface,
 )
+from fast_agent.ui.live.command_io import build_live_tool_capability_sheet
 from fast_agent.ui.live.picker_sheets import ToolCapabilitySheet
 from fast_agent.ui.live.sheet_host import (
     CARET_SENTINEL,
@@ -264,7 +272,6 @@ def _make_sample_model(
             server_name="hf",
             mode="ttl",
             ttl_ms=300_000,
-            list_tag="a41f",
             fetched_at=time.time() - 120,
             tool_count=3,
             refreshes=1,
@@ -273,7 +280,6 @@ def _make_sample_model(
         ServerToolCacheState(
             server_name="github",
             mode="ttl",
-            list_tag="9c02",
             fetched_at=time.time() - 600,
             tool_count=1,
             stale_rejections=1,
@@ -295,6 +301,157 @@ def _make_sample_model(
         cache_states=caches,
         plugin_states=plugins,
     )
+
+
+@pytest.mark.asyncio
+async def test_live_tools_separate_signatures_and_calls_in_restored_history(tmp_path: Path) -> None:
+    _, surface = _make_sample_surface_and_listing()
+    path = str(tmp_path / "history.json")
+    save_messages(
+        [
+            PromptMessageExtended(
+                role="assistant",
+                content=[],
+                tool_calls={
+                    "direct": CallToolRequest(params=CallToolRequestParams(name="search_tools")),
+                    "cell": CallToolRequest(params=CallToolRequestParams(name="exec_sandbox")),
+                },
+            ),
+            PromptMessageExtended(
+                role="user",
+                content=[],
+                tool_results={
+                    "direct": CallToolResult(content=[]),
+                    "cell": CallToolResult(
+                        content=[],
+                        meta={
+                            FAST_AGENT_PTC_CALLS: [
+                                {
+                                    "id": "cell::ptc-1",
+                                    "tool": "hf__get_repo_file",
+                                    "function": "get_repo_file",
+                                },
+                                {
+                                    "id": "cell::ptc-2",
+                                    "tool": "hf__get_repo_file",
+                                    "function": "get_repo_file",
+                                    "is_error": True,
+                                },
+                            ]
+                        },
+                    ),
+                },
+            ),
+        ],
+        path,
+    )
+    provider = SimpleNamespace(
+        _agent=lambda _name: SimpleNamespace(message_history=load_messages(path))
+    )
+
+    for name, activity, detail_lines in (
+        ("search_tools", "×1", ("Called ×1 in retained history", "direct: search")),
+        (
+            "get_repo_file",
+            "×2  ○",
+            ("Called ×2 in retained history", "Not in context: model lacks the signature"),
+        ),
+        (
+            "repo_files_diff",
+            "●",
+            ("Called ×0 in retained history", "In context: model has the signature"),
+        ),
+    ):
+        sheet = await build_live_tool_capability_sheet(provider, "main", surface_override=surface)
+        assert sheet is not None
+        sheet.handle(TextEvent(name))
+        frame = sheet.frame()
+        assert frame.rows[frame.cursor].label == name
+        assert frame.detail is not None
+        assert set(detail_lines) <= {line.plain for line in frame.detail.lines}
+        rows = layout_frame(frame, 96, max_rows=20, glyphs=resolve_glyph_set(), no_color=True)
+        # At split-pane width the routing reason may clip, but the activity must fit.
+        assert any(name in line.plain and activity in line.plain for line, _ in rows)
+
+
+def test_tool_activity_remains_visible_in_detail_when_row_badges_clip() -> None:
+    listing, surface = _make_sample_surface_and_listing()
+    tool = next(s for s in listing.programmatic if s.python_name == "repo_files_diff")
+    tool.call_count = 2
+    model = build_tool_capability_model(listing, surface, discovered={"repo_files_diff"})
+    sheet = ToolCapabilitySheet(model, initial_query="repo_files_diff")
+    frame = sheet.frame()
+
+    rows = layout_frame(frame, 96, max_rows=20, glyphs=resolve_glyph_set(), no_color=True)
+    rendered = "\n".join(line.plain for line, _ in rows)
+    assert "×2  ●" in rendered
+    assert "Discovered: search_tools returned the definition" in rendered
+    assert "In context: model has the signature" in rendered
+    assert "Called ×2 in retained history" in rendered
+
+
+def test_tool_activity_tabs_distinguish_calls_from_current_definitions() -> None:
+    listing, surface = _make_sample_surface_and_listing()
+    listing.model[0].call_count = 1
+    for tool in listing.programmatic:
+        if tool.python_name in ("get_repo_file", "repo_files_diff"):
+            tool.call_count = 2
+    sheet = ToolCapabilitySheet(build_tool_capability_model(listing, surface))
+
+    # Wrap back from All. Upfront definitions count even without a discovery event.
+    sheet.handle(KeyEvent("shift_tab"))
+    frame = sheet.frame()
+    tab = frame.tabs[frame.active_tab]
+    assert (tab.label, tab.badge) == ("in context", "2")
+    assert {r.label for r in frame.rows if r.folded is None} == {"read_text", "repo_files_diff"}
+
+    sheet.handle(KeyEvent("left"))
+    frame = sheet.frame()
+    tab = frame.tabs[frame.active_tab]
+    assert (tab.label, tab.badge) == ("called", "3")
+    assert {r.label for r in frame.rows if r.folded is None} == {
+        "exec_sandbox",
+        "get_repo_file",
+        "repo_files_diff",
+    }
+
+    # Search and state filters narrow the tab without losing the query.
+    sheet.handle(TextEvent("repo"))
+    sheet.handle(KeyEvent("ctrl_f"))  # In context
+    frame = sheet.frame()
+    assert [r.label for r in frame.rows if r.folded is None] == ["repo_files_diff"]
+    sheet.handle(KeyEvent("ctrl_f"))  # Not shown
+    frame = sheet.frame()
+    assert frame.query == "repo"
+    assert [r.label for r in frame.rows if r.folded is None] == ["get_repo_file"]
+
+
+def test_staging_is_independent_of_stub_visibility_and_state_filter() -> None:
+    sheet = ToolCapabilitySheet(_make_sample_model(draft=""))
+    assert [tab.label for tab in sheet.frame().tabs][:3] == ["all", "API", "upfront"]
+
+    def row_text(name: str) -> str:
+        lines = layout_frame(sheet.frame(), 120, max_rows=32, no_color=True)
+        return next(
+            line.plain.split("│")[0]
+            for line, _ in lines
+            if "│" in line.plain and name in line.plain.split("│")[0]
+        )
+
+    assert "●" in row_text("read_text")  # Upfront, not a discovery event.
+    sheet.handle(TextEvent("get_repo_file"))
+    assert "☐" in row_text("get_repo_file") and "○" in row_text("get_repo_file")
+    sheet.handle(KeyEvent("ctrl_space"))
+    assert "☑" in row_text("get_repo_file") and "○" in row_text("get_repo_file")
+    sheet.handle(KeyEvent("ctrl_f"))  # In context
+    assert not sheet.frame().rows
+    sheet.handle(KeyEvent("ctrl_f"))  # Not shown
+    assert "☑" in row_text("get_repo_file")
+    assert sheet.frame().query == "get_repo_file"
+    sheet.handle(KeyEvent("ctrl_f"))  # Called
+    assert not sheet.frame().rows
+    sheet.handle(KeyEvent("ctrl_f"))  # All
+    assert "☑" in row_text("get_repo_file")
 
 
 def test_tool_capabilities_module_is_toolkit_neutral() -> None:
@@ -596,6 +753,52 @@ async def test_plugin_toggle_and_mcp_cache_refresh_effects() -> None:
     assert notes_row3.folded is False
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("width", [120, 72])
+async def test_tool_detail_drag_copies_only_selected_python(
+    monkeypatch: pytest.MonkeyPatch, width: int
+) -> None:
+    from fast_agent.ui.live.model import SessionActivityStore
+    from fast_agent.ui.live.sheets import WorkbenchSheetWidget
+    from fast_agent.ui.live.workbench_app import WorkbenchApp
+
+    model = _make_sample_model()
+    entry = next(e for g in model.groups for e in g.entries if e.python_name == "list_repo_files")
+    sheet = ToolCapabilitySheet(model)
+    sheet.focus_tool(entry)
+    copied: list[str] = []
+
+    def copy(text: str, **kwargs: object) -> bool:
+        copied.append(text)
+        return True
+
+    monkeypatch.setattr("fast_agent.ui.live.workbench_app.copy_text_pure", copy)
+    monkeypatch.setattr("fast_agent.ui.live.clipboard.copy_text_pure", copy)
+    app = WorkbenchApp(store=SessionActivityStore(), default_agent="dev")
+    async with app.run_test(size=(width, 36)) as pilot:
+        task = asyncio.create_task(app.run_sheet(sheet))
+        await pilot.pause()
+        widget = app.query_one(WorkbenchSheetWidget)
+        detail = widget.query_one(".wb-sheet-detail")
+        lines = [detail.render_line(y).text for y in range(detail.size.height)]
+        start = next(i for i, line in enumerate(lines) if "async def" in line)
+        end = lines[start + 2].index("str") + 2
+        await pilot.mouse_down(detail, offset=(6, start))
+        await pilot.hover(detail, offset=(end, start + 2))
+        await pilot.mouse_up(detail, offset=(end, start + 2))
+        await pilot.pause()
+        assert copied == ["def list_repo_files(\n    *,\n    repo_id: str"]
+        if width == 120:
+            await pilot.press("ctrl+y")
+            assert copied[1:] == [entry.stub]
+            assert not task.done()
+            await pilot.press("down")
+            assert not app.screen.get_selected_text()
+        await pilot.press("escape")
+        assert await task is None
+        assert not app.screen.get_selected_text()
+
+
 def test_layout_frame_responsive_120_72_40_honest_folds_and_ansi16() -> None:
     """ToolCapabilitySheet renders cleanly at 120 (split), 72 (drawer), and 40 cols with honest folds and ANSI-16."""
     g = resolve_glyph_set("unicode")
@@ -763,8 +966,6 @@ def test_tool_sheet_tab_key_stability_mid_turn_gating_and_refresh_error() -> Non
     turn_active = False
     step_r = sheet.handle(KeyEvent("ctrl_r"))
     assert step_r.effect is not None
-    import asyncio
-
     eff = step_r.effect
 
     async def _run_refresh() -> None:
@@ -787,7 +988,7 @@ def test_tool_capability_sheet_shared_chrome_hints_badges_and_explore_enter() ->
     f = sheet.frame()
 
     # Tab counts live in SheetTab.badge, never baked into label.
-    assert all(" " not in t.label and t.badge.isdigit() for t in f.tabs)
+    assert all(not any(c.isdigit() for c in t.label) and t.badge.isdigit() for t in f.tabs)
 
     # Structured hints: no ctrl+c, no tab-switch item, truthful esc close.
     assert isinstance(f.hints, tuple) and all(isinstance(h, SheetHint) for h in f.hints)
@@ -813,3 +1014,69 @@ def test_tool_capability_sheet_shared_chrome_hints_badges_and_explore_enter() ->
     tab_before = sheet.frame().active_tab
     sheet.handle(KeyEvent("right"))
     assert sheet.frame().active_tab != tab_before
+
+
+def test_changed_ptc_tool_shows_changed_badge_and_signature_in_live_sheet() -> None:
+    """SurfaceTool.changed propagates to ToolEntry and renders 'changed' in live sheet."""
+    _, base = _make_sample_surface_and_listing()
+    surface = ToolSurface(
+        tools=tuple(
+            replace(st, seen=False, changed=True)
+            if st.python_name in ("get_repo_file", "repo_files_diff", "read_text")
+            else st
+            for st in base.tools
+        ),
+        programmatic=base.programmatic,
+    )
+    listing = build_tools_listing(SimpleNamespace(message_history=[]), surface)
+    for summary in listing.programmatic:
+        if summary.python_name == "get_repo_file":
+            summary.call_count = 2
+
+    # Propagation works from both listing+surface and surface-only paths.
+    model_from_listing = build_tool_capability_model(listing, surface)
+    model_from_surface = build_tool_capability_model(None, surface)
+    for model in (model_from_listing, model_from_surface):
+        by_py = {e.python_name: e for e in model.entries if e.python_name}
+        assert by_py["get_repo_file"].changed is True
+        assert by_py["repo_files_diff"].changed is True
+        assert by_py["read_text"].changed is True
+        assert by_py["list_repo_files"].changed is False
+
+    for name in ("get_repo_file", "repo_files_diff", "read_text"):
+        sheet = ToolCapabilitySheet(model_from_listing)
+        sheet.handle(TextEvent(name))
+        frame = sheet.frame()
+        assert frame.rows[frame.cursor].label == name
+        assert frame.rows[frame.cursor].badge == "changed"
+        rendered = layout_frame(frame, 128, max_rows=20)
+        row = next(
+            line.plain.split("│")[0]
+            for line, _ in rendered
+            if "│" in line.plain and name in line.plain.split("│")[0]
+        )
+        assert "○" in row
+        if name == "get_repo_file":
+            assert "×2" in row
+        assert frame.detail is not None
+        detail_lines = {line.plain for line in frame.detail.lines}
+        assert "Definition changed since it was shown to the model" in detail_lines
+        assert not any("in context" in line.lower() for line in detail_lines)
+
+
+def test_mcp_badge_tracks_current_validity_not_historical_stale_counts() -> None:
+    model = _make_sample_model(hf_stale=True)
+    cache = next(group.cache for group in model.groups if group.key == "hf")
+    assert cache is not None
+    cache.stale_signals = 2
+    sheet = ToolCapabilitySheet(model, intent="explore")
+
+    def badge() -> str:
+        return next(row.meta for row in sheet.frame().rows if row.key == "group:mcp:hf")
+
+    cache.fetched_at = time.monotonic() - 301
+    assert "stale" in badge()
+    cache.fetched_at = time.monotonic()
+    assert "catalog" in badge() and "stale" not in badge()
+    cache.invalidate("tools changed")
+    assert "stale" in badge()

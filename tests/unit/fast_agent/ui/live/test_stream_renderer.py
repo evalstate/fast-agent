@@ -55,6 +55,18 @@ FORBIDDEN_SEQUENCES: tuple[str, ...] = (
 )
 
 
+def test_idle_command_sheet_does_not_report_a_model_send() -> None:
+    store = SessionActivityStore()
+    store.world.phase = "sending"
+    out = io.StringIO()
+    renderer = PrimaryStreamRenderer(out, cols=100, rows=26, no_color=True)
+    renderer.render(store, elicitation_lines=[("Choose a session", True)])
+    assert "Choose a session" in out.getvalue()
+    assert "sending" not in out.getvalue()
+    renderer.render(store)
+    assert "sending" in out.getvalue()
+
+
 class VirtualVT:
     """Minimal primary-screen VT emulator for verifying differential cursor-up & scrollback."""
 
@@ -593,6 +605,43 @@ async def test_pty_exception_restores_termios_and_emits_cleanup() -> None:
 
 
 @pytest.mark.asyncio
+async def test_view_commands_are_local_even_when_invalid_or_mid_turn() -> None:
+    from unittest.mock import AsyncMock
+
+    from fast_agent.ui.live.command_io import LiveCommandIO
+    from fast_agent.ui.live.controller import LiveSessionController
+    from fast_agent.ui.live.reducer import ActivityReducer
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    session = StreamSession(store, reducer=reducer, output_stream=io.StringIO())
+    command_io = LiveCommandIO(store=store, reducer=reducer)
+    send = AsyncMock()
+    controller = LiveSessionController(store=store, reducer=reducer, send_func=send)
+    controller.attach_view(session)
+
+    async def run(command: str) -> None:
+        await controller.execute_turn(command, mode="scrollback", command_io=command_io)
+
+    await run("/view standard")
+    assert session.renderer.disclosure == "calm"
+    assert session._active_toast() == "View Mode: Standard"
+    for command in ("/view", "/view unknown", "/view\tinvalid", "/view compact extra"):
+        await run(command)
+        assert session.renderer.disclosure == "calm"
+        assert session._active_toast() == "Usage: /view clean|compact|standard|detailed"
+
+    reducer.begin_turn("busy", agent_name="agent")
+    await controller.dispatch_mid_turn_slash(
+        "/view clean", mode="scrollback", command_io=command_io
+    )
+    assert session._active_toast() == "View Mode: Clean"
+    assert not store.queued_inputs
+    assert not command_io.emitted_messages
+    send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_keybindings_and_workbench_handoff() -> None:
     stream = RecordingStream()
     store = SessionActivityStore()
@@ -600,7 +649,7 @@ async def test_keybindings_and_workbench_handoff() -> None:
     store.world.provider = "anthropic"
     store.world.model = "claude-sonnet-4-6"
     store.world.mcp_servers["fs"] = MCPServerHealth(
-        server_name="fs", state="connected", tool_count=5, call_count=2, avg_latency_ms=18.0
+        server_name="fs", state="connected", tool_count=5, tool_call_count=2, operation_count=2
     )
     turn = TurnRecord(turn_id="t1", turn_number=1, ended_at=time.monotonic())
     store.turns.append(turn)
@@ -650,7 +699,10 @@ async def test_keybindings_and_workbench_handoff() -> None:
     await asyncio.sleep(0.03)
     assert copied == ["Latest answer body"]
 
-    # F3 cycles minimal -> calm -> detail -> minimal; Ctrl+L forces redraw without changing disclosure
+    # F3 goes forward; Ctrl+L forces redraw without changing disclosure.
+    assert session.renderer.disclosure == "none"
+    await input_q.put(b"\x1bOR")
+    await asyncio.sleep(0.03)
     assert session.renderer.disclosure == "minimal"
     await input_q.put(b"\x1bOR")
     await asyncio.sleep(0.03)
@@ -658,6 +710,14 @@ async def test_keybindings_and_workbench_handoff() -> None:
     await input_q.put(b"\x0c")
     await asyncio.sleep(0.03)
     assert session.renderer.disclosure == "calm"
+
+    # Both xterm and Kitty Shift+F3 sequences step backward, including wraparound.
+    await input_q.put(b"\x1b[1;2R")
+    await asyncio.sleep(0.03)
+    assert session.renderer.disclosure == "minimal"
+    await input_q.put(b"\x1b[13;2~\x1b[1;2R")
+    await asyncio.sleep(0.03)
+    assert session.renderer.disclosure == "detail"
 
     # F4 opens Inspector in the mutable tail (never committed to scrollback); Esc closes it
     await input_q.put(b"\x1bOS")
@@ -764,6 +824,20 @@ async def test_ctrl_c_cancels_active_turn_and_double_ctrl_c_exits() -> None:
     _assert_hygiene(stream.getvalue(), stream.frames)
 
 
+def test_scrollback_decodes_sheet_detail_scroll_gestures() -> None:
+    from fast_agent.ui.live.sheet_host import detail_scroll_delta
+
+    parser = TerminalInputParser()
+    assert not parser.feed(b"\x1b[1;")
+    events = parser.feed(b"2B\x1b[1;2A\x1b[6;2~\x1b[5;2~")
+    assert [detail_scroll_delta(event, line_step=1, page_step=8) for event in events] == [
+        1,
+        -1,
+        8,
+        -8,
+    ]
+
+
 def test_input_parser_handles_chunked_utf8_and_paste() -> None:
     parser = TerminalInputParser()
     # Split a multi-byte UTF-8 char and bracketed paste marker across chunks
@@ -860,7 +934,8 @@ async def test_real_pty_return_clears_icrnl_and_submits() -> None:
 
 
 @pytest.mark.asyncio
-async def test_hc_paste_preserves_unfinished_draft_and_open_elicitation() -> None:
+@pytest.mark.parametrize("multiline", [False, True])
+async def test_hc_paste_preserves_unfinished_draft_and_open_elicitation(multiline: bool) -> None:
     """P0-6: <hc> paste + 200ms \\r must NEVER corrupt a human draft or answer an elicitation."""
     stream = RecordingStream()
     store = SessionActivityStore()
@@ -882,6 +957,7 @@ async def test_hc_paste_preserves_unfinished_draft_and_open_elicitation() -> Non
         cols=90,
         rows=24,
         no_color=True,
+        initial_multiline=multiline,
     )
 
     run_task = asyncio.create_task(session.run())
@@ -1402,8 +1478,14 @@ def test_b9_highlight_code_ansi16_lru_copy_safety_and_turn_cursor_pruning() -> N
     assert len(renderer._committed_item_ids) <= 4
 
 
-def test_b10_line_diff_skips_unchanged_prefix_and_matches_virtual_vt() -> None:
+def test_b10_line_diff_skips_unchanged_prefix_and_matches_virtual_vt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """B10: prefix/line diff reduces bytes written and matches full repaint on VirtualVT."""
+    import fast_agent.ui.live.renderers as renderers_mod
+
+    # Compare the same cursor phase even if the two paints straddle a blink.
+    monkeypatch.setattr(renderers_mod, "_flashing_cursor_visible", lambda now=None: True)
     cols, rows = 48, 22
     diff_stream = RecordingStream()
     full_stream = RecordingStream()

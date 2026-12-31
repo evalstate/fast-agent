@@ -10,6 +10,7 @@ from fast_agent.core.logging.logger import get_logger
 from fast_agent.human_input.elicitation_validation import (
     ElicitationFieldSpec as ElicitationFieldSpec,  # noqa: TC001
 )
+from fast_agent.ptc.transcript import ToolSearchSummary as ToolSearchSummary  # noqa: TC001
 from fast_agent.ui.live.hc_parser import (
     HcCommandKind as HcCommandKind,
 )
@@ -114,6 +115,28 @@ class SandboxChildCall:
     progress_current: float | None = None
     progress_total: float | None = None
     progress_message: str | None = None
+    search: ToolSearchSummary | None = None
+    cell_item_id: str = ""
+
+    @property
+    def has_result(self) -> bool:
+        return (
+            self.state not in ("queued", "running")
+            and bool(self.full_result)
+            and not self.full_result.isspace()
+        )
+
+    @property
+    def result_artifact(self) -> CopyArtifact | None:
+        if not self.has_result:
+            return None
+        name = f"{self.server_name}.{self.tool_name}" if self.server_name else self.tool_name
+        return CopyArtifact(
+            item_id=f"sandbox-child:{self.cell_item_id}:{self.call_id}:result",
+            kind="error" if self.state == "failed" else "output",
+            label=f"{name} result",
+            content=self.full_result,
+        )
 
 
 @dataclass(slots=True)
@@ -165,6 +188,7 @@ class SandboxCellItem:
     stdout_text: str = ""
     stdout_line_count: int = 0
     stdout_truncated: bool = False
+    return_text: str = ""
     return_preview: str | None = None
     error_headline: str | None = None
     error_traceback: str | None = None
@@ -173,6 +197,17 @@ class SandboxCellItem:
     attached_media: list[str] = field(default_factory=list)
     expanded: bool = False
     auto_expanded_reason: Literal["failure", "user", None] = None
+
+    @property
+    def result_artifact(self) -> CopyArtifact | None:
+        if not self.return_text:
+            return None
+        return CopyArtifact(
+            item_id=f"{self.item_id}:result",
+            kind="output",
+            label=f"sandbox {self.cell_number} result",
+            content=self.return_text,
+        )
 
     @property
     def call_count(self) -> int:
@@ -214,6 +249,7 @@ class ToolRowItem:
     progress_message: str | None = None
     expanded: bool = False
     provider_hosted: bool = False
+    search: ToolSearchSummary | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -336,6 +372,22 @@ class AssistantProseItem:
     def plain_text(self) -> str:
         return self.markdown_text
 
+    @property
+    def has_response(self) -> bool:
+        return self.copyable and bool(self.markdown_text) and not self.markdown_text.isspace()
+
+    @property
+    def response_artifact(self) -> CopyArtifact | None:
+        if not self.has_response:
+            return None
+        return CopyArtifact(
+            item_id=self.item_id,
+            kind="prose",
+            label="assistant response",
+            content=self.markdown_text,
+            language="markdown",
+        )
+
 
 @dataclass(slots=True)
 class UserPromptItem:
@@ -389,6 +441,7 @@ class LifecycleNoticeItem:
     timestamp: float = field(default_factory=time.time)
     compaction: CompactionDelta | None = None
     expanded: bool = False
+    compact_message: str | None = None
 
 
 @dataclass(slots=True)
@@ -543,6 +596,11 @@ class TurnRecord:
     phases_seen: list[LivePhase] = field(default_factory=list)
     receipt: TurnReceiptItem | None = None
     exit_code: int = 0
+    sealed_revision: int = 0
+
+    def sealed_item_identity(self) -> tuple[int, ...]:
+        """Key both the widget budget and receipt-only sync, including late updates."""
+        return (self.sealed_revision, *map(id, self.items))
 
     @property
     def is_command_turn(self) -> bool:
@@ -554,14 +612,13 @@ class MCPServerHealth:
     """Per-server summary for header badge and F4 inspector."""
 
     server_name: str
-    state: Literal["connected", "degraded", "reconnecting", "auth_expired", "disconnected"] = (
-        "connected"
-    )
-    transport: str = "stdio"
-    tool_count: int = 0
-    call_count: int = 0
-    avg_latency_ms: float | None = None
-    ping_ms: float | None = None
+    state: Literal[
+        "connected", "degraded", "reconnecting", "auth_expired", "disconnected", "on-demand"
+    ]
+    transport: str | None = None
+    tool_count: int | None = None
+    tool_call_count: int = 0
+    operation_count: int = 0
     error_message: str | None = None
 
 
@@ -618,6 +675,7 @@ class QueuedInputMessage:
     timestamp: float = field(default_factory=time.time)
     payload: Any = None
     new_turn_only: bool = False
+    compact_text: str | None = None
 
 
 @dataclass(slots=True)
@@ -738,6 +796,7 @@ class SessionActivityStore:
         self.next_sandbox_number: int = 1
         self.startup_dismissed: bool = False
         self.version: int = 0
+        self.stream_rollbacks: int = 0
         self._items_by_id: dict[str, TranscriptItem] = {}
         self._listeners: list[Callable[[int], None]] = []
 
@@ -818,6 +877,7 @@ class SessionActivityStore:
 
     def clear_transcript_data(self) -> None:
         self.turns.clear()
+        self.discovered_tools.clear()
         self.inference_turn_id = None
         self.inference_rows.clear()
         self.pre_turn_notices.clear()
@@ -861,6 +921,10 @@ class SessionActivityStore:
                             language="python",
                         )
                     )
+                for index, call in enumerate(item.calls, start=1):
+                    if child := call.result_artifact:
+                        child.label = f"sandbox {item.cell_number} #{index} {child.label}"
+                        artifacts.append(child)
                 if item.stdout_text.strip():
                     artifacts.append(
                         CopyArtifact(
@@ -870,6 +934,8 @@ class SessionActivityStore:
                             content=item.stdout_text,
                         )
                     )
+                if result := item.result_artifact:
+                    artifacts.append(result)
                 if item.error_traceback:
                     artifacts.append(
                         CopyArtifact(
@@ -892,16 +958,8 @@ class SessionActivityStore:
                             language=fence.language or None,
                         )
                     )
-                if item.markdown_text.strip():
-                    artifacts.append(
-                        CopyArtifact(
-                            item_id=item.item_id,
-                            kind="prose",
-                            label="assistant response",
-                            content=item.markdown_text,
-                            language="markdown",
-                        )
-                    )
+                if response := item.response_artifact:
+                    artifacts.append(response)
             elif isinstance(item, ToolRowItem):
                 if item.file_edit is not None and (
                     item.file_edit.full_patch or item.file_edit.diff_lines

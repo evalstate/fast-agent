@@ -177,3 +177,9 @@ leaderboard row, exactly its 95 trials on those tasks. Every pass in our runs th
 atif-scan flags high or critical has a recorded review decision; the leaderboard rows'
 flags are not reviewed. Grok Build's trajectories keep only the context after its last
 compaction, so its scans see part of most trials' history.
+
+The atif-scan 0.9.1 review covered the scored attempts in 21 historical 4.0 runs and
+two native 4.1 runs. It excluded one Sonnet 5.5 medium pass on `production-planning`:
+the agent read the database directly despite the gateway requirement. Later gateway
+use did not undo that read. The same exclusion applies to the 4.1 regrade of this trace.
+The verifier results are unchanged.

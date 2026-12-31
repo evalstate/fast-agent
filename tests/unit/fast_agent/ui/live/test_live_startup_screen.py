@@ -45,6 +45,26 @@ def test_render_startup_lines_wide_with_update_notice() -> None:
     assert all(cell_len(p) <= 90 for p in plains)
 
 
+def test_startup_shortcuts_match_multiline_mode() -> None:
+    lines = render_startup_lines(cols=90, multiline=True)
+    assert any("ctrl+j" in line.plain and "send" in line.plain for line in lines)
+    assert any("enter" in line.plain and "new line" in line.plain for line in lines)
+
+
+def test_startup_context_keeps_directory_name_and_herdr_id_on_narrow_screens() -> None:
+    lines = render_startup_lines(
+        cols=34,
+        cwd="/workspace/長いディレクトリ/project",
+        herdr_terminal_id=" t42 ",
+        ascii_only=True,
+    )
+    context = lines[-1].plain
+    assert context.strip().startswith("cwd: ...")
+    assert "project" in context
+    assert context.endswith("herdr: t42")
+    assert cell_len(context) <= 34
+
+
 def test_render_startup_lines_respects_narrow_short_and_ascii_constraints() -> None:
     narrow = render_startup_lines(cols=34, version="0.10.69")
     assert narrow
@@ -56,7 +76,7 @@ def test_render_startup_lines_respects_narrow_short_and_ascii_constraints() -> N
     assert "fast-agent 0.10.69" in short[0].plain
     assert "F3" in "\n".join(line.plain for line in short)
 
-    tiny = render_startup_lines(cols=80, max_rows=1, version="0.10.69")
+    tiny = render_startup_lines(cols=80, max_rows=1, version="0.10.69", cwd="/work")
     assert len(tiny) == 1
     assert "fast-agent 0.10.69" in tiny[0].plain
 
@@ -107,6 +127,7 @@ async def test_stream_session_startup_screen_shows_initially_and_disappears_on_f
     reducer = ActivityReducer(store)
     store.world.version = "0.10.69"
 
+    store.world.exec_cwd = "/work/project"
     out = io.StringIO()
     input_q: asyncio.Queue[bytes | None] = asyncio.Queue()
 
@@ -130,7 +151,8 @@ async def test_stream_session_startup_screen_shows_initially_and_disappears_on_f
         await asyncio.sleep(0.05)
         initial_frame = strip_ansi(out.getvalue())
         assert "fast-agent 0.10.69" in initial_frame
-        assert "all shortcuts" in initial_frame
+        assert initial_frame.index("all shortcuts") < initial_frame.index("cwd: /work/project")
+        assert "herdr:" not in initial_frame
         assert store.show_startup_screen is True
 
         # Typing before submit keeps the startup screen visible.
@@ -159,6 +181,9 @@ async def test_workbench_startup_screen_shows_initially_and_disappears_on_first_
     store.world.latest_version = "0.10.70"
     store.world.update_command = "uv tool install -U fast-agent-mcp"
 
+    store.world.exec_cwd = "/work/project"
+    store.world.herdr_terminal_id = "t42"
+
     async def fake_send(prompt: str, agent_name: str) -> str:
         reducer.append_prose(f"Echo: {prompt}")
         return f"Echo: {prompt}"
@@ -176,7 +201,12 @@ async def test_workbench_startup_screen_shows_initially_and_disappears_on_first_
         rendered = str(startup_widgets[0].render())
         assert "fast-agent 0.10.69" in rendered
         assert "0.10.70 available" in rendered
-        assert "all shortcuts" in rendered
+        assert rendered.index("all shortcuts") < rendered.index("cwd: /work/project")
+        assert "herdr: t42" in rendered
+
+        store.world.exec_cwd = "/work/agent"
+        app.sync_from_store()
+        assert "cwd: /work/agent" in str(startup_widgets[0].render())
 
         await pilot.press("h", "i", "enter")
         await pilot.pause(0.1)

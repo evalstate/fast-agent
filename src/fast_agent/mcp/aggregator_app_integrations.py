@@ -52,6 +52,25 @@ async def evaluate_app_integrations_for_server(
     if not supports_resources:
         return server_name, config
 
+    # Some policies check tools/list on every step (e.g. zero_ttl_policy: step).
+    # That does not require rescanning unrelated app resources in the same turn.
+    if cache_mode == "use" and not tool_configs:
+        turn = aggregator._catalog_turn.get()
+        state = aggregator._server_cache_states.get(server_name)
+        previous = aggregator._app_integration_configs.get(server_name)
+        if (
+            turn is not None
+            and state is not None
+            and state.model_turn is turn
+            and previous is not None
+            and previous.supports_resources
+            and not (previous.tools or previous.resources or previous.warnings)
+        ):
+            capabilities = await aggregator.get_capabilities(server_name)
+            resources = capabilities.resources if capabilities is not None else None
+            if resources is not None and not resources.list_changed:
+                return server_name, previous
+
     await aggregator._collect_app_resources(
         server_name,
         config,

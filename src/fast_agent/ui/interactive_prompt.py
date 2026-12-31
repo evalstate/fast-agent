@@ -86,6 +86,7 @@ from fast_agent.ui.prompt.resource_mentions import (
 from fast_agent.ui.prompt.special_commands import is_stop_command
 from fast_agent.ui.prompt.turn_input import hold_turn_input
 from fast_agent.ui.prompt_marks import emit_prompt_mark
+from fast_agent.ui.session_exit import format_session_exit_message as format_session_exit_message
 from fast_agent.utils.count_display import format_count
 from fast_agent.utils.text import strip_casefold
 
@@ -234,20 +235,6 @@ def _hash_send_status_text(prefix: str, target_agent: str, suffix: str, *, style
 
 def _warning_text(message: str) -> Text:
     return Text(message, style="yellow")
-
-
-def format_session_exit_message(
-    *,
-    session_manager: "SessionManager | None" = None,
-    lead: str = "",
-) -> Text:
-    session = session_manager.current_session if session_manager is not None else None
-    prefix = f"{lead}exiting fast-agent session." if lead else "Exiting fast-agent session."
-    if session is None or not session.has_persisted_content():
-        return Text(prefix, style="red")
-    message = Text(f"{prefix}\nResume with:\n", style="red")
-    message.append(f"fast-agent --resume {session.session_id}", style="bold red")
-    return message
 
 
 def _turn_end_line_text(line: str) -> Text:
@@ -831,7 +818,7 @@ class InteractivePrompt:
                 default=default,
                 show_default=(default != ""),
                 show_stop_hint=True,
-                multiline=False,
+                multiline=enhanced_prompt.in_multiline_mode,
                 available_agent_names=agent_state.available_agents,
                 agent_types=self.agent_types,
                 agent_provider=prompt_provider,
@@ -1314,7 +1301,9 @@ class InteractivePrompt:
             )
 
             def on_turn_submit(text: str) -> bool:
-                parsed = parse_concurrent_command(text)
+                parsed = parse_concurrent_command(
+                    text, prompt_provider=prompt_provider, agent_name=agent_name
+                )
                 if parsed is None:
                     return False
                 try:
@@ -1542,6 +1531,7 @@ class InteractivePrompt:
         result: PromptLoopResult = ""
         buffer_prefill = ""  # One-off buffer content for # command results
         ctrl_c_exit_window_seconds = 2.0
+        enhanced_prompt.in_multiline_mode = False
         runtime_state = PromptLoopRuntimeState(session_manager=session_manager)
         configured_shell_cwd_policy = get_settings().shell_execution.missing_cwd_policy
         resolved_shell_cwd_policy = resolve_missing_shell_cwd_policy(

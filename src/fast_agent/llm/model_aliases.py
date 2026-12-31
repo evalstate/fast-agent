@@ -2,6 +2,21 @@
 
 from typing import Final
 
+# Migration hints only: never silently route a saved backend choice elsewhere.
+RETIRED_HF_PICKER_NAMES: Final[dict[str, str]] = {
+    "DeepSeek V4.1 Flash (novita)": "deepseek41-hf",
+    "Kimi K3 (together)": "Kimi K3 (fireworks-ai)",
+    "Kimi K3.1 Pro (together)": "kimi",
+    "GLM 5.3 (together)": "glm53",
+    "GLM 5.3 (novita)": "glm53",
+    "GLM 5.3 (zai-org)": "glm53",
+    "GLM 5.3 Flash (together)": "glm53flash",
+    "GLM 5.3 Flash (novita)": "glm53flash",
+    "GLM 5.3 Flash (zai-org)": "glm53flash",
+    "GLM 5.2 (zai-org)": "glm52",
+    "Inkling 2 Small (together)": "inkling",
+}
+
 BUILTIN_MODEL_ALIASES: Final[dict[str, str]] = {
     "gpt51": "responses.gpt-5.1",
     "gpt52": "responses.gpt-5.2",
@@ -42,22 +57,26 @@ BUILTIN_MODEL_ALIASES: Final[dict[str, str]] = {
     "codexplan54": "codexresponses.gpt-5.4?reasoning=high",
     "codexplan53": "codexresponses.gpt-5.3-codex?reasoning=medium",
     "codexspark": "codexresponses.gpt-5.3-codex-spark",
-    "sonnet": "claude-sonnet-5-5",
+    "sonnet": "claude-sonnet-5-6",
+    "sonnet56": "claude-sonnet-5-6",
     "sonnet55": "claude-sonnet-5-5",
-    "copilot.sonnet": "copilot.claude-sonnet-5.5",
+    "copilot.sonnet": "copilot.claude-sonnet-5.6",
+    "copilot.sonnet56": "copilot.claude-sonnet-5.6",
     "copilot.sonnet55": "copilot.claude-sonnet-5.5",
     "sonnet5": "claude-sonnet-5",
     "sonnet4": "claude-sonnet-4-6",
     "sonnet46": "claude-sonnet-4-6",
-    "claude": "claude-sonnet-5-5",
+    "claude": "claude-sonnet-5-6",
     "haiku": "claude-haiku-5-5",
     "haiku55": "claude-haiku-5-5",
     "copilot.haiku": "copilot.claude-haiku-5.5",
     "copilot.haiku55": "copilot.claude-haiku-5.5",
     "haiku45": "claude-haiku-4-5",
-    "opus": "claude-opus-5-5",
+    "opus": "claude-opus-5-6",
+    "opus56": "claude-opus-5-6",
     "opus55": "claude-opus-5-5",
     "copilot.opus": "copilot.claude-opus-5.5",
+    "copilot.opus56": "copilot.claude-opus-5.6",
     "copilot.opus55": "copilot.claude-opus-5.5",
     "opus4": "claude-opus-4-8",
     "opus5": "claude-opus-5",
@@ -76,11 +95,20 @@ BUILTIN_MODEL_ALIASES: Final[dict[str, str]] = {
     "DeepSeek-V4.1-Flash": "deepseek.deepseek-flash",
     "deepseekpro": "deepseek.deepseek-v4-pro",
     "deepseekvision": "deepseek.deepseek-flash",
-    "gemini": "gemini-3.8-flash",
+    "gemini": "gemini-helium",
+    "google-vertex.gemini": "google-vertex.gemini-4-neon",
     "neon": "gemini-4-neon",
     "gemini4neon": "gemini-4-neon",
     "argon": "gemini-4-argon",
     "gemini4argon": "gemini-4-argon",
+    "helium": "gemini-helium",
+    "geminihelium": "gemini-helium",
+    "gemini4helium": "gemini-helium",
+    "gemini-4-helium": "gemini-helium",
+    "google.helium": "google.gemini-helium",
+    "copilot.helium": "copilot.gemini-helium",
+    "google.gemini-4-helium": "google.gemini-helium",
+    "copilot.gemini-4-helium": "copilot.gemini-helium",
     "hydrogen": "gemini-4-hydrogen",
     "gemini4hydrogen": "gemini-4-hydrogen",
     "carbon": "gemini-4-carbon",
@@ -113,38 +141,42 @@ BUILTIN_MODEL_ALIASES: Final[dict[str, str]] = {
     "muse": "metaai.muse-spark-1.3",
     "musecontrib": "metaai.muse-spark-1.3-contributor",
     "muse-spark": "metaai.muse-spark-1.3",
-    "glimmer": ("hf.meta-models/Muse-Glimmer-30B:together?temperature=1.0&top_p=0.95&top_k=64"),
-    "beam": "hf.reflection/Beam-1.0-501B-A23B:together",
+    "cascade3": "hf.nvidia/Nemotron-Labs-Cascade-3-30B-A3B?temperature=1.0&top_p=0.95",
+    "glimmer": ("hf.meta-models/Muse-Glimmer-30B:deepinfra?temperature=1.0&top_p=0.95&top_k=64"),
+    "beam": "hf.reflection/Beam-1.0-501B-A23B:reflection",
     "inkling": "hf.thinkingmachines/Inkling-2-Small:deepinfra",
-    "minimax2.5": "hf.MiniMaxAI/MiniMax-M2.5:novita?temperature=1.0&top_p=0.95&top_k=40",
-    "kimi": "hf.moonshotai/Kimi-K3.1-Pro:together",
+    "minimax2.5": "hf.MiniMaxAI/MiniMax-M2.5:digitalocean?temperature=1.0&top_p=0.95&top_k=40",
+    "kimi": "hf.moonshotai/Kimi-K3.1-Pro:fireworks-ai",
     "kimik3": "moonshot.kimi-k3",
     "kimik31": "moonshot.kimi-k3.1-pro",
-    "kimithink": "hf.moonshotai/Kimi-K3.1-Pro:together",
+    "kimithink": "hf.moonshotai/Kimi-K3.1-Pro:fireworks-ai",
     "gpt-oss": "hf.openai/gpt-oss-120b:cerebras",
     "gpt-oss-20b": "hf.openai/gpt-oss-20b",
-    "glm5": "hf.zai-org/GLM-5:novita",
-    "glm52": "hf.zai-org/GLM-5.2:zai-org",
-    "glm": "hf.zai-org/GLM-5.3:together",
-    "glm53": "hf.zai-org/GLM-5.3:together",
-    "glm53flash": "hf.zai-org/GLM-5.3-Flash:together",
+    "glm5": "hf.zai-org/GLM-5:amazon-bedrock",
+    "glm52": "hf.zai-org/GLM-5.2:deepinfra",
+    "glm": "hf.zai-org/GLM-5.4:primeintellect",
+    "glm54": "hf.zai-org/GLM-5.4:primeintellect",
+    "glm53": "hf.zai-org/GLM-5.3:deepinfra",
+    "glm53flash": "hf.zai-org/GLM-5.3-Flash:deepinfra",
     "ergo": "hf.Amazon-FMR/Ergo:amazon-bedrock",
-    "hy4": "hf.tencent/Hy4:together",
+    "hy4": "hf.tencent/Hy4:deepinfra",
     "hy4-flash": "hf.tencent/Hy4-flash:deepinfra",
+    "hy4.1-flash": "hf.tencent/Hy4.1-flash:deepinfra",
     "zaiglm": "zai.glm-5.3",
     "zaiglm52": "zai.glm-5.2",
     "zaiglm53": "zai.glm-5.3",
     "zaiglm53flash": "zai.glm-5.3-flash",
-    "deepseek-hf": "hf.deepseek-ai/DeepSeek-V4.1-Flash-1017:fireworks-ai",
-    "deepseek41-hf": "hf.deepseek-ai/DeepSeek-V4.1-Flash:novita",
-    "deepseek-v41-hf": "hf.deepseek-ai/DeepSeek-V4.1-Flash:novita",
-    "DeepSeek V4.1 Flash (novita)": "hf.deepseek-ai/DeepSeek-V4.1-Flash:novita",
+    "deepseek-hf": "hf.deepseek-ai/DeepSeek-V4.1-Flash-1214:fireworks-ai",
+    "deepseek-hf-coreweave": "hf.deepseek-ai/DeepSeek-V4.1-Flash-1214:coreweave",
+    "deepseek41-hf": "hf.deepseek-ai/DeepSeek-V4.1-Flash:fireworks-ai",
+    "deepseek-v41-hf": "hf.deepseek-ai/DeepSeek-V4.1-Flash:fireworks-ai",
     "kimi26": "hf.moonshotai/Kimi-K2.6:deepinfra?temperature=1.0&top_p=0.95&reasoning=on",
     "kimi26instant": ("hf.moonshotai/Kimi-K2.6:deepinfra?temperature=0.6&top_p=0.95&reasoning=off"),
     "kimi-2.6": "hf.moonshotai/Kimi-K2.6:deepinfra?temperature=1.0&top_p=0.95&reasoning=on",
-    "kimi25": "hf.moonshotai/Kimi-K2.5:novita?temperature=1.0&top_p=0.95&reasoning=on",
-    "kimi25instant": ("hf.moonshotai/Kimi-K2.5:novita?temperature=0.6&top_p=0.95&reasoning=off"),
-    "kimi-2.5": "hf.moonshotai/Kimi-K2.5:novita?temperature=1.0&top_p=0.95&reasoning=on",
+    # Let HF select by request: Azure rejects images and Bedrock lacks JSON schema.
+    "kimi25": "hf.moonshotai/Kimi-K2.5?temperature=1.0&top_p=0.95&reasoning=on",
+    "kimi25instant": ("hf.moonshotai/Kimi-K2.5?temperature=0.6&top_p=0.95&reasoning=off"),
+    "kimi-2.5": "hf.moonshotai/Kimi-K2.5?temperature=1.0&top_p=0.95&reasoning=on",
     "qwen35": (
         "hf.Qwen/Qwen3.5-397B-A17B:deepinfra"
         "?temperature=0.6&top_p=0.95&top_k=20&min_p=0.0"
@@ -207,19 +239,55 @@ BUILTIN_MODEL_ALIASES: Final[dict[str, str]] = {
     "qwen-turbo": "aliyun.qwen-turbo",
     "qwen3-max": "aliyun.qwen3-max",
     "Kimi K3 (fireworks-ai)": "hf.moonshotai/Kimi-K3:fireworks-ai",
-    "Kimi K3 (together)": "hf.moonshotai/Kimi-K3:together",
-    "Kimi K3.1 Pro (together)": "hf.moonshotai/Kimi-K3.1-Pro:together",
-    "GLM 5.3 (together)": "hf.zai-org/GLM-5.3:together",
-    "GLM 5.3 (novita)": "hf.zai-org/GLM-5.3:novita",
-    "GLM 5.3 (zai-org)": "hf.zai-org/GLM-5.3:zai-org",
-    "GLM 5.3 Flash (together)": "hf.zai-org/GLM-5.3-Flash:together",
-    "GLM 5.3 Flash (novita)": "hf.zai-org/GLM-5.3-Flash:novita",
-    "GLM 5.3 Flash (zai-org)": "hf.zai-org/GLM-5.3-Flash:zai-org",
-    "GLM 5.2 (zai-org)": "hf.zai-org/GLM-5.2:zai-org",
+    "Kimi K3.1 Pro (fireworks-ai)": "hf.moonshotai/Kimi-K3.1-Pro:fireworks-ai",
+    "GLM 5.4 (primeintellect)": "hf.zai-org/GLM-5.4:primeintellect",
+    "GLM 5.4 (modal)": "hf.zai-org/GLM-5.4:modal",
+    "GLM 5.3 (deepinfra)": "hf.zai-org/GLM-5.3:deepinfra",
+    "GLM 5.3 Flash (deepinfra)": "hf.zai-org/GLM-5.3-Flash:deepinfra",
     "GLM 5.2 (deepinfra)": "hf.zai-org/GLM-5.2:deepinfra",
-    "Inkling 2 Small (together)": "hf.thinkingmachines/Inkling-2-Small:together",
     "qwen3.6-27b": "groq.qwen/qwen3.6-27b",
     "qwen3-32b": "groq.qwen/qwen3-32b",
     "passthrough": "passthrough",
     "playback": "playback",
 }
+
+# Share native Claude aliases only for Google-managed publisher models.
+# https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/google-managed
+ANTHROPIC_VERTEX_MODEL_IDS: Final[dict[str, str]] = {
+    model.partition("@")[0]: model
+    for model in (
+        "claude-sonnet-5-6",
+        "claude-sonnet-5-5",
+        "claude-sonnet-5",
+        "claude-sonnet-4-6",
+        "claude-opus-5-6",
+        "claude-opus-5-5",
+        "claude-opus-5",
+        "claude-opus-4-8",
+        "claude-opus-4-7",
+        "claude-opus-4-6",
+        "claude-haiku-5-5",
+        "claude-haiku-4-5@20251001",
+        "claude-fable-5-2",
+        "claude-fable-5-1",
+        "claude-fable-5",
+    )
+}
+BUILTIN_MODEL_ALIASES.update(
+    {
+        f"anthropic-vertex.{alias}": f"anthropic-vertex.{ANTHROPIC_VERTEX_MODEL_IDS[target]}"
+        for alias, target in BUILTIN_MODEL_ALIASES.items()
+        if target in ANTHROPIC_VERTEX_MODEL_IDS
+    }
+)
+
+# Vertex accepts the same Gemini aliases without changing their unqualified defaults.
+BUILTIN_MODEL_ALIASES.update(
+    {
+        f"google-vertex.{alias.removeprefix('google.')}": (
+            f"google-vertex.{target.removeprefix('google.')}"
+        )
+        for alias, target in BUILTIN_MODEL_ALIASES.items()
+        if alias != "gemini" and target.startswith(("gemini-", "google.gemini-"))
+    }
+)

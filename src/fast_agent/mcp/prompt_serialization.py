@@ -160,6 +160,11 @@ def messages_from_dict(result_dict: dict) -> list[PromptMessageExtended]:
 
     flush_basic_buffer()
 
+    if "metadata" in result_dict:
+        from fast_agent.ptc.transcript import restore_session_transcript
+
+        restore_session_transcript(extended_messages, result_dict["metadata"])
+
     return extended_messages
 
 

@@ -156,7 +156,21 @@ async def test_dispatch_live_slash_commands_builtins() -> None:
     )
     assert res_help.handled is True
     assert res_help.should_exit is False
-    assert any("Live stream commands" in m.plain_text() for m in io.emitted_messages)
+    help_text = "\n".join(m.plain_text() for m in io.emitted_messages)
+    assert "Live stream commands" in help_text
+    assert "/view clean|compact|standard|detailed" in help_text
+    assert "/minimal" not in help_text
+
+    res_none = await dispatch_live_slash_command(
+        "/none",
+        prompt_provider=None,
+        current_agent="dev",
+        available_agents=["dev"],
+        io=io,
+        store=store,
+    )
+    assert res_none.handled is True
+    assert res_none.disclosure == "none"
 
     res_switch = await dispatch_live_slash_command(
         "@reviewer",
@@ -199,7 +213,9 @@ async def test_workbench_layout_reflow_narrow_and_wide() -> None:
     store = SessionActivityStore()
     store.world.model = "claude-sonnet-4-5"
     store.world.context_used_pct = 42.0
-    store.world.mcp_servers["docs"] = MCPServerHealth(server_name="docs", tool_count=4)
+    store.world.mcp_servers["docs"] = MCPServerHealth(
+        server_name="docs", state="connected", tool_count=4
+    )
 
     app_narrow = WorkbenchApp(store=store, default_agent="dev")
     async with app_narrow.run_test(size=(68, 24)) as pilot:
@@ -489,6 +505,113 @@ async def test_composer_real_typing_enter_submits_and_layout_geometry() -> None:
 
 
 @pytest.mark.asyncio
+async def test_composer_multiline_stays_enabled_between_turns() -> None:
+    received: list[str] = []
+
+    async def fake_send(text: str, _agent: str) -> None:
+        received.append(text)
+
+    app = WorkbenchApp(send_func=fake_send, default_agent="dev")
+    async with app.run_test(size=(80, 28)) as pilot:
+        editor = app.query_one("#composer-input", TextArea)
+        rule = app.query_one("#composer-rule", ChromeStatic)
+
+        await pilot.press("ctrl+t")
+        assert "Ctrl+J submits" in str(app.query_one("#keybar", ChromeStatic).render())
+        await pilot.press("a", "enter", "b", "alt+enter")
+        await pilot.pause()
+        assert received == []
+        assert editor.text == "a\nb\n"
+        await pilot.press("ctrl+j")
+        await pilot.pause()
+        assert received == ["a\nb"]
+        assert not app.is_turn_active
+        assert editor.text == ""
+
+        await pilot.press("c", "enter", "d")
+        assert received == ["a\nb"]
+        assert editor.text == "c\nd"
+        await pilot.press("ctrl+j")
+        await pilot.pause()
+        assert received == ["a\nb", "c\nd"]
+        assert not app.is_turn_active
+        assert editor.text == ""
+
+        assert rule.display
+        assert "ctrl+j send" in str(rule.render())
+
+        await pilot.press("ctrl+t", "e", "ctrl+j", "f")
+        assert editor.text == "e\nf"
+        assert received == ["a\nb", "c\nd"]
+        await pilot.press("ctrl+m")
+        assert editor.text == "e\nf\n"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert received == ["a\nb", "c\nd", "e\nf"]
+        assert not rule.display
+
+
+@pytest.mark.asyncio
+async def test_idle_focused_composer_does_not_repaint_its_cursor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = SessionActivityStore()
+
+    async def fake_send(_text: str, _agent: str) -> None:
+        pass
+
+    app = WorkbenchApp(
+        send_func=fake_send, reducer=ActivityReducer(store), store=store, default_agent="dev"
+    )
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        editor = app.query_one("#composer-input", TextArea)
+        assert editor.has_focus
+        refreshes = 0
+        refresh_lines = editor.refresh_lines
+
+        def track_refresh(y_start: int, line_count: int = 1) -> None:
+            nonlocal refreshes
+            refreshes += 1
+            refresh_lines(y_start, line_count)
+
+        monkeypatch.setattr(editor, "refresh_lines", track_refresh)
+        # Cross Textual's normal 500 ms cursor blink interval.
+        await pilot.pause(0.7)
+        assert refreshes == 0
+
+
+@pytest.mark.asyncio
+async def test_multiline_script_report_submits_separately_from_draft() -> None:
+    store = SessionActivityStore()
+    received: list[str] = []
+
+    async def fake_send(text: str, _agent: str) -> None:
+        received.append(text)
+
+    app = WorkbenchApp(
+        send_func=fake_send,
+        reducer=ActivityReducer(store),
+        store=store,
+        default_agent="dev",
+        initial_multiline=True,
+    )
+    async with app.run_test(size=(90, 30)) as pilot:
+        composer = app.query_one("#composer-input", TextArea)
+        composer.post_message(events.Paste("draft"))
+        await pilot.press("enter")
+        assert composer.text == "draft\n"
+        assert received == []
+
+        report = '<hc from="t4w">Ready</hc>'
+        composer.post_message(events.Paste(report))
+        await pilot.pause()
+        await pilot.press("enter")
+        assert received == [report]
+        assert composer.text == "draft\n"
+
+
+@pytest.mark.asyncio
 async def test_hc_paste_trailing_enter_preserves_draft_and_does_not_submit_elicitation() -> None:
     """P0-E: `<hc>` paste + trailing Enter preserves human draft and never submits open ElicitationSheet."""
     store = SessionActivityStore()
@@ -569,10 +692,28 @@ async def test_hc_paste_trailing_enter_preserves_draft_and_does_not_submit_elici
 
 
 @pytest.mark.asyncio
+async def test_shift_f3_terminal_sequences_in_fullscreen() -> None:
+    from textual._xterm_parser import XTermParser
+
+    app = WorkbenchApp()
+    parser = XTermParser(False)
+    async with app.run_test() as pilot:
+        for sequence, expected in (
+            ("\x1b[2;2R", "none"),
+            ("\x1b[1;2R", "detail"),
+            ("\x1b[13;2~", "calm"),
+        ):
+            for event in parser.feed(sequence):
+                app.post_message(event)
+            await pilot.pause()
+            assert app.disclosure == expected
+
+
+@pytest.mark.asyncio
 async def test_keybindings_f3_f4_esc_cancel_and_sandbox_c_o_copy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """F3 toggles calm/detail, F4 toggles inspector, Esc cancels running turn, c/o copy pure script/stdout."""
+    """F3 and Shift+F3 cycle views, F4 toggles inspector, Esc cancels running turn, c/o copy pure script/stdout."""
     copied: list[str] = []
 
     def fake_copy(text: str, **_kw: Any) -> bool:
@@ -607,7 +748,9 @@ async def test_keybindings_f3_f4_esc_cancel_and_sandbox_c_o_copy(
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause()
 
-        # F3 cycles minimal -> calm -> detail -> minimal; Ctrl+L redraws without changing disclosure
+        # Start in Clean; Ctrl+L redraws without changing the mode.
+        assert app.disclosure == "none"
+        await pilot.press("f3")
         assert app.disclosure == "minimal"
         await pilot.press("f3")
         await pilot.pause()
@@ -620,10 +763,17 @@ async def test_keybindings_f3_f4_esc_cancel_and_sandbox_c_o_copy(
         assert app.disclosure == "detail"
         await pilot.press("f3")
         await pilot.pause()
+        assert app.disclosure == "none"
+        await pilot.press("f3")
+        await pilot.pause()
         assert app.disclosure == "minimal"
         await pilot.press("f3")
         await pilot.pause()
         assert app.disclosure == "calm"
+
+        for expected in ("minimal", "none", "detail", "calm"):
+            await pilot.press("shift+f3")
+            assert app.disclosure == expected
 
         # F4 toggles inspector
         inspector = app.query_one("#inspector-panel", InspectorPanel)
@@ -909,8 +1059,11 @@ async def test_workbench_opens_at_bottom_col0_composer_and_pill_hover_nav() -> N
         assert any("bold" in str(sp.style) and "cyan" in str(sp.style) for sp in active_hdr.spans)
         assert not any("reverse" in str(sp.style) for sp in active_hdr.spans)
 
-        # 4. Keyboard Shift+Up -> focuses latest expandable pill; Up -> previous pill; Down -> latest -> Down -> composer!
+        # 4. Responses and cards share a chronological keyboard navigation order.
+        first, last = app.query(AssistantProseWidget)
         await pilot.press("shift+up")
+        assert app.focused is last
+        await pilot.press("up")
         await pilot.pause()
         assert app.focused is tool_w
         assert tool_w.item.expanded is False
@@ -922,13 +1075,15 @@ async def test_workbench_opens_at_bottom_col0_composer_and_pill_hover_nav() -> N
 
         await pilot.press("up")
         await pilot.pause()
-        reason_w = app.query_one(ReasoningWidget)
-        assert app.focused is reason_w
-
+        assert app.focused is first
+        await pilot.press("up")
+        assert app.focused is app.query_one(ReasoningWidget)
         await pilot.press("down")
-        await pilot.pause()
+        assert app.focused is first
+        await pilot.press("down")
         assert app.focused is tool_w
-
+        await pilot.press("down")
+        assert app.focused is last
         await pilot.press("down")
         await pilot.pause()
         assert app.focused is inp_w
@@ -1152,7 +1307,10 @@ async def test_workbench_first_start_single_bottom_panel_and_cmdturn_markdown() 
         assert len(cmd_turns) == 1
         prose_widgets = list(app.query(AssistantProseWidget))
         assert len(prose_widgets) == 1
-        assert "/mcp connect" in prose_widgets[0].item.markdown_text
+        help_text = prose_widgets[0].item.markdown_text
+        assert "/mcp connect" in help_text
+        assert "normal mode, `Enter` sends and `Ctrl+J` inserts a newline" in help_text
+        assert "multiline mode, `Enter` inserts a newline and `Ctrl+J` sends" in help_text
         # No ▎◀ agent header on command output!
         for hdr in app.query(ChromeStatic):
             if hdr.id and hdr.id.startswith("asst-hdr-"):
@@ -1487,7 +1645,7 @@ async def test_minimal_disclosure_mode_collapses_sandbox_code_in_workbench_and_s
     assert "ran uv run pytest -q · 4.2s" in rendered_stream
     assert "All set." in rendered_stream
 
-    # 2. WorkbenchApp: F3 switches to minimal rollup; clicking rollup expands underlying cells; `!` turns prompt red
+    # 2. WorkbenchApp: Clean groups steps; clicking rollup expands underlying cells; `!` turns prompt red
     app = WorkbenchApp(store=store, reducer=reducer, default_agent="agent")
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause()
@@ -1508,11 +1666,11 @@ async def test_minimal_disclosure_mode_collapses_sandbox_code_in_workbench_and_s
         comp_w.clear_text()
         await pilot.pause()
 
-        # WorkbenchApp opens in minimal by default; default mode stays quiet on the status bar
-        assert app.disclosure == "minimal"
+        # Clean uses the same rollups as Compact and stays quiet on the status bar.
+        assert app.disclosure == "none"
         app.set_toast("")
         app._refresh_header_and_phase()
-        assert "· minimal" not in str(app.query_one("#keybar", ChromeStatic).render())
+        assert "· Clean" not in str(app.query_one("#keybar", ChromeStatic).render())
 
         # Individual cells + thoughts are hidden behind 1 MinimalRollupWidget
         rollup_w = app.query_one(MinimalRollupWidget)
@@ -1567,7 +1725,9 @@ async def test_single_bar_startup_dim_shortcuts_mcp_alerts_and_live_keymap_card(
         store.world, cols=110, show_startup_hints=True, view_mode="scrollback", no_color=False
     )
     assert "gemini-3-flash⠰⠶" in startup_t.plain
-    assert "? shortcuts · / commands · F3 view · F4 stats · ctrl+o fullscreen" in startup_t.plain
+    assert (
+        "? shortcuts · / commands · F3 view mode · F4 stats · ctrl+o fullscreen" in startup_t.plain
+    )
     assert "TVD" not in startup_t.plain
     assert "NRM" not in startup_t.plain
     assert "0.5.0" not in startup_t.plain
@@ -1627,6 +1787,7 @@ async def test_single_bar_startup_dim_shortcuts_mcp_alerts_and_live_keymap_card(
         assert ss._help_open is True
         s_card = "\n".join(strip_ansi(ln) for ln, _ in ss._build_status_and_menu_lines())
         assert "shortcuts & status" in s_card
+        assert "view mode: Clean" in s_card
         assert "mcp: 1 healthy" in s_card
         assert "fast-agent 0.5.0" in s_card
 
@@ -2015,66 +2176,52 @@ async def test_wrapped_user_prompt_rail_hc_subagent_rollup_and_cache_warmth() ->
 
 
 @pytest.mark.asyncio
-async def test_peer_card_sync_race_and_balanced_markdown_table_layout() -> None:
-    """Regression test for:
-    1) Synchronous `sync_turn` / `refresh_from_item` bursts immediately after mounting
-       `PeerCardWidget` (and `ReasoningWidget` / `SandboxCellWidget` / `ToolRowWidget`)
-       before Textual finishes mounting child nodes (`#peer-header`, etc.).
-    2) Balanced GFM Markdown table column allocation when a moderate 2nd column
-       appears alongside a much longer multi-sentence explanation column.
-    """
-    from rich.cells import cell_len
-
-    from fast_agent.ui.live.renderers import _render_markdown_prose_text
+async def test_workbench_syncs_new_transcript_cards_before_their_children_mount() -> None:
     from fast_agent.ui.live.widgets import PeerCardWidget, TranscriptTurnContainer
 
-    # 1. Synchronous mount + immediate refresh burst must never raise `NoMatches('#peer-header')`
     store = SessionActivityStore()
     reducer = ActivityReducer(store)
+    turn = reducer.begin_turn("Review the worker report", agent_name="agent")
     app = WorkbenchApp(store=store, reducer=reducer, default_agent="agent")
+    app.disclosure = "detail"
 
     async with app.run_test(size=(110, 28)) as pilot:
         await pilot.pause()
-        # Synchronously begin an `<hc from="...">` peer turn AND immediately fire multiple
-        # store updates + explicit `sync_turn` calls BEFORE `#peer-header` finishes mounting!
-        reducer.begin_turn(
+        turn_container = app.query_one(TranscriptTurnContainer)
+        assert turn_container.is_mounted
+
+        reducer.append_mid_turn_input(
             '<hc from="t1k9 w1-tty">w1-tty finished: /tmp/fa-report-w1-tty.md</hc>',
-            agent_name="agent",
         )
         reducer.append_reasoning("checking worker report")
         reducer.start_sandbox_cell("sbx-race", code="x = 1", agent_name="agent")
         reducer.start_tool_call("read_file", {"path": "a.py"}, tool_use_id="t-race")
-        for turn_c in app.query(TranscriptTurnContainer):
-            turn_c.sync_turn(store.turns[-1])
-            turn_c.sync_turn(store.turns[-1])
 
-        await pilot.pause()
-        peer_w = app.query_one(PeerCardWidget)
-        assert "t1k9 w1-tty" in str(peer_w.query_one("#peer-header", ChromeStatic).render())
+        # The first sync mounts the cards; the second refreshes them before Textual
+        # has composed their children. Deferred store notifications alone can coalesce.
+        turn_container.sync_turn(turn)
+        assert not turn_container.query("#peer-header")
+        turn_container.sync_turn(turn)
 
-    # 2. Multi-column Markdown table never crushes long explanation columns into 4-char strips
-    md_table = (
-        "| Priority | Finding | Verdict | Verification & Fix |\n"
-        "| --- | --- | --- | --- |\n"
-        "| P1 | Legacy output can go to the wrong terminal (`console.py:162`) | Confirmed | "
-        "Reopened each standard stream on its own controlling device instead of duplicating stdout "
-        "onto stderr when nonblocking flags were cleared. |\n"
-        "| P2 | Legacy prompt drops an existing asyncio `SIGHUP` handler (`input_runtime.py:350`) | Confirmed | "
-        "Saved and restored the active event-loop callback before installing the prompt SIGHUP "
-        "handler, verified with an end-to-end regression test. |"
-    )
-    rendered_tbl = _render_markdown_prose_text(md_table, cols=110, no_color=True)
-    tbl_lines = rendered_tbl.plain.splitlines()
-    # Compact balanced wrapping: whole 2-row table + header + separator fits in <= 12 lines (not 40+!)
-    assert len(tbl_lines) <= 12
-    for ln in tbl_lines:
-        assert cell_len(ln) <= 110
-    # Separator line proves column 4 (`Verification & Fix`) received generous width (>= 40 cols)
-    sep_parts = tbl_lines[1].split("─┼─")
-    assert len(sep_parts) == 4
-    assert len(sep_parts[0]) == 8  # `Priority` kept intact
-    assert len(sep_parts[2]) == 9  # `Verdict` (`Confirmed`) kept intact
-    assert len(sep_parts[3]) >= 40  # Content column gets generous share instead of 4 cols!
+        # The sandbox composes a nested stdout widget. Its first Resize can
+        # arrive after the other cards have rendered, even after pilot.pause().
+        sandbox = turn_container.query_one(SandboxCellWidget)
+        async with asyncio.timeout(3):
+            while not sandbox.is_mounted or not sandbox.size.width:
+                await pilot.pause()
+        await pilot.pause()  # Process the Resize posted by layout.
+        peer = turn_container.query_one(PeerCardWidget)
+        assert "t1k9 w1-tty" in str(peer.query_one("#peer-header", ChromeStatic).render())
+        assert "/tmp/fa-report-w1-tty.md" in str(
+            peer.query_one("#peer-body", PayloadStatic).render()
+        )
+        thought = turn_container.query_one(ReasoningWidget)
+        assert "checking worker report" in str(
+            thought.query_one("#thought-body", PayloadStatic).render()
+        )
+        assert "x = 1" in str(sandbox.query_one("#sbx-code", PayloadStatic).render())
+        tool = turn_container.query_one(ToolRowWidget)
+        assert "a.py" in str(tool.query_one("#tool-header", ChromeStatic).render())
 
 
 @pytest.mark.asyncio
@@ -2141,6 +2288,7 @@ async def test_minimal_rollup_inline_chevron_expand_and_collapse_handles() -> No
     reducer.end_turn(exit_code=0)
 
     app = WorkbenchApp(store=store, reducer=reducer, default_agent="dev")
+    app.disclosure = "minimal"
     async with app.run_test(size=(100, 32)) as pilot:
         await pilot.pause()
         assert app.disclosure == "minimal"
@@ -2426,6 +2574,7 @@ async def test_peer_card_minimal_mode_chevron_expand_collapse_and_f3_cycle() -> 
     reducer.end_turn(exit_code=0)
 
     app = WorkbenchApp(store=store, reducer=reducer, default_agent="dev")
+    app.disclosure = "minimal"
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause()
         assert app.disclosure == "minimal"
@@ -2561,17 +2710,17 @@ async def test_keyboard_navigation_full_multiturn_tour() -> None:
         assert app.focused is inp
 
         expandables = app._list_expandable_widgets()
-        # [Peer1, Rollup1, Peer2, Rollup2]
-        assert len(expandables) == 4
-        peer1, rollup1, peer2, rollup2 = expandables
+        peer1, rollup1, reply1, peer2, rollup2, reply2 = expandables
+        assert [reply1, reply2] == list(app.query(AssistantProseWidget))
         assert isinstance(peer1, PeerCardWidget)
         assert isinstance(rollup1, MinimalRollupWidget)
         assert isinstance(peer2, PeerCardWidget)
         assert isinstance(rollup2, MinimalRollupWidget)
 
-        # 1. Shift+Up from empty composer -> focuses latest expandable (rollup2)
+        # 1. Shift+Up focuses the latest response, one step after its tools.
         await pilot.press("shift+up")
-        await pilot.pause()
+        assert app.focused is reply2
+        await pilot.press("tab")
         assert app.focused is rollup2
 
         # 2. Repeated Tab steps backward through older expandables (no 1-item bounce)
@@ -2586,12 +2735,13 @@ async def test_keyboard_navigation_full_multiturn_tour() -> None:
         assert tiers == []
 
         await pilot.press("shift+tab")
-        await pilot.pause()
+        assert app.focused is reply2
+        await pilot.press("shift+tab")
         assert app.focused is inp
         assert tiers == []
 
-        # Return to peer2 via Shift+Up -> Tab for the rest of the tour
-        await pilot.press("shift+up")
+        # Return to peer2 for the rest of the tour.
+        await pilot.press("shift+up", "tab")
         await pilot.pause()
         assert app.focused is rollup2
         await pilot.press("tab")
@@ -2599,6 +2749,8 @@ async def test_keyboard_navigation_full_multiturn_tour() -> None:
         assert app.focused is peer2
 
         # 4. k / up steps backward across turns and releases _sticky_bottom
+        await pilot.press("k")
+        assert app.focused is reply1
         await pilot.press("k")
         await pilot.pause()
         assert app.focused is rollup1
@@ -2695,7 +2847,7 @@ async def test_keyboard_navigation_full_multiturn_tour() -> None:
         assert app.focused is inp
 
         # 8. Type-anywhere auto-focus from focused expandable
-        await pilot.press("shift+up")
+        await pilot.press("shift+up", "tab")
         await pilot.pause()
         assert app.focused is rollup2
         await pilot.press("z")
@@ -3143,6 +3295,9 @@ async def test_tab_keeps_short_live_transcript_in_place() -> None:
         assert row > scroll.region.y + scroll.region.height // 2
 
         await pilot.press("tab")
+        assert app.focused is app.query_one(AssistantProseWidget)
+        assert card.region.y == row
+        await pilot.press("tab")
         await pilot.pause()
         assert app.focused is card
         assert card.region.y == row
@@ -3186,7 +3341,7 @@ async def test_tab_enters_transcript_at_lowest_visible_card_after_scrolling() ->
 
 
 @pytest.mark.asyncio
-async def test_tab_in_scrolled_prose_finds_preceding_card() -> None:
+async def test_tab_in_scrolled_prose_focuses_reply_before_preceding_card() -> None:
     store = SessionActivityStore()
     reducer = ActivityReducer(store)
     for i in range(2):
@@ -3208,6 +3363,11 @@ async def test_tab_in_scrolled_prose_finds_preceding_card() -> None:
         assert earlier.region.bottom <= scroll.region.y
         assert later.region.y >= scroll.region.bottom
 
+        position = scroll.scroll_y
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app.focused is app.query_one(AssistantProseWidget)
+        assert scroll.scroll_y == position
         await pilot.press("tab")
         await pilot.pause()
         assert app.focused is earlier
@@ -3248,6 +3408,11 @@ async def test_tab_from_composer_on_long_reply_releases_sticky_bottom_and_stays_
         assert len(expandables) >= 1
         assert app.focused is expandables[-1]
         assert app._sticky_bottom is False
+        assert app.focused is app.query_one(AssistantProseWidget)
+        assert scroll.scroll_y == scroll.max_scroll_y
+        await pilot.press("up")
+        await pilot.pause()
+        assert app.focused is app.query_one(widgets.MinimalRollupWidget)
 
         scrolled_y = scroll.scroll_y
         assert scrolled_y < scroll.max_scroll_y
@@ -3260,7 +3425,7 @@ async def test_tab_from_composer_on_long_reply_releases_sticky_bottom_and_stays_
 async def test_tab_walks_all_expandables_shift_tab_steps_forward_and_unfocused_tab_focuses_latest() -> (
     None
 ):
-    """Repeated Tab walks latest -> older -> ... -> composer; Shift+Tab steps forward; Tab with focused=None focuses latest."""
+    """Tab walks to older blocks, Shift+Tab returns to the composer."""
     store = SessionActivityStore()
     reducer = ActivityReducer(store)
 
@@ -3278,55 +3443,76 @@ async def test_tab_walks_all_expandables_shift_tab_steps_forward_and_unfocused_t
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause()
         inp = app.query_one("#composer-input")
-        expandables = app._list_expandable_widgets()
-        assert len(expandables) == 3
-        e0, e1, e2 = expandables
+        cards = app.query(widgets.MinimalRollupWidget)
+        replies = app.query(AssistantProseWidget)
+        order = [w for pair in zip(cards, replies, strict=True) for w in pair]
+        assert len(order) == 6
         assert app.focused is inp
-
-        # Shift+Up enters expandables; repeated Tab walks latest -> older -> oldest -> composer
         await pilot.press("shift+up")
-        await pilot.pause()
-        assert app.focused is e2
+        assert app.focused is order[-1]
 
+        for block in reversed(order[:-1]):
+            await pilot.press("tab")
+            assert app.focused is block
         await pilot.press("tab")
-        await pilot.pause()
-        assert app.focused is e1
-
-        await pilot.press("tab")
-        await pilot.pause()
-        assert app.focused is e0
-
-        # At oldest card e0, Tab clamps instead of wrapping back to composer
-        await pilot.press("tab")
-        await pilot.pause()
-        assert app.focused is e0
-
+        assert app.focused is order[0]  # clamp at the oldest block
+        for block in order[1:]:
+            await pilot.press("shift+tab")
+            assert app.focused is block
         await pilot.press("shift+tab")
-        await pilot.pause()
-        assert app.focused is e1
-
-        await pilot.press("shift+tab")
-        await pilot.pause()
-        assert app.focused is e2
-
-        await pilot.press("shift+tab")
-        await pilot.pause()
         assert app.focused is inp
 
-        # Tab when self.focused is None focuses expandables[-1] (not expandables[0])
         app.set_focus(None)
         await pilot.pause()
         assert app.focused is None
-
         await pilot.press("tab")
-        await pilot.pause()
-        assert app.focused is e2
+        assert app.focused is order[-1]
 
 
 @pytest.mark.asyncio
-async def test_composer_prompt_dimmed_and_nav_hint_shown_when_tabbed_outside_prompt() -> None:
-    """Tabbing onto an expandable dims #composer-prompt and shows nav hint placeholder; Esc or typing restores normal state."""
+async def test_shift_arrows_browse_and_return_to_draft_during_streaming() -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    reducer.begin_turn("Check status", agent_name="dev")
+    reducer.start_tool_call("status", {}, tool_use_id="c-1", agent_name="dev")
+    reducer.finish_tool_call("c-1", result_text="clean")
+    reducer.append_prose("All clean.", agent_name="dev")
+    reducer.finalize_prose(agent_name="dev")
+    reducer.end_turn(exit_code=0)
+    reducer.begin_turn("Check again", agent_name="dev")
+
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="dev")
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        inp = app.query_one("#composer-input", TextArea)
+        app.set_buffer_with_caret("keep this draft", 4)
+        await pilot.press("shift+up")
+        assert app.focused is app.query_one(AssistantProseWidget)
+        await pilot.press("shift+up")
+        card = app.query_one(widgets.MinimalRollupWidget)
+        assert app.focused is card
+        await pilot.press("shift+up")
+        assert app.focused is card  # No wrap at the top.
+        reducer.append_prose(" Still checking.", agent_name="dev")
+        app.sync_from_store()
+        await pilot.press("shift+down")
+        assert app.focused is inp
+        assert app.get_buffer() == "keep this draft"
+        assert app.get_caret() == 4
+        assert app.is_turn_active
+        assert app._sticky_bottom
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("term", ["xterm-256color", "dumb"])
+async def test_composer_prompt_dimmed_and_nav_hint_shown_when_tabbed_outside_prompt(
+    monkeypatch: pytest.MonkeyPatch, term: str
+) -> None:
+    """Navigation dims the prompt and shows local hints until Esc or typing restores it."""
     from fast_agent.ui.live.widgets import LiveComposer
+
+    monkeypatch.setenv("TERM", term)
+    back = "Shift+Down prompt" if term == "dumb" else "⇧↓ prompt"
 
     store = SessionActivityStore()
     reducer = ActivityReducer(store)
@@ -3358,9 +3544,12 @@ async def test_composer_prompt_dimmed_and_nav_hint_shown_when_tabbed_outside_pro
         nav_prompt = composer._render_prompt()
         assert "bright_black" in str(nav_prompt.style) or "dim" in str(nav_prompt.style)
         assert "blue" not in str(nav_prompt.style)
-        assert "Tab" in inp.placeholder
-        assert "Enter" in inp.placeholder
-        assert "Esc" in inp.placeholder
+        assert "navigate" in inp.placeholder and "c copy" in inp.placeholder
+        assert back in inp.placeholder
+        assert str(inp.placeholder).isascii() == (term == "dumb")
+        await pilot.press("up")
+        assert "toggle" in inp.placeholder and "c copy" not in inp.placeholder
+        assert back in inp.placeholder
 
         # Esc returns to #composer-input and restores normal prompt + empty placeholder
         await pilot.press("escape")
@@ -3373,7 +3562,7 @@ async def test_composer_prompt_dimmed_and_nav_hint_shown_when_tabbed_outside_pro
         # Shift+Up out again, then type-anywhere auto-focus restores normal prompt + clears nav hint
         await pilot.press("shift+up")
         await pilot.pause()
-        assert "Esc" in inp.placeholder
+        assert back in inp.placeholder
 
         await pilot.press("x")
         await pilot.pause()
@@ -3981,8 +4170,16 @@ async def test_nav_lowlight_and_multiline_prompt_glyph() -> None:
         original_region = header.region
         original_bg = header.styles.background
 
-        # Tab into NAV mode -> unfocused siblings receive .nav-dimmed
+        # Tab into NAV mode -> highlight the reply without reflowing it.
+        reply = app.query_one(AssistantProseWidget)
+        payload = reply.query_one(widgets.PayloadStatic)
+        before = payload.region
         await pilot.press("tab")
+        await pilot.pause()
+        assert app.focused is reply
+        assert payload.styles.background.ansi == 0
+        assert payload.region == before
+        await pilot.press("up")
         await pilot.pause()
         assert len(app.query(".nav-dimmed")) > 0
         assert app.focused is not None

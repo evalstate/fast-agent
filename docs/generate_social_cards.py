@@ -699,7 +699,7 @@ def main() -> int:
         action="store_true",
         help="write HTML previews of each card design and scheme",
     )
-    parser.add_argument("--page", help="render/check one page, e.g. guides/codex.md")
+    parser.add_argument("--page", help="render/check one page, e.g. guides/ptc.md")
     args = parser.parse_args()
     all_cards = discover_cards()
     cards = all_cards

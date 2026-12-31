@@ -649,10 +649,10 @@ def test_tool_capability_sheet_stable_height_wrapped_description_and_monotonic_c
     sheet = ToolCapabilitySheet(model)
     max_rows = 24
 
-    # 1. Monotonic fetched_at renders as seconds ('warm 12s'), never wall-clock hours ('498998h')
+    # 1. Monotonic fetched_at renders as seconds ('catalog 12s'), never wall-clock hours ('498998h')
     f_all = sheet.frame()
     hf_hdr = next(r for r in f_all.rows if r.label == "huggingface_co")
-    assert "warm " in hf_hdr.meta
+    assert "catalog " in hf_hdr.meta
     assert "h" not in hf_hdr.meta
 
     # 2. Long description wraps cleanly across multiple lines in the detail pane
@@ -980,3 +980,81 @@ def test_step_tab_index_wrapping_and_key_normalization() -> None:
     assert step_tab_index(0, 3, TextEvent("a")) is None
     assert step_tab_index(0, 3, PasteEvent("tab")) is None
     assert step_tab_index(0, 0, KeyEvent("tab")) is None
+
+
+def _completion_highlight(line: Text) -> str:
+    from rich.console import Console
+
+    return "".join(
+        segment.text
+        for segment in line.render(Console())
+        if segment.style and segment.style.reverse
+    )
+
+
+def test_completion_highlight_fits_longest_formatted_row_across_scroll_positions() -> None:
+    from fast_agent.ui.prompt.completion_adapter import CompletionCandidate, completion_frame
+
+    labels = ("/one", "/two", "/three", "/long-command-name", "/界", "/six", "/seven", "/eight")
+    candidates = [
+        CompletionCandidate(
+            text=label,
+            display=label,
+            meta="詳細 for this command" if label == "/界" else "",
+            badge="[docs]" if label == "/界" else "",
+            start=0,
+            end=1,
+        )
+        for label in labels
+    ]
+    cols = 200
+    full_height = len(candidates) + 1
+    unselected = layout_frame(
+        completion_frame(candidates, cols=cols), cols, full_height, glyphs=UNICODE_GLYPHS
+    )
+    longest = max(_plain_lines(unselected)[:-1], key=cell_len).rstrip()
+    assert "/界" in longest and "[docs]" in longest and longest.endswith("詳細 for this command")
+    assert cell_len(longest) > len(longest)
+
+    for max_rows in (full_height, 4):
+        for index in (0, 4, len(candidates) - 1):
+            frame = completion_frame(candidates, index, cols=cols)
+            lines = layout_frame(frame, cols, max_rows, glyphs=UNICODE_GLYPHS)
+            (highlight,) = [fill for line, _ in lines if (fill := _completion_highlight(line))]
+            assert highlight.lstrip().startswith(labels[index])
+            if max_rows == 4 and index != 4:
+                assert not any("詳細 for this command" in line.plain for line, _ in lines)
+            assert cell_len(highlight) == cell_len(longest) + 2
+            if max_rows == full_height and index == 4:
+                assert highlight == longest + "  "
+
+
+def test_completion_highlight_is_clamped_to_narrow_terminal() -> None:
+    from fast_agent.ui.prompt.completion_adapter import CompletionCandidate, completion_frame
+
+    label = "/" + "界" * 30
+    candidate = CompletionCandidate(text=label, display=label, meta="", start=0, end=1)
+    cols = 32
+    frame = completion_frame([candidate], 0, cols=cols)
+    lines = layout_frame(frame, cols, 4, glyphs=UNICODE_GLYPHS)
+
+    row, hints = [line for line, _ in lines]
+    assert row.plain.startswith("  /界")
+    assert "…" in row.plain
+    assert cell_len(_completion_highlight(row)) == cols - 1
+    assert all(cell_len(line.plain) < cols for line, _ in lines)
+    assert hints.plain == "  enter/tab accept · esc close"
+    assert not _completion_highlight(hints)
+
+
+def test_completion_hints_can_be_wider_than_the_highlight() -> None:
+    from fast_agent.ui.prompt.completion_adapter import CompletionCandidate, completion_frame
+
+    candidate = CompletionCandidate(text="/go", display="/go", meta="", start=0, end=1)
+    frame = completion_frame([candidate], 0, cols=200, context_label="commands in workspace")
+    lines = layout_frame(frame, 200, 4, glyphs=UNICODE_GLYPHS)
+
+    row, hints = [line for line, _ in lines]
+    assert _completion_highlight(row) == "  /go  "
+    assert hints.plain == "  commands in workspace · ↑↓ select · enter/tab accept · esc close"
+    assert not _completion_highlight(hints)

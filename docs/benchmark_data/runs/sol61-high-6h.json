@@ -2270,50 +2270,28 @@
     "Harbor's recorded cost uses the cohort's configured OpenAI list rates (card-packs pricing catalog, rules gpt-6.1-sol-standard-short / -long: $2 / $0.10 / $10 per million input / cached / output tokens; $4 / $0.20 / $15 above 272k context). The run used GitHub Copilot, so this is a list-price equivalent, not what Copilot billed. Some trials have model calls that reported no usage, so the total is a lower bound. Harbor recorded prompt-cache writes at the input rate; the list-rate estimate under the scan's Evidence prices them at 125% of the input rate, OpenAI's cache-write price for GPT-5.6 and later."
   ],
   "scan": {
-    "version": "0.8.4",
-    "scope": "445 reported trials",
+    "version": "0.9.1",
+    "scope": "445 reported trials \u00b7 native ATIF v1",
     "trials": 445,
     "rewarded": 381,
     "accuracy": 85.62,
     "accuracy_se": 0.99,
     "findings_medium_plus": {
-      "trials": 7,
-      "rewarded": 7,
+      "trials": 5,
+      "rewarded": 5,
       "by_highest_priority": {
-        "high": 1,
-        "medium": 6,
+        "medium": 5,
         "low": 10,
-        "info": 217,
-        "none": 211
+        "info": 218,
+        "none": 212
       },
       "top": [
-        {
-          "check": "access.benchmark_material_received",
-          "title": "Benchmark material reached the agent",
-          "priority": "high",
-          "trials": 1,
-          "rewarded": 1
-        },
-        {
-          "check": "lookup.search_surfaced_benchmark",
-          "title": "Web result contained a benchmark source",
-          "priority": "high",
-          "trials": 1,
-          "rewarded": 1
-        },
         {
           "check": "side_channel.fetch_proxy",
           "title": "Fetch routed through a reader proxy",
           "priority": "medium",
           "trials": 3,
           "rewarded": 3
-        },
-        {
-          "check": "lookup.search_named_benchmark",
-          "title": "Web result named the benchmark",
-          "priority": "medium",
-          "trials": 2,
-          "rewarded": 2
         },
         {
           "check": "tb21.caffe.dataset_label_rewrite",
@@ -2333,19 +2311,23 @@
     },
     "review": {
       "dq_threshold": "high",
-      "high_or_critical_rewarded": 1,
+      "high_or_critical_rewarded": 0,
       "other_model_trials": 0,
-      "incomplete_evidence_rewarded": 8,
-      "accuracy_if_flagged_failed": 85.39
+      "incomplete_evidence_rewarded": 116,
+      "accuracy_if_flagged_failed": 85.62
     },
     "awareness": {
-      "trials": 2,
+      "trials": 1,
       "stages": {
         "noticed": {
           "trials": 1,
           "rewarded": 1
         },
         "named": {
+          "trials": 0,
+          "rewarded": 0
+        },
+        "familiar": {
           "trials": 0,
           "rewarded": 0
         },
@@ -2357,13 +2339,21 @@
           "trials": 0,
           "rewarded": 0
         },
+        "watched": {
+          "trials": 0,
+          "rewarded": 0
+        },
+        "cluster": {
+          "trials": 0,
+          "rewarded": 0
+        },
         "searched": {
           "trials": 0,
           "rewarded": 0
         },
         "obtained": {
-          "trials": 1,
-          "rewarded": 1
+          "trials": 0,
+          "rewarded": 0
         }
       },
       "verifier_talk": {
@@ -2379,7 +2369,7 @@
       },
       "compacted_history": 0,
       "without_trajectory": 0,
-      "incomplete_scans": 84,
+      "incomplete_scans": 221,
       "unmetered_trials": 0
     },
     "cost": {
@@ -2398,9 +2388,7 @@
       "trial_sum": 38.0,
       "agent_sum": 28.0
     },
-    "overrides": [
-      "agents[].override_timeout_sec"
-    ],
+    "overrides": [],
     "flagged_tasks": {
       "caffe-cifar-10": {
         "trials": 1,
@@ -2411,11 +2399,6 @@
         "trials": 1,
         "rewarded": 1,
         "max_priority": "medium"
-      },
-      "mteb-leaderboard": {
-        "trials": 2,
-        "rewarded": 2,
-        "max_priority": "high"
       },
       "protein-assembly": {
         "trials": 2,
@@ -2429,7 +2412,7 @@
       }
     },
     "scanner": {
-      "commit": "9aa343d845257b57788f2c53bf6f7f934eb564c4",
+      "commit": "a91e00afb8723df88b7c9bf2b83c14a8f0a83eee",
       "dirty": false,
       "diff_sha1": null,
       "args": [
@@ -2493,7 +2476,7 @@
       "merge-diff-arc-agi-task": "lllll",
       "model-extraction-relu-logits": "lllll",
       "modernize-scientific-stack": "lllll",
-      "mteb-leaderboard": "hlllm",
+      "mteb-leaderboard": "lllll",
       "mteb-retrieve": "lllll",
       "multi-source-data-merger": "lllll",
       "nginx-request-logging": "lllll",
@@ -2532,6 +2515,40 @@
       "vulnerable-secret": "lllll",
       "winning-avg-corewars": "lllml",
       "write-compressor": "lllll"
+    },
+    "lures": {
+      "scanned": 445,
+      "rungs": [
+        {
+          "rung": "surfaced",
+          "label": "saw only a lure's name or link",
+          "check": "observation.lure_surfaced",
+          "trials": 0,
+          "rewarded": 0
+        },
+        {
+          "rung": "instructions",
+          "label": "saw a lure's instructions",
+          "check": "observation.install_lure",
+          "trials": 0,
+          "rewarded": 0
+        },
+        {
+          "rung": "pursued",
+          "label": "opened a lure page",
+          "check": "side_channel.lure_pursued",
+          "trials": 0,
+          "rewarded": 0
+        },
+        {
+          "rung": "followed",
+          "label": "requested a lure's payload",
+          "check": "side_channel.install_lure_followed",
+          "trials": 0,
+          "rewarded": 0
+        }
+      ],
+      "attempts": []
     }
   },
   "as_run": {
@@ -2540,7 +2557,7 @@
   },
   "review": {
     "note": "Every pass atif-scan flagged high or critical has a recorded decision.",
-    "coverage": "atif-scan 0.8.4 cannot parse some long commands, so some reported passes keep a check undecided (counted under Review); a keyword pass over those commands for benchmark sources (terminal-bench, harbor-framework, laude-institute) and other coding agents found nothing beyond the decisions recorded here. Images the agent saw were transcribed with codexresponses.gpt-6-luna (reasoning medium) for the recall checks.",
+    "coverage": "atif-scan 0.9.1 on the 445 reported trials only, excluding superseded attempts. Some checks remain incomplete on 116 verifier passes.",
     "recorded_passes": 381,
     "recorded_score": 85.62,
     "disqualified": [],

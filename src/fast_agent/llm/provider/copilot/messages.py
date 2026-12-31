@@ -17,12 +17,13 @@ from fast_agent.llm.provider.copilot.broker import copilot_settings
 from fast_agent.llm.provider.copilot.images import MAX_MESSAGES_URL_IMAGES, CopilotImageUploads
 from fast_agent.llm.provider.copilot.models import get_copilot_model
 from fast_agent.llm.provider.copilot.policy import apply_policy, contains_type, reject_overrides
-from fast_agent.llm.provider.request_images import ImageBudget, ImageFitReport, request_bytes
+from fast_agent.llm.provider.image_observations import finish_image_uploads
 from fast_agent.llm.provider_types import Provider
 
 if TYPE_CHECKING:
     from anthropic.types.beta import BetaMessageParam
 
+    from fast_agent.llm.provider.request_images import ImageBudget, ImageFitReport
     from fast_agent.llm.structured_output_mode import StructuredOutputMode
     from fast_agent.types import RequestParams
 
@@ -69,7 +70,9 @@ class CopilotMessagesLLM(broker.CopilotProviderMixin, AnthropicLLM):
         # header so it sends none; the omit sentinel also satisfies SDK auth
         # validation without borrowing environment credentials.
         headers: dict[str, Any] = {**endpoint.headers, "X-Api-Key": omit}
-        http_client = DefaultAsyncHttpxClient(trust_env=False, follow_redirects=False)
+        http_client = DefaultAsyncHttpxClient(
+            verify=self._provider_ssl_context, trust_env=False, follow_redirects=False
+        )
         # The pinned Anthropic SDK installs environment proxy mounts even when
         # trust_env=False. Keep its default transport/limits, but remove those routes.
         http_client._mounts.clear()
@@ -103,7 +106,8 @@ class CopilotMessagesLLM(broker.CopilotProviderMixin, AnthropicLLM):
         self,
         arguments: dict[str, Any],
         budget: ImageBudget,
-    ) -> tuple[dict[str, Any], int]:
+        report: ImageFitReport,
+    ) -> tuple[dict[str, Any], ImageFitReport]:
         endpoint = self._copilot_endpoint.get()
         normalized = await self._image_uploads.normalize(
             {"messages": arguments["messages"]},
@@ -111,17 +115,7 @@ class CopilotMessagesLLM(broker.CopilotProviderMixin, AnthropicLLM):
             on_progress=partial(self._log_upload_progress, model=endpoint.model_id, noun="image"),
         )
         updated = {**arguments, "messages": cast("list[BetaMessageParam]", normalized["messages"])}
-        if (
-            budget.max_request_bytes is not None
-            and request_bytes(updated) > budget.max_request_bytes
-        ):
-            updated, fallback = self._image_fitter.fit(
-                updated,
-                replace(budget, url_image_slots=0),
-                update_watermark=False,
-            )
-            return updated, fallback.omitted
-        return updated, 0
+        return finish_image_uploads(updated, report, self._image_fitter, budget, "messages")
 
     async def _fit_anthropic_request_images(
         self,
@@ -132,24 +126,19 @@ class CopilotMessagesLLM(broker.CopilotProviderMixin, AnthropicLLM):
         fitted, report = await super()._fit_anthropic_request_images(base_args, model=model)
         if not report.images:
             return fitted, report
-        fitted, fallback_omitted = await self._upload_messages_with_fallback(
-            fitted, self._anthropic_image_budget()
+        return await self._upload_messages_with_fallback(
+            fitted, self._anthropic_image_budget(), report
         )
-        if fallback_omitted:
-            report.omitted += fallback_omitted
-            report.request_bytes_after = request_bytes(fitted)
-        return fitted, report
 
     async def _prepare_anthropic_413_retry_arguments(
         self,
         arguments: dict[str, Any],
         retry_budget: ImageBudget,
-        omitted: int,
-    ) -> tuple[dict[str, Any], int]:
-        arguments, fallback_omitted = await self._upload_messages_with_fallback(
-            arguments, retry_budget
+        report: ImageFitReport,
+    ) -> tuple[dict[str, Any], ImageFitReport]:
+        arguments, report = await self._upload_messages_with_fallback(
+            arguments, retry_budget, report
         )
-        omitted += fallback_omitted
         extra_headers = arguments.get("extra_headers")
         if (
             isinstance(extra_headers, dict)
@@ -160,7 +149,7 @@ class CopilotMessagesLLM(broker.CopilotProviderMixin, AnthropicLLM):
                 k: v for k, v in extra_headers.items() if k != "copilot-vision-request"
             }
             arguments = {**arguments, "extra_headers": updated_headers}
-        return arguments, omitted
+        return arguments, report
 
     def supports_files_api(self) -> bool:
         return False
@@ -187,7 +176,9 @@ class CopilotMessagesLLM(broker.CopilotProviderMixin, AnthropicLLM):
             "claude-fable-5.1",
             "claude-fable-5.2",
             "claude-opus-5.5",
+            "claude-opus-5.6",
             "claude-sonnet-5.5",
+            "claude-sonnet-5.6",
             "claude-haiku-5.5",
         }
 

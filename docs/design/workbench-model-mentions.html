@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Model mentions · fast-agent Workbench</title>
+<style>
+*{box-sizing:border-box} [hidden]{display:none!important}
+:root{--paper:#f5f4ef;--ink:#202725;--dim:#616964;--mint:#86e0c3;--amber:#ffc580;--muted:#9daeb9;--line:#36404a;--mono:"DejaVu Sans Mono",monospace}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.5 "Ubuntu Sans",system-ui,sans-serif}
+main{max-width:1060px;margin:22px auto;padding:0 24px}
+header,.bar,nav,.between,.footer,.search,.action{display:flex;align-items:center;gap:12px}
+header,.bar,.between,.footer{justify-content:space-between}
+header{padding-bottom:14px;border-bottom:1px solid #d7dad3;font-weight:600}
+.brand{display:flex;gap:10px;align-items:center}.logo{background:#1a3832;color:var(--mint);padding:3px 7px;border-radius:6px;font:700 16px/1.35 var(--mono)}
+.eyebrow{font:12px var(--mono);letter-spacing:1px;color:var(--dim)}
+h1{font-size:40px;letter-spacing:-1.6px;margin:20px 0 0;line-height:1.18}
+p{margin:7px 0 18px;color:var(--dim)}
+button,input{font:inherit;color:inherit;background:transparent;border:0}
+button{cursor:pointer;padding:0}
+button:focus-visible{outline:2px solid #26a885;outline-offset:3px}
+nav{gap:3px;background:#e7e8e2;padding:4px;border-radius:10px;font-size:15px;font-weight:550}
+nav button,.light{padding:7px 16px;border-radius:7px}
+nav [aria-pressed=true]{background:#fff;box-shadow:0 1px 4px #2222}
+.light{font-size:14px;color:#375f57;border:1px solid #bdccc4;font-weight:600}
+.light:hover,.light[aria-pressed=true]{background:#d6eae1}
+.bar{margin-bottom:14px;flex-wrap:wrap}
+.terminal{background:#151b22;color:#e7eef4;border-radius:13px;box-shadow:0 14px 26px #17251c20;overflow:hidden;font:15px/1.6 var(--mono)}
+.titlebar{background:#222a34;color:#bcc7d0;font-size:13px;padding:11px 22px}
+.mint{color:var(--mint)}.money{color:var(--amber)}.dim{color:var(--muted)}
+.screen{padding:20px 25px 14px;min-height:395px;display:flex;flex-direction:column}
+.history{padding-bottom:22px;flex:1}.history div+div{margin-top:8px}
+.history div:first-child{border-left:3px solid var(--mint);padding-left:12px;color:#c2ced7}
+#menu{padding:10px 0 8px;border-block:1px solid var(--line);margin-bottom:10px}
+.heading,.menuHelp,.footer,.status,.crumb{font-size:13px;color:var(--muted)}
+.heading{margin-bottom:6px}
+.row{display:grid;grid-template-columns:20px 1.45fr 1fr 1.05fr 1.3fr .8fr;gap:8px;align-items:center;width:100%;padding:5px 6px;text-align:left}
+.row[aria-pressed=true]{background:#273d40;box-shadow:inset 2px 0 var(--mint)}
+.row.paid[aria-pressed=true]{background:#42352b;box-shadow:inset 2px 0 var(--amber)}
+.row:hover{background:#2b3441}.row span:last-child{text-align:right;font-size:13px}
+.spec{overflow-wrap:anywhere;padding:9px 4px 6px;font-size:14px}
+.menuHelp{padding:4px}.menuHelp button:hover,.footer button:hover{text-decoration:underline}
+#providers{display:flex;gap:18px;font-size:14px;margin:4px 0;flex-wrap:wrap;color:var(--muted)}
+#providers button{padding:0 2px 3px}
+#providers [aria-pressed=true]{color:var(--mint);box-shadow:0 2px var(--mint)}
+#providers button:last-child{color:var(--amber)}
+#providers button:last-child[aria-pressed=true]{box-shadow:0 2px var(--amber)}
+.search{border-bottom:1px solid var(--line);padding:6px 4px 9px;margin-bottom:6px}
+input{outline:none;flex:1;min-width:0;caret-color:var(--mint)}
+.status{margin-top:2px;text-align:right;letter-spacing:.1px}
+.editor{display:flex;align-items:start;gap:10px;margin:5px 0 14px}
+textarea{font:inherit;width:100%;color:#f2f7fb;background:none;border:none;resize:none;outline:0;caret-color:var(--mint);padding:0;overflow-wrap:anywhere}
+textarea:focus{background:#19212a}
+.footer{border-top:1px solid var(--line);padding:10px 0 0}
+#notice{border-left:2px solid currentColor;padding:10px 14px;margin:10px 0 18px;background:#1c252d}
+#notice button{margin-right:18px;text-decoration:underline}
+.notes{display:grid;grid-template-columns:1fr 1fr;gap:32px;margin:24px 2px 0}
+.notes p{font-size:15px;margin:5px 0}
+kbd{font:13px var(--mono);padding:2px 5px;border:1px solid #c6cbc5;border-radius:4px;white-space:nowrap;color:#25453c}
+@media(max-width:760px){
+main{margin:13px auto;padding:0 12px}h1{font-size:32px}.screen{padding:12px}
+.terminal,.spec{font-size:13px}.status,.heading,.footer,.menuHelp{font-size:12px}
+.row{grid-template-columns:14px 1.3fr 1fr;gap:3px}.row span:nth-child(4){grid-column:2}
+.row span:last-child,.crumb{display:none}.notes{grid-template-columns:1fr;gap:8px}
+.between,.footer{flex-wrap:wrap;gap:5px}.eyebrow{font-size:10px}.bar{gap:8px}
+}
+</style>
+<main>
+<header><div class="brand"><span class="logo">❯_</span> fast-agent <span style="color:#868d86">/ Workbench</span></div><span class="eyebrow">INTERACTIVE STUDY</span></header>
+<h1>Mention a model</h1>
+<p>Choose a worker’s model without changing the one you’re talking to.</p>
+<div class="bar">
+<nav aria-label="Interaction">
+<button id="optionA">A &nbsp; Inline completion</button><button id="optionB">B &nbsp; Insert picker</button>
+</nav>
+<div class="action"><button id="snippet" class="light">Try delegate snippet</button><button id="reset" class="light">↺ Reset</button></div>
+</div>
+<section class="terminal" aria-label="Simulated Workbench">
+<div class="titlebar between"><span>fast-agent &nbsp; / &nbsp; <span class="mint">coordinator</span></span><span>herdr · ~/workbench</span></div>
+<div class="screen">
+<div class="history">
+<div>Which parts of the patch need a second opinion?</div>
+<div>I’d check session restore and keyboard handling separately.</div>
+</div>
+<div id="menu">
+<div class="between heading"><b class="mint" id="menuTitle"></b><span>insert only · chat unchanged</span></div>
+<div id="providers" aria-label="Filter by provider"></div>
+<label class="search" id="searchBox"><span class="mint">⌕</span><input id="search" aria-label="Filter models" placeholder="Search ready models or providers…" autocomplete="off"></label>
+<div id="rows"></div>
+<div class="spec" id="preview" aria-live="polite"></div>
+<div class="menuHelp between"><span>↑↓ choose &nbsp; <button id="insert" class="mint">tab insert</button> &nbsp; <button id="cancel">esc cancel</button></span><span id="source"></span></div>
+</div>
+<div id="notice" hidden aria-live="polite"></div>
+<div class="status">multiline · enter newline · <span class="mint">ctrl+j send</span> · ctrl+t normal</div>
+<label class="editor"><b class="mint">▎</b><textarea id="draft" rows="2" aria-label="Message draft" spellcheck="false"></textarea></label>
+<div class="footer"><span><span class="mint">●</span> chat: Astra · Codex</span><button id="open" class="mint"></button><span class="crumb">^X m switch chat</span></div>
+</div>
+</section>
+<div class="notes">
+<div><strong id="tipTitle"></strong><p id="tip"></p></div>
+<div><strong>No live credentials or calls</strong><p>Sample routes only. Click a row to preview, then insert. Try the same model via a different provider. Nothing is sent or billed.</p></div>
+</div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const draft=$("draft"), search=$("search");
+const catalog=[
+  ["6.2-sol","Codex","high","OAuth","Plan","recent","codexresponses"],
+  ["6.3-astra","Codex","high","OAuth","Plan","recent","codexresponses"],
+  ["6.2-sol","Copilot","default","GitHub","Quota","ready","copilot"],
+  ["6.2-sol","OpenAI","medium","API key","$ Metered","ready","responses"],
+  ["6.3-astra","OpenAI","medium","API key","$ Metered","ready","responses"]
+].map(([id,provider,effort,auth,billing,state,prefix])=>({
+  id:"gpt-"+id,provider,effort,auth,billing,state,paid:billing.startsWith("$"),
+  spec:prefix+".gpt-"+id+(effort==="default"?"":"?reasoning="+effort)
+}));
+const providers=["Ready","Codex","Copilot","OpenAI"];
+let provider=0,sheet=false, snippet=false, list=[], selected=0, range=[0,0], chord=false;
+function token(){
+  return draft.value.slice(0,draft.selectionStart).match(/(?:^|(?<=\s))\^(m|model|delegate):([^\s]*)$/i);
+}
+function paint(){
+  const term=(sheet?search.value:token()?.[2]||"").trim().toLowerCase();
+  $("providers").hidden=!sheet;
+  $("providers").replaceChildren();
+  if(sheet)providers.forEach((name,i)=>{
+    const b=document.createElement("button");
+    b.textContent=name==="OpenAI"?"OpenAI · API key":name;
+    b.setAttribute("aria-pressed",i===provider);
+    b.onclick=()=>{provider=i;selected=0;paint();focusInput()};
+    $("providers").append(b);
+  });
+  list=catalog.filter(r=>(!sheet||provider===0||r.provider===providers[provider])&&term.split(/\s+/).every(word=>[r.spec,r.provider,r.auth,r.billing].join(" ").toLowerCase().includes(word)));
+  const row=list[selected];
+  $("rows").replaceChildren();
+  list.forEach((r,i)=>{
+    const b=document.createElement("button");
+    b.className="row"+(r.paid?" paid":""); b.setAttribute("aria-pressed",i===selected);
+    b.innerHTML=`<span>${i===selected?"›":""}</span><b>${r.id}</b><span class="dim">${r.effort}</span><span>${r.provider}</span><span class="${r.paid?"money":"mint"}">${r.billing} · ${r.auth}</span><span class="dim">${r.state}</span>`;
+    b.onclick=()=>{selected=i;paint();focusInput()};
+    $("rows").append(b);
+  });
+  $("preview").className="spec "+(row?.paid?"money":"mint");
+  $("preview").textContent=row?"→ "+row.spec:"No ready routes match. Try a shorter name.";
+  $("source").textContent=list.length+" ready · recent first";
+  $("insert").disabled=!row;
+}
+function focusInput(){(sheet&&!$("menu").hidden?search:draft).focus({preventScroll:true})}
+function openMenu(){
+  $("notice").hidden=true;
+  const t=token();
+  if(t)snippet=t[1].toLowerCase()==="delegate";
+  range=[t?draft.selectionStart-t[0].length:draft.selectionStart,draft.selectionEnd];
+  if(!sheet&&!t){
+    const before=draft.value.slice(0,range[0]);
+    const match=before.match(/\bmodel\s+([\w.:-]*)$/i);
+    const query=match?.[1]||"";
+    range[0]-=query.length;
+    const space=/\S$/.test(before.slice(0,range[0]))?" ":"";
+    draft.setRangeText(space+(snippet?"^delegate:":"^m:")+query,...range,"end");
+    range[0]+=space.length;
+    range[1]=draft.selectionStart;
+  }
+  $("snippet").setAttribute("aria-pressed",snippet);
+  $("snippet").textContent=snippet?"✓ Delegate snippet":"Try delegate snippet";
+  $("menu").hidden=false; selected=0; provider=0;
+  $("menuTitle").textContent=sheet?"Insert model  /  ← → providers":"^model:  /  "+(snippet?"delegate snippet":"complete");
+  paint();focusInput();
+}
+function choose(){
+  const row=list[selected]; if(!row)return;
+  const text=snippet?`Delegate to Herdr workers using ${row.spec}: `:row.spec+" ";
+  draft.setRangeText(text,...range,"end");$("menu").hidden=true;
+  const notice=$("notice");notice.hidden=false; notice.className=row.paid?"money":"mint";
+  notice.textContent=`${row.provider} · ${row.billing} · ${row.auth}   /   Inserted as text. No worker started.`;
+  focusInput();
+}
+function closeMenu(){$("menu").hidden=true;focusInput()}
+function reset(){
+  $("optionA").setAttribute("aria-pressed",!sheet);$("optionB").setAttribute("aria-pressed",sheet);
+  $("searchBox").hidden=!sheet;search.value="";
+  $("insert").textContent=sheet?"enter insert":"tab insert";
+  $("open").textContent=sheet?"^X i insert model":"^m: mention model";
+  $("tipTitle").textContent=sheet?"B  /  Browse before inserting":"A  /  Stay in the sentence";
+  $("tip").innerHTML=sheet?"Press <kbd>Ctrl+X</kbd> then <kbd>i</kbd>. With search empty, <kbd>←</kbd> <kbd>→</kbd> filter providers. <kbd>Enter</kbd> inserts at the cursor. This picker never switches the chat.":"Type <kbd>^m:sol</kbd> anywhere, or press <kbd>Ctrl+Space</kbd> after “model sol”. <kbd>Tab</kbd> inserts the full name. <kbd>^delegate:</kbd> starts a sentence.";
+  draft.value=(snippet?"":"Have two workers review this using ")+(sheet?"":snippet?"^delegate:sol":"^m:sol");
+  draft.setSelectionRange(draft.value.length,draft.value.length);
+  openMenu();
+}
+function mode(value){sheet=value;reset()}
+$("optionA").onclick=()=>mode(false);$("optionB").onclick=()=>mode(true);
+$("snippet").onclick=()=>{snippet=!snippet;reset()};
+$("reset").onclick=()=>{snippet=false;reset()};
+$("insert").onclick=choose;$("cancel").onclick=closeMenu;
+$("open").onclick=()=>{search.value="";openMenu()};
+search.oninput=()=>{selected=0;paint()};
+draft.oninput=()=>{
+  $("notice").hidden=true;
+  const t=token();
+  if(!sheet&&t){snippet=t[1].toLowerCase()==="delegate";openMenu()}
+  else $("menu").hidden=true;
+};
+draft.onclick=()=>{
+  if(!sheet&&token())openMenu();else closeMenu();
+};
+draft.onkeyup=e=>{
+  if(!sheet&&["ArrowLeft","ArrowRight","Home","End"].includes(e.key)){
+    if(token())openMenu();else closeMenu();
+  }
+};
+for(const el of [draft,search])el.onkeydown=e=>{
+  if(sheet&&e.ctrlKey&&e.key==="x"&&el.selectionStart===el.selectionEnd){e.preventDefault();chord=true;return}
+  if(chord){chord=false;if(e.key==="i"){e.preventDefault();openMenu();return}}
+  if(e.ctrlKey&&e.code==="Space"){e.preventDefault();openMenu();return}
+  if(e.ctrlKey&&e.key==="j"){e.preventDefault();return}
+  if($("menu").hidden)return;
+  if(sheet&&el===search&&!search.value&&["ArrowLeft","ArrowRight"].includes(e.key)){
+    e.preventDefault();provider=(provider+(e.key==="ArrowLeft"?-1:1)+providers.length)%providers.length;selected=0;paint()
+  }
+  if(e.key==="Escape"){e.preventDefault();closeMenu()}
+  if(e.key==="ArrowUp"||e.key==="ArrowDown"){
+    e.preventDefault();if(list.length){selected=(selected+(e.key==="ArrowUp"?-1:1)+list.length)%list.length;paint()}
+  }
+  if((sheet&&e.key==="Enter")||(!sheet&&e.key==="Tab"&&!e.shiftKey)){e.preventDefault();choose()}
+};
+mode(location.hash==="#picker");
+</script>
+</html>

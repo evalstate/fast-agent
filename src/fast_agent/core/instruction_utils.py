@@ -11,8 +11,10 @@ from fast_agent.core.instruction_refresh import (
     RenderedInstructionProcessor,
     build_instruction,
     lists_server_tools,
+    ptc_instructions_for,
     resolve_instruction_skill_manifests,
 )
+from fast_agent.core.prompt_templates import herdr_instructions
 from fast_agent.llm.model_database import ModelDatabase
 from fast_agent.tools.file_read_access import SKILL_READER_FILE_READS, FileReadAccess
 
@@ -64,11 +66,9 @@ class InstructionContextAgent(Protocol):
 
 
 @runtime_checkable
-class ShellRuntimeInstructionAgent(Protocol):
-    """The effective runtime includes CLI/skills activation and --no-shell overrides."""
-
+class HerdrInstructionAgent(Protocol):
     @property
-    def shell_runtime_enabled(self) -> bool: ...
+    def herdr_role(self) -> str: ...
 
 
 @runtime_checkable
@@ -154,8 +154,13 @@ def build_agent_instruction_context(
         context["modelName"] = agent.llm.model_name or ""
         context["modelProvider"] = agent.llm.provider.config_name
     context["model_specific"] = _resolve_model_specific(agent)
-    shell_enabled = isinstance(agent, ShellRuntimeInstructionAgent) and agent.shell_runtime_enabled
-    context["herdrInstructions"] = context.get("herdrInstructions", "") if shell_enabled else ""
+    context["ptcInstructions"] = ptc_instructions_for(agent)
+    # Never reuse a coordinator's instructions for another agent or a detached clone.
+    context["herdrInstructions"] = ""
+    if context.get("executionEnvironmentKind") == "local" and isinstance(
+        agent, HerdrInstructionAgent
+    ):
+        context["herdrInstructions"] = herdr_instructions(agent.herdr_role)
     return context
 
 

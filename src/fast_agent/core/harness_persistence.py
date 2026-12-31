@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 
     from fast_agent.core.fastagent import AgentInstance
     from fast_agent.interfaces import AgentProtocol
+    from fast_agent.session.hydrator import SessionHydrationPolicy
     from fast_agent.session.session_manager import Session, SessionManager
     from fast_agent.session.terminal_pointers import HcParentSessionTarget
 
@@ -45,6 +46,7 @@ class FileHarnessSessionPersistence:
 
     home: str | Path | None
     hc_parent: HcParentSessionTarget | None = None
+    hydration_policy: SessionHydrationPolicy | None = None
 
     async def create_or_load(
         self,
@@ -56,7 +58,7 @@ class FileHarnessSessionPersistence:
         from fast_agent.session import SessionHydrator
         from fast_agent.session.session_manager import SessionManager
         from fast_agent.session.snapshot import SessionChildLinkSnapshot
-        from fast_agent.session.subagent_runs import subagent_alias_slug
+        from fast_agent.session.subagent_runs import subagent_alias_slug, trace_active_hc_worker
 
         manager: SessionManager | None = None
         persisted_session: Session | None = None
@@ -106,12 +108,14 @@ class FileHarnessSessionPersistence:
         try:
             attach_session_manager(instance, manager)
             if created_hc_child:
+                trace_active_hc_worker(manager)
                 return persisted_session
             fallback_agent_name = instance.app.resolve_target_agent_name(default_agent_name)
             hydration = await SessionHydrator().hydrate_session(
                 session=persisted_session,
                 agents=instance.agents,
                 fallback_agent_name=fallback_agent_name,
+                policy=self.hydration_policy,
             )
             from fast_agent.session.session_manager import ResumeSessionAgentsResult
 

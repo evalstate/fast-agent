@@ -45,6 +45,7 @@ _PROVIDER_MANAGED_UNSUPPORTED_FIELD_CHECKS: tuple[tuple[str, Callable[[object], 
     ("protocol_mode", _is_not_auto),
     ("disallow_private_networks", _truthy),
     ("allowed_local_origins", _truthy),
+    ("allowed_private_origins", _truthy),
 )
 
 
@@ -84,6 +85,7 @@ def normalize_client_managed_url_server(
     headers: Mapping[str, str] | None,
     access_token: str | None,
     forward_huggingface: bool = False,
+    preserve_url_path: bool = False,
 ) -> ClientManagedUrlServer:
     url = _require_url(url)
     final_headers = dict(headers) if headers else None
@@ -99,7 +101,9 @@ def normalize_client_managed_url_server(
 
     final_url = url
     if transport == "http":
-        _server_name, _transport, final_url = parse_server_url(url)
+        _server_name, _transport, normalized_url = parse_server_url(url)
+        if not preserve_url_path:
+            final_url = normalized_url
 
     if not forward_huggingface:
         final_headers = add_hf_auth_header(final_url, final_headers)

@@ -124,7 +124,9 @@ GO_SPECIFIC_OPTIONS = {
     "--mcp-protocol",
     "--model",
     "--local",
+    "--base-url",
     "--model-url",
+    "--model-api",
     "--model-auth",
     "--model-api-key-env",
     "--model-profile",
@@ -143,6 +145,9 @@ GO_SPECIFIC_OPTIONS = {
     "--structured-tool-policy",
     "--results",
     "--trajectory-output",
+    "--atif2-output",
+    "--atif2",
+    "--atif2-exclude-tool-errors",
     "--trajectory-format",
     "--servers",
     "--auth",
@@ -158,6 +163,9 @@ GO_SPECIFIC_OPTIONS = {
     "--subagents",
     "--no-subagents",
     "--subagent-model",
+    "--herdr",
+    "--no-herdr",
+    "--herdr-worker-parent",
     "--image-gen",
     "--no-image-gen",
     "--image-gen-model",
@@ -183,6 +191,7 @@ GO_SPECIFIC_OPTIONS = {
     "--live",
     "--no-live",
     "--live-mode",
+    "--tui",
 }
 
 _OPTIONS_WITHOUT_VALUES = frozenset(
@@ -194,6 +203,8 @@ _OPTIONS_WITHOUT_VALUES = frozenset(
         "--no-shell",
         "--subagents",
         "--no-subagents",
+        "--herdr",
+        "--no-herdr",
         "--image-gen",
         "--no-image-gen",
         "--watch",
@@ -206,6 +217,7 @@ _OPTIONS_WITHOUT_VALUES = frozenset(
         "--ptc-search",
         "--live",
         "--no-live",
+        "--tui",
         "-x",
     }
 )
@@ -220,7 +232,6 @@ LONG_OPTIONS_WITH_OPTIONAL_VALUES = frozenset(
 
 _EXTRA_LONG_OPTIONS_WITH_VALUES = frozenset(
     {
-        "--base-url",
         "--timeout",
         "--transport",
         "--host",

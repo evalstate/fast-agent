@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import subprocess
+import sys
 from unittest.mock import AsyncMock
 
 import pytest
@@ -22,7 +24,43 @@ from fast_agent.mcp.tasks_extension import (
     InputRequiredTaskResult,
     ModernCreateTaskResult,
 )
+from fast_agent.session.history_agent import HistoryAgent
 from fast_agent.ui.live.background_sources import project_sources
+
+
+def test_local_projections_do_not_import_a2a() -> None:
+    # Use a fresh interpreter so other tests' imports cannot mask the boundary.
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+
+from fast_agent.ui.live.background_sources import project_sources
+from fast_agent.agents.agent_types import AgentConfig
+from fast_agent.agents.mcp_agent import McpAgent
+from fast_agent.agents.tool_agent import ToolAgent
+from fast_agent.integrations.hc_children import HcAttachments
+from fast_agent.session.history_agent import HistoryAgent
+
+agent = McpAgent(AgentConfig(name="local"))
+attachments = HcAttachments(task_waits=("build/check (task-1)",))
+assert project_sources(agent, attachments) == ([], [])
+assert project_sources(HistoryAgent(agent, []), attachments) == ([], [])
+tasks, watches = project_sources(ToolAgent(AgentConfig(name="local-tool")), attachments)
+assert [task.label for task in tasks] == ["build/check"] and not watches
+
+loaded = {"fast_agent.a2a.remote_agent", "a2a", "google.protobuf"} & sys.modules.keys()
+assert not loaded, loaded
+""",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
 
 
 def test_empty_agent_does_not_access_lazy_mcp_managers(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -172,8 +210,11 @@ def test_wake_only_fallback_does_not_expose_event_arguments() -> None:
     assert watch.label == "build/release" and watch.wake
 
 
-def test_a2a_pending_handles_survive_completion_of_an_earlier_task() -> None:
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_a2a_pending_handles_survive_completion_of_an_earlier_task(wrapped: bool) -> None:
     agent = A2ARemoteAgent(AgentConfig(name="remote"), A2AAgentConfig(url="https://example.com"))
+    source = HistoryAgent(agent, []) if wrapped else agent
+    attachments = HcAttachments(task_waits=("build/check (task-1)",))
     agent.task_states.update(
         {
             "secret-remote-running": "TASK_STATE_WORKING",
@@ -181,13 +222,13 @@ def test_a2a_pending_handles_survive_completion_of_an_earlier_task() -> None:
         }
     )
 
-    (running, blocked), _ = project_sources(agent, HcAttachments())
+    (running, blocked), _ = project_sources(source, attachments)
     assert running.state == "running"
     assert blocked.state == "blocked"
     assert "secret" not in repr((running, blocked))
     assert running.task_id != blocked.task_id
 
     agent.task_states["secret-remote-running"] = "TASK_STATE_COMPLETED"
-    assert project_sources(agent, HcAttachments()) == ([blocked], [])
+    assert project_sources(source, attachments) == ([blocked], [])
     agent.reset_a2a_state()
-    assert project_sources(agent, HcAttachments()) == ([], [])
+    assert project_sources(source, attachments) == ([], [])

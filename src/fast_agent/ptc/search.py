@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final
 
 from fast_agent.mcp.common import get_resource_name, is_namespaced_name
@@ -39,8 +39,8 @@ async def search_tools(
 ) -> str:
     """Search deferred sandbox functions by task keywords (e.g. "list repository files") or exact function name.
     Pass `server` only when certain which source from <fastagent:tool-sources> owns the capability (omit `server` to search all sources), or `exclude` to skip function names already seen.
-    Omit `query` to list searchable sources. If a result continues, repeat the call with the supplied `offset`.
-    Print or return the result to inspect full callable Python stubs."""
+    Without `query`, list sources or, with `server`, that source's signatures.
+    Print or return results. For more, repeat with the supplied `offset`; search an exact name for details."""
     ...
 '''
 DEFAULT_LIMIT: Final = 5
@@ -276,7 +276,7 @@ def rank(
             strong.append(match)
         elif filler_name_hit:
             weak.append(match)
-    return sorted(
+    ranked = sorted(
         [*exact, *(strong or weak)],
         key=lambda m: (
             -m.score,
@@ -285,6 +285,16 @@ def rank(
             m.document.function.python_name,
         ),
     )
+    # Reward partial function-name matches, not repeated words or the server prefix.
+    # Keep the shortlist fixed across requested limits so expanding a search preserves order.
+    shortlist = ranked[:DEFAULT_LIMIT]
+    for i, match in enumerate(shortlist):
+        doc = match.document
+        hits = doc.name_tokens.intersection(meaningful).difference(tokenize(doc.source))
+        if hits:
+            shortlist[i] = replace(match, score=match.score + len(hits))
+    ranked[:DEFAULT_LIMIT] = sorted(shortlist, key=lambda match: match.score, reverse=True)
+    return ranked
 
 
 def _excluded_names(

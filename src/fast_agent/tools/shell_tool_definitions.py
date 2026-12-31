@@ -7,6 +7,7 @@ from typing import Any, Literal, TypeAlias, cast
 from mcp_types import Tool
 
 from fast_agent.constants import MAX_PROCESS_OUTPUT_QUERY_CHARS, MAX_TERMINAL_OUTPUT_BYTE_LIMIT
+from fast_agent.ptc.builtin_docs import SHELL_NAME_META
 from fast_agent.ptc.vocabulary import PTC_SHELL_FUNCTION
 from fast_agent.tools.apply_patch_tool import APPLY_PATCH_INPUT_FIELD as FREEFORM_TOOL_INPUT_FIELD
 from fast_agent.tools.apply_patch_tool import OPENAI_RESPONSES_CUSTOM_TOOL_META_KEY
@@ -521,6 +522,7 @@ def build_luna_exec_tool(*, shell_name: str, tool_name: str = LUNA_EXEC_TOOL_NAM
 def build_ptc_shell_tool(*, shell_name: str) -> Tool:
     """Canonical PTC command contract, independent of direct-mode model profiles."""
     tool = build_luna_exec_tool(shell_name=shell_name, tool_name=PTC_SHELL_FUNCTION)
+    tool.meta = {SHELL_NAME_META: shell_name}
     tool.description = (
         f"{tool.description} For longer work, omit timeout and follow the returned process ID "
         "with process(action='wait') (session-scoped; terminated on exit); use "
@@ -832,12 +834,20 @@ def _parse_aligned_shell_arguments(
     _reject_unknown_arguments(payload, allowed_arguments, tool_name=tool_name)
     background = _bool_arg(payload, "background")
     timeout = coerce_positive_int_argument(payload.get("timeout"), "timeout")
+    if background and timeout is not None:
+        raise ValueError(
+            "Error: Command not started. 'background=true' cannot be combined with 'timeout'. "
+            "For a persistent service, omit timeout. For a finite job, omit background "
+            f"and use timeout only for a hard deadline up to {MAX_ALIGNED_SHELL_TIMEOUT_SECONDS}s."
+        )
     if timeout is not None and timeout > MAX_ALIGNED_SHELL_TIMEOUT_SECONDS:
         raise ValueError(
-            f"Error: 'timeout' argument must be at most {MAX_ALIGNED_SHELL_TIMEOUT_SECONDS}"
+            f"Error: Command not started. 'timeout' must be at most "
+            f"{MAX_ALIGNED_SHELL_TIMEOUT_SECONDS} seconds. "
+            "For a long job without a hard deadline, omit timeout and keep it in the "
+            "foreground. If still running, use process(action='wait', process_id=...) "
+            "until done. Use background only for services that must survive session exit."
         )
-    if background and timeout is not None:
-        raise ValueError("Error: 'background=true' cannot be combined with 'timeout'")
     command = _string_arg(payload, "command")
     if classify_shell_detachment(command, run_in_background=background) != "none":
         raise ValueError(

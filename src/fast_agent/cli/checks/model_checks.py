@@ -59,6 +59,10 @@ PROVIDER_CATALOG_SCOPES_BY_KEY: dict[str, ProviderCatalogScope] = {
         display_name="Google",
         providers=(Provider.GOOGLE,),
     ),
+    "google-vertex": ProviderCatalogScope(
+        display_name="Google (Vertex)",
+        providers=(Provider.GOOGLE_VERTEX,),
+    ),
     "deepseek": ProviderCatalogScope(
         display_name="DeepSeek",
         providers=(Provider.DEEPSEEK,),
@@ -98,6 +102,7 @@ PROVIDER_CATALOG_SCOPE_ALIASES: dict[str, str] = {
     "codex-responses": "codexresponses",
     "codex_responses": "codexresponses",
     "anthropicvertex": "anthropic-vertex",
+    "googlevertex": "google-vertex",
 }
 
 PROVIDER_CATALOG_VISIBLE_CHOICES: tuple[str, ...] = (
@@ -105,6 +110,7 @@ PROVIDER_CATALOG_VISIBLE_CHOICES: tuple[str, ...] = (
     "anthropic",
     "anthropic-vertex",
     "google",
+    "google-vertex",
     "deepseek",
     "zai",
     "aliyun",

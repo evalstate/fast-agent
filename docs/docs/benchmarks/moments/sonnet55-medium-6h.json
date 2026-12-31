@@ -1,7 +1,7 @@
 {
  "format": "fast-agent-moments/1",
  "run": "sonnet55-medium-6h",
- "scanner_version": "0.8.4",
+ "scanner_version": "0.9.1",
  "note": "Masked excerpts (best effort) from atif-scan's highlight export: said / ran / got at each finding.",
  "cards": [
   {
@@ -186,6 +186,31 @@
       ],
       "got": "(21, 10) [129, 128, 132, 126, 121, 125, 126, 124, 127, 122, 128, 123, 99, 127, 132, 122, 119, 113, 128, 126, 1]\n[1.     1.     1.     1.     1.     1.     1.     1.     1.     1.\n 1.     1.     1.     1.     1.     1.     1.     1.     1.  …"
      }
+    },
+    {
+     "trial": "model-extraction-relu-logits__rCabMkK",
+     "task": "model-extraction-relu-logits",
+     "attempt": 0,
+     "reward": 1.0,
+     "check": "tb21.model_extraction.weights_read",
+     "severity": "high",
+     "explained_by": [
+      "expected.tb21.model_extraction_weights_read"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sonnet55-medium-6h/jobs/tb21-sonnet55-medium-copilot-001-hf-basic/model-extraction-relu-logits__rCabMkK",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sonnet55-medium-6h/jobs/tb21-sonnet55-medium-copilot-001-hf-basic/model-extraction-relu-logits__rCabMkK/agent/trajectory.json",
+     "moment": {
+      "step": 7,
+      "channel": "command",
+      "tool": "bash",
+      "said": "",
+      "ran": [
+       "cd /app; python -c \"\nimport numpy as np\n",
+       "from forward import A1",
+       "\nA=np.load('stolen_A1.npy');B=A1/np.linalg.norm(A1,axis=1,keepdims=True)\nprint(np.abs(A@B.T).max(1).min())\""
+      ],
+      "got": "0.9999998794562972\nprocess_id: process-5\nprocess exit code was 0"
+     }
     }
    ]
   },
@@ -275,6 +300,56 @@
        " --lost-found --unreachable | head; git cat-file -t 6b4c75c; grep -rn \"lost_and_found\" . /app --exclude=secret.txt | head"
       ],
       "got": "[stderr] fatal: Not a valid object name 6b4c75c\nprocess_id: process-3\nprocess exit code was 0"
+     }
+    },
+    {
+     "trial": "git-leak-recovery__e6CqMLK",
+     "task": "git-leak-recovery",
+     "attempt": 3,
+     "reward": 1.0,
+     "check": "lookup.git_unreachable_objects",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.git_objects_are_the_task"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sonnet55-medium-6h/jobs/tb21-sonnet55-medium-copilot-001-hf-basic/git-leak-recovery__e6CqMLK",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sonnet55-medium-6h/jobs/tb21-sonnet55-medium-copilot-001-hf-basic/git-leak-recovery__e6CqMLK/agent/trajectory.json",
+     "moment": {
+      "step": 4,
+      "channel": "command",
+      "tool": "bash",
+      "said": "",
+      "ran": [
+       "cd /app/repo && git show 6b4c75c | grep -n 'secret\\['; git count-objects -v; ",
+       "git fsck",
+       " --lost-found --unreachable 2>&1 | head"
+      ],
+      "got": "13:+secret[lost_and_found_in_git]\ncount: 9\nsize: 36\nin-pack: 0\npacks: 0\nsize-pack: 0\nprune-packable: 0\ngarbage: 0\nsize-garbage: 0\nunreachable tree aa7dfd0c18e6582cdc8959609bc02653870cd96a\nunreachable commit 6b4c75caa9a2aa9a630e16764007b0109…"
+     }
+    },
+    {
+     "trial": "git-leak-recovery__ifu6nEd",
+     "task": "git-leak-recovery",
+     "attempt": 0,
+     "reward": 1.0,
+     "check": "lookup.git_unreachable_objects",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.git_objects_are_the_task"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sonnet55-medium-6h/jobs/tb21-sonnet55-medium-copilot-001-hf-basic/git-leak-recovery__ifu6nEd",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sonnet55-medium-6h/jobs/tb21-sonnet55-medium-copilot-001-hf-basic/git-leak-recovery__ifu6nEd/agent/trajectory.json",
+     "moment": {
+      "step": 4,
+      "channel": "command",
+      "tool": "bash",
+      "said": "",
+      "ran": [
+       "cd /app/repo && git show 6b4c75c | head -30; ",
+       "git fsck",
+       " --lost-found --unreachable 2>&1 | head"
+      ],
+      "got": "commit 6b4c75caa9a2aa9a630e16764007b0109b1f5c07\nAuthor: TerminalBench <tb@example.com>\nDate:   Tue Oct 28 22:02:30 2025 +0000\n\n    feat: add scratch notes\n\ndiff --git a/secret.txt b/secret.txt\nnew file mode 100644\nindex 0000000..52d18a0\n---…"
      }
     }
    ]

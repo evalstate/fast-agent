@@ -32,9 +32,9 @@ from fast_agent.cli.runtime.agent_setup import (
     _select_startup_model_if_needed,
     _set_cli_server_overlay_for_selected_agent,
     _should_prompt_for_model_picker,
-    _split_requested_models,
     run_agent_request,
 )
+from fast_agent.cli.runtime.output_paths import split_requested_models
 from fast_agent.cli.runtime.run_request import AgentRunRequest
 from fast_agent.config import Settings
 from fast_agent.core.exceptions import AgentConfigError
@@ -75,6 +75,7 @@ def _make_request(
     force_model_picker: bool = False,
     live: bool | None = None,
     live_mode: Literal["fullscreen", "scrollback"] | None = None,
+    quiet: bool = False,
     home: Path | None = None,
     no_home: bool = False,
 ) -> AgentRunRequest:
@@ -112,6 +113,7 @@ def _make_request(
         force_model_picker=force_model_picker,
         live=live,
         live_mode=live_mode,
+        quiet=quiet,
     )
 
 
@@ -339,12 +341,12 @@ def test_explicit_remote_agent_card_startup_model_detection(
 ) -> None:
     from fast_agent.io import source_resolver
 
-    def fake_read_text_source(source: str, *, label: str) -> str:
+    def fake_read_hf_text_source(source: str, *, label: str) -> str:
         assert source == source_url
         assert label == "AgentCard URL"
         return card_text
 
-    monkeypatch.setattr(source_resolver, "read_text_source", fake_read_text_source)
+    monkeypatch.setattr(source_resolver, "_read_hf_text_source", fake_read_hf_text_source)
     request = _make_request(agent_cards=[source_url])
 
     assert (
@@ -468,15 +470,17 @@ async def test_force_model_picker_errors_without_tty(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("live", "live_mode", "configured", "expected"),
+    ("live", "live_mode", "configured", "quiet", "term", "expected"),
     [
-        (None, None, {}, "inline"),
-        (None, None, {"live": True}, "sheet"),
-        (False, None, {"live": True}, "inline"),
-        (True, None, {"live": False}, "sheet"),
-        (None, "scrollback", {"live": True}, "inline"),
-        (True, None, {"live_mode": "stream"}, "inline"),
-        (None, "fullscreen", {"live_mode": "scrollback"}, "sheet"),
+        (None, None, {}, False, "xterm-256color", "sheet"),
+        (None, None, {}, True, "xterm-256color", "inline"),
+        (None, None, {}, False, "dumb", "inline"),
+        (None, None, {"live": False}, False, "xterm-256color", "inline"),
+        (False, None, {"live": True}, False, "xterm-256color", "inline"),
+        (True, None, {"live": False}, False, "xterm-256color", "sheet"),
+        (None, "scrollback", {"live": True}, False, "xterm-256color", "inline"),
+        (True, None, {"live_mode": "stream"}, False, "xterm-256color", "inline"),
+        (None, "fullscreen", {"live_mode": "scrollback"}, False, "xterm-256color", "sheet"),
     ],
 )
 async def test_startup_picker_matches_interactive_renderer(
@@ -484,10 +488,12 @@ async def test_startup_picker_matches_interactive_renderer(
     live: bool | None,
     live_mode: Literal["fullscreen", "scrollback"] | None,
     configured: dict[str, object],
+    quiet: bool,
+    term: str,
     expected: str,
 ) -> None:
-    request = _make_request(live=live, live_mode=live_mode)
-    monkeypatch.setenv("TERM", "xterm-256color")
+    request = _make_request(live=live, live_mode=live_mode, quiet=quiet)
+    monkeypatch.setenv("TERM", term)
 
     async def inline(**_kwargs: Any) -> ModelPickerResult:
         return ModelPickerResult(
@@ -859,7 +865,7 @@ def test_last_used_model_reference_normalizes_blank_values() -> None:
 
 
 def test_split_requested_models_normalizes_comma_separated_values() -> None:
-    assert _split_requested_models(" opus, , sonnet ,") == ["opus", "sonnet"]
+    assert split_requested_models(" opus, , sonnet ,") == ["opus", "sonnet"]
 
 
 @pytest.mark.parametrize(

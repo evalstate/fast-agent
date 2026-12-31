@@ -23,6 +23,7 @@ from fast_agent.constants import (
     FAST_AGENT_RETRY,
     FAST_AGENT_SHELL_PROCESS_METADATA,
     FAST_AGENT_SUBAGENT_RESULT_METADATA,
+    FAST_AGENT_SYNTHETIC_FINAL_CHANNEL,
     FAST_AGENT_TIMING,
     FAST_AGENT_TOOL_MEDIA_MESSAGE,
     FAST_AGENT_TOOL_METADATA,
@@ -34,6 +35,7 @@ from fast_agent.core.logging.logger import get_logger
 from fast_agent.history.atif_reconstruction import (
     COMPACTION_BOUNDARY,
     COPIED_CONTEXT,
+    has_context_step,
     is_export_marker,
     reconcile_transient,
     reconstruct_history,
@@ -81,7 +83,6 @@ from fast_agent.session.trace_export_common import (
     message_usage_report,
     object_mapping,
     resolve_package_version,
-    text_block_strings,
 )
 from fast_agent.session.trace_export_models import ExportResult, ResolvedSessionExport
 from fast_agent.session.trajectory import TrajectoryRecord
@@ -257,38 +258,70 @@ def _atif_media_part(block: object) -> AtifContentPart | None:
     return None
 
 
-def _atif_content(blocks: list[object]) -> AtifContent:
-    texts = text_block_strings(blocks)
-    media = [part for block in blocks if (part := _atif_media_part(block)) is not None]
-    if not media:
-        return "\n".join(texts)
-    return [AtifContentPart(type="text", text=text) for text in texts] + media
+def _atif_content(blocks: Iterable[object]) -> AtifContent:
+    # Keep plain text as a string, promoting it to ordered parts at the first media block.
+    texts: list[str] = []
+    parts: list[AtifContentPart] = []
+    for block in blocks:
+        if isinstance(block, TextContent):
+            if parts:
+                parts.append(AtifContentPart(type="text", text=block.text))
+            else:
+                texts.append(block.text)
+        elif (media := _atif_media_part(block)) is not None:
+            if not parts:
+                parts.extend(AtifContentPart(type="text", text=text) for text in texts)
+            parts.append(media)
+    return parts or "\n".join(texts)
 
 
 def _result_content(result: CallToolResult) -> AtifContent:
-    return _atif_content(list(result.content))
+    return _atif_content(result.content)
 
 
-def _attach_tool_result(
-    steps: list[AtifStep],
-    call_id: str,
-    result: CallToolResult,
-    extra: dict[str, object],
-) -> bool:
-    for step in reversed(steps):
-        if call_id not in {call.tool_call_id for call in step.tool_calls or []}:
+@dataclass(slots=True)
+class _PendingCall:
+    # Once declarations overlap, no individual result can be attributed by ID.
+    step: AtifStep | None
+    outstanding: int = 1
+
+
+def _attach_tool_results(
+    pending: dict[str, _PendingCall],
+    message: PromptMessageExtended,
+) -> list[AtifObservationResult]:
+    """Attach unambiguous results and return unattached evidence for the audit log."""
+    unmatched: list[AtifObservationResult] = []
+    for call_id, result in (message.tool_results or {}).items():
+        call = pending.get(call_id)
+        if call is not None:
+            call.outstanding -= 1
+            if not call.outstanding:
+                del pending[call_id]
+        if call is None or call.step is None:
+            # ATIF permits a source_call_id only on the declaring step.
+            unmatched.append(
+                AtifObservationResult(
+                    content=_result_content(result),
+                    extra={
+                        "unmatched_tool_call_id": call_id,
+                        "reason": "no_pending_call" if call is None else "ambiguous_call",
+                        "is_error": bool(result.is_error),
+                    },
+                )
+            )
             continue
-        observation_result = AtifObservationResult(
+        step = call.step
+        observation = AtifObservationResult(
             source_call_id=call_id,
             content=_result_content(result),
-            extra=extra,
+            extra=_tool_result_extra(message, call_id, result),
         )
         if step.observation is None:
-            step.observation = AtifObservation(results=[observation_result])
+            step.observation = AtifObservation(results=[observation])
         else:
-            step.observation.results.append(observation_result)
-        return True
-    return False
+            step.observation.results.append(observation)
+    return unmatched
 
 
 def _tool_result_extra(
@@ -612,6 +645,7 @@ def build_atif_trajectory(source: AtifRunSource) -> AtifTrajectory:
     model_name = source.model_name
     steps: list[AtifStep] = []
     call_step_ids: dict[str, int] = {}
+    pending_calls: dict[str, _PendingCall] = {}
     # Step IDs the model can see, in model order. Summary boundaries use it to
     # name the steps they remove and retain.
     context_step_ids: list[int] = []
@@ -628,19 +662,33 @@ def build_atif_trajectory(source: AtifRunSource) -> AtifTrajectory:
         copied_from_step_id: int | None = None,
     ) -> int | None:
         timestamp_text = iso_timestamp_or_none(timestamp)
+        channels = message.channels or {}
+        copied = COPIED_CONTEXT in channels
         if message.tool_results:
-            for call_id, result in message.tool_results.items():
-                _attach_tool_result(
-                    steps,
-                    call_id,
-                    result,
-                    _tool_result_extra(message, call_id, result),
+            unmatched = _attach_tool_results(pending_calls, message)
+            if unmatched:
+                steps.append(
+                    AtifStep(
+                        step_id=len(steps) + 1,
+                        timestamp=timestamp_text,
+                        source="system",
+                        message="Incomplete history: tool results without a unique pending call",
+                        observation=AtifObservation(results=unmatched),
+                        is_copied_context=True if copied else None,
+                    )
                 )
-            return None
-        copied = COPIED_CONTEXT in (message.channels or {})
+            if not has_context_step(message):
+                return None
         step_source = "agent" if message.role == "assistant" else "user"
         calls = _tool_calls(message) if step_source == "agent" else None
-        step_extra = _step_timing_extra(message) if step_source == "agent" and not copied else {}
+        # ToolRunner copies timing and usage to its synthetic passthrough final.
+        # Like copied context, this restates earlier work rather than making a call.
+        synthetic = step_source == "agent" and FAST_AGENT_SYNTHETIC_FINAL_CHANNEL in channels
+        inference = step_source == "agent" and not copied and not synthetic
+        llm_call_count = _llm_call_count(message) if inference else 0
+        step_extra = _step_timing_extra(message) if inference else {}
+        if synthetic:
+            step_extra["synthetic_final"] = True
         if step_source == "agent" and message.stop_reason is not None:
             step_extra["stop_reason"] = str(message.stop_reason)
         if step_source == "agent" and message.phase is not None:
@@ -658,25 +706,25 @@ def build_atif_trajectory(source: AtifRunSource) -> AtifTrajectory:
                     if step_source == "agent"
                     else None
                 ),
-                message=_atif_content(list(message.content)),
-                reasoning_content=(
-                    channel_text(message, REASONING)
-                    if step_source == "agent" and not copied
-                    else None
-                ),
+                message=_atif_content(message.content),
+                reasoning_content=channel_text(message, REASONING) if inference else None,
                 tool_calls=calls,
-                # Copied steps restate earlier interactions: they carry no new
-                # LLM call, so usage and call accounting stay on the original.
-                metrics=_usage(message) if step_source == "agent" and not copied else None,
-                llm_call_count=(
-                    (0 if copied else _llm_call_count(message)) if step_source == "agent" else None
-                ),
+                metrics=_usage(message) if inference else None,
+                llm_call_count=llm_call_count if step_source == "agent" else None,
                 is_copied_context=True if copied else None,
                 extra=step_extra or None,
             )
         )
         for call in calls or ():
-            call_step_ids[call.tool_call_id] = steps[-1].step_id
+            call_id = call.tool_call_id
+            call_step_ids[call_id] = steps[-1].step_id
+            # A context copy restates an earlier declaration, not another invocation.
+            pending = pending_calls.get(call_id)
+            if pending is None or copied:
+                pending_calls[call_id] = _PendingCall(steps[-1])
+            else:
+                pending.step = None
+                pending.outstanding += 1
         return steps[-1].step_id
 
     def append_copies(
@@ -687,7 +735,7 @@ def build_atif_trajectory(source: AtifRunSource) -> AtifTrajectory:
         originals = iter(original_step_ids)
         copy_ids: list[int] = []
         for message in copies:
-            original = None if message.tool_results else next(originals)
+            original = next(originals) if has_context_step(message) else None
             step_id = append_message(message, timestamp, copied_from_step_id=original)
             if step_id is not None:
                 copy_ids.append(step_id)
@@ -775,13 +823,23 @@ def build_atif_trajectory(source: AtifRunSource) -> AtifTrajectory:
             raise ValueError("Compaction copied context is malformed")
         system_ids = context_step_ids[:1] if source.system_prompt else []
         body = context_step_ids[len(system_ids) :]
-        template_count = sum(not m.tool_results for m in template_copies)
-        tail_count = sum(not m.tool_results for m in tail_copies)
-        if template_count + tail_count > len(body):
+        template_count = sum(has_context_step(m) for m in template_copies)
+        tail_count = sum(has_context_step(m) for m in tail_copies)
+        retained_indices = boundary.pop("retained_step_indices", None)
+        summary_count = boundary.pop("summary_input_step_count", None)
+        if (
+            not isinstance(retained_indices, list)
+            or len(retained_indices) != template_count + tail_count
+            or any(type(i) is not int or not 0 <= i < len(body) for i in retained_indices)
+            or type(summary_count) is not int
+            or not 0 <= summary_count <= len(body)
+        ):
             raise ValueError("Compaction boundary does not match the exported context")
-        template_ids = body[:template_count]
-        tail_ids = body[len(body) - tail_count :] if tail_count else []
-        removed_ids = body[template_count : len(body) - tail_count]
+        retained_ids = [body[i] for i in retained_indices]
+        template_ids = retained_ids[:template_count]
+        tail_ids = retained_ids[template_count:]
+        retained_set = set(retained_ids)
+        removed_ids = [step_id for step_id in body if step_id not in retained_set]
 
         summary_call = boundary.pop("summary_call", None)
         if boundary.get("strategy") != CompactionStrategy.SUMMARY.value:
@@ -795,7 +853,7 @@ def build_atif_trajectory(source: AtifRunSource) -> AtifTrajectory:
                 summary_call,
                 trajectory_id=f"compaction-step-{boundary_step_id}",
                 parent_step_id=boundary_step_id,
-                input_step_ids=[*system_ids, *template_ids, *removed_ids],
+                input_step_ids=[*system_ids, *body[:summary_count]],
             )
             compaction_children.append(child)
             summary_boundaries_with_usage += 1
@@ -841,7 +899,7 @@ def build_atif_trajectory(source: AtifRunSource) -> AtifTrajectory:
         boundary.update(
             {
                 "removed_step_ids": removed_ids,
-                "retained_step_ids": [*system_ids, *template_ids, *tail_ids],
+                "retained_step_ids": [*system_ids, *retained_ids],
                 "copied_step_ids": [*system_copy_ids, *template_copy_ids, *tail_copy_ids],
                 "replacement_source": "observation",
             }
@@ -1142,7 +1200,7 @@ def build_atif_fanout_trajectory(
             AtifStep(
                 step_id=1,
                 source="user",
-                message=_atif_content(list(first_message.content)),
+                message=_atif_content(first_message.content),
                 timestamp=iso_timestamp_or_none(first_message.timestamp),
             ),
             AtifStep(

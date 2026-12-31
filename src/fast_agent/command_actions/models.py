@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from fast_agent.interfaces import AgentProtocol
     from fast_agent.llm.usage_tracking import UsageAccumulator, UserTurnUsage
     from fast_agent.types import PromptMessageExtended
+    from fast_agent.ui.live.sheet_host import InteractiveSheet
 
 
 FAST_AGENT_AUDIT_CHANNEL = "fast-agent.audit"
@@ -170,6 +171,7 @@ class PluginCommandActionContext:
     is_acp: bool = False
     user_turn_usage: tuple["UserTurnUsage", ...] = ()
     terminal_interaction: Callable[[], AbstractContextManager[None]] = _no_interactive_terminal
+    run_sheet: Callable[[InteractiveSheet[Any]], Awaitable[Any]] | None = None
 
     @property
     def agent_name(self) -> str:

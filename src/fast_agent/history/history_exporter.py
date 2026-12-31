@@ -65,7 +65,14 @@ class HistoryExporter:
         # Serialize on the event loop so the snapshot is consistent, then
         # hand the (potentially multi-MB) atomic fsynced write to a worker thread.
         if strip_casefold(target_path.suffix) == ".json":
-            payload = to_json_bytes(messages, indent=None if compact else 2)
+            from fast_agent.session.history_agent import HistoryAgent
+
+            metadata = None
+            if isinstance(agent, HistoryAgent) and agent.include_session_transcript:
+                from fast_agent.ptc.transcript import session_transcript_metadata
+
+                metadata = session_transcript_metadata(messages)
+            payload = to_json_bytes(messages, indent=None if compact else 2, metadata=metadata)
         else:
             payload = "\n".join(multipart_messages_to_delimited_format(messages)).encode("utf-8")
 

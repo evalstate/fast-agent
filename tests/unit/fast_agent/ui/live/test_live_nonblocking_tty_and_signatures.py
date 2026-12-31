@@ -6,12 +6,15 @@ import fcntl
 import os
 import pty
 import select
+import selectors
 import signal
 import struct
 import subprocess
 import sys
 import termios
+import threading
 import time
+from typing import Any
 
 import pytest
 
@@ -26,6 +29,52 @@ from fast_agent.ui.live.renderers import (
 from fast_agent.ui.live.styles import UNICODE_GLYPHS, resolve_glyph_set
 from fast_agent.ui.live.widgets import AssistantProseWidget, PayloadStatic
 from fast_agent.ui.live.workbench_app import WorkbenchApp
+
+
+@pytest.mark.asyncio
+async def test_fullscreen_disable_input_wakes_idle_selector_on_each_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fast_agent.ui.live.fullscreen import _HANGUP_SAFE_LINUX_DRIVER_CLS, FullscreenApp
+
+    if _HANGUP_SAFE_LINUX_DRIVER_CLS is None:
+        pytest.skip("Linux terminal driver unavailable")
+
+    waiting = threading.Event()
+    woke = threading.Event()
+
+    class ObservedSelector(selectors.SelectSelector):
+        def select(self, timeout: float | None = None) -> list[tuple[selectors.SelectorKey, int]]:
+            waiting.set()
+            ready = super().select(timeout)
+            if ready:
+                woke.set()
+            return ready
+
+    monkeypatch.setattr(selectors, "SelectSelector", ObservedSelector)
+    monkeypatch.setattr(signal, "signal", lambda *_: None)
+    app = FullscreenApp[None]()
+    app.input_poll_interval = 1.0
+    driver: Any = _HANGUP_SAFE_LINUX_DRIVER_CLS(app, mouse=False)
+    driver._disable_mouse_support = lambda: None
+    master, slave = pty.openpty()
+    driver.fileno = slave
+    try:
+        # Suspend/resume starts a new input thread on the same driver.
+        for _ in range(2):
+            waiting.clear()
+            woke.clear()
+            driver._key_thread = threading.Thread(target=driver.run_input_thread)
+            driver._key_thread.start()
+            try:
+                assert waiting.wait(2)
+            finally:
+                driver.disable_input()
+            assert not driver._key_thread.is_alive()
+            assert woke.is_set(), "input stopped only after the selector timed out"
+    finally:
+        os.close(slave)
+        os.close(master)
 
 
 def test_pty_nonblocking_stdin_never_makes_stdout_or_stderr_nonblocking() -> None:

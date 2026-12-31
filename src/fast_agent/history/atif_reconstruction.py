@@ -11,12 +11,22 @@ import hashlib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from mcp_types import TextContent
+from mcp_types import CallToolResult, TextContent
 
 from fast_agent.constants import FAST_AGENT_COMPACTION_CHANNEL, FAST_AGENT_PROCESS_POLL_FOLD
+from fast_agent.history.turns import is_user_prompt
 from fast_agent.llm.compaction_support import CompactionStrategy
+from fast_agent.mcp.tool_result_metadata import (
+    ProcessPreviewResult,
+    tool_result_metadata_for_comparison,
+)
+from fast_agent.ptc.transcript import SandboxResult
 from fast_agent.types import PromptMessageExtended
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 COMPACTION_BOUNDARY = "fast-agent-atif-compaction-boundary"
 COPIED_CONTEXT = "fast-agent-atif-copied-context"
@@ -25,6 +35,10 @@ _EXPORT_MARKERS = (COMPACTION_BOUNDARY, COPIED_CONTEXT)
 
 class HistoryReconstructionError(ValueError):
     """A complete audit history cannot be established from the available evidence."""
+
+
+class HistoryArchiveUnavailableError(HistoryReconstructionError):
+    """An unarchived checkpoint can be resumed but not fully reconstructed."""
 
 
 def _metadata(message: PromptMessageExtended, channel: str) -> dict[str, object] | None:
@@ -49,21 +63,63 @@ def _count(metadata: dict[str, object], key: str) -> int:
     return value
 
 
-def _load_archive(path: Path, expected_digest: str | None = None) -> list[PromptMessageExtended]:
+def _load_archive(
+    path: Path, expected_digest: str | None
+) -> tuple[list[PromptMessageExtended], bytes]:
     # The permissive general history loader can silently skip malformed messages.
     # Audit recovery must validate every message instead.
     try:
+        if not path.is_file():
+            raise HistoryReconstructionError("Compaction archive missing or not a regular file")
         data = path.read_bytes()
         if expected_digest is not None and hashlib.sha256(data).hexdigest() != expected_digest:
             raise HistoryReconstructionError("Compaction archive digest mismatch")
         payload = json.loads(data)
         if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list):
             raise ValueError
-        return [PromptMessageExtended.model_validate(item) for item in payload["messages"]]
+        messages = [PromptMessageExtended.model_validate(item) for item in payload["messages"]]
+        return messages, data
     except HistoryReconstructionError:
         raise
     except (OSError, ValueError):
         raise HistoryReconstructionError("Unreadable or malformed compaction archive") from None
+
+
+def _comparison_result(result: CallToolResult) -> object:
+    """Project only the in-process representations lost on a history round trip."""
+    if type(result) not in (CallToolResult, SandboxResult, ProcessPreviewResult):
+        return result
+    # Pydantic iteration keeps nested objects and extra fields, unlike downcasting
+    # or serializing the whole result. Only the sandbox display state is excluded.
+    fields = dict(result)
+    if type(result) is SandboxResult:
+        fields.pop("transcript")
+        fields.pop("section_lengths")
+    fields["meta"] = tool_result_metadata_for_comparison(result)
+    return fields
+
+
+def _same_message(left: PromptMessageExtended, right: PromptMessageExtended) -> bool:
+    a, b = left.tool_results, right.tool_results
+    if not a or not b:
+        return left == right
+    # Hold tool_results constant for normal message equality; verify each result below.
+    return (
+        a.keys() == b.keys()
+        and left.model_copy(update={"tool_results": b}) == right
+        and all(_comparison_result(a[key]) == _comparison_result(b[key]) for key in a)
+    )
+
+
+def _same_sequence(left: list[PromptMessageExtended], right: list[PromptMessageExtended]) -> bool:
+    return len(left) == len(right) and all(
+        _same_message(a, b) for a, b in zip(left, right, strict=True)
+    )
+
+
+def has_context_step(message: PromptMessageExtended) -> bool:
+    """Results attach to requests, but sibling message content has its own step."""
+    return not message.tool_results or bool(message.content)
 
 
 def reconstruct_history(
@@ -71,12 +127,15 @@ def reconstruct_history(
     session_dir: Path | None,
     agent_name: str,
     *,
+    on_verified_archive: Callable[[str, bytes], None] | None = None,
     _lineage: frozenset[Path] = frozenset(),
 ) -> list[PromptMessageExtended]:
     """Restore originals once, followed by an explicit model-context boundary.
 
     A retained tail has already executed when compaction occurs: it stays in its
     original position, before the boundary, not replayed after the summary.
+    A fork may stage the exact verified bytes of each selected archive as we
+    descend; the chain is only complete when reconstruction succeeds.
     """
     checkpoints = [
         (index, metadata)
@@ -98,6 +157,8 @@ def reconstruct_history(
     archive_name = metadata.get("archive_file")
     linked = "archive_file" in metadata
     if linked:
+        if archive_name is None and metadata.get("archive_sha256") is None:
+            raise HistoryArchiveUnavailableError("Compaction archive unavailable or invalid")
         if not isinstance(archive_name, str) or Path(archive_name).name != archive_name:
             raise HistoryReconstructionError("Compaction archive unavailable or invalid")
         candidates = [session_dir / archive_name]
@@ -113,27 +174,32 @@ def reconstruct_history(
     )
     prompt_index = _count(metadata, "retained_prompt_index") if prompt_count else 0
 
-    matches: list[tuple[Path, list[PromptMessageExtended], int]] = []
+    prompt_indices = range(prompt_index, prompt_index + prompt_count)
+    tail_start = index + compacted
+    if prompt_count and (prompt_index < index or prompt_indices.stop > tail_start):
+        raise HistoryReconstructionError("Compaction retained prompt outside compacted region")
+
+    match: tuple[Path, list[PromptMessageExtended], list[int], bytes] | None = None
     for path in candidates:
         if path.is_symlink() or path.resolve().parent != session_dir.resolve():
             raise HistoryReconstructionError("Compaction archive escapes session directory")
         digest = metadata.get("archive_sha256") if linked else None
         if linked and (not isinstance(digest, str) or not digest):
             raise HistoryReconstructionError("Compaction archive digest unavailable")
-        archived = _load_archive(path, digest if isinstance(digest, str) else None)
+        archived, data = _load_archive(path, digest if isinstance(digest, str) else None)
         if linked:
             if _count(metadata, "template_messages") != index:
                 raise HistoryReconstructionError("Compaction template boundary mismatch")
-        tail_count = len(archived) - index - compacted
+        tail_count = len(archived) - tail_start
         if tail_count < 0:
             continue
-        tail = archived[len(archived) - tail_count :] if tail_count else []
-        retained = archived[prompt_index : prompt_index + prompt_count] + tail
+        retained_indices = [*prompt_indices, *range(tail_start, len(archived))]
+        retained = [archived[i] for i in retained_indices]
         if linked and _count(metadata, "retained_messages") != len(retained):
             raise HistoryReconstructionError("Compaction retained boundary mismatch")
-        if archived[:index] != history[:index]:
+        if not _same_sequence(archived[:index], history[:index]):
             continue
-        if retained != history[index + 1 : index + 1 + len(retained)]:
+        if not _same_sequence(retained, history[index + 1 : index + 1 + len(retained)]):
             continue
         if not linked:
             # Legacy archives have no identity. Require positive sequence evidence,
@@ -158,15 +224,29 @@ def reconstruct_history(
                 for message in archived
             ):
                 continue
-        matches.append((path, archived, len(retained)))
-    if len(matches) != 1:
-        raise HistoryReconstructionError("Missing, conflicting, or ambiguous compaction archive")
-    path, archived, retained_count = matches[0]
+        if match is not None:
+            raise HistoryReconstructionError("Conflicting or ambiguous compaction archive")
+        match = (path, archived, retained_indices, data)
+    if match is None:
+        if not linked:
+            raise HistoryArchiveUnavailableError("No matching legacy compaction archive")
+        raise HistoryReconstructionError("Compaction archive does not match checkpoint")
+    path, archived, retained_indices, data = match
+    if not all(is_user_prompt(archived[i]) for i in prompt_indices):
+        raise HistoryReconstructionError("Compaction retained prompt is not user input")
+    retained_count = len(retained_indices)
     resolved_path = path.resolve()
     if resolved_path in _lineage:
         raise HistoryReconstructionError("Cyclic compaction archive lineage")
+    if on_verified_archive is not None:
+        on_verified_archive(path.name, data)
+    del match, data  # Don't retain the raw bytes down the entire recursive chain.
     original = reconstruct_history(
-        archived, session_dir, agent_name, _lineage=_lineage | {resolved_path}
+        archived,
+        session_dir,
+        agent_name,
+        on_verified_archive=on_verified_archive,
+        _lineage=_lineage | {resolved_path},
     )
     boundary = history[index].model_copy(deep=True)
     try:
@@ -184,6 +264,15 @@ def reconstruct_history(
     trigger = metadata.get("trigger")
     if trigger is not None and not isinstance(trigger, str):
         raise HistoryReconstructionError("Malformed compaction metadata")
+    # Project verified archive positions into the previous model context. The
+    # summary sees the entire prefix, including any prompt also kept verbatim.
+    step_indices: dict[int, int] = {}
+    for i, message in enumerate(archived):
+        if has_context_step(message):
+            step_indices[i] = len(step_indices)
+    retained_step_indices = [
+        step_indices[i] for i in [*range(index), *retained_indices] if i in step_indices
+    ]
     boundary.channels = {
         COMPACTION_BOUNDARY: [
             TextContent(
@@ -197,6 +286,8 @@ def reconstruct_history(
                         "template_messages": index,
                         "compacted_messages": compacted,
                         "retained_messages": retained_count,
+                        "retained_step_indices": retained_step_indices,
+                        "summary_input_step_count": sum(i < tail_start for i in step_indices),
                         "replacement_order": [
                             "system_prompt",
                             "templates",
@@ -267,21 +358,23 @@ def reconcile_transient(
         if not is_export_marker(message)
     ]
 
-    def same_message(original: PromptMessageExtended, candidate: PromptMessageExtended) -> bool:
+    def matches_transient(
+        original: PromptMessageExtended, candidate: PromptMessageExtended
+    ) -> bool:
         if (
             allow_missing_input_timestamps
             and candidate.role == "user"
             and candidate.timestamp is None
         ):
             candidate = candidate.model_copy(update={"timestamp": original.timestamp})
-        return original == candidate
+        return _same_message(original, candidate)
 
     # Include containment: a persisted final turn needs no second copy.
     matches = [
         start
         for start in range(len(originals))
         if all(
-            same_message(original, candidate)
+            matches_transient(original, candidate)
             for original, candidate in zip(
                 originals[start : start + len(transient)], transient, strict=False
             )

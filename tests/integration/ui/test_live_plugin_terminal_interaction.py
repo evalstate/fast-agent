@@ -38,6 +38,14 @@ async def pick(ctx):
     return f"PTY_PICK_RESULT_{selected}"
 
 
+async def native(ctx):
+    from fast_agent.ui.live.sheet_host import ListItem, ListSheet
+
+    items = [ListItem(v, v, v) for v in ("FIRST", "SECOND")]
+    choice = await ctx.run_sheet(ListSheet("NATIVE_PICKER", items))
+    return f"NATIVE_RESULT_{choice}_{ctx.arguments}"
+
+
 async def check(ctx):
     return f"PTY_COMMAND_OK_{ctx.arguments}"
 """
@@ -60,6 +68,9 @@ def plugin_home(tmp_path: Path) -> Path:
         "  pty-pick:\n"
         "    description: Open a real picker\n"
         "    handler: ./commands.py:pick\n"
+        "  session:\n"
+        "    description: Open a native Live sheet\n"
+        "    handler: ./commands.py:native\n"
         "  pty-check:\n"
         "    description: Check that the live composer accepts commands\n"
         "    handler: ./commands.py:check\n",
@@ -157,6 +168,15 @@ def test_live_plugin_picker_returns_terminal_input(
             os.close(slave)
         terminal = _PtyOutput(master)
         terminal.expect(ready, timeout=30)  # Allow for a cold CLI start.
+
+        os.write(master, b"/session\r")
+        terminal.expect(b"NATIVE_PICKER")
+        os.write(master, b"\x1b[B\r")
+        terminal.expect(b"NATIVE_RESULT_SECOND")
+        os.write(master, b"/session here sqlite\r")
+        terminal.expect(b"NATIVE_PICKER")
+        os.write(master, b"\x1b")
+        terminal.expect(b"NATIVE_RESULT_None_here sqlite")
 
         os.write(master, b"/pty-pick SELECT\r")
         terminal.expect(b"PTY_PICKER_SELECT")

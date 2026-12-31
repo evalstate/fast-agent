@@ -16,11 +16,14 @@ from urllib.request import Request, urlopen
 
 from mcp_types import BlobResourceContents, EmbeddedResource, ImageContent, TextContent
 from rich.console import Group, RenderableType
+from rich.style import Style
 from rich.text import Text
 
 from fast_agent.constants import IMAGE_DISPLAY_META
 from fast_agent.core.logging.logger import get_logger
+from fast_agent.io.path_uri import file_uri_to_path
 from fast_agent.ui.terminal_images.probe import prepare_terminal_image_probe
+from fast_agent.utils.links import normalize_link_target, parse_link_uri
 
 if TYPE_CHECKING:
     from fast_agent.command_actions.models import PluginCommandActionImage
@@ -156,7 +159,9 @@ def render_image_items(
         renderable = _render_artifact(item.artifact, settings)
         if renderable is None:
             continue
-        renderables.append(Text(item.artifact.label, style="dim"))
+        target = normalize_link_target(item.artifact.uri) if item.artifact.uri else ""
+        link = target if parse_link_uri(target) else None
+        renderables.append(Text(item.artifact.label, style=Style(dim=True, link=link)))
         renderables.append(renderable)
         renderables.extend(Text(metadata, style="dim") for metadata in item.metadata)
 
@@ -191,10 +196,12 @@ def _active_terminal_image_settings(
 
 def _display_meta(block: ImageContent) -> tuple[str | None, str | None]:
     """The producer's display label and URI (see ``IMAGE_DISPLAY_META``), when given."""
-    value = (block.meta or {}).get(IMAGE_DISPLAY_META)
-    if not isinstance(value, dict):
-        return None, None
-    label, uri = value.get("label"), value.get("uri")
+    meta = block.meta or {}
+    value = meta.get(IMAGE_DISPLAY_META)
+    display = value if isinstance(value, dict) else {}
+    label, uri = display.get("label"), display.get("uri")
+    if not isinstance(uri, str) or not uri:
+        uri = meta.get("fast_agent_source_uri")
     return (
         label if isinstance(label, str) and label else None,
         uri if isinstance(uri, str) and uri else None,
@@ -240,13 +247,10 @@ def read_markdown_image_source(
     allow_non_tty_remote: bool = False,
 ) -> ImageArtifact | None:
     """Load a local or remote Markdown ``![alt](source)`` image when assistant images are enabled."""
-    clean = source.strip()
-    if not clean:
+    clean = normalize_link_target(source, base_dir=base_dir)
+    parsed = parse_link_uri(clean)
+    if parsed is None:
         return None
-    if clean.startswith("sandbox:"):
-        clean = clean[len("sandbox:") :]
-
-    parsed = urlparse(clean)
     is_remote = parsed.scheme in ("http", "https")
     if is_remote:
         settings = _assistant_settings(config)
@@ -263,7 +267,7 @@ def read_markdown_image_source(
         if not allow_non_tty_remote and settings.backend == "auto" and not is_live_tty:
             return None
 
-    data, mime_type = _read_image_source(clean, base_dir=base_dir, mime_type=None)
+    data, mime_type = _read_image_source(clean, mime_type=None)
     if data is None or mime_type is None:
         return None
     if _read_image_pixel_size(data) is None:
@@ -275,7 +279,7 @@ def read_markdown_image_source(
         data=data,
         mime_type=mime_type,
         label=f"[IMAGE: {label_name}, {mime_type}, {len(data)} bytes]",
-        uri=clean if is_remote else None,
+        uri=clean,
     )
 
 
@@ -288,11 +292,14 @@ def _artifact_from_plugin_image(
     if not source:
         return None
 
-    data, mime_type = _read_image_source(
-        source,
-        base_dir=base_dir,
-        mime_type=image.mime_type,
-    )
+    # Plugin paths are literal filesystem names, not percent-encoded Markdown.
+    uri = source
+    if not urlparse(source).scheme:
+        path = Path(source).expanduser()
+        if base_dir is not None:
+            path = base_dir / path
+        uri = path.resolve().as_uri()
+    data, mime_type = _read_image_source(uri, mime_type=image.mime_type)
     if data is None or mime_type is None:
         return None
     label = image.label or source
@@ -300,7 +307,7 @@ def _artifact_from_plugin_image(
         data=data,
         mime_type=mime_type,
         label=f"[IMAGE: {label}, {mime_type}, {len(data)} bytes]",
-        uri=source,
+        uri=uri,
         width=image.width,
         height=image.height,
     )
@@ -309,20 +316,14 @@ def _artifact_from_plugin_image(
 def _read_image_source(
     source: str,
     *,
-    base_dir: Path | None,
     mime_type: str | None,
 ) -> tuple[bytes | None, str | None]:
     parsed = urlparse(source)
     if parsed.scheme in ("http", "https"):
         return _read_image_url(source, mime_type=mime_type)
-    if parsed.scheme == "file":
-        return _read_image_path(Path(unquote(parsed.path)), mime_type=mime_type)
-    if parsed.scheme:
-        return None, None
-    path = Path(source).expanduser()
-    if not path.is_absolute() and base_dir is not None:
-        path = base_dir / path
-    return _read_image_path(path, mime_type=mime_type)
+    if parsed.scheme == "file" and parse_link_uri(source):
+        return _read_image_path(file_uri_to_path(parsed), mime_type=mime_type)
+    return None, None
 
 
 def _read_image_url(

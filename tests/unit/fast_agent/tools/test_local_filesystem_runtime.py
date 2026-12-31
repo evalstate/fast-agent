@@ -23,6 +23,7 @@ from fast_agent.tools.apply_patch_tool import APPLY_PATCH_TOOL_NAME
 from fast_agent.tools.attach_media import _classify_source
 from fast_agent.tools.local_filesystem_runtime import LocalFilesystemRuntime
 from fast_agent.types import PromptMessageExtended
+from fast_agent.ui.terminal_images import extract_image_artifacts
 
 _PNG_BYTES = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
@@ -219,6 +220,8 @@ async def test_attach_media_local_png_stages_image_content(tmp_path: Path, absol
     assert preview is not None
     assert len(preview) == 1
     assert isinstance(preview[0], ImageContent)
+    [artifact] = extract_image_artifacts(preview)
+    assert artifact.uri == image_path.as_uri()
     pending = runtime.consume_pending_media_attachments()
     assert len(pending) == 1
     assert isinstance(pending[0], ImageContent)

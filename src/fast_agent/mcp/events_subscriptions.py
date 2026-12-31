@@ -12,15 +12,17 @@ import hashlib
 import json
 import random
 import re
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from html import escape
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeAlias, runtime_checkable
 
 from mcp.shared.exceptions import MCPError
 from mcp_types import HEADER_MISMATCH, TextContent
 
+import fast_agent.trace as trace
 from fast_agent.constants import MCP_EVENTS_BLOCK_META
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.mcp.background_wake import (
@@ -32,6 +34,7 @@ from fast_agent.mcp.events_extension import (
     EVENTS_NOT_FOUND,
     EVENTS_UNSUPPORTED,
     EventDescriptor,
+    EventHeaderMap,
     EventOccurrence,
     EventStreamActive,
     EventStreamError,
@@ -201,6 +204,8 @@ class EventSubscription:
     """Effective poll interval in milliseconds from the latest poll response."""
     origin: SubscriptionOrigin = "user"
     """Who created this subscription: user command, declared config, or model tool."""
+    last_received_at: datetime | None = None
+    """Local receipt time of the last non-duplicate event, not the server's timestamp."""
 
     @property
     def key(self) -> str:
@@ -215,6 +220,24 @@ class EventInboxItem:
     name: str
     occurrence: EventOccurrence | None = None
     detail: str | None = None
+
+
+def _trace_event(phase: str, item: EventInboxItem) -> None:
+    if not trace.enabled():
+        return
+    # Occurrence IDs are server-controlled. Correlate arrivals and drains without
+    # copying the wire ID, cursor, payload, arguments or server error details.
+    occurrence = item.occurrence
+    trace.note(
+        f"mcp.event.{phase}",
+        subscription_id=item.subscription_key,
+        event_kind=item.kind,
+        event_id_hash=(
+            hashlib.sha256(occurrence.event_id.encode("utf-8", "replace")).hexdigest()[:16]
+            if occurrence is not None
+            else None
+        ),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -320,6 +343,14 @@ class _Running:
         return True
 
 
+@dataclass(slots=True)
+class _EventCatalog:
+    """Routing is available per page, even before a full listing has been cached."""
+
+    descriptors: list[EventDescriptor] | None = None
+    header_maps: dict[str, EventHeaderMap] = field(default_factory=dict)
+
+
 class EventSubscriptionManager:
     """Run a poll loop or a stream per event subscription and queue what they deliver."""
 
@@ -347,7 +378,7 @@ class EventSubscriptionManager:
         self._sleep = sleep
         self._running: dict[str, _Running] = {}
         self._terminated: dict[str, EventSubscription] = {}
-        self._descriptor_cache: dict[str, list[EventDescriptor]] = {}
+        self._descriptor_cache: defaultdict[str, _EventCatalog] = defaultdict(_EventCatalog)
         self._subscribe_lock = asyncio.Lock()
         self._inbox: list[EventInboxItem] = []
         # A gap notice for each subscription that lost items to a full inbox.
@@ -478,8 +509,15 @@ class EventSubscriptionManager:
     def cached_descriptors(self, server_name: str) -> list[EventDescriptor] | None:
         """Return cached ``events/list`` descriptors for ``server_name``, or None."""
         server_name = self.canonical_server_name(server_name)
-        cached = self._descriptor_cache.get(server_name)
-        return list(cached) if cached is not None else None
+        catalog = self._descriptor_cache.get(server_name)
+        if catalog is None or catalog.descriptors is None:
+            return None
+        return list(catalog.descriptors)
+
+    def event_header_maps(self, server_name: str) -> dict[str, EventHeaderMap]:
+        """Share routing maps across temporary connections and reconnects to this server."""
+        server_name = self.canonical_server_name(server_name)
+        return self._descriptor_cache[server_name].header_maps
 
     def clear_descriptor_cache(self, server_name: str | None = None) -> None:
         """Clear cached descriptors for one server, or all servers when ``server_name`` is None."""
@@ -493,8 +531,8 @@ class EventSubscriptionManager:
     ) -> list[EventDescriptor]:
         """List event types for ``server_name``, caching results lazily per server."""
         server_name = self.canonical_server_name(server_name)
-        if not refresh and server_name in self._descriptor_cache:
-            return list(self._descriptor_cache[server_name])
+        if not refresh and (cached := self.cached_descriptors(server_name)) is not None:
+            return cached
         descriptors: list[EventDescriptor] = []
         cursor: str | None = None
         for _ in range(MAX_LIST_PAGES):
@@ -503,7 +541,12 @@ class EventSubscriptionManager:
             cursor = page.next_cursor
             if not cursor:
                 break
-        self._descriptor_cache[server_name] = descriptors
+        catalog = self._descriptor_cache[server_name]
+        catalog.descriptors = descriptors
+        if not cursor:
+            # A completed paginated refresh also retires types no longer advertised.
+            for name in catalog.header_maps.keys() - {event.name for event in descriptors}:
+                del catalog.header_maps[name]
         return list(descriptors)
 
     async def list_event_types(
@@ -579,6 +622,7 @@ class EventSubscriptionManager:
                     existing.subscription.min_poll_ms = min_poll_ms
                     if existing.subscription.origin == "model" and origin != "model":
                         existing.subscription.origin = origin
+                    trace.note("mcp.subscription.updated", subscription_id=key)
                     self._refresh_wake_latch()
                     return existing.subscription
                 if cursor is None:
@@ -611,13 +655,28 @@ class EventSubscriptionManager:
                     f"delivery (offers {offered})"
                 )
 
+            async def initial_request[T](send: Callable[[], Awaitable[T]]) -> T:
+                # The background rediscovery loop isn't running yet. A header
+                # mismatch rejected the request before delivery; retry it once.
+                try:
+                    return await send()
+                except MCPError as exc:
+                    if exc.code != HEADER_MISMATCH:
+                        raise
+                    current = await self._find_event_type(server_name, name, refresh=True)
+                    if current is None or not current.supports(delivery):
+                        raise
+                    return await send()
+
             if delivery == "push":
-                opened_stream = await self._requests.open_event_stream(
-                    server_name,
-                    name,
-                    subscription.arguments,
-                    cursor=request_cursor,
-                    max_age_ms=max_age_ms if cursor is not None else None,
+                opened_stream = await initial_request(
+                    lambda: self._requests.open_event_stream(
+                        server_name,
+                        name,
+                        subscription.arguments,
+                        cursor=request_cursor,
+                        max_age_ms=max_age_ms if cursor is not None else None,
+                    )
                 )
                 if (
                     switching_mode
@@ -645,12 +704,14 @@ class EventSubscriptionManager:
                 self._refresh_wake_latch()
                 return state.subscription
 
-            result = await self._requests.poll_events(
-                server_name,
-                name,
-                subscription.arguments,
-                cursor=request_cursor,
-                max_age_ms=max_age_ms if cursor is not None else None,
+            result = await initial_request(
+                lambda: self._requests.poll_events(
+                    server_name,
+                    name,
+                    subscription.arguments,
+                    cursor=request_cursor,
+                    max_age_ms=max_age_ms if cursor is not None else None,
+                )
             )
             if switching_mode and existing is not None and self._running.get(key) is not existing:
                 if once and existing.subscription.status == "completed":
@@ -697,9 +758,15 @@ class EventSubscriptionManager:
                 sub.poll_interval_ms = None
             if sub.origin == "model" and fresh.origin != "model":
                 sub.origin = fresh.origin
+            trace.note("mcp.subscription.switched", subscription_id=key, delivery=delivery)
             return existing
         fresh.delivery = delivery
         await self._replace(key, existing)
+        trace.note(
+            "mcp.subscription.resumed" if fresh.cursor is not None else "mcp.subscription.created",
+            subscription_id=key,
+            delivery=delivery,
+        )
         return _Running(fresh)
 
     async def _replace(self, key: str, existing: _Running | None) -> None:
@@ -730,13 +797,12 @@ class EventSubscriptionManager:
                 raise ValueError(
                     f"Cannot unsubscribe {terminated_sub.origin}-owned subscription '{key}'"
                 )
-        if self._terminated.pop(key, None) is not None:
-            self._refresh_wake_latch()
-            return True
-        state = self._running.pop(key, None)
-        if state is None:
-            return False
-        await self._cancel(state)
+        if self._terminated.pop(key, None) is None:
+            state = self._running.pop(key, None)
+            if state is None:
+                return False
+            await self._cancel(state)
+        trace.note("mcp.subscription.unsubscribed", subscription_id=key)
         self._refresh_wake_latch()
         return True
 
@@ -845,6 +911,9 @@ class EventSubscriptionManager:
         self._inbox = []
         self._overflow = {}
         self._wake.clear()
+        if trace.enabled():
+            for item in items:
+                _trace_event("delivered", item)
         drained_keys = {item.subscription_key for item in items}
         for key in drained_keys:
             state = self._running.get(key)
@@ -893,10 +962,11 @@ class EventSubscriptionManager:
         return None
 
     def _start(self, state: _Running, initial_delay_ms: int) -> None:
-        state.task = asyncio.create_task(
-            self._run(state, initial_delay_ms),
-            name=f"mcp-events-{state.subscription.delivery}-{state.subscription.key}",
-        )
+        with trace.background():
+            state.task = asyncio.create_task(
+                self._run(state, initial_delay_ms),
+                name=f"mcp-events-{state.subscription.delivery}-{state.subscription.key}",
+            )
 
     @staticmethod
     async def _cancel(state: _Running) -> None:
@@ -1073,22 +1143,28 @@ class EventSubscriptionManager:
     def _complete_once(self, state: _Running) -> None:
         subscription = state.subscription
         subscription.status = "completed"
+        key = subscription.key
+        trace.note("mcp.subscription.completed", subscription_id=key)
         subscription.last_error = None
-        self._running.pop(subscription.key, None)
-        self._terminated[subscription.key] = subscription
+        self._running.pop(key, None)
+        self._terminated[key] = subscription
         state.task = None
 
     def _terminate(self, state: _Running, reason: str) -> None:
         subscription = state.subscription
         subscription.status = "terminated"
+        key = subscription.key
+        trace.note("mcp.subscription.terminated", subscription_id=key)
         subscription.last_error = reason
-        self._running.pop(subscription.key, None)
-        self._terminated[subscription.key] = subscription
+        self._running.pop(key, None)
+        self._terminated[key] = subscription
         state.task = None
         self._deliver(state, "terminated", detail=f"The subscription has ended: {reason}")
 
     def _accept(self, state: _Running, result: PollEventsResult) -> int:
         """Queue a poll result. Return how many new events it delivered."""
+        if trace.enabled():
+            trace.note("mcp.subscription.polled", subscription_id=state.subscription.key)
         self._note_gap(state, result.cursor, result.truncated)
         delivered_now = 0
         for occurrence in result.events:
@@ -1112,6 +1188,7 @@ class EventSubscriptionManager:
             return False
         self._deliver(state, "event", occurrence=occurrence)
         state.subscription.delivered += 1
+        state.subscription.last_received_at = datetime.now(UTC)
         return True
 
     def _advance_cursor(self, state: _Running, cursor: str | None) -> None:
@@ -1158,8 +1235,10 @@ class EventSubscriptionManager:
             detail=detail,
         )
         self._inbox.append(item)
+        _trace_event("queued", item)
         if len(self._inbox) > self._max_inbox:
             dropped = self._inbox.pop(0)
+            _trace_event("dropped", dropped)
             self._overflow[dropped.subscription_key] = replace(
                 dropped,
                 kind="gap",

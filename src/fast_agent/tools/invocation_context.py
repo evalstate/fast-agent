@@ -45,6 +45,28 @@ _local_tool_invocation_context: ContextVar[LocalToolInvocationContext | None] = 
 # child sessions can attribute nested work (such as subagent runs) to the call the model made.
 NESTED_PTC_CALL_SEPARATOR = "::ptc-"
 
+# A model call can be serviced by a process launched under a different budget.
+# Scope the current allowance to this invocation, never to a shared process or runtime.
+_model_output_budget: ContextVar[tuple[str, int] | None] = ContextVar(
+    "model_output_budget", default=None
+)
+
+
+@contextmanager
+def model_output_budget(call_id: str, byte_limit: int) -> Generator[None]:
+    token = _model_output_budget.set((call_id, byte_limit))
+    try:
+        yield
+    finally:
+        _model_output_budget.reset(token)
+
+
+def model_output_byte_limit(tool_use_id: str | None) -> int | None:
+    """Host calls and nested sandbox functions do not produce a model turn."""
+    budget = _model_output_budget.get()
+    return budget[1] if budget is not None and budget[0] == tool_use_id else None
+
+
 _programmatic_tool_call_id: ContextVar[str | None] = ContextVar(
     "programmatic_tool_call_id",
     default=None,

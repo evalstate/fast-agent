@@ -21,6 +21,7 @@ from mcp_types import (
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.tool_agent import ToolAgent
 from fast_agent.config import CompactionSettings, Settings, get_settings
+from fast_agent.constants import GOOGLE_SIGNED_PARTS
 from fast_agent.context import Context
 from fast_agent.event_progress import ProgressAction
 from fast_agent.history.compaction import (
@@ -488,6 +489,12 @@ class TestEstimateTokens:
         )
         assert estimate_tokens([msg]) == expected_chars // _CHARS_PER_TOKEN
 
+    def test_opaque_google_signatures_do_not_inflate_token_estimates(self):
+        history = _turn("hello there", "hi")
+        baseline = estimate_tokens(history)
+        history[-1].channels = {GOOGLE_SIGNED_PARTS: [TextContent(type="text", text="x" * 50_000)]}
+        assert estimate_tokens(history) == baseline
+
     def test_does_not_double_count_text(self):
         # Text is counted once via all_text(); the per-content loop must skip it
         # (docstring: "Count text plus serialized non-text payloads").
@@ -828,6 +835,22 @@ class TestCompactConversation:
 
         assert agent.message_history == history
         assert agent.llm.verb is None
+
+    @pytest.mark.parametrize("has_calls", [True, False])
+    async def test_summary_rejects_tool_use_even_with_text(self, has_calls):
+        from unittest.mock import AsyncMock
+
+        history = _turn("one", "1") + _turn("two", "2")
+        agent = _FakeAgent(history)
+        response = _assistant("not a checkpoint", tool_call=has_calls)
+        response.stop_reason = LlmStopReason.END_TURN if has_calls else LlmStopReason.TOOL_USE
+        agent.llm.generate = AsyncMock(return_value=response)
+
+        with pytest.raises(CompactionError, match="requested tool use"):
+            await compact_conversation(agent, settings=CompactionSettings(keep_turns=1))
+
+        assert agent.message_history == history
+        agent.llm.generate.assert_awaited_once()
 
     async def test_empty_summary_leaves_history_unchanged(self):
         from fast_agent.history.compaction import CompactionError

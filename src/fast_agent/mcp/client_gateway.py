@@ -1,34 +1,37 @@
-"""MCP client construction and startup authentication policy."""
+"""MCP client construction and authentication policy."""
 
 from __future__ import annotations
 
-import asyncio
-import ipaddress
-import socket
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import urlsplit
 
 import httpx2
+from anyio.abc import ObjectSendStream
 from httpx2 import HTTPStatusError
 from mcp.client.sse import sse_client
 from mcp.client.stdio import StdioServerParameters, get_default_environment
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
-from mcp_types import JSONRPCMessage, JSONRPCRequest
+from mcp.shared.message import ClientMessageMetadata, SessionMessage
+from mcp_types import JSONRPCError, JSONRPCMessage, JSONRPCRequest, JSONRPCResponse
 from pydantic import TypeAdapter, ValidationError
 
 from fast_agent.core.exceptions import walk_exception_chain
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.home import build_child_environment
 from fast_agent.mcp.client_connection import MCPClientConnection
-from fast_agent.mcp.hf_auth import add_forwarded_hf_auth_header
+from fast_agent.mcp.definition_tags import extract_primitive_tag
+from fast_agent.mcp.hf_auth import add_forwarded_hf_auth_header, is_hf_space_url
 from fast_agent.mcp.logger_textio import get_stderr_handler
 from fast_agent.mcp.oauth_client import OAuthEventHandler, build_oauth_provider
 from fast_agent.mcp.stdio_tracking_simple import tracking_stdio_client
 from fast_agent.mcp.transport_tracking import ChannelEvent, ChannelName
+from fast_agent.net import SafeAsyncHTTPTransport as _SafeAsyncHTTPTransport
+from fast_agent.net import normalize_http_origin
+from fast_agent.net.tls_trust import http_tls_context
 from fast_agent.utils.count_display import format_count
 from fast_agent.utils.text import strip_casefold
 from fast_agent.utils.transports import uses_mcp_remote_transport
@@ -39,7 +42,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mcp.client import Transport
-    from mcp.client.auth import OAuthClientProvider
+    from mcp_types import RequestId
 
     from fast_agent.config import MCPServerSettings
     from fast_agent.mcp.client_callback_runtime import MCPClientCallbackRuntime
@@ -58,12 +61,13 @@ type EffectiveMCPAuthMode = Literal[
 ]
 HttpResponseHandler = Callable[[httpx2.Response], Awaitable[None]]
 _JSONRPC_MESSAGE_ADAPTER = TypeAdapter(JSONRPCMessage)
+_PRIMITIVE_TAG_HEADER = "Mcp-Primitive-Tag"
 
 
 @dataclass(frozen=True, slots=True)
 class PreparedHttpAuth:
     headers: dict[str, str]
-    oauth_provider: OAuthClientProvider | None
+    oauth_provider: httpx2.Auth | None
     user_auth_keys: set[str]
 
     def __iter__(self):
@@ -87,7 +91,6 @@ class MCPClientHooks:
     transport_metrics: TransportChannelMetrics | None = None
     suppress_sse_errors: Callable[[], None] | None = None
     suppress_http_errors: Callable[[], None] | None = None
-    suppress_oauth_errors: Callable[[], None] | None = None
 
 
 @dataclass(slots=True)
@@ -113,7 +116,7 @@ def resolve_oauth_mode(
         return "force"
     if auth_config is not None and auth_config.oauth:
         return "force"
-    return "auto"
+    return "disabled" if _has_user_auth_headers(server_config) else "auto"
 
 
 def resolve_effective_mcp_auth_mode(
@@ -181,9 +184,10 @@ def _text_signals_auth_challenge(value: object) -> bool:
 
 
 def _has_user_auth_headers(config: MCPServerSettings) -> bool:
-    return any(
-        strip_casefold(key) in {"authorization", "x-hf-authorization"}
-        for key in (config.headers or {})
+    keys = {strip_casefold(key) for key in config.headers or {}}
+    # A Space's proxy token authenticates to the host, not the MCP application.
+    return "authorization" in keys or (
+        "x-hf-authorization" in keys and not is_hf_space_url(config.url or "")
     )
 
 
@@ -212,7 +216,7 @@ async def open_request_scoped_client(
         http_response_handler=capture_response,
     )
     oauth_attempts = (True,) if oauth_mode == "force" else (False,)
-    if oauth_mode == "auto" and not _has_user_auth_headers(config):
+    if oauth_mode == "auto":
         oauth_attempts = (False, True)
 
     for attempt, oauth_active in enumerate(oauth_attempts):
@@ -231,7 +235,6 @@ async def open_request_scoped_client(
             can_escalate = (
                 oauth_mode == "auto"
                 and attempt == 0
-                and not _has_user_auth_headers(config)
                 and is_http_auth_challenge(
                     exc,
                     response_challenged=response_signal.challenged,
@@ -321,13 +324,11 @@ def _create_transport(
     )
     if suppress_errors is not None:
         suppress_errors()
-    if hooks.suppress_oauth_errors is not None:
-        hooks.suppress_oauth_errors()
 
     prepared_auth = _prepare_headers_and_auth(
         config,
         trigger_oauth=oauth_active,
-        oauth_mode=oauth_mode if oauth_active else "disabled",
+        oauth_mode=oauth_mode,
         oauth_event_handler=hooks.oauth_event_handler,
         emit_oauth_console_output=(
             hooks.emit_oauth_console_output
@@ -343,52 +344,46 @@ def _create_transport(
             user_auth_headers=sorted(prepared_auth.user_auth_keys),
         )
 
-    if config.transport == "sse":
+    url = config.url
+
+    def make_client(
+        headers: dict[str, str] | None = None,
+        timeout: httpx2.Timeout | None = None,
+        auth: httpx2.Auth | None = None,
+    ) -> httpx2.AsyncClient:
+        options: dict[str, Any] = {}
         if config.disallow_private_networks:
-
-            def _safe_sse_httpx_client_factory(
-                headers: dict[str, str] | None = None,
-                timeout: httpx2.Timeout | None = None,
-                auth: httpx2.Auth | None = None,
-            ) -> httpx2.AsyncClient:
-                return httpx2.AsyncClient(
-                    headers=headers,
-                    timeout=timeout,
-                    auth=auth,
-                    follow_redirects=True,
-                    transport=_SafeAsyncHTTPTransport(
-                        allowed_local_origins=config.allowed_local_origins,
-                    ),
-                )
-
-            return sse_client(
-                config.url,
-                prepared_auth.headers,
-                sse_read_timeout=config.read_transport_sse_timeout_seconds,
-                httpx_client_factory=_safe_sse_httpx_client_factory,
-                auth=prepared_auth.oauth_provider,
+            # The pinned transport handles TLS itself, including redirects.
+            options["trust_env"] = False
+            options["transport"] = _SafeAsyncHTTPTransport(
+                allowed_local_origins=config.allowed_local_origins,
+                allowed_private_origins=config.allowed_private_origins,
             )
+            if config.transport == "sse":
+                options["follow_redirects"] = True
+        elif url.lower().startswith("https://"):
+            options["verify"] = http_tls_context()
+        if config.transport == "http":
+            options["event_hooks"] = _http_diagnostic_hooks(server_name, hooks)
+        return httpx2.AsyncClient(headers=headers, timeout=timeout, auth=auth, **options)
+
+    if config.transport == "sse":
         return sse_client(
-            config.url,
+            url,
             prepared_auth.headers,
             sse_read_timeout=config.read_transport_sse_timeout_seconds,
+            httpx_client_factory=make_client,
             auth=prepared_auth.oauth_provider,
         )
 
-    client_kwargs: dict[str, Any] = {
-        "headers": prepared_auth.headers,
-        "auth": prepared_auth.oauth_provider,
-        "timeout": _http_timeout(config),
-        "event_hooks": _http_diagnostic_hooks(server_name, hooks),
-    }
-    if config.disallow_private_networks:
-        client_kwargs["transport"] = _SafeAsyncHTTPTransport(
-            allowed_local_origins=config.allowed_local_origins,
-        )
-    http_client = httpx2.AsyncClient(**client_kwargs)
+    http_client = make_client(
+        prepared_auth.headers, _http_timeout(config), prepared_auth.oauth_provider
+    )
+    # Pins belong to individual calls, never the server's default headers.
+    http_client.headers.pop(_PRIMITIVE_TAG_HEADER, None)
     return _managed_http_transport_context(
         http_client,
-        streamable_http_client(config.url, http_client=http_client),
+        streamable_http_client(url, http_client=http_client),
     )
 
 
@@ -427,6 +422,56 @@ def _http_request_message(request: httpx2.Request) -> JSONRPCMessage | None:
     return _JSONRPC_MESSAGE_ADAPTER.validate_json(request.content)
 
 
+def _observe_http_json_reply(
+    response: httpx2.Response,
+    request_id: RequestId,
+    channel: ChannelName,
+    record: Callable[[ChannelEvent], None],
+) -> None:
+    status = response.status_code
+    content_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if content_type != "application/json" or status in (202, 204, 205):
+        return
+    if not (response.is_success or response.is_error):
+        return
+
+    def record_body(body: bytes) -> None:
+        try:
+            reply = _JSONRPC_MESSAGE_ADAPTER.validate_json(body, by_name=False)
+        except ValidationError:
+            return
+        if isinstance(reply, JSONRPCError):
+            # Like the SDK, correlate errors to the POST even on HTTP 200 with id: null.
+            reply = reply.model_copy(update={"id": request_id})
+        if not isinstance(reply, (JSONRPCError, JSONRPCResponse)) or reply.id != request_id:
+            return
+        if response.is_error and not isinstance(reply, JSONRPCError):
+            return
+        record(ChannelEvent(channel=channel, event_type="message", message=reply))
+
+    try:
+        body = response.content
+    except httpx2.ResponseNotRead:
+        read = response.aread
+
+        async def read_and_record() -> bytes:
+            try:
+                body = await read()
+            finally:
+                observing = response.aread is read_and_record
+                if observing:
+                    del response.aread
+            if observing:
+                record_body(body)
+            return body
+
+        # HTTPX fires the hook at headers. Observe decoded JSON only when the SDK
+        # reads it anyway; don't read the body here or touch SSE's byte iterator.
+        response.aread = read_and_record
+    else:
+        record_body(body)
+
+
 def _http_diagnostic_hooks(
     server_name: str,
     hooks: MCPClientHooks,
@@ -438,6 +483,12 @@ def _http_diagnostic_hooks(
 
     if metrics is None:
         return {"response": response_handlers} if response_handlers else None
+
+    def record_reply(event: ChannelEvent) -> None:
+        try:
+            metrics.record_event(event)
+        except Exception:
+            logger.debug(f"{server_name}: HTTP diagnostics hook failed", exc_info=True)
 
     async def capture_request(request: httpx2.Request) -> None:
         try:
@@ -511,6 +562,8 @@ def _http_diagnostic_hooks(
                         )
                 elif is_discovery:
                     metrics.record_discovery_response(response.status_code)
+                if isinstance(message, JSONRPCRequest):
+                    _observe_http_json_reply(response, message.id, channel, record_reply)
         except Exception:
             logger.debug(f"{server_name}: HTTP diagnostics hook failed", exc_info=True)
 
@@ -519,6 +572,73 @@ def _http_diagnostic_hooks(
         "request": [capture_request],
         "response": response_handlers,
     }
+
+
+class _ChallengeOAuth(httpx2.Auth):
+    """Start anonymously; use the SDK for the rest of an authenticated connection."""
+
+    def __init__(self, url: str, build_provider: Callable[[], httpx2.Auth | None]) -> None:
+        self._url = httpx2.URL(url)
+        self._build_provider = build_provider
+        self._provider: httpx2.Auth | None = None
+        self._active = False
+
+    def _is_challenge(self, response: httpx2.Response) -> bool:
+        if (
+            response.status_code != 401
+            or response.url != self._url
+            or not any(
+                strip_casefold(value).partition(" ")[0] == "bearer"
+                for value in response.headers.get_list("WWW-Authenticate")
+            )
+        ):
+            return False
+
+        # Leave negotiation to startup. Never replay notifications or responses.
+        message = _http_request_message(response.request)
+        return isinstance(message, JSONRPCRequest) and message.method not in {
+            "initialize",
+            "server/discover",
+        }
+
+    async def async_auth_flow(
+        self, request: httpx2.Request
+    ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        if request.url.host != self._url.host:
+            request.headers.pop("X-HF-Authorization", None)
+        if request.url != self._url or "Authorization" in request.headers:
+            yield request
+            return
+
+        challenge = None
+        if not self._active:
+            challenge = yield request
+            if not self._is_challenge(challenge):
+                return
+
+        if self._provider is None:
+            self._provider = self._build_provider()
+            if self._provider is None:
+                return
+
+        # The SDK yields either a cached token or an anonymous probe. Supply the
+        # original challenge (including scope and metadata) instead of probing twice.
+        flow = self._provider.async_auth_flow(request)
+        try:
+            outgoing = await anext(flow)
+            if challenge is not None and "Authorization" not in outgoing.headers:
+                outgoing = await flow.asend(challenge)
+            while True:
+                response = yield outgoing
+                if response.status_code == 401 and not self._is_challenge(response):
+                    return
+                if response.is_success and "Authorization" in outgoing.headers:
+                    self._active = True
+                outgoing = await flow.asend(response)
+        except StopAsyncIteration:
+            return
+        finally:
+            await flow.aclose()
 
 
 def _prepare_headers_and_auth(
@@ -552,25 +672,30 @@ def _prepare_headers_and_auth(
     if (
         not (force_oauth or auto_oauth)
         or not uses_mcp_remote_transport(server_config.transport)
-        or (auto_oauth and user_auth_keys)
+        or (auto_oauth and _has_user_auth_headers(server_config))
+        or (auto_oauth and not trigger_oauth and server_config.transport != "http")
     ):
         return PreparedHttpAuth(headers, None, user_auth_keys)
 
-    oauth_provider = build_oauth_provider(
+    build_provider = partial(
+        build_oauth_provider,
         server_config,
         event_handler=oauth_event_handler,
         emit_console_output=emit_oauth_console_output,
         abort_event=oauth_abort_event,
         allow_paste_fallback=allow_oauth_paste_fallback,
     )
-    if oauth_provider is not None:
-        for header_name in (
-            "Authorization",
-            "authorization",
-            "X-HF-Authorization",
-            "x-hf-authorization",
-        ):
-            headers.pop(header_name, None)
+    if auto_oauth and not trigger_oauth and server_config.url:
+        return PreparedHttpAuth(
+            headers, _ChallengeOAuth(server_config.url, build_provider), user_auth_keys
+        )
+
+    oauth_provider = build_provider()
+    if oauth_provider is not None and user_auth_keys:
+        space = is_hf_space_url(server_config.url or "")
+        for key in user_auth_keys:
+            if strip_casefold(key) == "authorization" or not space:
+                headers.pop(key)
     return PreparedHttpAuth(headers, oauth_provider, user_auth_keys)
 
 
@@ -590,142 +715,39 @@ def _http_timeout(config: MCPServerSettings) -> httpx2.Timeout | None:
     )
 
 
+@dataclass(slots=True)
+class _PrimitiveTagWriter(ObjectSendStream[SessionMessage]):
+    """Mirror the pin on each round trip before the SDK serializes the request."""
+
+    writer: ObjectSendStream[SessionMessage]
+
+    async def send(self, item: SessionMessage) -> None:
+        request = item.message
+        params = request.params if isinstance(request, JSONRPCRequest) else None
+        tag = extract_primitive_tag(params.get("_meta")) if params else None
+        if tag is not None:
+            metadata = item.metadata or ClientMessageMetadata()
+            if isinstance(metadata, ClientMessageMetadata):
+                headers = {**(metadata.headers or {}), _PRIMITIVE_TAG_HEADER: tag}
+                item = SessionMessage(request, replace(metadata, headers=headers))
+        await self.writer.send(item)
+
+    async def aclose(self) -> None:
+        await self.writer.aclose()
+
+
 @asynccontextmanager
 async def _managed_http_transport_context(
     http_client: httpx2.AsyncClient,
     transport_context: AbstractAsyncContextManager,
 ):
     async with http_client, transport_context as streams:
-        yield streams
-
-
-def _is_loopback_hostname(hostname: str) -> bool:
-    lowered = hostname.strip().strip("[]").casefold()
-    if lowered == "localhost" or lowered.endswith(".localhost"):
-        return True
-    try:
-        return ipaddress.ip_address(lowered).is_loopback
-    except ValueError:
-        return False
+        reader, writer, *extra = streams
+        yield reader, _PrimitiveTagWriter(writer), *extra
 
 
 def _normalize_network_origin(scheme: str, host: str, port: int | None) -> str:
-    lowered_scheme = scheme.strip().casefold()
-    clean_host = host.strip().strip("[]").casefold()
-    formatted_host = f"[{clean_host}]" if ":" in clean_host else clean_host
-    default_port = 80 if lowered_scheme == "http" else (443 if lowered_scheme == "https" else None)
-    if port is None or port == default_port:
-        return f"{lowered_scheme}://{formatted_host}"
-    return f"{lowered_scheme}://{formatted_host}:{port}"
-
-
-def _normalize_allowed_local_origins(origins: Iterable[str] | None) -> frozenset[str]:
-    if not origins:
-        return frozenset()
-    normalized: set[str] = set()
-    for raw in origins:
-        if not isinstance(raw, str):
-            continue
-        item = raw.strip()
-        if not item:
-            continue
-        parsed = urlsplit(item)
-        if (
-            parsed.scheme in {"http", "https"}
-            and parsed.hostname
-            and _is_loopback_hostname(parsed.hostname)
-        ):
-            normalized.add(_normalize_network_origin(parsed.scheme, parsed.hostname, parsed.port))
-    return frozenset(normalized)
-
-
-def _is_origin_locally_allowed(
-    scheme: str,
-    host: str,
-    port: int | None,
-    allowed_local_origins: frozenset[str],
-) -> bool:
-    if not allowed_local_origins or not _is_loopback_hostname(host):
-        return False
-    return _normalize_network_origin(scheme, host, port) in allowed_local_origins
-
-
-class _SafeAsyncHTTPTransport(httpx2.AsyncBaseTransport):
-    """httpx2 transport enforcing public HTTPS and DNS-checked hosts on every request and redirect."""
-
-    def __init__(
-        self,
-        *,
-        allowed_local_origins: Iterable[str] | None = None,
-    ) -> None:
-        self._allowed_local_origins = _normalize_allowed_local_origins(allowed_local_origins)
-        self._transport = httpx2.AsyncHTTPTransport(trust_env=False)
-
-    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
-        scheme = request.url.scheme.casefold()
-        host = request.url.host
-        port = request.url.port
-        if scheme not in {"http", "https"} or not host:
-            raise RuntimeError(
-                "MCP server connection blocked: endpoint URL must use HTTP or HTTPS."
-            )
-        locally_allowed = _is_origin_locally_allowed(
-            scheme, host, port, self._allowed_local_origins
-        )
-        if _is_loopback_hostname(host) and not locally_allowed:
-            raise RuntimeError(
-                f"MCP server connection blocked: loopback origin '{_normalize_network_origin(scheme, host, port)}' is not allowed."
-            )
-        if not locally_allowed and scheme != "https":
-            raise RuntimeError(
-                "MCP server connection blocked: remote MCP endpoints must use HTTPS."
-            )
-
-        dial_host = request.url.raw_host.decode("ascii")
-        target_port = port or (443 if scheme == "https" else 80)
-        timeout_dict = request.extensions.get("timeout")
-        connect_timeout = (
-            timeout_dict.get("connect")
-            if isinstance(timeout_dict, dict)
-            and isinstance(timeout_dict.get("connect"), (int, float))
-            else None
-        )
-        loop = asyncio.get_running_loop()
-        try:
-            coro = loop.getaddrinfo(dial_host, target_port, type=socket.SOCK_STREAM)
-            infos = (
-                await asyncio.wait_for(coro, timeout=connect_timeout)
-                if connect_timeout is not None
-                else await coro
-            )
-        except TimeoutError as exc:
-            raise httpx2.ConnectTimeout(
-                f"MCP server connection timed out resolving '{host}:{target_port}'",
-                request=request,
-            ) from exc
-        except OSError as exc:
-            raise RuntimeError(
-                f"MCP server connection blocked: could not resolve host '{host}': {exc}"
-            ) from exc
-        if not infos:
-            raise RuntimeError(
-                f"MCP server connection blocked: host '{host}' resolved to no IP addresses."
-            )
-
-        for info in infos:
-            ip_str = str(info[4][0])
-            addr = ipaddress.ip_address(ip_str)
-            if locally_allowed:
-                if not addr.is_loopback:
-                    raise RuntimeError(
-                        f"MCP server connection blocked: loopback origin '{host}' resolved to non-loopback address '{ip_str}'."
-                    )
-            elif not (addr.is_global and not addr.is_multicast):
-                raise RuntimeError(
-                    f"MCP server connection blocked: host '{host}' resolved to private/non-global address '{ip_str}'."
-                )
-
-        return await self._transport.handle_async_request(request)
-
-    async def aclose(self) -> None:
-        await self._transport.aclose()
+    host = host.strip("[]")
+    authority = f"[{host}]" if ":" in host else host
+    port_suffix = f":{port}" if port is not None else ""
+    return normalize_http_origin(f"{scheme}://{authority}{port_suffix}")

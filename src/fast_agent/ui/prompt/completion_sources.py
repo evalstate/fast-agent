@@ -7,8 +7,6 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Literal
 
-from prompt_toolkit.completion import Completion
-
 from fast_agent.agents.agent_types import AgentType
 from fast_agent.commands.command_catalog import (
     command_action_tokens,
@@ -27,12 +25,31 @@ from fast_agent.commands.shared_command_intents import (
 from fast_agent.llm.model_selection import ModelSelectionCatalog
 from fast_agent.mcp.common import SEP as MCP_TOOL_SEP
 from fast_agent.mcp.connect_targets import mcp_connect_flag_descriptions
+from fast_agent.types.view_mode import VIEW_MODES
 from fast_agent.ui.prompt.command_help import HELP_TOPIC_DESCRIPTIONS
 from fast_agent.utils.commandline import join_commandline, split_commandline
 from fast_agent.utils.text import starts_with_casefold, strip_casefold
 
 if TYPE_CHECKING:
-    from fast_agent.ui.prompt.completer import AgentCompleter
+    from fast_agent.ui.prompt.completer import CompletionEngine as AgentCompleter
+
+
+@dataclass(frozen=True, slots=True)
+class Completion:
+    """A text edit and its label, before host-specific formatting."""
+
+    text: str
+    start_position: int = 0
+    display: str | None = None
+    display_meta: str | None = None
+
+    @property
+    def display_text(self) -> str:
+        return self.text if self.display is None else self.display
+
+    @property
+    def display_meta_text(self) -> str:
+        return self.display_meta or ""
 
 
 MODEL_TOOL_STATE_VALUES = ("on", "off", "default")
@@ -294,10 +311,15 @@ def _mcp_connect_completions(
     connect_context = completer._mcp_connect_context(remainder)
 
     if connect_context.context in {"target", "new_token"} and connect_context.target_count == 0:
-        completions = [completer._mcp_connect_target_hint(connect_context.partial)]
-        if include_configured:
-            completions.extend(completer._complete_configured_mcp_servers(connect_context.partial))
-        return completions
+        partial = connect_context.partial
+        configured = (
+            list(completer._complete_configured_mcp_servers(partial)) if include_configured else []
+        )
+        # Live treats an empty insertion as a ghost hint, not a Tab candidate.
+        hint = completer._mcp_connect_target_hint(
+            "" if configured and completer.live_mode else partial
+        )
+        return [hint, *configured]
 
     if connect_context.context == "new_token" and connect_context.target_count > 0:
         return _mcp_connect_flag_completions("", start_position=0)
@@ -586,7 +608,7 @@ def _attach_command_completions(
             Completion(
                 completion_text,
                 start_position=completion.start_position,
-                display=completion.display,
+                display=completion.display_text,
                 display_meta=completion.display_meta,
             )
         )
@@ -737,7 +759,14 @@ def _session_command_completions(
         return None
 
     partial = text[len("/session ") :]
-    return _subcommand_completions(partial, SESSION_COMMAND_COMPLETION_DESCRIPTIONS)
+    native = _subcommand_completions(partial, SESSION_COMMAND_COMPLETION_DESCRIPTIONS)
+    action, separator, _ = partial.lstrip().partition(" ")
+    if separator and action.casefold() in SESSION_COMMAND_COMPLETION_DESCRIPTIONS:
+        return native
+
+    browser = completer._plugin_command_argument_completions("/session " + partial) or []
+    reserved = {item.text for item in native}
+    return [item for item in browser if item.text not in reserved] + native
 
 
 def _previous_argument_token(argument: str) -> str:
@@ -1182,6 +1211,28 @@ def _model_command_completions(
     )
 
 
+def _mcp_cache_completions(completer: "AgentCompleter", remainder: str) -> list[Completion]:
+    action, space, partial = remainder.partition(" ")
+    if not space:
+        return _subcommand_completions(
+            action,
+            {
+                "refresh": "Reload tool catalogs from MCP servers",
+                "clear": "Clear persisted tool caches",
+                "mode": "Change tool cache mode",
+            },
+        )
+    if action.casefold() == "mode":
+        mode, space, partial = partial.partition(" ")
+        if not space:
+            return _value_completions(
+                mode, ("optimistic", "ttl", "bypass"), display_meta="cache mode"
+            )
+    elif action.casefold() not in ("refresh", "clear"):
+        return []
+    return _complete_attached_mcp_servers(completer, partial)
+
+
 def _mcp_prefix_completion(
     completer: "AgentCompleter",
     text: str,
@@ -1189,6 +1240,7 @@ def _mcp_prefix_completion(
 ) -> list[Completion] | None:
     for prefix, completion_fn in (
         ("/mcp attach ", lambda owner, partial: owner._complete_configured_mcp_servers(partial)),
+        ("/mcp cache ", _mcp_cache_completions),
         ("/mcp disconnect ", _complete_attached_mcp_servers),
         ("/mcp reconnect ", _complete_attached_mcp_servers),
         ("/mcp connect ", _mcp_connect_completions),
@@ -1449,7 +1501,7 @@ def match_tool_completion_entry(entry: ToolCompletionEntry, partial: str) -> boo
 
 
 def tool_entry_to_completion(entry: ToolCompletionEntry, partial: str) -> Completion:
-    """Convert a ``ToolCompletionEntry`` to a prompt-toolkit ``Completion``."""
+    """Convert a ``ToolCompletionEntry`` to a ``Completion``."""
     return Completion(
         entry.name,
         start_position=-len(partial),
@@ -1616,6 +1668,9 @@ def command_completions(
     text_lower: str,
 ) -> list[Completion] | None:
     """Return command-specific completions or ``None`` when unhandled."""
+    if text_lower.startswith("/view ") and completer.live_mode:
+        return _value_completions(text[len("/view ") :], VIEW_MODES, display_meta="View Mode")
+
     providers: tuple[
         "Callable[[AgentCompleter, str, str], list[Completion] | None]",
         ...,

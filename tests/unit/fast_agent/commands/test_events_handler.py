@@ -296,6 +296,28 @@ async def test_events_subscribe_by_push() -> None:
 
 
 @pytest.mark.asyncio
+async def test_interactive_empty_subscription_reopens_argument_completion() -> None:
+    from fast_agent.ui.live.command_io import LiveCommandIO
+
+    agent = _Agent()
+    context = _context(agent)
+    context.io = LiveCommandIO()
+    outcome = await handle_events(
+        context, agent_name="main", argument="subscribe jobs job.status_changed"
+    )
+    assert outcome.messages[0].channel == "info"
+    assert "job_id is required" in _text(outcome)
+    assert outcome.buffer_prefill == "/events subscribe jobs job.status_changed "
+    assert not agent.aggregator.events.subscriptions()
+
+    invalid = await handle_events(
+        context, agent_name="main", argument="subscribe jobs job.status_changed verbose=true"
+    )
+    assert invalid.messages[0].channel == "error"
+    assert invalid.buffer_prefill is None
+
+
+@pytest.mark.asyncio
 async def test_events_subscribe_reports_rejections_and_bad_usage() -> None:
     agent = _Agent()
     context = _context(agent)
@@ -399,8 +421,12 @@ async def test_events_status_shows_herdr_children_and_existing_wait_duration(
         lambda: HcAttachments(resuming=(HcChild("t2", "worker"), HcChild("t3")), services=1),
     )
 
-    status = _text(await handle_events(_context(_Agent()), agent_name="main"))
+    class Coordinator(_Agent):
+        herdr_role = "coordinator"
+
+    status = _text(await handle_events(_context(Coordinator()), agent_name="main"))
     assert "No event subscriptions" in status
+    assert "Herdr tools: **coordinator**" in status
     assert "herdr-core children" in status
     assert "Waiting on `worker (t2)`, `t3` · 16m elapsed" in status
     assert "resumes when a child reports or exits" in status

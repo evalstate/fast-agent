@@ -27,7 +27,7 @@ class CopilotModelSpec:
 def _messages_model(
     model_id: str, named_tool_choice: bool, *, threshold_compaction: bool = True
 ) -> CopilotModelSpec:
-    """Messages-route contract, with threshold compaction except for legacy Haiku."""
+    """Messages-route contract with opt-out for unverified threshold compaction."""
     return CopilotModelSpec(
         model_id,
         "messages",
@@ -56,8 +56,23 @@ def _responses_model(
     )
 
 
+def _gemini_model(model_id: str) -> CopilotModelSpec:
+    # Confirmed by Copilot /models; no native Google wire features implied.
+    return CopilotModelSpec(
+        model_id,
+        "chat_completions",
+        False,
+        ("sse",),
+        max_prompt_images=10,
+        max_prompt_image_bytes=3_145_728,
+        max_prompt_tokens=936_000 if model_id == "gemini-4-carbon" else 983_040,
+    )
+
+
 COPILOT_PICKER_MODELS: Final = (
     _messages_model("claude-fable-5.2", False),
+    _messages_model("claude-opus-5.6", False, threshold_compaction=False),
+    _messages_model("claude-sonnet-5.6", False, threshold_compaction=False),
     _messages_model("claude-opus-5.5", False),
     _messages_model("claude-sonnet-5.5", False),
     _messages_model("claude-haiku-5.5", True),
@@ -75,24 +90,10 @@ COPILOT_PICKER_MODELS: Final = (
             "gpt-6-luna",
         )
     ),
-    # Confirmed by Copilot /models; no native Google wire features implied.
-    *(
-        CopilotModelSpec(
-            model_id,
-            "chat_completions",
-            False,
-            ("sse",),
-            max_prompt_images=10,
-            max_prompt_image_bytes=3_145_728,
-            max_prompt_tokens=936_000 if model_id == "gemini-4-carbon" else 983_040,
-        )
-        for model_id in (
-            "gemini-4-carbon",
-            "gemini-4-neon",
-            "gemini-4-hydrogen",
-            "gemini-4-argon",
-        )
-    ),
+    _gemini_model("gemini-4-carbon"),
+    _gemini_model("gemini-4-neon"),
+    _gemini_model("gemini-helium"),
+    _gemini_model("gemini-4-argon"),
     # xAI on the Copilot gateway: SSE only, and no compaction_trigger support.
     *(
         _responses_model(model_id, websocket=False, native_compaction=False)
@@ -116,6 +117,7 @@ COPILOT_MODELS: Final[Mapping[str, CopilotModelSpec]] = MappingProxyType(
             _responses_model("gpt-5.6-sol"),
             _responses_model("gpt-5.6-terra", web_search=False),
             _responses_model("gpt-5.6-luna"),
+            _gemini_model("gemini-4-hydrogen"),
         )
     }
 )

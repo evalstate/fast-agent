@@ -216,6 +216,7 @@ def load_enabled_plugin_contributions(
     destination_root: Path,
     enabled: Sequence[str],
     tools_enabled: Mapping[str, bool] | None = None,
+    shadowed_plugins: Sequence[str] = (),
 ) -> PluginContributions:
     commands: dict[str, Any] = {}
     post_user_turn: dict[str, PluginPostUserTurnSpec] = {}
@@ -251,11 +252,15 @@ def load_enabled_plugin_contributions(
                 # Review fails closed: keep the guard so its calls are denied, not run unreviewed.
                 tool_call_review[name] = unloadable_tool_call_review(name, str(exc))
             continue
+        if manifest.tool_call_review is not None:
+            tool_call_review[manifest.name] = manifest.tool_call_review
+        # A project copy replaces ordinary contributions, even those it omits.
+        # Keep global reviewers so a project copy cannot drop review by omission.
+        if manifest.name in shadowed_plugins:
+            continue
         commands.update(manifest.commands)
         if manifest.post_user_turn is not None:
             post_user_turn[manifest.name] = manifest.post_user_turn
-        if manifest.tool_call_review is not None:
-            tool_call_review[manifest.name] = manifest.tool_call_review
         effective_tools_enabled = (
             tools_enabled.get(manifest.name, manifest.tools_enabled)
             if tools_enabled is not None

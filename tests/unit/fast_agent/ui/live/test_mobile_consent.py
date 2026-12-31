@@ -65,14 +65,15 @@ async def test_review_touch_inspects_arguments_and_records_only_explicit_actions
         widget = app.query_one(WorkbenchSheetWidget)
         body = widget.query_one(".wb-sheet-body")
 
-        assert "Check the proposed command" in _sheet_text(body)
-        assert "TAIL-TO-INSPECT" not in _sheet_text(body)
+        detail = widget.query_one(".wb-sheet-detail")
+        assert "Check the proposed command" in _sheet_text(detail)
+        assert "TAIL-TO-INSPECT" not in _sheet_text(detail)
         await _tap(pilot, body, "bash")
         assert sheet.cursor == 0 and not task.done()
         for _ in range(12):
             # The argument itself may span two visible lines.
             if "TAIL-TO-INSPECT" in "".join(
-                line.strip() for line in _sheet_text(body).splitlines()
+                line.strip() for line in _sheet_text(detail).splitlines()
             ):
                 break
             await _tap(pilot, body, "Args ↓")
@@ -82,7 +83,7 @@ async def test_review_touch_inspects_arguments_and_records_only_explicit_actions
 
         await _tap(pilot, body, "Next")
         assert sheet.cursor == 1
-        assert "Check the proposed file" in _sheet_text(body)
+        assert "Check the proposed file" in _sheet_text(detail)
         await _tap(pilot, body, "Note")
         assert "sent to model" in _sheet_text(body)
         widget.post_message(events.Paste("don't save this draft note"))
@@ -107,21 +108,16 @@ async def test_review_touch_inspects_arguments_and_records_only_explicit_actions
 @pytest.mark.asyncio
 @pytest.mark.parametrize("size", [(45, 18), (40, 16), (48, 18)])
 async def test_oauth_touch_requires_explicit_mismatch_confirmation(size: tuple[int, int]) -> None:
-    auth_url = "https://login.example.test/authorize"
+    auth_url = "https://login.example.test:8443/authorize?state=isolated-auth-secret"
     redirect = "http://localhost:1234/cb"
     request = OAuthCallbackPromptRequest("test", auth_url, redirect, None, "")
-    opened: list[str] = []
     copied: list[str] = []
-
-    def open_url(url: str) -> bool:
-        opened.append(url)
-        return True
 
     def copy_url(url: str) -> bool:
         copied.append(url)
         return True
 
-    sheet = OAuthCallbackSheet(request, open_url_fn=open_url, copy_fn=copy_url)
+    sheet = OAuthCallbackSheet(request, copy_fn=copy_url)
     app = WorkbenchApp(store=SessionActivityStore(), default_agent="dev")
     async with app.run_test(size=size) as pilot:
         task = asyncio.create_task(app.run_sheet(sheet, kind="blocking"))
@@ -129,10 +125,18 @@ async def test_oauth_touch_requires_explicit_mismatch_confirmation(size: tuple[i
         widget = app.query_one(WorkbenchSheetWidget)
         body = widget.query_one(".wb-sheet-body")
 
-        assert "login.example.test" in _sheet_text(body)
-        await _tap(pilot, body, "Open link")
+        visible = _sheet_text(body)
+        assert "login.example.test:8443" in visible
+        assert "isolated-auth-secret" not in visible
+        assert any(
+            segment.style and segment.style.link == auth_url
+            for y in range(body.size.height)
+            for segment in body.render_line(y)
+        )
+        await _tap(pilot, body, "login.example.test")
+        assert copied == [] and not task.done()
         await _tap(pilot, body, "Copy link")
-        assert opened == copied == [auth_url]
+        assert copied == [auth_url]
         assert not task.done()
 
         callback = "http://localhost:4321/cb?code=isolated-test-code&state=test"

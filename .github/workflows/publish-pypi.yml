@@ -1,4 +1,11 @@
 name: Publish Package to PyPI
+run-name: PyPI · ${{ github.ref_name }} · ${{ github.event_name == 'push' && 'tag push' || 'manual' }}
+
+# A manual run and a tag push can target the same version via different refs.
+# Keep the lock through approval and upload, then check PyPI again in the next run.
+concurrency:
+  group: publish-pypi
+  cancel-in-progress: false
 
 on:
   push:
@@ -13,8 +20,26 @@ on:
         type: boolean
         default: false
 
+permissions:
+  contents: read
+
 jobs:
+  preflight:
+    name: Check release availability on PyPI
+    runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.release.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check all three packages
+        id: release
+        run: python3 scripts/check_pypi_release.py >> "$GITHUB_OUTPUT"
+
   verify-checks:
+    needs: preflight
+    if: needs.preflight.outputs.publish == 'true' || inputs.force_checks
     name: Verify Main Checks for commit
     runs-on: ubuntu-latest
     permissions:
@@ -72,21 +97,29 @@ jobs:
     if: needs.verify-checks.outputs.already_verified != 'true'
     uses: ./.github/workflows/checks.yml
 
-  publish:
-    name: Build and publish package to PyPI
+  # Main Checks (or the fallback above) cover the primary runtime and minimum wheel.
+  # A green main commit alone is not sufficient to publish.
+  compatibility:
+    needs: preflight
+    if: needs.preflight.outputs.publish == 'true' || inputs.force_checks
+    uses: ./.github/workflows/compatibility.yml
+    with:
+      complement-main: true
+
+  build:
+    name: Build distributions
     runs-on: ubuntu-latest
-    needs: [verify-checks, checks]
+    needs: [preflight, verify-checks, checks, compatibility]
     if: >-
       !cancelled() &&
+      needs.preflight.result == 'success' &&
+      needs.preflight.outputs.publish == 'true' &&
       needs.verify-checks.result == 'success' &&
+      needs.compatibility.result == 'success' &&
       (
         (needs.verify-checks.outputs.already_verified == 'true' && needs.checks.result == 'skipped') ||
         needs.checks.result == 'success'
       )
-
-    # This ties the job to a protected environment.
-    environment:
-      name: production # Ensure this environment is configured in your repo settings with required reviewers
 
     steps:
       - name: Check out code
@@ -127,9 +160,31 @@ jobs:
         with:
           name: release-dists
           path: dist/
+          if-no-files-found: error
 
-      - name: Publish packages to PyPI
-        env:
-          UV_PUBLISH_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
-        run: |
-          uv publish dist/*
+  publish:
+    name: Publish packages to PyPI
+    needs: build
+    # The fallback checks job can be skipped when Main Checks already passed.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      id-token: write
+
+    # Only this job can request PyPI credentials. Don't check out or run project code here.
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dists
+          path: dist/
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.5"
+          enable-cache: false
+
+      - name: Publish via PyPI Trusted Publishing
+        run: uv publish --trusted-publishing always dist/*

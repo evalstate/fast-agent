@@ -21,6 +21,8 @@ from fast_agent.tools.environment_registry import UnknownEnvironmentError
 from fast_agent.ui.usage_display import collect_agents_from_provider, finalize_usage_report
 from fast_agent.utils.text import strip_to_none
 
+from .one_shot import cli_runtime_quiet
+
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from contextlib import AbstractAsyncContextManager
@@ -29,8 +31,9 @@ if TYPE_CHECKING:
     from fast_agent.core.agent_app import AgentApp
     from fast_agent.core.harness import AgentHarness, HarnessSession
     from fast_agent.core.harness_app import HarnessAppSession
+    from fast_agent.session.hydrator import SessionHydrationPolicy
     from fast_agent.session.session_manager import Session, SessionManager
-    from fast_agent.session.snapshot import SessionSnapshot, StoredSession
+    from fast_agent.session.snapshot import SessionAgentSnapshot, SessionSnapshot, StoredSession
     from fast_agent.session.terminal_pointers import HcParentSessionTarget
     from fast_agent.tools.environment_registry import EnvironmentSelection
 
@@ -41,6 +44,7 @@ class HarnessProvider(Protocol):
         *,
         environment: EnvironmentSelection = None,
         hc_parent: HcParentSessionTarget | None = None,
+        hydration_policy: SessionHydrationPolicy | None = None,
     ) -> AbstractAsyncContextManager[AgentHarness]: ...
 
     def _handle_error(self, e: Exception, error_type: str | None = None) -> None: ...
@@ -159,10 +163,16 @@ def _stored_session_has_persisted_content(stored: "StoredSession") -> bool:
     return False
 
 
-def latest_resumable_session(manager: SessionManager) -> StoredSession | None:
+def latest_resumable_session(
+    manager: SessionManager,
+    *,
+    eligible: Callable[[StoredSession], bool] | None = None,
+) -> StoredSession | None:
     """Match --resume latest without activating or leasing the displayed session."""
     fallback = None
     for stored in manager.list_sessions():
+        if eligible is not None and not eligible(stored):
+            continue
         if manager.owned_elsewhere(stored.session_id):
             continue
         if _session_has_assistant_preview(stored):
@@ -173,64 +183,93 @@ def latest_resumable_session(manager: SessionManager) -> StoredSession | None:
 
 
 def initial_harness_session_id(request: AgentRunRequest) -> str:
+    from fast_agent.cli.runtime.session_resume import resume_session_id
     from fast_agent.session.session_manager import SessionManager
+    from fast_agent.ui.console import error_console
 
     manager = SessionManager(home_override=request.home)
-    resumed_session_id = resolve_harness_resume_session_id(request, manager)
-    if resumed_session_id is not None:
-        return resumed_session_id
+    stored = _resolve_harness_resume_session(request, manager)
+    if stored is not None:
+        return stored.session_id
+    if (requested_id := resume_session_id(request)) is not None:
+        # The harness opens or creates by ID. Never pass an unresolved explicit
+        # resume target through and claim to have restored the new session.
+        error_console.print(f"Session not found: {requested_id!r}", markup=False, highlight=False)
+        raise SystemExit(1)
     return manager.generate_session_id()
 
 
-def resolve_harness_resume_session_id(
+def _resolve_harness_resume_session(
     request: AgentRunRequest,
-    manager: "SessionManager",
-) -> str | None:
-    from fast_agent.cli.runtime.session_resume import RESUME_LATEST_ALIASES
+    manager: SessionManager,
+) -> StoredSession | None:
+    from fast_agent.cli.runtime.session_resume import resume_session_id
+    from fast_agent.core.harness import HARNESS_SESSION_ID_PATTERN
 
     if request.resume is None:
         return None
-    if request.resume not in RESUME_LATEST_ALIASES:
-        return manager.resolve_session_name(request.resume)
-    latest = latest_resumable_session(manager)
-    return latest.session_id if latest else None
+    requested_id = resume_session_id(request)
+    if requested_id is None:
+        return latest_resumable_session(manager)
+    session_id = manager.resolve_session_name(requested_id)
+    if session_id is None or HARNESS_SESSION_ID_PATTERN.fullmatch(session_id) is None:
+        return None
+    stored = manager.read_session(session_id)
+    return stored if stored is not None and stored.session_id == session_id else None
 
 
-def resume_bootstrap_model(request: AgentRunRequest) -> str | None:
-    """Return a persisted model suitable for constructing a resumed agent instance."""
+async def resume_bootstrap_model(request: AgentRunRequest) -> str | None:
+    """Resolve the saved route before constructing a resumed agent instance."""
     from fast_agent.session.session_manager import SessionManager
 
     manager = SessionManager(home_override=request.home)
-    session_id = resolve_harness_resume_session_id(request, manager)
-    if session_id is None:
-        return None
-    stored = manager.read_session(session_id)
+    stored = _resolve_harness_resume_session(request, manager)
     if stored is None:
-        return None
+        if request.resume_endpoint:
+            raise AgentConfigError(f"No session found to reconnect: {request.resume!r}.")
+        return request.model
 
-    return snapshot_model_spec(stored.snapshot)
+    agent = _startup_agent(stored.snapshot)
+    if agent and agent.model_overlay_refs:
+        ref = agent.model_overlay_refs[0]
+        if ref.ephemeral_source:
+            from .resume_endpoint import reconnect_endpoint
+
+            # Discovery may take time. Hydrate the same session we probed.
+            request.resume = stored.session_id
+            return await reconnect_endpoint(request, agent, ref)
+    if request.resume_endpoint:
+        raise AgentConfigError(
+            "Cannot reconnect: the requested session has no --local or --model-url model."
+        )
+    return request.model or _agent_model_spec(agent)
+
+
+def _startup_agent(snapshot: SessionSnapshot) -> SessionAgentSnapshot | None:
+    continuation = snapshot.continuation
+    snapshots = continuation.agents
+    active = snapshots.get(continuation.active_agent or "")
+    for agent in (active, *snapshots.values()):
+        if agent and (strip_to_none(agent.model_spec) or strip_to_none(agent.model)):
+            return agent
+    return None
 
 
 def snapshot_model_spec(snapshot: SessionSnapshot) -> str | None:
     """Return a runnable model spec from a persisted session snapshot."""
-    continuation = snapshot.continuation
-    snapshots = continuation.agents
-    active_snapshot = snapshots.get(continuation.active_agent or "")
-    candidates = [active_snapshot, *snapshots.values()]
-    for agent_snapshot in candidates:
-        if agent_snapshot is None:
-            continue
-        model_spec = strip_to_none(agent_snapshot.model_spec)
-        if model_spec is not None:
-            return model_spec
-        model = strip_to_none(agent_snapshot.model)
-        if model is None:
-            continue
-        provider = strip_to_none(agent_snapshot.provider)
-        if provider is not None and not model.startswith(f"{provider}."):
-            return f"{provider}.{model}"
-        return model
-    return None
+    return _agent_model_spec(_startup_agent(snapshot))
+
+
+def _agent_model_spec(agent: SessionAgentSnapshot | None) -> str | None:
+    if agent is None:
+        return None
+    if model_spec := strip_to_none(agent.model_spec):
+        return model_spec
+    model = strip_to_none(agent.model)
+    provider = strip_to_none(agent.provider)
+    if model and provider and not model.startswith(f"{provider}."):
+        return f"{provider}.{model}"
+    return model
 
 
 def _disable_core_resume_for_harness_startup(fast: HarnessProvider) -> tuple[bool, object | None]:
@@ -283,6 +322,26 @@ async def _bind_hc_terminal_session(
     session_manager.bind_terminal(env.terminal_id, core_id=core_id)
 
 
+def _inherit_worker_capture(
+    request: AgentRunRequest,
+    parent: HcParentSessionTarget | None,
+    manager: SessionManager | None,
+) -> None:
+    # The lease can disappear between discovery and app.open(). Never start an
+    # implicit recording if persistence fell back to a standalone session.
+    if parent is None or parent.trace_context is None or manager is None:
+        return
+    child = manager.current_session
+    link = child.snapshot.execution.child_link if child else None
+    if link is None or link.tool_name != "hc" or link.parent_session_id != parent.parent_session_id:
+        return
+    request.atif_parent = parent.trace_context
+    if request.atif2_output is None:
+        from fast_agent.trace.writer import child_output
+
+        request.atif2_output = child_output(parent.trace_context.output)
+
+
 async def _run_harness_session(
     fast: HarnessProvider,
     request: AgentRunRequest,
@@ -296,11 +355,19 @@ async def _run_harness_session(
     hc_parent = await asyncio.to_thread(resolve_hc_parent_session, request)
     disabled_resume, original_resume = _disable_core_resume_for_harness_startup(fast)
     try:
-        harness_cm = (
-            fast.harness(environment=request.environment, hc_parent=hc_parent)
-            if hc_parent is not None
-            else fast.harness(environment=request.environment)
-        )
+        if request.resume_model_override:
+            from fast_agent.session.hydrator import SessionHydrationPolicy
+
+            harness_cm = fast.harness(
+                environment=request.environment,
+                hydration_policy=SessionHydrationPolicy(
+                    active_model_override=request.resume_model_override
+                ),
+            )
+        elif hc_parent is not None:
+            harness_cm = fast.harness(environment=request.environment, hc_parent=hc_parent)
+        else:
+            harness_cm = fast.harness(environment=request.environment)
         async with harness_cm as harness:
             if prepare is not None:
                 prepare()
@@ -311,12 +378,13 @@ async def _run_harness_session(
                 from fast_agent.cli.runtime.session_resume import resume_session_if_requested
 
                 await resume_session_if_requested(session.agent_app, request)
+                _inherit_worker_capture(request, hc_parent, session.env.session_manager)
                 await _bind_hc_terminal_session(request, session.env.session_manager)
                 try:
                     await _run_flow_with_usage_report(
                         invoke_flow(session),
                         agent_app=session.agent_app,
-                        quiet=request.quiet,
+                        quiet=cli_runtime_quiet(request),
                         session_manager=session.env.session_manager,
                     )
                 except PromptExitError:

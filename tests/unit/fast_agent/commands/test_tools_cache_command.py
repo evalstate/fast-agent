@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import time
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -14,18 +13,20 @@ from fast_agent.commands.context import (
 from fast_agent.commands.handlers.mcp_runtime import handle_mcp_list
 from fast_agent.commands.handlers.tools import (
     ToolsCacheQuery,
-    format_short_tag,
     handle_list_tools,
     parse_tools_query,
     render_tool_cache_refresh,
     render_tool_cache_status,
 )
 from fast_agent.commands.harness import execute_harness_command
+from fast_agent.commands.payload_routes import dispatch_standard_command_payload
+from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.mcp.definition_tags import (
     ServerToolCacheMode,
     ServerToolCacheState,
     ToolCacheRefreshResult,
 )
+from fast_agent.ui.prompt.parser import parse_special_input
 
 if TYPE_CHECKING:
     from fast_agent.interfaces import AgentProtocol
@@ -57,20 +58,13 @@ def test_parse_tools_cache_queries() -> None:
             parse_tools_query(invalid)
 
 
-def test_format_short_tag() -> None:
-    assert format_short_tag(None) == "none"
-    assert format_short_tag("sha256:abcd1234ef567890") == "sha256:abcd1234…"
-    assert format_short_tag("v1") == "v1"
-
-
 def test_render_tool_cache_status_and_refresh() -> None:
-    now = time.monotonic()
+    now = 1000.0
     states = [
         ServerToolCacheState(
             server_name="github",
             mode="optimistic",
-            list_tag="sha256:abcd1234ef567890",
-            discover_tag="sha256:9999888877776666",
+            mode_explicit=True,
             tool_tags={"search": "sha256:1111222233334444"},
             ttl_ms=60_000,
             cache_scope="session",
@@ -80,17 +74,22 @@ def test_render_tool_cache_status_and_refresh() -> None:
             stale_rejections=1,
             stale_signals=2,
             refreshes=3,
+            model_reuses=5,
+            last_decision="Reused catalog within TTL",
         )
     ]
     status_text = render_tool_cache_status(states, now=now)
     assert isinstance(status_text, Text)
     plain = status_text.plain
     assert "github" in plain
-    assert "optimistic" in plain
-    assert "sha256:abcd1234…" in plain
-    assert "discover (diagnostic): sha256:99998888…" in plain
-    assert "1/2" in plain
-    assert "60000ms" in plain
+    assert "mode: optimistic (manual)" in plain
+    assert "tool tags: 1/2" in plain
+    assert "policy: TTL" in plain
+    assert "age: 2.5s" in plain
+    assert "60000ms (expires in 57.5s)" in plain
+    assert "model reuses: 5" in plain
+    assert "last model decision: Reused catalog within TTL" in plain
+    assert "60000ms (expired)" in render_tool_cache_status(states, now=now + 60).plain
     assert "session" in plain
     assert "tagged calls=4" in plain
     assert "rejections=1" in plain
@@ -102,35 +101,38 @@ def test_render_tool_cache_status_and_refresh() -> None:
             ToolCacheRefreshResult(
                 server_name="github",
                 ok=True,
-                old_list_tag="sha256:aaaa1111bbbb2222",
-                new_list_tag="sha256:cccc3333dddd4444",
                 tool_count=5,
             ),
             ToolCacheRefreshResult(
                 server_name="docs",
                 ok=True,
-                old_list_tag="sha256:eeee5555ffff6666",
-                new_list_tag="sha256:eeee5555ffff6666",
-                tool_count=2,
+                tool_count=1,
             ),
             ToolCacheRefreshResult(
                 server_name="broken",
                 ok=False,
-                old_list_tag=None,
-                new_list_tag=None,
                 tool_count=0,
                 error="timeout",
             ),
         ]
     ).plain
-    assert "sha256:aaaa1111… -> sha256:cccc3333…" in refresh_text
-    assert "unchanged" in refresh_text
-    assert "timeout" in refresh_text
+    assert "github: refreshed (5 tools)" in refresh_text
+    assert "docs: refreshed (1 tool)" in refresh_text
+    assert "broken: error (timeout)" in refresh_text
+
+
+def test_render_tool_cache_status_distinguishes_zero_ttl_from_an_expired_timer() -> None:
+    state = ServerToolCacheState(server_name="demo", ttl_ms=0, fetched_at=1000.0)
+    report = render_tool_cache_status([state], now=1001.0).plain
+    assert "policy: per connection" in report
+    assert "ttlMs: 0ms" in report
+    assert "expired" not in report
 
 
 class _StubAggregator:
     def __init__(self, states: list[ServerToolCacheState]) -> None:
         self._states = {s.server_name: s for s in states}
+        self._persisted = set(self._states)
 
     def get_tool_cache_states(self) -> list[ServerToolCacheState]:
         return list(self._states.values())
@@ -159,15 +161,10 @@ class _StubAggregator:
         for name in targets:
             if name not in self._states:
                 raise ValueError(f"MCP server '{name}' is not attached.")
-            old = self._states[name].list_tag
-            new = "sha256:newtag1234567890"
-            self._states[name].list_tag = new
             results.append(
                 ToolCacheRefreshResult(
                     server_name=name,
                     ok=True,
-                    old_list_tag=old,
-                    new_list_tag=new,
                     tool_count=self._states[name].tool_count,
                 )
             )
@@ -182,8 +179,9 @@ class _StubAggregator:
         for name in targets:
             if name not in self._states:
                 raise ValueError(f"MCP server '{name}' is not attached.")
-            self._states[name].last_event = "cleared"
-            cleared.append(name)
+            if name in self._persisted:
+                self._persisted.remove(name)
+                cleared.append(name)
         return cleared
 
 
@@ -236,8 +234,7 @@ class _StubMcpManager:
 async def test_handle_list_tools_cache_actions_and_mcp_list_hint() -> None:
     state = ServerToolCacheState(
         server_name="github",
-        mode="optimistic",
-        list_tag="sha256:oldtag1234567890",
+        tool_tags={"search": "v1"},
         tool_count=3,
     )
     agg = _StubAggregator([state])
@@ -249,7 +246,7 @@ async def test_handle_list_tools_cache_actions_and_mcp_list_hint() -> None:
     )
 
     status_outcome = await handle_list_tools(ctx, agent_name="main", argument="cache status")
-    assert "sha256:oldtag12…" in str(status_outcome.messages[0].text)
+    assert "tool tags: 1/3" in str(status_outcome.messages[0].text)
 
     mode_outcome = await handle_list_tools(
         ctx, agent_name="main", argument="cache mode bypass github"
@@ -260,16 +257,13 @@ async def test_handle_list_tools_cache_actions_and_mcp_list_hint() -> None:
     refresh_outcome = await handle_list_tools(
         ctx, agent_name="main", argument="cache refresh github"
     )
-    assert "sha256:oldtag12… -> sha256:newtag12…" in str(refresh_outcome.messages[0].text)
+    assert "github: refreshed (3 tools)" in str(refresh_outcome.messages[0].text)
 
-    # /mcp list emits 1-line cache hint when attached server has cache tags
     manager = _StubMcpManager(["github"], agent)
     mcp_outcome = await handle_mcp_list(ctx, manager=manager, agent_name="main")
     texts = [str(m.text) for m in mcp_outcome.messages]
     assert any("Use /tools cache to inspect or refresh tool list caches." in t for t in texts)
 
-    # When untagged, /mcp list stays quiet
-    state.list_tag = None
     state.tool_tags.clear()
     mcp_outcome_untagged = await handle_mcp_list(ctx, manager=manager, agent_name="main")
     texts_untagged = [str(m.text) for m in mcp_outcome_untagged.messages]
@@ -280,8 +274,6 @@ async def test_handle_list_tools_cache_actions_and_mcp_list_hint() -> None:
 async def test_execute_harness_command_tools_cache_status() -> None:
     state = ServerToolCacheState(
         server_name="github",
-        mode="optimistic",
-        list_tag="sha256:abcd1234ef567890",
         tool_count=2,
     )
     agg = _StubAggregator([state])
@@ -289,13 +281,26 @@ async def test_execute_harness_command_tools_cache_status() -> None:
 
     rendered = await execute_harness_command(cast("Any", agent), "/tools cache status")
     assert "github" in rendered
-    assert "sha256:abcd1234…" in rendered
+    assert "mode: ttl" in rendered
+    assert "tool tags: 0/2" in rendered
 
-    cleared_rendered = await execute_harness_command(
-        cast("Any", agent), "/tools cache clear github"
-    )
+    mcp_rendered = await execute_harness_command(cast("Any", agent), "/mcp cache")
+    assert mcp_rendered.split("\n\n", 1)[1] == rendered.split("\n\n", 1)[1]
+    assert "/tools cache refresh|clear|mode" in mcp_rendered
+    with pytest.raises(AgentConfigError, match="Invalid /mcp cache arguments"):
+        await execute_harness_command(cast("Any", agent), "/mcp cache clear github extra")
+
+    await execute_harness_command(cast("Any", agent), "/mcp cache mode bypass github")
+    assert state.mode == "bypass"
+    refreshed = await execute_harness_command(cast("Any", agent), "/mcp cache refresh github")
+    assert "github: refreshed (2 tools)" in refreshed
+
+    cleared_rendered = await execute_harness_command(cast("Any", agent), "/mcp cache clear github")
     assert "Cleared persisted tool cache for: github." in cleared_rendered
-    assert state.last_event == "cleared"
+    assert "Active catalog unchanged." in cleared_rendered
+    repeated = await execute_harness_command(cast("Any", agent), "/mcp cache clear github")
+    assert "No persisted tool cache entries to clear." in repeated
+    assert "Cleared" not in repeated
 
 
 def test_parse_tools_cache_clear() -> None:
@@ -309,9 +314,38 @@ def test_parse_tools_cache_clear() -> None:
 def test_render_tool_cache_status_shows_hydrated_last_event() -> None:
     state = ServerToolCacheState(
         server_name="demo",
-        mode="optimistic",
-        list_tag="sha256:abcdef123456",
         last_event="hydrated",
     )
     rendered = render_tool_cache_status([state]).plain
     assert "last: hydrated" in rendered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["mcp", "tools"])
+async def test_cache_aliases_preserve_quoted_target_and_reject_empty_target(command: str) -> None:
+    target = ServerToolCacheState(server_name="Docs Team")
+    other = ServerToolCacheState(server_name="other")
+    agent = cast("Any", _StubAgent(_StubAggregator([target, other])))
+    with pytest.raises(AgentConfigError):
+        await execute_harness_command(agent, f'/{command} cache clear ""')
+    result = await execute_harness_command(agent, f'/{command} cache clear "Docs Team"')
+    assert "Cleared persisted tool cache for: Docs Team." in result
+    remaining = await execute_harness_command(agent, f"/{command} cache clear")
+    assert "Cleared persisted tool cache for: other." in remaining
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["mcp", "tools"])
+async def test_standard_cache_dispatch_changes_only_requested_server(command: str) -> None:
+    target = ServerToolCacheState(server_name="Docs Team")
+    other = ServerToolCacheState(server_name="other")
+    agent = _StubAgent(_StubAggregator([target, other]))
+    provider = StaticAgentProvider({"main": cast("AgentProtocol", agent)})
+    ctx = CommandContext(agent_provider=provider, current_agent_name="main", io=_DummyIO())
+    payload = parse_special_input(f'/{command} cache mode bypass "Docs Team"')
+    assert not isinstance(payload, str)
+    outcome = await dispatch_standard_command_payload(
+        payload, context=ctx, prompt_provider=provider, current_agent="main"
+    )
+    assert outcome and outcome.handled
+    assert target.mode == "bypass" and other.mode == "ttl"

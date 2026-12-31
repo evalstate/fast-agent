@@ -1550,10 +1550,10 @@ async def test_inv6_failed_session_json_replace_does_not_advance_ptc_tracking(
                 "In-memory session.snapshot advanced despite failed save_history session.json replace"
             )
 
-        # Remove any pre-committed ptc file so the retry MUST actually rewrite it
-        # if in-memory tracking was properly left un-advanced on failure.
+        # The failed first publication must not leave new files behind.
         ptc_path = session.directory / ptc_store_filename("main")
-        ptc_path.unlink(missing_ok=True)
+        assert not ptc_path.exists()
+        assert not (session.directory / "history_main.json").exists()
 
         # Retry without mutating SandboxStore (same revision): must rewrite ptc_store_main.json.
         await session.save_history(cast("AgentProtocol", agent))

@@ -122,6 +122,10 @@ async def _handle_skills_search_action(handler: "SlashCommandHandler", remainder
     )
 
 
+async def _handle_skills_discover_action(handler: "SlashCommandHandler", remainder: str) -> str:
+    return await _delegate_skills_command(handler, action="discover", argument=remainder)
+
+
 async def _handle_unknown_skills_action(_handler: "SlashCommandHandler", remainder: str) -> str:
     return format_unknown_command_action("skills", remainder)
 
@@ -306,6 +310,7 @@ _SKILLS_ACTION_HANDLERS: dict[str, SkillsActionHandler] = {
     "list": _handle_skills_list_action,
     "available": _handle_skills_available_action,
     "search": _handle_skills_search_action,
+    "discover": _handle_skills_discover_action,
     "add": handle_skills_add,
     "registry": handle_skills_registry,
     "remove": handle_skills_remove,

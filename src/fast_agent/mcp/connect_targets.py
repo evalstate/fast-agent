@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import shutil
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -576,6 +577,20 @@ def infer_server_name(target: str | NormalizedMcpTarget) -> str:
     return "mcp-server"
 
 
+def _reject_bare_domain(command: str) -> None:
+    if command.lower().endswith(
+        (".py", ".js", ".ts", ".sh", ".mjs", ".cjs", ".exe", ".cmd", ".bat")
+    ):
+        return
+    if re.fullmatch(
+        r"(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}", command
+    ) and not shutil.which(command):
+        raise ValueError(
+            f"'{command}' looks like a domain. Try /connect https://{command}/mcp "
+            f"or /discover {command} to find published endpoints."
+        )
+
+
 def parse_connect_command_tokens(tokens: Sequence[str]) -> ParsedMcpConnectRequest:
     if not tokens:
         raise ValueError("Connection target is required")
@@ -584,8 +599,13 @@ def parse_connect_command_tokens(tokens: Sequence[str]) -> ParsedMcpConnectReque
     target_slice = _split_connect_options_from_target(tokens, options)
     target_tokens = _consume_trailing_connect_options(target_slice, options)
 
+    target = _normalize_target_tokens(target_tokens, server_name=options.server_name)
+    if target.mode == "stdio" and target.command:
+        # parse_connect_command_text defers errors for configured-name candidates.
+        _reject_bare_domain(target.command)
+
     return ParsedMcpConnectRequest(
-        target=_normalize_target_tokens(target_tokens, server_name=options.server_name),
+        target=target,
         options=McpConnectOptions(
             auth_token=options.auth_token,
             timeout_seconds=options.timeout_seconds,

@@ -69,6 +69,9 @@ def render_help_lines(*, show_webclear_help: bool) -> list[str]:
             "  /mcp           - Show detailed MCP server status for the active agent",
             "  /mcp status    - Show detailed MCP server status for the active agent",
             "  /mcp list      - List configured and attached MCP servers",
+            "  /mcp cache     - Inspect local MCP tool catalog caches",
+            "  /mcp cache refresh|clear [<server>] - Refresh catalogs or clear disk entries",
+            "  /mcp cache mode <optimistic|ttl|bypass> [<server>] - Change cache mode",
             "  /mcp attach <name> - Attach a configured MCP server",
             "  /mcp connect <target> - Connect an ad-hoc MCP target",
             "      [dim]flags: --name --auth <token-value> --timeout --oauth/--no-oauth --reconnect[/dim]",
@@ -95,6 +98,7 @@ def render_help_lines(*, show_webclear_help: bool) -> list[str]:
         [
             "  /resume [id|number] - Resume the last or specified session",
             "  /rename <text> - Set the current session title",
+            "  /session [query] - Browse and search with the session-finder plugin",
             "  /session list - List recent sessions",
             "  /session new [title] - Create a new session",
             "  /session resume [id|number] - Resume the last or specified session",

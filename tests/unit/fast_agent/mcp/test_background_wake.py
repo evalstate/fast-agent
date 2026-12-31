@@ -148,6 +148,36 @@ def test_shared_wake_message_helpers_recognize_both_events_and_tasks() -> None:
     assert mcp_wake_summary_text(task_msg) == "<mcp-task>completed</mcp-task>"
 
 
+def test_compact_events_keep_warnings_paired_with_their_sources() -> None:
+    from fast_agent.mcp.events_extension import EventOccurrence
+    from fast_agent.mcp.events_subscriptions import EventInboxItem, build_event_prompt_message
+
+    message = build_event_prompt_message(
+        [
+            EventInboxItem(
+                "event",
+                "sub-1",
+                "jobs",
+                "job.done",
+                occurrence=EventOccurrence(
+                    event_id="ev-1",
+                    name="job.done",
+                    timestamp="2026-12-12T00:00:00Z",
+                    data={"result": "finished"},
+                ),
+            ),
+            EventInboxItem("gap", "sub-2", "inbox", "messages", detail="Missed A & B"),
+            EventInboxItem("terminated", "sub-3", "news", "posts", detail="Subscription ended"),
+        ]
+    )
+    compact = mcp_wake_summary_text(message, strip_envelopes=True, compact_events=True)
+    assert "inbox/messages · subscription sub-2 · gap\nMissed A & B" in compact
+    assert "news/posts · subscription sub-3 · terminated\nSubscription ended" in compact
+    assert "finished" not in compact
+    assert "sub-1" not in compact
+    assert "<mcp-" not in compact
+
+
 def test_mcp_wake_heading_combines_events_and_tasks() -> None:
     mixed_msg = PromptMessageExtended(
         role="user",
@@ -176,6 +206,10 @@ def test_mcp_wake_heading_combines_events_and_tasks() -> None:
     )
     assert is_mcp_wake_message(mixed_msg) is True
     assert mcp_wake_heading(mixed_msg) == "events · demo/job.done · tasks · demo/run_job"
+    compact = mcp_wake_summary_text(mixed_msg, strip_envelopes=True, compact_events=True)
+    assert "payload" not in compact
+    assert "completed" in compact
+    assert "tsk_1" in compact
 
 
 @pytest.mark.asyncio

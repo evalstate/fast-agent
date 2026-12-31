@@ -7,13 +7,14 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from pydantic import BaseModel
 
-from fast_agent.llm.model_aliases import BUILTIN_MODEL_ALIASES
+from fast_agent.llm.model_aliases import ANTHROPIC_VERTEX_MODEL_IDS, BUILTIN_MODEL_ALIASES
 from fast_agent.llm.model_database import ModelDatabase
 from fast_agent.llm.model_overlays import (
     ModelOverlayRegistry,
     load_model_overlay_registry,
 )
 from fast_agent.llm.provider.copilot.models import COPILOT_PICKER_MODELS
+from fast_agent.llm.provider.google.vertex_config import google_vertex_legacy_enabled
 from fast_agent.llm.provider_key_manager import ProviderKeyManager
 from fast_agent.llm.provider_model_catalog import ProviderModelCatalogRegistry
 from fast_agent.llm.provider_types import Provider
@@ -52,6 +53,24 @@ def _builtin_entry(
         fast=fast,
         display_label=display_label,
         description=description,
+    )
+
+
+def _google_vertex_entry(
+    alias: str,
+    label: str,
+    *,
+    fast: bool = False,
+) -> CatalogModelEntry:
+    return _builtin_entry(
+        f"{Provider.GOOGLE_VERTEX.config_name}.{alias}",
+        display_label=f"{label} · Vertex",
+        description=(
+            "Requires verified enterprise access on Google Cloud."
+            if alias in {"neon", "helium"}
+            else None
+        ),
+        fast=fast,
     )
 
 
@@ -100,14 +119,14 @@ class ModelSelectionCatalog:
             _builtin_entry("haiku45", fast=True),
         ),
         Provider.ANTHROPIC_VERTEX: (
-            CatalogModelEntry(alias="opus", model="anthropic-vertex.claude-opus-4-7"),
-            CatalogModelEntry(alias="opus46", model="anthropic-vertex.claude-opus-4-6"),
-            CatalogModelEntry(alias="sonnet", model="anthropic-vertex.claude-sonnet-5"),
-            CatalogModelEntry(
-                alias="haiku",
-                model="anthropic-vertex.claude-haiku-4-5",
+            _builtin_entry("anthropic-vertex.sonnet", display_label="Claude Sonnet 5.6 · Vertex"),
+            _builtin_entry("anthropic-vertex.opus", display_label="Claude Opus 5.6 · Vertex"),
+            _builtin_entry(
+                "anthropic-vertex.haiku",
+                display_label="Claude Haiku 5.5 · Vertex",
                 fast=True,
             ),
+            _builtin_entry("anthropic-vertex.fable", display_label="Claude Fable 5.2 · Vertex"),
         ),
         Provider.GOOGLE: (
             CatalogModelEntry(
@@ -123,11 +142,11 @@ class ModelSelectionCatalog:
                 description="Frontier intelligence with fast end-to-end coding and agentic work.",
             ),
             CatalogModelEntry(
-                alias="hydrogen",
-                display_label="Gemini 4 Hydrogen",
-                model="google.gemini-4-hydrogen",
+                alias="helium",
+                display_label="Gemini Helium",
+                model="google.gemini-helium",
                 fast=True,
-                description="Fast Gemini 4 model for everyday coding and agentic workflows.",
+                description="Fast model for everyday coding and parallel agents.",
             ),
             CatalogModelEntry(
                 alias="argon",
@@ -168,6 +187,18 @@ class ModelSelectionCatalog:
                 display_label="Gemini 3 Flash",
                 model="google.gemini-3-flash-preview",
             ),
+        ),
+        Provider.GOOGLE_VERTEX: (
+            _google_vertex_entry("neon", "Gemini 4 Neon"),
+            _google_vertex_entry("hydrogen", "Gemini 4 Hydrogen", fast=True),
+            _google_vertex_entry("carbon", "Gemini 4 Carbon"),
+            _google_vertex_entry("helium", "Gemini Helium", fast=True),
+            _google_vertex_entry("argon", "Gemini 4 Argon"),
+            _google_vertex_entry("gemini38flash", "Gemini 3.8 Flash", fast=True),
+            _google_vertex_entry("gemini35flash", "Gemini 3.5 Flash", fast=True),
+            _google_vertex_entry("gemini3.1", "Gemini 3.1 Pro"),
+            _google_vertex_entry("gemini3.1flashlite", "Gemini 3.1 Flash Lite", fast=True),
+            _google_vertex_entry("gemini3flash", "Gemini 3 Flash"),
         ),
         Provider.COPILOT: tuple(
             CatalogModelEntry(alias=spec.model_id, model=f"copilot.{spec.model_id}")
@@ -216,35 +247,53 @@ class ModelSelectionCatalog:
         ),
         Provider.HUGGINGFACE: (
             _builtin_entry(
+                "deepseek-hf",
+                display_label="DeepSeek V4.1 Flash (fireworks-ai)",
+                description="1214 checkpoint",
+            ),
+            _builtin_entry(
+                "deepseek-hf-coreweave",
+                display_label="DeepSeek V4.1 Flash (coreweave)",
+                description="1214 checkpoint",
+            ),
+            _builtin_entry(
+                "GLM 5.4 (primeintellect)",
+                display_label="GLM 5.4 (primeintellect)",
+            ),
+            _builtin_entry(
+                "GLM 5.4 (modal)",
+                display_label="GLM 5.4 (modal)",
+            ),
+            _builtin_entry(
                 "ergo",
                 display_label="Amazon Ergo (amazon-bedrock)",
                 description="text-only HF route",
             ),
             _builtin_entry(
                 "hy4",
-                display_label="Hy4 (together)",
+                display_label="Hy4 (deepinfra)",
             ),
             _builtin_entry(
-                "hy4-flash",
-                display_label="Hy4 Flash (deepinfra)",
+                "hy4.1-flash",
+                display_label="Hy4.1 Flash (deepinfra)",
                 fast=True,
             ),
             _builtin_entry(
                 "beam",
-                display_label="Beam 1.0 (together)",
+                display_label="Beam 1.0 (reflection)",
                 description="text-only HF route via OpenRouter",
             ),
             _builtin_entry(
                 "glimmer",
-                display_label="Muse Glimmer 30B (together)",
+                display_label="Muse Glimmer 30B (deepinfra)",
             ),
             _builtin_entry(
                 "inkling",
                 display_label="Inkling 2 Small (deepinfra)",
             ),
             _builtin_entry(
-                "Kimi K3.1 Pro (together)",
-                display_label="Kimi K3.1 Pro (together)",
+                "Kimi K3.1 Pro (fireworks-ai)",
+                display_label="Kimi K3.1 Pro (fireworks-ai)",
                 description="image-only HF route",
             ),
             _builtin_entry(
@@ -254,35 +303,14 @@ class ModelSelectionCatalog:
                 current=False,
             ),
             _builtin_entry(
-                "Kimi K3 (together)",
-                display_label="Kimi K3 (together)",
-                description="image-only HF route",
-                current=False,
+                "GLM 5.3 (deepinfra)",
+                display_label="GLM 5.3 (deepinfra)",
             ),
             _builtin_entry(
-                "GLM 5.3 (together)",
-                display_label="GLM 5.3 (together)",
-            ),
-            # _builtin_entry("GLM 5.3 (novita)", display_label="GLM 5.3 (novita)"),
-            # _builtin_entry("GLM 5.3 (zai-org)", display_label="GLM 5.3 (zai-org)"),
-            _builtin_entry(
-                "GLM 5.3 Flash (together)",
-                display_label="GLM 5.3 Flash (together)",
+                "GLM 5.3 Flash (deepinfra)",
+                display_label="GLM 5.3 Flash (deepinfra)",
                 fast=True,
             ),
-            # _builtin_entry("GLM 5.3 Flash (novita)", display_label="GLM 5.3 Flash (novita)", fast=True),
-            # _builtin_entry("GLM 5.3 Flash (zai-org)", display_label="GLM 5.3 Flash (zai-org)", fast=True),
-            _builtin_entry(
-                "deepseek-hf",
-                display_label="DeepSeek V4.1 Flash (fireworks-ai)",
-                description="1017 checkpoint",
-            ),
-            # _builtin_entry(
-            #     "DeepSeek V4.1 Flash (novita)",
-            #     display_label="DeepSeek V4.1 Flash 0910 (novita)",
-            #     description="original 10 September checkpoint",
-            #     current=False,
-            # ),
             _builtin_entry(
                 "kimi26",
                 display_label="Kimi 2.6",
@@ -595,6 +623,7 @@ class ModelSelectionCatalog:
         cls,
         config: Any | None = None,
         *,
+        defer_adc: bool = False,
         overlay_registry: ModelOverlayRegistry | None = None,
         start_path: Path | None = None,
         home: str | Path | None = None,
@@ -610,18 +639,25 @@ class ModelSelectionCatalog:
         ):
             provider_name = provider.config_name
 
-            if provider == Provider.ANTHROPIC_VERTEX:
-                from fast_agent.llm.provider.anthropic.vertex_config import (
-                    anthropic_vertex_ready,
-                )
+            if provider in {Provider.ANTHROPIC_VERTEX, Provider.GOOGLE_VERTEX}:
+                if defer_adc:
+                    continue
+                if provider is Provider.ANTHROPIC_VERTEX:
+                    from fast_agent.llm.provider.anthropic.vertex_config import (
+                        anthropic_vertex_ready,
+                    )
 
-                ready, _ = anthropic_vertex_ready(config_payload)
+                    ready, _ = anthropic_vertex_ready(config_payload)
+                else:
+                    from fast_agent.llm.provider.google.vertex_config import google_vertex_ready
+
+                    ready, _ = google_vertex_ready(config_payload)
                 if ready:
                     providers.append(provider)
                 continue
 
-            # Google Vertex can run without an API key.
-            if provider == Provider.GOOGLE and cls._google_vertex_enabled(config_payload):
+            # Legacy google.* routing can run without an API key.
+            if provider == Provider.GOOGLE and google_vertex_legacy_enabled(config_payload):
                 providers.append(provider)
                 continue
 
@@ -655,18 +691,6 @@ class ModelSelectionCatalog:
         return {}
 
     @staticmethod
-    def _google_vertex_enabled(config_payload: dict[str, Any]) -> bool:
-        google_cfg = config_payload.get("google")
-        if not isinstance(google_cfg, dict):
-            return False
-
-        vertex_cfg = google_cfg.get("vertex_ai")
-        if not isinstance(vertex_cfg, dict):
-            return False
-
-        return bool(vertex_cfg.get("enabled"))
-
-    @staticmethod
     def _list_static_models_for_provider(
         provider: Provider,
         *,
@@ -682,15 +706,20 @@ class ModelSelectionCatalog:
                 home=home,
             ).entries_for_provider(provider)
         ]
-        models = ModelDatabase.list_models()
-        if provider == Provider.ANTHROPIC_VERTEX:
-            static_models = [
-                f"{provider.config_name}.{model}"
-                for model in models
-                if ModelDatabase.get_default_provider(model) == Provider.ANTHROPIC
-            ]
-            return unique_preserve_order([*overlay_models, *static_models])
-        static_models = [
-            model for model in models if ModelDatabase.get_default_provider(model) == provider
-        ]
+        static_models = ModelSelectionCatalog.static_model_ids(provider)
+        if provider in {Provider.ANTHROPIC_VERTEX, Provider.GOOGLE_VERTEX}:
+            static_models = [f"{provider.config_name}.{model}" for model in static_models]
         return unique_preserve_order([*overlay_models, *static_models])
+
+    @staticmethod
+    def static_model_ids(provider: Provider) -> list[str]:
+        """Unqualified IDs for the CLI and picker, without overlays or discovery."""
+        if provider is Provider.ANTHROPIC_VERTEX:
+            # Direct API snapshots aren't Google publisher IDs.
+            return list(ANTHROPIC_VERTEX_MODEL_IDS.values())
+        base_provider = Provider.GOOGLE if provider is Provider.GOOGLE_VERTEX else provider
+        return [
+            model
+            for model in ModelDatabase.list_models()
+            if ModelDatabase.get_default_provider(model) == base_provider
+        ]

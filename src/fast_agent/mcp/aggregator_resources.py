@@ -242,7 +242,10 @@ async def _require_skills_server(aggregator: "MCPAggregator", server_name: str) 
     server_name = aggregator._resolve_server_key(server_name)
     if server_name not in aggregator.server_names:
         raise ValueError(f"Server '{server_name}' not found")
-    if not server_supports_mcp_skills(await aggregator.get_capabilities(server_name)):
+    capabilities = await aggregator.get_capabilities(server_name)
+    if capabilities is None:
+        raise ValueError(f"Server '{server_name}' is unavailable")
+    if not server_supports_mcp_skills(capabilities):
         raise ValueError(f"Server '{server_name}' does not support the skills extension")
     if not await aggregator.server_supports_feature(server_name, "resources"):
         raise ValueError(f"Server '{server_name}' does not support resources")
@@ -274,7 +277,7 @@ async def list_skills_from_server(
     cache_mode: CacheMode = "use",
 ) -> ListSkillsResult:
     """Internal helper to call ``skills/list`` on a server."""
-    del cache_mode  # skills/list currently bypasses SDK response caching via send_request
+    del cache_mode  # skills/list bypasses SDK response caching via Client.request
     method_args = {"cursor": cursor} if cursor is not None else None
     return await aggregator._execute_on_server(
         server_name=server_name,
@@ -305,7 +308,7 @@ async def get_skill_from_server(
     cache_mode: CacheMode = "use",
 ) -> GetSkillResult:
     """Internal helper to call ``skills/get`` on a server."""
-    del cache_mode  # skills/get currently bypasses SDK response caching via send_request
+    del cache_mode  # skills/get bypasses SDK response caching via Client.request
     return await aggregator._execute_on_server(
         server_name=server_name,
         operation_type="skills/get",

@@ -19,12 +19,14 @@ from urllib.parse import urlsplit
 import httpx2
 from anyio import CancelScope, Event, Lock
 from httpx2 import HTTPStatusError
+from mcp.client.oauth import PreRegistrationRequiredError
 from mcp.client.subscriptions import SubscriptionLost
 from mcp.shared.exceptions import MCPError
 from mcp_types import JSONRPCNotification, SubscriptionFilter
 
 from fast_agent.context_dependent import ContextDependent
-from fast_agent.core.exceptions import ServerInitializationError
+from fast_agent.core.exceptions import ServerInitializationError, walk_exception_chain
+from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.event_progress import ProgressAction
 from fast_agent.mcp.client_callback_runtime import MCPClientCallbackRuntime
@@ -38,11 +40,7 @@ from fast_agent.mcp.client_gateway import (
 from fast_agent.mcp.client_gateway import (
     resolve_oauth_mode as _resolve_oauth_mode,
 )
-from fast_agent.mcp.oauth_client import (
-    OAuthEvent,
-    OAuthEventHandler,
-    OAuthFlowCancelledError,
-)
+from fast_agent.mcp.failures import redact_mcp_failure_text
 from fast_agent.mcp.transport_tracking import (
     ChannelEvent,
     ChannelName,
@@ -63,6 +61,7 @@ if TYPE_CHECKING:
     from fast_agent.context import Context
     from fast_agent.mcp.client_connection import MCPClientConnection
     from fast_agent.mcp.client_gateway import OAuthMode
+    from fast_agent.mcp.oauth_client import OAuthEvent, OAuthEventHandler
     from fast_agent.mcp_server_registry import ServerRegistry
 
 logger = get_logger(__name__)
@@ -79,6 +78,17 @@ class PingableMCPClient(Protocol):
 
 def _pingable_client(client: object | None) -> PingableMCPClient | None:
     return client if isinstance(client, PingableMCPClient) else None
+
+
+@runtime_checkable
+class TransportClosingMCPClient(Protocol):
+    """High-level client capability that reports when its transport has ended."""
+
+    async def wait_for_transport_closed(self) -> None: ...
+
+
+def _transport_closing_client(client: object | None) -> TransportClosingMCPClient | None:
+    return client if isinstance(client, TransportClosingMCPClient) else None
 
 
 def _format_ping_shutdown_error(missed: int, exc: Exception) -> str:
@@ -291,7 +301,7 @@ class ServerConnection:
 
     async def capture_http_response(self, response: httpx2.Response) -> None:
         """Capture public HTTP response metadata before SDK normalization."""
-        if response.status_code == 401:
+        if response.status_code == 401 and not self.is_initialized():
             self._auth_challenge_received = True
         if session_id := response.headers.get("mcp-session-id"):
             self.session_id = session_id
@@ -384,6 +394,22 @@ async def _run_ping_loop(server_conn: ServerConnection) -> None:
                 break
 
 
+async def _watch_transport_closed(
+    server_conn: ServerConnection,
+    client: TransportClosingMCPClient,
+) -> None:
+    """Retire the runtime when its transport ends, e.g. a stdio server process exits."""
+    await client.wait_for_transport_closed()
+    if server_conn._shutdown_event.is_set():
+        return
+    logger.warning(f"{server_conn.server_name}: MCP server transport closed")
+    server_conn._error_occurred = True
+    server_conn._error_message = _append_stdio_stderr_details(
+        server_conn, "Transport closed: the MCP server connection ended."
+    )
+    server_conn.request_shutdown()
+
+
 def _format_stdio_startup_error(server_conn: ServerConnection, exc: OSError) -> str:
     config = server_conn.server_config
     command_parts = [config.command] if config.command else []
@@ -451,6 +477,12 @@ async def _server_lifecycle_task(server_conn: ServerConnection) -> None:
         try:
             if not server_conn._shutdown_event.is_set():
                 await _run_server_lifecycle(server_conn)
+        except asyncio.CancelledError:
+            # TaskGroup treats cancellation as success. Only blocked startup
+            # is intentionally cancelled; initialized clients must finish closing.
+            if server_conn.is_initialized():
+                block_fast_exit("mcp.client_cleanup.cancelled")
+            raise
         finally:
             # Shutdown can skip startup entirely or cancel __aenter__ without
             # passing through an exception handler. Release startup waiters too.
@@ -504,9 +536,19 @@ async def _wait_for_shutdown_with_optional_ping(server_conn: ServerConnection) -
         ping_task = None
     else:
         ping_task = asyncio.create_task(_run_ping_loop(server_conn))
+    closing_client = _transport_closing_client(server_conn.client)
+    transport_task = (
+        asyncio.create_task(_watch_transport_closed(server_conn, closing_client))
+        if closing_client is not None
+        else None
+    )
     try:
         await server_conn.wait_for_shutdown_request()
     finally:
+        if transport_task is not None:
+            transport_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await transport_task
         if ping_task is not None and not ping_task.done():
             ping_task.cancel()
         if subscription_task is not None and not subscription_task.done():
@@ -742,9 +784,10 @@ def _handle_shutdown_cleanup_error(
     if not server_conn._shutdown_event.is_set():
         return False
 
+    block_fast_exit("mcp.client_cleanup.failed")
     logger.debug(
         f"{server_conn.server_name}: Exception during {cleanup_scope} cleanup "
-        f"(expected during shutdown): {exc}"
+        f"(expected during shutdown): {redact_mcp_failure_text(str(exc))}"
     )
     return True
 
@@ -753,9 +796,12 @@ def _record_http_lifecycle_error(
     server_conn: ServerConnection,
     http_exc: HTTPStatusError,
 ) -> None:
+    message = redact_mcp_failure_text(
+        f"HTTP Error: {http_exc.response.status_code} "
+        f"{http_exc.response.reason_phrase} for URL: {http_exc.request.url}"
+    )
     logger.error(
-        f"{server_conn.server_name}: Lifecycle task encountered HTTP error: {http_exc}",
-        exc_info=True,
+        f"{server_conn.server_name}: {message}",
         data={
             "progress_action": ProgressAction.FATAL_ERROR,
             "server_name": server_conn.server_name,
@@ -763,10 +809,7 @@ def _record_http_lifecycle_error(
     )
     server_conn._error_occurred = True
     server_conn._lifecycle_error = http_exc
-    server_conn._error_message = (
-        f"HTTP Error: {http_exc.response.status_code} "
-        f"{http_exc.response.reason_phrase} for URL: {http_exc.request.url}"
-    )
+    server_conn._error_message = message
     server_conn._initialized_event.set()
 
 
@@ -777,14 +820,17 @@ def _record_oauth_cancelled_shutdown(
     logger.debug(f"{server_conn.server_name}: OAuth authorization cancelled during shutdown")
     server_conn._error_occurred = True
     server_conn._lifecycle_error = exc
-    server_conn._error_message = str(exc)
+    server_conn._error_message = redact_mcp_failure_text(str(exc))
     server_conn._initialized_event.set()
 
 
 def _record_lifecycle_error(server_conn: ServerConnection, exc: Exception) -> None:
+    # Keep the original exception for classification, not the log's exc_info:
+    # even a nested traceback can include a complete authorization URL.
     logger.error(
-        f"{server_conn.server_name}: Lifecycle task encountered an error: {exc}",
-        exc_info=True,
+        f"{server_conn.server_name}: Lifecycle task encountered an error: "
+        f"{redact_mcp_failure_text(str(exc))}",
+        error_type=type(exc).__name__,
         data={
             "progress_action": ProgressAction.FATAL_ERROR,
             "server_name": server_conn.server_name,
@@ -792,7 +838,12 @@ def _record_lifecycle_error(server_conn: ServerConnection, exc: Exception) -> No
     )
     server_conn._error_occurred = True
     server_conn._lifecycle_error = exc
-    server_conn._error_message = _lifecycle_error_message(server_conn, exc)
+    detail = _lifecycle_error_message(server_conn, exc)
+    server_conn._error_message = (
+        [redact_mcp_failure_text(line) for line in detail]
+        if isinstance(detail, list)
+        else redact_mcp_failure_text(detail)
+    )
     server_conn._initialized_event.set()
 
 
@@ -826,17 +877,15 @@ def _is_oauth_timeout_message(message: str | None) -> bool:
     return any(phrase in normalized for phrase in oauth_timeout_phrases)
 
 
-def _is_oauth_registration_404_message(message: str | None) -> bool:
-    if not message:
-        return False
-    normalized = strip_casefold(message)
-    return "oauth" in normalized and "registration failed: 404" in normalized
+def _requires_oauth_pre_registration(error: BaseException | None) -> bool:
+    return error is not None and any(
+        isinstance(exc, PreRegistrationRequiredError) for exc in walk_exception_chain(error)
+    )
 
 
-def _format_oauth_registration_404_details(error_text: str, server_url: str | None) -> str:
+def _format_oauth_registration_details(error_text: str, server_url: str | None) -> str:
     details = (
-        "OAuth client registration failed with HTTP 404.\n"
-        "The server likely does not support dynamic client registration for this client.\n"
+        "The authorization server does not support dynamic client registration for this client.\n"
         "Try one of these options:\n"
         "- Configure a Client ID Metadata URL (CIMD): auth.client_metadata_url or --client-metadata-url\n"
         "- Use direct bearer authentication with --auth <token>\n"
@@ -932,7 +981,6 @@ class MCPConnectionManager(ContextDependent):
         self._owner_loop: asyncio.AbstractEventLoop | None = None
         self._mcp_sse_filter_added = False
         self._mcp_streamable_http_filter_added = False
-        self._mcp_oauth_cancel_filter_added = False
         self._oauth_required_servers: set[str] = set()
         self._server_oauth_mode: dict[str, OAuthMode] = {}
         self._server_oauth_active: dict[str, bool] = {}
@@ -1001,39 +1049,6 @@ class MCPConnectionManager(ContextDependent):
         mcp_http_logger.addFilter(MCPStreamableHTTPErrorFilter())
         self._mcp_streamable_http_filter_added = True
 
-    def _suppress_mcp_oauth_cancel_errors(self) -> None:
-        """Suppress noisy OAuth flow tracebacks from MCP OAuth internals."""
-        if self._mcp_oauth_cancel_filter_added:
-            return
-
-        import logging
-
-        class MCPOAuthCancellationFilter(logging.Filter):
-            def filter(self, record):
-                if record.name != "mcp.client.auth.oauth2":
-                    return True
-                if "OAuth flow error" not in record.getMessage():
-                    return True
-                exc_info = getattr(record, "exc_info", None)
-                if not exc_info:
-                    return True
-                try:
-                    _exc_type, exc_value, _exc_tb = exc_info
-                except Exception:
-                    return True
-
-                # User-cancelled OAuth flows are expected.
-                if isinstance(exc_value, OAuthFlowCancelledError):
-                    return False
-
-                # Avoid traceback spam in normal operation. Keep full OAuth tracebacks
-                # visible when debug logging is enabled.
-                return logging.getLogger().isEnabledFor(logging.DEBUG)
-
-        oauth_logger = logging.getLogger("mcp.client.auth.oauth2")
-        oauth_logger.addFilter(MCPOAuthCancellationFilter())
-        self._mcp_oauth_cancel_filter_added = True
-
     def _build_oauth_event_handler(
         self,
         server_conn: ServerConnection,
@@ -1053,11 +1068,11 @@ class MCPConnectionManager(ContextDependent):
 
             try:
                 await user_event_handler(event)
-            except Exception:
+            except Exception as exc:
                 logger.debug(
                     f"{server_conn.server_name}: OAuth event callback failed",
                     event_type=event.event_type,
-                    exc_info=True,
+                    error_type=type(exc).__name__,
                 )
 
         return handle_event
@@ -1208,7 +1223,6 @@ class MCPConnectionManager(ContextDependent):
                 transport_metrics=transport_metrics,
                 suppress_sse_errors=self._suppress_mcp_sse_errors,
                 suppress_http_errors=self._suppress_mcp_streamable_http_errors,
-                suppress_oauth_errors=self._suppress_mcp_oauth_cancel_errors,
             )
             return create_client_connection(
                 server_name=server_name,
@@ -1430,10 +1444,10 @@ class MCPConnectionManager(ContextDependent):
                 server_name=server_name,
             ) from server_conn._lifecycle_error
 
-        if _is_oauth_registration_404_message(formatted_error):
+        if _requires_oauth_pre_registration(server_conn._lifecycle_error):
             raise ServerInitializationError(
                 f"MCP Server: '{server_name}': OAuth client registration failed.",
-                _format_oauth_registration_404_details(
+                _format_oauth_registration_details(
                     formatted_error,
                     server_conn.server_config.url,
                 ),
@@ -1576,10 +1590,10 @@ class MCPConnectionManager(ContextDependent):
             else:
                 formatted_error = str(error_msg)
 
-            if _is_oauth_registration_404_message(formatted_error):
+            if _requires_oauth_pre_registration(server_conn._lifecycle_error):
                 raise ServerInitializationError(
                     f"MCP Server: '{server_name}': OAuth client registration failed during reconnect.",
-                    _format_oauth_registration_404_details(
+                    _format_oauth_registration_details(
                         formatted_error, server_conn.server_config.url
                     ),
                     server_name=server_name,

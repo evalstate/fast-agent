@@ -8,7 +8,7 @@ size/knob key; a frame only walks the lit dots of the tile and the chevron.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
@@ -124,6 +124,9 @@ class _Art:
     inside: bytes
     echoes: tuple[_Extra, _Extra]
     caret: _Extra
+    # Resting lines can outlive the raster cache. Keep a unique token, not a
+    # recyclable id or a strong reference to the full raster.
+    cache_token: object = field(default_factory=object, init=False, repr=False, compare=False)
 
 
 # -- static rasterisation ---------------------------------------------------------------
@@ -520,14 +523,14 @@ def _compose(art: _Art, frame: _Frame, trail: float) -> bytearray:
     return buf
 
 
-_rest_lines: dict[tuple[int, tuple[str, ...], float], list[Text]] = {}
+_rest_lines: dict[tuple[object, tuple[str, ...], float], list[Text]] = {}
 
 
 def _art_lines(art: _Art, frame: _Frame, styles: tuple[str, ...], trail: float) -> list[Text]:
     """Braille lines for the icon; resting frames (with or without caret) are cached."""
     cache_key = None
     if frame.static and frame.echo == (0.0, 0.0) and frame.caret in (0.0, 1.0):
-        cache_key = (id(art), styles, frame.caret)
+        cache_key = (art.cache_token, styles, frame.caret)
         cached = _rest_lines.get(cache_key)
         if cached is not None:
             return [line.copy() for line in cached]

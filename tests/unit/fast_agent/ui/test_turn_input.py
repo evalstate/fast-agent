@@ -197,12 +197,12 @@ async def test_partial_paste_survives_turn_to_prompt_handoff(monkeypatch, split:
                 prompt = PromptSession()
 
                 def finish_paste() -> None:
-                    os.write(master, _PASTE[split:] + b"\r")
+                    # pre_run precedes raw mode. Send Enter once the prompt is reading.
+                    asyncio.get_running_loop().call_soon(os.write, master, _PASTE[split:] + b"\r")
 
-                result = await asyncio.wait_for(
-                    prompt.prompt_async(pre_run=finish_paste),
-                    timeout=1,
-                )
+                # Bound a stuck prompt, not the time a loaded CI worker takes to resume.
+                async with asyncio.timeout(5):
+                    result = await prompt.prompt_async(pre_run=finish_paste)
                 assert result == "draft first café\nsecond 📁 half"
     finally:
         os.close(master)
@@ -363,7 +363,7 @@ def test_suspended_reader_does_not_consume_form_input(pipe: PipeInput) -> None:
     ("typed", "expected_inputs"),
     [
         ("/help\r\rlater\r", ["/help", "", "later"]),
-        ("\x14!echo first\x1b\r\n!!echo second\n", ["!echo first", "", "!!echo second"]),
+        ("\x14!echo first\n\n!!echo second\n", ["!echo first", "", "!!echo second"]),
     ],
 )
 async def test_replayed_count_survives_handoff_until_prompt_accepts(

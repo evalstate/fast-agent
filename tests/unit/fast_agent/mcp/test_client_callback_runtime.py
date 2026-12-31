@@ -10,6 +10,7 @@ from mcp_types import (
     ElicitRequestURLParams,
     ElicitResult,
     ListRootsResult,
+    NotificationParams,
     ProgressNotification,
     ProgressNotificationParams,
     SamplingMessage,
@@ -177,46 +178,37 @@ async def test_runtime_forms_callback_queues_url_elicitation() -> None:
 
 
 @pytest.mark.asyncio
-async def test_runtime_forwards_server_notifications_to_aggregator() -> None:
+@pytest.mark.parametrize("subscribed", [False, True], ids=["legacy", "subscription"])
+async def test_tool_list_notification_is_forwarded_but_not_refreshed_twice(
+    subscribed: bool,
+) -> None:
     received: list[tuple[str, object]] = []
+    refreshes: list[str] = []
 
     async def notify(server_name: str, notification: object) -> None:
         received.append((server_name, notification))
 
+    async def refresh(server_name: str) -> None:
+        refreshes.append(server_name)
+
     aggregator = object.__new__(MCPAggregator)
     aggregator.server_notification_callback = notify
-
     runtime = MCPClientCallbackRuntime(
-        server_name="notifier",
+        server_name="dynamic",
         server_config=None,
         aggregator=aggregator,
+        tool_list_changed_callback=refresh,
         context=_context(),
     )
     notification = ToolListChangedNotification()
+    if subscribed:
+        notification.params = NotificationParams(meta={"io.modelcontextprotocol/subscriptionId": 0})
 
     await runtime.message_handler(notification)
     await asyncio.sleep(0)
 
-    assert received == [("notifier", notification)]
-
-
-@pytest.mark.asyncio
-async def test_runtime_dispatches_legacy_tool_list_notification() -> None:
-    refreshed = asyncio.Event()
-
-    async def refresh(server_name: str) -> None:
-        assert server_name == "dynamic"
-        refreshed.set()
-
-    runtime = MCPClientCallbackRuntime(
-        server_name="dynamic",
-        server_config=None,
-        tool_list_changed_callback=refresh,
-        context=_context(),
-    )
-
-    await runtime.message_handler(ToolListChangedNotification())
-    await asyncio.wait_for(refreshed.wait(), timeout=1)
+    assert received == [("dynamic", notification)]
+    assert refreshes == ([] if subscribed else ["dynamic"])
 
 
 @pytest.mark.parametrize(

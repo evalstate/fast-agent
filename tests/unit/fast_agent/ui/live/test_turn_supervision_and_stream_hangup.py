@@ -244,6 +244,26 @@ async def test_stream_adopt_turn_task_surfaces_exception() -> None:
     )
 
 
+@pytest.mark.asyncio
+async def test_stream_command_exit_wakes_pending_input_without_a_tick() -> None:
+    received = False
+
+    class IdleInput(asyncio.Queue[bytes | None]):
+        async def get(self) -> bytes | None:
+            nonlocal received
+            # Slash commands finish in a separate task while run() awaits input.
+            asyncio.get_running_loop().call_soon(session.request_exit)
+            chunk = await super().get()
+            received = True
+            return chunk
+
+    session = StreamSession(
+        SessionActivityStore(), output_stream=io.StringIO(), input_queue=IdleInput()
+    )
+    assert await asyncio.wait_for(session.run(), timeout=2) == "command_exit"
+    assert received, "the pending read timed out instead of waking on exit"
+
+
 @pytest.mark.parametrize(
     "exc_factory",
     [

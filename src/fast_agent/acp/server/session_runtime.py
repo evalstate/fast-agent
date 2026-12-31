@@ -48,6 +48,7 @@ from fast_agent.agents.tool_runner import ToolRunnerHooks
 from fast_agent.context import Context
 from fast_agent.core.instruction_refresh import (
     McpInstructionCapable,
+    RenderedInstructionProcessor,
     build_instruction,
     lists_server_tools,
     resolve_instruction_skill_manifests,
@@ -180,11 +181,13 @@ class ACPServerSessionRuntime:
     @staticmethod
     def _copy_requested_mcp_servers(
         mcp_servers: Sequence[ACPConfiguredMCPServer],
+        *,
+        cwd: str | None = None,
     ) -> dict[str, SessionMCPServerState]:
         return {
             server.name: SessionMCPServerState(
                 server_name=server.name,
-                server_config=deepcopy(convert_acp_mcp_server(server)),
+                server_config=deepcopy(convert_acp_mcp_server(server, cwd=cwd)),
                 attached=True,
             )
             for server in mcp_servers
@@ -580,7 +583,7 @@ class ACPServerSessionRuntime:
             )
         except AttributeError:
             return None
-        return await build_instruction(
+        resolved = await build_instruction(
             template,
             aggregator=aggregator,
             tool_filters=tool_filters,
@@ -590,6 +593,9 @@ class ACPServerSessionRuntime:
             source=agent.name if isinstance(agent, AgentProtocol) else None,
             include_tool_names=lists_server_tools(agent),
         )
+        if isinstance(agent, RenderedInstructionProcessor):
+            resolved = agent.process_rendered_instruction(resolved)
+        return resolved
 
     async def replace_instance_for_session(
         self,
@@ -1153,7 +1159,7 @@ class ACPServerSessionRuntime:
         cwd: str,
         mcp_servers: list[HttpMcpServer | SseMcpServer | AcpMcpServer | McpServerStdio],
     ) -> SessionStateInitialization:
-        requested_mcp_servers = self._copy_requested_mcp_servers(mcp_servers)
+        requested_mcp_servers = self._copy_requested_mcp_servers(mcp_servers, cwd=cwd)
 
         async with self._host._session_lock:
             initialization: _SessionInitialization | None = None

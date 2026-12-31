@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from filelock import FileLock, Timeout
 
 from fast_agent.constants import DEFAULT_HOME_DIR
+from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.paths import resolve_home_paths
 from fast_agent.ptc.context_blocks import user_authored_text
@@ -36,7 +37,7 @@ from fast_agent.session.atomic_io import (
     atomic_stage_bytes,
     atomic_write_bytes,
     atomic_write_json,
-    rotate_and_replace_history,
+    checkpoint_file,
 )
 from fast_agent.session.history_agent import HistoryAgent
 from fast_agent.session.locking import (
@@ -82,12 +83,13 @@ from fast_agent.utils.async_utils import run_coroutine
 from fast_agent.utils.text import strip_to_none
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Generator, Mapping, Sequence
 
     from fast_agent.interfaces import AgentProtocol
     from fast_agent.ptc.store import SandboxStore
     from fast_agent.session.hydrator import SessionHydrationResult, SessionHydrationWarning
     from fast_agent.session.identity import SessionSaveIdentity
+    from fast_agent.trace.propagation import TraceContext
     from fast_agent.types import PromptMessageExtended
 
 logger = get_logger(__name__)
@@ -370,7 +372,7 @@ class SessionDeleteResult:
     """Detailed persisted session deletion outcome."""
 
     session_id: str
-    status: Literal["deleted", "not_found", "invalid", "busy", "error"]
+    status: Literal["deleted", "not_found", "invalid", "busy", "pinned", "error"]
     owner: SessionOwner | None = None
 
     @property
@@ -867,7 +869,6 @@ class Session:
 
         # --- Stage 1 (CAPTURED): pure in-memory, 0 disk I/O, 0 git subprocesses ---
         messages = [message.model_copy(deep=True) for message in agent.message_history]
-        export_agent = HistoryAgent(agent=agent, message_history=messages)
         first_preview = _first_user_preview(messages)
         last_user_prompt = _last_user_prompt(messages)
 
@@ -876,6 +877,13 @@ class Session:
             f"{HISTORY_PREFIX}{_sanitize_component(agent.name)}{HISTORY_SUFFIX}"
             if filename is None
             else filename
+        )
+
+        export_agent = HistoryAgent(
+            agent=agent,
+            message_history=messages,
+            # An explicit destination can point outside the session directory.
+            include_session_transcript=pathlib.Path(target_filename).name == target_filename,
         )
 
         ptc_agent_name = agent.name
@@ -986,46 +994,42 @@ class Session:
                     existing_snapshot = self._read_disk_snapshot()
                     target_path = self.directory / target_filename
 
-                    if rotate:
-                        previous_path = (
-                            self.directory
-                            / f"{HISTORY_PREFIX}{_sanitize_component(agent.name)}{HISTORY_PREVIOUS_SUFFIX}"
-                        )
-                        rotate_and_replace_history(
-                            current_path=target_path,
-                            previous_path=previous_path,
-                            staged_path=history_tmp,
-                        )
-                    else:
-                        os.replace(history_tmp, target_path)
-                    staged_history = None
-
+                    previous_path = (
+                        self.directory / f"{target_path.stem}{HISTORY_PREVIOUS_SUFFIX}"
+                        if rotate
+                        else None
+                    )
                     ptc_path = self.directory / ptc_fname
-                    if ptc_unlink:
-                        ptc_path.unlink(missing_ok=True)
-                    elif staged_ptc is not None:
-                        os.replace(staged_ptc, ptc_path)
-                        staged_ptc = None
+                    # Roll back successful replacements under both locks if any later
+                    # operation fails. session.json is the final publication point.
+                    with contextlib.ExitStack() as checkpoint_files:
+                        checkpoint_files.enter_context(
+                            checkpoint_file(target_path, history_tmp, previous=previous_path)
+                        )
+                        staged_history = None
+                        if ptc_unlink or staged_ptc is not None:
+                            checkpoint_files.enter_context(checkpoint_file(ptc_path, staged_ptc))
+                            staged_ptc = None
 
-                    actual_ptc_file = ptc_fname if ptc_path.is_file() else None
-                    committed_snapshot = merge_save_stage3_snapshot(
-                        existing_snapshot=existing_snapshot,
-                        stage1=stage1,
-                        staged_git=staged_git,
-                        committed_at=datetime.now(timezone.utc),
-                        history_filename=target_filename,
-                        ptc_store_file=actual_ptc_file,
-                        first_user_preview=first_preview,
-                        last_user_prompt=last_user_prompt,
-                        prev_handle_last_user_prompt=self._last_save_prompt,
-                        checkpoint=checkpoint,
-                        live_receipt_watermark=session_receipt_watermark(self),
-                    )
-                    atomic_write_json(
-                        self.directory / "session.json",
-                        committed_snapshot.model_dump(mode="json"),
-                        indent=2,
-                    )
+                        actual_ptc_file = ptc_fname if ptc_path.is_file() else None
+                        committed_snapshot = merge_save_stage3_snapshot(
+                            existing_snapshot=existing_snapshot,
+                            stage1=stage1,
+                            staged_git=staged_git,
+                            committed_at=datetime.now(timezone.utc),
+                            history_filename=target_filename,
+                            ptc_store_file=actual_ptc_file,
+                            first_user_preview=first_preview,
+                            last_user_prompt=last_user_prompt,
+                            prev_handle_last_user_prompt=self._last_save_prompt,
+                            checkpoint=checkpoint,
+                            live_receipt_watermark=session_receipt_watermark(self),
+                        )
+                        atomic_write_json(
+                            self.directory / "session.json",
+                            committed_snapshot.model_dump(mode="json"),
+                            indent=2,
+                        )
 
                     # --- Stage 4 (COMMITTED): advance memory caches ONLY after session.json replace ---
                     self._snapshot = committed_snapshot
@@ -1288,6 +1292,7 @@ class Session:
                         expected_session_id=self.session_id,
                     )
             except Exception as exc:
+                block_fast_exit("session.deferred_close")
                 logger.warning(
                     "Failed to finalize clean-close metadata after drain",
                     data={"session": self.session_id, "error": str(exc)},
@@ -1428,6 +1433,7 @@ class SessionManager:
         self._owned_by_dir: dict[pathlib.Path, Session] = {}
         self._current_session: Session | None = None
         self._terminal_binding: SessionTerminalAttachmentSnapshot | None = None
+        self._terminal_trace: TraceContext | None = None
 
     @property
     def retain_multiple(self) -> bool:
@@ -2114,9 +2120,13 @@ class SessionManager:
         """Delete an unowned session, preserving the compatibility boolean API."""
         return self.delete_session_result(name).deleted
 
-    def delete_session_result(self, name: str) -> SessionDeleteResult:
-        """Delete a session unless any manager or process owns it."""
-        result = self._delete_session_result_impl(name, only_if_empty=False)
+    def delete_session_result(
+        self, name: str, *, protect_pinned: bool = False
+    ) -> SessionDeleteResult:
+        """Delete an unowned session, optionally refusing pinned sessions under the deletion lock."""
+        result = self._delete_session_result_impl(
+            name, only_if_empty=False, protect_pinned=protect_pinned
+        )
         assert result is not None
         return result
 
@@ -2151,6 +2161,7 @@ class SessionManager:
         name: str,
         *,
         only_if_empty: bool,
+        protect_pinned: bool = False,
     ) -> SessionDeleteResult | None:
         session_id = _normalize_explicit_session_id(name)
         if session_id is None:
@@ -2190,6 +2201,12 @@ class SessionManager:
                     rechecked_dir, recheck_error = self._validate_deletable_session_dir(session_id)
                     if recheck_error is not None or rechecked_dir != session_dir:
                         return recheck_error or SessionDeleteResult(session_id, "invalid")
+                    if protect_pinned:
+                        stored = self.read_session(session_dir)
+                        if stored is None:
+                            return SessionDeleteResult(session_id, "invalid")
+                        if is_session_pinned(stored):
+                            return SessionDeleteResult(session_id, "pinned")
                     if only_if_empty and _is_directory_user_visible(session_dir):
                         return None
                     if self._has_owned_descendant(session_dir):
@@ -2589,6 +2606,11 @@ class SessionManager:
                 cloned_at=created_at,
                 title=title,
             )
+            self._copy_fork_archives(
+                source_dir=source_dir,
+                snapshot=forked_snapshot,
+                dest_dir=staging_dir,
+            )
             atomic_write_json(
                 staging_dir / "session.json",
                 forked_snapshot.model_dump(mode="json"),
@@ -2626,7 +2648,11 @@ class SessionManager:
         if not session_name:
             return None
         if session_name.isdigit():
-            ordinal = int(session_name)
+            try:
+                ordinal = int(session_name)
+            except ValueError:
+                # Not all Unicode digits can be parsed, and Python limits long integers.
+                ordinal = 0
             if ordinal > 0:
                 sessions = apply_session_window(self.list_sessions(include_empty=False))
                 if ordinal <= len(sessions):
@@ -2708,6 +2734,49 @@ class SessionManager:
         return copied_history_files
 
     @staticmethod
+    def _copy_fork_archives(
+        *,
+        source_dir: pathlib.Path,
+        snapshot: SessionSnapshot,
+        dest_dir: pathlib.Path,
+    ) -> None:
+        """Follow only the archive chains reachable from the staged histories."""
+        from fast_agent.history.atif_reconstruction import (
+            HistoryArchiveUnavailableError,
+            HistoryReconstructionError,
+            reconstruct_history,
+        )
+        from fast_agent.mcp.prompt_serialization import load_messages
+
+        def stage_archive(name: str, data: bytes) -> None:
+            if not name.startswith("compacted_") or not name.endswith(".json"):
+                raise ValueError(f"Invalid compaction archive filename: {name!r}")
+            target = _resolve_contained_session_file(dest_dir, name, must_exist=False)
+            if target.exists():
+                if target.read_bytes() != data:
+                    raise ValueError(f"Conflicting compaction archive: {name!r}")
+                return
+            atomic_write_bytes(target, data)
+
+        for agent_name, agent in snapshot.continuation.agents.items():
+            if agent.history_file is None:
+                continue
+            history = load_messages(str(dest_dir / agent.history_file))
+            try:
+                reconstruct_history(
+                    history, source_dir, agent_name, on_verified_archive=stage_archive
+                )
+            except HistoryArchiveUnavailableError as exc:
+                # Disabled persistence and old sessions may never have had an
+                # archive. Preserve resume without guessing or weakening export.
+                logger.warning(
+                    "Forking session without full compaction history",
+                    data={"session": source_dir.name, "agent": agent_name, "error": str(exc)},
+                )
+            except HistoryReconstructionError as exc:
+                raise ValueError(f"Cannot fork history for agent {agent_name!r}: {exc}") from exc
+
+    @staticmethod
     def _copy_fork_ptc_store_files(
         *,
         source_dir: pathlib.Path,
@@ -2755,8 +2824,26 @@ class SessionManager:
                 session_id=session.session_id,
                 session_dir=session.directory,
                 agent_name=session.snapshot.continuation.active_agent,
+                trace_context=self._terminal_trace,
             )
         )
+
+    @contextlib.contextmanager
+    def advertise_trace(self, context: TraceContext) -> Generator[None, None, None]:
+        """Expose a live run only in the ephemeral pointer, never saved history."""
+
+        def publish(value: TraceContext | None) -> None:
+            self._terminal_trace = value
+            current = self._current_session
+            if self._terminal_binding and current and self.owns_session(current):
+                self._publish_terminal_pointer(current, self._terminal_binding)
+
+        previous = self._terminal_trace
+        publish(context)
+        try:
+            yield
+        finally:
+            publish(previous)
 
     def bind_terminal(self, terminal_id: str, *, core_id: str | None = None) -> None:
         """Bind active interactive sessions in this manager to a terminal identity."""
@@ -2927,6 +3014,8 @@ class SessionManager:
             self._current_session = None
         for handle in handles:
             handle.abort()
+            if handle.state is not HandleState.CLOSED:
+                block_fast_exit("session.undrained")
 
     def set_current_session(self, session: Session) -> None:
         """Set the current session."""

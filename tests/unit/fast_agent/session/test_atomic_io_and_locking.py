@@ -23,6 +23,7 @@ from fast_agent.session.atomic_io import (
     atomic_stage_bytes,
     atomic_write_bytes,
     atomic_write_json,
+    checkpoint_file,
     rotate_and_replace_history,
 )
 from fast_agent.session.locking import (
@@ -222,6 +223,39 @@ def test_rotate_and_replace_history_never_leaves_current_missing(
         assert _mode(previous_path) == 0o600
         assert _mode(current_path) == 0o600
     assert list(session_dir.glob("*.tmp")) == []
+
+
+@pytest.mark.parametrize("restore_fails", [False, True])
+def test_checkpoint_keeps_last_good_history_on_copy_only_filesystem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restore_fails: bool
+) -> None:
+    current = tmp_path / "current"
+    previous = tmp_path / "previous"
+    staged = tmp_path / "staged"
+    previous.write_bytes(b"old")
+    current.write_bytes(b"committed")
+    staged.write_bytes(b"new")
+
+    def no_link(src: Any, dst: Any) -> None:
+        raise OSError(errno.EXDEV, "hardlinks unsupported")
+
+    def no_restore(src: Any, dst: Any) -> None:
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr(os, "link", no_link)
+    with pytest.raises(OSError, match="snapshot failure") as failure:
+        with checkpoint_file(current, staged, previous=previous):
+            if restore_fails:
+                monkeypatch.setattr(os, "replace", no_restore)
+            raise OSError("snapshot failure")
+
+    if restore_fails:
+        assert previous.read_bytes() == b"committed"
+        assert "disk unavailable" in failure.value.__notes__[0]
+    else:
+        assert current.read_bytes() == b"committed"
+        assert previous.read_bytes() == b"old"
+    assert not list(tmp_path.glob("*.tmp"))
 
 
 # ---------------------------------------------------------------------------

@@ -35,21 +35,15 @@ Warnings are captured in `AppServerConfig.warnings`.
 
 ## Console Summary
 
-After discovery, the console displays a concise app-integration summary:
+After discovery, open `/mcp` in Live and select a server. The connection tab shows UI capabilities and any validation warnings; the resources tab shows each resource URI and MIME type. Press `?` on a resource for details.
 
-- Lists servers with OpenAI Apps SDK signals, including enabled tools and valid resources.
-- Surfaces aggregated warnings (such as invalid MIME types or missing references).
-- Provides quick feedback about potential configuration issues before any tool runs.
-
-![](./pics/openai_apps_sdk_summary.png)
+![Live MCP inspector showing the pizza map resource, its ui URI, and text/html+skybridge MIME type](./pics/openai_apps_sdk_summary.png)
 
 ## Tool Call Display
 
-When an Apps SDK tool returns structured content, the tool result view adds a
-separator that references the linked `ui://` resource. This identifies the
-HTML payload expected to render in the OpenAI client.
+The full console renderer identifies the linked `ui://` resource above the tool's structured JSON. The OpenAI client uses that resource for the HTML view. The example below shows the discovery summary and a real tool result from the local pizza-map fixture, rendered with the full console renderer rather than the default Live transcript.
 
-![](./pics/openai_apps_sdk_tool.png)
+![Full console renderer showing an OpenAI Apps SDK tool and its linked pizza-map resource above the structured response](./pics/openai_apps_sdk_tool.png)
 
 ## Programmatic access
 

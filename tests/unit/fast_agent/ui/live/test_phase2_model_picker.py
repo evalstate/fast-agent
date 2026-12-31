@@ -10,14 +10,18 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from rich.cells import cell_len
 
+from fast_agent.llm import model_overlays
+from fast_agent.llm.model_overlays import load_model_overlay_registry
 from fast_agent.llm.model_selection import CatalogModelEntry
 from fast_agent.llm.provider_types import Provider
 from fast_agent.ui.live.model_picker_sheet import (
     LlamaCppProbeResult,
     ModelPickerOutcome,
     ModelPickerSheet,
+    persist_llamacpp_overlay,
     run_live_model_selection,
 )
 from fast_agent.ui.live.sheet_host import (
@@ -145,7 +149,7 @@ def _make_snapshot(
                 curated_entries=(
                     CatalogModelEntry(
                         alias="copilot-sonnet",
-                        model="copilot.claude-sonnet-4-5",
+                        model="copilot.claude-sonnet-5",
                         current=True,
                         description="Copilot Claude Sonnet",
                     ),
@@ -382,7 +386,7 @@ def test_apply_copilot_status_updates_without_blocking() -> None:
     res_after = controller.selected_result()
     assert res_after is not None
     assert res_after.activation_action is None
-    assert res_after.resolved_model == "copilot.claude-sonnet-4-5"
+    assert res_after.resolved_model == "copilot.claude-sonnet-5"
 
 
 def test_inline_custom_model_sub_mode() -> None:
@@ -420,6 +424,107 @@ def test_inline_custom_model_sub_mode() -> None:
     assert done_step.done is True
     assert isinstance(done_step.result, ModelPickerOutcome)
     assert done_step.result.resolved_model == "generic.llama3.2"
+
+
+@pytest.mark.asyncio
+async def test_llamacpp_picker_persists_a_distinct_alias_for_a_session_only_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAST_AGENT_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(model_overlays, "_EPHEMERAL_MODEL_OVERLAYS", {})
+    model = LocalLlamaCppModel(
+        model_id="vision", spec="openresponses.vision", server_url="http://example.test"
+    )
+    temporary = model_overlays.LoadedModelOverlay(
+        model_overlays.ModelOverlayManifest(
+            name="llamacpp-vision",
+            provider=Provider.OPENRESPONSES,
+            model=model.model_id,
+            connection=model_overlays.ModelOverlayConnection(base_url="http://example.test/v1"),
+        ),
+        Path("<local>"),
+    )
+    model_overlays.register_ephemeral_model_overlay(temporary)
+    name = await persist_llamacpp_overlay(model, start_path=tmp_path)
+    assert name != temporary.name
+    assert await persist_llamacpp_overlay(model, start_path=tmp_path) == name
+
+    model_overlays.clear_ephemeral_model_overlays()
+    saved = load_model_overlay_registry(start_path=tmp_path).by_name()[name]
+    assert saved.manifest_path.is_file()
+    assert saved.model_name == model.model_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["llamacpp-vision", "my-vision"])
+async def test_llamacpp_picker_reuses_saved_overlay_without_rewriting_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    monkeypatch.setenv("FAST_AGENT_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "model-overlays" / f"{name}.yaml"
+    path.parent.mkdir()
+    original = f"""# Keep this local configuration.
+name: {name}
+provider: openresponses
+model: vision
+connection:
+  base_url: http://example.test/v1/
+  auth: env
+  api_key_env: MY_VISION_TOKEN
+  default_headers:
+    X-Deployment: private
+  max_prompt_images: null
+defaults:
+  temperature: 0.4
+metadata:
+  context_window: 8192
+picker:
+  label: Custom vision
+"""
+    path.write_text(original, encoding="utf-8")
+    model = LocalLlamaCppModel(
+        model_id="vision",
+        spec="openresponses.vision",
+        server_url="http://example.test",
+        runtime_context_window=16384,
+    )
+    assert await persist_llamacpp_overlay(model, start_path=tmp_path) == name
+    assert path.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [3, "auto", None, "omitted"])
+async def test_llamacpp_picker_reimport_preserves_prompt_image_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: int | str | None
+) -> None:
+    monkeypatch.setenv("FAST_AGENT_HOME", str(tmp_path))
+    model = LocalLlamaCppModel(
+        model_id="vision", spec="openresponses.vision", server_url="http://example.test"
+    )
+    name = await persist_llamacpp_overlay(model, start_path=tmp_path)
+    path = load_model_overlay_registry(start_path=tmp_path).by_name()[name].manifest_path
+    manifest = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert "max_prompt_images" not in manifest["connection"]
+    if limit != "omitted":
+        manifest["connection"]["max_prompt_images"] = limit
+        path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+
+    assert await persist_llamacpp_overlay(model, start_path=tmp_path) == name
+    saved = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert saved["connection"].get("max_prompt_images", "omitted") == limit
+
+    if limit == 3:
+        other = LocalLlamaCppModel(
+            model_id="other/vision", spec="openresponses.other/vision", server_url=model.server_url
+        )
+        other_name = await persist_llamacpp_overlay(other, start_path=tmp_path)
+        assert other_name != name
+        registry = load_model_overlay_registry(start_path=tmp_path)
+        other_path = registry.by_name()[other_name].manifest_path
+        other_saved = yaml.safe_load(other_path.read_text(encoding="utf-8"))
+        assert "max_prompt_images" not in other_saved["connection"]
 
 
 def test_inline_llamacpp_discovery_sub_mode_resolves_real_overlay(
@@ -545,7 +650,9 @@ def test_run_live_model_selection_activation_loop() -> None:
             step = sheet.handle(KeyEvent("enter"))
             assert step is not None and step.done
             return step.result
-        # Second pass: re-opened on copilot tab, now authenticated -> resolves concrete model!
+        # Signing in moves focus but is not itself a switch.
+        assert sheet.controller.current_model_spec is None
+        assert not sheet.controller.selected_row().is_current
         assert sheet.controller.active_tab.key == "copilot"
         assert sheet.controller.active_tab.glyph == "●"
         step = sheet.handle(KeyEvent("enter"))
@@ -562,7 +669,7 @@ def test_run_live_model_selection_activation_loop() -> None:
     )
     assert activated_providers == [Provider.COPILOT]
     assert opens == 2
-    assert resolved == "copilot.claude-sonnet-4-5"
+    assert resolved == "copilot.claude-sonnet-5"
 
 
 def test_layout_frame_responsive_widths_and_invariants() -> None:
@@ -706,7 +813,7 @@ def test_copilot_preflight_carry_over_and_query_preservation() -> None:
     )
     assert preflight_calls == 1
     assert opens == 1
-    assert resolved == "copilot.claude-sonnet-4-5"
+    assert resolved == "copilot.claude-sonnet-5"
 
 
 def test_llamacpp_probe_generation_ignores_stale_probe() -> None:
@@ -909,6 +1016,25 @@ def _last_session() -> StartupSession:
 
 
 @pytest.mark.asyncio
+async def test_startup_resume_detail_copies_selected_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    copied: list[str] = []
+    monkeypatch.setattr(
+        "fast_agent.ui.live.startup_model_picker.copy_text_pure",
+        lambda text, **_: copied.append(text) is None,
+    )
+    app = StartupModelPickerApp(_astra_picker("astra"), load_session=_last_session)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.press("home", "up")
+        detail = app.picker.query_one(".wb-sheet-detail")
+        await pilot.mouse_down(detail, offset=(0, 0))
+        await pilot.hover(detail, offset=(11, 0))
+        await pilot.mouse_up(detail, offset=(11, 0))
+        await pilot.pause()
+        assert copied == ["Model picker"]
+
+
+@pytest.mark.asyncio
 async def test_startup_resume_sits_above_last_used_without_stealing_enter() -> None:
     controller = ModelPickerController(
         _make_snapshot(copilot_active=True),
@@ -976,7 +1102,7 @@ async def test_startup_picker_stays_at_bottom_on_resize() -> None:
         assert app.picker.region.bottom == 48
         assert app.picker.region.width == 160
         startup = app.query_one("#startup-screen")
-        assert "Ctrl+X m" in str(startup.render())
+        assert "Ctrl+x m" in str(startup.render())
         assert startup.region.bottom <= app.picker.region.y
 
         # A height-only resize need not resize the sheet widget itself.
@@ -984,14 +1110,14 @@ async def test_startup_picker_stays_at_bottom_on_resize() -> None:
         await pilot.pause()
         assert app.picker.region.bottom == 12
         assert "fast-agent" in str(startup.render())
-        assert "Ctrl+X m" not in str(startup.render())
+        assert "Ctrl+x m" not in str(startup.render())
         assert startup.region.bottom <= app.picker.region.y
 
         await pilot.resize_terminal(80, 24)
         await pilot.pause()
         assert app.picker.region.bottom == 24
         assert app.picker.region.width == 80
-        assert "Ctrl+X m" in str(startup.render())
+        assert "Ctrl+x m" in str(startup.render())
 
 
 @pytest.mark.asyncio

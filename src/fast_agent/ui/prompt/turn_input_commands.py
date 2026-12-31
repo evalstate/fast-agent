@@ -6,6 +6,7 @@ follow the normal prompt path when the active turn completes.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from rich.markup import escape as escape_markup
@@ -23,6 +24,7 @@ from fast_agent.ui.command_payloads import (
     ListSessionsCommand,
     ListSkillsCommand,
     ListToolsCommand,
+    McpCacheCommand,
     McpListCommand,
     ModelStatusCommand,
     ProcessCommand,
@@ -67,14 +69,28 @@ def is_concurrent_safe_command(parsed: str | CommandPayload) -> bool:
             CheckCommand,
             ModelStatusCommand,
             ListPromptsCommand,
-            ListToolsCommand,
             ListSkillsCommand,
-            ListSessionsCommand,
             HistoryViewCommand,
             ImageGenCommand,
         ),
     ):
         return True
+
+    if isinstance(parsed, ListSessionsCommand):
+        # An interactive browser needs exclusive access to the terminal.
+        return parsed.browser_arguments is None
+
+    if isinstance(parsed, McpCacheCommand):
+        return parsed.argument.subaction == "status"
+
+    if isinstance(parsed, ListToolsCommand):
+        from fast_agent.commands.handlers.tools import ToolsCacheQuery, parse_tools_query
+
+        try:
+            query = parse_tools_query(parsed.argument)
+        except ValueError:
+            return False
+        return not isinstance(query, ToolsCacheQuery) or query.subaction == "status"
 
     if isinstance(parsed, SkillsCommand):
         return parsed.action == "list"
@@ -102,11 +118,28 @@ def is_concurrent_safe_command(parsed: str | CommandPayload) -> bool:
     return False
 
 
-def parse_concurrent_command(text: str) -> str | CommandPayload | None:
+def parse_concurrent_command(
+    text: str,
+    *,
+    prompt_provider: AgentApp | None = None,
+    agent_name: str | None = None,
+) -> str | CommandPayload | None:
     """Parse ``text`` and return it if it can run immediately while a turn is active."""
     if not text.lstrip().startswith("/"):
         return None
     parsed = parse_special_input(text)
+    if isinstance(parsed, ListSessionsCommand) and parsed.browser_arguments is not None:
+        if prompt_provider is None or agent_name is None:
+            return None
+
+        from fast_agent.ui.interactive.command_dispatch import has_plugin_command_action
+
+        if has_plugin_command_action(parsed, prompt_provider=prompt_provider, agent=agent_name):
+            return None
+
+        # Pin the native fallback so a plugin added before dispatch cannot take over.
+        parsed = replace(parsed, browser_arguments=None)
+
     if is_concurrent_safe_command(parsed):
         return parsed
     return None

@@ -98,6 +98,75 @@ def test_image_caption_uses_attachment_size_and_keeps_custom_titles() -> None:
     assert ascii_caption.plain.strip() == f"[img] Sunrise . JPEG . 1.5 KB . {uri}"
 
 
+@pytest.mark.parametrize(
+    "target",
+    [
+        "https://[broken",
+        "https://example.org:123456",
+        "https://example.org@other.invalid/",
+        "javascript:alert(1)",
+        "file://remote.invalid/share",
+        "file:////remote.invalid/share",
+        "//remote.invalid/share",
+        "%2F%2Fremote.invalid/share",
+        "#heading",
+        "?query",
+    ],
+)
+def test_transcript_does_not_publish_unsafe_link_destinations(target: str) -> None:
+    rendered = _render_markdown_prose_text(f"[label]({target})", cols=100, no_color=False)
+    assert "label" in rendered.plain
+    assert "\x1b]8;" not in render_text_ansi16(rendered)
+    plugin = render_trusted_markup_ansi16(f"[link={target}]label[/link]")
+    assert "\x1b]8;" not in render_text_ansi16(plugin)
+    image = ImageBlockItem(item_id="i", turn_id="t", data=b"image", uri=target)
+    assert "\x1b]8;" not in render_text_ansi16(render_item_parts(image, cols=80)[0].text)
+
+
+def test_relative_markdown_targets_link_to_local_files(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    rendered = _render_markdown_prose_text(
+        "[notes](README.md) [plot][p] ![thumbnail](out/figure%201.png)\n\n[p]: ../plot.svg#chart",
+        cols=100,
+        no_color=False,
+    )
+    ansi = render_text_ansi16(rendered)
+    assert f";{(tmp_path / 'README.md').as_uri()}\x1b\\" in ansi
+    assert f";{(tmp_path.parent / 'plot.svg').as_uri()}#chart\x1b\\" in ansi
+    assert f";{(tmp_path / 'out/figure 1.png').as_uri()}\x1b\\" in ansi
+
+
+def test_local_image_caption_links_even_when_path_is_clipped(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    image = tmp_path / "preview #1.png"
+    image.write_bytes(_sample_png_bytes())
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    reducer.begin_turn("preview")
+    reducer.finalize_prose("![Chart](preview%20%231.png)")
+    [item] = [i for i in store.all_items() if isinstance(i, ImageBlockItem)]
+    caption = render_item_parts(item, cols=24, no_color=True)[0].text
+    assert "Chart" in caption.plain
+    assert image.as_uri() not in caption.plain
+    ansi = render_text_ansi16(caption, no_color=True)
+    assert f";{image.as_uri()}\x1b\\Chart" in ansi
+    assert f";{image.as_uri()}\x1b\\PNG" in ansi
+
+
+def test_transcript_publishes_local_artifacts_but_auth_links_are_http_only() -> None:
+    from fast_agent.mcp.oauth_callback_parse import parse_safe_http_url
+
+    uri = "file:///tmp/preview%20one.html"
+    rendered = _render_markdown_prose_text(f"[Preview]({uri})", cols=100, no_color=True)
+    monochrome = render_text_ansi16(rendered, no_color=True)
+    assert f";{uri}\x1b\\" in monochrome
+    assert "\x1b[" not in monochrome
+    assert parse_safe_http_url(uri) is None
+    assert parse_safe_http_url("https://ex ample.org/auth") is None
+    assert parse_safe_http_url("https://example.org/\nlogin") is None
+    assert parse_safe_http_url(r"https://example.org\@other.invalid/") is None
+
+
 @pytest.mark.asyncio
 async def test_markdown_links_images_and_formatting_render_in_stream_and_workbench() -> None:
     """Markdown links `[label](url)` and images `![alt](url)` must emit OSC-8 links, not raw syntax."""
@@ -743,7 +812,7 @@ async def test_sandbox_child_call_tree_uses_rounded_closing_branch_in_workbench_
     """Sandbox child calls must close with `╰─` unless a `╰─ stdout` branch follows below."""
     from fast_agent.ui.live.widgets import ChromeStatic, SandboxCellWidget
 
-    # Case 1: Single call + return value (exact screenshot case: no stdout branch below -> `╰─`)
+    # Case 1: Calm fullscreen folds stdout when a result follows; scrollback shows both.
     store1 = SessionActivityStore()
     red1 = ActivityReducer(store1)
     red1.begin_turn("draw", agent_name="agent")
@@ -776,8 +845,9 @@ async def test_sandbox_child_call_tree_uses_rounded_closing_branch_in_workbench_
 
     buf1 = io.StringIO()
     PrimaryStreamRenderer(buf1, cols=100, rows=30, no_color=True, disclosure="calm").render(store1)
-    assert "╰─ hf_co.hf_space_invoke" in buf1.getvalue()
-    assert "├─ hf_co.hf_space_invoke" not in buf1.getvalue()
+    assert "├─ #1 hf_co.hf_space_invoke" in buf1.getvalue()
+    assert '╰─ stdout  {"ok": true}' in buf1.getvalue()
+    assert "result  {'url': 'https://example.com/cat.png'}" in buf1.getvalue()
 
     # Case 2: Call followed by a visible `╰─ stdout` row -> call uses `├─`, stdout closes with `╰─`
     store2 = SessionActivityStore()

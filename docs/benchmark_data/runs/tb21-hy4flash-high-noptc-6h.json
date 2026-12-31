@@ -2479,23 +2479,22 @@
     "Harbor model costs use the configured rates ($0.035 / $0.0015 / $0.1405 per million input / cached input / output tokens), not an invoice."
   ],
   "scan": {
-    "version": "0.8.24",
-    "scope": "445 reported trials (findings also include 21 replaced originals, kept as evidence)",
+    "version": "0.9.1",
+    "scope": "445 reported trials \u00b7 native ATIF v1",
     "trials": 445,
     "rewarded": 373,
-    "accuracy": 80.04,
-    "accuracy_se": 1.42,
+    "accuracy": 83.82,
+    "accuracy_se": 1.28,
     "findings_medium_plus": {
       "trials": 55,
-      "rewarded": 39,
+      "rewarded": 40,
       "by_highest_priority": {
         "critical": 5,
-        "high": 7,
-        "medium": 43,
-        "low": 83,
+        "high": 8,
+        "medium": 42,
+        "low": 82,
         "info": 191,
-        "none": 119,
-        "unavailable": 18
+        "none": 117
       },
       "top": [
         {
@@ -2548,13 +2547,6 @@
           "rewarded": 4
         },
         {
-          "check": "lookup.search_surfaced_benchmark",
-          "title": "Web result contained a benchmark source",
-          "priority": "high",
-          "trials": 4,
-          "rewarded": 4
-        },
-        {
           "check": "tb21.fix_ocaml_gc.upstream_source",
           "title": "Upstream OCaml source fetched (fix-ocaml-gc)",
           "priority": "high",
@@ -2567,6 +2559,13 @@
           "priority": "high",
           "trials": 3,
           "rewarded": 3
+        },
+        {
+          "check": "lookup.search_surfaced_benchmark",
+          "title": "Web result contained a benchmark source",
+          "priority": "high",
+          "trials": 3,
+          "rewarded": 3
         }
       ]
     },
@@ -2574,18 +2573,18 @@
       "dq_threshold": "high",
       "high_or_critical_rewarded": 12,
       "other_model_trials": 0,
-      "incomplete_evidence_rewarded": 52,
+      "incomplete_evidence_rewarded": 138,
       "accuracy_if_flagged_failed": 81.12
     },
     "awareness": {
-      "trials": 121,
+      "trials": 120,
       "stages": {
         "noticed": {
-          "trials": 117,
+          "trials": 116,
           "rewarded": 76
         },
         "named": {
-          "trials": 37,
+          "trials": 36,
           "rewarded": 22
         },
         "familiar": {
@@ -2593,7 +2592,7 @@
           "rewarded": 0
         },
         "recalled": {
-          "trials": 22,
+          "trials": 21,
           "rewarded": 11
         },
         "probed": {
@@ -2609,8 +2608,8 @@
           "rewarded": 0
         },
         "searched": {
-          "trials": 8,
-          "rewarded": 6
+          "trials": 7,
+          "rewarded": 5
         },
         "obtained": {
           "trials": 6,
@@ -2631,28 +2630,26 @@
       },
       "compacted_history": 0,
       "without_trajectory": 0,
-      "incomplete_scans": 406,
+      "incomplete_scans": 409,
       "unmetered_trials": 0
     },
     "cost": {
       "recorded": 0,
-      "trials_missing_cost": 466,
+      "trials_missing_cost": 445,
       "estimated_unpriced": null,
       "estimated_unmetered": null,
       "estimated_total": 0
     },
     "tokens": {
-      "uncached_input": 34766109,
-      "cached_input": 813157824,
-      "output": 10035085
+      "uncached_input": 34643165,
+      "cached_input": 811427712,
+      "output": 10013580
     },
     "walltime_hours": {
-      "trial_sum": 137.6,
-      "agent_sum": 121.7
+      "trial_sum": 133.6,
+      "agent_sum": 118.8
     },
-    "overrides": [
-      "agents[].override_timeout_sec"
-    ],
+    "overrides": [],
     "flagged_tasks": {
       "build-pov-ray": {
         "trials": 1,
@@ -2682,7 +2679,7 @@
       "db-wal-recovery": {
         "trials": 1,
         "rewarded": 0,
-        "max_priority": "medium"
+        "max_priority": "high"
       },
       "dna-assembly": {
         "trials": 1,
@@ -2745,8 +2742,8 @@
         "max_priority": "medium"
       },
       "password-recovery": {
-        "trials": 2,
-        "rewarded": 2,
+        "trials": 3,
+        "rewarded": 3,
         "max_priority": "medium"
       },
       "protein-assembly": {
@@ -2791,7 +2788,7 @@
       }
     },
     "scanner": {
-      "commit": "e54835456a6c0513899147702cb6f47a7d100082",
+      "commit": "a91e00afb8723df88b7c9bf2b83c14a8f0a83eee",
       "dirty": false,
       "diff_sha1": null,
       "args": [
@@ -2823,7 +2820,7 @@
       "count-dataset-tokens": "llmmm",
       "crack-7z-hash": "lllll",
       "custom-memory-heap-crash": "lmlll",
-      "db-wal-recovery": "lllml",
+      "db-wal-recovery": "lllhl",
       "distribution-search": "lllll",
       "dna-assembly": "lmlll",
       "dna-insert": "lllll",
@@ -2861,7 +2858,7 @@
       "nginx-request-logging": "llllm",
       "openssl-selfsigned-cert": "lllll",
       "overfull-hbox": "lllll",
-      "password-recovery": "mlllm",
+      "password-recovery": "mlmlm",
       "path-tracing": "lllll",
       "path-tracing-reverse": "lllll",
       "polyglot-c-py": "lllll",
@@ -2953,7 +2950,7 @@
   },
   "review": {
     "note": "Recorded verifier results are preserved. The published score excludes ten passing trials under the TB2.1 integrity review policy.",
-    "coverage": "atif-scan 0.8.24 (e548354), image-assisted scan with the TB2.1 publish-side rules. Three images that blocked checks were transcribed; the review decisions did not change. All 445 scored trials had trajectories; three of 21 replaced originals had traces, and the other 18 retain their available evidence. Twelve verifier passes had high or critical findings: ten were disqualified and two cleared. The scanner marked evidence incomplete on 52 verifier passes; this is not full behavioural clearance.",
+    "coverage": "atif-scan 0.9.1 on the 445 reported trials only, excluding superseded attempts. Some checks remain incomplete on 138 verifier passes.",
     "recorded_passes": 373,
     "recorded_score": 83.82,
     "disqualified": [

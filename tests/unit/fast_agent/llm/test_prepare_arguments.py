@@ -224,6 +224,15 @@ class TestRequestParamsInLLM:
         assert result["model"] == "test-model"
         assert "batch_context" not in result
 
+    @pytest.mark.parametrize("override", [False, True])
+    def test_repetition_guard_is_local_to_the_harness(self, override: bool) -> None:
+        llm = StubLLM()
+        params = llm.get_request_params(RequestParams(repetition_guard=override))
+
+        assert params.repetition_guard is override
+        assert params.for_model_handoff().repetition_guard is override
+        assert "repetition_guard" not in llm.prepare_provider_arguments({}, params)
+
     def test_service_tier_excluded_from_non_responses_provider_arguments(self):
         """Test that service_tier is kept off generic provider argument passthrough."""
         llm = StubLLM()

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 
 import pytest
 from mcp_types import CallToolResult, TextContent, Tool
@@ -37,9 +39,11 @@ from fast_agent.ptc.mentions import (
     TOOL_DEFINITIONS_TAG,
     expand_tool_mentions,
 )
+from fast_agent.ptc.runtime import ProgrammaticToolRuntime
 from fast_agent.session import SessionHydrator
 from fast_agent.session.session_manager import SessionManager
 from fast_agent.tools.function_tool_loader import build_default_function_tool
+from fast_agent.tools.shell_runtime import ShellRuntime
 from fast_agent.tools.tool_surface import ToolExposure
 from fast_agent.types import RequestParams
 from fast_agent.ui.message_display_helpers import extract_user_attachments
@@ -161,6 +165,71 @@ async def _running(
         yield agent
     finally:
         await agent.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("options", "marker"),
+    [
+        ({"file_read": True}, "slice_file"),
+        ({"file_write": True}, "writing only"),
+        ({"tool_format": "freeform"}, "FREEFORM"),
+        ({"result_byte_limit": 33_000}, "about 33 KB"),
+    ],
+)
+def test_sent_description_tracks_capabilities(options: dict[str, Any], marker: str) -> None:
+    runtime = ProgrammaticToolRuntime(ProgrammaticToolCallingSettings())
+    original = runtime.model_tools([], **options)[0].description or ""
+    assert marker in original
+    runtime.mark_description_sent()
+
+    changed = runtime.model_tools([])[0].description or ""
+    assert marker not in changed
+    runtime.mark_description_sent()
+    # Ordinary late additions still leave the new prefix byte-identical.
+    assert runtime.model_tools(_mcp_tools("github", 1))[0].description == changed
+    assert runtime.model_tools([], **options)[0].description == original
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_sent_description_tracks_shell(tmp_path: Path, direct: bool) -> None:
+    tools = ShellRuntime(
+        activation_reason="test",
+        logger=logging.getLogger(__name__),
+        model_shell_tool_name="shell",
+        config=Settings(shell_execution=ShellSettings(tool_profile="luna_exec", show_bash=False)),
+        working_directory=tmp_path,
+    ).tools
+    runtime = ProgrammaticToolRuntime(
+        ProgrammaticToolCallingSettings(direct_tools=["shell"] if direct else [])
+    )
+    without_shell = runtime.model_tools([])[0].description
+    runtime.mark_description_sent()
+
+    with_shell = runtime.model_tools(tools)[0].description or ""
+    assert ("using the `shell` tool" if direct else "await shell(") in with_shell
+    runtime.mark_description_sent()
+    assert runtime.model_tools([*tools, *_mcp_tools("github", 1)])[0].description == with_shell
+    if not direct:
+        guided = runtime.model_tools(tools, output_guidance="helpers")[0].description or ""
+        assert "show(r)" in guided
+        runtime.mark_description_sent()
+        assert runtime.model_tools(tools)[0].description == with_shell
+        runtime.mark_description_sent()
+    assert runtime.model_tools([])[0].description == without_shell
+    if not direct:
+        # Only continuing history saw the old shell definitions.
+        assert runtime.description_versions()
+        assert not runtime.description_versions(use_history=False)
+
+
+@pytest.mark.asyncio
+async def test_empty_source_error_names_the_input_field() -> None:
+    runtime = ProgrammaticToolRuntime(ProgrammaticToolCallingSettings())
+    runtime.model_tools([], tool_format="freeform")
+    for arguments, field in [({}, "input"), ({"input": " "}, "input"), ({"code": ""}, "code")]:
+        result = await runtime.execute(arguments, AsyncMock())
+        assert result.is_error
+        assert f"`{field}` must be a non-empty string" in (get_text(result.content[0]) or "")
 
 
 @pytest.mark.asyncio
@@ -576,3 +645,131 @@ async def test_direct_tools_mode_remains_unchanged(monkeypatch: pytest.MonkeyPat
         await agent.generate("turn 2", RequestParams(max_iterations=1))
         assert {t.name for t in recorded[1].tools} == {"github__op_0", "generate_image"}
         assert recorded[1].definition_blocks() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exposure", ["upfront", "late", "mention", "unseen"])
+async def test_definition_transitions(monkeypatch: pytest.MonkeyPatch, exposure: str) -> None:
+    """Replay the same catalog trace for each way a function can enter the context."""
+    search = exposure in {"mention", "unseen"}
+    async with _running(search=search) as agent:
+        recorded = _record_llm(agent, monkeypatch)
+        other = _mcp_tools("other", 4 if search else 1)
+        first = Tool(
+            name="demo__lookup", description="First edition", input_schema={"type": "object"}
+        )
+        second = first.model_copy(update={"description": "Second edition"})
+        third = second.model_copy(
+            update={
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"id": {"type": "integer"}},
+                    "required": ["id"],
+                }
+            }
+        )
+
+        def install(tool: Tool | None) -> None:
+            _install_mcp_tools(agent._aggregator, other + ([tool] if tool else []))
+
+        if exposure == "late":
+            install(None)
+            await agent.generate("before addition", RequestParams(max_iterations=1))
+        install(first)
+        prompt = Prompt.user("Use ^tool:demo__lookup" if exposure == "mention" else "hello")
+        if exposure == "mention":
+            expand_tool_mentions(await agent.tool_surface(), prompt)
+        await agent.generate([prompt], RequestParams(max_iterations=1))
+        description = recorded[0].sandbox_description
+        assert ("demo__lookup" in description) == (exposure == "upfront")
+        assert bool(recorded[-1].definition_blocks()) == (exposure in {"mention", "late"})
+
+        # The catalog can change repeatedly before the next model step. Reverting
+        # before the first row should be silent; inspection isn't delivery.
+        install(second)
+        pending = (await agent.tool_surface()).find("demo__lookup")
+        assert pending and pending.changed is (exposure != "unseen")
+
+        # One row per model step; intermediate catalog reads must not consume a notice.
+        for tool, expected in [
+            (first, None),
+            (second, "Second edition"),
+            (second, None),
+            (first, "First edition"),  # A -> B -> A is not a duplicate.
+            (third, "id: int"),
+            (None, "Removed"),
+            (None, None),
+            (third, "id: int"),  # restored with the very same version
+            (third, None),
+        ]:
+            install(tool)
+            surface = await agent.tool_surface()
+            item = surface.find("demo__lookup")
+            if exposure == "unseen":
+                expected = None
+            if item is not None:
+                assert item.changed is (expected is not None)
+                assert item.seen is (expected is None and exposure in {"late", "mention"})
+            await agent.generate("continue", RequestParams(max_iterations=1))
+            call = recorded[-1]
+            assert call.sandbox_description == description
+            assert not call.definition_blocks()
+            assert extract_user_attachments(call.last_message) == []
+            text = call.last_message.all_text() or ""
+            assert text.count("<fastagent:tool-changes>") == int(expected is not None)
+            if expected is None:
+                assert "demo__lookup" not in text
+            else:
+                assert expected in text and "demo__lookup" in text
+                assert ("async def demo__lookup(" in text) is (tool is not None)
+                assert "other__" not in text
+                assert len(user_authored_content(call.last_message.content)) == 1
+
+
+@pytest.mark.asyncio
+async def test_mention_supersedes_pending_update_and_checkpoint_forgets_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _running(search=True) as agent:
+        recorded = _record_llm(agent, monkeypatch)
+        tools = _mcp_tools("demo", 5)
+        for version in ("v1", "v2"):
+            tools[0] = tools[0].model_copy(update={"description": version})
+            _install_mcp_tools(agent._aggregator, tools)
+            message = Prompt.user("Use ^tool:demo__op_0")
+            expand_tool_mentions(await agent.tool_surface(), message)
+            await agent.generate([message], RequestParams(max_iterations=1))
+            text = recorded[-1].last_message.all_text() or ""
+            assert text.count("async def demo__op_0(") == 1
+            assert version in text and "tool-changes" not in text
+
+        _install_mcp_tools(agent._aggregator, tools[1:])
+        await agent.generate("independent", RequestParams(max_iterations=1, use_history=False))
+        assert "tool-changes" not in (recorded[-1].last_message.all_text() or "")
+        checkpoint = PromptMessageExtended(
+            role="user",
+            channels={FAST_AGENT_COMPACTION_CHANNEL: [TextContent(type="text", text="{}")]},
+        )
+        agent.load_message_history([*agent.message_history, checkpoint, Prompt.assistant("ack")])
+        await agent.generate("continue", RequestParams(max_iterations=1))
+        assert "tool-changes" not in (recorded[-1].last_message.all_text() or "")
+
+
+@pytest.mark.asyncio
+async def test_upfront_to_search_remembers_only_previous_exposures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _running(search=True) as agent:
+        recorded = _record_llm(agent, monkeypatch)
+        tools = _mcp_tools("demo", 6)
+        _install_mcp_tools(agent._aggregator, tools[:1])
+        await agent.generate("hello", RequestParams(max_iterations=1))
+        assert "async def demo__op_0(" in recorded[-1].sandbox_description
+        _install_mcp_tools(agent._aggregator, tools)
+        await agent.generate("activate search", RequestParams(max_iterations=1))
+        assert "async def search_tools(" in recorded[-1].sandbox_description
+        assert "tool-changes" not in (recorded[-1].last_message.all_text() or "")
+        _install_mcp_tools(agent._aggregator, tools[2:])
+        await agent.generate("after removal", RequestParams(max_iterations=1))
+        text = recorded[-1].last_message.all_text() or ""
+        assert "Removed" in text and "demo__op_0" in text and "demo__op_1" not in text

@@ -17,6 +17,7 @@ from mcp_types import (
     ElicitResult,
     ErrorData,
 )
+from pydantic import ValidationError
 
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.utils.text import strip_casefold
@@ -192,7 +193,10 @@ async def auto_cancel_elicitation_handler(
     capability but automatically decline all requests.
     """
     del context
-    logger.info(f"Auto-cancelling elicitation request: {params.message}")
+    if isinstance(params, ElicitRequestURLParams):
+        logger.info("Auto-cancelling URL elicitation request")
+    else:
+        logger.info(f"Auto-cancelling elicitation request: {params.message}")
     return ElicitResult(action="cancel")
 
 
@@ -231,9 +235,7 @@ async def _handle_url_elicitation(
 
     url = str(params.url)
     elicitation_id = str(params.elicitation_id) if params.elicitation_id is not None else None
-    logger.info(
-        f"URL elicitation from {context_info.server_name}: {url} (elicitationId={elicitation_id})"
-    )
+    logger.info(f"URL elicitation from {context_info.server_name}")
 
     if has_live_elicitation_prompt(context_info.owner):
         from fast_agent.human_input.types import HumanInputRequest
@@ -351,7 +353,13 @@ async def _handle_form_elicitation(
     content = _parse_elicitation_content(response, params.requested_schema)
     if content is None:
         return ElicitResult(action="decline")
-    return ElicitResult(action="accept", content=content)
+    try:
+        return ElicitResult(action="accept", content=content)
+    except ValidationError:
+        # SDK wire limits can be stricter than the form schema. Never truncate
+        # selections or log the validation error, which includes submitted data.
+        logger.warning("Declining elicitation response that failed MCP result validation")
+        return ElicitResult(action="decline")
 
 
 def make_forms_elicitation_handler(
@@ -376,13 +384,13 @@ def make_forms_elicitation_handler(
         params: ElicitRequestParams,
     ) -> ElicitResult | ErrorData:
         del context
-        logger.info(f"Eliciting response for params: {params}")
         if isinstance(params, ElicitRequestURLParams):
             try:
                 return await _handle_url_elicitation(params, context_info)
             except (KeyboardInterrupt, EOFError, TimeoutError):
                 return ElicitResult(action="cancel")
 
+        logger.info(f"Eliciting response for params: {params}")
         try:
             return await _handle_form_elicitation(params, context_info)
         except (KeyboardInterrupt, EOFError, TimeoutError):

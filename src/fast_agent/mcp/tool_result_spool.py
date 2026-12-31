@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
-from fast_agent.mcp.helpers.content_helpers import get_text
+from fast_agent.mcp.tool_result_truncation import tool_result_budget_text
 from fast_agent.ptc.store import AUTO_RETAINED_MAX_BYTES
 from fast_agent.tools.transient_artifacts import TOOL_RESULT_ARTIFACT_MAX_BYTES
 
@@ -46,7 +46,9 @@ async def spool_tool_result(
         if retained is not None:
             return retained.notice
 
-    text = "\n".join(text for block in result.content if (text := get_text(block)) is not None)
+    text = "\n".join(
+        text for block in result.content if (text := tool_result_budget_text(block)) is not None
+    )
     if not text:
         return None
     retained = await store.write_text(
@@ -128,7 +130,9 @@ def store_tool_result(
                 "selected items. Do not print it whole."
             )
 
-    text = "\n".join(text for block in result.content if (text := get_text(block)) is not None)
+    text = "\n".join(
+        text for block in result.content if (text := tool_result_budget_text(block)) is not None
+    )
     if not text and result.structured_content is not None:
         text = json.dumps(result.structured_content, ensure_ascii=False, indent=2, sort_keys=True)
     if not text:

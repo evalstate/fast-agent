@@ -69,6 +69,8 @@ def copilot_gemini_observed_cache_ttl(model: str) -> int | None:
 
 
 def uses_google_implicit_cache(model: str) -> bool:
+    if model.lower().endswith("gemini-helium"):
+        return True
     match = re.search(r"gemini-(\d+)(?:\.(\d+))?", model.lower())
     if match is None:
         return False

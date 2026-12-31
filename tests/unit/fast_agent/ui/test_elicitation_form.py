@@ -1,10 +1,14 @@
+import asyncio
 from typing import TYPE_CHECKING
 
 import pytest
+from prompt_toolkit.application import create_app_session
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.data_structures import Size
 from prompt_toolkit.document import Document
+from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.layout import ScrollablePane
+from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.validation import ValidationError
 from prompt_toolkit.widgets import Checkbox, RadioList
 
@@ -111,6 +115,24 @@ def test_elicitation_form_navigation_mode_is_instance_scoped() -> None:
     assert second._field_navigation_mode() is True
     assert "TEXT MODE" in str(first._toolbar_text())
     assert "FIELD MODE" in str(second._toolbar_text())
+    assert "Enter newline" in str(first._toolbar_text())
+    assert "^J newline" in str(second._toolbar_text())
+
+
+def test_alt_enter_hint_follows_multiline_field_focus() -> None:
+    schema: "ElicitRequestedSchema" = {
+        "type": "object",
+        "properties": {
+            "notes": {"type": "string", "maxLength": 200},
+            "name": {"type": "string"},
+        },
+    }
+    form = ElicitationForm(schema, "Need details", "planner", "server-a")
+    assert "^J/Alt+Enter newline" in str(form._toolbar_text())
+    form._toggle_text_navigation_mode()
+    assert "Enter/Alt+Enter newline" in str(form._toolbar_text())
+    form.app.layout.focus(form.field_widgets["name"])
+    assert "Alt+Enter" not in str(form._toolbar_text())
 
 
 def test_elicitation_form_toolbar_hidden_is_instance_state() -> None:
@@ -122,8 +144,40 @@ def test_elicitation_form_toolbar_hidden_is_instance_state() -> None:
 
     assert form._toolbar_hidden is False
     form._toolbar_hidden = True
-
     assert str(form._toolbar_text()) == "FormattedText([])"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", [b"\x1b\r", b"\x1b[13;3u", b"\x1b[27;2;13~", b"\x1b[109;5u"])
+async def test_newline_alias_only_in_focused_multiline_form_fields(alias: bytes) -> None:
+    schema: "ElicitRequestedSchema" = {
+        "type": "object",
+        "properties": {
+            "notes": {"type": "string", "maxLength": 200},
+            "name": {"type": "string"},
+        },
+    }
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        form = ElicitationForm(schema, "Need details", "planner", "server-a")
+        # Insert once in field mode, once in text mode (^T), then Tab to a short field.
+        pipe.send_bytes(b"first" + alias + b"second\x14" + alias + b"third\x14\tA" + alias + b"B\r")
+        assert await asyncio.wait_for(form.run_async(), timeout=2) == (
+            "accept",
+            {"notes": "first\nsecond\nthird", "name": "AB"},
+        )
+
+
+@pytest.mark.asyncio
+async def test_lone_escape_cancels_form() -> None:
+    schema: "ElicitRequestedSchema" = {
+        "type": "object",
+        "properties": {"notes": {"type": "string", "maxLength": 200}},
+    }
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        form = ElicitationForm(schema, "Need details", "planner", "server-a")
+        pipe.send_bytes(b"draft\x1b")
+        assert await asyncio.wait_for(form.run_async(), timeout=1) == ("cancel", None)
+        assert form.field_widgets["notes"].text == "draft"
 
 
 @pytest.mark.parametrize(

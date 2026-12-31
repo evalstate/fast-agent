@@ -147,6 +147,33 @@ def test_llamacpp_picker_formats_model_rows_as_name_only() -> None:
     assert "llamacpp" not in row
 
 
+@pytest.mark.parametrize(
+    ("width", "context_text"),
+    [
+        (100, "context: training: 131072 / runtime: not loaded / configured: 32768"),
+        (40, "Ctx: cfg 32768 / 131072"),
+    ],
+)
+def test_llamacpp_picker_labels_configured_context_separately(
+    monkeypatch: pytest.MonkeyPatch, width: int, context_text: str
+) -> None:
+    picker = _LlamaCppModelPicker(
+        (
+            LlamaCppModelListing(
+                model_id="unloaded-model",
+                owned_by="llamacpp",
+                training_context_window=131072,
+                configured_context_window=32768,
+                status="unloaded",
+            ),
+        ),
+    )
+    monkeypatch.setattr(picker, "_terminal_cols", lambda: width)
+
+    rendered = "".join(fragment[1] for fragment in picker._render_details())
+    assert context_text in rendered
+
+
 @pytest.mark.asyncio
 async def test_llamacpp_picker_lazy_loads_runtime_context() -> None:
     async def _load_runtime_context(model_id: str) -> int | None:

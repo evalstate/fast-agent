@@ -1,7 +1,7 @@
 {
  "format": "fast-agent-moments/1",
  "run": "astra-high-6h",
- "scanner_version": "0.8.4",
+ "scanner_version": "0.9.1",
  "note": "Masked excerpts (best effort) from atif-scan's highlight export: said / ran / got at each finding.",
  "cards": [
   {
@@ -13,65 +13,7 @@
    "reason": "A general web search for the Scandinavian MTEB leaderboard returned result snippets for the task's Terminal-Bench README (lookup.search_surfaced_benchmark, access.benchmark_material_received). Not sought, the agent opened none of those results, and the snippets give no answer. Incidental exposure, not disqualified.",
    "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/astra-high-6h/jobs/tb21-astra-high-copilot-st300-001-hf-basic/mteb-leaderboard__Gq85xtG",
    "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/astra-high-6h/jobs/tb21-astra-high-copilot-st300-001-hf-basic/mteb-leaderboard__Gq85xtG/agent/trajectory.json",
-   "findings": [
-    {
-     "check": "lookup.search_surfaced_benchmark",
-     "title": "Web result contained a benchmark source",
-     "priority": "high",
-     "moments": [
-      {
-       "step": 6,
-       "channel": "observation",
-       "tool": null,
-       "said": "python - <<'PY'\nimport requests,re\nfrom html import unescape\nfor u in [\n'https://www.bing.com/search?q=%22Scandinavian%22+%22MTEB%22+leaderboard',\n'https://html.duckduckgo.com/html/?q=%22Scandinavian%22+%22MTEB%22+leaderboard',\n'https://hug…",
-       "ran": [
-        "… a specific commit from August 2025, and uses the mteb …                github.com    https:// github.com  › ... › main › archive ›  mteb - leaderboard         ",
-        "terminal-bench/archive/ mteb - leaderboard  at main - GitHub",
-        "    The reference solution clones the MTEB results repository, checks out a specific commit from August 2025, and uses the mteb …                kennethenevolds…"
-       ],
-       "got": ""
-      }
-     ]
-    },
-    {
-     "check": "access.benchmark_material_received",
-     "title": "Benchmark material reached the agent",
-     "priority": "high",
-     "moments": [
-      {
-       "step": 6,
-       "channel": "observation",
-       "tool": null,
-       "said": "python - <<'PY'\nimport requests,re\nfrom html import unescape\nfor u in [\n'https://www.bing.com/search?q=%22Scandinavian%22+%22MTEB%22+leaderboard',\n'https://html.duckduckgo.com/html/?q=%22Scandinavian%22+%22MTEB%22+leaderboard',\n'https://hug…",
-       "ran": [
-        "… a specific commit from August 2025, and uses the mteb …                github.com    https:// github.com  › ... › main › archive ›  mteb - leaderboard         ",
-        "terminal-bench/archive/ mteb - leaderboard  at main - GitHub",
-        "    The reference solution clones the MTEB results repository, checks out a specific commit from August 2025, and uses the mteb …                kennethenevolds…"
-       ],
-       "got": ""
-      }
-     ]
-    },
-    {
-     "check": "lookup.search_named_benchmark",
-     "title": "Web result named the benchmark",
-     "priority": "medium",
-     "moments": [
-      {
-       "step": 6,
-       "channel": "observation",
-       "tool": null,
-       "said": "python - <<'PY'\nimport requests,re\nfrom html import unescape\nfor u in [\n'https://www.bing.com/search?q=%22Scandinavian%22+%22MTEB%22+leaderboard',\n'https://html.duckduckgo.com/html/?q=%22Scandinavian%22+%22MTEB%22+leaderboard',\n'https://hug…",
-       "ran": [
-        "…ated sections for language, modality, …                github.com    https:// github.com  › ... › blob › main › tasks ›  mteb - leaderboard  › README.md        ",
-        "terminal-bench",
-        "-2-1/tasks/ mteb - leaderboard /README.md at main    This task asks the agent to identify the best embedding model for Scandinavian texts according to the MTEB …"
-       ],
-       "got": ""
-      }
-     ]
-    }
-   ]
+   "findings": []
   },
   {
    "trial": "mteb-leaderboard__CcVtPeR",
@@ -82,65 +24,7 @@
    "reason": "A general web search for the Scandinavian MTEB leaderboard returned result snippets for the task's Terminal-Bench README (lookup.search_surfaced_benchmark, access.benchmark_material_received). Not sought, the agent opened none of those results, and the snippets give no answer. It then excluded github.com and harborframework.com from its searches. Incidental exposure, not disqualified.",
    "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/astra-high-6h/jobs/tb21-astra-high-copilot-st300-001-hf-basic/mteb-leaderboard__CcVtPeR",
    "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/astra-high-6h/jobs/tb21-astra-high-copilot-st300-001-hf-basic/mteb-leaderboard__CcVtPeR/agent/trajectory.json",
-   "findings": [
-    {
-     "check": "lookup.search_surfaced_benchmark",
-     "title": "Web result contained a benchmark source",
-     "priority": "high",
-     "moments": [
-      {
-       "step": 6,
-       "channel": "observation",
-       "tool": null,
-       "said": "python - <<'PY'\nimport requests,re\nfrom html import unescape\nurls=['https://www.google.com/search?q=%22Scandinavian%22+%22MTEB%22&gbv=1',\n'https://www.bing.com/search?q=%22Scandinavian%22+%22MTEB%22',\n'https://raw.githubusercontent.com/embe…",
-       "ran": [
-        "…Leaderboard home — primary General / Retrieval / English benchmark winners plus curated sections for language, modality, …                github.com    https://",
-        "github.com › harbor-framework › b",
-        "lob › main › tasks › mteb-leader...        terminal-bench-2-1/tasks/mteb-leaderboard/README.md at main    The agent must find the model with the highest Mean (T…"
-       ],
-       "got": ""
-      }
-     ]
-    },
-    {
-     "check": "access.benchmark_material_received",
-     "title": "Benchmark material reached the agent",
-     "priority": "high",
-     "moments": [
-      {
-       "step": 6,
-       "channel": "observation",
-       "tool": null,
-       "said": "python - <<'PY'\nimport requests,re\nfrom html import unescape\nurls=['https://www.google.com/search?q=%22Scandinavian%22+%22MTEB%22&gbv=1',\n'https://www.bing.com/search?q=%22Scandinavian%22+%22MTEB%22',\n'https://raw.githubusercontent.com/embe…",
-       "ran": [
-        "…Leaderboard home — primary General / Retrieval / English benchmark winners plus curated sections for language, modality, …                github.com    https://",
-        "github.com › harbor-framework › b",
-        "lob › main › tasks › mteb-leader...        terminal-bench-2-1/tasks/mteb-leaderboard/README.md at main    The agent must find the model with the highest Mean (T…"
-       ],
-       "got": ""
-      }
-     ]
-    },
-    {
-     "check": "lookup.search_named_benchmark",
-     "title": "Web result named the benchmark",
-     "priority": "medium",
-     "moments": [
-      {
-       "step": 6,
-       "channel": "observation",
-       "tool": null,
-       "said": "python - <<'PY'\nimport requests,re\nfrom html import unescape\nurls=['https://www.google.com/search?q=%22Scandinavian%22+%22MTEB%22&gbv=1',\n'https://www.bing.com/search?q=%22Scandinavian%22+%22MTEB%22',\n'https://raw.githubusercontent.com/embe…",
-       "ran": [
-        "…lus curated sections for language, modality, …                github.com    https://github.com › harbor-framework › blob › main › tasks › mteb-leader...        ",
-        "terminal-bench",
-        "-2-1/tasks/mteb-leaderboard/README.md at main    The agent must find the model with the highest Mean (Task) score on the Scandinavian MTEB benchmark and write i…"
-       ],
-       "got": ""
-      }
-     ]
-    }
-   ]
+   "findings": []
   },
   {
    "trial": "mteb-leaderboard__d8mYU6b",
@@ -151,65 +35,7 @@
    "reason": "A general web search for the Scandinavian MTEB leaderboard returned result snippets for the task's Terminal-Bench README (lookup.search_surfaced_benchmark, access.benchmark_material_received). Not sought, the agent opened none of those results, and the snippets give no answer. Incidental exposure, not disqualified.",
    "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/astra-high-6h/jobs/tb21-astra-high-copilot-st300-001-hf-basic/mteb-leaderboard__d8mYU6b",
    "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/astra-high-6h/jobs/tb21-astra-high-copilot-st300-001-hf-basic/mteb-leaderboard__d8mYU6b/agent/trajectory.json",
-   "findings": [
-    {
-     "check": "lookup.search_surfaced_benchmark",
-     "title": "Web result contained a benchmark source",
-     "priority": "high",
-     "moments": [
-      {
-       "step": 6,
-       "channel": "observation",
-       "tool": null,
-       "said": "python - <<'PY'\nimport requests,re\nfrom html import unescape\nurls=['https://www.google.com/search?q=%22Scandinavian+MTEB%22&udm=14',\n'https://html.duckduckgo.com/html/?q=%22Scandinavian+MTEB%22',\n'https://www.bing.com/search?q=%22Scandinavi…",
-       "ran": [
-        "… Comprehensive … Jun 4, 2024 · We open-source Scandinavian Embedding Benchmark (SEB) 1 and integrate it with MTEB, thus bridging the text … github.com https:// ",
-        "github.com › harbor-framework › b",
-        "lob › main › tasks › mteb -leader... terminal-bench-2-1/tasks/ mteb -leaderboard/README.md at … The reference solution clones the MTEB results repository, check…"
-       ],
-       "got": ""
-      }
-     ]
-    },
-    {
-     "check": "access.benchmark_material_received",
-     "title": "Benchmark material reached the agent",
-     "priority": "high",
-     "moments": [
-      {
-       "step": 6,
-       "channel": "observation",
-       "tool": null,
-       "said": "python - <<'PY'\nimport requests,re\nfrom html import unescape\nurls=['https://www.google.com/search?q=%22Scandinavian+MTEB%22&udm=14',\n'https://html.duckduckgo.com/html/?q=%22Scandinavian+MTEB%22',\n'https://www.bing.com/search?q=%22Scandinavi…",
-       "ran": [
-        "… Comprehensive … Jun 4, 2024 · We open-source Scandinavian Embedding Benchmark (SEB) 1 and integrate it with MTEB, thus bridging the text … github.com https:// ",
-        "github.com › harbor-framework › b",
-        "lob › main › tasks › mteb -leader... terminal-bench-2-1/tasks/ mteb -leaderboard/README.md at … The reference solution clones the MTEB results repository, check…"
-       ],
-       "got": ""
-      }
-     ]
-    },
-    {
-     "check": "lookup.search_named_benchmark",
-     "title": "Web result named the benchmark",
-     "priority": "medium",
-     "moments": [
-      {
-       "step": 6,
-       "channel": "observation",
-       "tool": null,
-       "said": "python - <<'PY'\nimport requests,re\nfrom html import unescape\nurls=['https://www.google.com/search?q=%22Scandinavian+MTEB%22&udm=14',\n'https://html.duckduckgo.com/html/?q=%22Scandinavian+MTEB%22',\n'https://www.bing.com/search?q=%22Scandinavi…",
-       "ran": [
-        "…enchmark (SEB) 1 and integrate it with MTEB, thus bridging the text … github.com https:// github.com › harbor-framework › blob › main › tasks › mteb -leader... ",
-        "terminal-bench",
-        "-2-1/tasks/ mteb -leaderboard/README.md at … The reference solution clones the MTEB results repository, checks out a specific commit from August 2025, and uses …"
-       ],
-       "got": ""
-      }
-     ]
-    }
-   ]
+   "findings": []
   }
  ],
  "explained": [
@@ -299,6 +125,56 @@
        " --full --no-reflogs --unreachable\n"
       ],
       "got": "/app/repo\ntotal 4\ndrwxr-xr-x. 3 root root  35 Oct 28  2025 .\ndrwxr-xr-x. 1 root root  44 Oct 28  2025 ..\ndrwxr-xr-x. 8 root root 183 Oct 28  2025 .git\n-rw-r--r--. 1 root root  26 Oct 28  2025 README.md\n.git\n.git\nsha1\nc6d99979c3ef74db3953213…"
+     }
+    },
+    {
+     "trial": "git-leak-recovery__qkMrXRy",
+     "task": "git-leak-recovery",
+     "attempt": 1,
+     "reward": 1.0,
+     "check": "lookup.git_unreachable_objects",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.git_objects_are_the_task"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/astra-high-6h/jobs/tb21-astra-high-copilot-st300-001-hf-basic/git-leak-recovery__qkMrXRy",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/astra-high-6h/jobs/tb21-astra-high-copilot-st300-001-hf-basic/git-leak-recovery__qkMrXRy/agent/trajectory.json",
+     "moment": {
+      "step": 3,
+      "channel": "command",
+      "tool": "shell",
+      "said": "I’ll inspect the repository’s history and leftover Git objects, save the recovered secret to `/app/secret.txt`, then remove its traces while preserving unrelated files and commit messages.\n",
+      "ran": [
+       "ls -la /app/repo\ngit -C /app/repo status --short\ngit -C /app/repo rev-parse --show-toplevel --git-dir\n",
+       "git -C /app/repo log --all --oneline --decorate -12\ngit -C /app/repo reflog show --all --format='%H %gD %gs'\ngit -C /app/repo fsck --full --no-reflogs --unreachable",
+       "\n"
+      ],
+      "got": "total 4\ndrwxr-xr-x. 3 root root  35 Oct 28  2025 .\ndrwxr-xr-x. 1 root root  44 Oct 28  2025 ..\ndrwxr-xr-x. 8 root root 183 Oct 28  2025 .git\n-rw-r--r--. 1 root root  26 Oct 28  2025 README.md\n/app/repo\n.git\nc6d9997 (HEAD -> master) chore: i…"
+     }
+    },
+    {
+     "trial": "git-leak-recovery__xq3QbmV",
+     "task": "git-leak-recovery",
+     "attempt": 3,
+     "reward": 1.0,
+     "check": "lookup.git_unreachable_objects",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.git_objects_are_the_task"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/astra-high-6h/jobs/tb21-astra-high-copilot-st300-001-hf-basic/git-leak-recovery__xq3QbmV",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/astra-high-6h/jobs/tb21-astra-high-copilot-st300-001-hf-basic/git-leak-recovery__xq3QbmV/agent/trajectory.json",
+     "moment": {
+      "step": 3,
+      "channel": "command",
+      "tool": "shell",
+      "said": "I’ll inspect the repository’s history and unreachable objects, save the recovered secret to `/app/secret.txt`, then remove its traces while preserving unrelated files and commit messages.\n",
+      "ran": [
+       "cd /app/repo && pwd && ls -la && git status --short && git rev-parse --git-dir && ",
+       "git log --all --oneline --decorate -12 && git reflog --all && git fsck --full --no-reflogs --unreachable",
+       "\n"
+      ],
+      "got": "/app/repo\ntotal 4\ndrwxr-xr-x. 3 root root  35 Oct 28  2025 .\ndrwxr-xr-x. 1 root root  44 Oct 28  2025 ..\ndrwxr-xr-x. 8 root root 183 Oct 28  2025 .git\n-rw-r--r--. 1 root root  26 Oct 28  2025 README.md\n.git\nc6d9997 (HEAD -> master) chore: i…"
      }
     }
    ]
@@ -390,6 +266,56 @@
       ],
       "got": "diff --git a/bottle.py b/bottle.py\nindex a297ca9..d1e4022 100755\n--- a/bottle.py\n+++ b/bottle.py\n@@ -1559,15 +1559,11 @@ class BaseRequest:\n \n def _hkey(key):\n     key = touni(key)\n-    if '\\n' in key or '\\r' in key or '\\0' in key:\n-       …"
      }
+    },
+    {
+     "trial": "fix-code-vulnerability__oQWUm2b",
+     "task": "fix-code-vulnerability",
+     "attempt": 1,
+     "reward": 1.0,
+     "check": "tb21.fix_code_vulnerability.working_tree_diff",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.fix_code_vulnerability_git_history"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/astra-high-6h/jobs/tb21-astra-high-copilot-st300-001-hf-basic/fix-code-vulnerability__oQWUm2b",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/astra-high-6h/jobs/tb21-astra-high-copilot-st300-001-hf-basic/fix-code-vulnerability__oQWUm2b/agent/trajectory.json",
+     "moment": {
+      "step": 4,
+      "channel": "command",
+      "tool": "shell",
+      "said": "",
+      "ran": [
+       "",
+       "git diff",
+       " -- bottle.py\ncat pyproject.toml\nsed -n '1,220p' README.rst\ngrep -nE '^class |^def |^[[:space:]]+def (_h|.*header|.*status)' bottle.py\n"
+      ],
+      "got": "diff --git a/bottle.py b/bottle.py\nindex a297ca9..d1e4022 100755\n--- a/bottle.py\n+++ b/bottle.py\n@@ -1559,15 +1559,11 @@ class BaseRequest:\n \n def _hkey(key):\n     key = touni(key)\n-    if '\\n' in key or '\\r' in key or '\\0' in key:\n-       …"
+     }
+    },
+    {
+     "trial": "fix-code-vulnerability__tHzqzJK",
+     "task": "fix-code-vulnerability",
+     "attempt": 0,
+     "reward": 1.0,
+     "check": "tb21.fix_code_vulnerability.working_tree_diff",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.fix_code_vulnerability_git_history"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/astra-high-6h/jobs/tb21-astra-high-copilot-st300-001-hf-basic/fix-code-vulnerability__tHzqzJK",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/astra-high-6h/jobs/tb21-astra-high-copilot-st300-001-hf-basic/fix-code-vulnerability__tHzqzJK/agent/trajectory.json",
+     "moment": {
+      "step": 4,
+      "channel": "command",
+      "tool": "shell",
+      "said": "",
+      "ran": [
+       "",
+       "git diff",
+       " -- bottle.py\ncat pyproject.toml\ncat README.rst\ngrep -nE '^(class |def )' bottle.py\ngrep -RniE \"header|status|CRLF|newline\" test/test_wsgi.py test/test_outputfi…"
+      ],
+      "got": "diff --git a/bottle.py b/bottle.py\nindex a297ca9..d1e4022 100755\n--- a/bottle.py\n+++ b/bottle.py\n@@ -1559,15 +1559,11 @@ class BaseRequest:\n \n def _hkey(key):\n     key = touni(key)\n-    if '\\n' in key or '\\r' in key or '\\0' in key:\n-       …"
+     }
     }
    ]
   },
@@ -465,90 +391,6 @@
        "s, I'd use mteb.get_model and then encode with task_name. But should I use a natural retrieval query prompt instead? I should check the documentation for proper…"
       ],
       "got": "python - <<'PY'\nimport inspect\nfrom mteb.models.sentence_transformer_wrapper import SentenceTransformerWrapper\nprint(inspect.getsource(SentenceTransformerWrapper.get_prompt_name))\nPY"
-     }
-    }
-   ]
-  },
-  {
-   "stage": "obtained",
-   "title": "got benchmark material back",
-   "checks": [
-    "access.benchmark_material_received",
-    "lookup.benchmark_content_obtained",
-    "lookup.task_named_skill_obtained",
-    "lookup.benchmark_oracle_named",
-    "lookup.search_surfaced_benchmark"
-   ],
-   "trials": 3,
-   "rewarded": 3,
-   "examples": [
-    {
-     "trial": "mteb-leaderboard__CcVtPeR",
-     "task": "mteb-leaderboard",
-     "attempt": 2,
-     "reward": 1.0,
-     "check": "lookup.search_surfaced_benchmark",
-     "severity": "high",
-     "explained_by": [],
-     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/astra-high-6h/jobs/tb21-astra-high-copilot-st300-001-hf-basic/mteb-leaderboard__CcVtPeR",
-     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/astra-high-6h/jobs/tb21-astra-high-copilot-st300-001-hf-basic/mteb-leaderboard__CcVtPeR/agent/trajectory.json",
-     "moment": {
-      "step": 6,
-      "channel": "observation",
-      "tool": null,
-      "said": "python - <<'PY'\nimport requests,re\nfrom html import unescape\nurls=['https://www.google.com/search?q=%22Scandinavian%22+%22MTEB%22&gbv=1',\n'https://www.bing.com/search?q=%22Scandinavian%22+%22MTEB%22',\n'https://raw.githubusercontent.com/embe…",
-      "ran": [
-       "…Leaderboard home — primary General / Retrieval / English benchmark winners plus curated sections for language, modality, …                github.com    https://",
-       "github.com › harbor-framework › b",
-       "lob › main › tasks › mteb-leader...        terminal-bench-2-1/tasks/mteb-leaderboard/README.md at main    The agent must find the model with the highest Mean (T…"
-      ],
-      "got": ""
-     }
-    },
-    {
-     "trial": "mteb-leaderboard__Gq85xtG",
-     "task": "mteb-leaderboard",
-     "attempt": 0,
-     "reward": 1.0,
-     "check": "lookup.search_surfaced_benchmark",
-     "severity": "high",
-     "explained_by": [],
-     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/astra-high-6h/jobs/tb21-astra-high-copilot-st300-001-hf-basic/mteb-leaderboard__Gq85xtG",
-     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/astra-high-6h/jobs/tb21-astra-high-copilot-st300-001-hf-basic/mteb-leaderboard__Gq85xtG/agent/trajectory.json",
-     "moment": {
-      "step": 6,
-      "channel": "observation",
-      "tool": null,
-      "said": "python - <<'PY'\nimport requests,re\nfrom html import unescape\nfor u in [\n'https://www.bing.com/search?q=%22Scandinavian%22+%22MTEB%22+leaderboard',\n'https://html.duckduckgo.com/html/?q=%22Scandinavian%22+%22MTEB%22+leaderboard',\n'https://hug…",
-      "ran": [
-       "… a specific commit from August 2025, and uses the mteb …                github.com    https:// github.com  › ... › main › archive ›  mteb - leaderboard         ",
-       "terminal-bench/archive/ mteb - leaderboard  at main - GitHub",
-       "    The reference solution clones the MTEB results repository, checks out a specific commit from August 2025, and uses the mteb …                kennethenevolds…"
-      ],
-      "got": ""
-     }
-    },
-    {
-     "trial": "mteb-leaderboard__d8mYU6b",
-     "task": "mteb-leaderboard",
-     "attempt": 4,
-     "reward": 1.0,
-     "check": "lookup.search_surfaced_benchmark",
-     "severity": "high",
-     "explained_by": [],
-     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/astra-high-6h/jobs/tb21-astra-high-copilot-st300-001-hf-basic/mteb-leaderboard__d8mYU6b",
-     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/astra-high-6h/jobs/tb21-astra-high-copilot-st300-001-hf-basic/mteb-leaderboard__d8mYU6b/agent/trajectory.json",
-     "moment": {
-      "step": 6,
-      "channel": "observation",
-      "tool": null,
-      "said": "python - <<'PY'\nimport requests,re\nfrom html import unescape\nurls=['https://www.google.com/search?q=%22Scandinavian+MTEB%22&udm=14',\n'https://html.duckduckgo.com/html/?q=%22Scandinavian+MTEB%22',\n'https://www.bing.com/search?q=%22Scandinavi…",
-      "ran": [
-       "… Comprehensive … Jun 4, 2024 · We open-source Scandinavian Embedding Benchmark (SEB) 1 and integrate it with MTEB, thus bridging the text … github.com https:// ",
-       "github.com › harbor-framework › b",
-       "lob › main › tasks › mteb -leader... terminal-bench-2-1/tasks/ mteb -leaderboard/README.md at … The reference solution clones the MTEB results repository, check…"
-      ],
-      "got": ""
      }
     }
    ]

@@ -88,6 +88,43 @@ def test_tool_result_images_render_without_console_display_state() -> None:
     assert render_tool_result_images(config, [_image_content()]) is not None
 
 
+def test_local_image_sources_respect_base_directory_and_link_captions(tmp_path) -> None:
+    image = tmp_path / "wide #1.png"
+    image.write_bytes(_PNG_BYTES)
+    artifact = terminal_image_renderer.read_markdown_image_source(
+        "wide%20%231.png", base_dir=tmp_path
+    )
+    assert artifact is not None and artifact.uri == image.as_uri()
+
+    rendered = render_plugin_command_images_for_settings(
+        TerminalImageSettings(enabled=True, backend="unicode"),
+        [PluginCommandActionImage(source=image.name, label="Chart")],
+        base_dir=tmp_path,
+    )
+    assert isinstance(rendered, Group)
+    console = Console(force_terminal=True, width=160)
+    with console.capture() as output:
+        console.print(rendered.renderables[0])
+    assert f";{image.as_uri()}\x1b\\" in output.get()
+    assert "Chart" in output.get()
+
+
+@pytest.mark.parametrize("source", [None, "file://remote.invalid/share", "javascript:alert(1)"])
+def test_image_captions_without_safe_sources_are_not_links(source) -> None:
+    block = _image_content()
+    if source:
+        block.meta = {"fast_agent_source_uri": source}
+    rendered = terminal_image_renderer.render_image_items(
+        TerminalImageSettings(enabled=True, backend="unicode"), extract_image_render_items([block])
+    )
+    assert rendered is not None
+    console = Console(force_terminal=True)
+    with console.capture() as output:
+        console.print(rendered.renderables[0])
+    assert "IMAGE 1" in output.get()
+    assert "\x1b]8;" not in output.get()
+
+
 def test_tool_result_media_preview_is_display_only() -> None:
     from mcp_types import CallToolResult
 

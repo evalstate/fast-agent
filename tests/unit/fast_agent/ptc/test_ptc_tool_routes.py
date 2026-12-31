@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 from mcp_types import CallToolResult, TextContent, Tool
@@ -16,7 +16,7 @@ from fast_agent.mcp.common import McpDestination, create_namespaced_name
 from fast_agent.mcp.helpers.content_helpers import get_text
 from fast_agent.mcp.mcp_aggregator import MCPAggregator, NamespacedTool
 from fast_agent.mcp_server_registry import ServerRegistry
-from fast_agent.ptc.catalog import ToolRoute
+from fast_agent.ptc.catalog import PtcBindings, ToolRoute
 from fast_agent.ptc.runtime import ProgrammaticToolRuntime
 from fast_agent.session.snapshot import SessionAgentSnapshot
 from fast_agent.tools.function_tool_loader import build_default_function_tool
@@ -59,11 +59,12 @@ def _record_server_calls(
     return calls
 
 
-async def _agent() -> McpAgent:
+async def _agent(*, function_names: Literal["canonical", "profile"] = "canonical") -> McpAgent:
+    ptc = ProgrammaticToolCallingSettings(enabled=True, function_names=function_names)
     agent = McpAgent(
         AgentConfig("routes", skills=[], servers=[]),
         context=Context(
-            config=Settings(ptc=ProgrammaticToolCallingSettings(enabled=True)),
+            config=Settings(ptc=ptc),
             server_registry=ServerRegistry(),
         ),
     )
@@ -164,12 +165,90 @@ async def test_aggregator_does_not_call_an_undiscovered_destination(
         await agent.shutdown()
 
 
-def _local(name: str) -> Callable[[], str]:
+def _local(name: str, calls: list[str] | None = None) -> Callable[[], str]:
     def tool() -> str:
         """A local tool."""
+        if calls is not None:
+            calls.append(name)
         return name
 
     return tool
+
+
+@pytest.mark.asyncio
+async def test_tools_named_after_sandbox_modules_dispatch_under_distinct_names() -> None:
+    agent = await _agent()
+    tools = ["io", "string", "token", "types"]
+    calls: list[str] = []
+    try:
+        for name in tools:
+            agent.add_tool(build_default_function_tool(_local(name, calls), name=name))
+
+        names = await _python_names(agent)
+        for name in tools:
+            assert names[name] == f"{name}_tool"
+        text = await _run(
+            agent,
+            "print(await io_tool(), await string_tool(), await token_tool(), await types_tool())",
+        )
+        assert "io string token types" in text
+        assert calls == tools
+    finally:
+        await agent.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_profile_preserves_pre_upgrade_module_name_dispatch() -> None:
+    agent = await _agent(function_names="profile")
+    calls: list[str] = []
+    try:
+        for name in ("io", "io_tool", "json"):
+            agent.add_tool(build_default_function_tool(_local(name, calls), name=name))
+        await agent.list_tools()
+
+        # Profile has no name ledger. Replaying an old call must not reach io instead.
+        await _run(agent, "await io_tool()")
+        assert calls == ["io_tool"]
+        text = await _run(agent, "print(await io(), await json_tool())")
+        assert "io json" in text
+        assert calls == ["io_tool", "io", "json"]
+    finally:
+        await agent.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_resumed_deferred_tools_keep_pre_upgrade_module_names() -> None:
+    # A 1.7 session could bind both io and io_tool before io became a module.
+    routes = {name: ToolRoute("local", name) for name in ("io", "io_tool", "token")}
+    saved = SessionAgentSnapshot(ptc_bindings=PtcBindings(functions=routes, listed=routes))
+    snapshot = SessionAgentSnapshot.model_validate_json(saved.model_dump_json())
+    assert snapshot.ptc_bindings is not None
+
+    agent = await _agent()
+    calls: list[str] = []
+    try:
+        assert agent.context is not None
+        agent.context.ptc_search_forced = True
+        for name in ("io", "io_tool", "string"):
+            agent.add_tool(build_default_function_tool(_local(name, calls), name=name))
+
+        assert await agent.restore_ptc_bindings(snapshot.ptc_bindings) == {"token"}
+        found = await _run(agent, 'print(await search_tools(server="local"))')
+        assert "def io(" in found
+        assert "def io_tool(" in found
+        assert "def string_tool(" in found
+        assert "def token(" not in found
+        assert "`token` is no longer available" in await _run(agent, "await token()")
+        imported = await _run(agent, "import io as io_mod\nprint(io_mod.StringIO('abc').read(2))")
+        assert imported.rstrip().endswith("Output:\nab")
+        assert calls == []
+
+        text = await _run(agent, "print(await io(), await io_tool(), await string_tool())")
+        assert "io io_tool string" in text
+        assert calls == ["io", "io_tool", "string"]
+        assert routes.items() <= agent.ptc_bindings.functions.items()
+    finally:
+        await agent.shutdown()
 
 
 @pytest.mark.asyncio

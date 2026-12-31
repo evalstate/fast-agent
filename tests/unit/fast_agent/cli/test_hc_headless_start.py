@@ -92,6 +92,62 @@ def test_is_hc_child_terminal_checks_parent(monkeypatch: pytest.MonkeyPatch) -> 
     assert is_hc_child_terminal() is False
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("template", "label", "expected_parent"),
+    [("reviewer", "t1", "t1"), ("reviewer", "t9", None), (None, "t1", None)],
+)
+async def test_only_delegated_templates_start_in_worker_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    template: str | None,
+    label: str,
+    expected_parent: str | None,
+) -> None:
+    from fast_agent.integrations import hc_children
+
+    monkeypatch.setenv("HC_TERMINAL_ID", "t2")
+    monkeypatch.setenv("HC_TERMINAL_SOCKET", "/run/hc.sock")
+    monkeypatch.setattr(hc_children.shutil, "which", lambda _: "hc")
+    detail = {
+        "address": "t2",
+        "parent": "t1",
+        "template": template,
+        "labels": {"fast-agent-worker-parent": label},
+    }
+    # A transient startup failure must not turn a delegated worker into a coordinator.
+    replies = iter((None, detail))
+    monkeypatch.setattr(hc_children, "_hc_json", lambda *args, **kwargs: next(replies))
+    request = _make_request(model="passthrough")
+    request.subagents = True
+    await agent_setup._apply_herdr_template_role(request)
+    assert request.herdr is None
+    assert request.herdr_worker_parent == expected_parent
+    assert request.subagents is (expected_parent is None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response", [None, {"error": "missing"}, {"address": "t2", "template": "reviewer"}]
+)
+async def test_unverified_hc_role_disables_delegation(
+    monkeypatch: pytest.MonkeyPatch, response: dict[str, str] | None
+) -> None:
+    from fast_agent.integrations import hc_children
+
+    monkeypatch.setenv("HC_TERMINAL_ID", "t2")
+    monkeypatch.setenv("HC_TERMINAL_SOCKET", "/run/hc.sock")
+    monkeypatch.setattr(hc_children.shutil, "which", lambda _: "hc")
+    monkeypatch.setattr(hc_children, "_hc_json", lambda *args, **kwargs: response)
+    request = _make_request(model="passthrough")
+    request.herdr = True
+    request.subagents = True
+    request.subagent_model = "passthrough"
+    await agent_setup._apply_herdr_template_role(request)
+    assert request.herdr is False
+    assert request.subagents is False
+    assert request.subagent_model is None
+
+
 def test_go_skips_plugin_offer_and_update_check_for_hc_child(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
