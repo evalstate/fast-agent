@@ -12,9 +12,7 @@ def test_readme_documents_first_install_and_update_paths() -> None:
 
 
 def test_installation_guide_preserves_python_variant_and_update_path() -> None:
-    guide = (ROOT / "docs/docs/getting_started/installation.md").read_text(
-        encoding="utf-8"
-    )
+    guide = (ROOT / "docs/docs/getting_started/installation.md").read_text(encoding="utf-8")
 
     assert "For a first-time installation, install the CLI:" in guide
     assert "uv tool install fast-agent-mcp -U" in guide
