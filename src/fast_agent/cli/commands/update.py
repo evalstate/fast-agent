@@ -32,12 +32,27 @@ STAR_URL = "https://github.com/evalstate/fast-agent"
 STAR_ENDPOINT = "/user/starred/evalstate/fast-agent"
 PROMPT = "Give fast-agent.ai a star boost on GitHub? [Y/n]"
 PROMPT_SECONDS = 15
+STAR_CHECK_TIMEOUT = 3.0
 MARKER_KEY = "star_prompt_attempted_at"
 _windows_pending_chars: list[str] = []
 
 
 def _marker_path() -> Path:
     return Path.home() / ".fast-agent" / "state" / "star-prompt.json"
+
+
+def _prompt_already_attempted(path: Path) -> bool | None:
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        typer.echo(f"Warning: could not read star prompt state ({exc}); skipping prompt.")
+        return None
+    if isinstance(state, dict) and MARKER_KEY in state:
+        return True
+    typer.echo("Warning: invalid star prompt state; skipping prompt.")
+    return None
 
 
 def _record_prompt_attempt(path: Path) -> bool:
@@ -122,14 +137,34 @@ def _ask_to_star(
     return False
 
 
+def _already_starred() -> bool:
+    try:
+        result = subprocess.run(
+            ["gh", "api", STAR_ENDPOINT],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=STAR_CHECK_TIMEOUT,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
 def _offer_star() -> None:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         return
-    if not _record_prompt_attempt(_marker_path()):
+    marker = _marker_path()
+    if _prompt_already_attempted(marker) is not False:
+        return
+    gh_available = shutil.which("gh") is not None
+    if gh_available and _already_starred():
+        return
+    if not _record_prompt_attempt(marker):
         return
     if not _ask_to_star():
         return
-    if shutil.which("gh") is None:
+    if not gh_available:
         typer.echo(f"Star fast-agent manually: {STAR_URL}")
         return
     try:

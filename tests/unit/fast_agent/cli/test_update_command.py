@@ -63,6 +63,7 @@ def test_gh_spawn_error_prints_manual_url_and_keeps_update_success(
     output: list[str] = []
     monkeypatch.setattr(update.sys, "stdin", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr(update.sys, "stdout", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(update, "_prompt_already_attempted", lambda path: False)
     monkeypatch.setattr(update, "_record_prompt_attempt", lambda path: True)
     monkeypatch.setattr(update, "_ask_to_star", lambda: True)
     monkeypatch.setattr(update.shutil, "which", lambda command: "/bin/gh")
@@ -76,6 +77,94 @@ def test_gh_spawn_error_prints_manual_url_and_keeps_update_success(
     monkeypatch.setattr(update.subprocess, "run", fail_gh)
     update.update()
     assert any(update.STAR_URL in message for message in output)
+
+
+def test_confirmed_star_does_not_consume_marker_and_later_unstar_prompts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    marker = tmp_path / "star-prompt.json"
+    calls: list[list[str]] = []
+    prompts: list[bool] = []
+    timeouts: list[float] = []
+    statuses = iter([0, 1])
+    monkeypatch.setattr(update.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(update.sys, "stdout", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(update, "_marker_path", lambda: marker)
+    monkeypatch.setattr(update.shutil, "which", lambda command: "/bin/gh")
+
+    def run(command: list[str], **kwargs: object) -> object:
+        calls.append(command)
+        timeout = kwargs["timeout"]
+        assert isinstance(timeout, float)
+        timeouts.append(timeout)
+        return SimpleNamespace(returncode=next(statuses))
+
+    monkeypatch.setattr(update.subprocess, "run", run)
+    monkeypatch.setattr(update, "_ask_to_star", lambda: prompts.append(True) or False)
+
+    update._offer_star()
+
+    assert not marker.exists()
+    assert prompts == []
+
+    update._offer_star()
+
+    assert marker.exists()
+    assert prompts == [True]
+    assert calls == [["gh", "api", update.STAR_ENDPOINT]] * 2
+    assert timeouts == [update.STAR_CHECK_TIMEOUT] * 2
+
+
+def test_existing_prompt_marker_skips_github_lookup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    marker = tmp_path / "star-prompt.json"
+    marker.write_text(json.dumps({update.MARKER_KEY: 123}), encoding="utf-8")
+    monkeypatch.setattr(update.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(update.sys, "stdout", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(update, "_marker_path", lambda: marker)
+    monkeypatch.setattr(update.shutil, "which", lambda command: "/bin/gh")
+    monkeypatch.setattr(
+        update.subprocess,
+        "run",
+        lambda *args, **kwargs: pytest.fail("existing marker must bypass GitHub lookup"),
+    )
+    monkeypatch.setattr(
+        update, "_ask_to_star", lambda: pytest.fail("existing marker must skip prompt")
+    )
+
+    update._offer_star()
+
+
+@pytest.mark.parametrize("result", [SimpleNamespace(returncode=1), OSError("gh failed")])
+def test_unstarred_or_unknown_status_still_prompts(
+    monkeypatch: pytest.MonkeyPatch, result: object
+) -> None:
+    calls: list[list[str]] = []
+    prompt_calls: list[bool] = []
+    monkeypatch.setattr(update.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(update.sys, "stdout", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(update, "_prompt_already_attempted", lambda path: False)
+    monkeypatch.setattr(update, "_record_prompt_attempt", lambda path: True)
+    monkeypatch.setattr(update.shutil, "which", lambda command: "/bin/gh")
+    monkeypatch.setattr(
+        update,
+        "_ask_to_star",
+        lambda: prompt_calls.append(True) or False,
+    )
+
+    def run(command: list[str], **kwargs: object) -> object:
+        calls.append(command)
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+    monkeypatch.setattr(update.subprocess, "run", run)
+
+    update._offer_star()
+
+    assert calls == [["gh", "api", update.STAR_ENDPOINT]]
+    assert prompt_calls == [True]
 
 
 @pytest.mark.parametrize(
@@ -206,6 +295,7 @@ def test_marker_errors_warn_and_skip(
 def test_star_uses_gh_and_missing_or_failed_gh_prints_url(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(update, "_prompt_already_attempted", lambda path: False)
     monkeypatch.setattr(update, "_record_prompt_attempt", lambda path: True)
     monkeypatch.setattr(update, "_ask_to_star", lambda: True)
     monkeypatch.setattr(update.sys, "stdin", SimpleNamespace(isatty=lambda: True))
@@ -222,7 +312,10 @@ def test_star_uses_gh_and_missing_or_failed_gh_prints_url(
 
     update._offer_star()
 
-    assert calls == [["gh", "api", "-X", "PUT", update.STAR_ENDPOINT]]
+    assert calls == [
+        ["gh", "api", update.STAR_ENDPOINT],
+        ["gh", "api", "-X", "PUT", update.STAR_ENDPOINT],
+    ]
     assert any(update.STAR_URL in message for message in output)
     monkeypatch.setattr(update.shutil, "which", lambda command: None)
     update._offer_star()
