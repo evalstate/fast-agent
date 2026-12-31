@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import pytest
+from acp import PROTOCOL_VERSION
 from acp.agent.router import build_agent_router
 from acp.exceptions import RequestError
 from acp.schema import AgentMessageChunk, SessionModeState, UserMessageChunk
@@ -99,6 +100,27 @@ async def test_initialize_does_not_advertise_mcp_servers_without_mcp_agents() ->
     assert mcp_capabilities is not None
     assert mcp_capabilities.http is False
     assert mcp_capabilities.sse is False
+
+
+@pytest.mark.asyncio
+async def test_initialize_keeps_supported_protocol_version() -> None:
+    server = _build_server(_build_instance(["main"]))
+
+    response = await server.initialize(protocol_version=PROTOCOL_VERSION)
+
+    assert response.protocol_version == PROTOCOL_VERSION
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requested_version", [0, PROTOCOL_VERSION + 1])
+async def test_initialize_negotiates_down_to_supported_protocol_version(
+    requested_version: int,
+) -> None:
+    server = _build_server(_build_instance(["main"]))
+
+    response = await server.initialize(protocol_version=requested_version)
+
+    assert response.protocol_version == PROTOCOL_VERSION
 
 
 def test_build_history_updates_maps_supported_message_roles() -> None:
