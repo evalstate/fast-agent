@@ -112,7 +112,8 @@ class BubblewrapEnvironment:
 
     async def read_text(self, path: str) -> str:
         return await self._filesystem(
-            "import sys; from pathlib import Path; sys.stdout.write(Path(sys.argv[1]).read_text())",
+            "import sys\n"
+            "with open(sys.argv[1], encoding='utf-8', newline='') as f: sys.stdout.write(f.read())",
             self.resolve_path(path),
         )
 

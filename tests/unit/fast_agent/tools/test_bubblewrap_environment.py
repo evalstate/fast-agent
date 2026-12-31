@@ -26,7 +26,7 @@ async def test_offline_workspace(
 ) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
-    (repo / "input").write_text("sample")
+    (repo / "input").write_bytes(b"sample\r\nsecond line\r\n")
     (tmp_path / "private").write_text("outside")
     monkeypatch.setenv("HOST_ONLY_SAMPLE", "private")
     env = build_environment(
@@ -43,7 +43,7 @@ async def test_offline_workspace(
             ):
                 pytest.skip(str(exc))
             raise
-        assert await env.read_text("input") == "sample"
+        assert await env.read_text("input") == "sample\r\nsecond line\r\n"
         with pytest.raises(OSError, match="escapes"):
             await env.read_text("../private")
         result = await env.execute(
