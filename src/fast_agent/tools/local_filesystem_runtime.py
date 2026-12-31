@@ -90,8 +90,8 @@ class LocalFilesystemRuntime(FilesystemRuntimeBase):
         )
 
     def set_working_directory(self, working_directory: Path | None) -> None:
-        """Update the base directory used for relative file paths."""
-        self._working_directory = working_directory
+        """Set the base for relative paths, or reset it to the configured root or process cwd."""
+        self._working_directory = working_directory or self._root_directory
 
     @property
     def working_directory(self) -> Path:

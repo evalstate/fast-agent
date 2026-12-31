@@ -1001,6 +1001,8 @@ async def test_optional_file_root_stays_fixed_across_cwd_changes(tmp_path: Path)
     runtime.set_working_directory(tmp_path)
     assert (await runtime.write_text_file({"path": "other.png", "content": "no"})).is_error
     assert outside.read_bytes() == _PNG_BYTES
+    runtime.set_working_directory(None)
+    assert not (await runtime.read_text_file({"path": "ok"})).is_error
     unrestricted = LocalFilesystemRuntime(logger, working_directory=root)
     assert not (await unrestricted.write_text_file({"path": "../new", "content": "ok"})).is_error
 
