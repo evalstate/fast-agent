@@ -80,6 +80,23 @@ change effort without rewriting earlier turns.
 On Responses, Codex and Copilot, attach audio as embedded WAV, MP3, M4A, WebM audio, or
 Ogg audio, not a remote URL. Astra's hosted video tool is a separate API feature.
 
+On the **Responses API and Codex OAuth**, GPT-6.3 Astra can also listen to audio
+returned by a tool. A local MCP server can return `AudioContent` or an embedded
+audio resource directly. With [PTC](../../guides/ptc.md), include the media
+handle in the program's final expression. Printing it only sends text.
+
+Try the local MCP demo from the repository root (no microphone or audio files needed):
+
+```bash
+uv run fast-agent go --isolated --ptc \
+  --model 'codexresponses.gpt-6.3-astra?reasoning=low' \
+  --stdio "python examples/multimodal/audio_server.py" \
+  -m "Call get_clip once. Return its media handle as the final sandbox expression. Listen to the clip and count the distinct sounds."
+```
+
+The clip contains three beeps. For an API key, use `responses.gpt-6.3-astra?reasoning=low`.
+To try direct tool calling, use `--no-ptc` and omit the sandbox instruction.
+
 Astra starts with a 272,000-token context budget on all three routes.
 With `?long_context=true`, the budget rises to 872,000 on Codex and
 1,050,000 on the Responses API (922,000 maximum input, 128,000 maximum output).
