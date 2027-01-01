@@ -19,6 +19,7 @@ from fast_agent.core.harness_tools import (
     harness_tools_enabled,
     set_harness_tools,
 )
+from fast_agent.core.internal_resources import read_internal_resource
 from fast_agent.mcp.aggregator_status import ServerStatus
 from fast_agent.mcp.helpers.content_helpers import get_text
 from fast_agent.mcp.mcp_aggregator import MCPAttachResult, MCPDetachResult
@@ -178,6 +179,7 @@ async def test_harness_tools_install_execute_and_disable() -> None:
     tools_entry = after_tools_heading.partition("\n- ")[0]
     assert tools_entry.endswith("\n  - list, view, cache, ptc")
     assert "AgentCard" in resource_text
+    assert resource_text == read_internal_resource("internal://fast-agent/agent-cards")
 
     for command, expected in (
         ("/commands mcp", "Usage: `/mcp"),
