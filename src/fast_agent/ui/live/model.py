@@ -752,6 +752,7 @@ class WorldStateSnapshot:
     version: str = ""
     latest_version: str = ""
     update_command: str = ""
+    show_support_link: bool = False
     service_tier: str | None = None
     service_tier_supported: bool = False
     web_search_supported: bool = False

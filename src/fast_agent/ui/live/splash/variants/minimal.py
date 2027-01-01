@@ -28,7 +28,7 @@ from fast_agent.ui.live.splash.core import (
 )
 from fast_agent.ui.live.splash.hints import pick_pairs
 from fast_agent.ui.live.splash.variants._minimal_data import FACES
-from fast_agent.ui.live.styles import sanitize_display_text
+from fast_agent.ui.live.styles import make_link_style, sanitize_display_text
 
 if TYPE_CHECKING:
     from fast_agent.ui.live.splash.core import Palette
@@ -43,7 +43,7 @@ LEAVE_CHOICES = ("evaporate", "fall")
 
 # Shown only in the playground when ``notice=update`` and no real update data was supplied.
 SAMPLE_LATEST = "0.9.26"
-SAMPLE_UPDATE_COMMAND = "uv tool install -U fast-agent-mcp"
+SAMPLE_UPDATE_COMMAND = "fast-agent update"
 
 # Fraction of the entrance each dot spends in flight.
 FLIGHT = 0.3
@@ -257,6 +257,7 @@ def render_startup_lines(
     version: str = "",
     latest_version: str = "",
     update_command: str = "",
+    show_support_link: bool = False,
     cwd: str = "",
     herdr_terminal_id: str | None = None,
     no_color: bool = False,
@@ -279,6 +280,19 @@ def render_startup_lines(
         named=True,
         ascii_only=ascii_only,
     )
+    if show_support_link and not latest_version:
+        prefix = "  -  " if ascii_only else "  ·  ★ "
+        for label in ("Support fast-agent by starring on GitHub", "Star on GitHub"):
+            if cell_len(header.plain + prefix + label) <= avail:
+                header.append(prefix, style=palette.muted)
+                header.append(
+                    label,
+                    style=make_link_style(
+                        "https://github.com/evalstate/fast-agent", no_color=no_color
+                    ),
+                )
+                break
+
     keys = _key_list(palette, avail, multiline=multiline)
     if max_rows is not None and 2 + len(keys) > max_rows:
         keys = _key_strip(palette, avail, multiline=multiline)

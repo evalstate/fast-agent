@@ -45,6 +45,24 @@ def test_render_startup_lines_wide_with_update_notice() -> None:
     assert all(cell_len(p) <= 90 for p in plains)
 
 
+def test_support_link_fits_header_and_defers_to_release_news() -> None:
+    from fast_agent.ui.live.stream_renderer import render_text_ansi16
+
+    for cols in (90, 48):
+        header = render_startup_lines(cols=cols, version="0.12.0", show_support_link=True)[0]
+        assert "GitHub" in header.plain
+        assert cell_len(header.plain) <= cols
+        assert "https://github.com/evalstate/fast-agent" in render_text_ansi16(header)
+
+    narrow = render_startup_lines(cols=24, version="0.12.0", show_support_link=True)
+    assert narrow[0].plain.strip() == "fast-agent 0.12.0"
+    update = render_startup_lines(
+        cols=120, version="0.12.0", latest_version="0.12.1", show_support_link=True
+    )
+    assert "0.12.1 available" in update[0].plain
+    assert "GitHub" not in update[0].plain
+
+
 def test_startup_shortcuts_match_multiline_mode() -> None:
     lines = render_startup_lines(cols=90, multiline=True)
     assert any("ctrl+j" in line.plain and "send" in line.plain for line in lines)
@@ -110,7 +128,7 @@ def test_drain_queued_startup_notices_extracts_release_update_without_duplicatin
     _drain_queued_startup_notices(reducer)
 
     assert store.world.latest_version == "0.10.70"
-    assert store.world.update_command == "uv tool install -U fast-agent-mcp"
+    assert store.world.update_command == "fast-agent update"
     notice_texts = [n.message for n in store.pre_turn_notices]
     assert not any("0.10.70 is available" in msg for msg in notice_texts)
     assert any("Plugin updates:" in msg for msg in notice_texts)
@@ -124,6 +142,7 @@ async def test_stream_session_startup_screen_shows_initially_and_disappears_on_f
     store = SessionActivityStore()
     reducer = ActivityReducer(store)
     store.world.version = "0.10.69"
+    store.world.show_support_link = True
 
     store.world.exec_cwd = "/work/project"
     out = io.StringIO()
@@ -149,6 +168,8 @@ async def test_stream_session_startup_screen_shows_initially_and_disappears_on_f
         await asyncio.sleep(0.05)
         initial_frame = strip_ansi(out.getvalue())
         assert "fast-agent 0.10.69" in initial_frame
+        assert "Support fast-agent by starring on GitHub" in initial_frame
+        assert "https://github.com/evalstate/fast-agent" in out.getvalue()
         assert initial_frame.index("all shortcuts") < initial_frame.index("cwd: /work/project")
         assert "herdr:" not in initial_frame
         assert store.show_startup_screen is True
@@ -205,6 +226,13 @@ async def test_workbench_startup_screen_shows_initially_and_disappears_on_first_
         store.world.exec_cwd = "/work/agent"
         app.sync_from_store()
         assert "cwd: /work/agent" in str(startup_widgets[0].render())
+
+        store.world.latest_version = ""
+        app.sync_from_store()
+        assert "GitHub" not in str(startup_widgets[0].render())
+        store.world.show_support_link = True
+        app.sync_from_store()
+        assert "Support fast-agent by starring on GitHub" in str(startup_widgets[0].render())
 
         await pilot.press("h", "i", "enter")
         await pilot.pause(0.1)

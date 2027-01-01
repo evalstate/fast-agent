@@ -780,6 +780,19 @@ async def run_live_interactive(
             glyph_mode=tui_settings.glyphs,
             disclosure=tui_settings.detail,
         )
+        # Count once, after history hydration, not on redraws or view switches.
+        # Don't use up the invitation if the startup header won't be visible.
+        if (
+            store.show_startup_screen
+            and not pending_prompt.strip()
+            and shared_stream_renderer.cols >= 48
+        ):
+            from fast_agent.cli.support_notice import record_live_start
+
+            store.world.show_support_link = record_live_start(
+                store.world.version, update_available=bool(store.world.latest_version)
+            )
+
         from fast_agent.ui.prompt.completion_adapter import CompletionAdapter
 
         loop = asyncio.get_running_loop()

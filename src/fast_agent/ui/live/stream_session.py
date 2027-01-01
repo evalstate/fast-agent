@@ -1148,6 +1148,7 @@ class StreamSession(ScrollbackTerminal):
             version=world.version,
             latest_version=world.latest_version,
             update_command=world.update_command,
+            show_support_link=world.show_support_link,
             cwd=world.exec_cwd or world.cwd,
             herdr_terminal_id=world.herdr_terminal_id,
             no_color=self.renderer._no_color,

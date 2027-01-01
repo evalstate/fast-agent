@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -224,13 +225,28 @@ def _resolve_request_update_notice(
         disabled=no_update_check,
     ):
         return None
+
+    if not os.getenv("CI") and sys.stdin.isatty() and sys.stdout.isatty():
+        from fast_agent.cli.support_notice import support_notice_home
+        from fast_agent.config import resolve_global_plugin_home_path
+
+        # Use the user's global home, not a project-specific --home or --workspace.
+        try:
+            global_home = resolve_global_plugin_home_path(
+                fast_agent_home=context_payload.get("original_fast_agent_home"),
+                home=Path.home(),
+                cwd=Path.cwd(),
+            )
+        except (OSError, RuntimeError):
+            global_home = None
+        token = support_notice_home.set(global_home)
+        ctx.call_on_close(lambda: support_notice_home.reset(token))
+
     return check_for_update_notice(home=home, plugin_roots=default_plugin_roots(home))
 
 
 def _maybe_offer_recommended_plugins(ctx: typer.Context, request: AgentRunRequest) -> None:
     """First interactive run only: offer the recommended plugin bundle (asked once)."""
-    import sys
-
     if not request.is_repl or request.quiet or request.no_home or os.getenv("CI"):
         return
     if ensure_context_object(ctx).get("no_update_check") is True:

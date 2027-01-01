@@ -67,6 +67,7 @@ _COMMANDS = {
     "export": _CommandSpec("Export persisted session traces."),
     "session": _CommandSpec("Maintain persisted sessions."),
     "check": _CommandSpec("Check and diagnose FastAgent configuration", module="check_config"),
+    "update": _CommandSpec("Upgrade the fast-agent CLI using uv."),
     "cards": _CommandSpec("Manage card packs (list/add/remove/update/publish)."),
     "plugins": _CommandSpec("Manage command plugins (list/add/remove/update)."),
     "skills": _CommandSpec(
