@@ -110,6 +110,13 @@ class InferenceTiming(BaseModel):
 class TurnUsage(BaseModel):
     """Canonical usage observation for one completed provider inference."""
 
+    _merged_subagent: bool = PrivateAttr(default=False)
+
+    @property
+    def merged_subagent(self) -> bool:
+        """A copy in a parent's total, not an inference on the parent's context."""
+        return self._merged_subagent
+
     provider: Provider
     upstream_provider: str | None = None
     usage_schema: UsageSchema
@@ -676,6 +683,15 @@ class UsageAccumulator(BaseModel):
         request = _request_usage.get()
         return request if request is not None and request.source is self else None
 
+    def add_subagent_turn(self, turn: TurnUsage, subtotal: UsageAccumulator) -> None:
+        """Include delegated spend in totals, not in context or active request metrics."""
+        merged = turn.model_copy(deep=True)
+        merged._merged_subagent = True
+        self.turns.append(merged)
+        direct = turn.model_copy(deep=True)
+        direct._merged_subagent = False
+        subtotal.add_turn(direct)
+
     def add_turn(self, turn: TurnUsage) -> None:
         if not turn.discarded:
             self._context_estimate = None
@@ -708,7 +724,7 @@ class UsageAccumulator(BaseModel):
         if self._context_estimate is not None:
             return self._context_estimate
         for turn in reversed(self.turns):
-            if not turn.discarded:
+            if not turn.discarded and not turn.merged_subagent:
                 return turn.context_tokens if turn.context_tokens is not None else turn.total
         return None
 

@@ -19,6 +19,7 @@ from fast_agent.session.locking import SessionLockStore
 from fast_agent.session.snapshot import StoredSession
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from datetime import datetime
     from pathlib import Path
 
@@ -296,7 +297,7 @@ def collect_hc_child_usage_rollups(
             child_cost = usage.cost_usd
             if child_cost is None:
                 # Providers that do not report cost are priced from the catalog.
-                child_cost = aggregate_priced_attempts(_hc_child_attempts(child)).cost_usd
+                child_cost = aggregate_priced_attempts(_child_attempts(child)).cost_usd
             if child_cost is None:
                 cost_complete = False
             else:
@@ -405,10 +406,10 @@ def _parse_history_usage_attempts(history_path: "Path") -> tuple[TurnUsage, ...]
     return tuple(attempts)
 
 
-def _hc_child_attempts(
+def _child_attempts(
     child: SessionLike, snapshot: "SessionSnapshot | None" = None
 ) -> tuple[TurnUsage, ...]:
-    """Provider attempts across every agent history file of one ``hc`` child."""
+    """Provider attempts across every agent history file of one child session."""
     if snapshot is None:
         snapshot = _snapshot_of(child)
     try:
@@ -433,10 +434,31 @@ def _hc_child_attempts(
     return tuple(attempts)
 
 
+def collect_subagent_attempts(
+    parent: Session, parent_agent_names: Collection[str]
+) -> dict[str, list[TurnUsage]]:
+    """Read direct built-in subagents once, grouped by their invoking agent.
+
+    HC workers have independent ledgers. The returned attempts share the history
+    cache and must be copied before adding them to an agent's usage.
+    """
+    by_agent: dict[str, list[TurnUsage]] = {}
+    for child in parent.manager.list_child_sessions(parent):
+        link = child.snapshot.execution.child_link
+        if (
+            link is not None
+            and link.tool_name == "subagent"
+            and link.parent_session_id == parent.session_id
+            and link.parent_agent_name in parent_agent_names
+        ):
+            by_agent.setdefault(link.parent_agent_name, []).extend(_child_attempts(child))
+    return by_agent
+
+
 def _hc_child_usage_ledger(child: SessionLike) -> UsageLedger | None:
     snapshot = _snapshot_of(child)
     link = snapshot.execution.child_link
-    attempts = _hc_child_attempts(child, snapshot)
+    attempts = _child_attempts(child, snapshot)
     if not attempts:
         return None
 
@@ -560,7 +582,7 @@ def collect_hc_child_ledger_snapshots(
                 child_session_id=child.session_id,
                 display_name=display_name,
                 running=running,
-                attempts=_hc_child_attempts(child, snapshot),
+                attempts=_child_attempts(child, snapshot),
                 harness="fast-agent",
             )
         )

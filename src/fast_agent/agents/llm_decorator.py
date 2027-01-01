@@ -730,6 +730,10 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
             return
 
         for turn in source_usage.turns:
+            if isinstance(turn, TurnUsage) and turn.merged_subagent:
+                # A detached tool clone can itself have run built-in subagents.
+                target_usage.add_subagent_turn(turn, self._subagent_usage_accumulator)
+                continue
             try:
                 target_usage.add_turn(turn.model_copy(deep=True))
             except AttributeError:
@@ -740,12 +744,12 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         """Merge child usage into totals while retaining a delegated subtotal."""
 
         source_usage = other.usage_accumulator
-        if source_usage is None:
+        target_usage = self.usage_accumulator
+        if source_usage is None or target_usage is None:
             return
 
-        self.merge_usage_from(other)
         for turn in source_usage.turns:
-            self._subagent_usage_accumulator.add_turn(turn.model_copy(deep=True))
+            target_usage.add_subagent_turn(turn, self._subagent_usage_accumulator)
 
     @property
     def subagent_usage_accumulator(self) -> UsageAccumulator:

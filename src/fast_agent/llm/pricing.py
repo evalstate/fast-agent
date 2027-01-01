@@ -728,12 +728,20 @@ def price_turn_usage(attempt: TurnUsage, *, catalog: PricingCatalog | None = Non
     )
 
 
-def aggregate_priced(priced: Iterable[PricedAttempt]) -> PricedRollup:
-    """Roll up already-priced attempts."""
+def aggregate_priced(priced: Iterable[PricedAttempt | PricedRollup]) -> PricedRollup:
+    """Roll up disjoint attempts or subtotals, preserving unknown and free calls."""
     total = 0.0
     priced_calls = unpriced_calls = paid_calls = 0
     is_approx = False
     for item in priced:
+        if isinstance(item, PricedRollup):
+            priced_calls += item.priced_calls
+            unpriced_calls += item.unpriced_calls
+            total += item.cost_usd or 0.0
+            if item.status in ("priced", "partial"):
+                paid_calls += 1
+                is_approx |= item.is_approx
+            continue
         if item.cost_usd is None:
             unpriced_calls += 1
             continue

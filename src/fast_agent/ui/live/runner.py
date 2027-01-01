@@ -306,7 +306,9 @@ def _record_turn_usage_hops(
 ) -> None:
     usage = agent_usage_accumulator(agent)
     if usage is not None:
-        reducer.record_provider_attempts(usage.turns[start_offset:], agent_name=agent_name)
+        reducer.record_provider_attempts(
+            [a for a in usage.turns[start_offset:] if not a.merged_subagent], agent_name=agent_name
+        )
 
 
 logger = get_logger(__name__)
@@ -347,6 +349,7 @@ def _finalize_turn_telemetry(
     sub_turns_before: int,
     session_manager: SessionManager | None,
     watermarks_by_session: dict[str, ReceiptWatermark],
+    previous_message: Any | None = None,
 ) -> None:
     """Build one receipt across the main agent, subagents and hc workers."""
     from fast_agent.llm.turn_summary import build_turn_summary
@@ -356,7 +359,8 @@ def _finalize_turn_telemetry(
     sub_usage = getattr(agent_after, "subagent_usage_accumulator", None)
     all_main_attempts = main_usage.turns if main_usage is not None else ()
     all_sub_attempts = sub_usage.turns if sub_usage is not None else ()
-    main_turn_attempts = all_main_attempts[turns_before:]
+    # Offsets refer to the inclusive parent ledger, not its filtered view.
+    main_turn_attempts = [a for a in all_main_attempts[turns_before:] if not a.merged_subagent]
     sub_turn_attempts = all_sub_attempts[sub_turns_before:]
     if not (main_turn_attempts or sub_turn_attempts or hc_children):
         return
@@ -376,9 +380,10 @@ def _finalize_turn_telemetry(
 
     summary = build_turn_summary(
         main_turn_attempts=main_turn_attempts,
-        all_main_attempts=all_main_attempts,
+        all_main_attempts=[a for a in all_main_attempts if not a.merged_subagent],
         subagent_turn_attempts=sub_turn_attempts,
         all_subagent_attempts=all_sub_attempts,
+        session_workers=store.world.worker_totals or None,
         hc_children=hc_children,
         watermark=wm,
         advance_watermark=True,
@@ -391,7 +396,20 @@ def _finalize_turn_telemetry(
     )
     reducer.set_pending_turn_summary(summary)
     if cur_session is not None and hasattr(cur_session, "persist_receipt_watermark"):
-        cur_session.persist_receipt_watermark(wm.to_dict())
+        # History can already be saved by now. Only an exact, new assistant
+        # message can anchor a receipt; never bill a failed send to the prior turn.
+        last = turn_messages[-1] if turn_messages else None
+        turn = None
+        if (
+            summary.delegated
+            and active_turn is not None
+            and last is not None
+            and last is not previous_message
+            and last.role == "assistant"
+            and last.timestamp is not None
+        ):
+            turn = (active_turn.agent_name, last, summary.costs())
+        cur_session.persist_receipt_watermark(wm.to_dict(), turn=turn)
 
 
 @dataclass(slots=True)
@@ -566,9 +584,9 @@ async def run_live_interactive(
         turns_before = len(usage_acc.turns) if usage_acc is not None else 0
         sub_acc = getattr(agent, "subagent_usage_accumulator", None)
         sub_turns_before = len(sub_acc.turns) if sub_acc is not None else 0
-        history_before = (
-            len(getattr(agent, "message_history", ()) or ()) if agent is not None else 0
-        )
+        history = getattr(agent, "message_history", ()) or ()
+        history_before = len(history)
+        previous_message = history[-1] if history else None
 
         sid, stitle = _current_session_meta(session_manager, harness_session)
         previous_children = reducer.sync_world_from_provider(
@@ -631,6 +649,7 @@ async def run_live_interactive(
                     sub_turns_before=sub_turns_before,
                     session_manager=eff_sm,
                     watermarks_by_session=watermarks_by_session,
+                    previous_message=previous_message,
                 )
             except Exception:
                 logger.debug(

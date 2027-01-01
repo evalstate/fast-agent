@@ -592,6 +592,34 @@ def inspecting_factory(created: list[InspectingLLM]) -> Callable[..., FastAgentL
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_detached_agent_merges_its_own_subagent_into_the_template_subtotal() -> None:
+    template = McpAgent(
+        AgentConfig("template", model="passthrough", subagents=True, instruction="Assist"),
+        context=Context(server_registry=ServerRegistry()),
+    )
+    try:
+        await template.attach_llm(inspecting_factory([]))
+        clone = await template.spawn_detached_instance(name="template[tool]")
+        try:
+            # Installing on the clone (rather than inheriting the template's
+            # tool) means the subagent records its usage on the clone.
+            await rebuild_agent_instruction(clone)
+            result = await clone.call_tool(SUBAGENT_TOOL_NAME, {"message": "inspect"})
+            assert not result.is_error
+            assert len(clone.subagent_usage_accumulator.turns) == 1
+        finally:
+            await ToolAgent._shutdown_agent_tool_clone(template, clone)
+
+        total = template.usage_accumulator
+        assert total is not None and len(total.turns) == 1
+        assert total.current_context_tokens is None
+        assert [a.total for a in template.subagent_usage_accumulator.turns] == [5]
+    finally:
+        await template.shutdown()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_subagent_inherits_tools_without_recursion_or_parent_hooks() -> None:
     async def read_note() -> str:
         return "note"

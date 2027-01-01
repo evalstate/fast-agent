@@ -12,6 +12,7 @@ from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.interfaces import AgentBackedToolProvider
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.request_params import RequestParams
+from fast_agent.llm.usage_tracking import UsageAccumulator
 from fast_agent.mcp.prompts.prompt_load import (
     load_prompt,
     load_transcript_into_agent,
@@ -35,6 +36,7 @@ from .snapshot import (
     load_session_snapshot,
     set_session_receipt_watermark,
 )
+from .subagent_runs import collect_subagent_attempts
 
 if TYPE_CHECKING:
     from fast_agent.config import MCPServerSettings
@@ -240,6 +242,9 @@ class SessionHydrator:
                 policy=effective_policy,
                 state=state,
             )
+
+        if effective_policy.restore_usage and not isinstance(session, StoredSession):
+            await self._restore_subagent_usage(session, agents, state)
 
         active_agent = self._resolve_active_agent(
             snapshot=snapshot,
@@ -524,6 +529,39 @@ class SessionHydrator:
         if policy.restore_usage:
             return rehydrate_usage_from_history(agent, messages)
         return None
+
+    @staticmethod
+    async def _restore_subagent_usage(
+        session: Session, agents: Mapping[str, AgentProtocol], state: _HydrationState
+    ) -> None:
+        # Parent history contains only the agent's own attempts. Restore delegates
+        # only for ledgers that were replaced by this hydration.
+        ledgers: dict[str, tuple[UsageAccumulator, UsageAccumulator]] = {}
+        for name in state.loaded_agents:
+            agent = agents[name]
+            total = agent.usage_accumulator
+            subtotal = getattr(agent, "subagent_usage_accumulator", None)
+            if isinstance(total, UsageAccumulator) and isinstance(subtotal, UsageAccumulator):
+                subtotal.reset()
+                ledgers[name] = (total, subtotal)
+        if not ledgers:
+            return
+
+        try:
+            attempts = await asyncio.to_thread(collect_subagent_attempts, session, ledgers.keys())
+        except OSError as exc:
+            state.warnings.append(
+                SessionHydrationWarning(
+                    code="subagent-usage-load-failed",
+                    message=f"Failed to restore subagent usage: {exc}",
+                )
+            )
+            return
+
+        for name, turns in attempts.items():
+            total, subtotal = ledgers[name]
+            for turn in turns:
+                total.add_subagent_turn(turn, subtotal)
 
     @staticmethod
     def _restore_agent_prompt(

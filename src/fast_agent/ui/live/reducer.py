@@ -80,6 +80,7 @@ if TYPE_CHECKING:
     from rich.text import Text
 
     from fast_agent.event_progress import ProgressEvent
+    from fast_agent.llm.turn_summary import TurnCosts
     from fast_agent.llm.usage_tracking import TurnUsage, UsageAccumulator
     from fast_agent.mcp.stdio_startup import StdioStartupProgress
     from fast_agent.ptc.transcript import ChildSnapshot
@@ -2230,6 +2231,8 @@ class ActivityReducer:
         notify: bool = True,
     ) -> None:
         self.clear_transcript(notify=False)
+        if session_manager is not None:
+            self._session_manager = session_manager
         agent = _resolve_provider_agent(prompt_provider, agent_name)
         history: Sequence[Any] | None = None
         if isinstance(agent, _MessageHistoryBoundary):
@@ -2248,6 +2251,7 @@ class ActivityReducer:
         self,
         *,
         receipt: TurnReceiptItem | None = None,
+        restored_costs: TurnCosts | None = None,
         exit_code: int = 0,
         cancelled: bool = False,
         error_summary: str | None = None,
@@ -2404,6 +2408,8 @@ class ActivityReducer:
             if message.source == "user":
                 message.new_turn_only = True
 
+        if restored_costs is not None:
+            restored_costs.apply_to(receipt)
         turn.receipt = receipt
         turn.ended_at = now
         turn.exit_code = exit_code
@@ -4212,6 +4218,7 @@ class ActivityReducer:
         world.total_cost_status = "unpriced"
         world.total_cost_is_approx = False
         world.unpriced_calls = 0
+        world.worker_totals = ()
         self._last_hop_by_agent_model.clear()
 
     def _sync_session_usage(
@@ -4221,25 +4228,29 @@ class ActivityReducer:
         agent_name: str,
         session_manager: Any | None,
     ) -> tuple[HcChildLedgerSnapshot, ...]:
-        from fast_agent.llm.pricing import aggregate_priced_attempts
+        from fast_agent.llm.turn_summary import session_totals, session_worker_totals
         from fast_agent.session.subagent_runs import collect_hc_child_ledger_snapshots
 
         children = collect_hc_child_ledger_snapshots(session_manager, parent_agent_name=agent_name)
         subagent_usage = getattr(agent, "subagent_usage_accumulator", None)
-        attempts = [
-            *getattr(usage, "turns", ()),
-            *getattr(subagent_usage, "turns", ()),
-            *(attempt for child in children for attempt in child.attempts),
-        ]
-        price = aggregate_priced_attempts(attempts)
+        main = [a for a in getattr(usage, "turns", ()) if not a.merged_subagent]
+        receipts = (
+            entry
+            for turn in self.store.turns
+            if turn.agent_name == agent_name and not turn.is_command_turn and turn.receipt
+            for entry in turn.receipt.delegated
+        )
+        workers = session_worker_totals(children, getattr(subagent_usage, "turns", ()), receipts)
+        price, tokens = session_totals(main, workers)
         world = self.store.world
-        world.total_input_tokens = sum(attempt.prompt.total or 0 for attempt in attempts)
-        world.total_cached_tokens = sum(attempt.prompt.cache_read or 0 for attempt in attempts)
-        world.total_output_tokens = sum(attempt.completion.total or 0 for attempt in attempts)
+        world.total_input_tokens = tokens.input_tokens
+        world.total_cached_tokens = tokens.cached_input_tokens
+        world.total_output_tokens = tokens.output_tokens
         world.total_cost_usd = price.cost_usd or 0.0
         world.total_cost_status = price.status
         world.total_cost_is_approx = price.is_approx
         world.unpriced_calls = price.unpriced_calls
+        world.worker_totals = workers
         return children
 
     def sync_cache_warmer(self, warmer: Any) -> None:
@@ -4619,6 +4630,7 @@ class ActivityReducer:
         from fast_agent.mcp.tool_result_metadata import get_tool_result_media_preview
         from fast_agent.ptc.context_blocks import user_authored_text
         from fast_agent.ptc.transcript import SandboxResult
+        from fast_agent.session.snapshot import SessionSnapshot
         from fast_agent.ui.terminal_images import extract_image_render_items
 
         def _extract_clean_text(message: Any) -> tuple[str, list[str]]:
@@ -4731,6 +4743,22 @@ class ActivityReducer:
                 tool_names=tool_names,
             )
 
+        # Hydration replays main hops, not worker ledgers. Match only the
+        # terminal assistant message, never a position that compaction can shift.
+        session = getattr(self._session_manager, "current_session", None)
+        snapshot = getattr(session, "snapshot", None)
+        costs = (
+            snapshot.turn_costs_for_history(agent_name, messages)
+            if isinstance(snapshot, SessionSnapshot)
+            else {}
+        )
+        last_costs = None
+
+        def _seal(*, cancelled: bool = False) -> None:
+            nonlocal last_costs
+            self.end_turn(cancelled=cancelled, restored_costs=last_costs)
+            last_costs = None
+
         for msg_idx, msg in enumerate(messages):
             channels = getattr(msg, "channels", None)
             tool_loop_input = (
@@ -4741,7 +4769,7 @@ class ActivityReducer:
                     self.record_mcp_wake_delivery(msg)
                 else:
                     if self.store.active_turn is not None:
-                        self.end_turn()
+                        _seal()
                     self.begin_wake_turn(msg, agent_name=agent_name)
                 _record_blocks_images(msg.content)
                 continue
@@ -4818,7 +4846,7 @@ class ActivityReducer:
                                 mid_turn_continuation = True
                             break
                     if self.store.active_turn is not None and not mid_turn_continuation:
-                        self.end_turn()
+                        _seal()
                     comp_meta: dict[str, Any] = {}
                     for raw_c in _extract_text_blocks(channels.get(FAST_AGENT_COMPACTION_CHANNEL)):
                         try:
@@ -4876,7 +4904,7 @@ class ActivityReducer:
                         self.append_mid_turn_input(text)
                     else:
                         if self.store.active_turn is not None:
-                            self.end_turn()
+                            _seal()
                         self.begin_turn(text, agent_name=agent_name, attachments=attachments)
                     _record_blocks_images(getattr(msg, "content", None))
             elif role == "assistant":
@@ -4962,6 +4990,8 @@ class ActivityReducer:
                             )
 
                 _restore_hop_metrics(msg, triggered_tools)
+                if costs:
+                    last_costs = costs.get(msg_idx)
 
         try:
             from fast_agent.ui.prompt.status_bar.alert_flags import (
@@ -4982,7 +5012,7 @@ class ActivityReducer:
                 )
                 for it in self.store.active_turn.items
             )
-            self.end_turn(cancelled=has_unanswered_tool)
+            _seal(cancelled=has_unanswered_tool)
 
     def record_typed_tool_search_hits(self, search: ToolSearchSummary, result_text: str) -> None:
         # Diagnostics echo the query or server, which may itself contain signature lines.

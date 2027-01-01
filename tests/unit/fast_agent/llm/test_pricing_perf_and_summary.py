@@ -384,6 +384,11 @@ def test_rollup_statuses() -> None:
     # Priced + unpriced is a lower bound, never a fabricated total.
     assert rollup(paid, approx, unknown) == pricing.PricedRollup(6.0, "partial", True, 2, 1, 3)
     assert rollup(gift, unknown).cost_usd is None
+    # A restored worker subtotal is equivalent to its original provider calls.
+    assert pricing.aggregate_priced([rollup(paid), rollup(approx, unknown), rollup(gift)]) == (
+        rollup(paid, approx, unknown, gift)
+    )
+    assert pricing.aggregate_priced([rollup(gift), rollup(unknown)]) == rollup(gift, unknown)
 
 
 def test_hy41_flash_prices_only_deepinfra_on_hf() -> None:

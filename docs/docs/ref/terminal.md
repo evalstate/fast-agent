@@ -171,6 +171,13 @@ includes the main agent, each named `hc` worker and in-process subagents
 grouped together. Indented rows break down that total; don't add them again.
 Workers that span turns contribute only their new calls to each turn.
 
+Resuming a session restores the saved breakdown. Older sessions and
+compacted histories may lack per-turn attribution. In that case, the
+**Worker totals** section shows worker and subagent usage for the whole
+session. Those costs are already included in the session total. If a worker
+ledger goes missing or shrinks, the total retains the costs already recorded
+on that worker’s turn receipts.
+
 For local `hc` workers, the row names the harness and worker, for example
 `fast-agent · review`, `Claude · tests` or `Codex · build`. In a saved Live
 session, fast-agent can also meter `claude` and `codex` launched directly

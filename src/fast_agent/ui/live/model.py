@@ -10,6 +10,7 @@ from fast_agent.core.logging.logger import get_logger
 from fast_agent.human_input.elicitation_validation import (
     ElicitationFieldSpec as ElicitationFieldSpec,  # noqa: TC001
 )
+from fast_agent.llm.turn_summary import DelegatedReceiptEntry as DelegatedReceiptEntry  # noqa: TC001
 from fast_agent.ptc.transcript import ToolSearchSummary as ToolSearchSummary  # noqa: TC001
 from fast_agent.ui.live.hc_parser import (
     HcCommandKind as HcCommandKind,
@@ -496,24 +497,6 @@ class ImageBlockItem:
     role: Literal["user", "assistant"] = "assistant"
 
 
-@dataclass(frozen=True, slots=True)
-class DelegatedReceiptEntry:
-    """Per-worker or subagent attribution row for the end-of-turn receipt."""
-
-    kind: Literal["subagent", "hc"]
-    name: str
-    cost_usd: float | None = None
-    cost_status: Literal["priced", "partial", "unpriced", "free"] = "unpriced"
-    cost_is_approx: bool = False
-    input_tokens: int = 0
-    output_tokens: int = 0
-    running: bool = False
-    count: int = 1
-    calls: int = 0
-    cached_input_tokens: int = 0
-    harness: str | None = None
-
-
 @dataclass(slots=True)
 class TurnReceiptItem:
     """Compact end-of-turn receipt sealing a turn (tokens, context, perf, cost & delegated rollup)."""
@@ -802,6 +785,7 @@ class WorldStateSnapshot:
     total_cost_status: Literal["priced", "partial", "unpriced", "free"] = "unpriced"
     total_cost_is_approx: bool = False
     unpriced_calls: int = 0
+    worker_totals: tuple[DelegatedReceiptEntry, ...] = ()
     cache_warm_remaining_s: float | None = None
     cache_warm_state: Literal["off", "active", "failed"] = "off"
     cache_warm_lapses_at: float | None = None

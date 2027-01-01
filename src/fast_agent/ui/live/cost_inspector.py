@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import TYPE_CHECKING
 
 from rich.style import Style
@@ -13,6 +14,7 @@ from fast_agent.ui.live.status_bar import _fit_line, _fmt_tokens, _join_left_rig
 from fast_agent.ui.live.styles import resolve_style, sanitize_display_text
 
 if TYPE_CHECKING:
+    from fast_agent.llm.turn_summary import DelegatedReceiptEntry
     from fast_agent.ui.live.model import SessionActivityStore, TurnRecord
     from fast_agent.ui.live.styles import GlyphSet
 
@@ -28,6 +30,24 @@ def turn_cost(turn: TurnRecord) -> str:
     return format_cost(
         sum(known) if known else None, status, any(h.cost_is_approx for h in turn.hops)
     )
+
+
+def _session_workers(store: SessionActivityStore) -> tuple[DelegatedReceiptEntry, ...]:
+    """Show whole worker ledgers when receipts cannot account for all their calls."""
+    workers = store.world.worker_totals
+    if not workers:
+        return ()
+
+    # A recorded zero-call row also covers a pending or unavailable worker.
+    covered: Counter[str | None] = Counter()
+    for turn in store.turns:
+        if turn.is_command_turn or not turn.receipt:
+            continue
+        for entry in turn.receipt.delegated:
+            covered[entry.child_session_id] += entry.calls
+    if all(covered.get(row.child_session_id, -1) >= row.calls for row in workers):
+        return ()
+    return workers
 
 
 def render_cost(
@@ -63,9 +83,42 @@ def render_cost(
             summary = f"  {_fmt_tokens(incoming)} in · {_fmt_tokens(cached)} cached · {_fmt_tokens(outgoing)} out"
             lines.append(_fit_line(Text(summary, muted), cols))
 
-    lines.append(Text())
+    def delegated_rows(children: tuple[DelegatedReceiptEntry, ...], *, indent: bool) -> None:
+        for index, child in enumerate(children):
+            branch = glyphs.tree_last if index == len(children) - 1 else glyphs.tree_mid
+            child_name = sanitize_display_text(child.name, preserve_newlines=False)
+            ledger = Text(f"  {branch} " if indent else "", muted)
+            if child.harness and (harness := HARNESSES.get(child.harness)):
+                color = None if no_color else harness.color
+                ledger.append(harness.title, Style(color=color, bold=True, dim=False))
+                ledger.append(f" · {child_name}")
+            else:
+                ledger.append(f"hc:{child_name}" if child.kind == "hc" else "subagents")
+            price = format_cost(child.cost_usd, child.cost_status, child.cost_is_approx)
+            if child.running and not child.calls:
+                price = "pending"
+            elif child.kind == "hc" and not child.calls:
+                # No observation is different from a call with zero tokens.
+                values = columns("—", "—", "—", "—", "unavailable")
+                lines.append(_join_left_right(ledger, Text(values, muted), cols=cols))
+                continue
+            row(
+                ledger,
+                child.calls,
+                child.input_tokens,
+                child.cached_input_tokens,
+                child.output_tokens,
+                price,
+            )
+
     header = columns("calls", "input", "cached", "output", "cost")
-    lines.append(_join_left_right(Text("Turn · agent", muted), Text(header, muted), cols=cols))
+    workers = _session_workers(store)
+    if workers:
+        lines.append(Text())
+        lines.append(_fit_line(Text("Worker totals · included in session", strong), cols))
+        lines.append(_join_left_right(Text("Worker", muted), Text(header, muted), cols=cols))
+        delegated_rows(workers, indent=False)
+
     has_turns = False
     has_delegates = False
     for turn in reversed(store.turns):
@@ -74,7 +127,12 @@ def render_cost(
         children = receipt.delegated if receipt else ()
         if turn.is_command_turn or not (hops or children):
             continue
-        has_turns = True
+        if not has_turns:
+            lines.append(Text())
+            lines.append(
+                _join_left_right(Text("Turn · agent", muted), Text(header, muted), cols=cols)
+            )
+            has_turns = True
         name = sanitize_display_text(turn.agent_name, preserve_newlines=False)
         label = f"{turn.turn_number} · {name}"
         if not receipt:
@@ -108,34 +166,9 @@ def render_cost(
                 receipt.main_cost_usd, receipt.main_cost_status, receipt.main_cost_is_approx
             )
             row(Text(f"  {glyphs.tree_mid} main", muted), *main, main_cost)
-        for index, child in enumerate(children):
-            branch = glyphs.tree_last if index == len(children) - 1 else glyphs.tree_mid
-            child_name = sanitize_display_text(child.name, preserve_newlines=False)
-            ledger = Text(f"  {branch} ", muted)
-            if child.harness and (harness := HARNESSES.get(child.harness)):
-                color = None if no_color else harness.color
-                ledger.append(harness.title, Style(color=color, bold=True, dim=False))
-                ledger.append(f" · {child_name}")
-            else:
-                ledger.append(f"hc:{child_name}" if child.kind == "hc" else "subagents")
-            price = format_cost(child.cost_usd, child.cost_status, child.cost_is_approx)
-            if child.running and not child.calls:
-                price = "pending"
-            elif child.harness and not child.calls:
-                # No observation is different from a call with zero tokens.
-                values = columns("—", "—", "—", "—", "unavailable")
-                lines.append(_join_left_right(ledger, Text(values, muted), cols=cols))
-                continue
-            row(
-                ledger,
-                child.calls,
-                child.input_tokens,
-                child.cached_input_tokens,
-                child.output_tokens,
-                price,
-            )
+        delegated_rows(children, indent=True)
 
-    if not has_turns:
+    if not has_turns and not workers:
         lines.append(_fit_line(Text("No completed calls yet", muted), cols))
     if has_delegates:
         lines.append(Text())

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import warnings
@@ -12,11 +13,13 @@ from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol, runtime_checkable
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
+from fast_agent.constants import FAST_AGENT_USAGE
 from fast_agent.interfaces import AgentBackedToolProvider
 from fast_agent.llm.pricing import aggregate_priced_attempts
 from fast_agent.llm.reasoning_effort import ReasoningEffortSetting
+from fast_agent.llm.turn_summary import TurnCosts
 from fast_agent.llm.usage_tracking import UsageAccumulator
 from fast_agent.ptc.catalog import PtcBindings  # noqa: TC001 - Pydantic validates the snapshot field
 
@@ -25,6 +28,7 @@ if TYPE_CHECKING:
     from fast_agent.interfaces import AgentProtocol, FastAgentLLMProtocol
     from fast_agent.llm.request_params import RequestParams
     from fast_agent.llm.usage_tracking import TurnUsage
+    from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
     from fast_agent.ptc.store import SandboxStore
     from fast_agent.session.identity import SessionSaveIdentity
 
@@ -365,6 +369,18 @@ class SessionExecutionSnapshot(BaseModel):
     terminal_attachment: SessionTerminalAttachmentSnapshot | None = None
 
 
+# Older v8 readers forbid new analysis fields but preserve metadata extensions.
+_TURN_COSTS_KEY = "fast_agent.turn_costs.v1"
+_TURN_COST = TypeAdapter(TurnCosts)
+
+
+def _receipt_fingerprint(message: PromptMessageExtended) -> str:
+    """Distinguish replies sharing a timestamp without storing their text in session.json."""
+    usage = (message.channels or {}).get(FAST_AGENT_USAGE, ())
+    payload = json.dumps((message.all_text(), [b.text for b in usage if b.type == "text"]))
+    return hashlib.blake2s(payload.encode(), digest_size=16).hexdigest()
+
+
 class SessionSnapshot(BaseModel):
     """Versioned persisted session snapshot owning ``session.json`` serialization."""
 
@@ -378,6 +394,48 @@ class SessionSnapshot(BaseModel):
     continuation: SessionContinuationSnapshot = Field(default_factory=SessionContinuationSnapshot)
     analysis: SessionAnalysisSnapshot = Field(default_factory=SessionAnalysisSnapshot)
     execution: SessionExecutionSnapshot = Field(default_factory=SessionExecutionSnapshot)
+
+    def record_turn_costs(
+        self, agent: str, message: PromptMessageExtended, costs: TurnCosts
+    ) -> None:
+        index = self.metadata.extras.setdefault(_TURN_COSTS_KEY, {})
+        if not isinstance(index, dict) or message.timestamp is None:
+            return
+        bucket = index.setdefault(f"{agent}:{message.timestamp.isoformat()}", {})
+        if isinstance(bucket, dict):
+            key = _receipt_fingerprint(message)
+            # Keep exact collisions ambiguous even after compaction drops a copy.
+            bucket[key] = None if key in bucket else _TURN_COST.dump_python(costs, mode="json")
+
+    def turn_costs_for_history(
+        self, agent: str, messages: Sequence[PromptMessageExtended]
+    ) -> dict[int, TurnCosts]:
+        """Match receipts to this history, skipping missing or ambiguous messages."""
+        index = self.metadata.extras.get(_TURN_COSTS_KEY)
+        if not isinstance(index, dict):
+            return {}
+        matched: dict[tuple[str, str], int] = {}
+        result: dict[int, TurnCosts] = {}
+        for i, msg in enumerate(messages):
+            if msg.role != "assistant" or msg.timestamp is None:
+                continue
+            stamp = f"{agent}:{msg.timestamp.isoformat()}"
+            bucket = index.get(stamp)
+            if not isinstance(bucket, dict):
+                continue
+            fingerprint = _receipt_fingerprint(msg)
+            key = (stamp, fingerprint)
+            if key in matched:
+                # Identical copies: show worker totals rather than guess a turn.
+                result.pop(matched[key], None)
+                continue
+            if bucket.get(fingerprint) is not None:
+                matched[key] = i
+                try:
+                    result[i] = _TURN_COST.validate_python(bucket[fingerprint])
+                except ValidationError:
+                    continue  # Optional display data must never prevent resume.
+        return result
 
     @property
     def display_title(self) -> str | None:
@@ -988,6 +1046,7 @@ def clone_session_snapshot_for_fork(
         acp_session_id=None,
     )
     cloned.analysis.receipt_watermark = {}
+    cloned.metadata.extras.pop(_TURN_COSTS_KEY, None)
     cloned.execution = SessionExecutionSnapshot()
 
     for agent_snapshot in cloned.continuation.agents.values():

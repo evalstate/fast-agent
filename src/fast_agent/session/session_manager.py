@@ -87,6 +87,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping, Sequence
 
     from fast_agent.interfaces import AgentProtocol, FastAgentLLMProtocol
+    from fast_agent.llm.turn_summary import TurnCosts
     from fast_agent.ptc.store import SandboxStore
     from fast_agent.session.hydrator import SessionHydrationResult, SessionHydrationWarning
     from fast_agent.session.identity import SessionSaveIdentity
@@ -1194,8 +1195,13 @@ class Session:
 
         self.patch_snapshot(_patch)
 
-    def persist_receipt_watermark(self, watermark: Mapping[str, int]) -> None:
-        """Persist the receipt watermark and update the in-memory session attribute."""
+    def persist_receipt_watermark(
+        self,
+        watermark: Mapping[str, int],
+        *,
+        turn: tuple[str, PromptMessageExtended, TurnCosts] | None = None,
+    ) -> None:
+        """Commit any delegated receipt alongside its watermark in one snapshot patch."""
         cleaned = {
             str(child_id): count
             for child_id, count in watermark.items()
@@ -1205,6 +1211,8 @@ class Session:
 
         def _patch(snap: SessionSnapshot) -> None:
             snap.analysis.receipt_watermark = dict(cleaned)
+            if turn is not None:
+                snap.record_turn_costs(*turn)
 
         self.patch_snapshot(_patch)
 
