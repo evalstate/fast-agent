@@ -60,7 +60,12 @@ async def test_offline_workspace(
                 await env.write_text("output", "new")
             assert not (repo / "output").exists()
         else:
-            await env.write_text("output", "new")
-            assert (repo / "output").read_text() == "new"
+            # 200 KiB of UTF-8 exceeds the single-argument limit on 4 KiB page Linux.
+            content = "数据ab\r\n" * 20_480
+            await env.write_text("nested/output", content)
+            assert (repo / "nested/output").read_bytes() == content.encode("utf-8")
+            assert await env.read_text("nested/output") == content
+            await env.write_text("nested/output", "")
+            assert (repo / "nested/output").read_bytes() == b""
     finally:
         await env.close()

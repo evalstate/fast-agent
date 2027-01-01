@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shlex
 import shutil
@@ -85,8 +86,6 @@ class BubblewrapEnvironment:
         *,
         callbacks: ShellExecutionCallbacks | None = None,
     ) -> ShellExecution:
-        if self._binary is None:
-            raise RuntimeError("Bubblewrap environment is not available")
         if request.detach or not request.terminate_on_cancel:
             raise ValueError("Bubblewrap environment does not support detached processes")
 
@@ -120,9 +119,9 @@ class BubblewrapEnvironment:
     async def write_text(self, path: str, content: str) -> None:
         await self._filesystem(
             "import sys; from pathlib import Path; p=Path(sys.argv[1]); "
-            "p.parent.mkdir(parents=True,exist_ok=True); p.write_text(sys.argv[2])",
+            "p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(sys.stdin.buffer.read())",
             self.resolve_path(path),
-            content,
+            stdin=content.encode("utf-8"),
         )
 
     async def exists(self, path: str) -> bool:
@@ -158,7 +157,8 @@ class BubblewrapEnvironment:
         )
 
     def _prefix(self, request_env: Mapping[str, str] | None) -> list[str]:
-        assert self._binary is not None
+        if self._binary is None:
+            raise RuntimeError("Bubblewrap environment is not available")
         args = [
             self._binary,
             "--unshare-all",
@@ -195,16 +195,33 @@ class BubblewrapEnvironment:
             raise OSError(f"Path escapes Bubblewrap workspace: {path}")
         return resolved
 
-    async def _filesystem(self, script: str, *arguments: str) -> str:
-        execution = await self.execute(
-            ShellExecutionRequest(
-                command=shlex.join([_PYTHON, "-I", "-c", script, *arguments]),
-                timeout=30,
-            )
+    async def _filesystem(self, script: str, path: str, *, stdin: bytes | None = None) -> str:
+        # Pass file contents through a pipe, never through the host shell or argv.
+        process = await asyncio.create_subprocess_exec(
+            *self._prefix(None),
+            "--chdir",
+            self.cwd,
+            "--",
+            _PYTHON,
+            "-I",
+            "-c",
+            script,
+            path,
+            stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
-        if execution.result.exit_code != 0:
-            raise OSError(execution.result.stderr.strip())
-        return execution.result.stdout
+        try:
+            async with asyncio.timeout(30):
+                stdout, stderr = await process.communicate(stdin)
+        except (TimeoutError, asyncio.CancelledError):
+            if process.returncode is None:
+                process.kill()
+            await process.communicate()
+            raise
+        if process.returncode != 0:
+            raise OSError(stderr.decode(errors="replace").strip())
+        return stdout.decode("utf-8")
 
 
 __all__ = ["BubblewrapEnvironment"]
