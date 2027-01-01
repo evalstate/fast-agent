@@ -1053,11 +1053,20 @@ def _render_idle_status_bar(
     )
     layout = "scrollback" if view_mode == "fullscreen" else "fullscreen"
     ctrl_o_label = f"{ctrl_o} {layout}" if ctrl_o else ""
+    persistent_hint = ""
+    if "persistent" in world.reasoning_levels:
+        action = "leave persistent" if world.reasoning_effort == "persistent" else "persistent"
+        persistent_hint = f"{ctx.sep}F11 {action}"
     startup_tiers = (
         [
-            f"? shortcuts{ctx.sep}/ commands{ctx.sep}F3 view mode{ctx.sep}F4 stats{ctrl_o_label}",
-            f"? shortcuts{ctx.sep}/ commands{ctx.sep}F3 view{ctrl_o}",
-            f"? shortcuts{ctx.sep}/ cmds",
+            (
+                f"? shortcuts{ctx.sep}/ commands{ctx.sep}F3 view mode{ctx.sep}F4 stats"
+                f"{persistent_hint}{ctrl_o_label}"
+            ),
+            f"? shortcuts{ctx.sep}/ commands{ctx.sep}F3 view{persistent_hint}{ctrl_o_label}",
+            f"? shortcuts{ctx.sep}/ commands{ctx.sep}F3 view{persistent_hint}{ctrl_o}",
+            f"? shortcuts{ctx.sep}/ cmds{persistent_hint}",
+            f"? shortcuts{persistent_hint}",
         ]
         if show_startup_hints and not (ctx.toast_token or ctx.alert or wake_token or bg_chip)
         else []
@@ -1477,6 +1486,7 @@ def render_shortcuts_card(
         view_mode=view_mode,
         tier_val=tier_val,
         effort_val=effort_val,
+        persistent_supported="persistent" in world.reasoning_levels,
         verbosity_val=world.text_verbosity or None,
         ascii_mode=ascii_mode,
     )

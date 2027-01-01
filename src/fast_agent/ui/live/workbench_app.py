@@ -546,6 +546,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
             "toggle_inspector",
             "cycle_agent",
             "cycle_reasoning",
+            "toggle_persistent",
             "cycle_verbosity",
             "cycle_web_search",
             "toggle_web_search",
@@ -609,6 +610,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         on_cycle_service_tier: Callable[[], str | None] | None = None,
         on_cycle_agent_mode: Callable[[], str | None] | None = None,
         on_cycle_reasoning: Callable[[], str | None] | None = None,
+        on_toggle_persistent: Callable[[], str | None] | None = None,
         on_cycle_verbosity: Callable[[], str | None] | None = None,
         on_cycle_web_search: Callable[[], str | None] | None = None,
         on_cycle_web_fetch: Callable[[], str | None] | None = None,
@@ -632,6 +634,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._on_cycle_service_tier = on_cycle_service_tier
         self._on_cycle_agent_mode = on_cycle_agent_mode
         self._on_cycle_reasoning = on_cycle_reasoning
+        self._on_toggle_persistent = on_toggle_persistent
         self._on_cycle_verbosity = on_cycle_verbosity
         self._on_cycle_web_search = on_cycle_web_search
         self._on_cycle_web_fetch = on_cycle_web_fetch
@@ -1005,6 +1008,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._on_cycle_service_tier = shortcuts["on_cycle_service_tier"]
         self._on_cycle_agent_mode = shortcuts["on_cycle_agent_mode"]
         self._on_cycle_reasoning = shortcuts["on_cycle_reasoning"]
+        self._on_toggle_persistent = shortcuts["on_toggle_persistent"]
         self._on_cycle_verbosity = shortcuts["on_cycle_verbosity"]
         self._on_cycle_web_search = shortcuts["on_cycle_web_search"]
         self._on_cycle_web_fetch = shortcuts["on_cycle_web_fetch"]
@@ -3426,6 +3430,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
 
     def action_cycle_reasoning(self) -> None:
         self._invoke_shortcut(self._on_cycle_reasoning)
+
+    def action_toggle_persistent(self) -> None:
+        self._invoke_shortcut(self._on_toggle_persistent)
 
     def action_cycle_verbosity(self) -> None:
         self._invoke_shortcut(self._on_cycle_verbosity)

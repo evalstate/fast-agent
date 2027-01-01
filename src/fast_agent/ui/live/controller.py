@@ -63,6 +63,7 @@ class ShortcutCallbacks(TypedDict):
     on_cycle_service_tier: Callable[[], str | None]
     on_cycle_agent_mode: Callable[[], str | None]
     on_cycle_reasoning: Callable[[], str | None]
+    on_toggle_persistent: Callable[[], str | None]
     on_cycle_verbosity: Callable[[], str | None]
     on_cycle_web_search: Callable[[], str | None]
     on_cycle_web_fetch: Callable[[], str | None]
@@ -310,29 +311,52 @@ def build_live_shortcut_callbacks(
             return f"agent: {nxt}"
         return None
 
-    def on_cycle_reasoning() -> str | None:
+    def change_reasoning(*, toggle_persistent: bool = False) -> str | None:
         from fast_agent.commands.model_capabilities import (
             resolve_reasoning_effort,
             resolve_reasoning_effort_spec,
             set_reasoning_effort,
         )
-        from fast_agent.llm.reasoning_effort import persistent_budget_label
+        from fast_agent.llm.reasoning_effort import ReasoningEffortSetting, persistent_budget_label
         from fast_agent.ui.model_shortcuts import cycle_reasoning_setting
 
-        _, llm = _resolve_active_agent_and_llm(prompt_provider, get_agent_name())
+        agent_name = get_agent_name()
+        _, llm = _resolve_active_agent_and_llm(prompt_provider, agent_name)
         if llm is None:
             return None
-        next_setting = cycle_reasoning_setting(
-            resolve_reasoning_effort(llm),
-            resolve_reasoning_effort_spec(llm),
-        )
+        session = getattr(eff_sm, "current_session", None)
+        spec = resolve_reasoning_effort_spec(llm)
+        current = resolve_reasoning_effort(llm)
+        if spec is None:
+            return "reasoning not configurable"
+
+        previous = reducer.store.effort_before_persistent
+        key = None
+        if "persistent" in (spec.allowed_efforts or ()):
+            session_id = session.session_id if session is not None else None
+            key = (session_id, agent_name, llm.provider, llm.model_name)
+
+        if not toggle_persistent:
+            next_setting = cycle_reasoning_setting(current, spec)
+        elif key is None:
+            return "persistent reasoning not supported"
+        elif current is not None and current.value == "persistent":
+            next_setting = previous.get(key, spec.default)
+        else:
+            next_setting = ReasoningEffortSetting(kind="effort", value="persistent")
         if next_setting is None:
             return "reasoning not configurable"
-        with suppress(ValueError):
+        try:
             set_reasoning_effort(llm, next_setting)
-            session = getattr(eff_sm, "current_session", None)
-            if session is not None:
-                session.remember_reasoning(get_agent_name(), llm)
+        except ValueError as exc:
+            return str(exc)
+        if key is not None:
+            if next_setting.value == "persistent" and current is not None:
+                previous[key] = current
+            else:
+                previous.pop(key, None)
+        if session is not None:
+            session.remember_reasoning(agent_name, llm)
         _sync()
         label = reducer.store.world.reasoning_effort or "default"
         if label == "persistent":
@@ -394,7 +418,8 @@ def build_live_shortcut_callbacks(
     return {
         "on_cycle_service_tier": on_cycle_service_tier,
         "on_cycle_agent_mode": on_cycle_agent_mode,
-        "on_cycle_reasoning": on_cycle_reasoning,
+        "on_cycle_reasoning": change_reasoning,
+        "on_toggle_persistent": lambda: change_reasoning(toggle_persistent=True),
         "on_cycle_verbosity": on_cycle_verbosity,
         "on_cycle_web_search": on_cycle_web_search,
         "on_cycle_web_fetch": on_cycle_web_fetch,

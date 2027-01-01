@@ -28,6 +28,8 @@ if TYPE_CHECKING:
 
     from rich.text import Text
 
+    from fast_agent.llm.provider_types import Provider
+    from fast_agent.llm.reasoning_effort import ReasoningEffortSetting
     from fast_agent.llm.response_telemetry import RequestTimingCapture
     from fast_agent.mcp.aggregator_status import ServerStatus
     from fast_agent.mcp.background_wake import BackgroundWake
@@ -842,6 +844,10 @@ class SessionActivityStore:
         self.inference_rows: dict[str, tuple[int, bool, list[Text]]] = {}
         self.discovered_tools: set[str] = set()
         self.recent_models: list[str] = []
+        # Shared across Live view switches, scoped to session, agent and model route.
+        self.effort_before_persistent: dict[
+            tuple[str | None, str, Provider, str | None], ReasoningEffortSetting
+        ] = {}
         self.next_sandbox_number: int = 1
         self.startup_dismissed: bool = False
         self.version: int = 0

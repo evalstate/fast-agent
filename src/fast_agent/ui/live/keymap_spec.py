@@ -231,6 +231,14 @@ WORKBENCH_KEY_SPECS: tuple[KeySpec, ...] = (
         mac_hint="F9 (^x 9)",
     ),
     KeySpec(
+        keys=("f11",),
+        action="toggle_persistent",
+        description="Toggle persistent reasoning",
+        card_row="model",
+        card_label="persistent",
+        mac_hint="F11 (^x l)",
+    ),
+    KeySpec(
         keys=("ctrl+t",),
         action="toggle_multiline",
         description="Toggle multiline",
@@ -400,6 +408,9 @@ CTRL_X_SPECS: tuple[CtrlXSpec, ...] = (
     CtrlXSpec("9", "cycle_web_fetch", "F9", "Web fetch", strip_visible=False, card_visible=False),
     CtrlXSpec(
         "0", "clear_attachments", "F10", "Drop attachments", strip_visible=False, card_visible=False
+    ),
+    CtrlXSpec(
+        "l", "toggle_persistent", "F11", "Persistent", strip_visible=False, card_visible=False
     ),
 )
 
@@ -612,6 +623,7 @@ def build_shortcuts_card_rows(
     view_mode: LiveUIMode = "fullscreen",
     tier_val: str | None = None,
     effort_val: str | None = None,
+    persistent_supported: bool = False,
     verbosity_val: str | None = None,
     is_macos: bool | None = None,
     ascii_mode: bool = False,
@@ -636,6 +648,16 @@ def build_shortcuts_card_rows(
         lbl = spec.label.replace("…", "...") if ascii_mode else spec.label
         ctrl_x_items.append((spec.key, lbl, None))
     ctrl_x_items.append(("0-9", "= F-keys", None))
+
+    model_items = [
+        (f"{_fk('F5', '5')}/ctrl+g", "agent", None),
+        ("shift+tab", "tier", tier_val),
+        (_fk("F6", "6"), "effort", effort_val),
+        (_fk("F7", "7"), "verbosity", verbosity_val),
+        (f"{_fk('F8', '8')}/{_fk('F9', '9')}", "web", None),
+    ]
+    if persistent_supported:
+        model_items.append(("F11/^x l", "toggle persistent", None))
 
     return [
         (
@@ -690,16 +712,7 @@ def build_shortcuts_card_rows(
                 ("", "mouse-select copies", None),
             ],
         ),
-        (
-            "model",
-            [
-                (f"{_fk('F5', '5')}/ctrl+g", "agent", None),
-                ("shift+tab", "tier", tier_val),
-                (_fk("F6", "6"), "effort", effort_val),
-                (_fk("F7", "7"), "verbosity", verbosity_val),
-                (f"{_fk('F8', '8')}/{_fk('F9', '9')}", "web", None),
-            ],
-        ),
+        ("model", model_items),
         (
             "view",
             [

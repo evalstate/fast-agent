@@ -141,9 +141,12 @@ fast-agent go --model 'codexresponses.gpt-6.3-astra?reasoning=persistent'
 On Codex, fast-agent supplies a **rolling 24-hour budget** and refreshes it
 on the next step after 12 hours. This is local guidance, not the API deadline.
 
-In Live, select the appropriate Astra in the model picker and use **F6** or
-`/model reasoning persistent`. The status bar shows `persistent` after the
-model name on both routes. Codex also has an `∞` prefix (`inf:` in ASCII). Use
+In Live, select the appropriate Astra and press **F11** (or **Ctrl+X** then **L**)
+to toggle persistent reasoning. Press it again to restore your previous effort.
+If you start in persistent mode, the toggle returns to the route's default.
+You can also cycle with **F6** or use `/model reasoning persistent`.
+The status bar shows `persistent` after the model name on both routes.
+Codex also has an `∞` prefix (`inf:` in ASCII). Use
 `/model reasoning` to inspect the choices, or `/model reasoning medium` (API
 default) or `/model reasoning high` (Codex default) to switch back. Changes
 apply to the next request and are saved with the session. For a configuration

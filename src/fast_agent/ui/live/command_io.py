@@ -794,7 +794,7 @@ def _live_help_markdown(
         "- Composer & search: `Alt+T` stage `^tool:` functions · `Ctrl+P` find file · `Ctrl+R` history search · `Ctrl+E` external editor · `Tab` / `Ctrl+Space` complete · `Ctrl+A` attach file as `^file:` · `Ctrl+W` pop path segment · `F10` clear attachments\n"
         + commands
         + "- Interactive commands: `/tools select` · `/attach` · `!` / `!!` / `!!!cmd`\n"
-        "- Model shortcuts: `Shift+Tab` service tier · `F5` agent mode · `F6` reasoning · `F7` verbosity · `F8` web search · `F9` web fetch\n"
+        "- Model shortcuts: `Shift+Tab` service tier · `F5` agent mode · `F6` reasoning · `F7` verbosity · `F8` web search · `F9` web fetch · `F11` or `Ctrl+X L` toggle persistent reasoning where supported\n"
     )
     newline_aliases = (
         "- Newline shortcuts: `Shift+Enter` and `Alt+Enter` (`Option+Enter` on Mac) insert a newline in either mode when reported distinctly. So does a distinct `Ctrl+M`.\n"

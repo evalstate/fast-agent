@@ -310,6 +310,7 @@ _CSI_MAP: dict[str, str] = {
     "\x1b[19~": "f8",
     "\x1b[20~": "f9",
     "\x1b[21~": "f10",
+    "\x1b[23~": "f11",
     "\x1b[I": "focus_in",
     "\x1b[O": "focus_out",
 }

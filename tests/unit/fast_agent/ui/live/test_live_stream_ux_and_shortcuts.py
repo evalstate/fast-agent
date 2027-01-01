@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 
@@ -31,6 +31,8 @@ from tests.unit.fast_agent.ui.live.test_stream_renderer import RecordingStream, 
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from fast_agent.llm.reasoning_effort import ReasoningEffortLevel
 
 
 def test_spinner_cadence_is_110ms_monotonic_and_immune_to_token_rate(
@@ -156,9 +158,92 @@ def test_reasoning_gauge_counts_only_the_active_models_supported_levels() -> Non
 
 
 @pytest.mark.asyncio
+async def test_f11_toggles_persistent_across_live_views_and_ctrl_x_l() -> None:
+    from io import StringIO
+
+    from fast_agent.llm.model_database import ModelDatabase
+    from fast_agent.ui.live.controller import LiveSessionController
+    from fast_agent.ui.live.status_bar import render_shortcuts_card
+    from fast_agent.ui.live.stream_terminal import TerminalInputParser
+    from fast_agent.ui.live.workbench_app import WorkbenchApp
+
+    store = SessionActivityStore()
+    llm = _ConfigurableFakeLLM()
+    llm.model_name = "gpt-6.3-astra"
+    agent = SimpleNamespace(name="agent", llm=llm, usage_accumulator=None)
+    controller = LiveSessionController(
+        store=store,
+        reducer=ActivityReducer(store),
+        prompt_provider=SimpleNamespace(_agent=lambda name: agent),
+        current_agent="agent",
+    )
+
+    def select(route: Provider, effort: ReasoningEffortLevel) -> None:
+        params = ModelDatabase.get_model_params(llm.model_name, provider=route)
+        assert params is not None and params.reasoning_effort_spec is not None
+        llm.provider = route
+        llm.reasoning_effort_spec = params.reasoning_effort_spec
+        llm.reasoning_effort = ReasoningEffortSetting(kind="effort", value=effort)
+        controller.sync_world()
+
+    def startup() -> str:
+        return render_status_bar(store.world, cols=80, show_startup_hints=True).plain
+
+    def help_card() -> str:
+        return "\n".join(row.plain for row in render_shortcuts_card(store.world, cols=120))
+
+    select(Provider.COPILOT, "high")
+    assert "F11" not in startup() and "F11" not in help_card()
+    stream = StreamSession(store, output_stream=StringIO(), **controller.build_shortcut_callbacks())
+    stream.set_buffer("draft")
+    parser = TerminalInputParser()
+
+    async def press(keys: bytes) -> None:
+        for event in parser.feed(keys):
+            await stream.handle_event(event)
+
+    await press(b"\x1b[23~")
+    assert store.world.reasoning_effort == "high"
+    select(Provider.CODEX_RESPONSES, "xhigh")
+    assert "F11 persistent" in startup()
+    assert "F11/^x l" in help_card()
+    await press(b"\x1b[23~")
+    assert store.world.reasoning_effort == "persistent"
+    assert "Codex subscription" in (stream._active_toast() or "")
+    assert stream.buffer == "draft"
+
+    # A fresh view builds fresh callbacks, but must remember the original effort.
+    app = WorkbenchApp(controller=controller, **controller.build_shortcut_callbacks())
+    async with app.run_test(size=(120, 32)) as pilot:
+        await pilot.press("f11")
+        assert store.world.reasoning_effort == "xhigh"
+        await pilot.press("ctrl+x", "l")
+        assert store.world.reasoning_effort == "persistent"
+
+    select(Provider.RESPONSES, "persistent")
+    assert "F11 leave persistent" in startup()
+    await press(b"\x18l")
+    assert store.world.reasoning_effort == "medium"  # API default, not the Codex selection
+    await press(b"\x1b[23~")
+    assert "OpenAI API billing" in (stream._active_toast() or "")
+    await press(b"\x18l")
+    assert store.world.reasoning_effort == "medium"
+    select(Provider.RESPONSES, "max")
+    await press(b"\x1b[17~")  # F6 cycles into persistent; F11 still restores the prior level.
+    assert store.world.reasoning_effort == "persistent"
+    await press(b"\x1b[23~")
+    assert store.world.reasoning_effort == "max"
+    assert stream.buffer == "draft"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("during_save", [False, True])
-async def test_f6_updates_resume_without_another_turn(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during_save: bool
+@pytest.mark.parametrize("shortcut", ["on_cycle_reasoning", "on_toggle_persistent"])
+async def test_reasoning_shortcut_updates_resume_without_another_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    during_save: bool,
+    shortcut: Literal["on_cycle_reasoning", "on_toggle_persistent"],
 ) -> None:
     from fast_agent.agents.agent_types import AgentConfig
     from fast_agent.agents.llm_agent import LlmAgent
@@ -176,12 +261,13 @@ async def test_f6_updates_resume_without_another_turn(
     try:
         await agent.attach_llm(ModelFactory.create_factory("astra?reasoning=max"))
         agent.load_message_history([Prompt.user("first question")])
-        cycle = build_live_shortcut_callbacks(
+        callbacks = build_live_shortcut_callbacks(
             prompt_provider=SimpleNamespace(agents={"worker": agent}),
             reducer=ActivityReducer(SessionActivityStore()),
             get_agent_name=lambda: "worker",
             session_manager=manager,
-        )["on_cycle_reasoning"]
+        )
+        cycle = callbacks[shortcut]
         if during_save:
             save = HistoryExporter.save
 

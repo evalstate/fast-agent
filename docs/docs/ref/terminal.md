@@ -31,6 +31,9 @@ This only changes what Live displays, not the conversation sent to the model.
 **F4** opens the inspector.
 **F5** or **Ctrl+G** switches agents. Where supported, use **F6** for
 reasoning effort, **F7** for verbosity, **F8** for web search and **F9** for web fetch.
+On supported models, **F11** toggles [persistent reasoning](../models/providers/openai.md#persistent-reasoning)
+and restores your previous effort when pressed again. If your terminal captures
+**F11**, use **Ctrl+X** then **L**.
 
 ### Choose or change a model
 

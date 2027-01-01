@@ -262,6 +262,7 @@ class StreamSession(ScrollbackTerminal):
         on_cycle_service_tier: _CycleCallback | None = None,
         on_cycle_agent_mode: _CycleCallback | None = None,
         on_cycle_reasoning: _CycleCallback | None = None,
+        on_toggle_persistent: _CycleCallback | None = None,
         on_cycle_verbosity: _CycleCallback | None = None,
         on_cycle_web_search: _CycleCallback | None = None,
         on_cycle_web_fetch: _CycleCallback | None = None,
@@ -320,6 +321,7 @@ class StreamSession(ScrollbackTerminal):
         self._on_cycle_service_tier = on_cycle_service_tier
         self._on_cycle_agent_mode = on_cycle_agent_mode
         self._on_cycle_reasoning = on_cycle_reasoning
+        self._on_toggle_persistent = on_toggle_persistent
         self._on_cycle_verbosity = on_cycle_verbosity
         self._on_cycle_web_search = on_cycle_web_search
         self._on_cycle_web_fetch = on_cycle_web_fetch
@@ -2429,6 +2431,7 @@ class StreamSession(ScrollbackTerminal):
             "f7": self._on_cycle_verbosity,
             "f8": self._on_cycle_web_search,
             "f9": self._on_cycle_web_fetch,
+            "f11": self._on_toggle_persistent,
         }
         if name in cycle_map:
             self._invoke_cycle_shortcut(cycle_map[name])
@@ -2684,6 +2687,8 @@ class StreamSession(ScrollbackTerminal):
             self._invoke_cycle_shortcut(self._on_cycle_agent_mode)
         elif action_name == "cycle_reasoning":
             self._invoke_cycle_shortcut(self._on_cycle_reasoning)
+        elif action_name == "toggle_persistent":
+            self._invoke_cycle_shortcut(self._on_toggle_persistent)
         elif action_name == "cycle_verbosity":
             self._invoke_cycle_shortcut(self._on_cycle_verbosity)
         elif action_name == "cycle_web_search":
