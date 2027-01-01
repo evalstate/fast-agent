@@ -102,6 +102,46 @@ appear as `{"$runtime_error": "..."}` dictionaries instead of exceptions.
 A failed script does not undo calls that already ran. If formatting fails,
 load the saved results rather than repeating the calls.
 
+## Reusing a small function in a live conversation
+
+Each `exec_sandbox` call starts fresh. With canonical tool names and type
+checking enabled, this explicit Python pattern works without a decorator:
+
+```python
+await store("helper", """
+def latest(rows):
+    return max(rows, key=lambda row: row["day"])
+""")
+exec(await load("helper"))
+latest([{"day": 1}, {"day": 2}])
+```
+
+In a later call, load the definition again before using its name:
+
+```python
+exec(await load("helper"))
+latest([{"day": 3}, {"day": 4}])
+```
+
+`load` alone still returns text. To inspect it, use `print(await load("helper"))`.
+Only run code you trust. The type checker can resolve the function when:
+
+- The first statement saves **one** undecorated `def` or `async def` as a literal
+  string under a literal key. Pass inputs explicitly. Omit annotations or
+  use bare names like `list` rather than `list[dict]`. Defaults must be
+  constants (e.g. `0` or `None`, not `-1` or `[]`). No other top-level code
+  belongs in the string. For multiline Windows (CRLF) input use verbatim
+  triple-quoted source without mixed escape sequences.
+- `exec(await load("key"))` is the first statement of the calling cell or
+  immediately follows that matching store. Don't use `exec` or `eval`
+  elsewhere in the cell or inside the helper.
+
+The checker uses the current tools and checks the caller before running it.
+This compatibility path is limited to 8 KiB of definition and 64 KiB of cell
+source. It doesn't infer functions from computed values, tool output or a
+restored data store. After resuming, supply the literal definition again.
+If checking fails, **nothing in that cell ran**, including the `store`.
+
 ## When to use Code Mode
 
 Try `--ptc` for batches of lookups or large results you can filter in code.

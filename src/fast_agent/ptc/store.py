@@ -10,7 +10,7 @@ from __future__ import annotations
 import base64
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 STORE_FUNCTION_NAMES = frozenset({"store", "load", "stored"})
@@ -61,6 +61,9 @@ class SandboxStore:
     def __init__(self) -> None:
         self._values: dict[str, str] = {}
         self._auto_keys: set[str] = set()
+        # Only a literal written by a live cell qualifies for checked exec recovery.
+        # Never serialize this provenance or infer it from the value on restore.
+        self._literal_keys: set[str] = set()
         self._size = 0
         # Bumped on every change, so savers can skip writing an unchanged store.
         self.revision = 0
@@ -72,13 +75,45 @@ class SandboxStore:
         """Snapshot the stored names without reading or measuring their values."""
         return tuple(self._values)
 
-    def functions(self) -> dict[str, Any]:
-        return {"store": self._store, "load": self._load, "stored": self._stored}
+    def functions(self, *, literal: tuple[str, str] | None = None) -> dict[str, Any]:
+        functions = {"store": self._store, "load": self._load, "stored": self._stored}
+        if literal is not None:
+            # Only the first statement was verified to be a literal store. A second
+            # write, even one producing the same text, must invalidate that provenance.
+            async def store(key: Any = _MISSING, value: Any = _MISSING) -> None:
+                nonlocal literal
+                await self._store(key, value)
+                if literal == (key, value):
+                    self._literal_keys.add(key)
+                literal = None
+
+            functions["store"] = store
+        return functions
+
+    def literal_source(self, key: str) -> str | None:
+        """Only expose bounded declaration literals from this live store to the checker."""
+        return json.loads(self._values[key]) if key in self._literal_keys else None
+
+    def checked_loader(self, expected_key: str, source: str) -> Callable[..., Awaitable[Any]]:
+        """The recognized prefix's first load must still match what Monty checked."""
+        first = True
+
+        async def load(key: Any = _MISSING, default: Any = _MISSING) -> Any:
+            nonlocal first
+            value = await self._load(key, default)
+            if first:
+                if key != expected_key or key not in self._literal_keys or value != source:
+                    raise RuntimeError("Stored function changed after type checking")
+                first = False
+            return value
+
+        return load
 
     def clear(self) -> None:
         if self._values or self._auto_keys:
             self._values.clear()
             self._auto_keys.clear()
+            self._literal_keys.clear()
             self._size = 0
             self.revision += 1
 
@@ -101,6 +136,7 @@ class SandboxStore:
         if not isinstance(values, Mapping):
             raise ValueError("sandbox store document has no values")
         self._values = {str(key): _dumps(value) for key, value in values.items()}
+        self._literal_keys.clear()
         raw_auto = document.get("auto_keys", ())
         self._auto_keys = (
             {key for key in raw_auto if isinstance(key, str) and key in self._values}
@@ -125,6 +161,7 @@ class SandboxStore:
             )
         self._values[key] = encoded
         self._auto_keys.discard(key)
+        self._literal_keys.discard(key)
         self._size = size
         self.revision += 1
 

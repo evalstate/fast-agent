@@ -598,6 +598,22 @@ across file-access modes in `test_ptc_files.py`.
     special case.
   - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`.
 
+- **Explicit reload of a stored definition (`src/fast_agent/ptc/stored_exec.py`, `runtime.py`, `store.py`)**
+  - Monty 1.8.0b4 can run `exec(await load("k"))`, but its checker cannot see
+    the function name introduced by the string. On an `unresolved-reference`
+    for that name, a leading, literal, single-definition pattern can use two
+    checked feeds in the same session. The first installs the declaration
+    without host callbacks. The second retains the real store/load and checks
+    the caller but removes the `exec` token. Never run loaded text on top of
+    a stub, skip checks on these feeds or replay a runtime failure.
+  - Check on upgrade: an initial `MontyTypingError` must run no statements,
+    leave the session usable, and allow subsequent feeds to check both the
+    body and calls against current stubs. Recheck concise diagnostics and
+    nested call counts in `tests/unit/fast_agent/ptc/test_ptc_stored_exec.py`.
+    Also recheck CRLF inside triple quotes: CPython normalizes literal line
+    breaks but Monty keeps them, so we use the verbatim source when unambiguous.
+    Retire the recovery if upstream handles these literal definitions natively.
+
 - **Partial union attributes (`src/fast_agent/ptc/runtime.py`)**
   - Monty 1.8.0b4 splits `unresolved-attribute` into `missing-attribute`
     and `missing-union-attribute`. Only the latter can qualify for the

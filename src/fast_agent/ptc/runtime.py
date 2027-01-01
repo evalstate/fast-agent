@@ -76,6 +76,7 @@ from fast_agent.ptc.search import (
     run_tool_search,
 )
 from fast_agent.ptc.store import PROFILE_STORE_STUBS, STORE_STUBS, SandboxStore
+from fast_agent.ptc.stored_exec import inspect_stored_exec
 from fast_agent.ptc.stubs import PtcFunction, build_functions, render_stubs, tool_ptc_options
 from fast_agent.ptc.syntax import describe_syntax_error
 from fast_agent.ptc.transcript import SandboxResult
@@ -116,6 +117,7 @@ if TYPE_CHECKING:
     from fast_agent.config import ProgrammaticToolCallingSettings
     from fast_agent.mcp.url_elicitation_required import URLElicitationRequiredDisplayPayload
     from fast_agent.ptc.files import SandboxFilesystem
+    from fast_agent.ptc.stored_exec import StoredExec
 
 PTC_TOOL_META = {"variant": "code", "code_arg": "code", "language": "python"}
 PtcToolFormat = Literal["json", "freeform"]
@@ -859,13 +861,20 @@ class ProgrammaticToolRuntime:
                 lookup[SEARCH_FUNCTION_NAME] = _search_function(
                     catalog, calls, on_search, byte_limit=self._result_byte_limit
                 )
-            lookup.update(self._store.functions())
+            literal, stored_exec = (
+                inspect_stored_exec(code, self._store)
+                if self._settings.type_check and self.vocabulary == 1
+                else (None, None)
+            )
+            lookup.update(self._store.functions(literal=literal))
             try:
                 async with await self._checkout(catalog) as session:
                     await session.feed_run(prelude)
                     trace.canonical("script_exec", language="python", source=code)
                     try:
-                        value = await self._feed(session, code, lookup, output, files, cwd)
+                        value = await self._feed(
+                            session, code, lookup, output, files, cwd, stored_exec
+                        )
                     except Exception:
                         # A failed gather can leave sibling tools running. Settle them before
                         # reporting completed side effects and copying nested result metadata.
@@ -886,20 +895,19 @@ class ProgrammaticToolRuntime:
                     else None
                 )
                 if report is not None:
-                    return _syntax_error_result(report)
+                    return _syntax_error_result(_with_notes(exc, report))
                 return _error_result(
                     "Type check failed; the code was NOT executed. Fix it and retry.\n"
-                    + detail
+                    + _with_notes(exc, detail)
                     + self._error_hints(detail, catalog)
                     + _argument_type_hints(detail, catalog)
                     + self._name_hints(undefined_names(detail), catalog)
                 )
             except MontySyntaxError as exc:
-                return _syntax_error_result(
-                    self._describe_syntax_error(code, catalog) or exc.display()
-                )
+                report = self._describe_syntax_error(code, catalog) or exc.display()
+                return _syntax_error_result(_with_notes(exc, report))
             except MontyRuntimeError as exc:
-                detail = exc.display()
+                detail = _with_notes(exc, exc.display())
                 return self._failure(
                     detail
                     + self._error_hints(detail, catalog)
@@ -1059,28 +1067,38 @@ class ProgrammaticToolRuntime:
         output: _PrintedOutput,
         files: SandboxFilesystem,
         cwd: str | None,
+        stored_exec: StoredExec | None,
     ) -> Any:
-        from pydantic_monty import MontyTypingError
+        from pydantic_monty import MontyRuntimeError, MontySyntaxError, MontyTypingError
 
-        try:
+        async def run(script: str, *, skip_type_check: bool = False) -> Any:
             return await session.feed_run(
-                code,
+                script,
                 external_lookup=lookup,
                 print_callback=output.append,
                 os=files,
                 cwd=cwd,
+                skip_type_check=skip_type_check,
             )
+
+        try:
+            return await run(code)
         except MontyTypingError as exc:
-            if not _only_false_positives(exc.display(), code):
-                raise
-        return await session.feed_run(
-            code,
-            external_lookup=lookup,
-            print_callback=output.append,
-            os=files,
-            cwd=cwd,
-            skip_type_check=True,
-        )
+            detail = exc.display()
+            if not stored_exec or stored_exec.name not in undefined_names(detail):
+                if not _only_false_positives(detail, code):
+                    raise
+                return await run(code, skip_type_check=True)
+
+        # The first check ran nothing. Define the function without callbacks, then
+        # check the entire caller. Neither feed can take the unchecked retry above.
+        try:
+            await session.feed_run(stored_exec.source)
+        except (MontyTypingError, MontySyntaxError, MontyRuntimeError) as exc:
+            exc.add_note(f"In stored definition of `{stored_exec.name}`:")
+            raise
+        lookup["load"] = self._store.checked_loader(stored_exec.key, stored_exec.source)
+        return await run(stored_exec.caller)
 
     def _success(
         self,
@@ -1480,6 +1498,11 @@ def _header(status: str, stats: _ExecutionStats, started: float) -> str:
             header += f"; {media_failed} failed"
         header += "."
     return header
+
+
+def _with_notes(exc: Exception, detail: str) -> str:
+    """Monty's display() omits the stored-definition context added by _feed."""
+    return "\n".join([*getattr(exc, "__notes__", ()), detail])
 
 
 def _syntax_error_result(report: str) -> CallToolResult:
