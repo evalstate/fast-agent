@@ -79,7 +79,10 @@ def test_fastagent_startup_preserves_global_plugin_home(
         )
 
         assert fast.app._config_or_path is settings
-        assert settings._fast_agent_global_plugin_home == global_home.as_posix()
+        # The stored value is the resolved path string (native separators on
+        # Windows); compare against the same representation instead of the
+        # POSIX-only ``as_posix()`` form so the test passes on every platform.
+        assert settings._fast_agent_global_plugin_home == str(global_home.resolve())
         assert [scope for scope, _root in roots] == ["project", "global"]
         assert sorted((settings.commands or {}).keys()) == ["gallery", "images"]
     finally:

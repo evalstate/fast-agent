@@ -17,6 +17,7 @@ from rich.cells import cell_len
 from rich.console import Console
 from rich.text import Text
 
+from fast_agent.types.view_mode import DEFAULT_VIEW_MODE
 from fast_agent.ui.live.inspector_view import inspector_key_hint
 from fast_agent.ui.live.markdown import (
     _FENCE_OPEN_RE,
@@ -200,7 +201,7 @@ class PrimaryStreamRenderer:
         rows: int | None = None,
         glyph_mode: GlyphMode = "auto",
         no_color: bool | None = None,
-        disclosure: DisclosureLevel = "minimal",
+        disclosure: DisclosureLevel = DEFAULT_VIEW_MODE,
         interactive: bool = True,
     ) -> None:
         # Rich's stdout proxy treats ANSI frame bytes as printable console output.
@@ -225,6 +226,7 @@ class PrimaryStreamRenderer:
 
         # Permanent scrollback commit tracking (O(active uncommitted) cursors)
         self._committed_item_ids: set[str] = set()
+        self._stream_rollbacks = 0
         self._partial_prose_chars: dict[str, int] = {}
         self._committed_prose_prefixes: dict[str, str] = {}
         self._prose_scan_state: dict[str, tuple[str, str, int, bool, int, int]] = {}
@@ -275,8 +277,8 @@ class PrimaryStreamRenderer:
     def disclosure(self, value: DisclosureLevel) -> None:
         self._disclosure = value
 
-    def toggle_disclosure(self) -> DisclosureLevel:
-        self._disclosure = cycle_disclosure_level(self._disclosure)
+    def toggle_disclosure(self, *, reverse: bool = False) -> DisclosureLevel:
+        self._disclosure = cycle_disclosure_level(self._disclosure, reverse=reverse)
         return self._disclosure
 
     def set_status_toast(self, message: str | None) -> None:
@@ -492,21 +494,22 @@ class PrimaryStreamRenderer:
         return out
 
     def _is_closed_step_item(self, item: TranscriptItem) -> bool:
+        detail = "minimal" if self._disclosure == "none" else self._disclosure
         if isinstance(item, ReasoningItem):
-            return not item.expanded and self._disclosure != "detail"
+            return not item.expanded and detail != "detail"
         if isinstance(item, ToolRowItem):
             has_diff = item.file_edit is not None and bool(item.file_edit.diff_lines)
             is_open = (
                 item.expanded
-                or self._disclosure == "detail"
-                or (self._disclosure == "calm" and (item.state == "failed" or has_diff))
+                or detail == "detail"
+                or (detail == "calm" and (item.state == "failed" or has_diff))
             )
             return not is_open
         if isinstance(item, SandboxCellItem):
             user_exp = item.expanded and item.auto_expanded_reason == "user"
-            return self._disclosure == "minimal" and not user_exp
+            return detail == "minimal" and not user_exp
         if isinstance(item, SubagentGroupItem):
-            return self._disclosure == "minimal" and not item.expanded
+            return detail == "minimal" and not item.expanded
         return False
 
     @staticmethod
@@ -810,7 +813,7 @@ class PrimaryStreamRenderer:
         # Group contiguous minimal-mode machinery items within the same turn so consecutive
         # thought/read/compute hops coalesce into one live rollup before committing.
         grouped_entries: list[TranscriptItem | list[TranscriptItem]] = []
-        if self._disclosure == "minimal":
+        if self._disclosure in ("none", "minimal"):
             idx_u = 0
             while idx_u < len(uncommitted):
                 cur = uncommitted[idx_u]
@@ -833,6 +836,21 @@ class PrimaryStreamRenderer:
             grouped_entries.extend(uncommitted)
 
         to_commit: list[str] = []
+        if self._stream_rollbacks != store.stream_rollbacks:
+            self._stream_rollbacks = store.stream_rollbacks
+            # Native scrollback cannot be erased. Mark any withdrawn output
+            # that made it past the mutable tail, and forget cached drafts.
+            committed = self._committed_item_ids | self._partial_prose_chars.keys()
+            cached = (
+                committed | self._active_prose_tail_caches.keys() | self._prose_scan_state.keys()
+            )
+            discarded = {key for key in cached if store.get_item(key) is None}
+            if discarded & committed:
+                to_commit.append("[Previous streamed output discarded]")
+            for key in discarded:
+                self._committed_item_ids.discard(key)
+                self._clear_committed_prose_prefix(key)
+                self._evict_item_transient_caches(key)
         active_entries: list[TranscriptItem | list[TranscriptItem]] = []
         can_commit = True
         for e_idx, entry in enumerate(grouped_entries):
@@ -1284,7 +1302,9 @@ class PrimaryStreamRenderer:
         rail = self._glyphs.queued_rail
         return [
             self._render_chrome(Text(f"{rail} {preview}", style=muted))
-            for preview in queue_rail_previews(store.queue_rail_items)
+            for preview in queue_rail_previews(
+                store.queue_rail_items, detail=self._disclosure == "detail"
+            )
         ]
 
     @property

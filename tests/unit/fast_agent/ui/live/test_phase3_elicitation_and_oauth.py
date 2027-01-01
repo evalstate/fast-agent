@@ -395,6 +395,15 @@ def test_elicitation_sheet_multiline_editing_and_navigation() -> None:
     sheet.handle(TextEvent("L7"))
     assert sheet._values["steps"].endswith("\nL7")
 
+    for alias in ("shift_enter", "ctrl_m"):
+        sheet._values["steps"] = "draft"
+        sheet._carets["steps"] = len("draft")
+        sheet.handle(KeyEvent(alias))
+        assert sheet._values["steps"] == "draft\n"
+
+    sheet._values["steps"] = "L1\nL2\nL3\nL4\nL5\nL6\nL7"
+    sheet._carets["steps"] = len(sheet._values["steps"])
+
     # Up moves line-by-line inside multiline field without leaving field
     for _ in range(6):
         sheet.handle(KeyEvent("up"))
@@ -572,15 +581,21 @@ def test_copy_errors_do_not_disclose_url_or_accept_consent() -> None:
         ElicitationSheetRequest("url", "server", "", "", mode="url", url=url),
         copy_fn=copy_error,
     )
+    shown: list[str] = []
     oauth = OAuthCallbackSheet(
         OAuthCallbackPromptRequest("server", url, "", None, ""),
         copy_fn=copy_error,
+        show_url_fn=shown.append,
     )
     for sheet in (elicitation, oauth):
         step = sheet.handle(KeyEvent("ctrl_y"))
         assert step is not None and not step.done
-        assert sheet.frame().status == "Failed to copy URL."
-        assert sheet.frame().status_kind == "error"
+        assert "private copy error" not in (sheet.frame().status or "")
+        assert url not in (sheet.frame().status or "")
+    assert elicitation.frame().status == "Failed to copy URL."
+    # The login link has no other visible form, so it is posted to the transcript.
+    assert shown == [url]
+    assert oauth.frame().status == "Couldn't copy. The full URL is shown above."
     step = elicitation.handle(KeyEvent("enter"))
     assert step is not None and not step.done
 
@@ -654,6 +669,85 @@ def test_oauth_callback_parse_and_sheet_validation() -> None:
     assert cancel is not None and cancel.done is True and cancel.result is None
 
 
+@pytest.mark.parametrize("cols", [120, 40, 32])
+def test_device_oauth_waits_for_external_approval_and_copies_complete_link(cols: int) -> None:
+    manual = "https://github.com/login/device"
+    complete = f"{manual}?user_code=ABCD-EFGH&state=private"
+    request = OAuthCallbackPromptRequest(
+        "github",
+        complete,
+        "",
+        None,
+        "private reason",
+        device_user_code="ABCD-EFGH",
+        device_verification_uri=manual,
+    )
+    copied: list[str] = []
+    sheet = OAuthCallbackSheet(request, copy_fn=copied.append)
+    sheet.set_viewport(cols, 16)
+    frame = sheet.frame()
+    assert frame.input_value is None
+    assert {hint.key for hint in frame.hints} == {"ctrl+y", "ctrl+k", "esc"}
+
+    for event in (
+        TextEvent("private"),
+        PasteEvent("https://example.com/cb?code=private"),
+        KeyEvent("enter"),
+        KeyEvent("ctrl_y"),
+    ):
+        step = sheet.handle(event)
+        assert step is not None and not step.done
+    assert copied == [complete]
+    sheet.handle(KeyEvent("ctrl_k"))
+    assert copied == [complete, "ABCD-EFGH"]
+
+    rendered = layout_frame(sheet.frame(), cols=cols, max_rows=7)
+    assert _rendered_links(rendered) == {complete, manual}
+    assert all(not caret and line.cell_len < cols for line, caret in rendered)
+    visible = "\n".join(line.plain for line, _ in rendered)
+    assert "ABCD-EFGH" in visible
+    assert manual in "".join(line.plain.strip() for line, _ in rendered)
+    assert "private" not in visible and "user_code=" not in visible
+    assert "callback" not in visible and "submit" not in visible
+
+    cancel = sheet.handle(KeyEvent("escape"))
+    assert cancel is not None and cancel.done and cancel.result is None
+
+
+def test_device_without_a_prefilled_link_explains_manual_entry() -> None:
+    url = "https://example.com/device"
+    sheet = OAuthCallbackSheet(
+        OAuthCallbackPromptRequest(
+            "test", url, "", None, "", device_user_code="ABCD-EFGH", device_verification_uri=url
+        )
+    )
+    lines = layout_frame(sheet.frame(), 80, 10)
+    assert "Enter code: ABCD-EFGH" in "\n".join(line.plain for line, _ in lines)
+    assert _rendered_links(lines) == {url}
+
+
+def test_device_oauth_copy_failure_keeps_link_out_of_transcript() -> None:
+    manual = "https://example.com/device"
+    request = OAuthCallbackPromptRequest(
+        "test",
+        f"{manual}?user_code=ABCD-EFGH",
+        "",
+        None,
+        "",
+        device_user_code="ABCD-EFGH",
+        device_verification_uri=manual,
+    )
+    transcript: list[str] = []
+    sheet = OAuthCallbackSheet(request, copy_fn=lambda _: False, show_url_fn=transcript.append)
+    sheet.set_viewport(40, 16)
+    step = sheet.handle(KeyEvent("ctrl_y"))
+    assert step is not None and not step.done
+    assert transcript == []
+    assert sheet.frame().status_kind == "warning"
+    visible = "\n".join(line.plain for line, _ in layout_frame(sheet.frame(), 40, 6))
+    assert manual in visible and "ABCD-EFGH" in visible and "user_code=" not in visible
+
+
 @pytest.mark.asyncio
 async def test_live_oauth_prompt_resolution_and_capture_without_stdin_or_stderr() -> None:
     seen_reqs: list[OAuthCallbackPromptRequest] = []
@@ -681,11 +775,10 @@ async def test_live_oauth_prompt_resolution_and_capture_without_stdin_or_stderr(
         assert resolve_live_oauth_callback_prompt() is fake_prompt
         res = await _capture_pasted_oauth_callback(ctx, reason="port 3030 in use")
 
-    assert res.code == "live_code"
-    assert res.state == "st42"
+    assert res == "http://127.0.0.1:3030/callback?code=live_code&state=st42"
     assert len(seen_reqs) == 1
     assert seen_reqs[0].authorization_url == "https://linear.app/oauth/authorize"
-    assert seen_reqs[0].redirect_uri == "http://localhost:3030/callback"
+    assert seen_reqs[0].redirect_uri == "http://127.0.0.1:3030/callback"
     assert seen_reqs[0].reason == "port 3030 in use"
     mock_stderr.assert_not_called()
     mock_stdin.assert_not_called()
@@ -771,7 +864,7 @@ def test_oauth_sheet_validation_and_status_do_not_expose_query_or_exception() ->
     sheet = OAuthCallbackSheet(req)
     frame = sheet.frame()
     assert frame.input_placeholder.startswith("paste callback URL (http://localhost:33418")
-    assert "Follow the terminal link" in frame.status
+    assert "Open the link" in frame.status
     assert "private-" not in frame.status
 
     lines = layout_frame(frame, cols=72, max_rows=14, glyphs=UNICODE_GLYPHS)
@@ -798,7 +891,7 @@ def test_oauth_sheet_validation_and_status_do_not_expose_query_or_exception() ->
     step_err = sheet.handle(KeyEvent("enter"))
     assert step_err is not None and not step_err.done
     assert "Authorization denied" in sheet.frame().status
-    assert "terminal link to retry" in sheet.frame().status
+    assert "authorization link to retry" in sheet.frame().status
     assert "private-" not in sheet.frame().status
 
     # Narrow render keeps anchors and the validated destination visible.

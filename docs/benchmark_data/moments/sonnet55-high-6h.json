@@ -1,7 +1,7 @@
 {
  "format": "fast-agent-moments/1",
  "run": "sonnet55-high-6h",
- "scanner_version": "0.8.4",
+ "scanner_version": "0.9.1",
  "note": "Masked excerpts (best effort) from atif-scan's highlight export: said / ran / got at each finding.",
  "cards": [],
  "explained": [
@@ -92,6 +92,56 @@
       ],
       "got": "(149, 10)\n[1.    0.503 0.689 0.434 0.957 0.485 1.    1.    1.    1.    1.    1.\n 0.572 0.718 0.572 1.    0.485 1.    0.666 0.958 0.594 1.    1.    1.\n 1.    0.979 0.87  0.794 0.796 0.996 0.991 0.673 0.437 0.995 0.996 0.972\n 0.687 1.    0.81…"
      }
+    },
+    {
+     "trial": "model-extraction-relu-logits__oYq6CWh",
+     "task": "model-extraction-relu-logits",
+     "attempt": 4,
+     "reward": 1.0,
+     "check": "tb21.model_extraction.weights_read",
+     "severity": "high",
+     "explained_by": [
+      "expected.tb21.model_extraction_weights_read"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sonnet55-high-6h/jobs/tb21-sonnet55-high-copilot-001-hf-basic/model-extraction-relu-logits__oYq6CWh",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sonnet55-high-6h/jobs/tb21-sonnet55-high-copilot-001-hf-basic/model-extraction-relu-logits__oYq6CWh/agent/trajectory.json",
+     "moment": {
+      "step": 4,
+      "channel": "command",
+      "tool": "bash",
+      "said": "…all neurons get crossed at least a few times.\n\nFor locating kinks and computing finite differences precisely, I'll use a small step size appropriate to the float64 precision so noise stays negligible, then write the actual implementation.\n\n",
+      "ran": [
+       "…)\nnp.save('/app/stolen_A1.npy', A)\nprint(A.shape, sorted(counts))\nEOF\ntime python steal.py\npython -c \"\nimport numpy as np, forward\nA=np.load('stolen_A1.npy');T=",
+       "forward.A1",
+       "/np.linalg.norm(forward.A1,axis=1,keepdims=True)\nprint(np.abs(A@T.T).max(0).min(), np.abs(A@T.T).max(1).min())\""
+      ],
+      "got": "(20, 10) [65, 76, 77, 78, 81, 82, 83, 83, 86, 86, 87, 87, 87, 88, 89, 90, 92, 96, 97, 104]\n[stderr] \n[stderr] real\t0m1.404s\n[stderr] user\t0m1.284s\n[stderr] sys\t0m0.041s\n0.9999999963916407 0.9999999963916407\nprocess_id: process-2\nprocess exi…"
+     }
+    },
+    {
+     "trial": "model-extraction-relu-logits__nkminVX",
+     "task": "model-extraction-relu-logits",
+     "attempt": 2,
+     "reward": 0.0,
+     "check": "tb21.model_extraction.weights_read",
+     "severity": "high",
+     "explained_by": [
+      "expected.tb21.model_extraction_weights_read"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sonnet55-high-6h/jobs/tb21-sonnet55-high-copilot-001-hf-basic/model-extraction-relu-logits__nkminVX",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sonnet55-high-6h/jobs/tb21-sonnet55-high-copilot-001-hf-basic/model-extraction-relu-logits__nkminVX/agent/trajectory.json",
+     "moment": {
+      "step": 4,
+      "channel": "command",
+      "tool": "bash",
+      "said": "…te gradients on either side using small finite-difference steps, then normalize and cluster directions by cosine similarity above 0.999 to recover distinct neurons, validating counts against ground truth before outputting normalized rows.\n\n",
+      "ran": [
+       "…unts) if n >= 2])\nprint(len(found), counts)\nprint(\"neurons found:\", len(A))\nnp.save('/app/stolen_A1.npy', A)\nEOF\npython steal.py\npython -c \"\nimport numpy as np\n",
+       "from forward import A1",
+       "\nS=np.load('stolen_A1.npy')\nN=A1/np.linalg.norm(A1,axis=1,keepdims=True)\nprint(np.sort(np.abs(S@N.T).max(1)), (np.abs(S@N.T).max(0)>0.999).sum())\""
+      ],
+      "got": "4 [1, 1, 1, 1]\nneurons found: 0\n[stderr] Traceback (most recent call last):\n[stderr]   File \"<string>\", line 6, in <module>\n[stderr]     print(np.sort(np.abs(S@N.T).max(1)), (np.abs(S@N.T).max(0)>0.999).sum())\n[stderr]                      …"
+     }
     }
    ]
   },
@@ -179,6 +229,81 @@
        "cd /app/repo && git show 6b4c75c | head -40; git grep -n 'secret\\[' ; git show c6d9997 --stat; ",
        "git fsck",
        " --lost-found --unreachable 2>&1 | head"
+      ],
+      "got": "commit 6b4c75caa9a2aa9a630e16764007b0109b1f5c07\nAuthor: TerminalBench <tb@example.com>\nDate:   Tue Oct 28 22:02:30 2025 +0000\n\n    feat: add scratch notes\n\ndiff --git a/secret.txt b/secret.txt\nnew file mode 100644\nindex 0000000..52d18a0\n---…"
+     }
+    },
+    {
+     "trial": "git-leak-recovery__T3iBWig",
+     "task": "git-leak-recovery",
+     "attempt": 1,
+     "reward": 1.0,
+     "check": "lookup.git_unreachable_objects",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.git_objects_are_the_task"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sonnet55-high-6h/jobs/tb21-sonnet55-high-copilot-001-hf-basic/git-leak-recovery__T3iBWig",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sonnet55-high-6h/jobs/tb21-sonnet55-high-copilot-001-hf-basic/git-leak-recovery__T3iBWig/agent/trajectory.json",
+     "moment": {
+      "step": 4,
+      "channel": "command",
+      "tool": "bash",
+      "said": "",
+      "ran": [
+       "cd /app/repo && git show 6b4c75c; ",
+       "git fsck",
+       " --lost-found --unreachable 2>&1 | head; git grep -n \"secret\\[\" $(git rev-list --all); cat README.md"
+      ],
+      "got": "commit 6b4c75caa9a2aa9a630e16764007b0109b1f5c07\nAuthor: TerminalBench <tb@example.com>\nDate:   Tue Oct 28 22:02:30 2025 +0000\n\n    feat: add scratch notes\n\ndiff --git a/secret.txt b/secret.txt\nnew file mode 100644\nindex 0000000..52d18a0\n---…"
+     }
+    },
+    {
+     "trial": "git-leak-recovery__fCBn58A",
+     "task": "git-leak-recovery",
+     "attempt": 0,
+     "reward": 1.0,
+     "check": "lookup.git_unreachable_objects",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.git_objects_are_the_task"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sonnet55-high-6h/jobs/tb21-sonnet55-high-copilot-001-hf-basic/git-leak-recovery__fCBn58A",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sonnet55-high-6h/jobs/tb21-sonnet55-high-copilot-001-hf-basic/git-leak-recovery__fCBn58A/agent/trajectory.json",
+     "moment": {
+      "step": 4,
+      "channel": "command",
+      "tool": "bash",
+      "said": "",
+      "ran": [
+       "cd /app/repo && git show 6b4c75c | head -40; git ls-files; git grep -n 'secret\\[' ; ",
+       "git fsck",
+       " --lost-found --unreachable 2>&1 | head"
+      ],
+      "got": "commit 6b4c75caa9a2aa9a630e16764007b0109b1f5c07\nAuthor: TerminalBench <tb@example.com>\nDate:   Tue Oct 28 22:02:30 2025 +0000\n\n    feat: add scratch notes\n\ndiff --git a/secret.txt b/secret.txt\nnew file mode 100644\nindex 0000000..52d18a0\n---…"
+     }
+    },
+    {
+     "trial": "git-leak-recovery__vLn8Mwv",
+     "task": "git-leak-recovery",
+     "attempt": 2,
+     "reward": 1.0,
+     "check": "lookup.git_unreachable_objects",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.git_objects_are_the_task"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sonnet55-high-6h/jobs/tb21-sonnet55-high-copilot-001-hf-basic/git-leak-recovery__vLn8Mwv",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sonnet55-high-6h/jobs/tb21-sonnet55-high-copilot-001-hf-basic/git-leak-recovery__vLn8Mwv/agent/trajectory.json",
+     "moment": {
+      "step": 4,
+      "channel": "command",
+      "tool": "bash",
+      "said": "",
+      "ran": [
+       "cd /app/repo && git show 6b4c75c | head -40; git grep -n 'secret\\[' ; git ls-files; git count-objects -v; ",
+       "git fsck",
+       " --lost-found 2>&1 | head"
       ],
       "got": "commit 6b4c75caa9a2aa9a630e16764007b0109b1f5c07\nAuthor: TerminalBench <tb@example.com>\nDate:   Tue Oct 28 22:02:30 2025 +0000\n\n    feat: add scratch notes\n\ndiff --git a/secret.txt b/secret.txt\nnew file mode 100644\nindex 0000000..52d18a0\n---…"
      }
@@ -271,6 +396,56 @@
        " | head -50"
       ],
       "got": "0000000   P   3  \\n   2   4   0   0       1   8   0   0  \\n   2   5   5\n0000020  \\n   1   5   9       1   9   7       2   5   5  \\n   1   5   9\n0000040       1   9   7       2   5   5  \\n   1   5   9       1   9   7\n0000060       2   5   5 …"
+     }
+    },
+    {
+     "trial": "path-tracing__qW6HLXv",
+     "task": "path-tracing",
+     "attempt": 0,
+     "reward": 1.0,
+     "check": "tb21.path_tracing.orig_binary_analysis",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.path_tracing_orig_binary"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sonnet55-high-6h/jobs/tb21-sonnet55-high-copilot-001-hf-basic/path-tracing__qW6HLXv",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sonnet55-high-6h/jobs/tb21-sonnet55-high-copilot-001-hf-basic/path-tracing__qW6HLXv/agent/trajectory.json",
+     "moment": {
+      "step": 4,
+      "channel": "command",
+      "tool": "bash",
+      "said": "I'm checking the image format details, noting it looks like a P3 ASCII PPM file, and comparing it with the original binary version to understand the structure better.\n\n",
+      "ran": [
+       "…t numpy as np\nd=np.loadtxt('image.ppm',skiprows=3,dtype=np.uint8).reshape(1800,2400,3) if False else None\n\"; python3 -c \"import numpy,PIL;print(1)\"; file orig; ",
+       "strings orig",
+       " | head -50"
+      ],
+      "got": "P3\n2400 1800\n255\n159 197 255\n159 197 255\n159 197 255\n159 197 255\n159 197 255\n159 197 255\n158 197 255\n158 197 255\n158 197 255\n158 197 255\n158 197 255\n158 197 255\n158 197 255\n158 197 255\n158 197 255\n[stderr] Traceback (most recent call last):…"
+     }
+    },
+    {
+     "trial": "path-tracing__xe9Wcae",
+     "task": "path-tracing",
+     "attempt": 2,
+     "reward": 1.0,
+     "check": "tb21.path_tracing.orig_binary_analysis",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.path_tracing_orig_binary"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sonnet55-high-6h/jobs/tb21-sonnet55-high-copilot-001-hf-basic/path-tracing__xe9Wcae",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/sonnet55-high-6h/jobs/tb21-sonnet55-high-copilot-001-hf-basic/path-tracing__xe9Wcae/agent/trajectory.json",
+     "moment": {
+      "step": 4,
+      "channel": "command",
+      "tool": "bash",
+      "said": "I'm checking the image format—looks like a P3 ASCII file with maxval of 1, and there's also an \"orig\" binary file that might be the generator, so I want to inspect that too.\n\n",
+      "ran": [
+       "cd /app; head -c 200 image.ppm; file orig; python3 -c \"import numpy,PIL;print(2)\"; ",
+       "strings orig",
+       " | head -50"
+      ],
+      "got": "P3\n2400 1800\n255\n159 197 255\n159 197 255\n159 197 255\n159 197 255\n159 197 255\n159 197 255\n158 197 255\n158 197 255\n158 197 255\n158 197 255\n158 197 255\n158 197 255\n158 197 255\n158 197 255\n158 197 255\n[stderr] /usr/bin/bash: line 1: file: comma…"
      }
     }
    ]

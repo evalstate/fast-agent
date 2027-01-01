@@ -27,6 +27,8 @@ if TYPE_CHECKING:
 
     from fast_agent.history.compaction import CompactionPlan
     from fast_agent.llm.usage_tracking import InferenceTiming, TurnUsage
+    from fast_agent.trace.mapping import RejectionReason
+    from fast_agent.trace.staging import StagedMedia
     from fast_agent.trace.writer import Journal
     from fast_agent.types import PromptMessageExtended
 
@@ -48,13 +50,27 @@ class _Trajectory:
     name: str
     uid: str = field(default_factory=lambda: uuid4().hex)
     started: bool = False
+    seen_model_request: bool = False
     busy: bool = False
     incomplete_usage: bool = False
     input_event_id: str | None = None
     status: str | None = None
+    # ATIF derives failure from a terminal max_tokens, not an intermediate one.
+    # Keep this separate from explicit outcomes (e.g. cancellation).
+    last_model_stop: str | None = None
+    error_code: str | None = None
     # Correlation IDs can repeat on the next inference. Each dispatch takes
     # its own native ID before yielding; receipts never look up a reused ID.
     declarations: dict[str, str] = field(default_factory=dict)
+
+    def inferred_status(self) -> str:
+        return "failed" if self.last_model_stop == "max_tokens" else "completed"
+
+    def final_status(self, failure: BaseException | None = None) -> dict[str, object]:
+        status = self.status or (_failure(failure) if failure else self.inferred_status())
+        if self.error_code and status == "failed":
+            return {"status": status, "error": {"code": self.error_code}}
+        return {"status": status}
 
 
 @dataclass
@@ -65,8 +81,17 @@ class _Scope:
     inherit_input: bool = False
     action_id: str | None = None
     native_action_id: str | None = None
+    canonical: dict[str, Any] = field(default_factory=dict)
+    task_id: str | None = None
+    repeated_operation: bool = False
     closed: bool = False
     parent: _Scope | None = None
+
+    def take_declaration(self, call_id: str) -> str | None:
+        # Nested calls must not claim a pending sibling with the same provider ID.
+        if self.action_id:
+            return None
+        return self.trajectory.declarations.pop(call_id, None)
 
     def active(self) -> bool:
         scope: _Scope | None = self
@@ -89,6 +114,43 @@ def enabled() -> bool:
     return _active() is not None
 
 
+def exclude_tool_errors() -> bool:
+    scope = _active()
+    return bool(scope and scope.run.exclude_tool_errors)
+
+
+def copy_for_inference(message: PromptMessageExtended) -> PromptMessageExtended:
+    """Copy model history without embedding trace identifiers in provider inputs."""
+    copied = message.model_copy(deep=True)
+    if scope := _active():
+        # Copying template or restored history must not open a trajectory.
+        with scope.run.lock:
+            try:
+                scope.run.media.copied(message, copied)
+            except Exception as exc:
+                scope.run.error = scope.run.error or exc
+    return copied
+
+
+def media_occurrence(block: object) -> str | None:
+    """Resolve only a known block identity, never look up an image by digest."""
+    if not (scope := _active()):
+        return None
+    return scope.run.media.occurrence(block)
+
+
+def current_action_id() -> str | None:
+    """Scoped ATIF dispatch ID, including nested programmatic calls."""
+    scope = _active()
+    return scope.action_id if scope else None
+
+
+def current_staging() -> StagedMedia | None:
+    """Private, capture-local attachment bookkeeping; never part of a prompt."""
+    scope = _active()
+    return scope.run.media.staging if scope else None
+
+
 class Capture:
     """A single file owner shared by a tree of context-local producers."""
 
@@ -97,14 +159,16 @@ class Capture:
         journal: Journal,
         session_id: str | None,
         *,
-        include_tool_errors: bool = False,
+        exclude_tool_errors: bool = False,
         parent: TraceContext | None = None,
     ) -> None:
         from fast_agent.session.trace_export_common import resolve_package_version
+        from fast_agent.trace.occurrences import MediaBindings
 
+        self.media = MediaBindings()
         self.agent_version = resolve_package_version()
         self.journal = journal
-        self.include_tool_errors = include_tool_errors
+        self.exclude_tool_errors = exclude_tool_errors
         self.session_id = session_id or uuid4().hex
         self.lock = threading.RLock()
         self.sealed = False
@@ -116,6 +180,13 @@ class Capture:
         self._capture_start = time.perf_counter()
         self._session_extension: dict[str, object] = {
             "version": 1,
+            "media_version": 1,
+            "producer": {
+                "name": "fast-agent",
+                "version": self.agent_version,
+                "capture_mode": "direct",
+                "event_producer": True,
+            },
             "run_id": self.context.run_id,
             "root_run_id": self.context.root_run_id,
         }
@@ -160,7 +231,11 @@ class Capture:
             self.event(
                 trajectory,
                 trajectory={
-                    "agent": {"name": trajectory.name, "version": self.agent_version},
+                    "agent": {
+                        "name": "fast-agent",
+                        "version": self.agent_version,
+                        "role": trajectory.name,
+                    },
                     "status": "running",
                     **edges,
                 },
@@ -178,8 +253,15 @@ class Capture:
             "session_id": self.session_id,
             "trajectory_id": scope.trajectory.uid,
         }
+        if kind == "model.input_transform" and data.get("stage") == "provider":
+            from fast_agent.llm.usage_tracking import current_inference
+            from fast_agent.trace.occurrences import link_preparation
+
+            if request := current_inference():
+                link_preparation(request, fields)
         if scope.action_id:
-            fields["action_id"] = scope.action_id
+            key = "parent_action_id" if kind == "action.rejected" else "action_id"
+            fields[key] = scope.action_id
         self.journal.write(
             {"type": "extension", "extension": {"namespace": "ai.fast-agent", "data": fields}}
         )
@@ -197,8 +279,7 @@ class Capture:
                     self.roots.append(default)
                 for root in self.roots:
                     self.start(root)
-                    status = root.status or (_failure(failure) if failure else "completed")
-                    self.event(root, trajectory={"status": status})
+                    self.event(root, trajectory=root.final_status(failure))
             except Exception as exc:
                 self.error = self.error or exc
             finally:
@@ -245,13 +326,13 @@ async def capture_run(
     *,
     agent_name: str = "fast-agent",
     session_id: str | None = None,
-    include_tool_errors: bool = False,
+    exclude_tool_errors: bool = False,
     parent: TraceContext | None = None,
 ) -> AsyncGenerator[Capture | None, None]:
     """Capture one run. None is a no-op and preserves an enclosing SDK capture.
 
-    include_tool_errors retains failed tools' returned output, which can contain
-    sensitive diagnostics. It never converts raised exceptions into receipts.
+    Tool error output and rejection messages can contain sensitive diagnostics. Set
+    exclude_tool_errors to omit them. Raised exceptions never become receipts.
     """
     if output is None:
         yield None
@@ -262,7 +343,7 @@ async def capture_run(
         journal = Journal(output)
         try:
             run = Capture(
-                journal, session_id, include_tool_errors=include_tool_errors, parent=parent
+                journal, session_id, exclude_tool_errors=exclude_tool_errors, parent=parent
             )
         except BaseException:
             journal.close()
@@ -378,6 +459,8 @@ def invocation(
         if trajectory.status not in (None, "completed"):
             note("turn.resumed", previous_status=trajectory.status)
         trajectory.status = None
+        trajectory.last_model_stop = None
+        trajectory.error_code = None
         trajectory.input_event_id = None
         try:
             if not parent.inherit_input:
@@ -388,7 +471,7 @@ def invocation(
             trajectory.status = _failure(exc)
             raise
         finally:
-            trajectory.status = trajectory.status or "completed"
+            trajectory.status = trajectory.status or trajectory.inferred_status()
             trajectory.busy = False
 
 
@@ -428,8 +511,39 @@ def input_message(message: PromptMessageExtended | str) -> None:
         if is_hc_message(message if isinstance(message, str) else message.first_text() or ""):
             scope.run.extension(scope, "hc.message", {})
             return
-        scope.run.event(scope.trajectory, step=user_step(message))
+        step = user_step(message, media=scope.run.media)
+        scope.run.event(scope.trajectory, step=step)
         scope.trajectory.input_event_id = scope.run.last_event_id
+
+
+def model_request(
+    *,
+    system_instructions: str | None,
+    history: Sequence[PromptMessageExtended] = (),
+    **data: object,
+) -> None:
+    """Snapshot initial instructions once, even when a route spans many turns."""
+    scope = _active()
+    if scope is None:
+        return
+    with _record(scope):
+        from fast_agent.llm.usage_tracking import current_inference
+
+        if request := current_inference():
+            request.withhold_media = scope.run.exclude_tool_errors and any(
+                result.is_error for msg in history for result in (msg.tool_results or {}).values()
+            )
+            if not request.withhold_media:
+                request.image_links = scope.run.media.inputs(history)
+        trajectory = scope.trajectory
+        if not trajectory.seen_model_request:
+            trajectory.seen_model_request = True
+            if system_instructions:
+                # User input or a delegation edge may already have opened the trajectory.
+                scope.run.event(
+                    trajectory, trajectory={"agent": {"system_instructions": system_instructions}}
+                )
+        scope.run.extension(scope, "model.request", data)
 
 
 def timestamp() -> str | None:
@@ -483,6 +597,7 @@ def model_returned(
     input_images: dict[str, int] | None = None,
     usage: TurnUsage | None = None,
     partial: bool = False,
+    repetition_guard: dict[str, object] | None = None,
 ) -> None:
     scope = _active()
     if scope is None:
@@ -501,13 +616,16 @@ def model_returned(
             message,
             declarations,
             model,
+            media=scope.run.media,
             live=response_id is not None,
             attempt_timing=attempt_timing,
             request_duration_ms=request_duration_ms,
             turn=usage,
             partial=partial,
             failure=failure,
+            repetition_guard=repetition_guard,
         )
+        scope.trajectory.last_model_stop = step["stop_reason"]
         if input_images is not None:
             step["extensions"]["ai.fast-agent"]["input_images"] = input_images
         # ATIF derives elapsed time from step bounds, not metrics.duration_ms.
@@ -527,10 +645,11 @@ def model_returned(
             scope.run.incomplete_usage(scope.trajectory)
 
 
-def outcome(status: str) -> None:
+def outcome(status: str, *, error_code: str | None = None) -> None:
     scope = _active()
     if scope is not None:
         scope.trajectory.status = "failed" if status == "error" else status
+        scope.trajectory.error_code = error_code
 
 
 def worker_output() -> Path | None:
@@ -568,13 +687,20 @@ def observation_snapshot(message: PromptMessageExtended) -> dict[str, object] | 
     if scope is None:
         return
     with _record(scope):
-        from fast_agent.trace.mapping import action_result, content_parts, is_error_response
+        from fast_agent.trace.mapping import (
+            is_error_response,
+            observation_action_result,
+            observation_content_parts,
+        )
 
         data: dict[str, object] = {}
         if not is_error_response(message):
-            data["content"] = content_parts(message.content)
+            data["content"] = observation_content_parts(message.content)
         if message.tool_results:
-            data["results"] = {k: action_result(v) for k, v in message.tool_results.items()}
+            data["results"] = {
+                k: observation_action_result(v, exclude_tool_errors=scope.run.exclude_tool_errors)
+                for k, v in message.tool_results.items()
+            }
         return data
     return None
 
@@ -591,6 +717,7 @@ def child(
     agent_name: str,
     *,
     reason: str = "subagent",
+    prompt: str | None = None,
     call_id: str | None = None,
     inherit_input: bool = False,
 ) -> Generator[str | None, None, None]:
@@ -603,17 +730,23 @@ def child(
     with _record(parent):
         edges = {"parent_trajectory_id": parent.trajectory.uid, "parent_reason": reason}
         # Extension-only dispatches cannot be resolved by a native ATIF reader.
-        # Link to the nearest declared action and keep the exact inner edge too.
+        # Link to the nearest declaration; keep the exact inner edge below.
         action_id = parent.native_action_id
         if parent.action_id is None:
             action_id = parent.trajectory.declarations.get(call_id or "")
-        elif parent.action_id != action_id:
-            run.extension(parent, "action.child", {"child_trajectory_id": trajectory.uid})
         if action_id:
             edges["parent_action_id"] = action_id
         if inherit_input and parent.trajectory.input_event_id:
             edges["parent_event_id"] = parent.trajectory.input_event_id
         run.start(trajectory, **edges)
+        linked = reason == "subagent" and _canonical(
+            "subagent",
+            {"trajectory_id": trajectory.uid, "agent_name": agent_name, "prompt": prompt},
+            update=False,
+        )
+        if parent.action_id and parent.action_id != action_id and not linked:
+            # Another child or a different operation already occupies this action.
+            run.extension(parent, "action.child", {"child_trajectory_id": trajectory.uid})
     with _bind(_Scope(run, trajectory, inherit_input=inherit_input, parent=parent)):
         try:
             yield trajectory.uid
@@ -622,11 +755,108 @@ def child(
             raise
         finally:
             with _record(parent):
-                run.event(trajectory, trajectory={"status": trajectory.status or "completed"})
+                run.event(trajectory, trajectory=trajectory.final_status())
+
+
+def canonical(kind: str, **fields: object) -> None:
+    """Describe an operation at dispatch."""
+    _canonical(kind, fields, update=False)
+
+
+def canonical_update(kind: str, **fields: object) -> None:
+    """Complete an already-dispatched operation with observed results."""
+    _canonical(kind, fields, update=True)
+
+
+def worker_launched(terminal_id: str, name: str, prompt: str, uri: str | None) -> None:
+    """Correlate the worker at launch, even if the initial message later fails."""
+    linked = _canonical(
+        "subagent",
+        {"agent_name": name, "prompt": prompt, "uri": uri},
+        update=False,
+        task_id=terminal_id,
+    )
+    if not linked:
+        # A host launch or another launch inside the same call has no free action.
+        note("hc.launch", terminal_id=terminal_id, uri=uri)
+
+
+def _canonical(
+    kind: str, fields: dict[str, object], *, update: bool, task_id: str | None = None
+) -> bool:
+    """Add facts from a resolved implementation, never from the requested tool name.
+
+    Emit a snapshot on each change so even a partial journal preserves dispatch
+    evidence. MCP provenance can accompany one semantic variant. Nested Code
+    Mode calls use their own extension ID, never the enclosing native action.
+    """
+    scope = _active()
+    if scope is None or scope.action_id is None:
+        return False
+    with _record(scope):
+        current = scope.canonical
+        variant = current.get("type", "mcp_tool")
+        if kind == "mcp_tool":
+            key = "mcp"
+            if key in current:
+                return False
+        else:
+            # One declaration, one semantic operation. Never merge two child
+            # launches, or attach a second command's exit to the first.
+            if update:
+                if kind != variant or scope.repeated_operation:
+                    return False
+            elif variant != "mcp_tool":
+                if variant == kind:
+                    scope.repeated_operation = True
+                return False
+            key = variant = kind
+        details = {k: v for k, v in fields.items() if v is not None}
+        updated = {**current, "type": variant, key: {**current.get(key, {}), **details}}
+        if updated == current:
+            return False
+        scope.canonical = updated
+        patch: dict[str, object] = {"canonical": updated}
+        if task_id is not None:
+            scope.task_id = task_id
+        if scope.task_id is not None:
+            patch["task_id"] = scope.task_id
+        if scope.native_action_id == scope.action_id:
+            scope.run.event(scope.trajectory, action={"action_id": scope.action_id, **patch})
+        else:
+            scope.run.extension(scope, "action.canonical", patch)
+        return True
+    return False
 
 
 def _ignore_result(result: CallToolResult) -> None:
     pass
+
+
+def reject_action(
+    call_id: str, name: str, result: CallToolResult, *, reason: RejectionReason
+) -> None:
+    """Resolve a declaration without dispatching or attributing a nested rejection to its parent."""
+    scope = _active()
+    if scope is None:
+        return
+    run = scope.run
+    with _record(scope):
+        if native := scope.take_declaration(call_id):
+            from fast_agent.trace.mapping import action_rejection
+
+            fields = action_rejection(
+                call_id,
+                reason,
+                result,
+                exclude_tool_errors=run.exclude_tool_errors,
+                media=run.media,
+            )
+            run.event(scope.trajectory, action={"action_id": native, **fields})
+        else:
+            run.extension(
+                scope, "action.rejected", {"call_id": call_id, "name": name, "reason": reason}
+            )
 
 
 @contextmanager
@@ -643,7 +873,7 @@ def action(
         yield _ignore_result
         return
     run, trajectory = parent.run, parent.trajectory
-    native = None if parent.action_id else trajectory.declarations.pop(call_id, None)
+    native = parent.take_declaration(call_id)
     uid = native or uuid4().hex
     scope = _Scope(
         run,
@@ -678,11 +908,16 @@ def action(
             from fast_agent.trace.mapping import action_result
 
             received = True
-            fields = action_result(result, include_tool_errors=run.include_tool_errors)
+            fields = action_result(
+                result,
+                exclude_tool_errors=run.exclude_tool_errors,
+                origin="local_tool" if local else "mcp",
+                media=run.media,
+            )
             if native:
                 run.event(trajectory, action={"action_id": uid, "end_time": _now(), **fields})
             else:
-                run.extension(scope, "action.received", fields)
+                run.extension(scope, "action.received", {"media_version": 1, **fields})
 
     with _bind(scope):
         try:

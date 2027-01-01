@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.tools.filesystem_tool_definitions import READ_TEXT_FILE_TOOL_NAME
 
@@ -174,6 +175,7 @@ class TransientArtifactStore:
             try:
                 await self._environment.remove_temporary_artifact(artifact)
             except Exception:
+                block_fast_exit("artifact.cleanup")
                 logger.debug("Failed to remove temporary artifact")
                 continue
 

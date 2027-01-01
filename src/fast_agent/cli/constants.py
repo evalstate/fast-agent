@@ -124,7 +124,9 @@ GO_SPECIFIC_OPTIONS = {
     "--mcp-protocol",
     "--model",
     "--local",
+    "--base-url",
     "--model-url",
+    "--model-api",
     "--model-auth",
     "--model-api-key-env",
     "--model-profile",
@@ -145,7 +147,7 @@ GO_SPECIFIC_OPTIONS = {
     "--trajectory-output",
     "--atif2-output",
     "--atif2",
-    "--atif2-tool-errors",
+    "--atif2-exclude-tool-errors",
     "--trajectory-format",
     "--servers",
     "--auth",
@@ -230,7 +232,6 @@ LONG_OPTIONS_WITH_OPTIONAL_VALUES = frozenset(
 
 _EXTRA_LONG_OPTIONS_WITH_VALUES = frozenset(
     {
-        "--base-url",
         "--timeout",
         "--transport",
         "--host",

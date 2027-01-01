@@ -11,7 +11,7 @@ social:
 
 `fast-agent go` opens the picker if you haven't set a model. To choose a
 different one, run `fast-agent go --model`. Already in a chat? Press
-**Ctrl+X** then **M** to switch, or **Ctrl+X** then **I** to insert a name
+**Ctrl+x** then **m** to switch, or **Ctrl+x** then **i** to insert a name
 without switching.
 
 Type `sol` to filter, use **↑** and **↓** to highlight a model and **Enter**
@@ -106,7 +106,10 @@ The [model overlay](model_overlays.md) defaults to `.fast-agent/model-overlays/s
 
 ### Connect to llama.cpp or vLLM
 
-Open **My Models** with an empty filter. Select a detected server and press
+Already know the URL? [Connect directly with `--model-url`](providers/custom-endpoints.md)
+without opening the picker.
+
+Otherwise, open **My Models** with an empty filter. Select a detected server and press
 **Enter** to list its models. **Ctrl+R** refreshes the list.
 
 ![My Models finds one llama.cpp model at localhost:9931. vLLM is not detected.](../assets/models/picker/09-local-servers.png)
@@ -257,7 +260,7 @@ selection.
 
 ```bash
 fast-agent --model sonnet
-fast-agent --model "sonnet?reasoning=4096"
+fast-agent --model "sonnet?reasoning=high"
 fast-agent --model "opus?reasoning=auto"
 fast-agent --model "opus?reasoning=xhigh"
 fast-agent --model "opus?web_search=on"
@@ -267,7 +270,7 @@ fast-agent --model "opus?task_budget=128k"
 
 Useful query parameters and config:
 
-- `reasoning=auto|low|medium|high|max|off` on adaptive-thinking models
+- `reasoning=auto|low|medium|high|max` on adaptive-thinking models; `off` only where supported
 - `reasoning=xhigh` on Opus models that advertise it, such as `opus`, `opus48`, and `opus47`
 - `reasoning=<tokens>` on older budget-thinking models, for example `reasoning=4096`
 - `web_search=on|off`
@@ -277,7 +280,10 @@ Useful query parameters and config:
 - `anthropic.cache_ttl: 5m|1h`
 - `poll_period=10..3600` for the default managed-process wait
 
-`opus` and `opus55` resolve to `claude-opus-5-5`; `opus5` remains pinned to
+`opus` / `opus56` resolve to `claude-opus-5-6`; `sonnet` / `claude` / `sonnet56`
+resolve to `claude-sonnet-5-6`. Both use always-on adaptive thinking. Check
+[retention and migration requirements](providers/anthropic.md#claude-opus-56-and-sonnet-56)
+or pin `opus55` / `sonnet55` to stay on 5.5. `opus5` remains pinned to
 `claude-opus-5`. Use `opus48`, `opus47`, or `opus46` to pin an older
 Opus generation. Opus 5 does not support `web_fetch`, so use `web_search` alone or pin `opus48`
 when fetch is required. Claude Opus 4.7+ uses adaptive reasoning rather than fixed thinking budgets:
@@ -352,7 +358,7 @@ Use the [Hugging Face provider](providers/huggingface/) for Hugging Face Inferen
 ```bash
 fast-agent --model kimi
 fast-agent --model kimi26instant
-fast-agent --model "hf.moonshotai/Kimi-K2.6:novita?reasoning=on"
+fast-agent --model "hf.moonshotai/Kimi-K2.6:deepinfra?reasoning=on"
 ```
 
 ### Additional providers
@@ -391,7 +397,7 @@ The CLI flags `--ptc`, `--ptc-search`, `--ptc-all` and `--no-ptc` take precedenc
 `--ptc-search` enables PTC and forces [tool search](../ref/config_file.md#tool-search)
 even for small catalogs. `--ptc-all` enables PTC with all function stubs upfront.
 
---8<-- "_generated/ptc_model_defaults.md"
+See [PTC model defaults](../ref/config_file.md#ptc-model-defaults) for the catalog list and provider exceptions.
 
 Canonical PTC uses the same `shell`, `process`, and file functions for every model;
 model-specific shell names, profiles, and edit preferences apply only to direct mode.
@@ -419,14 +425,14 @@ Examples:
 - `responses.gpt-5.5?streaming_timeout=300`
 - `responses.gpt-5.5?poll_period=240`
 - `responses.gpt-5.5?web_search=on`
-- `sonnet?reasoning=4096`
+- `sonnet?reasoning=high`
 - `opus?web_search=on`
 - `opus48?web_search=on&web_fetch=on`
 - `gemini3?reasoning=auto`
 - `deepseek?reasoning=high`
 - `xai.grok-4.3?x_search=on`
 - `kimi26instant`
-- `hf.moonshotai/Kimi-K2.6:novita?reasoning=on`
+- `hf.moonshotai/Kimi-K2.6:deepinfra?reasoning=on`
 - `azure.my-deployment`
 - `generic.llama3.2:latest`
 - `openrouter.google/gemini-2.5-pro-exp-03-25:free`
@@ -585,7 +591,7 @@ and otherwise fail with `No model configured`.
 You can also set reasoning directly in the model string query. This is especially useful for provider-specific reasoning modes:
 
 - `responses.gpt-5.5?reasoning=medium`
-- `sonnet?reasoning=4096` (budget tokens)
+- `sonnet?reasoning=low` (adaptive effort)
 - `opus?reasoning=auto` (adaptive default)
 - `opus?reasoning=xhigh&task_budget=128k` (adaptive Opus + task budget)
 - `gemini3?reasoning=high`
@@ -598,7 +604,15 @@ Reasoning, Verbosity and Task Budget settings are also available from the `/mode
 
 --8<-- "_generated/streaming_timeout_defaults.md"
 
-Set the maximum time between provider stream events with `streaming_timeout`:
+For local and custom OpenAI-compatible endpoints (`generic`, `openresponses`,
+and dedicated HF endpoints), the automatic limits are 600 seconds for stream
+startup and 300 seconds between events. On Responses SSE, the initial
+`response.created`, `response.queued`, and `response.in_progress` events
+share the startup allowance while the server processes the prompt. Reasoning
+and tool argument deltas count as activity. A request can run longer than
+either limit while events keep arriving.
+
+Set `streaming_timeout` to override **both** limits:
 
 - `responses.gpt-5.5?streaming_timeout=300` waits up to 300 seconds between events.
 - `responses.gpt-5.5?streaming_timeout=none` disables stream-idle enforcement.
@@ -636,7 +650,7 @@ You can set sampling temperature directly in the model string query:
 
 - `responses.gpt-5.5?temperature=0.2`
 - `openai.gpt-4.1?temp=0.7`
-- `hf.moonshotai/Kimi-K2.6:novita?temperature=1.0&top_p=0.95`
+- `hf.moonshotai/Kimi-K2.6:deepinfra?temperature=1.0&top_p=0.95`
 
 If temperature is omitted, fast-agent does not send a temperature parameter.
 Only explicit values (for example via `?temperature=` / `?temp=` or request

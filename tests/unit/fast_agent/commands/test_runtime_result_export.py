@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -11,6 +12,7 @@ import pytest
 import typer
 from mcp import CallToolRequest
 from mcp_types import CallToolRequestParams, ListToolsResult, TextContent
+from pydantic import BaseModel
 
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.tool_agent import ToolAgent
@@ -35,6 +37,7 @@ from fast_agent.cli.runtime.harness_startup import (
     run_cli_flow,
     should_use_harness_startup,
 )
+from fast_agent.cli.runtime.one_shot import _structured_harness_call, structured_call
 from fast_agent.cli.runtime.run_request import AgentRunRequest
 from fast_agent.cli.runtime.runner import (
     _should_convert_keyboard_interrupt_to_task_cancel,
@@ -49,6 +52,7 @@ from fast_agent.session import ResumeSessionAgentsResult, SessionBusyError, Sess
 from fast_agent.session.hydrator import SessionHydrationWarning
 from fast_agent.session.snapshot import SessionSnapshot
 from fast_agent.tools.environment_registry import UnknownEnvironmentError
+from fast_agent.types import RequestParams
 from fast_agent.types.llm_stop_reason import LlmStopReason
 
 
@@ -104,6 +108,22 @@ class _StructuredMessageAgent(_DummyAgent):
             role="assistant",
             content=[TextContent(type="text", text=self.reply_text)],
         )
+
+
+class _Answer(BaseModel):
+    answer: str
+
+
+class _RequestParamsRecorder:
+    request_params: Any = None
+
+    async def structured(
+        self, messages: Any, model: Any, request_params: Any = None, *, agent_name: Any = None
+    ) -> tuple[Any, None]:
+        self.request_params = request_params
+        return None, None
+
+    structured_schema = structured
 
 
 class _FailingMessageAgent(_DummyAgent):
@@ -1389,6 +1409,23 @@ async def test_run_cli_flow_json_schema_invalid_output_exits_nonzero(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "valid JSON matching the structured output schema" in captured.err
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "call",
+    [structured_call, partial(_structured_harness_call, agent_name="agent")],
+    ids=["agent", "harness"],
+)
+@pytest.mark.parametrize("source", [_Answer, {"type": "object"}], ids=["model", "schema"])
+@pytest.mark.parametrize("policy", [None, "no_tools"])
+async def test_structured_calls_forward_tool_policy(call: Any, source: Any, policy: Any) -> None:
+    target = _RequestParamsRecorder()
+
+    await call(target, "hello", source, structured_tool_policy=policy)
+
+    expected = None if policy is None else RequestParams(structured_tool_policy=policy)
+    assert target.request_params == expected
 
 
 @pytest.mark.asyncio

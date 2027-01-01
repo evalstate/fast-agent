@@ -90,6 +90,32 @@ def test_retired_name_is_reported_before_sibling_matches() -> None:
     )
 
 
+def test_partial_function_name_beats_incidental_prose_or_source_matches() -> None:
+    catalog = _catalog(
+        [
+            _tool("dataset__users", "Find an author by username."),
+            _tool("hub__dataset_search", "Find public data by author."),
+        ]
+    )
+    assert _names(search_tools(catalog, query="find dataset by author", limit=1)) == [
+        "hub__dataset_search"
+    ]
+
+
+def test_rerank_preserves_default_candidate_set_and_order_across_limits() -> None:
+    catalog = _catalog(
+        [
+            *[_tool(f"photos__browse_{n}", "Sort images by rating.") for n in range(5)],
+            _tool("photos__images", "View pictures."),
+        ]
+    )
+    query = "sort images by rating"
+    default = _names(search_tools(catalog, query=query))
+    expanded = _names(search_tools(catalog, query=query, limit=6))
+    assert len(default) == 5
+    assert expanded == [*default, "photos__images"]
+
+
 def test_unicode_queries_match_descriptions() -> None:
     catalog = _catalog(
         [

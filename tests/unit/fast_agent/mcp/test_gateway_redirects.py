@@ -1,6 +1,7 @@
 """Exercise gateway-owned clients through the SDK, replacing only network I/O."""
 
 import json
+import ssl
 from collections.abc import Callable
 from functools import partial
 
@@ -71,9 +72,10 @@ async def test_gateway_redirects_preserve_transport_and_credentials(
         auth: httpx2.Auth | None,
         timeout: httpx2.Timeout | None,
         event_hooks: dict[str, list[Callable]] | None,
+        verify: ssl.SSLContext,
     ) -> httpx2.AsyncClient:
         client = client_factory(
-            headers=headers, auth=auth, timeout=timeout, event_hooks=event_hooks
+            headers=headers, auth=auth, timeout=timeout, event_hooks=event_hooks, verify=verify
         )
         clients.append(client)
         return client

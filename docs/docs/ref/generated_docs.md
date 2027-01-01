@@ -45,7 +45,11 @@ the sample config and generated docs fail visibly if the code default changes.
 
 The PTC-on model list and provider-specific exceptions are generated from
 `ModelParameters.ptc_enabled` in the bundled catalog and its provider overrides.
-Include `_generated/ptc_model_defaults.md` in
-site pages; link to the [generated PTC model defaults](config_file.md#ptc-model-defaults)
-from examples and the setup template instead of copying the list.
+Include `_generated/ptc_model_defaults.md` only in the configuration reference.
+Elsewhere, link to [PTC model defaults](config_file.md#ptc-model-defaults).
 The unit suite checks that the committed snippet matches the catalog.
+
+Keep the [`go` command reference](go_command.md) independent of individual
+models. Use the configured default or shell variables in examples. Put
+checkpoint-specific commands and compatibility notes in the relevant
+provider guide and link to it rather than embedding model lists.

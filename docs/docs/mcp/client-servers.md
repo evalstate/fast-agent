@@ -47,6 +47,19 @@ common credential fields are redacted. If explicit bearer credentials are
 rejected, fast-agent tells you to replace them; it does not silently switch to
 OAuth.
 
+A Streamable HTTP server may allow anonymous discovery and challenge only
+protected operations. In automatic mode, fast-agent can sign in when an
+operation receives HTTP 401 with a Bearer challenge at the configured URL,
+then retry that request with the resulting credential. A tool error that
+merely mentions 401 does not trigger sign-in. Set `auth: {oauth: false}` to
+disable it. On Hugging Face Spaces, `X-HF-Authorization` authenticates to
+the Space proxy and does not replace the application's OAuth credential.
+
+When supported, fast-agent shows a device code and an approval link for
+the same request. Otherwise, it opens a browser sign-in prompt with a
+loopback callback. See [Sign in during a tool call](mcp-oauth.md#sign-in-during-a-tool-call)
+for screenshots and how to choose the callback flow.
+
 MCP Servers are configured in the `fast-agent.yaml` file. Secrets can be kept in `fast-agent.secrets.yaml`, which follows the same format (**fast-agent** merges the contents of the two files).
 
 The canonical MCP configuration is nested under `mcp`:
@@ -187,6 +200,32 @@ Quote the full label, for example `/mcp cache refresh "docs [internal]"`.
 In the terminal and ACP, bare `/mcp` is a shortcut for detailed status. Both
 surfaces expose `/mcp list` for inventory and top-level `/connect` for
 configured names and ad-hoc targets.
+
+### Global shortcuts for `/connect`
+
+To offer a server in every project, add it to `~/.fast-agent/fast-agent.yaml`:
+
+```yaml
+mcp:
+  servers:
+    hf:
+      description: Hugging Face
+      target: https://huggingface.co/mcp
+    fetch:
+      target: uvx mcp-server-fetch
+```
+
+Type `/connect ` (including the space) or `/mcp attach ` to see detached
+servers marked `global`. The menu shows the optional `description` and a
+redacted URL; Tab inserts only the shortcut (for example, `hf`).
+
+Global entries never start automatically. A project definition with the same
+name replaces the entire entry, including credentials. Put matching headers in the global
+`fast-agent.secrets.yaml`, not in the project.
+
+`--no-home` skips these shortcuts. If set, `FAST_AGENT_HOME` replaces
+`~/.fast-agent` as the global directory. When that directory is itself the
+active config, normal local startup settings apply.
 
 ### Inspect tools by server
 
@@ -472,6 +511,27 @@ mcp:
 ```
 
 ## MCP Filtering
+
+Set `tools` on a client-managed server to limit the tools available to all agents using it:
+
+```yaml
+mcp:
+  servers:
+    docs:
+      command: docs-server
+      tools: ["search", "get_*"]
+```
+
+Patterns match the original tool name before fast-agent adds the server prefix.
+Omit `tools` to allow all tools or use `tools: []` to hide them all. The MCP
+aggregator also rejects direct calls to excluded tools. Prompts and resources
+are unaffected. Agent-level filters can narrow this list further. This setting
+does not grant or revoke permissions on the remote server.
+
+To inspect a tool, use its full name, for example `/tools view docs__search`.
+If `/tools view search` has no exact match, fast-agent suggests visible tools
+with that short name, such as `docs__search` and `git__search`. Select a full
+name to see its schema. The order of suggestions does not indicate routing priority.
 
 Agents and Workflows supporting the `servers` parameter have the ability to filter the tools, resources and prompts available to the agent.  This can greatly reduce the amount of context generated for the agents - which can both increase the accuracy of the responses and reduce costs due to the lower token count of the context.
 

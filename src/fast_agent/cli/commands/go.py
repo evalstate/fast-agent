@@ -38,6 +38,7 @@ from fast_agent.cli.runtime.request_builders import (
 from fast_agent.cli.runtime.request_builders import (
     resolve_instruction_option as _resolve_instruction_option,
 )
+from fast_agent.cli.runtime.run_request import ResumeEndpoint
 from fast_agent.cli.runtime.runner import run_request
 from fast_agent.cli.shared_options import (
     CommonAgentOptions,
@@ -284,7 +285,6 @@ def _resolve_model_base_url_option(
     base_url: str | None,
     *,
     model: str | None,
-    resume: str | None,
 ) -> str | None:
     if base_url is None:
         return None
@@ -294,11 +294,6 @@ def _resolve_model_base_url_option(
     if model is not None and "," in model:
         raise typer.BadParameter(
             "Cannot be combined with multiple models.",
-            param_hint="--base-url",
-        )
-    if resume is not None:
-        raise typer.BadParameter(
-            "Cannot be combined with --resume.",
             param_hint="--base-url",
         )
     return normalized
@@ -362,6 +357,7 @@ def _resolve_local_llamacpp_model(
     requested_model: str | None,
     quiet: bool,
     allow_model_picker: bool,
+    force_model_picker: bool = False,
     explicit_profile: str | None = None,
 ) -> str:
     import asyncio
@@ -385,13 +381,23 @@ def _resolve_local_llamacpp_model(
     async def _discover_and_interrogate():
         catalog = await discover_local_llamacpp_catalog(url=base_url)
         selected = None
+        interactive = sys.stdin.isatty() and sys.stdout.isatty()
+        if force_model_picker and not interactive:
+            raise typer.BadParameter(
+                "The local model picker requires a terminal. Pass --model <model-id>.",
+                param_hint="--model",
+            )
         if (
             allow_model_picker
+            and interactive
             and selector is None
-            and len(catalog.models) > 1
-            and sum(1 for item in catalog.models if item.status == "loaded") != 1
-            and sys.stdin.isatty()
-            and sys.stdout.isatty()
+            and (
+                force_model_picker
+                or (
+                    len(catalog.models) > 1
+                    and sum(1 for item in catalog.models if item.status == "loaded") != 1
+                )
+            )
         ):
             from fast_agent.ui.llamacpp_model_picker import (
                 LlamaCppModelPickerContext,
@@ -485,9 +491,11 @@ def _resolve_model_url_options(
     base_url: str | None,
     model: str | None,
     force_model_picker: bool,
-    resume: str | None,
+    model_api: str | None = None,
 ) -> str | None:
     if model_url is None:
+        if model_api is not None:
+            raise typer.BadParameter("Requires --model-url.", param_hint="--model-api")
         if model_auth is not None:
             raise typer.BadParameter(
                 "Requires --model-url.",
@@ -526,11 +534,6 @@ def _resolve_model_url_options(
     if model is not None and "," in model:
         raise typer.BadParameter(
             "Cannot be combined with multiple models.",
-            param_hint="--model-url",
-        )
-    if resume is not None:
-        raise typer.BadParameter(
-            "Cannot be combined with --resume.",
             param_hint="--model-url",
         )
     return normalized
@@ -613,6 +616,7 @@ def _select_model_url_listing(
 def _resolve_model_url_model(
     *,
     model_url: str,
+    model_api: str | None = None,
     model_auth: str | None,
     model_api_key_env: str | None,
     requested_model: str | None,
@@ -673,6 +677,7 @@ def _resolve_model_url_model(
         overlay = build_ephemeral_model_url_overlay(
             discovered=discovered,
             catalog=catalog,
+            use_responses=model_api == "responses",
         )
     except (
         ModelUrlDiscoveryError,
@@ -686,6 +691,8 @@ def _resolve_model_url_model(
 
     if not quiet:
         details: list[str] = []
+        if model_api == "responses":
+            details.append("Responses")
         if discovered.effective_context_window:
             details.append(f"ctx {discovered.effective_context_window:,}")
         tokenizes = discovered.tokenizes or ()
@@ -763,13 +770,18 @@ def go(
         None,
         "--base-url",
         metavar="<url>",
-        help="Override the selected model endpoint for this run without changing its provider route.",
+        help="Override the model endpoint for this run, or reconnect a --local session with --resume.",
     ),
     model_url: str | None = typer.Option(
         None,
         "--model-url",
         metavar="<url>",
-        help="Auto-configure a vLLM, llama.cpp, or OpenAI-compatible model endpoint for this run.",
+        help="Discover a vLLM, llama.cpp, or OpenAI-compatible endpoint, including on --resume.",
+    ),
+    model_api: Literal["chat", "responses"] | None = typer.Option(
+        None,
+        "--model-api",
+        help="API for --model-url: Chat Completions (default) or Responses (experimental).",
     ),
     model_auth: str | None = typer.Option(
         None,
@@ -846,13 +858,10 @@ def go(
             "Both files must be new and may contain sensitive prompts and tool data."
         ),
     ),
-    atif2_tool_errors: bool = typer.Option(
+    atif2_exclude_tool_errors: bool = typer.Option(
         False,
-        "--atif2-tool-errors",
-        help=(
-            "Include failed tools' returned output in both --atif2 files. "
-            "May contain sensitive exception text."
-        ),
+        "--atif2-exclude-tool-errors",
+        help="Omit tool rejection messages and error output from both --atif2 files. Keep error codes.",
     ),
     trajectory_format: str = typer.Option(
         "atif",
@@ -976,20 +985,18 @@ def go(
                 param_hint="--model",
             )
 
-    base_url = _resolve_model_base_url_option(
-        base_url,
-        model=model,
-        resume=resume,
-    )
+    if local and model and "," in model:
+        raise typer.BadParameter("Select one llama.cpp model with --local.", param_hint="--model")
+    base_url = _resolve_model_base_url_option(base_url, model=model)
     model_url = _resolve_model_url_options(
         model_url,
+        model_api=model_api,
         model_auth=model_auth,
         model_api_key_env=model_api_key_env,
         local=local,
         base_url=base_url,
         model=model,
         force_model_picker=force_model_picker,
-        resume=resume,
     )
     model_profile = validate_model_profile_option(
         model_profile,
@@ -1008,8 +1015,10 @@ def go(
     )
     effective_home = resolved_home
 
-    if atif2_tool_errors and atif2_output is None:
-        raise typer.BadParameter("Requires --atif2-output.", param_hint="--atif2-tool-errors")
+    if atif2_exclude_tool_errors and atif2_output is None:
+        raise typer.BadParameter(
+            "Requires --atif2-output.", param_hint="--atif2-exclude-tool-errors"
+        )
     if atif2_output is not None:
         from fast_agent.cli.runtime.output_paths import preflight_atif2
 
@@ -1109,18 +1118,37 @@ def go(
             "Only 'atif' is currently supported.", param_hint="--trajectory-format"
         )
 
-    if local:
+    resume_endpoint = None
+    if local or model_url or (resume is not None and base_url):
+        # hc may offer recovery after discovery. Preserve the user's selector,
+        # not the generated alias (which may refer to a different loaded model).
+        resume_endpoint = ResumeEndpoint(
+            requested_model=model,
+            local=local,
+            base_url=base_url,
+            model_url=model_url,
+            model_api=model_api,
+            model_auth=model_auth,
+            model_api_key_env=model_api_key_env,
+        )
+    if resume is not None:
+        # Wait for the saved model ID before discovering an endpoint.
+        base_url = None
+    elif local:
         model = _resolve_local_llamacpp_model(
             base_url=base_url,
             requested_model=model,
             quiet=quiet or one_shot,
             allow_model_picker=not one_shot,
+            force_model_picker=force_model_picker,
             explicit_profile=model_profile,
         )
+        force_model_picker = False
         base_url = None
     elif model_url is not None:
         model = _resolve_model_url_model(
             model_url=model_url,
+            model_api=model_api,
             model_auth=model_auth,
             model_api_key_env=model_api_key_env,
             requested_model=model,
@@ -1154,7 +1182,7 @@ def go(
         result_file=results,
         trajectory_output=trajectory_output,
         atif2_output=atif2_output,
-        atif2_tool_errors=atif2_tool_errors,
+        atif2_exclude_tool_errors=atif2_exclude_tool_errors,
         trajectory_format="atif",
         resume=resume,
         npx=npx,
@@ -1188,6 +1216,8 @@ def go(
         live=False if tui or no_live else (True if live else None),
         live_mode=live_mode,
     )
+
+    request.resume_endpoint = resume_endpoint
 
     from fast_agent.cli.runtime.hc_recovery import should_check_hc_recovery
     from fast_agent.integrations.herdr_lifecycle import herdr_startup_hold

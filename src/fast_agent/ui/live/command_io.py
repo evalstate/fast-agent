@@ -12,7 +12,7 @@ import shutil
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import redirect_stderr, suppress
+from contextlib import AsyncExitStack, redirect_stderr, suppress
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -23,6 +23,12 @@ from fast_agent.command_actions.models import TerminalInteractionUnavailable
 from fast_agent.commands.context import AgentProvider, CommandContext, StaticAgentProvider
 from fast_agent.commands.results import CommandMessage, CommandOutcome
 from fast_agent.config import get_settings
+from fast_agent.types.view_mode import (
+    DEFAULT_VIEW_MODE,
+    VIEW_MODE_NAMES,
+    VIEW_MODES,
+    LiveDetailLevel,
+)
 from fast_agent.ui.command_payloads import (
     A2ACommand,
     AttachCommand,
@@ -133,8 +139,10 @@ if TYPE_CHECKING:
     from fast_agent.commands.handlers import events as events_handlers
     from fast_agent.commands.mcp_command_intents import ToolsCacheQuery
     from fast_agent.llm.usage_tracking import UsageAccumulator
+    from fast_agent.skills.mcp_runtime import McpSkillListSkillsResult, McpSkillRuntimeManager
     from fast_agent.skills.models import SkillUpdateInfo
     from fast_agent.types import PromptMessageExtended
+    from fast_agent.ui.events_picker import EventsPickerController
     from fast_agent.ui.live.composer_sheets import QueueSheet
     from fast_agent.ui.live.picker_sheets import ToolCapabilitySheet
     from fast_agent.ui.live.skill_sheet import SkillCapabilitySheet
@@ -967,14 +975,14 @@ def _resolve_no_home(prompt_provider: Any) -> bool:
     )
 
 
+_VIEW_USAGE = f"/view {'|'.join(VIEW_MODES)}"
+
 LIVE_EXTRA_COMMANDS: dict[str, str] = {
     "image-gen": "Configure built-in image generation (/image-gen [auto|off|status|<model>])",
     "copy": "Copy latest code or response block (picker when multiple; Alt+Y)",
     "clear": "Clear conversation history and transcript",
     "inspector": "Toggle live inspector drawer (F4)",
-    "minimal": "Switch to minimal disclosure mode, collapsing sandbox code (F3)",
-    "calm": "Switch to calm disclosure mode (F3)",
-    "detail": "Switch to detail disclosure mode (F3)",
+    "view": f"Set View Mode: {', '.join(VIEW_MODES)} (F3)",
     "queue": "Inspect, reorder, edit, or drop queued mid-turn inputs (Alt+Q)",
     "status": "Show live session status summary",
     "exit": "Exit fast-agent",
@@ -1034,13 +1042,18 @@ def _live_help_markdown(
 ) -> str:
     common_cmds = (
         "- Input (`Ctrl+T` toggles multiline): in normal mode, `Enter` sends and `Ctrl+J` inserts a newline; in multiline mode, `Enter` inserts a newline and `Ctrl+J` sends.\n"
-        "- `/clear` clear transcript · `/inspector` or `F4` toggle inspector · `/minimal` / `/calm` / `/detail` or `F3` disclosure · `/copy` or `Ctrl+Y` copy latest · `/queue` or `Alt+Q` mid-turn queue · `/exit` quit\n"
-        "- Model references: `^m:` / `^model:` or `Ctrl+Space` after “model ” · `^delegate:` Herdr snippet · `Ctrl+X i` insert a model · `Ctrl+X m` switch chat model\n"
+        "- `/clear` clear transcript · `/inspector` or `F4` toggle inspector · `/copy` or `Ctrl+Y` copy latest · `/queue` or `Alt+Q` mid-turn queue · `/exit` quit\n"
+        f"- View Mode: `{_VIEW_USAGE}` (default: {VIEW_MODE_NAMES[DEFAULT_VIEW_MODE]}) · `F3` or `Ctrl+x 3` cycles forward · `Shift+F3` cycles backwards\n"
+        "- Model references: `^m:` / `^model:` or `Ctrl+Space` after “model ” · `^delegate:` Herdr snippet · `Ctrl+x i` insert a model · `Ctrl+x m` switch chat model\n"
         "- Herdr terminals: `^h:` / `^herdr:` · `Tab` insert address · `Ctrl+P` peek · `Ctrl+G` go to\n"
         "- Composer & search: `Alt+T` stage `^tool:` functions · `Ctrl+P` find file · `Ctrl+R` history search · `Ctrl+E` external editor · `Tab` / `Ctrl+Space` complete · `Ctrl+A` attach file as `^file:` · `Ctrl+W` pop path segment · `F10` clear attachments\n"
         "- MCP: `/mcp` servers · `/mcp cache` tool catalog cache · `/mcp connect <target> [--name <n>]` (alias `/connect`) · `/mcp attach|disconnect|reconnect <server>` · `/a2a` remote agents\n"
         "- Standard commands: `/model` / `/model switch`, `/image-gen`, `/tools` / `/tools select`, `/a2a`, `/tasks`, `/events`, `/process`, `/skills`, `/session`, `/compact`, `/warm`, `/prompts`, `/system`, `/usage`, `/subagents`, `/card`, `/agent`, `/plugins` (`/plugins review`), `/reload`, `/attach`, `!` / `!cmd` / `!!` / `!!!cmd`\n"
         "- Model shortcuts: `Shift+Tab` service tier · `F5` agent mode · `F6` reasoning · `F7` verbosity · `F8` web search · `F9` web fetch\n"
+    )
+    newline_aliases = (
+        "- Newline shortcuts: `Shift+Enter` and `Alt+Enter` (`Option+Enter` on Mac) insert a newline in either mode when reported distinctly. So does a distinct `Ctrl+M`.\n"
+        "  Legacy terminal input often merges `Ctrl+M` with `Enter`, so its existing mode-dependent `Enter` behavior is preserved.\n"
     )
     plugin_line = ""
     bindings = getattr(plugin_keymap, "bindings", None)
@@ -1053,13 +1066,15 @@ def _live_help_markdown(
         return (
             "Live stream commands & keys:\n"
             + common_cmds
-            + "- Keys: `Ctrl+O` full-screen view · `Shift+Enter` newline · `Ctrl+Z` undo · `Alt+R` reflow · `Ctrl+L` redraw · `Esc` stop/close"
+            + newline_aliases
+            + "- Keys: `Ctrl+O` full-screen view · `Ctrl+Z` undo · `Alt+R` reflow · `Ctrl+L` redraw · `Esc` stop/close"
             + plugin_line
         )
     return (
         "Live transcript / workbench commands & keys:\n"
         + common_cmds
-        + "- Keys: `Ctrl+O` stream view · `Shift+Up` focus transcript · `F3` view mode · `F4` inspector · `Ctrl+Y` copy latest · `Alt+Y` copy picker · `Ctrl+L` clear screen · `Ctrl+G`/`F5` cycle agent · `Esc` stop/close"
+        + newline_aliases
+        + "- Keys: `Ctrl+O` stream view · `Shift+Up` focus transcript · `F4` inspector · `Ctrl+Y` copy latest · `Alt+Y` copy picker · `Ctrl+L` clear screen · `Ctrl+G`/`F5` cycle agent · `Esc` stop/close"
         + plugin_line
     )
 
@@ -1077,7 +1092,8 @@ class LiveSlashOutcome:
     append_prefill: bool = False
     tool_staging: ToolStagingResult | None = None
     stop_turn: bool = False
-    disclosure: Literal["minimal", "calm", "detail"] | None = None
+    disclosure: LiveDetailLevel | None = None
+    toast: str | None = None
     copy_latest: bool = False
     toggle_inspector: bool = False
     shell_exit_code: int = 0
@@ -1272,6 +1288,51 @@ async def _handle_live_mcp_status(
 
                     list_resources_fn = _list_resources
 
+                skill_runtime: McpSkillRuntimeManager | None = getattr(agg, "mcp_skills", None)
+                if not getattr(getattr(agent_obj, "config", None), "mcp_skills", True):
+                    skill_runtime = None
+
+                def _require_attached(srv: str) -> None:
+                    # Exact match: the runtime's lenient lookup could reach a neighbour.
+                    if agg is None or srv not in agg.server_names:
+                        raise RuntimeError(f"MCP server '{srv}' is not attached.")
+
+                # The events property creates a manager. Defer that and the session
+                # checkpoint until a server's Events tab is actually opened.
+                has_events = inspect.getattr_static(agg, "events", None) is not None
+                event_manager = None
+
+                async def _load_events(srv: str) -> EventsPickerController:
+                    from fast_agent.commands.handlers.events import persist_event_changes
+                    from fast_agent.ui.events_picker import EventsPickerController
+
+                    nonlocal event_manager
+                    _require_attached(srv)
+                    if event_manager is None:
+                        assert agg is not None
+                        event_manager = agg.events
+                        await sheet_scope.enter_async_context(
+                            persist_event_changes(context, agent_obj, event_manager)
+                        )
+                    descriptors = await event_manager.list_descriptors(srv, refresh=True)
+                    return EventsPickerController(
+                        manager=event_manager,
+                        descriptors_by_server={srv: descriptors},
+                        server_key=srv,
+                    )
+
+                async def _list_skills(srv: str, refresh: bool) -> McpSkillListSkillsResult:
+                    assert skill_runtime is not None
+                    _require_attached(srv)
+                    if refresh:
+                        skill_runtime.mark_stale(srv)
+                    return await skill_runtime.list_skills(srv)
+
+                async def _preview_skill(srv: str, uri: str) -> str:
+                    assert skill_runtime is not None
+                    _require_attached(srv)
+                    return await skill_runtime.preview_skill_markdown(srv, uri)
+
                 sheet = McpServerSheet(
                     statuses,
                     refresh_status=read_status,
@@ -1281,12 +1342,18 @@ async def _handle_live_mcp_status(
                     read_tools=_read_tools if has_surfaces else None,
                     list_prompts=list_prompts_fn,
                     list_resources=list_resources_fn,
+                    load_events=_load_events if has_events else None,
+                    event_snapshot=getattr(agg, "event_server_snapshot", None),
+                    list_skills=_list_skills if skill_runtime else None,
+                    preview_skill=_preview_skill if skill_runtime else None,
+                    is_skill_active=skill_runtime.is_skill_active if skill_runtime else None,
                     template_expected=tmpl_expected,
                     is_turn_active=turn_active_fn,
                 )
                 if open_cache:
                     await sheet.open_cache()
-                followup = await context.io.run_sheet(sheet)
+                async with AsyncExitStack() as sheet_scope:
+                    followup = await context.io.run_sheet(sheet)
                 if (
                     followup == "/tools"
                     and extra_meta is not None
@@ -1408,6 +1475,7 @@ async def _handle_live_mcp_connect(
         return outcome
 
     from fast_agent.mcp.connect_targets import infer_server_name
+    from fast_agent.mcp.oauth_prompt import resolve_live_oauth_callback_prompt
 
     request = payload.request
     label = request.target.server_name or infer_server_name(request.target)
@@ -1445,7 +1513,9 @@ async def _handle_live_mcp_connect(
             agent_name=current_agent,
             request=request,
             resolve_configured_name=payload.resolve_configured_name,
-            on_progress=_on_progress,
+            # The progress hook takes over OAuth with a URL-only handler for the
+            # lifetime of the connection. Prefer the live sheet, including on step-up.
+            on_progress=None if resolve_live_oauth_callback_prompt() else _on_progress,
         )
     except asyncio.CancelledError:
         if label and label not in attached_before:
@@ -1773,6 +1843,7 @@ async def dispatch_live_slash_command(
 ) -> LiveSlashOutcome:
     """Dispatch built-in live commands and standard fast-agent slash commands."""
     from fast_agent.ui.live.slash_policy import (
+        LEGACY_VIEW_COMMANDS,
         classify_live_slash_input,
         normalize_live_command_input,
     )
@@ -1800,7 +1871,8 @@ async def dispatch_live_slash_command(
         return LiveSlashOutcome(handled=False)
 
     lower = stripped.lower()
-    head, _, rest = stripped.partition(" ")
+    head, *args = stripped.split(maxsplit=1)
+    rest = args[0] if args else ""
     head_lower = head.lower()
 
     if head_lower in ("/exit", "/quit"):
@@ -1853,9 +1925,14 @@ async def dispatch_live_slash_command(
             store.notify()
         return LiveSlashOutcome(handled=True, toggle_inspector=True)
 
-    if head_lower in ("/minimal", "/calm", "/detail"):
-        disclosure_mode = cast('Literal["minimal", "calm", "detail"]', head_lower.lstrip("/"))
-        return LiveSlashOutcome(handled=True, disclosure=disclosure_mode)
+    if head_lower == "/view":
+        level = VIEW_MODES.get(rest.strip().casefold())
+        if level is None:
+            return LiveSlashOutcome(handled=True, toast=f"Usage: {_VIEW_USAGE}")
+        return LiveSlashOutcome(handled=True, disclosure=level)
+
+    if head_lower in LEGACY_VIEW_COMMANDS:
+        return LiveSlashOutcome(handled=True, disclosure=LEGACY_VIEW_COMMANDS[head_lower])
 
     if head_lower == "/copy":
         return LiveSlashOutcome(handled=True, copy_latest=True)

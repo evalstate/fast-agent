@@ -27,12 +27,14 @@ from fast_agent.ptc.mentions import (
     tool_mention_token,
 )
 from fast_agent.tools.attach_media import build_attach_media
+from fast_agent.trace.runtime import current_staging
 from fast_agent.ui.prompt.attachment_tokens import (
     FILE_MENTION_SERVER,
     URL_MENTION_SERVER,
     normalize_local_attachment_reference,
     normalize_remote_attachment_reference,
 )
+from fast_agent.ui.prompt.clipboard_image import is_captured_clipboard_png
 from fast_agent.utils.collections import unique_preserve_order
 
 if TYPE_CHECKING:
@@ -405,9 +407,15 @@ def _resolve_local_content_block(path_text: str) -> ContentBlock:
         raise IsADirectoryError(path)
 
     if _is_image_path(path):
-        content = build_attach_media(str(path), base_directory=path.parent).block
+        content = build_attach_media(
+            str(path),
+            base_directory=path.parent,
+            native_origin="clipboard" if is_captured_clipboard_png(path) else "file_mention",
+        ).block
     else:
         content = MCPFile(path=path)["content"]
+        if not isinstance(content, TextContent) and (staging := current_staging()) is not None:
+            staging.register_native(content, {"origin": "file_mention", "filename": path.name})
     meta = dict(getattr(content, "meta", None) or {})
     meta["fast_agent_source_uri"] = path.as_uri()
     content.meta = meta

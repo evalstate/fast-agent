@@ -40,6 +40,52 @@ def _agent(*, show_tools: bool = True) -> AgentProtocol:
     )
 
 
+@pytest.mark.asyncio
+async def test_one_shot_keeps_minimal_receipt_when_interactive_none_is_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fast_agent.ui.live.stream_renderer import DisclosureLevel, GlyphMode, PrimaryStreamRenderer
+
+    agent = cast(
+        "AgentProtocol",
+        SimpleNamespace(
+            name="agent",
+            display=object(),
+            context=SimpleNamespace(config=Settings(tui=TUISettings(detail="none"))),
+        ),
+    )
+    received: list[str] = []
+    original_init = PrimaryStreamRenderer.__init__
+
+    def capture_init(
+        self: PrimaryStreamRenderer,
+        stream: TextIO,
+        *,
+        cols: int | None = None,
+        rows: int | None = None,
+        glyph_mode: GlyphMode = "auto",
+        no_color: bool | None = None,
+        disclosure: DisclosureLevel = "minimal",
+        interactive: bool = True,
+    ) -> None:
+        received.append(disclosure)
+        original_init(
+            self,
+            stream,
+            cols=cols,
+            rows=rows,
+            glyph_mode=glyph_mode,
+            no_color=no_color,
+            disclosure=disclosure,
+            interactive=interactive,
+        )
+
+    monkeypatch.setattr(PrimaryStreamRenderer, "__init__", capture_init)
+    async with one_shot_scrollback(AgentApp({agent.name: agent}), agent, "Prompt"):
+        pass
+    assert received == ["minimal"]
+
+
 def _open_pty(stack: ExitStack) -> tuple[int, TextIO]:
     master, slave = os.openpty()
     stack.callback(os.close, master)

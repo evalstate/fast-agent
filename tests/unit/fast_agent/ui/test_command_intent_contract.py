@@ -13,15 +13,14 @@ from fast_agent.ui.command_payloads import (
     CreateSessionCommand,
     ForkSessionCommand,
     HashAgentCommand,
-    HistoryReviewCommand,
     HistoryViewCommand,
     ListPromptsCommand,
     ListToolsCommand,
     LoadHistoryCommand,
     LoadPromptCommand,
     McpConnectCommand,
-    McpListCommand,
     PacksCommand,
+    PinSessionCommand,
     ResumeSessionCommand,
     SaveHistoryCommand,
     ShellCommand,
@@ -68,11 +67,6 @@ type ExpectedParseResult = str | CommandPayload | dict[str, object]
             id="history-show-target",
         ),
         pytest.param(
-            "/history 3",
-            HistoryReviewCommand(turn_index=3, error=None),
-            id="history-bare-turn-detail",
-        ),
-        pytest.param(
             "/history load",
             LoadHistoryCommand(
                 filename=None,
@@ -94,11 +88,6 @@ type ExpectedParseResult = str | CommandPayload | dict[str, object]
             '/prompt load "unterminated',
             CommandError(message="Invalid /prompt arguments: No closing quotation"),
             id="prompt-load-unterminated-quote",
-        ),
-        pytest.param(
-            "/mcp list",
-            McpListCommand(),
-            id="mcp-list",
         ),
         pytest.param(
             '/card load "card.yml" --as-tool',
@@ -149,6 +138,26 @@ type ExpectedParseResult = str | CommandPayload | dict[str, object]
             "/session title Sprint Notes",
             TitleSessionCommand(title="Sprint Notes"),
             id="session-title",
+        ),
+        pytest.param(
+            "/session title User's dashboard",
+            TitleSessionCommand(title="User's dashboard"),
+            id="session-title-apostrophe",
+        ),
+        pytest.param(
+            "/session new User's dashboard",
+            CreateSessionCommand(session_name="User's dashboard"),
+            id="session-new-apostrophe",
+        ),
+        pytest.param(
+            "/session pin User's dashboard",
+            PinSessionCommand(title="User's dashboard"),
+            id="session-pin-apostrophe",
+        ),
+        pytest.param(
+            "/session fork User's dashboard",
+            ForkSessionCommand(title="User's dashboard"),
+            id="session-fork-apostrophe",
         ),
         pytest.param(
             "/rename Sprint Notes",

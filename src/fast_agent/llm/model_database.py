@@ -134,6 +134,9 @@ class ModelParameters(BaseModel):
     long_context_window: int | None = None
     """Optional extended context window when explicitly requested by query params."""
 
+    openresponses_plain_reasoning: bool = False
+    """OpenResponses accepts explicit effort and plain reasoning items, not encrypted replay."""
+
     response_transports: tuple[Literal["sse", "websocket"], ...] | None = None
     """Supported transports for Responses APIs, if the model exposes alternatives."""
 
@@ -207,6 +210,22 @@ class ModelParameters(BaseModel):
 
     fast: bool = False
     """Whether this model is recommended for fast/simple tasks."""
+
+    def model_url_plain_reasoning(self) -> bool:
+        """Resolve replay before a --model-url overlay replaces the profile provider."""
+        if "openresponses_plain_reasoning" in self.model_fields_set:
+            return self.openresponses_plain_reasoning
+        # Hosted profiles can require opaque state. The reasoning output style
+        # alone isn't enough: DeepSeek also uses "openai" but replays text.
+        return self.default_provider not in {
+            Provider.OPENAI,
+            Provider.RESPONSES,
+            Provider.CODEX_RESPONSES,
+            Provider.ANTHROPIC,
+            Provider.GOOGLE,
+            Provider.XAI,
+            Provider.META_AI,
+        }
 
 
 def _effort_spec(
@@ -866,6 +885,16 @@ class ModelDatabase:
         anthropic_thinking_prefix_binding=True,
     )
 
+    # Opus and Sonnet 5.6 share always-on adaptive thinking and medium effort.
+    ANTHROPIC_56 = _model_variant(
+        ANTHROPIC_OPUS_55,
+        ptc_enabled=True,
+        anthropic_task_budget_supported=True,
+        anthropic_web_search_version="web_search_20260318",
+        anthropic_web_fetch_version="web_fetch_20260318",
+        anthropic_required_betas=None,
+    )
+
     ANTHROPIC_FABLE_5 = _model_variant(
         ANTHROPIC_OPUS_48,
         model_specific=None,
@@ -1141,6 +1170,18 @@ class ModelDatabase:
     KIMI_K31 = _model_variant(KIMI_K3, ptc_enabled=True)
     KIMI_K31_HF = _model_variant(KIMI_K3_HF, ptc_enabled=True)
 
+    NEMOTRON_CASCADE_3 = ModelParameters(
+        context_window=1_048_576,
+        max_output_tokens=131_072,  # Client budget; no separate published output limit.
+        tokenizes=TEXT_ONLY,
+        json_mode=None,
+        reasoning="reasoning_content",
+        reasoning_effort_spec=GLM_REASONING_TOGGLE_SPEC,
+        default_provider=Provider.HUGGINGFACE,
+        default_temperature=1.0,
+        ptc_enabled=True,
+    )
+
     # Glimmer 1.5 has a 1M context and defaults to xhigh. Do not inherit
     # the original Glimmer's Together-specific streaming workaround.
     MUSE_GLIMMER_15 = ModelParameters(
@@ -1149,6 +1190,7 @@ class ModelDatabase:
         tokenizes=[*OPENAI_VISION, "video/mp4", "video/webm"],
         json_mode=None,
         reasoning="reasoning_content",
+        openresponses_plain_reasoning=True,
         reasoning_effort_spec=_effort_spec(["low", "medium", "high", "xhigh"], default="xhigh"),
         default_provider=Provider.HUGGINGFACE,
         default_temperature=1.0,
@@ -1175,6 +1217,21 @@ class ModelDatabase:
         # Both HF upstreams require reasoning on every assistant turn.
         reasoning="reasoning_content",
         reasoning_effort_spec=BEAM_1_REASONING_EFFORT_SPEC,
+        default_provider=Provider.HUGGINGFACE,
+    )
+
+    NEMOCHONK_NANO = ModelParameters(
+        context_window=1_048_576,
+        max_output_tokens=262_144,
+        ptc_enabled=True,
+        tokenizes=OPENAI_VISION,
+        json_mode="schema",
+        reasoning="reasoning_content",
+        openresponses_plain_reasoning=True,
+        # Leave the default to the deployment: HF Mistral advertises high, vLLM uses low.
+        reasoning_effort_spec=ReasoningEffortSpec(
+            kind="effort", allowed_efforts=["low", "high", "max"]
+        ),
         default_provider=Provider.HUGGINGFACE,
     )
 
@@ -1307,6 +1364,17 @@ class ModelDatabase:
         fast=True,
     )
 
+    # HF Router advertises text-only input even though the checkpoint has a vision tower.
+    GLM_5_4_HF = _model_variant(
+        GLM_5_3,
+        default_provider=Provider.HUGGINGFACE,
+        context_window=1_048_576,
+        max_output_tokens=943_718,
+        json_mode="schema",
+        structured_tool_policy="defer",
+        ptc_enabled=True,
+    )
+
     HY4_FLASH_DEV = ModelParameters(
         context_window=960000,
         max_output_tokens=65536,
@@ -1332,6 +1400,7 @@ class ModelDatabase:
     )
 
     HY4_FLASH_HF = _model_variant(HY4_HF, fast=True)
+    HY41_FLASH_HF = _model_variant(HY4_FLASH_HF, max_output_tokens=131_072)
 
     AMAZON_ERGO_HF = ModelParameters(
         context_window=1_048_576,
@@ -1620,6 +1689,7 @@ class ModelDatabase:
         "claude-sonnet-4-6": ANTHROPIC_SONNET_46,
         "claude-sonnet-5": ANTHROPIC_SONNET_5,
         "claude-sonnet-5-5": ANTHROPIC_SONNET_55,
+        "claude-sonnet-5-6": ANTHROPIC_56,
         "claude-opus-4-0": ANTHROPIC_OPUS_4_LEGACY,
         "claude-opus-4-1": ANTHROPIC_OPUS_4_VERSIONED,
         "claude-opus-4-5": ANTHROPIC_OPUS_4_VERSIONED,
@@ -1628,6 +1698,7 @@ class ModelDatabase:
         "claude-opus-4-8": ANTHROPIC_OPUS_48,
         "claude-opus-5": ANTHROPIC_OPUS_5,
         "claude-opus-5-5": ANTHROPIC_OPUS_55,
+        "claude-opus-5-6": ANTHROPIC_56,
         "claude-fable-5": ANTHROPIC_FABLE_5,
         "claude-fable-5-1": ANTHROPIC_FABLE_51,
         "claude-fable-5-2": ANTHROPIC_FABLE_52,
@@ -1653,6 +1724,7 @@ class ModelDatabase:
         "hy4-flash-dev": HY4_FLASH_DEV,
         "tencent/hy4": HY4_HF,
         "tencent/hy4-flash": HY4_FLASH_HF,
+        "tencent/hy4.1-flash": HY41_FLASH_HF,
         # Amazon FMR models
         "amazon-fmr/ergo": AMAZON_ERGO_HF,
         # Google Gemini Models (vanilla aliases and versioned)
@@ -1690,10 +1762,12 @@ class ModelDatabase:
         "moonshotai/kimi-k2.7-code": KIMI_MOONSHOT_27_CODE,
         "moonshotai/kimi-k3": KIMI_K3_HF,
         "moonshotai/kimi-k3.1-pro": KIMI_K31_HF,
+        "nvidia/nemotron-labs-cascade-3-30b-a3b": NEMOTRON_CASCADE_3,
         "meta-models/muse-glimmer-30b": MUSE_GLIMMER_HF,
         "meta-models/muse-glimmer-1.5-30b": MUSE_GLIMMER_15,
         "meta-models/muse-glimmer-1.5-30b-nvfp4": MUSE_GLIMMER_15,
         "reflection/beam-1.0-501b-a23b": BEAM_1_HF,
+        "mistralai/nemochonk-nano-95b-a7b-preview": NEMOCHONK_NANO,
         "thinkingmachines/inkling-2-small": INKLING_2_SMALL_HF,
         "thinkingmachines/inkling-2-mini": INKLING_2_SMALL_HF,
         "kimi-k3": KIMI_K3,
@@ -1718,6 +1792,7 @@ class ModelDatabase:
                 "tokenizes": ["text/plain", "image/jpeg", "image/png"],
             }
         ),
+        "zai-org/glm-5.4": GLM_5_4_HF,
         "minimaxai/minimax-m2": GLM_46,
         "minimaxai/minimax-m2.1": MINIMAX_21,
         "minimaxai/minimax-m2.5": MINIMAX_25,
@@ -1799,8 +1874,8 @@ class ModelDatabase:
         default_provider=Provider.ZAI,
         process_poll_default_wait_seconds=240,
     )
-    # On these HF routes combined schema+tools requests answered without calling the tool
-    # (2026-11-15 sweep), so structured output defers: tools first, then a schema-only turn.
+    # These HF routes can skip the tool or reject combined schema+tools requests.
+    # Defer structured output: tools first, then a schema-only turn.
     # Native Z.ai and other routes sharing these constants keep their policy.
     for _model in (
         "zai-org/glm-5",
@@ -1809,6 +1884,8 @@ class ModelDatabase:
         "moonshotai/kimi-k2.5",
         "moonshotai/kimi-k2.6",
         "minimaxai/minimax-m2.5",
+        "meta-models/muse-glimmer-30b",
+        "tencent/hy4",
     ):
         _PROVIDER_MODEL_OVERRIDES[(Provider.HUGGINGFACE, _model)] = MODELS[_model].model_copy(
             update={"structured_tool_policy": "defer"}
@@ -1833,6 +1910,9 @@ class ModelDatabase:
         (Provider.HUGGINGFACE, "deepseek-ai/deepseek-v4.1-flash-1214"): (
             "deepseek-ai/DeepSeek-V4.1-Flash-1214"
         ),
+        (Provider.HUGGINGFACE, "nvidia/nemotron-labs-cascade-3-30b-a3b"): (
+            "nvidia/Nemotron-Labs-Cascade-3-30B-A3B"
+        ),
         (Provider.HUGGINGFACE, "qwen/qwen3.8-27b"): "Qwen/Qwen3.8-27B",
         (Provider.HUGGINGFACE, "qwen/qwen3.8-2.4t-a95b"): "Qwen/Qwen3.8-2.4T-A95B",
         (
@@ -1844,6 +1924,9 @@ class ModelDatabase:
         ),
         (Provider.HUGGINGFACE, "qwen/qwen4-35b-a3b"): "Qwen/Qwen4-35B-A3B",
         (Provider.HUGGINGFACE, "qwen/qwen4-35b-a3b-fp8"): "Qwen/Qwen4-35B-A3B-FP8",
+        (Provider.HUGGINGFACE, "mistralai/nemochonk-nano-95b-a7b-preview"): (
+            "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+        ),
         (Provider.HUGGINGFACE, "thinkingmachines/inkling-2-mini"): (
             "thinkingmachines/Inkling-2-Mini"
         ),
@@ -1852,6 +1935,7 @@ class ModelDatabase:
         ),
         (Provider.HUGGINGFACE, "tencent/hy4"): "tencent/Hy4",
         (Provider.HUGGINGFACE, "tencent/hy4-flash"): "tencent/Hy4-flash",
+        (Provider.HUGGINGFACE, "tencent/hy4.1-flash"): "tencent/Hy4.1-flash",
         (Provider.HUGGINGFACE, "amazon-fmr/ergo"): "Amazon-FMR/Ergo",
     }
 
@@ -2637,14 +2721,10 @@ COPILOT_ROUTE_OVERRIDE_FIELDS: Final[frozenset[str]] = frozenset(
 )
 
 for _copilot_spec in COPILOT_MODELS.values():
-    _base_name = {
-        "claude-haiku-4.5": "claude-haiku-4-5",
-        "claude-fable-5.1": "claude-fable-5-1",
-        "claude-fable-5.2": "claude-fable-5-2",
-        "claude-opus-5.5": "claude-opus-5-5",
-        "claude-sonnet-5.5": "claude-sonnet-5-5",
-        "claude-haiku-5.5": "claude-haiku-5-5",
-    }.get(_copilot_spec.model_id, _copilot_spec.model_id)
+    _base_name = _copilot_spec.model_id
+    if _base_name.startswith("claude-"):
+        # Copilot uses dotted Claude versions; the native catalog uses hyphens.
+        _base_name = _base_name.replace(".", "-")
     _base_params = ModelDatabase.MODELS.get(_base_name)
     if _base_params is not None:
         ModelDatabase._PROVIDER_MODEL_OVERRIDES[(Provider.COPILOT, _copilot_spec.model_id)] = (

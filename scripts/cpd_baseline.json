@@ -53,7 +53,7 @@
         "fast_agent/cli/runtime/request_builders.py",
         "fast_agent/cli/runtime/request_builders.py"
       ],
-      "code_hash": "134f397eaf9213fb6553d6fb6fb4e74bf1bed00143b878e26f3dacf8d8d04400",
+      "code_hash": "2f0a04b2fa18e089ad7f6d3da7f1027bb469462987dfe4dfa7aadc7196ce3f7d",
       "rationale": "Public request-building boundaries intentionally retain explicit typed keyword signatures."
     }
   ]

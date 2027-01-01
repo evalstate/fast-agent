@@ -49,6 +49,7 @@ _KEEP_FORMATS: Final[dict[str, str]] = {
 }
 
 WireImageFormat = Literal["chat_completions", "messages", "responses"]
+IMAGE_DESCRIPTOR_FIELDS = ("sha256", "mime_type", "size_bytes", "width", "height")
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +82,15 @@ class ImageFitReport:
     # Best-effort wire projection, including anticipated URL uploads. None if disabled.
     over_budget: bool | None = None
     upload_fallback: bool = False
+    max_images: int | None = None
+    # When mapping is uncertain, preserve independently observed input and wire slots.
+    uncorrelated: dict[str, list[dict[str, object]]] | None = None
+
+    @property
+    def images_after(self) -> int:
+        if self.uncorrelated is not None:
+            return len(self.uncorrelated["wire"])
+        return self.images - self.omitted
 
     @property
     def dimensions(self) -> list[str]:
@@ -124,6 +134,13 @@ class _ImagePath:
     nested_key: str | None = None
     nested_index: int | None = None
 
+    def position(self) -> list[int | str]:
+        """JSON array path relative to the request's messages/input list."""
+        position: list[int | str] = [self.item_index, self.slot_key, self.part_index]
+        if self.nested_key is not None and self.nested_index is not None:
+            position.extend((self.nested_key, self.nested_index))
+        return position
+
 
 @dataclass(slots=True)
 class _ImageSlot:
@@ -137,7 +154,9 @@ class _ImageSlot:
 
     def observation(self) -> dict[str, object]:
         """Describe this unmodified wire image without exposing its payload or reference."""
-        return _image_decision(self, None, None, trace.enabled())
+        decision = _image_decision(self, None, None, include_digests=True)
+        decision.update(wire_slot=self.orig_index, wire_position=self.path.position())
+        return decision
 
 
 class RequestImageFitter:
@@ -187,7 +206,10 @@ class RequestImageFitter:
         *,
         update_watermark: bool = True,
     ) -> tuple[dict[str, Any], ImageFitReport]:
-        report = ImageFitReport()
+        # Mixed byte/count budgets (Copilot) keep their existing notices and trace shape.
+        report = ImageFitReport(
+            max_images=budget.max_images if budget.max_request_bytes is None else None
+        )
         list_key = "input" if self._wire_format == "responses" else "messages"
         items = arguments.get(list_key)
         if not isinstance(items, list) or not (slots := image_slots(items, self._wire_format)):
@@ -220,9 +242,12 @@ class RequestImageFitter:
             omitted.update((slot.orig_index, "url_count") for slot in urls[:excess_urls])
             surviving = [slot for slot in surviving if slot.orig_index not in omitted]
 
-        replacements = {
-            index: _build_placeholder(self._wire_format, slots[index].block) for index in omitted
-        }
+        replacements = {}
+        for index, reason in omitted.items():
+            text = IMAGE_OMITTED_PLACEHOLDER
+            if reason == "image_count" and report.max_images is not None:
+                text = _count_notice(index, report.max_images)
+            replacements[index] = _build_placeholder(self._wire_format, slots[index].block, text)
         normalized: dict[int, _NormalizedImage] = {}
         for slot in surviving:
             if slot.mime is not None and slot.b64 is not None:
@@ -247,11 +272,18 @@ class RequestImageFitter:
             byte_omitted = sum(reason == "request_bytes" for reason in omitted.values())
 
         include_digests = trace.enabled()
+        wire_index = 0
         for slot in slots:
             idx = slot.orig_index
             norm = normalized.get(idx)
             decision = _image_decision(slot, norm, omitted.get(idx), include_digests)
             report.decisions.append(decision)
+            if include_digests:
+                if idx in omitted:
+                    decision["placeholder"] = slot.path.position()
+                else:
+                    decision.update(wire_slot=wire_index, wire_position=slot.path.position())
+                    wire_index += 1
             if decision["action"] == "omitted":
                 report.omitted += 1
             elif decision["action"] == "resized":
@@ -511,13 +543,22 @@ def _build_inline_block(
     return {**original_block, "image_url": {**base_url_obj, "url": data_url}}
 
 
+def _count_notice(index: int, limit: int) -> str:
+    # Prompt-relative ordinals stay stable as new frames are appended.
+    return (
+        f"[Image {index + 1} omitted from this prompt (image limit: {limit}). "
+        f"Re-attach at most {limit} per turn if needed.]"
+    )
+
+
 def _build_placeholder(
     wire_format: WireImageFormat,
     original_block: dict[str, Any],
+    text: str = IMAGE_OMITTED_PLACEHOLDER,
 ) -> dict[str, Any]:
     if wire_format == "responses":
-        return {"type": "input_text", "text": IMAGE_OMITTED_PLACEHOLDER}
-    placeholder: dict[str, Any] = {"type": "text", "text": IMAGE_OMITTED_PLACEHOLDER}
+        return {"type": "input_text", "text": text}
+    placeholder: dict[str, Any] = {"type": "text", "text": text}
     if wire_format == "messages" and "cache_control" in original_block:
         placeholder["cache_control"] = original_block["cache_control"]
     return placeholder
@@ -545,6 +586,11 @@ def _image_decision(
         decision["mime_type"] = slot.mime
     size = norm.size_bytes if norm else None
     dimensions = norm.dimensions if norm else None
+    if include_digests:
+        from fast_agent.llm.usage_tracking import current_inference
+
+        request = current_inference()
+        include_digests = not (request and request.withhold_media)
     if include_digests and slot.b64 is not None:
         try:
             raw = base64.b64decode(slot.b64, validate=True)
@@ -571,6 +617,10 @@ def _image_decision(
             decision["output_width"], decision["output_height"] = norm.output_dimensions
         if include_digests:
             decision["output_sha256"] = hashlib.sha256(base64.b64decode(norm.b64)).hexdigest()
+    elif action == "unchanged" and "sha256" in decision:
+        for key in IMAGE_DESCRIPTOR_FIELDS:
+            if key in decision:
+                decision[f"output_{key}"] = decision[key]
     return decision
 
 

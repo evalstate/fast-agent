@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 from mcp_types import CallToolResult, TextContent
@@ -28,6 +29,7 @@ from fast_agent.constants import (
 )
 from fast_agent.event_progress import ProgressAction
 from fast_agent.mcp.tool_result_metadata import tool_result_display_metadata
+from fast_agent.ptc.values import MediaStore, ToolCallFailed, tool_result_to_value
 from fast_agent.tools.execution_environment import (
     ShellExecution,
     ShellExecutionCallbacks,
@@ -36,6 +38,7 @@ from fast_agent.tools.execution_environment import (
     ShellExecutionResult,
     ShellRuntimeInfo,
 )
+from fast_agent.tools.invocation_context import programmatic_tool_call
 from fast_agent.tools.local_shell_executor import LocalShellExecutor
 from fast_agent.tools.process_resources import ProcessResourceSnapshot
 from fast_agent.tools.shell_display import ShellDisplayController
@@ -1803,6 +1806,47 @@ async def test_runtime_close_during_foreground_auto_await_records_termination() 
 
 
 @pytest.mark.asyncio
+async def test_runtime_close_releases_resource_observers_without_disrupting_sibling(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import shutil
+    import threading
+
+    # Identify only workers that actually sample this test's directory.
+    workers: set[threading.Thread] = set()
+    disk_usage = shutil.disk_usage
+
+    def record_disk_usage(path: str):
+        if path == str(tmp_path):
+            workers.add(threading.current_thread())
+        return disk_usage(path)
+
+    monkeypatch.setattr(shutil, "disk_usage", record_disk_usage)
+    first = _runtime(shell_environment=_LocalManagedShellEnvironment(), working_directory=tmp_path)
+    sibling = _runtime(
+        shell_environment=_LocalManagedShellEnvironment(), working_directory=tmp_path
+    )
+    with suppress_interactive_display("monitor_only"):
+        try:
+            try:
+                await first.execute({"command": "build", "background": True})
+                assert workers
+                await sibling.execute({"command": "install", "background": True})
+            finally:
+                await first.close()
+
+            result = await sibling.poll_process({"process_id": "process-1"})
+            metadata = (result.meta or {})[FAST_AGENT_SHELL_PROCESS_METADATA]
+            assert "disk_free_bytes" in metadata["resource_snapshot"]
+        finally:
+            await sibling.close()
+
+    for worker in workers:
+        await asyncio.to_thread(worker.join, timeout=1)
+        assert not worker.is_alive(), f"Idle resource observer survived close: {worker}"
+
+
+@pytest.mark.asyncio
 async def test_poll_resource_warning_is_anchored_to_same_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2948,16 +2992,24 @@ async def test_direct_executor_timeout_with_inherited_pipe_does_not_hang(
         encoding="utf-8",
     )
 
-    started = time.monotonic()
+    async def wait_for_descendant(_pid: int | None) -> None:
+        # on_started runs before the idle watchdog. Don't charge interpreter
+        # startup to the 100 ms timeout intended for the inherited pipe.
+        while not pid_path.exists() or not pid_path.read_text():
+            await asyncio.sleep(0.01)
+        deadline.reschedule(asyncio.get_running_loop().time() + 1)
+
+    callbacks = Mock(spec=ShellExecutionCallbacks)
+    callbacks.on_started.side_effect = wait_for_descendant
     try:
-        execution = await executor.execute(
-            ShellExecutionRequest(command=f'"{sys.executable}" "{script_path}"')
-        )
+        async with asyncio.timeout(5) as deadline:
+            execution = await executor.execute(
+                ShellExecutionRequest(command=f'"{sys.executable}" "{script_path}"'),
+                callbacks=callbacks,
+            )
     finally:
         _terminate_pid(pid_path)
-    elapsed = time.monotonic() - started
 
-    assert elapsed < 1
     assert execution.timed_out is True
     assert execution.io_drain_timed_out is True
     assert "before idle timeout" in execution.result.stdout
@@ -3441,3 +3493,37 @@ async def test_background_true_survives_full_interpreter_exit_while_foreground_t
                     os.kill(pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+
+
+@pytest.mark.asyncio
+async def test_hard_timeout_reports_environment_cancellation_failure() -> None:
+    environment = _FailedCancellationShellEnvironment()
+    runtime = _runtime(shell_environment=environment)
+    runtime.set_tool_profile("grok_shell")
+    try:
+        result = await runtime.call_tool("shell", {"command": "build", "timeout": 1})
+        metadata = shell_runtime_module.process_result_metadata(result)
+        assert result.is_error and metadata is not None
+        assert metadata["process_status"] == "termination_failed"
+        assert result.content and isinstance(result.content[0], TextContent)
+        assert "remote termination failed" in result.content[0].text
+        assert "timeout_seconds: 1" in result.content[0].text
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("check", [False, True])
+async def test_sandbox_hard_timeout_surfaces_cleanup_exception(check: bool) -> None:
+    runtime = _runtime(shell_environment=_FailedCancellationShellEnvironment())
+    runtime.set_tool_profile("grok_shell")
+    try:
+        with programmatic_tool_call("ptc-1"):
+            result = await runtime.call_tool(
+                "shell", {"command": "build", "timeout": 1, "check": check}, "ptc-1"
+            )
+        with pytest.raises(ToolCallFailed, match="remote termination failed") as exc:
+            tool_result_to_value(result, MediaStore(), name="shell")
+        assert "timeout_seconds: 1" in str(exc.value)
+    finally:
+        await runtime.close()

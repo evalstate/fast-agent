@@ -38,6 +38,7 @@ from fast_agent.mcp.skills_extension import (
 from fast_agent.skills.models import (
     SKILL_NAME_PATTERN,
     SKILL_SOURCE_FILENAME,
+    WINDOWS_RESERVED_NAMES,
     McpSkillResource,
 )
 from fast_agent.skills.provenance import (
@@ -90,11 +91,6 @@ MAX_SERVER_SKILL_BYTES = 200 * 1_048_576
 MAX_RESOURCE_PATH_LENGTH = 1_024
 _ENCODED_SEPARATOR_RE = re.compile(r"%(?:2f|5c)", re.IGNORECASE)
 _WINDOWS_INVALID_CHARS = frozenset('<>:"|?*')
-_WINDOWS_RESERVED_NAMES = frozenset(
-    {"con", "prn", "aux", "nul"}
-    | {f"com{index}" for index in range(1, 10)}
-    | {f"lpt{index}" for index in range(1, 10)}
-)
 
 
 @dataclass(frozen=True)
@@ -435,7 +431,7 @@ def _is_portable_path_segment(segment: str) -> bool:
         or any(ord(char) < 32 or char in _WINDOWS_INVALID_CHARS for char in segment)
     ):
         return False
-    return segment.split(".", 1)[0].casefold() not in _WINDOWS_RESERVED_NAMES
+    return segment.split(".", 1)[0].casefold() not in WINDOWS_RESERVED_NAMES
 
 
 def _validate_skill_name(name: str) -> None:
@@ -444,8 +440,8 @@ def _validate_skill_name(name: str) -> None:
             "skill name must be 1-64 lowercase letters, numbers, or hyphens and "
             "must not start or end with a hyphen"
         )
-    if name.casefold() in _WINDOWS_RESERVED_NAMES:
-        raise ValueError("skill name is reserved by the local filesystem")
+    if name.casefold() in WINDOWS_RESERVED_NAMES:
+        raise ValueError("skill name is reserved on Windows; choose a portable name")
 
 
 def _reject_duplicate_uris(skills: Iterable[McpRegistrySkill]) -> None:

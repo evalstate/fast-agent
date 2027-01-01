@@ -39,6 +39,7 @@ from fast_agent.mcp.definition_tags import (
     set_active_prepared_tool_tags,
 )
 from fast_agent.mcp.helpers.content_helpers import text_content
+from fast_agent.trace.runtime import copy_for_inference, current_staging, exclude_tool_errors
 from fast_agent.types import PromptMessageExtended, RequestParams
 from fast_agent.types.llm_stop_reason import LlmStopReason
 
@@ -830,17 +831,29 @@ class ToolRunner:
         channels = tool_message.channels
         if channels and FAST_AGENT_PENDING_MEDIA_ATTACHMENTS in channels:
             pending_media = channels[FAST_AGENT_PENDING_MEDIA_ATTACHMENTS]
-            if trace.enabled():
-                from fast_agent.trace.mapping import media_observation
+            if (staging := current_staging()) is not None:
+                from fast_agent.trace.mapping import staged_media
 
+                # Nested attachments need not share the outer call ID. Withhold
+                # the batch rather than fingerprint a potentially excluded error.
+                withheld = exclude_tool_errors() and any(
+                    r.is_error for r in (tool_message.tool_results or {}).values()
+                )
                 media = [
                     {"index": index, **observation}
-                    for index, block in enumerate(pending_media)
-                    if (observation := media_observation(block)) is not None
+                    for index, block in enumerate(() if withheld else pending_media)
+                    if (observation := staged_media(block, staging)) is not None
                 ]
-                # The channel belongs to the batch; it doesn't identify producers per block.
-                call_ids = list(tool_message.tool_results or {})
-                trace.note("tool_media", count=len(pending_media), media=media, call_ids=call_ids)
+                trace.note(
+                    "tool_media",
+                    media_version=1,
+                    count=len(pending_media),
+                    media=media,
+                    **(
+                        {"coverage": "partial", "reason": "excluded_tool_error"} if withheld else {}
+                    ),
+                    call_ids=list(tool_message.tool_results or {}),
+                )
             visible_channels = dict(channels)
             del visible_channels[FAST_AGENT_PENDING_MEDIA_ATTACHMENTS]
             staged_messages = [
@@ -963,13 +976,13 @@ class ToolRunner:
             and self._pending_tool_response is not None
             and self._pending_tool_request is None
         ):
-            history.append(self._pending_tool_response.model_copy(deep=True))
+            history.append(copy_for_inference(self._pending_tool_response))
 
         # Input taken from the surface is no longer available for prompt replay.
         # Retain it if the continuation fails before the LLM commits it.
         return [
             *history,
-            *(message.model_copy(deep=True) for message in self._pending_input_messages),
+            *(copy_for_inference(message) for message in self._pending_input_messages),
         ]
 
     def _synthesize_passthrough_assistant(

@@ -37,12 +37,15 @@ from mcp_types import (
 from opentelemetry import trace
 from pydantic import BaseModel, ConfigDict
 
+from fast_agent import trace as agent_trace
 from fast_agent.config import MCPServerSettings
 from fast_agent.context_dependent import ContextDependent
 from fast_agent.core.exceptions import ServerSessionTerminatedError
+from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.logging.progress_payloads import build_progress_payload
 from fast_agent.core.model_resolution import get_context_cli_model_override, resolve_model_spec
+from fast_agent.core.shutdown import suppress_shutdown_error
 from fast_agent.event_progress import ProgressAction
 from fast_agent.mcp import (
     aggregator_app_integrations,
@@ -81,6 +84,7 @@ from fast_agent.mcp.common import (
     McpDestination,
     create_namespaced_name,
     is_namespaced_name,
+    matches_name_patterns,
 )
 from fast_agent.mcp.definition_cache_store import (
     DefinitionCacheStore,
@@ -827,6 +831,7 @@ class MCPAggregator(ContextDependent):
                     await self._persistent_connection_manager.__aexit__(None, None, None)
                 self.initialized = False
             except Exception as e:
+                block_fast_exit("mcp.manager_cleanup.failed")
                 logger.error(f"Error during connection manager cleanup: {e}")
             finally:
                 await self._release_owned_runtime_definitions(disconnect=False)
@@ -914,7 +919,7 @@ class MCPAggregator(ContextDependent):
 
     async def load_servers(self, *, force_connect: bool = False) -> None:
         """
-        Discover tools from each server in parallel and build an index of namespaced tool names.
+        Overlap local handshakes, then discover and index tools in configured order.
         Also populate the prompt cache.
 
         Set force_connect=True to override load_on_start guards (e.g., when a user issues /connect).
@@ -953,7 +958,10 @@ class MCPAggregator(ContextDependent):
 
     def _start_local_connections(self) -> None:
         """Overlap stdio handshakes, never registry commits or interactive OAuth."""
-        if not self._owns_connection_manager or not startup_screen_pending():
+        if not self._owns_connection_manager:
+            return
+        settings = self._require_context().config
+        if not (startup_screen_pending() or (settings and settings._parallel_stdio_startup)):
             return
         local = {}
         for name in self._configured_server_names:
@@ -981,7 +989,7 @@ class MCPAggregator(ContextDependent):
         await asyncio.gather(*pending.values(), return_exceptions=True)
         manager = self._require_connection_manager()
         for name in pending:
-            with suppress(Exception):
+            with suppress_shutdown_error("mcp.startup_disconnect"):
                 await manager.disconnect_server(name)
 
     async def _load_configured_servers(self, *, force_connect: bool) -> None:
@@ -1019,7 +1027,7 @@ class MCPAggregator(ContextDependent):
             if self._startup_connections:
                 await self._discard_startup_connections()
             for result in reversed(attached_results):
-                with suppress(Exception):
+                with suppress_shutdown_error("mcp.startup_detach"):
                     await self.detach_server(result.server_name)
             registry = self._require_server_registry()
             for server_name in servers_to_load:
@@ -1764,6 +1772,24 @@ class MCPAggregator(ContextDependent):
         await self._record_connection_negotiation(server_name, server_conn)
         return server_conn._callback_runtime
 
+    def _server_tool_patterns(self, server_name: str) -> list[str] | None:
+        config = self._get_server_config_for_cache(server_name)
+        return config.tools if config else None
+
+    def _visible_server_tools(self, server_name: str, tools: list[Tool]) -> list[NamespacedTool]:
+        # Keep cached snapshots complete. Filter local names before adding the display namespace.
+        patterns = self._server_tool_patterns(server_name)
+        namespace = self.server_display_name(server_name)
+        return [
+            NamespacedTool(
+                tool=tool,
+                server_name=server_name,
+                namespaced_tool_name=create_namespaced_name(namespace, tool.name),
+            )
+            for tool in tools
+            if matches_name_patterns(patterns, tool.name)
+        ]
+
     async def _discover_server_attachment(
         self,
         server_name: str,
@@ -1797,15 +1823,7 @@ class MCPAggregator(ContextDependent):
                 server_name,
                 cache_mode=cache_mode,
             )
-        namespace = self.server_display_name(server_name)
-        namespaced_tools = [
-            NamespacedTool(
-                tool=tool,
-                server_name=server_name,
-                namespaced_tool_name=create_namespaced_name(namespace, tool.name),
-            )
-            for tool in fetched_tools.tools
-        ]
+        namespaced_tools = self._visible_server_tools(server_name, fetched_tools.tools)
         self._staged_discovery_tools[server_name] = namespaced_tools
         try:
             if cache_mode == "use":
@@ -2000,7 +2018,7 @@ class MCPAggregator(ContextDependent):
             owner=self._attachment_owner,
         )
         if self._persistent_connection_manager is not None:
-            with suppress(Exception):
+            with suppress_shutdown_error("mcp.rollback_disconnect"):
                 await self._persistent_connection_manager.disconnect_server(server_name)
         if clear_existing:
             await self._stop_server_background_work(server_name)
@@ -2992,13 +3010,15 @@ class MCPAggregator(ContextDependent):
         return result
 
     def _should_retry_with_oauth(self, server_name: str, exc: Exception) -> bool:
+        # Streamable HTTP handles challenges on the exact rejected request.
+        # Reconnecting on an exception here could replay a completed tool call.
+        config = self._server_config(server_name)
+        if config is None or config.transport == "http":
+            return False
         if self.connection_persistence:
             manager = self._require_connection_manager()
             return manager.should_retry_server_with_oauth(server_name, exc)
 
-        config = self._server_config(server_name)
-        if config is None:
-            return False
         return resolve_oauth_mode(config, trigger_oauth=None) == "auto" and is_http_auth_challenge(
             exc
         )
@@ -3348,7 +3368,10 @@ class MCPAggregator(ContextDependent):
             server_name = destination.server_name if discovered else None
             local_tool_name = destination.tool_name
 
-        if server_name is None:
+        # Explicit server__tool names can resolve even when absent from the catalog.
+        if server_name is None or not matches_name_patterns(
+            self._server_tool_patterns(server_name), local_tool_name
+        ):
             logger.error(f"Error: Tool '{name}' not found")
             return CallToolResult(
                 is_error=True,
@@ -3384,7 +3407,7 @@ class MCPAggregator(ContextDependent):
                 content=[TextContent(type="text", text=mismatch_error)],
             )
 
-        permission_error = await self._tool_permission_error_result(
+        permission_error = await self.tool_permission_error_result(
             local_tool_name=local_tool_name,
             server_name=display_server_name,
             namespaced_tool_name=namespaced_tool_name,
@@ -3456,6 +3479,9 @@ class MCPAggregator(ContextDependent):
             try:
                 try:
                     with use_mcp_task_progress_callback(task_progress_callback):
+                        agent_trace.canonical(
+                            "mcp_tool", server_name=display_server_name, tool_name=local_tool_name
+                        )
                         result = await self._execute_on_server(
                             server_name=server_name,
                             operation_type="tools/call",
@@ -3535,7 +3561,7 @@ class MCPAggregator(ContextDependent):
                 server, event="stale_rejection" if rejected else "stale_signal"
             )
 
-    async def _tool_permission_error_result(
+    async def tool_permission_error_result(
         self,
         *,
         local_tool_name: str,
@@ -3841,20 +3867,9 @@ class MCPAggregator(ContextDependent):
                     server_name,
                     cache_mode=cache_mode,
                 )
-                new_tools = fetched.tools
-                new_namespaced_tools = [
-                    NamespacedTool(
-                        tool=tool,
-                        server_name=server_name,
-                        namespaced_tool_name=create_namespaced_name(
-                            self.server_display_name(server_name),
-                            tool.name,
-                        ),
-                    )
-                    for tool in new_tools
-                ]
+                new_tools = self._visible_server_tools(server_name, fetched.tools)
 
-                self._staged_discovery_tools[server_name] = new_namespaced_tools
+                self._staged_discovery_tools[server_name] = new_tools
                 try:
                     _, app_integration_config = await self._evaluate_app_integrations_for_server(
                         server_name,
@@ -3882,7 +3897,7 @@ class MCPAggregator(ContextDependent):
 
                     self._commit_server_tools_locked(
                         server_name,
-                        new_namespaced_tools,
+                        new_tools,
                         app_integration_config,
                         fetched,
                         is_refresh=True,
@@ -4436,7 +4451,9 @@ class MCPAggregator(ContextDependent):
         server_name = await self._require_events_server(server_name)
         return await self.run_on_server(
             server_name,
-            lambda client: client.list_events(cursor=cursor),
+            lambda client: client.list_events(
+                cursor=cursor, header_maps=self.events.event_header_maps(server_name)
+            ),
             operation_type="events/list",
             replay_safe=True,
             interactive=True,
@@ -4459,6 +4476,7 @@ class MCPAggregator(ContextDependent):
             lambda client: client.poll_events(
                 name,
                 arguments or {},
+                header_map=self.events.event_header_maps(server_name).get(name, {}),
                 cursor=cursor,
                 max_age_ms=max_age_ms,
                 max_events=max_events,
@@ -4495,6 +4513,7 @@ class MCPAggregator(ContextDependent):
             lambda client: client.open_event_stream(
                 name,
                 arguments or {},
+                header_map=self.events.event_header_maps(server_name).get(name, {}),
                 cursor=cursor,
                 max_age_ms=max_age_ms,
             ),
@@ -4568,7 +4587,8 @@ class MCPAggregator(ContextDependent):
                 method_name="list_tools",
                 method_args={},
             )
-            return result.tools
+            patterns = self._server_tool_patterns(s_name)
+            return [tool for tool in result.tools if matches_name_patterns(patterns, tool.name)]
 
         return await aggregator_resources.collect_from_servers(
             self, server_name, feature="tools", what="tools", fetch=fetch, log=logger

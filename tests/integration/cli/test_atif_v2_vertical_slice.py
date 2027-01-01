@@ -261,6 +261,10 @@ def _assert_v2(doc: AtifTrajectoriesDocument, *, complete: bool) -> None:
     assert [(action.name, action.arguments) for action in actions] == [
         (TOOL, {"text": text}) for text in CALLS.values()
     ]
+    for action in actions:
+        assert action.canonical and action.canonical.type == "mcp_tool"
+        route = action.canonical.mcp
+        assert route and (route.server_name, route.tool_name) == ("probes", "probe")
     first, second = actions
     assert first.output_text == "probe:first"
     assert first.start_time and first.end_time

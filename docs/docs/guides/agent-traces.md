@@ -91,6 +91,9 @@ The optional [privacy filter](privacy_filter.md) can redact sensitive text
 when exporting a saved session. It can miss secrets and doesn't redact
 structured Git metadata. **It doesn't apply to live ATIF v2 recordings.**
 Review both the event log and the finished trajectory before sharing either.
+Include resolved system instructions and any sibling `blobs/` files in that
+review: those blobs can contain the original media even if the provider
+adapter resized or omitted it.
 
 ## Export agent traces to Hugging Face URLs
 

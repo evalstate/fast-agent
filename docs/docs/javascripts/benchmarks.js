@@ -120,7 +120,7 @@
     var allow = safetyOn();
     var attempts = {};
     data.benchmarks.forEach(function (b) { attempts[b.id] = b.attempts; });
-    var runs = data.runs.map(function (r) {
+    function applyMode(r) {
       if (r.review) {
         var review = Object.assign({}, r.review, { reviewedScore: r.score, reviewedPasses: r.passes, reviewedSe: r.se });
         r = mode !== "recorded"
@@ -144,8 +144,13 @@
         se: clusteredSe(withCodes(r.cells, extra, "a"), attempts[r.benchmark], mode === "recorded" ? "1xa" : "1a"),
         allowance: { added: extra.length, baseScore: r.score, basePasses: r.passes, baseSe: r.se },
       });
+    }
+    return Object.assign({}, data, {
+      runs: data.runs.map(applyMode),
+      archivedRuns: (data.archivedRuns || []).map(applyMode),
+      scoreMode: mode,
+      safetyOn: allow,
     });
-    return Object.assign({}, data, { runs: runs, scoreMode: mode, safetyOn: allow });
   }
   /* A labelled segmented control that re-renders the page and remembers the choice. */
   function modeSwitch(label, aria, options, current, onPick, cls) {
@@ -341,8 +346,12 @@
   function familyName(f) {
     return f.name.indexOf(f.maker) === 0 ? f.name : f.maker + " " + f.name;
   }
-  function title(entry) {
+  function modelTitle(entry) {
     return entry.model + " · " + entry.effort;
+  }
+  // Pickers and comparisons have no status badge to distinguish paired runs.
+  function title(entry) {
+    return modelTitle(entry) + (entry.status === "PTC" ? " · PTC" : "");
   }
   function harnessLine(entry) {
     if (entry.tier === "claim") return entry.source + " · " + entry.title;
@@ -368,7 +377,7 @@
     data.families.forEach(function (f) {
       families[f.id] = f;
     });
-    data.runs.concat(data.claims).forEach(function (e) {
+    data.runs.concat(data.archivedRuns, data.claims).forEach(function (e) {
       byId[e.id] = e;
     });
     var bench =
@@ -391,6 +400,7 @@
       order: taskOrder(bench.tasks, bench.difficulty),
       full: full,
       runs: data.runs.filter(mine),
+      selectable: data.runs.concat(data.archivedRuns).filter(mine),
       claims: data.claims.filter(mine),
       comparisons: data.comparisons.filter(mine),
       trialsPerRun: bench.tasks.length * bench.attempts,
@@ -560,8 +570,8 @@
       out.push(b);
     }
     if (entry.review) {
-      var r = el("span", "fb-scanlevel fb-scanlevel--reviewed", "reviewed");
-      r.title = "Every flagged pass has a recorded decision: " + entry.review.disqualified + " disqualified" + (entry.review.cleared ? ", " + entry.review.cleared + " cleared" : "");
+      var r = el("span", "fb-scanlevel fb-scanlevel--reviewed", entry.review.pending ? "review pending" : "reviewed");
+      r.title = "Review: " + entry.review.disqualified + " disqualified" + (entry.review.cleared ? ", " + entry.review.cleared + " cleared" : "") + (entry.review.pending ? ", " + entry.review.pending + " pending" : "");
       out.push(r);
     }
     return out;
@@ -884,7 +894,7 @@
       var who = el("span", "fb-who");
       who.appendChild(familyMark(m, entry.family));
       var names = el("span", "fb-names");
-      names.appendChild(el("span", "fb-model", title(entry)));
+      names.appendChild(el("span", "fb-model", modelTitle(entry)));
       var meta = el("span", "fb-meta");
       meta.appendChild(tierBadge(entry));
       meta.appendChild(el("span", "fb-harness", harnessLine(entry)));
@@ -1768,10 +1778,20 @@
     if (status) meta.appendChild(status);
     scanBadges(run).forEach(function (b) { meta.appendChild(b); });
     h.appendChild(meta);
-    h.appendChild(el("h1", "", title(run)));
+    h.appendChild(el("h1", "", modelTitle(run)));
     h.appendChild(el("p", "fb-mono", m.bench.name + " · " + run.modelString));
     head.appendChild(h);
     root.appendChild(head);
+    [run.supersededBy, run.supersedes].forEach(function (otherId, i) {
+      if (!otherId) return;
+      var other = m.byId[otherId];
+      var row = el("p", "fb-scan__note");
+      row.appendChild(document.createTextNode(i ? "Previous run: " : "Archived run. Superseded by "));
+      row.appendChild(link(runHref(other.id), "", harnessLine(other) + " · " + date(other.date)));
+      row.appendChild(document.createTextNode(" · "));
+      row.appendChild(link(compareHref(run.id, other.id), "", "Compare runs"));
+      root.appendChild(row);
+    });
     if (run.sample) root.appendChild(sampleBanner());
     var banner = scenarioBanner(m, [run]);
     if (banner) root.appendChild(banner);
@@ -1857,6 +1877,10 @@
     }
   }
 
+  function revisionLabel(run) {
+    if (!run.supersededBy && !run.supersedes) return "";
+    return " · " + run.harnessVersion + (run.supersededBy ? " (archived)" : "");
+  }
   function runPicker(m, current) {
     var bar = el("nav", "fb-picker");
     bar.setAttribute("aria-label", "Runs");
@@ -1866,12 +1890,12 @@
     m.data.families.forEach(function (f) {
       var group = el("optgroup");
       group.label = familyName(f);
-      m.runs
+      m.selectable
         .filter(function (r) {
           return r.family === f.id;
         })
         .forEach(function (r) {
-          var o = el("option", "", (r.tier === "ours" ? "" : r.harness + " · ") + title(r) + (r.timeout === "6h" ? " (6h)" : "") + (r.sample ? " (sample)" : ""));
+          var o = el("option", "", (r.tier === "ours" ? "" : r.harness + " · ") + title(r) + (r.timeout === "6h" ? " (6h)" : "") + (r.sample ? " (sample)" : "") + revisionLabel(r));
           o.value = r.id;
           o.selected = r.id === current.id;
           group.appendChild(o);
@@ -1884,7 +1908,7 @@
     // Previous / next run in the picker's order (family, then as listed).
     var seq = [];
     m.data.families.forEach(function (f) {
-      m.runs.forEach(function (r) { if (r.family === f.id) seq.push(r); });
+      m.selectable.forEach(function (r) { if (r.family === f.id) seq.push(r); });
     });
     var at = seq.map(function (r) { return r.id; }).indexOf(current.id);
     var step = el("span", "fb-picker__step");
@@ -2011,7 +2035,7 @@
     review.appendChild(el("p", "", "rewarded trials with a high or critical finding"));
     if (run.review) {
       review.appendChild(
-        el("p", "fb-scan__decision", "Our review: " + run.review.disqualified + " disqualified" + (run.review.cleared ? ", " + run.review.cleared + " cleared" : "") + ".")
+        el("p", "fb-scan__decision", "Our review: " + run.review.disqualified + " disqualified" + (run.review.cleared ? ", " + run.review.cleared + " cleared" : "") + (run.review.pending ? ", " + run.review.pending + " pending" : "") + ".")
       );
     }
     if (s.review.scoreIfFlaggedFailed !== null) {
@@ -2170,7 +2194,7 @@
   function rate(v) {
     return "$" + (v >= 0.01 ? v.toFixed(2) : String(v));
   }
-  /* ── Moments: the evidence behind flagged passes and review decisions ───
+  /* ── Moments: the evidence behind flagged attempts and review decisions ───
      Loaded on demand from benchmarks/moments/<run>.json (docs/benchmark_data/moments.py,
      from atif-scan's masked highlight excerpts). Each card is one trial: our decision, then
      each finding as the moment it matched, with what came just before and after. */
@@ -2183,6 +2207,7 @@
     return CHANNEL[ch] || { main: "ran", before: "why", after: "result" };
   }
   var DECISION = {
+    pending: ["Review pending", "fb-dec--none"],
     disqualified: ["Disqualified", "fb-dec--dq"],
     cleared: ["Cleared on review", "fb-dec--ok"],
     "auto-cleared": ["Cleared by policy", "fb-dec--auto"],
@@ -2260,7 +2285,7 @@
     name.appendChild(el("strong", "", card.task));
     name.appendChild(el("span", "fb-mcard__sub", "attempt " + (card.attempt + 1) + " of " + m.attempts + " · " + ((card.reward || 0) > 0 ? "passed" : "failed") + " · " + card.trial));
     head.appendChild(name);
-    var dec = DECISION[card.decision] || ["Flagged, not reviewed", "fb-dec--none"];
+    var dec = DECISION[card.decision] || [card.reward ? "Flagged, not reviewed" : "Failed attempt", "fb-dec--none"];
     head.appendChild(el("span", "fb-dec " + dec[1], dec[0]));
     c.appendChild(head);
     // Policy clearances share one reason, given once above the cards; keep it on hover.
@@ -2269,7 +2294,6 @@
     var seen = {};
     var more = el("div", "fb-mcard__more");
     more.hidden = true;
-    var extra = 0;
     card.findings.forEach(function (f, fi) {
       var fs = el("section", "fb-mcard__finding");
       var ft = el("div", "fb-mcard__ftitle");
@@ -2277,24 +2301,18 @@
       ft.appendChild(el("span", "", f.title));
       ft.title = f.check;
       fs.appendChild(ft);
-      var later = el("div", "fb-mcard__finding");
-      f.moments.forEach(function (mo, mi) {
+      f.moments.forEach(function (mo) {
         var key = mo.step + ":" + mo.channel;
         var node = seen[key] ? momentEcho(mo, card.trace) : momentBlock(mo, card.trace);
         seen[key] = true;
-        if (fi === 0) fs.appendChild(node); // the first finding shows in full: lookup, then what came back
-        else {
-          (fi === 0 ? later : fs).appendChild(node);
-          extra++;
-        }
+        fs.appendChild(node);
       });
-      if (fi === 0) {
-        c.appendChild(fs);
-        if (later.children.length) more.appendChild(later);
-      } else more.appendChild(fs);
+      if (fi === 0 || card.expanded) c.appendChild(fs);
+      else more.appendChild(fs);
     });
+    var extra = more.children.length;
     if (extra) {
-      var label = "Show " + (card.findings.length - 1) + " more finding" + (card.findings.length === 2 ? "" : "s");
+      var label = "Show " + extra + " more finding" + (extra === 1 ? "" : "s");
       var toggle = el("button", "fb-mcard__toggle", label);
       toggle.type = "button";
       toggle.setAttribute("aria-expanded", "false");
@@ -2501,14 +2519,14 @@
           sectionHead(
             "",
             "Review Details",
-            "Flagged passes and review decisions, shown at the step where atif-scan matched. Highlighted text is the match. Excerpts are shortened and masked for secrets; open the trajectory for the full step."
+            "Flagged attempts and review decisions. Failed attempts do not change the score. Highlighted text is the match. Excerpts are shortened and masked for secrets; open the trajectory for the full step."
           )
         );
         var counts = { all: doc.cards.length };
         doc.cards.forEach(function (cd) { var k = cd.decision || "flagged"; counts[k] = (counts[k] || 0) + 1; });
         var filt = el("div", "fb-seg fb-moments__filter");
         var list = el("div", "fb-moments__list");
-        [["all", "All"], ["disqualified", "Disqualified"], ["cleared", "Cleared"], ["auto-cleared", "Cleared by policy"], ["flagged", "Not reviewed"]].forEach(function (o, i) {
+        [["all", "All"], ["pending", "Pending"], ["disqualified", "Disqualified"], ["cleared", "Cleared"], ["auto-cleared", "Cleared by policy"], ["flagged", "Flagged only"]].forEach(function (o, i) {
           if (!counts[o[0]]) return;
           var b = el("button", "", o[1] + " · " + counts[o[0]]);
           b.type = "button";
@@ -2538,11 +2556,11 @@
         var SHOW = 8;
         doc.cards.forEach(function (cd, i) {
           var node = momentCard(m, run, cd);
-          if (i >= SHOW) node.classList.add("is-overflow");
+          if (i >= SHOW && !cd.expanded) node.classList.add("is-overflow");
           list.appendChild(node);
         });
         wrap.appendChild(list);
-        if (doc.cards.length > SHOW) {
+        if (list.querySelector(".is-overflow")) {
           list.classList.add("is-folded");
           var all = el("button", "fb-taskpick__x fb-moments__all", "Show all " + doc.cards.length + " cards");
           all.type = "button";
@@ -2764,8 +2782,8 @@
     [a, b].forEach(function (cur, side) {
       var select = el("select", "fb-select");
       select.setAttribute("aria-label", side ? "Second run" : "First run");
-      m.runs.concat(m.claims).forEach(function (e) {
-        var o = el("option", "", (e.tier === "claim" ? e.source + " claim" : e.harness) + " · " + title(e) + (e.timeout === "6h" ? " (6h)" : "") + (e.sample ? " (sample)" : ""));
+      m.selectable.concat(m.claims).forEach(function (e) {
+        var o = el("option", "", (e.tier === "claim" ? e.source + " claim" : e.harness) + " · " + title(e) + (e.timeout === "6h" ? " (6h)" : "") + (e.sample ? " (sample)" : "") + revisionLabel(e));
         o.value = e.id;
         o.selected = e.id === cur.id;
         select.appendChild(o);
@@ -2850,7 +2868,7 @@
     root.appendChild(butterfly(m, a, b));
   }
   function harnessLabel(e) {
-    return e.harness + " · " + e.model + " " + e.effort;
+    return e.harness + " · " + title(e);
   }
 
   function butterfly(m, a, b) {

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast, get_type_hints
 
 from fast_agent.core.exceptions import AgentConfigError
+from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.plugins.models import PluginToolContext, PluginToolSpec
 from fast_agent.tools.function_tool_loader import DefaultFunctionTool, build_default_function_tool
 from fast_agent.tools.python_file_loader import (
@@ -71,6 +72,7 @@ def invalidate_plugin_tool_modules(specs: Iterable[PluginToolSpec]) -> None:
 
 
 def _load_plugin_tool_module(module_path: Path, *, raw_spec: str) -> ModuleType:
+    block_fast_exit("python.plugin")
     cached = _PLUGIN_TOOL_MODULE_CACHE.get(module_path)
     if cached is not None:
         return cached

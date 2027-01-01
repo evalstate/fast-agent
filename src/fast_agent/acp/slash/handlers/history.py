@@ -285,7 +285,10 @@ async def handle_load(handler: "SlashCommandHandler", arguments: str | None = No
     if not filename:
         error_message = "Filename required for /history load."
     else:
-        file_path = Path(filename)
+        try:
+            file_path = Path(filename).expanduser()
+        except RuntimeError as exc:
+            return f"Failed to load history: {exc}"
         if not file_path.is_absolute() and ctx.session_cwd is not None:
             file_path = Path(ctx.session_cwd) / file_path
         if not file_path.exists():

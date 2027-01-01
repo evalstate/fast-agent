@@ -51,7 +51,7 @@ FLIGHT = 0.3
 _WORK = (
     ("send", "send", "send"),
     ("send", "newline", "new line"),
-    ("view", "view", "view mode"),
+    ("view", "view mode", "view mode"),
     ("move", "home", "stop / back"),
     ("exit", "cancel/clear (×2 quit)", "cancel · ×2 quit"),
 )
@@ -59,7 +59,7 @@ _DISCOVER = (
     ("find", "commands", "commands"),
     ("find", "agents", "agents"),
     ("find", "files", "files"),
-    ("^X", "model", "model"),
+    ("^x", "model", "model"),
     ("help", "", "all shortcuts"),
 )
 _ESSENTIAL = (

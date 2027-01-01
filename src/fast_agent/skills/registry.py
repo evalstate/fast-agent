@@ -220,6 +220,7 @@ class SkillRegistry:
         manifest_text: str,
         manifest_path: Path,
     ) -> tuple[SkillManifest | None, str | None]:
+        manifest_text = manifest_text.removeprefix("\ufeff")
         try:
             post = frontmatter.loads(manifest_text)
         except Exception as exc:

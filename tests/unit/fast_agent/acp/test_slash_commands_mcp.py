@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from acp.schema import ToolCallProgress, ToolCallStart
-from mcp.client.auth import OAuthFlowError
+from mcp.client.oauth import OAuthError
 
 from fast_agent import config as config_module
 from fast_agent.acp.slash.handlers import mcp as mcp_handler_module
@@ -181,7 +181,7 @@ class _FailingMcpApp(_App):
 class _OAuthFailingMcpApp(_App):
     async def attach_mcp_server(self, _agent_name, server_name, server_config=None, options=None):
         del server_name, server_config, options
-        raise OAuthFlowError("OAuth callback could not be completed")
+        raise OAuthError("OAuth callback could not be completed")
 
 
 class _FakeACPContext:
@@ -313,6 +313,42 @@ async def test_slash_command_mcp_uses_callbacks_not_instance_app() -> None:
     assert "demo connected" in connected
     assert "demo reconnected" in reconnected
     assert "Disconnected MCP server 'demo'" in disconnected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["npx", "uvx"])
+async def test_slash_connect_resolves_configured_launcher_name(monkeypatch, name: str) -> None:
+    servers = {name: MCPServerSettings(command="demo-server")}
+    monkeypatch.setattr(config_module, "_settings", Settings(mcp=MCPSettings(servers=servers)))
+    app = _App()
+
+    result = await _mcp_handler(app).execute_command("connect", name)
+
+    assert f"{name} connected" in result
+    assert app.attached_configs[-1] is None
+
+
+@pytest.mark.asyncio
+async def test_slash_connect_rejects_unconfigured_npx(monkeypatch) -> None:
+    monkeypatch.setattr(config_module, "_settings", Settings(mcp=MCPSettings(servers={})))
+    app = _App()
+
+    result = await _mcp_handler(app).execute_command("connect", "npx")
+
+    assert "Connection target is required" in result
+    assert not app.attached_configs
+
+
+@pytest.mark.asyncio
+async def test_slash_mcp_connect_ignores_configured_npx(monkeypatch) -> None:
+    servers = {"npx": MCPServerSettings(command="demo-server")}
+    monkeypatch.setattr(config_module, "_settings", Settings(mcp=MCPSettings(servers=servers)))
+    app = _App()
+
+    result = await _mcp_handler(app).execute_command("mcp", "connect npx")
+
+    assert "Connection target is required" in result
+    assert not app.attached_configs
 
 
 @pytest.mark.asyncio

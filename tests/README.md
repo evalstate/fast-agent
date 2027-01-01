@@ -1,11 +1,24 @@
 # Running and profiling tests
 
-Run the suites with the same worker strategy as CI:
+Run the suites locally:
 
 ```sh
 uv run pytest tests/unit -n auto -q --durations=20
 uv run pytest tests/integration -n 2 --dist loadfile -q --durations=20
 ```
+
+CI splits the unit suite into three jobs per Python version. To reproduce
+the UI, commands and PTC job, use work stealing:
+
+```sh
+uv run pytest tests/unit/fast_agent/ui tests/unit/fast_agent/commands \
+  tests/unit/fast_agent/ptc -n auto --dist=worksteal -q
+```
+
+In `test_ptc_direct_calls.py`, workers start a loopback FastMCP recorder on
+first use. Share only the server process: each test needs fresh clients and
+its own receipt directory so a late call cannot affect another test. Keep
+the separate stdio smoke test for the subprocess transport.
 
 Integration tests use real local servers. `loadfile` keeps each module on one
 worker so module-scoped ACP process fixtures are reused. MCP test ports are
@@ -29,6 +42,33 @@ Prefer observable behavior and independent inputs over reconstructing expected
 results from production tables. The catalog filtering test uses a small input
 with duplicates, a retired model, and a second provider, so it can detect broken
 filtering and ordering without copying the live catalog.
+
+## PTC catalog coverage
+
+The canonical vocabulary test checks every model with `auto` and every
+explicit shell profile on a model whose native shell differs from canonical
+PTC. To run the full model × profile matrix instead:
+
+```sh
+FAST_AGENT_TEST_PTC_EXHAUSTIVE=1 uv run --locked pytest -q \
+  tests/unit/fast_agent/ptc/test_ptc_vocabulary.py::test_catalog_ptc_contract
+```
+
+## Optional dependencies
+
+CI also runs the tests below on Python 3.14 and fails on any skip. The
+`optional-tests` group supplies the DuckDB **CLI**, separate from the Python
+package installed by `batch-parquet`. Disable Python UTF-8 mode so the pipe
+encoding tests can exercise a non-UTF-8 locale.
+
+```sh
+PYTHONUTF8=0 uv run --locked --python 3.14 --group optional-tests \
+  --extra privacy --extra batch-parquet --extra trackio pytest -v -ra \
+  tests/unit/fast_agent/privacy/test_viterbi.py \
+  tests/unit/fast_agent/batch/test_input.py::test_parquet_rows_and_count_with_duckdb_engine \
+  tests/unit/fast_agent/batch/test_duckdb_cli_encoding.py \
+  tests/unit/fast_agent/batch/test_trackio_install.py
+```
 
 ## MCP catalog request budgets
 

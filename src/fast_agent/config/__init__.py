@@ -125,6 +125,7 @@ from .settings import (
     HerdrSettings,
     ImageGenSettings,
     PluginsSettings,
+    RepetitionGuardSettings,
     Settings,
     SkillsSettings,
 )
@@ -209,6 +210,7 @@ __all__ = [
     "PluginsSettings",
     "ProgrammaticToolCallingSettings",
     "ReasoningEffortSetting",
+    "RepetitionGuardSettings",
     "ResponsesProviderSettingsBase",
     "SHELL_WRITE_TEXT_FILE_MODES",
     "SHELL_WRITE_TEXT_FILE_MODE_HELP",

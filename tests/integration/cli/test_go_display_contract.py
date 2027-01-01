@@ -190,22 +190,27 @@ def _response_lines(tty: _Terminal) -> list[str]:
 
 
 @pytest.mark.parametrize(
-    ("args", "config", "next_view"),
+    ("args", "config", "initial_view", "next_view"),
     [
-        pytest.param((), "", b"view: calm", id="implicit-default-minimal"),
-        pytest.param(("go",), "tui:\n  detail: calm\n", b"view: detail", id="configured-detail"),
+        pytest.param((), "", b"Clean", b"Compact", id="implicit-default-clean"),
+        pytest.param(
+            ("go",), "tui:\n  detail: standard\n", b"Standard", b"Detailed", id="configured-detail"
+        ),
     ],
 )
 def test_go_fullscreen_repl(
-    cli: _Cli, args: tuple[str, ...], config: str, next_view: bytes
+    cli: _Cli, args: tuple[str, ...], config: str, initial_view: bytes, next_view: bytes
 ) -> None:
     if config:
         (cli.cwd / "fastagent.config.yaml").write_text(config, encoding="utf-8")
     with cli.terminal(*args) as tty:
         tty.expect(PASTE_ENABLE)
         assert ALT_ENTER in tty.output, tty.tail()
-        tty.send(b"\x1bOR")  # F3 advances the current view's disclosure level.
-        tty.expect(next_view)
+        tty.send(b"\x1bOR")  # F3 advances the View Mode.
+        tty.expect(b"View Mode: " + next_view)
+        start = len(tty.output)
+        tty.send(b"\x1b[1;2R")  # xterm Shift+F3
+        tty.expect(b"View Mode: " + initial_view, start=start)
         tty.send(b"/exit\r")
         tty.finish()
         assert tty.output.count(ALT_ENTER) == tty.output.count(ALT_LEAVE) == 1, tty.tail()
@@ -272,7 +277,10 @@ def test_go_primary_screen_repl(
         else:
             tty.expect(PROMPT_READY)
             tty.send(b"\x1bOR")
-            tty.expect(b"view: calm")
+            tty.expect(b"View Mode: Compact")
+            start = len(tty.output)
+            tty.send(b"\x1b[1;2R")
+            tty.expect(b"View Mode: Clean", start=start)
             tty.send(b"/exit\r")
         tty.finish()
         tty.assert_primary_screen()

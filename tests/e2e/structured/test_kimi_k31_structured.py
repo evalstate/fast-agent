@@ -33,7 +33,7 @@ class InventoryReport(BaseModel):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model_name",
-    ["moonshot.kimi-k3.1-pro", "hf.moonshotai/Kimi-K3.1-Pro:together"],
+    ["moonshot.kimi-k3.1-pro", "kimi"],
 )
 @pytest.mark.parametrize("api", ["typed", "schema-with-tools"])
 @pytest.mark.parametrize("ptc", [False, True])

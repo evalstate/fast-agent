@@ -1,6 +1,6 @@
 {
   "$comment": "Curated presentation layer for the benchmarks page. Per-trial facts live in runs/*.json (fetch_runs.py); this file adds families, display names, pricing adjustments, vendor claims and curated comparisons. Rebuild the page data with: uv run --no-project python docs/generate_benchmark_data.py",
-  "updated": "2026-10-10",
+  "updated": "2026-12-30",
   "families": [
     {
       "id": "gpt-6",
@@ -73,6 +73,12 @@
       "name": "Amazon",
       "maker": "Amazon",
       "mark": "aws.svg"
+    },
+    {
+      "id": "nemochonk",
+      "name": "NemoChonk",
+      "maker": "Mistral AI",
+      "mark": "mistral.svg"
     }
   ],
   "pricing": {
@@ -343,6 +349,82 @@
     "qwen4-35b-a3b-high-ptc-6h": {
       "family": "qwen",
       "status": "PTC"
+    },
+    "muse-glimmer-15-30b-high-ptc-6h": {
+      "family": "muse",
+      "status": "PTC"
+    },
+    "tb41-muse-glimmer-15-30b-high-ptc": {
+      "benchmark": "terminal-bench-4.1-subset",
+      "family": "muse",
+      "status": "PTC"
+    },
+    "tb41-muse-glimmer-15-30b-xhigh-ptc": {
+      "benchmark": "terminal-bench-4.1-subset",
+      "family": "muse",
+      "status": "PTC"
+    },
+    "tb41-astra63-medium-fa115-ptc": {
+      "benchmark": "terminal-bench-4.1-subset",
+      "family": "gpt-6",
+      "status": "PTC"
+    },
+    "tb41-deepseek41-flash1214-max-fa115-ptc": {
+      "benchmark": "terminal-bench-4.1-subset",
+      "family": "deepseek",
+      "status": "PTC",
+      "supersedes": "tb41-deepseek41-flash1214-max"
+    },
+    "tb41-sol62-medium-fa115-ptc": {
+      "benchmark": "terminal-bench-4.1-subset",
+      "family": "gpt-6",
+      "status": "PTC"
+    },
+    "tb21-nemochonk-nano-xhigh-noptc-6h": {
+      "family": "nemochonk",
+      "status": "6h timeout"
+    },
+    "tb21-nemochonk-nano-xhigh-ptc-6h": {
+      "family": "nemochonk",
+      "status": "PTC"
+    },
+    "tb21-nemochonk-nano-high-noptc-6h": {
+      "family": "nemochonk",
+      "status": "6h timeout"
+    },
+    "tb21-nemochonk-nano-high-ptc-6h": {
+      "family": "nemochonk",
+      "status": "PTC"
+    },
+    "tb21-muse-glimmer-15-30b-high-fa116-ptc-6h": {
+      "family": "muse",
+      "status": "PTC",
+      "supersedes": "muse-glimmer-15-30b-high-ptc-6h"
+    },
+    "tb21-muse-glimmer-15-30b-xhigh-fa116-ptc-6h": {
+      "family": "muse",
+      "status": "PTC"
+    },
+    "tb41-muse-glimmer-15-30b-xhigh-fa116-ptc": {
+      "benchmark": "terminal-bench-4.1-subset",
+      "family": "muse",
+      "status": "PTC",
+      "supersedes": "tb41-muse-glimmer-15-30b-xhigh-ptc"
+    },
+    "tb41-nemochonk-nano-high-noptc": {
+      "benchmark": "terminal-bench-4.1-subset",
+      "family": "nemochonk"
+    },
+    "tb41-muse-glimmer-15-30b-high-fa116-ptc": {
+      "benchmark": "terminal-bench-4.1-subset",
+      "family": "muse",
+      "status": "PTC",
+      "supersedes": "tb41-muse-glimmer-15-30b-high-ptc"
+    },
+    "tb21-qwen4-35b-a3b-high-fa119-ptc-6h": {
+      "family": "qwen",
+      "status": "PTC",
+      "supersedes": "qwen4-35b-a3b-high-ptc-6h"
     }
   },
   "claims": [

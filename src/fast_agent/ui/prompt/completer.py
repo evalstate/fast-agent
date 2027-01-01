@@ -48,13 +48,14 @@ from fast_agent.commands.model_capabilities import (
     service_tier_command_values,
 )
 from fast_agent.commands.renderers.tools_markdown import PTC_QUERY
-from fast_agent.config import get_settings
+from fast_agent.config import MCPServerSettings, get_settings
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.llm.reasoning_effort import available_reasoning_values
 from fast_agent.llm.text_verbosity import available_text_verbosity_values
 from fast_agent.mcp.connect_targets import (
     connect_flag_name,
     connect_flag_requires_value_token,
+    redact_mcp_url,
 )
 from fast_agent.mcp.provider_management import provider_managed_base_url
 from fast_agent.ptc.mentions import TOOL_MENTION_SERVER, resolve_tool_mention_surface
@@ -1271,8 +1272,10 @@ class CompletionEngine:
             normalized = target_parts.url.strip()
             if normalized:
                 if target_parts.management == "provider":
-                    return provider_managed_base_url(normalized)
-                return normalized
+                    normalized = provider_managed_base_url(normalized)
+                # Query values, fragments and URL credentials do not belong in the menu.
+                endpoint, query, _ = redact_mcp_url(normalized).partition("?")
+                return endpoint.partition("#")[0] + ("?…" if query else "")
 
         if isinstance(target_parts.command, str):
             command = target_parts.command.strip()
@@ -1320,7 +1323,7 @@ class CompletionEngine:
         configured: set[str] = set()
         server_targets: dict[str, str] = {}
         try:
-            settings = get_settings()
+            settings = get_settings(no_home=self.no_home_mode)
         except Exception:
             return _ConfiguredMcpServers(configured, set(), server_targets)
         if settings.mcp is None:
@@ -1343,9 +1346,20 @@ class CompletionEngine:
         for name, server_config in registry_data.items():
             server_name = str(name)
             configured.add(server_name)
-            target = self._configured_mcp_server_target(server_config)
-            if target is not None:
-                server_targets[server_name] = target
+            is_global = (
+                isinstance(server_config, MCPServerSettings) and server_config._from_global_home
+            )
+            description = _mcp_server_target_values(server_config).get("description")
+            parts = ["global"] if is_global else []
+            if isinstance(description, str) and description.strip():
+                parts.append(" ".join(description.split()))
+            # Never expose arguments from a shared stdio definition.
+            if not is_global or server_config.url:
+                target = self._configured_mcp_server_target(server_config)
+                if target:
+                    parts.append(target)
+            if parts:
+                server_targets[server_name] = " · ".join(parts)
 
     def _list_configured_mcp_servers(self) -> list[tuple[str, str | None]]:
         runtime_servers = self._runtime_mcp_servers()
@@ -2871,7 +2885,10 @@ class CompletionEngine:
 
         if subcmd == "subscribe":
             if len(completed) == 1:
-                return self._complete_event_servers(aggregator, partial, raw_partial)
+                servers = self._complete_event_servers(aggregator, partial, raw_partial)
+                if self.live_mode and len(servers) == 1 and servers[0].text == raw_partial:
+                    servers.append(Completion("", display="space for events"))
+                return servers
 
             server_name = completed[1]
             if len(completed) == 2:
@@ -2880,7 +2897,7 @@ class CompletionEngine:
                     self._schedule_event_descriptor_fetch(aggregator.events, server_name)
                     return []
                 can_push = aggregator.events.can_push(server_name)
-                return [
+                events = [
                     Completion(
                         descriptor.name,
                         start_position=-len(raw_partial),
@@ -2891,6 +2908,11 @@ class CompletionEngine:
                     if (descriptor.supports("poll") or (can_push and descriptor.supports("push")))
                     and (not partial or starts_with_casefold(descriptor.name, partial))
                 ]
+                # Live hides a single exact match. Keep the Tab edit and supply a
+                # non-inserting hint for the next step instead of an empty menu.
+                if self.live_mode and len(events) == 1 and events[0].text == raw_partial:
+                    events.append(Completion("", display="space for arguments"))
+                return events
 
             event_name = completed[2]
             preceding = completed[3:]

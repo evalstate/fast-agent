@@ -179,6 +179,9 @@ Use `connection` for endpoint and authentication settings (the streaming
 - `api_key_env`: environment variable name to read when `auth: env`
 - `secret_ref`: companion secret entry name when `auth: secret_ref`
 - `default_headers`: optional headers to send on each request
+- `max_prompt_images`: override [images per prompt](providers/additional.md#images-per-prompt)
+  for a `generic`, `openresponses`, or dedicated `hf` connection. Use `auto`,
+  a positive integer, or `null` to disable count fitting.
 - `reasoning_field`: for `provider: generic` overlays, the top-level OpenAI
   Chat Completions request field that receives the final `reasoning` value.
   fast-agent passes the value through the OpenAI SDK's `extra_body` mechanism,
@@ -352,6 +355,12 @@ fast-agent will:
 1. interrogate the selected model for runtime defaults
 1. generate an overlay manifest
 1. write it to `model-overlays/<name>.yaml`
+
+Selecting the same model and endpoint again in Live reuses the existing
+OpenResponses overlay without rewriting it. This preserves credentials,
+headers, request defaults, and any custom context window. To refresh a
+generated overlay's discovery metadata, run `fast-agent model llamacpp import`
+again without `--name`.
 
 ### Dry-run and print the generated YAML
 

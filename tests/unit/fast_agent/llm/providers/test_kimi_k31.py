@@ -20,7 +20,7 @@ from fast_agent.llm.provider.openai.llm_openai import _OpenAICompletionResponse
 from fast_agent.llm.provider_types import Provider
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 
-_ROUTES = ("moonshot.kimi-k3.1-pro", "hf.moonshotai/Kimi-K3.1-Pro:together")
+_ROUTES = ("moonshot.kimi-k3.1-pro", "hf.moonshotai/Kimi-K3.1-Pro:fireworks-ai")
 
 
 def _llm(model: str, *, backend: str | None = None) -> MoonshotLLM | HuggingFaceLLM:
@@ -39,8 +39,8 @@ def _llm(model: str, *, backend: str | None = None) -> MoonshotLLM | HuggingFace
         "moonshot.kimi-k3.1-pro",
         "kimik31",
         "moonshotai/Kimi-K3.1-Pro",
-        "hf.moonshotai/Kimi-K3.1-Pro:together",
-        "Kimi K3.1 Pro (together)",
+        "hf.moonshotai/Kimi-K3.1-Pro:fireworks-ai",
+        "Kimi K3.1 Pro (fireworks-ai)",
     ],
 )
 def test_model_resolution_and_capabilities(model: str) -> None:
@@ -85,7 +85,7 @@ def test_request_contract(route: str, effort: str | None) -> None:
         assert "max_completion_tokens" not in request
         assert llm._resolve_usage_attribution("moonshotai/Kimi-K3.1-Pro", request) == (
             "moonshotai/Kimi-K3.1-Pro",
-            "together",
+            "fireworks-ai",
         )
 
 
@@ -104,17 +104,17 @@ def test_provider_defaults_promote_kimi_k31(
         [{"role": "user", "content": "hello"}], None, llm.default_request_params
     )
     assert request["model"] == (
-        "kimi-k3.1-pro" if provider is MoonshotLLM else "moonshotai/Kimi-K3.1-Pro:together"
+        "kimi-k3.1-pro" if provider is MoonshotLLM else "moonshotai/Kimi-K3.1-Pro:fireworks-ai"
     )
     assert request["reasoning_effort"] == "max"
 
 
 def test_configured_hf_backend_uses_same_contract() -> None:
-    llm = _llm("hf.moonshotai/Kimi-K3.1-Pro?reasoning=low", backend="together")
+    llm = _llm("hf.moonshotai/Kimi-K3.1-Pro?reasoning=low", backend="fireworks-ai")
     request = llm._prepare_api_request(
         [{"role": "user", "content": "hello"}], None, llm.default_request_params
     )
-    assert request["model"] == "moonshotai/Kimi-K3.1-Pro:together"
+    assert request["model"] == "moonshotai/Kimi-K3.1-Pro:fireworks-ai"
     assert request["reasoning_effort"] == "low"
 
 

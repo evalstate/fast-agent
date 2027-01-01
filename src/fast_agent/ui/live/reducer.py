@@ -16,7 +16,7 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.integrations.herdr_lifecycle import report_queued_input
@@ -662,6 +662,43 @@ class _SandboxCodeStreamDecoder:
         return self.committed
 
 
+def _normalize_user_attachment_label(raw: str) -> str:
+    """Compact verbose file/image URI attachment labels into short chip names."""
+    clean = sanitize_display_text(raw, preserve_newlines=False).strip()
+    if not clean:
+        return ""
+
+    candidate = clean
+    if candidate.startswith("image (") and candidate.endswith(")"):
+        candidate = candidate[len("image (") : -1].strip()
+    if not candidate.startswith("file://"):
+        return clean
+
+    try:
+        path_text = unquote(urlparse(candidate).path)
+    except ValueError:
+        return clean
+
+    fname = sanitize_display_text(Path(path_text).name, preserve_newlines=False).strip()
+    if fname.startswith("fast-agent-clipboard-"):
+        return "clipboard.png"
+    return fname or clean
+
+
+def _attachment_matches(existing: str, *, raw: str, normalized: str) -> bool:
+    """Return whether ``existing`` already represents an incoming attachment label.
+
+    Live mention resolution labels MCP resources as ``server:uri``, whereas
+    ``extract_user_attachments`` emits the bare ``uri``.
+    """
+    if existing == normalized:
+        return True
+    if ":" not in raw:
+        return False
+    _, sep, existing_uri = existing.partition(":")
+    return bool(sep) and existing_uri == raw
+
+
 def _first_meaningful_line(text: str, *, max_len: int = 120) -> str:
     for line in text.splitlines():
         cleaned = line.strip()
@@ -1245,6 +1282,34 @@ class ActivityReducer:
     # Turn lifecycle & Herdr XML parsing
     # ------------------------------------------------------------------
 
+    def seal_stream_text(self) -> None:
+        """Start fresh rows if another generation follows this commit."""
+        self.seal_reasoning()
+        self._seal_active_prose()
+
+    def rollback_stream_attempt(self, item_ids: set[str]) -> None:
+        """Discard this attempt's rows, even those sealed by a channel switch."""
+        turn = self.store.active_turn
+        if turn is None:
+            return
+        for item in reversed(turn.items):
+            if item.item_id not in item_ids:
+                continue
+            if isinstance(item, SandboxCellItem):
+                if item.state != "streaming_code":
+                    continue  # Never retract an execution.
+                self._sandbox_code_decoders.pop(item.item_id, None)
+                if item.tool_use_id and self._sandbox_by_tool_use_id.get(item.tool_use_id) is item:
+                    self._sandbox_by_tool_use_id.pop(item.tool_use_id)
+                if item.cell_number == self.store.next_sandbox_number - 1:
+                    self.store.next_sandbox_number -= 1
+            elif isinstance(item, ToolRowItem):
+                if item.tool_use_id and self._tool_rows_by_id.get(item.tool_use_id) is item:
+                    self._tool_rows_by_id.pop(item.tool_use_id)
+            self.store.remove_item(turn, item)
+        self.store.stream_rollbacks += 1
+        self.set_phase("sending")
+
     def _seal_active_prose(self) -> None:
         turn = self.store.active_turn
         if turn is None:
@@ -1412,7 +1477,7 @@ class ActivityReducer:
         turn = self._append_new_turn(agent_name=agent_name, kind="user")
         clean_prompt = sanitize_display_text(prompt_text, preserve_newlines=True)
         clean_attachments = [
-            sanitize_display_text(a, preserve_newlines=False) for a in (attachments or ())
+            label for a in (attachments or ()) if (label := _normalize_user_attachment_label(a))
         ]
         user_item = UserPromptItem(
             item_id=self._next_id("user"),
@@ -1443,15 +1508,20 @@ class ActivityReducer:
     def _append_mcp_wake_item(self, turn: TurnRecord, payload: object) -> None:
         from fast_agent.ui.live.queue_preview import wake_display
 
-        heading, body = wake_display(payload)
-        message = f"{heading}\n{body}" if body.strip() else heading
+        heading, body, compact = wake_display(payload)
+
+        def notice_text(body: str) -> str:
+            text = f"{heading}\n{body}" if body.strip() else heading
+            return sanitize_display_text(text, preserve_newlines=True)
+
         self.store.register_item(
             turn,
             LifecycleNoticeItem(
                 item_id=self._next_id("notice"),
                 turn_id=turn.turn_id,
                 kind="mcp_notice",
-                message=sanitize_display_text(message, preserve_newlines=True),
+                message=notice_text(body),
+                compact_message=notice_text(compact) if compact is not None else None,
             ),
         )
 
@@ -1513,6 +1583,8 @@ class ActivityReducer:
         ):
             tail.count += increment
             tail.timestamp = time.time()
+            if last_turn.ended_at is not None:
+                last_turn.sealed_revision += 1
             return last_turn
         return None
 
@@ -1542,6 +1614,8 @@ class ActivityReducer:
             ):
                 tail.count += 1
                 tail.timestamp = time.time()
+                if target_turn is not None and target_turn.ended_at is not None:
+                    target_turn.sealed_revision += 1
                 self.store.notify()
                 return tail
 
@@ -2101,22 +2175,44 @@ class ActivityReducer:
         *,
         notify: bool = True,
     ) -> bool:
-        """Append sanitized attachment labels to the active turn's latest ``UserPromptItem``."""
+        """Append normalized attachment labels to the active turn's latest ``UserPromptItem``."""
         active = self.store.active_turn
         if active is None or not attachments:
             return False
-        clean_att = [sanitize_display_text(a, preserve_newlines=False) for a in attachments]
-        for item in reversed(active.items):
-            if isinstance(item, UserPromptItem):
-                changed = False
-                for att in clean_att:
-                    if att and att not in item.attachments:
-                        item.attachments.append(att)
-                        changed = True
-                if changed and notify:
-                    self.store.notify()
-                return changed
-        return False
+
+        user_item = next(
+            (item for item in reversed(active.items) if isinstance(item, UserPromptItem)),
+            None,
+        )
+        if user_item is None:
+            return False
+
+        unmatched_existing = list(user_item.attachments)
+        changed = False
+        for raw in attachments:
+            raw_clean = sanitize_display_text(raw, preserve_newlines=False).strip()
+            label = _normalize_user_attachment_label(raw_clean)
+            if not label:
+                continue
+
+            match_index = next(
+                (
+                    idx
+                    for idx, existing in enumerate(unmatched_existing)
+                    if _attachment_matches(existing, raw=raw_clean, normalized=label)
+                ),
+                None,
+            )
+            if match_index is not None:
+                unmatched_existing.pop(match_index)
+                continue
+
+            user_item.attachments.append(label)
+            changed = True
+
+        if changed and notify:
+            self.store.notify()
+        return changed
 
     def clear_transcript(self, *, notify: bool = True) -> None:
         self.store.clear_transcript_data()
@@ -3438,6 +3534,14 @@ class ActivityReducer:
         elif self.tools_expand == "always":
             row.expanded = True
 
+        # Standalone tools can report a result after cancellation.
+        active = self.store.active_turn
+        if active is None or active.turn_id != row.turn_id:
+            for owner in reversed(self.store.turns):
+                if owner.turn_id == row.turn_id:
+                    owner.sealed_revision += 1
+                    break
+
         if not self._has_running_operations() and self.store.world.phase == "running":
             self.set_phase("sending")
         else:
@@ -3648,6 +3752,8 @@ class ActivityReducer:
                         changed = True
                 if changed:
                     item.footer_chips = merged
+                    if turn.ended_at is not None:
+                        turn.sealed_revision += 1
                     self.store.notify()
                 return True
         return False

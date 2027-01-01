@@ -31,6 +31,37 @@ if TYPE_CHECKING:
     from fast_agent.types import PromptMessageExtended
 
 
+@pytest.mark.asyncio
+async def test_plain_http_chat_does_not_upgrade_with_implicit_roots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+
+    async def redirect(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.read(4096)
+        port = writer.get_extra_info("sockname")[1]
+        writer.write(
+            b"HTTP/1.1 307 Temporary Redirect\r\n"
+            + f"Location: https://127.0.0.1:{port}/v1/models\r\n".encode()
+            + b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        await writer.drain()
+        writer.close()
+
+    async with await asyncio.start_server(redirect, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        llm = OpenAILLM(
+            context=Context(),
+            model="local",
+            api_key="unused",
+            base_url=f"http://127.0.0.1:{port}/v1",
+        )
+        async with llm._openai_client() as client:
+            with pytest.raises(APIStatusError) as exc:
+                await client.models.list()
+    assert exc.value.status_code == 307
+
+
 def test_openai_client_disables_sdk_retries_and_scopes_read_none_to_streaming() -> None:
     from fast_agent.llm.provider.openai.llm_openai import _openai_streaming_timeout
 

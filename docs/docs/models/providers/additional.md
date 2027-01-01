@@ -175,6 +175,47 @@ GENERIC_API_KEY=... fast-agent go \
 `generic` continues to use Chat Completions; `--base-url` changes the host, not
 the protocol.
 
+### Images per prompt
+
+Some servers limit the number of images in a request, including earlier
+turns and tool results. For `generic`, `openresponses`, and dedicated `hf`
+endpoints, `max_prompt_images` controls how fast-agent handles this limit:
+
+- `auto` (default): send normally. If the server returns an HTTP 400 with
+  an explicit image count limit, fast-agent retries once with that many
+  images. After a successful retry it remembers the limit in memory for
+  that endpoint and model on this client. A later rejection can lower it.
+  No discovery requests are made.
+- A positive integer: apply this limit before sending, including on the
+  first turn. Use this when you know the server setting.
+- `null`: disable image count fitting and the adaptive retry.
+
+```yaml
+generic:
+  base_url: http://localhost:8000/v1
+  max_prompt_images: 4
+```
+
+The newest images stay in order. Older ones are replaced by text notices
+in the request only; the saved originals are unchanged. A batch larger
+than the limit can lose images **before the model sees them**. For example,
+send eight screenshots in two turns of four and ask the model to record
+observations after each batch.
+
+Provider settings apply to the configured `base_url`. If `--base-url` or
+`--model-url` points elsewhere, that endpoint starts in `auto` mode. To pin
+a limit or disable fitting there, set a matching provider `base_url` or use
+an explicit [model overlay connection](../model_overlays.md#connection-settings).
+
+This setting doesn't enable vision on a text-only model. A context overflow
+(such as llama.cpp's `exceed_context_size_error`) doesn't establish an image
+count and won't teach fast-agent a limit.
+
+For SDK integrations, use ordinary JSON lists for messages and multimodal
+content. If you replace `messages` or `input` via `extra_body`, fast-agent
+can't reliably fit the final payload. `auto` leaves such requests to the
+server without adapting; a fixed limit rejects the override before sending.
+
 ### Selecting a model profile on `generic`
 
 When serving a local model directory, quantized build, or renamed checkpoint

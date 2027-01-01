@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from filelock import FileLock, Timeout
 
 from fast_agent.constants import DEFAULT_HOME_DIR
+from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.paths import resolve_home_paths
 from fast_agent.ptc.context_blocks import user_authored_text
@@ -1291,6 +1292,7 @@ class Session:
                         expected_session_id=self.session_id,
                     )
             except Exception as exc:
+                block_fast_exit("session.deferred_close")
                 logger.warning(
                     "Failed to finalize clean-close metadata after drain",
                     data={"session": self.session_id, "error": str(exc)},
@@ -3012,6 +3014,8 @@ class SessionManager:
             self._current_session = None
         for handle in handles:
             handle.abort()
+            if handle.state is not HandleState.CLOSED:
+                block_fast_exit("session.undrained")
 
     def set_current_session(self, session: Session) -> None:
         """Set the current session."""

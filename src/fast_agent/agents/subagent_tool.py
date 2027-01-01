@@ -548,7 +548,7 @@ def install_subagent_tool(
             parent_tool_call_id=parent_tool_call_id,
         )
         try:
-            with trace.child(child_name, call_id=parent_tool_call_id):
+            with trace.child(child_name, call_id=parent_tool_call_id, prompt=message):
                 clone = await agent.spawn_isolated_instance(
                     name=child_name,
                     model=model,

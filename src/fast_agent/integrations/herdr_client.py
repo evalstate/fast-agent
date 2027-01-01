@@ -10,6 +10,7 @@ import shutil
 import sys
 from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict, cast
+from urllib.parse import quote
 
 from fast_agent import trace
 from fast_agent.integrations.hc_children import (
@@ -169,6 +170,7 @@ class HerdrClient:
         return info
 
     async def children(self) -> HerdrListResult:
+        trace.canonical("task_list", task_type="herdr")
         result = await self._call("ls")
         rows = result.get("terminals")
         if not isinstance(rows, list):
@@ -202,6 +204,7 @@ class HerdrClient:
         if not 0 <= lines <= 200 or not 1 <= max_chars <= 32_000:
             raise ValueError("Use 0–200 history lines and 1–32000 characters.")
         info = await self._child(target)
+        trace.canonical("task_status", task_id=info["address"], wait=False)
         result = await self._call("read", info["address"], "--lines", str(lines))
         text = result.get("text")
         if not isinstance(text, str):
@@ -258,6 +261,12 @@ class HerdrClient:
             if target != parent and target != info.get("name"):
                 raise ValueError("A worker can only send to its parent.")
 
+        trace.canonical(
+            "message_send",
+            sender={"name": self.caller},
+            recipients=[{"name": info["address"]}],
+            message=message,
+        )
         return await self._deliver(info, message, initial=False)
 
     async def _deliver(
@@ -344,7 +353,12 @@ class HerdrClient:
         except (ValueError, OSError, RuntimeError) as exc:
             raise RuntimeError(f"{exc}. Check herdr_list for {name} before retrying.") from exc
 
-        trace.note("hc.launch", terminal_id=address, child_file=output.name if output else None)
+        trace.worker_launched(
+            address,
+            name,
+            brief,
+            uri=f"{quote(output.parent.name)}/{quote(output.name)}" if output else None,
+        )
         return child
 
     async def delegate_template(

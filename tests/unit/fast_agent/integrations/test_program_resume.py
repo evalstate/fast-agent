@@ -279,11 +279,19 @@ def test_replay_argv_preserves_flags_strips_resume_and_single_model_and_skips_un
     exe = _resolve_cli_executable("-m")
     assert exe[1:] == ("-m", "fast_agent.cli")
 
+    for endpoint_args in (
+        ("local", "--model", "my.gguf", "--base-url", "http://localhost:8080"),
+        ("go", "--local"),
+        ("go", "--model-url=https://host.example", "--model-api", "responses"),
+    ):
+        cmd = build_cli_resume_command(
+            req, "sess-42", raw_argv=("fast-agent", *endpoint_args), cwd=tmp_path
+        )
+        assert cmd and cmd.argv[1:] == ("go", "--resume", "sess-42")
+
     # Unsafe / non-resumable invocations return None.
     for bad_argv in (
-        ("fast-agent", "local"),
-        ("fast-agent", "go", "--local"),
-        ("fast-agent", "go", "--model-url", "http://localhost:8080"),
+        ("fast-agent", "go", "--model-url", "https://host.example", "--model-api-key-env", "KEY"),
         ("fast-agent", "go", "--model-auth", "secret"),
         ("fast-agent", "go", "--auth", "bearer-secret"),
     ):

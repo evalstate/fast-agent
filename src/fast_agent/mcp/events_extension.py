@@ -29,6 +29,8 @@ EVENTS_UNSUPPORTED = -32026
 EVENTS_CALLBACK_ENDPOINT_ERROR = -32027
 
 type DeliveryMode = Literal["poll", "push", "webhook"]
+# SDK x_mcp_header_map: argument property path -> Mcp-Param suffix.
+type EventHeaderMap = dict[tuple[str, ...], str]
 
 
 def server_supports_mcp_events(capabilities: ServerCapabilities | None) -> bool:

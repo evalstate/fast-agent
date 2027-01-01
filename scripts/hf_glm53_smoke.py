@@ -1,7 +1,7 @@
 """Opt-in, billable HF GLM-5.3 / Flash smoke; only synthetic inputs.
 
 uv run scripts/hf_glm53_smoke.py --live
-FAST_AGENT_LLM_TRACE=1 uv run scripts/hf_glm53_smoke.py --live --backend together
+FAST_AGENT_LLM_TRACE=1 uv run scripts/hf_glm53_smoke.py --live --backend deepinfra
 uv run scripts/hf_glm53_smoke.py --case capabilities
 
 Uses HF_TOKEN or the HF login cache, not home/workspace config, tools or skills.
@@ -41,7 +41,7 @@ from fast_agent.llm.request_params import RequestParams
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.types import LlmStopReason
 
-BACKENDS = ("together", "novita", "zai-org")
+BACKENDS = ("deepinfra",)
 MODELS = ("GLM-5.3", "GLM-5.3-Flash")
 CASES = ("capabilities", "low", "high", "max", "default", "image", "tools", "structured")
 
@@ -263,7 +263,7 @@ async def smoke(args: argparse.Namespace) -> int:
             query = f"?reasoning={case}" if case in ("low", "high", "max") else ""
             fast.agent(
                 name=name,
-                model=f"hf.zai-org/{model}:{backend}{query}",
+                model=f"hf.zai-org/{model}:{backend}{query}" + ("&" if query else "?") + "ptc=off",
                 instruction="Answer concisely. Use lookup_marker if asked to look up a marker.",
                 servers=[],
                 skills=[],

@@ -10,7 +10,7 @@ import pytest
 from mcp_types import TextContent
 from rich.text import Text
 
-from fast_agent.constants import MCP_TASKS_BLOCK_META
+from fast_agent.constants import MCP_EVENTS_BLOCK_META, MCP_TASKS_BLOCK_META
 from fast_agent.mcp.background_wake import TASK_MESSAGE_PREAMBLE
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.ui.live.command_io import create_queue_sheet
@@ -70,6 +70,50 @@ def test_queue_preview_uses_mcp_metadata_and_sanitizes_both_sender_and_body() ->
         queue_preview(QueuedInputMessage("draft", "user", None, " hi\u2028there "))
         == "you: hi there"
     )
+
+
+@pytest.mark.asyncio
+async def test_event_queue_previews_follow_disclosure_without_changing_delivery() -> None:
+    from fast_agent.ui.live.stream_renderer import PrimaryStreamRenderer
+
+    wake = BoundWakePayload(
+        PromptMessageExtended(
+            role="user",
+            content=[
+                TextContent(
+                    type="text",
+                    text='<mcp-event>\n{"payload": "touchdown"}\n</mcp-event>',
+                    meta={
+                        MCP_EVENTS_BLOCK_META: {"items": [{"server": "lander", "name": "radio"}]}
+                    },
+                )
+            ],
+        ),
+        target_agent="dev",
+    )
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    queued = make_wake_queued_input("event", wake)
+    assert queue_preview(queued) == "MCP events · lander/radio"
+    stream = PrimaryStreamRenderer(io.StringIO(), cols=100, no_color=True)
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="dev")
+    async with app.run_test(size=(100, 30)):
+        reducer.enqueue_input(queued, notify=False)
+        bar = app.query_one("#queued-bar", QueuedInputBar)
+        for mode in ("minimal", "detail", "calm"):
+            stream.disclosure = mode
+            [(line, _)] = stream._format_queued_lines(store)
+            app.set_disclosure(mode)
+            assert isinstance(bar.content, Text)
+            for preview in (line, bar.content.plain):
+                assert "MCP events · lander/radio" in preview
+                assert ("touchdown" in preview) == (mode == "detail")
+
+        frame = create_queue_sheet(store, reducer).frame()
+        assert "touchdown" not in frame.rows[0].label
+        assert frame.detail is not None
+        assert any("touchdown" in row.plain for row in frame.detail.lines)
+        assert reducer.pop_next_queued_input() is wake
 
 
 @pytest.mark.parametrize("use_reducer", [True, False])

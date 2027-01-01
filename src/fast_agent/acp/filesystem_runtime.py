@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 from acp.schema import FileEditToolCallContent, ToolCallProgress
 from mcp_types import CallToolResult, Tool
 
+from fast_agent import trace
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.mcp.helpers.content_helpers import text_content
 from fast_agent.mcp.tool_result_metadata import set_fatal_tool_error
@@ -31,6 +32,7 @@ from fast_agent.tools.filesystem_tool_specs import (
     enabled_tool_spec,
     enabled_tool_specs,
 )
+from fast_agent.tools.filesystem_trace import record_read
 from fast_agent.tools.tool_sources import ACP_FILESYSTEM_TOOL_SOURCE, set_tool_source
 
 if TYPE_CHECKING:
@@ -134,6 +136,10 @@ class ACPFilesystemRuntime:
         )
 
     @property
+    def permission_handler(self) -> ToolPermissionHandler | None:
+        return self._permission_handler
+
+    @property
     def tools(self) -> list[Tool]:
         """Get all enabled filesystem tools."""
         return [spec.tool() for spec in enabled_tool_specs(self._tool_specs)]
@@ -201,6 +207,7 @@ class ACPFilesystemRuntime:
                 READ_TEXT_FILE_TOOL_NAME, parsed.payload, tool_use_id
             )
 
+        record_read(parsed)
         try:
             # Send request using the proper ACP method with flattened parameters
             response: ReadTextFileResponse = await self.connection.read_text_file(
@@ -303,6 +310,9 @@ class ACPFilesystemRuntime:
             old_text=old_text,
         )
 
+        trace.canonical(
+            "file_write", path=parsed.path, operation="edit" if old_text is not None else None
+        )
         try:
             # Send request using the proper ACP method with flattened parameters
             await self.connection.write_text_file(

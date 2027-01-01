@@ -1,7 +1,7 @@
 from typing import cast
 
 import pytest
-from mcp.client.auth import OAuthFlowError, OAuthRegistrationError
+from mcp.client.oauth import OAuthError, PreRegistrationRequiredError
 
 from fast_agent.commands.context import CommandContext
 from fast_agent.commands.handlers import mcp_runtime
@@ -492,7 +492,7 @@ async def test_connect_alias_attaches_matching_central_config() -> None:
 @pytest.mark.asyncio
 async def test_connect_alias_configured_oauth_failure_uses_server_login_guidance() -> None:
     manager = _Manager(
-        attach_error=OAuthFlowError(
+        attach_error=OAuthError(
             "OAuth local callback server unavailable and paste fallback is disabled for this connection mode."
         )
     )
@@ -770,6 +770,40 @@ async def test_handle_mcp_connect_hf_url_adds_hf_auth_from_env(monkeypatch) -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["/connect", "/mcp connect"])
+async def test_live_connect_keeps_oauth_prompt_for_attach_and_step_up(command: str) -> None:
+    from unittest.mock import AsyncMock
+
+    from fast_agent.mcp.oauth_prompt import use_live_oauth_callback_prompt
+    from fast_agent.ui.live.command_io import LiveCommandIO, dispatch_live_slash_command
+    from fast_agent.ui.live.model import SessionActivityStore
+
+    class Provider(_Provider, _Manager):
+        pass
+
+    provider = Provider(emit_oauth_events=True)
+    store = SessionActivityStore()
+    io = LiveCommandIO(store=store)
+    with use_live_oauth_callback_prompt(AsyncMock()):
+        result = await dispatch_live_slash_command(
+            f"{command} https://example.test/mcp",
+            prompt_provider=provider,
+            current_agent="main",
+            available_agents=["main"],
+            io=io,
+            store=store,
+        )
+
+    assert result.handled
+    assert provider.last_options is not None
+    assert provider.last_options.allow_oauth_paste_fallback
+    assert provider.last_options.oauth_event_handler is None
+    assert not any(
+        "Open this link to authorize:" in msg.plain_text() for msg in io.emitted_messages
+    )
+
+
+@pytest.mark.asyncio
 async def test_handle_mcp_connect_emits_oauth_progress_and_final_link() -> None:
     manager = _Manager(emit_oauth_events=True)
     ctx = _ctx()
@@ -812,7 +846,7 @@ async def test_handle_mcp_connect_enables_oauth_paste_fallback_without_progress_
 @pytest.mark.asyncio
 async def test_handle_mcp_connect_oauth_failure_adds_noninteractive_recovery_guidance() -> None:
     manager = _Manager(
-        attach_error=OAuthFlowError(
+        attach_error=OAuthError(
             "OAuth local callback server unavailable and paste fallback is disabled for this connection mode."
         )
     )
@@ -860,7 +894,7 @@ async def test_emit_connect_progress_ignores_callback_failures() -> None:
 @pytest.mark.asyncio
 async def test_handle_mcp_connect_oauth_registration_404_adds_guidance() -> None:
     manager = _Manager(
-        attach_error=OAuthRegistrationError(
+        attach_error=PreRegistrationRequiredError(
             "Registration failed: HTTP 404 for https://api.githubcopilot.com/mcp/"
         )
     )

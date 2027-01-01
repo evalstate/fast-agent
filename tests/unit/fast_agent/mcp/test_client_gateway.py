@@ -13,18 +13,71 @@ from mcp.shared.exceptions import MCPError
 from mcp.shared.message import SessionMessage
 from mcp_types import LATEST_PROTOCOL_VERSION, JSONRPCError, JSONRPCRequest, JSONRPCResponse
 
-from fast_agent.config import MCPServerSettings
+from fast_agent.config import MCPServerAuthSettings, MCPServerSettings
 from fast_agent.mcp.client_callback_runtime import MCPClientCallbackRuntime
 from fast_agent.mcp.client_gateway import (
     MCPClientHooks,
     _http_diagnostic_hooks,
+    _prepare_headers_and_auth,
     is_http_auth_challenge,
     open_request_scoped_client,
+    resolve_oauth_mode,
 )
 from fast_agent.mcp.gen_client import gen_client
 from fast_agent.mcp.mcp_connection_manager import MCPConnectionManager
 from fast_agent.mcp.transport_tracking import TransportChannelMetrics
 from fast_agent.mcp_server_registry import ServerRegistry
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        MCPServerSettings(url="https://example.com/mcp", headers={"aUtHoRiZaTiOn": "Bearer user"}),
+        MCPServerSettings(url="https://example.com/mcp", headers={"X-HF-Authorization": "custom"}),
+        MCPServerSettings(url="https://demo.hf.space/mcp", auth=MCPServerAuthSettings(oauth=False)),
+        MCPServerSettings(
+            url="https://demo.hf.space/mcp", auth=MCPServerAuthSettings(forward="huggingface")
+        ),
+    ],
+)
+def test_auto_oauth_does_not_override_other_credentials_or_opt_out(
+    config: MCPServerSettings,
+) -> None:
+    assert resolve_oauth_mode(config, trigger_oauth=None) == "disabled"
+
+
+@pytest.mark.asyncio
+async def test_auto_oauth_requires_a_bearer_challenge_at_the_configured_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    url = "https://demo.hf.space/mcp"
+    config = MCPServerSettings(url=url, headers={"X-HF-Authorization": "Bearer proxy"})
+    assert resolve_oauth_mode(config, trigger_oauth=False) == "disabled"
+    requests: list[httpx2.Request] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        challenge = {"WWW-Authenticate": "Bearer"}
+        if request.url.host != "demo.hf.space":
+            assert "X-HF-Authorization" not in request.headers
+            assert "Authorization" not in request.headers
+            return httpx2.Response(401, headers=challenge)
+        if len(requests) == 1:
+            return httpx2.Response(401, headers={"WWW-Authenticate": "Basic"})
+        return httpx2.Response(403, headers=challenge)
+
+    def unexpected_oauth(*args, **kwargs):
+        pytest.fail("Unexpected OAuth login")
+
+    monkeypatch.setattr("fast_agent.mcp.client_gateway.build_oauth_provider", unexpected_oauth)
+    auth = _prepare_headers_and_auth(config, oauth_mode="auto", trigger_oauth=False)
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(respond), auth=auth.oauth_provider, headers=auth.headers
+    ) as client:
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "write"}}
+        for target in (url, url, "https://other.example/mcp"):
+            await client.post(target, json=body)
+    assert len(requests) == 3
 
 
 def test_auth_challenge_classifier_walks_exception_groups_and_causes() -> None:

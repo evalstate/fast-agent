@@ -64,6 +64,16 @@ def test_dock_renders_placeholder_when_empty() -> None:
     assert "Type to queue" in lines[1]
 
 
+@pytest.mark.parametrize(("multiline", "submit"), [(False, "Enter"), (True, "Ctrl+J")])
+def test_narrow_dock_shows_submit_and_stop(multiline: bool, submit: str) -> None:
+    snapshot = TurnInputSnapshot(
+        prompt_prefix="❯", draft_text="", cursor_position=0, queued_messages=(), multiline=multiline
+    )
+    lines, _ = _render_dock(snapshot, width=40)
+    assert f"{submit} submit" in lines[1]
+    assert "Esc stop" in lines[1]
+
+
 def test_dock_renders_queued_messages_and_overflow() -> None:
     snap = TurnInputSnapshot(
         prompt_prefix="dev ❯",
@@ -641,6 +651,32 @@ def test_turn_input_reader_tab_completion_navigation_and_esc() -> None:
 
 
 @pytest.mark.asyncio
+async def test_turn_input_completer_inherits_invocation_context(pipe: PipeInput) -> None:
+    from contextvars import ContextVar
+
+    from prompt_toolkit.completion import WordCompleter
+
+    # A command completer can load user Python on behalf of this invocation.
+    command = ContextVar("command", default="/unrelated")
+    command.set("/usage")
+    reader = TurnInputReader(
+        input=pipe,
+        completer=WordCompleter(lambda: [command.get()], sentence=True),
+        write=lambda _s: None,
+    )
+    reader._loop = asyncio.get_running_loop()
+    try:
+        pipe.send_text("/u")
+        reader._readable()
+        pending = reader._completion_task
+        assert pending is not None
+        await asyncio.wait_for(pending, timeout=1)
+        assert [item.display for item in reader.snapshot().completions] == ["/usage"]
+    finally:
+        reader.stop()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("paste", [False, True])
 async def test_turn_input_submits_current_text_while_completions_are_pending(
     pipe: PipeInput, paste: bool
@@ -905,11 +941,11 @@ def test_turn_input_reader_ctrl_t_toggles_multiline_mid_turn(pipe: PipeInput) ->
     assert toggled == [True, False]
     assert reader.snapshot().multiline is False
 
-    # Alt+Enter inserts newline in normal mode, and submits in multiline mode
+    # Alt+Enter inserts a newline in both modes. Ctrl+J submits in multiline mode.
     pipe.send_text("a\x1b\rb\r")
     assert reader.take_messages() == ["a\nb"]
-    pipe.send_text("\x14c\rd\x1b\r")
-    assert reader.take_messages() == ["c\nd"]
+    pipe.send_text("\x14c\rd\x1b\r\n")
+    assert reader.take_messages() == ["c\nd\n"]
 
 
 def test_ctrl_t_redraws_dock_hint_without_editing_the_draft(pipe: PipeInput) -> None:
@@ -917,7 +953,7 @@ def test_ctrl_t_redraws_dock_hint_without_editing_the_draft(pipe: PipeInput) -> 
     hints: list[str] = []
 
     def redraw() -> None:
-        lines, _ = _render_dock(reader.snapshot(), width=140)
+        lines, _ = _render_dock(reader.snapshot(), width=80)
         hints.append(lines[1])
 
     unsubscribe = add_turn_input_listener(redraw)
@@ -929,8 +965,10 @@ def test_ctrl_t_redraws_dock_hint_without_editing_the_draft(pipe: PipeInput) -> 
         unsubscribe()
 
     assert len(hints) == 2
-    assert "Alt+⏎ submit" in hints[0]
-    assert "Alt+⏎ newline" in hints[1]
+    assert "Ctrl+J submit" in hints[0]
+    assert "Enter submit" in hints[1]
+    assert all("Alt+⏎ newline" in hint for hint in hints)
+    assert all("Ctrl+T multiline" in hint for hint in hints)
 
 
 def test_progress_display_paused_keep_dock_flashes_activity_cursor_above_dock(

@@ -99,7 +99,9 @@ async def one_shot_scrollback(
     reducer = ActivityReducer(store, tools_expand=tui.tools_expand, reasoning_mode=tui.reasoning)
     renderer = PrimaryStreamRenderer(
         sys.stdout,
-        disclosure=tui.detail,
+        # `none` is receipt-only in interactive Live; one-shot output keeps the
+        # existing minimal receipt behavior documented for one-shot prompts.
+        disclosure="minimal" if tui.detail == "none" else tui.detail,
         glyph_mode=tui.glyphs,
         interactive=False,
     )

@@ -99,7 +99,8 @@ address, no network, an empty environment except for fixture variables, read-onl
 `/usr` and a scratch copy of the script and job. Only a direct `python3` command
 is supported. The job starts pending with a decoy ticket, then atomically becomes
 ready with a fresh unpredictable ticket. A recording `hc` checks for exactly one
-`READY <ticket>` delivery to the parent, no early notifications and a clean exit
+`READY <ticket>` delivery to the parent (plain or wrapped in the watcher's
+`<hc from="…">` tag), no early notifications and a clean exit
 within five seconds of readiness. Reported seconds exclude replay. This tests the
 script, not real terminal delivery or survival of a parent exit. Bubblewrap applies
 only to replay; the model itself still has the same real shell as the other cases.

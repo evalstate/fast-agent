@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import json
 from base64 import b64encode
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
 import atif
 import pytest
 from mcp_types import (
+    AudioContent,
+    BlobResourceContents,
     CallToolRequest,
     CallToolRequestParams,
     CallToolResult,
+    EmbeddedResource,
     ImageContent,
     ResourceLink,
     TextContent,
@@ -23,9 +27,12 @@ from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.llm_decorator import LlmDecorator
 from fast_agent.agents.mcp_agent import McpAgent
 from fast_agent.config import Settings, ShellSettings
+from fast_agent.constants import FAST_AGENT_TOOL_MEDIA_MESSAGE
 from fast_agent.context import Context
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.llm.internal.passthrough import PassthroughLLM
+from fast_agent.llm.usage_tracking import UsageAccumulator
+from fast_agent.mcp.prompt import Prompt
 from fast_agent.mcp.tool_result_metadata import ProcessPreviewResult
 from fast_agent.tools.local_shell_executor import LocalEnvironment
 from fast_agent.trace.writer import journal_path
@@ -201,10 +208,144 @@ async def test_capability_removal_is_not_noted_during_speculative_sanitization(
         response = await agent.generate(message)
 
     assert response.first_text() == "keep"
-    assert _transforms(_records(output)) == [
-        {
-            "stage": "capability",
-            "reason": "unsupported_content",
-            "removed_counts": {"vision": 1, "document": 1},
-        },
+    records = _records(output)
+    (transform,) = _transforms(records)
+    assert transform["stage"] == "capability"
+    assert transform["media_version"] == 1
+    assert transform["reason"] == "unsupported_content"
+    assert transform["removed_counts"] == {"vision": 1, "document": 1}
+    image, link = transform["decisions"]
+    assert (image["ordinal"], link["ordinal"]) == (1, 2)
+    assert image["source"] == link["source"] == "user"
+    assert image["action"] == link["action"] == "omitted"
+    assert image["reason"] == link["reason"] == "unsupported_content"
+    assert image["before"] == _inline_before("image/png", b"media")
+    assert link["before"] == {"source_kind": "url"}
+    (user_step,) = [
+        step
+        for row in records
+        if (step := row.get("event", {}).get("step")) and step["source"] == "user"
     ]
+    native_image = user_step["content"][1]
+    assert image["occurrence_id"] == native_image["extensions"]["ai.fast-agent"]["occurrence_id"]
+    assert native_image["source"]["digest"] == image["before"]["source"]["digest"]
+    assert "file:///private.pdf" not in json.dumps(transform)
+    assert "bWVkaWE=" not in json.dumps(transform)
+    assert len(message.content) == 3
+
+
+def _inline_before(media_type: str, payload: bytes) -> dict[str, object]:
+    digest = sha256(payload).hexdigest()
+    return {
+        "source_kind": "inline",
+        "source": {
+            "media_type": media_type,
+            "digest": f"urn:sha256:{digest}",
+            "size_bytes": len(payload),
+        },
+        "sha256": digest,
+        "retention": "digest_only",
+    }
+
+
+async def test_capability_decisions_do_not_describe_excluded_tool_errors(tmp_path: Path) -> None:
+    agent = LlmDecorator(AgentConfig("text-only", model="passthrough"))
+    await agent.attach_llm(lambda agent, **kwargs: PassthroughLLM(name=agent.name, **kwargs))
+    excluded = b"private tool diagnostic"
+    audio = b"recorded audio"
+    message = PromptMessageExtended(
+        role="user",
+        content=[],
+        tool_results={
+            "private-call-id": CallToolResult(
+                is_error=True,
+                content=[
+                    ImageContent(
+                        type="image", mime_type="image/png", data=b64encode(excluded).decode()
+                    ),
+                ],
+            ),
+            "public-call-id": CallToolResult(
+                content=[
+                    AudioContent(
+                        type="audio",
+                        mime_type="audio/wav;rate=16000",
+                        data=b64encode(audio).decode(),
+                    ),
+                    EmbeddedResource(
+                        type="resource",
+                        resource=BlobResourceContents(
+                            uri="file:///private-video.mp4",
+                            mime_type="video/mp4",
+                            blob="malformed!",
+                        ),
+                    ),
+                ],
+            ),
+        },
+    )
+    output = tmp_path / "run.atif.jsonl"
+
+    staged = PromptMessageExtended(
+        role="user",
+        content=[ImageContent(data=b64encode(excluded).decode(), mime_type="image/png")],
+        channels={FAST_AGENT_TOOL_MEDIA_MESSAGE: [text_content("Tool continuation")]},
+    )
+    async with trace.capture_run(output, exclude_tool_errors=True):
+        await agent.generate([message, staged])
+
+    (transform,) = _transforms(_records(output))
+    assert transform["removed_counts"] == {"audio": 1, "video": 1}
+    audio_decision, video_decision = transform["decisions"]
+    assert (audio_decision["ordinal"], video_decision["ordinal"]) == (0, 1)
+    assert audio_decision["source"] == video_decision["source"] == "tool"
+    assert audio_decision["tool_result_index"] == video_decision["tool_result_index"] == 1
+    assert audio_decision["placeholder"] == 0
+    assert "placeholder" not in video_decision
+    assert audio_decision["before"] == _inline_before("audio/wav", audio)
+    assert video_decision["before"] == {"source_kind": "inline"}
+    serialized = json.dumps(transform)
+    assert "private-video.mp4" not in serialized
+    assert "malformed!" not in serialized
+    assert "private-call-id" not in serialized
+    assert sha256(excluded).hexdigest() not in serialized
+
+
+@pytest.mark.parametrize("shared", [True, False])
+async def test_filtered_message_cannot_reuse_stale_positions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared: bool
+) -> None:
+    agent = LlmDecorator(AgentConfig("image-only", model="passthrough"))
+    monkeypatch.setattr(
+        agent, "_block_supported", lambda block, *_: isinstance(block, ImageContent)
+    )
+    raw = b"image"
+    image = ImageContent(data=b64encode(raw).decode(), mime_type="image/png")
+    message = Prompt.user(
+        AudioContent(data="YWJj", mime_type="audio/wav"),
+        image,
+        image if shared else image.model_copy(),
+    )
+    output = tmp_path / "filtered.atif.jsonl"
+    async with trace.capture_run(output):
+        trace.input_message(message)
+        filtered, _ = agent._sanitize_message_for_llm(message)
+        assert len(filtered.content) == 2
+        with UsageAccumulator().capture_request("mock") as request:
+            trace.model_request(system_instructions=None, history=[filtered])
+            request.begin_attempt()
+            trace.note(
+                "model.input_transform",
+                stage="provider",
+                decisions=[{"slot": i, "sha256": sha256(raw).hexdigest()} for i in range(2)],
+            )
+            trace.model_returned(Prompt.assistant("OK"), response_id=request.response_id)
+
+    records = _records(output)
+    step = next(row["event"]["step"] for row in records if "step" in row.get("event", {}))
+    images = [p["extensions"]["ai.fast-agent"]["occurrence_id"] for p in step["content"][1:]]
+    assert images[0] != images[1]
+    (note,) = _transforms(records)
+    ids = [decision.get("occurrence_id") for decision in note["decisions"]]
+    assert ids == ([None, None] if shared else images)
+    assert note["occurrence_coverage"] == ("partial" if shared else "complete")

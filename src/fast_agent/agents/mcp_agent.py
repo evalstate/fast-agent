@@ -122,6 +122,10 @@ from fast_agent.skills import SKILLS_DEFAULT, SkillManifest
 from fast_agent.skills.mcp_prompt import with_mcp_skills_notice
 from fast_agent.skills.registry import SkillRegistry
 from fast_agent.tools.codex_web_search import CodexWebSearchAdapter
+from fast_agent.tools.composite_filesystem_runtime import (
+    CompositeFilesystemRuntime,
+    unsupported_filesystem_tool_result,
+)
 from fast_agent.tools.elicitation import (
     get_elicitation_tool,
     run_elicitation_form,
@@ -145,6 +149,7 @@ from fast_agent.tools.invocation_context import model_output_budget
 from fast_agent.tools.mcp_skills_tool import McpSkillsToolRuntime
 from fast_agent.tools.skill_reader import READ_SKILL_TOOL_NAME, SkillReader
 from fast_agent.tools.tasks_tool import TasksToolRuntime
+from fast_agent.tools.tool_sources import ACP_TERMINAL_TOOL_SOURCE
 from fast_agent.tools.tool_surface import SurfaceTool, ToolContextCounts, ToolSurface
 from fast_agent.types import (
     PromptMessageExtended,
@@ -1195,15 +1200,9 @@ class McpAgent(ABC, ToolAgent):
                 self._codex_web_search.sync()
                 tool = self._ptc.local_function(route.name)
                 if tool is not None:
-                    denial = await self._codex_web_search.permission_error(
-                        tool.name, arguments, tool_use_id
+                    return await self._call_local_function(
+                        tool, arguments, tool_use_id, request_params
                     )
-                    if denial is not None:
-                        return denial
-                    if self._execution_tools.get(tool.name) is tool:
-                        return await super().call_tool(
-                            tool.name, arguments, tool_use_id, request_params=request_params
-                        )
         elif route.destination is not None and self._mcp_tool_listed(route):
             return await self._aggregator.call_tool(
                 route.name,
@@ -1238,9 +1237,6 @@ class McpAgent(ABC, ToolAgent):
         """Call ``name`` as a local tool, or else through the MCP router."""
         with self._codex_web_search.turn(request_params):
             self._codex_web_search.sync()
-            denial = await self._codex_web_search.permission_error(name, arguments, tool_use_id)
-            if denial is not None:
-                return denial
             local_result = await self._call_local_tool(
                 name,
                 arguments,
@@ -1336,6 +1332,42 @@ class McpAgent(ABC, ToolAgent):
             resolve_namespaced_mcp_name=self._resolve_namespaced_mcp_tool_name,
         )
 
+    @staticmethod
+    def _filesystem_permission_source(runtime: FilesystemRuntime) -> str:
+        """Keep remembered environment approvals separate from host access."""
+        from fast_agent.tools.environment_filesystem_runtime import EnvironmentFilesystemRuntime
+        from fast_agent.tools.local_shell_executor import LocalEnvironment
+
+        if (
+            isinstance(runtime, EnvironmentFilesystemRuntime)
+            and type(runtime.filesystem) is LocalEnvironment
+        ):
+            return "local_filesystem"
+        return runtime.metadata().get("type") or "local_filesystem"
+
+    async def _local_permission_denial(
+        self,
+        name: str,
+        source: str,
+        arguments: dict[str, Any] | None,
+        tool_use_id: str | None,
+        request_params: RequestParams | None,
+        *,
+        runtime: ExternalRuntime | FilesystemRuntime | None = None,
+    ) -> CallToolResult | None:
+        """Gate a built-in tool unless its runtime already checks this handler."""
+        if getattr(runtime, "permission_handler", None) is self._aggregator.permission_handler:
+            return None
+        return await self._aggregator.tool_permission_error_result(
+            local_tool_name=name,
+            server_name=source,
+            namespaced_tool_name=create_namespaced_name(source, name),
+            arguments=arguments,
+            tool_use_id=tool_use_id,
+            active_tool_handler=self.tool_handler_for(request_params)
+            or self._aggregator.tool_execution_handler,
+        )
+
     async def _call_local_tool(
         self,
         name: str,
@@ -1345,12 +1377,36 @@ class McpAgent(ABC, ToolAgent):
         request_params: RequestParams | None = None,
         builtin_only: bool = False,
     ) -> CallToolResult | None:
-        if self._external_runtime is not None and name == self._external_runtime.tool.name:
-            return await self._external_runtime.execute(arguments or {}, tool_use_id)
+        external_runtime = self._external_runtime
+        if external_runtime is not None and name == external_runtime.tool.name:
+            denial = await self._local_permission_denial(
+                name,
+                ACP_TERMINAL_TOOL_SOURCE,
+                arguments,
+                tool_use_id,
+                request_params,
+                runtime=external_runtime,
+            )
+            if denial is not None:
+                return denial
+            return await external_runtime.execute(arguments or {}, tool_use_id)
 
         filesystem_runtime = self._shell.filesystem_runtime
         if filesystem_runtime and self._shell.is_filesystem_runtime_tool(name):
-            return await filesystem_runtime.call_tool(
+            target = (
+                filesystem_runtime.runtime_for_tool(name)
+                if isinstance(filesystem_runtime, CompositeFilesystemRuntime)
+                else filesystem_runtime
+            )
+            if target is None:
+                return unsupported_filesystem_tool_result(name)
+            source = self._filesystem_permission_source(target)
+            denial = await self._local_permission_denial(
+                name, source, arguments, tool_use_id, request_params, runtime=target
+            )
+            if denial is not None:
+                return denial
+            return await target.call_tool(
                 name,
                 arguments,
                 tool_use_id,
@@ -1364,6 +1420,16 @@ class McpAgent(ABC, ToolAgent):
 
         shell_runtime = self._shell.shell_runtime
         if shell_runtime and shell_runtime.owns_tool(name):
+            source = (
+                "local_shell"
+                if self._shell.shell_targets_host(external_runtime=None)
+                else "environment_shell"
+            )
+            denial = await self._local_permission_denial(
+                name, source, arguments, tool_use_id, request_params
+            )
+            if denial is not None:
+                return denial
             return await shell_runtime.call_tool(
                 name,
                 arguments,
@@ -1372,8 +1438,14 @@ class McpAgent(ABC, ToolAgent):
                 defer_display_to_tool_result=self._defer_shell_display_to_tool_result,
             )
 
-        if self._image_gen_runtime and self._image_gen_runtime.owns_tool(name):
-            return await self._image_gen_runtime.call_tool(
+        image_gen_runtime = self._image_gen_runtime
+        if image_gen_runtime and image_gen_runtime.owns_tool(name):
+            denial = await self._local_permission_denial(
+                name, "local_image_gen", arguments, tool_use_id, request_params
+            )
+            if denial is not None:
+                return denial
+            return await image_gen_runtime.call_tool(
                 name,
                 arguments,
                 tool_use_id=tool_use_id,
@@ -1391,13 +1463,33 @@ class McpAgent(ABC, ToolAgent):
 
         tool = self._execution_tools.get(name)
         if tool is not None and (not builtin_only or is_builtin_function_metadata(tool.meta)):
-            return await super().call_tool(
-                name,
-                arguments,
-                tool_use_id,
-                request_params=request_params,
-            )
+            return await self._call_local_function(tool, arguments, tool_use_id, request_params)
         return None
+
+    async def _call_local_function(
+        self,
+        tool: FunctionTool,
+        arguments: dict[str, Any] | None,
+        tool_use_id: str | None,
+        request_params: RequestParams | None,
+    ) -> CallToolResult:
+        """Check the selected function once, whether called directly or through a PTC route."""
+        name = tool.name
+        if tool is self._codex_web_search.tool:
+            denial = await self._codex_web_search.permission_error(name, arguments, tool_use_id)
+        else:
+            denial = await self._local_permission_denial(
+                name, "local", arguments, tool_use_id, request_params
+            )
+        if denial is not None:
+            return denial
+        # An approval belongs to this function, not a replacement registered while waiting.
+        if self._execution_tools.get(name) is not tool:
+            return CallToolResult(
+                content=[TextContent(type="text", text=unavailable_tool_message(name))],
+                is_error=True,
+            )
+        return await super().call_tool(name, arguments, tool_use_id, request_params=request_params)
 
     async def _call_human_input_tool(
         self, arguments: dict[str, Any] | None = None
@@ -1881,11 +1973,14 @@ class McpAgent(ABC, ToolAgent):
             ToolResultDisplayRequest | None,
             Exception | None,
         ]:
-            correlation_id, result, duration_ms = await self._execute_mcp_planned_tool_call(
+            correlation_id = call.correlation_id
+            result, duration_ms, rejected = await self._execute_mcp_planned_tool_call(
                 call,
                 request_params=request_params,
             )
-            result, display_metadata = await self._prepare_planned_tool_result(call, result)
+            result, display_metadata = await self._prepare_planned_tool_result(
+                call, result, rejected=rejected
+            )
             try:
                 display_request = await self._planned_tool_result_display_request(
                     call,
@@ -1955,13 +2050,14 @@ class McpAgent(ABC, ToolAgent):
     ) -> None:
         for call in planned_calls:
             try:
-                _, result, duration_ms = await self._execute_mcp_planned_tool_call(
+                result, duration_ms, rejected = await self._execute_mcp_planned_tool_call(
                     call,
                     request_params=request_params,
                 )
                 display_request = await self._record_planned_tool_result(
                     call,
                     result,
+                    rejected=rejected,
                     duration_ms=duration_ms,
                     tool_results=tool_results,
                     tool_timings=tool_timings,
@@ -1990,7 +2086,7 @@ class McpAgent(ABC, ToolAgent):
         call: PlannedMcpToolCall,
         *,
         request_params: RequestParams | None,
-    ) -> tuple[str, CallToolResult, float]:
+    ) -> tuple[CallToolResult, float, bool]:
         start_time = time.perf_counter()
         # Only model-originated calls are constrained by tools: and the PTC surface.
         # run_tools refreshed both; host calls stay unrestricted and PTC builds its
@@ -2003,12 +2099,6 @@ class McpAgent(ABC, ToolAgent):
         if hint:
             result = CallToolResult(content=[TextContent(type="text", text=hint)], is_error=True)
             end_time = time.perf_counter()
-            trace.note(
-                "action.rejected",
-                call_id=call.correlation_id,
-                name=call.tool_name,
-                reason="unavailable",
-            )
         else:
             with (
                 trace.action(
@@ -2033,7 +2123,7 @@ class McpAgent(ABC, ToolAgent):
                 finally:
                     self._planned_tool_start.reset(token)
                 receipt(result)
-        return call.correlation_id, result, round((end_time - start_time) * 1000, 2)
+        return result, round((end_time - start_time) * 1000, 2), bool(hint)
 
     async def _record_planned_tool_result(
         self,
@@ -2043,8 +2133,11 @@ class McpAgent(ABC, ToolAgent):
         duration_ms: float,
         tool_results: dict[str, CallToolResult],
         tool_timings: dict[str, ToolTimingInfo],
+        rejected: bool = False,
     ) -> ToolResultDisplayRequest | None:
-        result, display_metadata = await self._prepare_planned_tool_result(call, result)
+        result, display_metadata = await self._prepare_planned_tool_result(
+            call, result, rejected=rejected
+        )
         self._store_planned_tool_result(
             call,
             result,
@@ -2064,6 +2157,8 @@ class McpAgent(ABC, ToolAgent):
         self,
         call: PlannedMcpToolCall,
         result: CallToolResult,
+        *,
+        rejected: bool,
     ) -> tuple[CallToolResult, ToolResultDisplayMetadata]:
         is_process_preview = isinstance(
             result, ProcessPreviewResult
@@ -2106,6 +2201,9 @@ class McpAgent(ABC, ToolAgent):
                     after_bytes=self._canonical_tool_result_text_bytes(result),
                     **recovery,
                 )
+        if rejected:
+            # Record the actual feedback, including any output-budget adjustment above.
+            trace.reject_action(call.correlation_id, call.tool_name, result, reason="unavailable")
         attach_read_text_file_display_metadata(
             result,
             display_tool_name=call.display_tool_name,

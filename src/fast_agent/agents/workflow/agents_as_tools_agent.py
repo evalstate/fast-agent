@@ -1034,12 +1034,12 @@ class AgentsAsToolsAgent(McpAgent):
                 id_list.append(correlation_id)
                 continue
 
-            run_trace.note(
-                "action.rejected", call_id=correlation_id, name=tool_name, reason="unavailable"
-            )
             error_message = f"Tool '{tool_name}' is not available"
             tool_results[correlation_id] = CallToolResult(
                 content=[text_content(error_message)], is_error=True
+            )
+            run_trace.reject_action(
+                correlation_id, tool_name, tool_results[correlation_id], reason="unavailable"
             )
             tool_loop_error = tool_loop_error or error_message
             descriptor.status = "error"
@@ -1065,7 +1065,9 @@ class AgentsAsToolsAgent(McpAgent):
         child = self._resolve_child_agent(tool_name)
         if not child:
             error_msg = f"Unknown agent-tool: {tool_name}"
-            return CallToolResult(content=[text_content(error_msg)], is_error=True)
+            result = CallToolResult(content=[text_content(error_msg)], is_error=True)
+            run_trace.reject_action(correlation_id, tool_name, result, reason="unavailable")
+            return result
 
         instance_name = f"{child.name}[{instance}]"
         with (
@@ -1707,14 +1709,10 @@ class AgentsAsToolsAgent(McpAgent):
         should_parallel = should_parallelize_tool_calls(len(tool_calls))
         denied_results: dict[str, CallToolResult] = {}
         for correlation_id, message in denials.items():
-            run_trace.note(
-                "action.rejected",
-                call_id=correlation_id,
-                name=tool_calls[correlation_id].params.name,
-                reason="review",
-            )
             self._record_tool_error_result(
                 correlation_id=correlation_id,
+                name=tool_calls[correlation_id].params.name,
+                reason="review",
                 error_message=message,
                 tool_results=denied_results,
                 tool_call_id=correlation_id if should_parallel else None,

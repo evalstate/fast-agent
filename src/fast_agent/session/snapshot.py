@@ -8,7 +8,7 @@ import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol, runtime_checkable
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
@@ -162,6 +162,14 @@ class SessionModelOverlayRef(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     ref: str
+    endpoint_url: str | None = None
+    requires_auth: bool = False
+
+    @property
+    def ephemeral_source(self) -> str | None:
+        # Older snapshots store the pseudo-path relative to the original cwd.
+        marker = PureWindowsPath(self.ref).name
+        return marker if marker in {"<local>", "<model-url>"} else None
 
 
 class SessionHttpMcpServerSnapshot(BaseModel):
@@ -390,6 +398,15 @@ class SessionSnapshot(BaseModel):
     def is_pinned(self) -> bool:
         """Return True when the session is pinned."""
         return bool(self.metadata.pinned)
+
+    @property
+    def requires_endpoint_options(self) -> bool:
+        """Whether reconnecting requires an explicit URL or credentials."""
+        return any(
+            ref.requires_auth or (ref.ephemeral_source == "<model-url>" and not ref.endpoint_url)
+            for agent in self.continuation.agents.values()
+            for ref in agent.model_overlay_refs
+        )
 
     @property
     def history_files(self) -> list[str]:
@@ -1384,7 +1401,18 @@ def _capture_model_overlay_refs(agent: "AgentProtocol") -> list[SessionModelOver
     overlay = llm.resolved_model.overlay
     if overlay is None:
         return []
-    return [SessionModelOverlayRef(ref=str(_normalize_path_in_memory(overlay.manifest_path)))]
+    ref = SessionModelOverlayRef(ref=str(_normalize_path_in_memory(overlay.manifest_path)))
+    if ref.ephemeral_source:
+        connection = overlay.manifest.connection
+        url = connection.base_url
+        if url and is_credential_free_http_mcp_url(url):
+            ref.endpoint_url = urlsplit(url)._replace(query="", fragment="").geturl()
+        ref.requires_auth = (
+            connection.auth in {"env", "secret_ref"}
+            or overlay.override_api_key is not None
+            or ref.endpoint_url is None
+        )
+    return [ref]
 
 
 def _capture_usage_summary(

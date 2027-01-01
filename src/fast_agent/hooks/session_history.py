@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
 from fast_agent.context import get_current_context
+from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.session import extract_session_title, get_session_manager
 from fast_agent.session.history_agent import HistoryAgent
@@ -131,6 +132,7 @@ async def save_session_history(ctx: "HookContext") -> None:
             # turn-boundary save may be the last one, so tell the user.
             from fast_agent.hooks.hook_messages import show_hook_message
 
+            block_fast_exit("session.save")
             show_hook_message(
                 ctx.agent,
                 f"session not saved: {exc}",

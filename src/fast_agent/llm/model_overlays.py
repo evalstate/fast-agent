@@ -15,6 +15,7 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 import fast_agent.config as config_module
 from fast_agent.config import load_yaml_mapping
+from fast_agent.config.providers import PROMPT_IMAGE_LIMIT_PROVIDERS, MaxPromptImages
 from fast_agent.constants import (
     MAX_PROCESS_POLL_WAIT_SECONDS,
     MAX_TERMINAL_OUTPUT_BYTE_LIMIT,
@@ -147,6 +148,8 @@ class ModelOverlayConnection(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     base_url: str | None = None
+    # Omitted inherits the endpoint policy; an explicit null disables it.
+    max_prompt_images: MaxPromptImages = None
     isolate_origin_headers: bool | None = None
     auth: Literal["none", "env", "secret_ref"] | None = None
     api_key_env: str | None = None
@@ -422,6 +425,14 @@ class ModelOverlayManifest(BaseModel):
 
     @model_validator(mode="after")
     def _validate_provider_connection_options(self) -> "ModelOverlayManifest":
+        if (
+            "max_prompt_images" in self.connection.model_fields_set
+            and self.provider not in PROMPT_IMAGE_LIMIT_PROVIDERS
+        ):
+            raise ValueError(
+                "connection.max_prompt_images is supported only for 'hf', 'generic' and "
+                "'openresponses'"
+            )
         if self.connection.reasoning_field is not None and self.provider is not Provider.GENERIC:
             raise ValueError("connection.reasoning_field is supported only for provider 'generic'")
         if (
@@ -445,6 +456,7 @@ class LoadedModelOverlay:
     override_api_key: str | None = field(default=None, repr=False)
     preserve_wire_model_name: bool = False
     isolate_origin_headers: bool = False
+    default_plain_reasoning: bool = False
     display_name_override: str | None = None
 
     @property
@@ -581,12 +593,13 @@ class LoadedModelOverlay:
             return None
 
         if existing is not None:
-            return existing.model_copy(
-                update=self._existing_model_update_payload(
-                    context_window=context_window,
-                    max_output_tokens=max_output_tokens,
-                )
+            update = self._existing_model_update_payload(
+                context_window=context_window,
+                max_output_tokens=max_output_tokens,
             )
+            if self.default_plain_reasoning:
+                update["openresponses_plain_reasoning"] = existing.model_url_plain_reasoning()
+            return existing.model_copy(update=update)
 
         return ModelParameters(
             context_window=context_window,
@@ -852,10 +865,20 @@ def load_model_overlay_secret_entries(
     return _load_secret_entries(paths.secrets_path)
 
 
+def model_overlay_manifest_payload(manifest: ModelOverlayManifest) -> dict[str, object]:
+    """Build the shared JSON and YAML representation of an overlay manifest."""
+
+    payload = manifest.model_dump(mode="json", exclude_none=True)
+    # An explicit null disables image limits; absence inherits the provider policy.
+    if "max_prompt_images" in manifest.connection.model_fields_set:
+        payload["connection"]["max_prompt_images"] = manifest.connection.max_prompt_images
+    return payload
+
+
 def serialize_model_overlay_manifest(manifest: ModelOverlayManifest) -> str:
     """Serialize a model overlay manifest to YAML."""
 
-    payload = manifest.model_dump(mode="json", exclude_none=True)
+    payload = model_overlay_manifest_payload(manifest)
     return f"{yaml.safe_dump(payload, sort_keys=False).rstrip()}\n"
 
 

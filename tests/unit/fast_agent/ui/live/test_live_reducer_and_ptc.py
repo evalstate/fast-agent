@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -28,6 +29,7 @@ from fast_agent.ui.live.model import (
     UserPromptItem,
 )
 from fast_agent.ui.live.reducer import ActivityReducer, _extract_streaming_code
+from fast_agent.ui.live.stream_renderer import PrimaryStreamRenderer
 from fast_agent.ui.live.styles import sanitize_display_text
 
 if TYPE_CHECKING:
@@ -469,6 +471,69 @@ def test_concurrent_ptc_parent_routing_and_freeform_and_reconciliation() -> None
     assert cells["A"].calls[0].args == {"command": "echo alpha"}
     assert "echo alpha" in cells["A"].calls[0].subject
     assert cells["A"].calls[0].state == "completed"
+
+
+def test_stream_rollback_removes_only_this_attempt_across_channels_and_tools() -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    display = LiveDisplay(store, reducer)
+    turn = reducer.begin_turn("test rollback")
+    search = {"tool_use_id": "web", "presentation_family": "web_search"}
+    sandbox = {"tool_use_id": "s1", "tool_name": "exec_sandbox"}
+
+    with display.streaming_assistant_message(name="dev") as handle:
+        handle.update_chunk(StreamChunk("kept"))
+        handle.update_chunk(StreamChunk(event="commit"))
+        committed = list(turn.items)
+
+        handle.update_chunk(StreamChunk("discarded"))
+        handle.update_chunk(StreamChunk("draft thought", is_reasoning=True))
+        handle.handle_tool_event("start", search)
+        handle.handle_tool_event("stop", search)
+        handle.handle_tool_event("delta", {**sandbox, "chunk": "bad_code"})
+        handle.update_chunk(StreamChunk("more thought", is_reasoning=True))
+        discarded = turn.items[len(committed) :]
+        assert any(isinstance(row, ReasoningItem) for row in discarded)
+        assert any(isinstance(row, ToolRowItem) for row in discarded)
+        assert any(isinstance(row, SandboxCellItem) for row in discarded)
+        notice = reducer.add_notice("info", "unrelated")
+
+        handle.update_chunk(StreamChunk(event="rollback"))
+        assert turn.items == [*committed, notice]
+        assert isinstance(committed[-1], AssistantProseItem)
+        assert committed[-1].markdown_text == "kept"
+        assert all(store.get_item(row.item_id) is None for row in discarded)
+        assert not store.world.phase_detail
+
+        handle.handle_tool_event("start", search)
+        handle.handle_tool_event("delta", {**sandbox, "chunk": "fresh_code"})
+        handle.update_chunk(StreamChunk(event="commit"))
+
+    assert [row.code for row in turn.items if isinstance(row, SandboxCellItem)] == ["fresh_code"]
+    assert len([row for row in turn.items if isinstance(row, ToolRowItem)]) == 1
+
+
+def test_stream_rollback_marks_only_irreversible_scrollback() -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    renderer = PrimaryStreamRenderer(io.StringIO(), cols=80, rows=16, no_color=True)
+    reducer.begin_turn("test rollback")
+
+    with LiveDisplay(store, reducer).streaming_assistant_message(name="dev") as handle:
+        handle.update_chunk(StreamChunk("draft"))
+        renderer.render(store)
+        handle.update_chunk(StreamChunk(event="rollback"))
+        lines, *_ = renderer._collect_commits_and_active(store)
+        assert not lines
+
+        handle.update_chunk(StreamChunk("first paragraph\n\nsecond paragraph"))
+        renderer.render(store)
+        handle.update_chunk(StreamChunk(event="rollback"))
+        lines, *_ = renderer._collect_commits_and_active(store)
+        assert "discarded" in "".join(lines)
+        assert not renderer._committed_prose_prefixes
+        lines, *_ = renderer._collect_commits_and_active(store)
+        assert not lines
 
 
 def test_stream_chunk_rollback_replace_and_end_turn_sealing() -> None:

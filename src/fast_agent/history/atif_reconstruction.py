@@ -13,11 +13,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from mcp_types import TextContent
+from mcp_types import CallToolResult, TextContent
 
 from fast_agent.constants import FAST_AGENT_COMPACTION_CHANNEL, FAST_AGENT_PROCESS_POLL_FOLD
 from fast_agent.history.turns import is_user_prompt
 from fast_agent.llm.compaction_support import CompactionStrategy
+from fast_agent.mcp.tool_result_metadata import (
+    ProcessPreviewResult,
+    tool_result_metadata_for_comparison,
+)
+from fast_agent.ptc.transcript import SandboxResult
 from fast_agent.types import PromptMessageExtended
 
 if TYPE_CHECKING:
@@ -78,6 +83,38 @@ def _load_archive(
         raise
     except (OSError, ValueError):
         raise HistoryReconstructionError("Unreadable or malformed compaction archive") from None
+
+
+def _comparison_result(result: CallToolResult) -> object:
+    """Project only the in-process representations lost on a history round trip."""
+    if type(result) not in (CallToolResult, SandboxResult, ProcessPreviewResult):
+        return result
+    # Pydantic iteration keeps nested objects and extra fields, unlike downcasting
+    # or serializing the whole result. Only the sandbox display state is excluded.
+    fields = dict(result)
+    if type(result) is SandboxResult:
+        fields.pop("transcript")
+        fields.pop("section_lengths")
+    fields["meta"] = tool_result_metadata_for_comparison(result)
+    return fields
+
+
+def _same_message(left: PromptMessageExtended, right: PromptMessageExtended) -> bool:
+    a, b = left.tool_results, right.tool_results
+    if not a or not b:
+        return left == right
+    # Hold tool_results constant for normal message equality; verify each result below.
+    return (
+        a.keys() == b.keys()
+        and left.model_copy(update={"tool_results": b}) == right
+        and all(_comparison_result(a[key]) == _comparison_result(b[key]) for key in a)
+    )
+
+
+def _same_sequence(left: list[PromptMessageExtended], right: list[PromptMessageExtended]) -> bool:
+    return len(left) == len(right) and all(
+        _same_message(a, b) for a, b in zip(left, right, strict=True)
+    )
 
 
 def has_context_step(message: PromptMessageExtended) -> bool:
@@ -160,9 +197,9 @@ def reconstruct_history(
         retained = [archived[i] for i in retained_indices]
         if linked and _count(metadata, "retained_messages") != len(retained):
             raise HistoryReconstructionError("Compaction retained boundary mismatch")
-        if archived[:index] != history[:index]:
+        if not _same_sequence(archived[:index], history[:index]):
             continue
-        if retained != history[index + 1 : index + 1 + len(retained)]:
+        if not _same_sequence(retained, history[index + 1 : index + 1 + len(retained)]):
             continue
         if not linked:
             # Legacy archives have no identity. Require positive sequence evidence,
@@ -321,21 +358,23 @@ def reconcile_transient(
         if not is_export_marker(message)
     ]
 
-    def same_message(original: PromptMessageExtended, candidate: PromptMessageExtended) -> bool:
+    def matches_transient(
+        original: PromptMessageExtended, candidate: PromptMessageExtended
+    ) -> bool:
         if (
             allow_missing_input_timestamps
             and candidate.role == "user"
             and candidate.timestamp is None
         ):
             candidate = candidate.model_copy(update={"timestamp": original.timestamp})
-        return original == candidate
+        return _same_message(original, candidate)
 
     # Include containment: a persisted final turn needs no second copy.
     matches = [
         start
         for start in range(len(originals))
         if all(
-            same_message(original, candidate)
+            matches_transient(original, candidate)
             for original, candidate in zip(
                 originals[start : start + len(transient)], transient, strict=False
             )

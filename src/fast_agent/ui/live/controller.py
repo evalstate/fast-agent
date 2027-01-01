@@ -189,8 +189,8 @@ async def resolve_live_turn_input(
     Returns ``(send_payload, display_text, attachment_labels, warnings)``.
     """
     from pathlib import Path
-    from urllib.parse import urlparse
 
+    from fast_agent.mcp.helpers.content_helpers import _extract_name_from_url
     from fast_agent.ptc.mentions import TOOL_MENTION_SERVER
     from fast_agent.ui.prompt.attachment_tokens import FILE_MENTION_SERVER, URL_MENTION_SERVER
     from fast_agent.ui.prompt.resource_mentions import (
@@ -237,8 +237,7 @@ async def resolve_live_turn_input(
             )
             labels.append(label)
         elif mention.server_name == URL_MENTION_SERVER:
-            fname = Path(urlparse(mention.resource_uri).path).name
-            labels.append(fname or mention.resource_uri[:40])
+            labels.append(_extract_name_from_url(mention.resource_uri))
         else:
             labels.append(f"{mention.server_name}:{mention.resource_uri}")
 
@@ -736,7 +735,8 @@ class LiveSessionController:
         """Open ``OAuthCallbackSheet`` in the active live view without touching raw stdin."""
         view = self.active_view
         if view is None:
-            return None
+            # Not a dismissal: let the caller show the link another way.
+            raise RuntimeError("No live view can show the authorization prompt")
 
         from fast_agent.ui.live.oauth_sheet import OAuthCallbackSheet
 
@@ -747,7 +747,10 @@ class LiveSessionController:
                 sheet = OAuthCallbackSheet(
                     request,
                     copy_fn=view.copy_text,
+                    show_url_fn=lambda url: self.reducer.add_notice("info", url),
                 )
+                if request.on_shown is not None:
+                    request.on_shown()
                 result = await view.run_sheet(sheet, kind="blocking")
                 return str(result) if isinstance(result, str) and result.strip() else None
             finally:
@@ -895,7 +898,9 @@ class LiveSessionController:
                 view.set_buffer(append_attachment_tokens(view.get_buffer(), [prefill]))
             else:
                 view.set_buffer(prefill)
-        if outcome.disclosure in ("minimal", "calm", "detail") and view is not None:
+        if outcome.toast and view is not None:
+            view.set_toast(outcome.toast)
+        if outcome.disclosure is not None and view is not None:
             view.set_disclosure(outcome.disclosure)
         if outcome.copy_latest and view is not None:
             view.copy_latest_artifact()

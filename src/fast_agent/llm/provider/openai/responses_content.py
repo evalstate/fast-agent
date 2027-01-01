@@ -24,6 +24,7 @@ from fast_agent.constants import (
 from fast_agent.core.exceptions import ModelConfigError, ProviderCheckpointError
 from fast_agent.llm.compaction_support import CompactionStrategy, read_compaction_metadata
 from fast_agent.llm.model_mime_support import RESPONSES_AUDIO_MIME_TYPES
+from fast_agent.llm.provider.converter_media import record_converter_media
 from fast_agent.llm.provider.openai.compaction_replay import (
     compaction_replay_origin,
     parse_compaction_replay,
@@ -546,7 +547,7 @@ class ResponsesContentMixin:
         parts: list[Mapping[str, Any]] = []
         text_type = "output_text" if role == "assistant" else "input_text"
 
-        for item in content:
+        for slot, item in enumerate(content):
             if is_text_content(item):
                 text = get_text(item) or ""
                 parts.append({"type": text_type, "text": text})
@@ -582,6 +583,14 @@ class ResponsesContentMixin:
                 parts.append({"type": text_type, "text": f"[Resource]({resource_uri})"})
                 continue
 
+            record_converter_media(
+                item,
+                converter="openai.responses",
+                action="placeholder",
+                reason="unsupported_audio" if isinstance(item, AudioContent) else "media_to_text",
+                slot=slot,
+                placeholder_slot=len(parts),
+            )
             parts.append(
                 {"type": text_type, "text": f"[Unsupported content: {type(item).__name__}]"}
             )
@@ -709,8 +718,18 @@ class ResponsesContentMixin:
     ) -> str | list[dict[str, Any]]:
         parts: list[dict[str, Any]] = []
         has_attachment = False
-        for item in contents:
+        for slot, item in enumerate(contents):
             part, is_attachment = self._tool_result_item_to_part(item)
+            if not is_attachment:
+                record_converter_media(
+                    item,
+                    converter="openai.responses",
+                    action="placeholder",
+                    reason="unsupported_audio"
+                    if isinstance(item, AudioContent)
+                    else "media_to_text",
+                    slot=slot,
+                )
             parts.append(part)
             has_attachment = has_attachment or is_attachment
 

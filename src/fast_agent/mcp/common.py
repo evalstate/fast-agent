@@ -58,4 +58,9 @@ def matches_server_filter(
 ) -> bool:
     """Apply an agent filter: unlisted servers allow all; listed ones need a glob match."""
     patterns = (filters or {}).get(server_name)
+    return matches_name_patterns(patterns, name)
+
+
+def matches_name_patterns(patterns: Sequence[str] | None, name: str) -> bool:
+    """Omitting a filter allows everything. An explicit empty filter allows nothing."""
     return patterns is None or any(fnmatch.fnmatch(name, pattern) for pattern in patterns)

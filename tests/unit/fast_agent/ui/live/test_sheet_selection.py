@@ -9,8 +9,10 @@ import pytest
 from rich.cells import cell_len
 from rich.text import Text
 
+from fast_agent.mcp.oauth_prompt import OAuthCallbackPromptRequest
 from fast_agent.ui.live.composer_sheets import HistorySearchSheet
 from fast_agent.ui.live.model import CopyArtifact, SessionActivityStore
+from fast_agent.ui.live.oauth_sheet import OAuthCallbackSheet
 from fast_agent.ui.live.sheet_host import InputEvent, KeyEvent, SheetStep, make_copy_picker_sheet
 from fast_agent.ui.live.sheets import WorkbenchSheetWidget
 from fast_agent.ui.live.workbench_app import WorkbenchApp
@@ -78,6 +80,34 @@ async def test_history_drag_copies_detail_but_not_chrome(copied_text: list[str])
         await _drag(pilot, body, "filter:", "prompt")
         assert not app.screen.get_selected_text()
         assert len(copied_text) == 2
+        await pilot.press("escape")
+        assert await task is None
+
+
+@pytest.mark.asyncio
+async def test_device_code_drag_and_keyboard_copy_only_the_display_code(
+    copied_text: list[str],
+) -> None:
+    request = OAuthCallbackPromptRequest(
+        "test",
+        "https://example.org/approve/private",
+        "",
+        None,
+        "",
+        device_user_code="BCDF-GHJK",
+        device_verification_uri="https://example.org/device",
+    )
+    sheet = OAuthCallbackSheet(request, copy_fn=copied_text.append)
+    app = WorkbenchApp(store=SessionActivityStore(), default_agent="dev")
+    async with app.run_test(size=(100, 30)) as pilot:
+        task = asyncio.create_task(app.run_sheet(sheet))
+        await pilot.pause()
+        detail = app.query_one(WorkbenchSheetWidget).query_one(".wb-sheet-detail")
+        await _drag(pilot, detail, "BCDF", "GHJK")
+        assert copied_text == ["BCDF-GHJK"]
+        await pilot.press("ctrl+k")
+        assert copied_text == ["BCDF-GHJK", "BCDF-GHJK"]
+        assert not task.done()
         await pilot.press("escape")
         assert await task is None
 

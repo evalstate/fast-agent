@@ -37,28 +37,22 @@ The previous `kimik3` alias and `moonshot.kimi-k3` route remain unchanged.
 K3.1 Pro access requires a successful Moonshot top-up (minimum $1).
 
 The unversioned `kimi` and `kimithink` aliases now select K3.1 Pro through
-HF/Together. Versioned aliases (`kimik3`, `kimi26`, etc.) retain
+HF/Fireworks. Versioned aliases (`kimik3`, `kimi26`, etc.) retain
 their original models; K3 is marked legacy in the picker.
 
 ### Hugging Face Inference Providers
 
-Kimi K3.1 Pro is available through Together on Hugging Face Inference Providers.
+Kimi K3.1 Pro is available through Fireworks on Hugging Face Inference Providers.
 Set `HF_TOKEN` and use:
 
 ```bash
-fast-agent go --model "hf.moonshotai/Kimi-K3.1-Pro:together"
+fast-agent go --model "hf.moonshotai/Kimi-K3.1-Pro:fireworks-ai"
 ```
 
-The HF route suffix is `together`, **not** `togetherai`. The model picker also
-includes **Kimi K3.1 Pro (together)**. This route supports image input, but
-fast-agent does not advertise video input through HF.
+The model picker also includes **Kimi K3.1 Pro (fireworks-ai)**.
+This route supports image input, but fast-agent does not advertise video input through HF.
 
-The previous Kimi K3 routes remain available:
-
-```text
-hf.moonshotai/Kimi-K3:fireworks-ai
-hf.moonshotai/Kimi-K3:together
-```
+The previous Kimi K3 model remains available as `hf.moonshotai/Kimi-K3:fireworks-ai`.
 
 Both routes accept K3's top-level `reasoning_effort` values (`low`, `high`, and
 `max`), return reasoning separately in `reasoning_content`, and support image
@@ -166,31 +160,19 @@ claim a fixed cache TTL.
 See the [generated PTC model defaults](../../ref/config_file.md#ptc-model-defaults)
 for both K3.1 Pro routes. Disable PTC with `?ptc=off`, `--no-ptc`, or `ptc.enabled: false`.
 The default reasoning effort remains `max`; the default output budget is
-131,072 tokens. Both routes passed the live `examples/ptc/` orders/batching
-and image-return cases.
-
-Both routes also passed live typed `structured()` and `structured_schema()`
-tests with nested objects, enums, arrays, integers, and tools attached.
-Structured turns suppress tools. The HF/Together route uses Together's legacy
-schema-bearing `json_object` envelope to avoid the HF router's incompatible
-translation of modern `json_schema` requests; it still sends the complete
-schema. Treat this as schema-guided output with local validation, not a guarantee
-of provider-enforced constrained decoding.
+131,072 tokens. Structured turns suppress tools. The HF/Fireworks route
+uses standard `json_schema` with local validation.
 
 ## K3.1 Pro pricing
 
-As verified on November 5, 2026, Moonshot direct and HF via Together both list
-$2.00 input, $0.20 cached input, and $10.00 output per million tokens.
+The [HF router catalog](https://router.huggingface.co/v1/models) listed
+Fireworks at $1.00 input, $0.10 cached input and $5.00 output per million
+tokens on December 23, 2026.
+
+As verified on November 5, 2026, [Moonshot direct](https://platform.kimi.ai/docs/pricing/chat)
+listed $2.00 input, $0.20 cached input, and $10.00 output per million tokens.
 Moonshot cache writes cost $2.00 (5m TTL) or $4.00 (1h TTL) per million tokens;
 the price-calculator plugin assumes 5m when usage does not identify the TTL.
-Together charges no cache-write fee: uncached tokens cost the ordinary input
-rate. Its caching is automatic, typically lasts about an hour on a best-effort
-basis, and exposes no selectable expiry or TTL tiers. See
-[Together prompt caching](https://docs.together.ai/docs/inference/chat/prompt-caching.md).
-
-These prices are maintained in the card-packs price-calculator plugin, not in
-the model capability database. See [Moonshot pricing](https://platform.kimi.ai/docs/pricing/chat)
-and [Together pricing](https://www.together.ai/pricing).
 
 ## Official documentation
 

@@ -6,8 +6,10 @@ Enables user-friendly error handling for common issues.
 from collections.abc import Iterator
 
 
-def walk_exception_chain(error: BaseException) -> Iterator[BaseException]:
-    """Yield an exception, nested groups, and chained causes once."""
+def walk_exception_chain(
+    error: BaseException, *, outer_context: BaseException | None = None
+) -> Iterator[BaseException]:
+    """Walk causes and groups once, stopping implicit chains at a caller's handler."""
     pending = [error]
     seen: set[int] = set()
     while pending:
@@ -18,7 +20,7 @@ def walk_exception_chain(error: BaseException) -> Iterator[BaseException]:
         yield current
         if isinstance(current, BaseExceptionGroup):
             pending.extend(reversed(current.exceptions))
-        if current.__context__ is not None:
+        if current.__context__ is not None and current.__context__ is not outer_context:
             pending.append(current.__context__)
         if current.__cause__ is not None:
             pending.append(current.__cause__)

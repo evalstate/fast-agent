@@ -1,10 +1,11 @@
-"""MCP client construction and startup authentication policy."""
+"""MCP client construction and authentication policy."""
 
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx2
@@ -23,13 +24,14 @@ from fast_agent.core.logging.logger import get_logger
 from fast_agent.home import build_child_environment
 from fast_agent.mcp.client_connection import MCPClientConnection
 from fast_agent.mcp.definition_tags import extract_primitive_tag
-from fast_agent.mcp.hf_auth import add_forwarded_hf_auth_header
+from fast_agent.mcp.hf_auth import add_forwarded_hf_auth_header, is_hf_space_url
 from fast_agent.mcp.logger_textio import get_stderr_handler
 from fast_agent.mcp.oauth_client import OAuthEventHandler, build_oauth_provider
 from fast_agent.mcp.stdio_tracking_simple import tracking_stdio_client
 from fast_agent.mcp.transport_tracking import ChannelEvent, ChannelName
 from fast_agent.net import SafeAsyncHTTPTransport as _SafeAsyncHTTPTransport
 from fast_agent.net import normalize_http_origin
+from fast_agent.net.tls_trust import http_tls_context
 from fast_agent.utils.count_display import format_count
 from fast_agent.utils.text import strip_casefold
 from fast_agent.utils.transports import uses_mcp_remote_transport
@@ -40,7 +42,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mcp.client import Transport
-    from mcp.client.auth import OAuthClientProvider
     from mcp_types import RequestId
 
     from fast_agent.config import MCPServerSettings
@@ -66,7 +67,7 @@ _PRIMITIVE_TAG_HEADER = "Mcp-Primitive-Tag"
 @dataclass(frozen=True, slots=True)
 class PreparedHttpAuth:
     headers: dict[str, str]
-    oauth_provider: OAuthClientProvider | None
+    oauth_provider: httpx2.Auth | None
     user_auth_keys: set[str]
 
     def __iter__(self):
@@ -90,7 +91,6 @@ class MCPClientHooks:
     transport_metrics: TransportChannelMetrics | None = None
     suppress_sse_errors: Callable[[], None] | None = None
     suppress_http_errors: Callable[[], None] | None = None
-    suppress_oauth_errors: Callable[[], None] | None = None
 
 
 @dataclass(slots=True)
@@ -116,7 +116,7 @@ def resolve_oauth_mode(
         return "force"
     if auth_config is not None and auth_config.oauth:
         return "force"
-    return "auto"
+    return "disabled" if _has_user_auth_headers(server_config) else "auto"
 
 
 def resolve_effective_mcp_auth_mode(
@@ -184,9 +184,10 @@ def _text_signals_auth_challenge(value: object) -> bool:
 
 
 def _has_user_auth_headers(config: MCPServerSettings) -> bool:
-    return any(
-        strip_casefold(key) in {"authorization", "x-hf-authorization"}
-        for key in (config.headers or {})
+    keys = {strip_casefold(key) for key in config.headers or {}}
+    # A Space's proxy token authenticates to the host, not the MCP application.
+    return "authorization" in keys or (
+        "x-hf-authorization" in keys and not is_hf_space_url(config.url or "")
     )
 
 
@@ -215,7 +216,7 @@ async def open_request_scoped_client(
         http_response_handler=capture_response,
     )
     oauth_attempts = (True,) if oauth_mode == "force" else (False,)
-    if oauth_mode == "auto" and not _has_user_auth_headers(config):
+    if oauth_mode == "auto":
         oauth_attempts = (False, True)
 
     for attempt, oauth_active in enumerate(oauth_attempts):
@@ -234,7 +235,6 @@ async def open_request_scoped_client(
             can_escalate = (
                 oauth_mode == "auto"
                 and attempt == 0
-                and not _has_user_auth_headers(config)
                 and is_http_auth_challenge(
                     exc,
                     response_challenged=response_signal.challenged,
@@ -324,13 +324,11 @@ def _create_transport(
     )
     if suppress_errors is not None:
         suppress_errors()
-    if hooks.suppress_oauth_errors is not None:
-        hooks.suppress_oauth_errors()
 
     prepared_auth = _prepare_headers_and_auth(
         config,
         trigger_oauth=oauth_active,
-        oauth_mode=oauth_mode if oauth_active else "disabled",
+        oauth_mode=oauth_mode,
         oauth_event_handler=hooks.oauth_event_handler,
         emit_oauth_console_output=(
             hooks.emit_oauth_console_output
@@ -346,58 +344,46 @@ def _create_transport(
             user_auth_headers=sorted(prepared_auth.user_auth_keys),
         )
 
-    if config.transport == "sse":
+    url = config.url
+
+    def make_client(
+        headers: dict[str, str] | None = None,
+        timeout: httpx2.Timeout | None = None,
+        auth: httpx2.Auth | None = None,
+    ) -> httpx2.AsyncClient:
+        options: dict[str, Any] = {}
         if config.disallow_private_networks:
-
-            def _safe_sse_httpx_client_factory(
-                headers: dict[str, str] | None = None,
-                timeout: httpx2.Timeout | None = None,
-                auth: httpx2.Auth | None = None,
-            ) -> httpx2.AsyncClient:
-                return httpx2.AsyncClient(
-                    headers=headers,
-                    timeout=timeout,
-                    auth=auth,
-                    follow_redirects=True,
-                    trust_env=False,
-                    transport=_SafeAsyncHTTPTransport(
-                        allowed_local_origins=config.allowed_local_origins,
-                        allowed_private_origins=config.allowed_private_origins,
-                    ),
-                )
-
-            return sse_client(
-                config.url,
-                prepared_auth.headers,
-                sse_read_timeout=config.read_transport_sse_timeout_seconds,
-                httpx_client_factory=_safe_sse_httpx_client_factory,
-                auth=prepared_auth.oauth_provider,
+            # The pinned transport handles TLS itself, including redirects.
+            options["trust_env"] = False
+            options["transport"] = _SafeAsyncHTTPTransport(
+                allowed_local_origins=config.allowed_local_origins,
+                allowed_private_origins=config.allowed_private_origins,
             )
+            if config.transport == "sse":
+                options["follow_redirects"] = True
+        elif url.lower().startswith("https://"):
+            options["verify"] = http_tls_context()
+        if config.transport == "http":
+            options["event_hooks"] = _http_diagnostic_hooks(server_name, hooks)
+        return httpx2.AsyncClient(headers=headers, timeout=timeout, auth=auth, **options)
+
+    if config.transport == "sse":
         return sse_client(
-            config.url,
+            url,
             prepared_auth.headers,
             sse_read_timeout=config.read_transport_sse_timeout_seconds,
+            httpx_client_factory=make_client,
             auth=prepared_auth.oauth_provider,
         )
 
-    client_kwargs: dict[str, Any] = {
-        "headers": prepared_auth.headers,
-        "auth": prepared_auth.oauth_provider,
-        "timeout": _http_timeout(config),
-        "event_hooks": _http_diagnostic_hooks(server_name, hooks),
-    }
-    if config.disallow_private_networks:
-        client_kwargs["trust_env"] = False
-        client_kwargs["transport"] = _SafeAsyncHTTPTransport(
-            allowed_local_origins=config.allowed_local_origins,
-            allowed_private_origins=config.allowed_private_origins,
-        )
-    http_client = httpx2.AsyncClient(**client_kwargs)
+    http_client = make_client(
+        prepared_auth.headers, _http_timeout(config), prepared_auth.oauth_provider
+    )
     # Pins belong to individual calls, never the server's default headers.
     http_client.headers.pop(_PRIMITIVE_TAG_HEADER, None)
     return _managed_http_transport_context(
         http_client,
-        streamable_http_client(config.url, http_client=http_client),
+        streamable_http_client(url, http_client=http_client),
     )
 
 
@@ -588,6 +574,73 @@ def _http_diagnostic_hooks(
     }
 
 
+class _ChallengeOAuth(httpx2.Auth):
+    """Start anonymously; use the SDK for the rest of an authenticated connection."""
+
+    def __init__(self, url: str, build_provider: Callable[[], httpx2.Auth | None]) -> None:
+        self._url = httpx2.URL(url)
+        self._build_provider = build_provider
+        self._provider: httpx2.Auth | None = None
+        self._active = False
+
+    def _is_challenge(self, response: httpx2.Response) -> bool:
+        if (
+            response.status_code != 401
+            or response.url != self._url
+            or not any(
+                strip_casefold(value).partition(" ")[0] == "bearer"
+                for value in response.headers.get_list("WWW-Authenticate")
+            )
+        ):
+            return False
+
+        # Leave negotiation to startup. Never replay notifications or responses.
+        message = _http_request_message(response.request)
+        return isinstance(message, JSONRPCRequest) and message.method not in {
+            "initialize",
+            "server/discover",
+        }
+
+    async def async_auth_flow(
+        self, request: httpx2.Request
+    ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        if request.url.host != self._url.host:
+            request.headers.pop("X-HF-Authorization", None)
+        if request.url != self._url or "Authorization" in request.headers:
+            yield request
+            return
+
+        challenge = None
+        if not self._active:
+            challenge = yield request
+            if not self._is_challenge(challenge):
+                return
+
+        if self._provider is None:
+            self._provider = self._build_provider()
+            if self._provider is None:
+                return
+
+        # The SDK yields either a cached token or an anonymous probe. Supply the
+        # original challenge (including scope and metadata) instead of probing twice.
+        flow = self._provider.async_auth_flow(request)
+        try:
+            outgoing = await anext(flow)
+            if challenge is not None and "Authorization" not in outgoing.headers:
+                outgoing = await flow.asend(challenge)
+            while True:
+                response = yield outgoing
+                if response.status_code == 401 and not self._is_challenge(response):
+                    return
+                if response.is_success and "Authorization" in outgoing.headers:
+                    self._active = True
+                outgoing = await flow.asend(response)
+        except StopAsyncIteration:
+            return
+        finally:
+            await flow.aclose()
+
+
 def _prepare_headers_and_auth(
     server_config: MCPServerSettings,
     *,
@@ -619,25 +672,30 @@ def _prepare_headers_and_auth(
     if (
         not (force_oauth or auto_oauth)
         or not uses_mcp_remote_transport(server_config.transport)
-        or (auto_oauth and user_auth_keys)
+        or (auto_oauth and _has_user_auth_headers(server_config))
+        or (auto_oauth and not trigger_oauth and server_config.transport != "http")
     ):
         return PreparedHttpAuth(headers, None, user_auth_keys)
 
-    oauth_provider = build_oauth_provider(
+    build_provider = partial(
+        build_oauth_provider,
         server_config,
         event_handler=oauth_event_handler,
         emit_console_output=emit_oauth_console_output,
         abort_event=oauth_abort_event,
         allow_paste_fallback=allow_oauth_paste_fallback,
     )
-    if oauth_provider is not None:
-        for header_name in (
-            "Authorization",
-            "authorization",
-            "X-HF-Authorization",
-            "x-hf-authorization",
-        ):
-            headers.pop(header_name, None)
+    if auto_oauth and not trigger_oauth and server_config.url:
+        return PreparedHttpAuth(
+            headers, _ChallengeOAuth(server_config.url, build_provider), user_auth_keys
+        )
+
+    oauth_provider = build_provider()
+    if oauth_provider is not None and user_auth_keys:
+        space = is_hf_space_url(server_config.url or "")
+        for key in user_auth_keys:
+            if strip_casefold(key) == "authorization" or not space:
+                headers.pop(key)
     return PreparedHttpAuth(headers, oauth_provider, user_auth_keys)
 
 

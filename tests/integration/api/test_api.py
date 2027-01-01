@@ -432,73 +432,33 @@ async def test_path_instruction_with_template(fast_agent):
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_agent_with_url_template(fast_agent):
+async def test_agent_with_url_template(fast_agent, http_instruction):
     """Test that agents can process {{url:...}} templates in instructions."""
-    # Use the FastAgent instance from the test directory fixture
-    fast = fast_agent
+    url, content = http_instruction
+    instruction = "Base instructions: {{url:%s}} Always include url-loaded." % url
 
-    # Create instruction with URL template - using the fast-agent README
-    url_instruction = """You are a helpful agent. 
-    
-Base instructions: {{url:https://raw.githubusercontent.com/evalstate/fast-agent/refs/heads/main/README.md}}
-
-Always include "url-loaded" in your responses to verify the URL content was loaded."""
-
-    # Define the agent with URL template instruction
-    @fast.agent(
-        "url_template_agent",
-        instruction=url_instruction,
-    )
+    @fast_agent.agent("url_template_agent", instruction=instruction)
     async def agent_function():
-        async with fast.run() as agent:
-            # Verify the agent was created successfully
-            assert hasattr(agent, "url_template_agent")
-
-            # Verify the template was processed
-            instruction = agent.url_template_agent.instruction
-
-            # Check that {{url:...}} was replaced with content
-            assert "{{url:" not in instruction
-
-            # Should contain our base text
-            assert "Base instructions:" in instruction
-            assert "url-loaded" in instruction
-
-            # Should contain content from the fast-agent README
-            assert "fast-agent" in instruction
+        async with fast_agent.run() as agent:
+            resolved = agent.url_template_agent.instruction
+            assert "{{url:" not in resolved
+            assert f"Base instructions: {content} Always include url-loaded." in resolved
 
     await agent_function()
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_agent_with_anyurl_instruction(fast_agent):
+async def test_agent_with_anyurl_instruction(fast_agent, http_instruction):
     """Test that agents can use AnyUrl objects directly as instructions."""
     from pydantic import AnyUrl
 
-    # Use the FastAgent instance from the test directory fixture
-    fast = fast_agent
+    url, content = http_instruction
 
-    # Create AnyUrl instruction
-    url_instruction = AnyUrl(
-        "https://raw.githubusercontent.com/evalstate/fast-agent/refs/heads/main/README.md"
-    )
-
-    # Define the agent with AnyUrl instruction
-    @fast.agent(
-        "anyurl_agent",
-        instruction=url_instruction,
-    )
+    @fast_agent.agent("anyurl_agent", instruction=AnyUrl(url))
     async def agent_function():
-        async with fast.run() as agent:
-            # Verify the agent was created successfully
-            assert hasattr(agent, "anyurl_agent")
-
-            # Verify the instruction was loaded from URL
-            instruction = agent.anyurl_agent.instruction
-
-            # Should contain content from the fast-agent README
-            assert "fast-agent" in instruction
+        async with fast_agent.run() as agent:
+            assert content in agent.anyurl_agent.instruction
 
     await agent_function()
 

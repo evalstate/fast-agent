@@ -143,12 +143,11 @@ def merge_request_params(
         provided_params.model_dump(exclude_unset=True),
     )
     result = RequestParams(**merged)
-    if (
-        "streaming_timeout"
-        not in default_params.model_fields_set | provided_params.model_fields_set
-    ):
-        # Constructing from a full dump must not turn an automatic timeout into an override.
-        result.model_fields_set.discard("streaming_timeout")
+    # Keep automatic defaults from becoming overrides when validating the merged values.
+    explicit_fields = default_params.model_fields_set | provided_params.model_fields_set
+    for field in ("streaming_timeout", "max_tokens"):
+        if field not in explicit_fields:
+            result.model_fields_set.discard(field)
     return result
 
 

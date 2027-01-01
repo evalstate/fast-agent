@@ -269,8 +269,10 @@ def test_anthropic_file_creation_guidance_is_limited_to_older_models(provider: P
     unguided = {
         "claude-opus-5",
         "claude-opus-5-5",
+        "claude-opus-5-6",
         "claude-sonnet-5",
         "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
         "claude-fable-5",
         "claude-haiku-5-5",
         "claude-fable-5-1",

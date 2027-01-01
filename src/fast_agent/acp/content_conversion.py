@@ -27,6 +27,15 @@ from fast_agent.io.path_uri import file_uri_to_path
 from fast_agent.utils.commandline import quote_commandline_token
 
 
+def is_assistant_visible_block(acp_content: ACPContentBlock) -> bool:
+    """Return True unless the block's annotations restrict audience away from the assistant."""
+    annotations = getattr(acp_content, "annotations", None)
+    audience = getattr(annotations, "audience", None) if annotations is not None else None
+    if not audience:
+        return True
+    return "assistant" in audience
+
+
 def convert_acp_content_to_mcp(acp_content: ACPContentBlock) -> MCPContentBlock | None:
     """
     Convert an ACP content block to MCP format.
@@ -292,9 +301,13 @@ def inline_resources_for_slash_command(
     if not acp_prompt:
         return acp_prompt
 
-    first_block = acp_prompt[0]
+    visible_prompt = [block for block in acp_prompt if is_assistant_visible_block(block)]
+    if not visible_prompt:
+        return acp_prompt
 
-    # Only process if first block is text starting with "/"
+    first_block = visible_prompt[0]
+
+    # Only process if first visible block is text starting with "/"
     if not isinstance(first_block, acp_schema.TextContentBlock):
         return acp_prompt
 
@@ -302,7 +315,7 @@ def inline_resources_for_slash_command(
     if not text.lstrip().startswith("/"):
         return acp_prompt
 
-    path_by_filename, paths = _resource_paths_by_filename(acp_prompt[1:])
+    path_by_filename, paths = _resource_paths_by_filename(visible_prompt[1:])
     if not paths:
         return acp_prompt
 
@@ -356,6 +369,8 @@ def convert_acp_prompt_to_mcp_content_blocks(
     mcp_blocks = []
 
     for acp_block in acp_prompt:
+        if not is_assistant_visible_block(acp_block):
+            continue
         mcp_block = convert_acp_content_to_mcp(acp_block)
         if mcp_block is not None:
             mcp_blocks.append(mcp_block)

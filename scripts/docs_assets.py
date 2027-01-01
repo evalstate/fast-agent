@@ -956,7 +956,8 @@ type_line 'Who am I on Hugging Face?'
   press 'Enter' 'Send the question' Enter
   wait_for 'Free plan'
   sleep 1.3
-  press 'Shift+↑' 'Focus the latest tool group' S-Up
+  press 'Shift+↑' 'Focus the assistant reply' S-Up
+  press '↑' 'Focus the tool group' Up
   press 'Enter' 'Show both steps' Enter
   wait_for '2 steps'
   press '↓' 'Select the search' Down

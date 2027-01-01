@@ -20,7 +20,7 @@ from fast_agent.llm.provider.anthropic.llm_anthropic import AnthropicLLM
 from fast_agent.llm.provider.copilot import broker, images
 from fast_agent.llm.provider.copilot.broker import CopilotEndpoint
 from fast_agent.llm.provider.copilot.messages import CopilotMessagesLLM
-from fast_agent.llm.provider.image_observations import finish_image_uploads
+from fast_agent.llm.provider.image_observations import finish_image_uploads, prepared_image_evidence
 from fast_agent.llm.provider.request_images import (
     IMAGE_OMITTED_PLACEHOLDER,
     ImageBudget,
@@ -807,7 +807,18 @@ def test_partial_upload_fallback_tracks_original_slots(monkeypatch: pytest.Monke
     assert [d["action"] for d in report.decisions] == ["omitted", "resized", "omitted"]
     assert report.decisions[1]["delivery"] == "url"
     assert "output_sha256" not in report.decisions[2]
-    assert "SECRET" not in json.dumps(report.decisions)
+    evidence = prepared_image_evidence(report)
+    assert evidence["coverage"] == "partial"
+    decisions: Any = evidence["decisions"]
+    assert decisions[0]["placeholder"] == [0, "content", 0]
+    assert decisions[1]["wire_slot"] == 0 and decisions[1]["wire_position"] == [0, "content", 1]
+    assert (
+        decisions[1]["fit_output"]["source"]["digest"]
+        == f"urn:sha256:{report.decisions[1]['output_sha256']}"
+    )
+    assert "after" not in decisions[1]  # Final uploaded bytes were not observed.
+    assert decisions[2]["placeholder"] == [0, "content", 2]
+    assert "SECRET" not in json.dumps(evidence)
 
 
 def test_actual_upload_size_supersedes_conservative_url_estimate() -> None:

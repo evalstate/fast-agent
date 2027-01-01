@@ -8,6 +8,11 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as get_version
 from typing import TYPE_CHECKING
 
+from fast_agent.acp.permission_store import (
+    read_permissions_text,
+    reset_permissions,
+    resolve_permissions_path,
+)
 from fast_agent.commands.protocols import InstructionAwareAgent
 from fast_agent.commands.renderers.status_markdown import (
     render_permissions_markdown,
@@ -19,11 +24,12 @@ from fast_agent.commands.status_summaries import (
     build_status_summary,
     build_system_prompt_summary,
 )
-from fast_agent.paths import resolve_home_paths
 from fast_agent.utils.action_normalization import normalize_action_token
 from fast_agent.utils.text import strip_to_none
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from fast_agent.acp.slash_commands import SlashCommandHandler
 
 
@@ -39,7 +45,7 @@ async def _handle_status_auth_subcommand(handler: "SlashCommandHandler") -> str:
 
 
 async def _handle_status_authreset_subcommand(handler: "SlashCommandHandler") -> str:
-    return handle_status_authreset(handler)
+    return await handle_status_authreset(handler)
 
 
 _STATUS_SUBCOMMAND_HANDLERS: dict[str, _StatusSubcommandHandler] = {
@@ -105,62 +111,42 @@ async def handle_status_system(handler: "SlashCommandHandler") -> str:
     return render_system_prompt_markdown(summary, heading="system prompt")
 
 
+def _session_permissions_path(handler: "SlashCommandHandler") -> Path:
+    acp_context = handler._acp_context
+    if acp_context and acp_context.permission_handler:
+        return acp_context.permission_handler.manager.permissions_path
+    return resolve_permissions_path(acp_context.session_cwd if acp_context else None)
+
+
 def handle_status_auth(handler: "SlashCommandHandler") -> str:
     heading = "permissions"
-    auths_path = resolve_home_paths().permissions_file
-    resolved_path = auths_path.resolve()
-
-    if not auths_path.exists():
-        summary = build_permissions_summary(
-            heading=heading,
-            message="No permissions set",
-            path=str(resolved_path),
-        )
-        return render_permissions_markdown(summary)
-
+    if handler._no_home:
+        return "Permissions are disabled in --no-home mode."
+    auths_path = _session_permissions_path(handler)
     try:
-        content = auths_path.read_text(encoding="utf-8")
+        content = read_permissions_text(auths_path)
         message = strip_to_none(content) or "No permissions set"
-        summary = build_permissions_summary(
-            heading=heading,
-            message=message,
-            path=str(resolved_path),
-        )
-        return render_permissions_markdown(summary)
+    except FileNotFoundError:
+        message = "No permissions set"
     except Exception as exc:
-        summary = build_permissions_summary(
-            heading=heading,
-            message=f"Failed to read permissions file: {exc}",
-            path=str(resolved_path),
-        )
-        return render_permissions_markdown(summary)
+        message = f"Failed to read permissions file: {exc}"
+
+    summary = build_permissions_summary(heading=heading, message=message, path=str(auths_path))
+    return render_permissions_markdown(summary)
 
 
-def handle_status_authreset(handler: "SlashCommandHandler") -> str:
+async def handle_status_authreset(handler: "SlashCommandHandler") -> str:
     heading = "reset permissions"
-    auths_path = resolve_home_paths().permissions_file
-    resolved_path = auths_path.resolve()
-
-    if not auths_path.exists():
-        summary = build_permissions_summary(
-            heading=heading,
-            message="No permissions file exists.",
-            path=str(resolved_path),
-        )
-        return render_permissions_markdown(summary)
-
+    if handler._no_home:
+        return "Permissions are disabled in --no-home mode."
+    auths_path = _session_permissions_path(handler)
     try:
-        auths_path.unlink()
-        summary = build_permissions_summary(
-            heading=heading,
-            message="Permissions file removed successfully.",
-            path=str(resolved_path),
+        removed = await reset_permissions(auths_path)
+        message = (
+            "Permissions file removed successfully." if removed else "No permissions file exists."
         )
-        return render_permissions_markdown(summary)
     except Exception as exc:
-        summary = build_permissions_summary(
-            heading=heading,
-            message=f"Failed to remove permissions file: {exc}",
-            path=str(resolved_path),
-        )
-        return render_permissions_markdown(summary)
+        message = f"Failed to remove permissions file: {exc}"
+
+    summary = build_permissions_summary(heading=heading, message=message, path=str(auths_path))
+    return render_permissions_markdown(summary)

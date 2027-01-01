@@ -66,6 +66,24 @@ async def test_values_round_trip_between_runs_exactly(runtime) -> None:
 
 
 @pytest.mark.asyncio
+async def test_runtime_error_tag_is_distinct_from_user_data() -> None:
+    store = SandboxStore()
+    put = store.functions()["store"]
+    literal = {"$runtime_error": "not an exception"}
+    await put("rows", [literal, RuntimeError("échec")])
+    revision = store.revision
+    with pytest.raises(TypeError, match="ValueError"):
+        await put("rows", [RuntimeError("replacement"), ValueError("unsupported")])
+    assert store.revision == revision
+
+    restored = SandboxStore()
+    restored.restore(store.to_state())
+    data, error = await restored.functions()["load"]("rows")
+    assert data == literal
+    assert isinstance(error, RuntimeError) and str(error) == "échec"
+
+
+@pytest.mark.asyncio
 async def test_store_errors_are_specific_and_catchable(runtime) -> None:
     code = """
 from dataclasses import dataclass
