@@ -1195,9 +1195,9 @@ async def test_final_answer_divider_after_machinery_and_failed_sandbox_fold() ->
         assert sbx_w.query_one("#sbx-error", PayloadStatic).display is True
         sbx_w.toggle_expanded()
         await pilot.pause()
-        assert sbx_w.query_one("#sbx-code", PayloadStatic).display is False
-        assert sbx_w.query_one("#sbx-error", PayloadStatic).display is False
-        assert sbx_w.query_one("#sbx-seal", ChromeStatic).display is False
+        assert not sbx_w.query("#sbx-code")
+        assert not sbx_w.query("#sbx-error")
+        assert not sbx_w.query("#sbx-seal")
         assert "ZeroDivisionError" in sbx_w._render_header().plain
 
 
@@ -2936,7 +2936,7 @@ async def test_mouse_wheel_scrolling_over_child_widgets_releases_sticky_bottom()
         after_up_1 = scroll.scroll_y
         assert after_up_1 < start_y
         assert app._sticky_bottom is False
-        assert scroll._anchored is False
+        assert scroll.is_anchored is False
 
         # Must NOT snap back on subsequent store syncs!
         app.sync_from_store()

@@ -1,15 +1,20 @@
 """Turn container reconciliation for the live transcript scroll view.
 
-Owns ``TranscriptTurnContainer`` identity, sealed-sync invalidation, prepend vs.
-append mounting, and update dispatch so ``WorkbenchApp`` can stay focused on
-window policy, notices, scroll anchoring, and focus management.
+Select a page of conversation first, then spend spare space on optional sandbox
+bodies. WorkbenchApp owns scroll anchoring, notices and focus management.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from fast_agent.ui.live.widgets import TranscriptTurnContainer
+from fast_agent.ui.live.widgets import (
+    TranscriptTurnContainer,
+    TurnDomBudget,
+    measure_turn,
+    sandbox_body_nodes,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -18,6 +23,37 @@ if TYPE_CHECKING:
 
     from fast_agent.ui.live.model import TurnRecord
     from fast_agent.ui.live.styles import DisclosureLevel
+
+
+@dataclass(frozen=True, slots=True)
+class TranscriptPage:
+    """A contiguous slice and the automatic previews admitted for that slice."""
+
+    turns: list[TurnRecord]
+    start: int
+    disclosure: DisclosureLevel
+    previews: dict[str, frozenset[str]]
+
+    @property
+    def stop(self) -> int:
+        return self.start + len(self.turns)
+
+
+def _script_previews(
+    budgets: list[TurnDomBudget], disclosure: DisclosureLevel, limit: int
+) -> dict[str, frozenset[str]]:
+    """Spend spare space newest first. Always allow the most recent script."""
+    if disclosure in ("none", "minimal"):
+        return {}
+    remaining = limit - sum(b.content for b in budgets)
+    previews: dict[str, set[str]] = {}
+    for budget in budgets:  # measured newest first
+        for cell in reversed(budget.cells):
+            remaining -= sandbox_body_nodes(cell, disclosure)
+            if remaining < 0 and previews:
+                return {tid: frozenset(ids) for tid, ids in previews.items()}
+            previews.setdefault(cell.turn_id, set()).add(cell.item_id)
+    return {tid: frozenset(ids) for tid, ids in previews.items()}
 
 
 class TranscriptTurnReconciler:
@@ -30,19 +66,76 @@ class TranscriptTurnReconciler:
         self._sealed_synced_turn_ids: set[str] = set()
         self._last_sync_turn_ids: tuple[str, ...] = ()
         self._last_sync_first_visible_turn_id: str | None = None
+        self._page: TranscriptPage | None = None
+        self._expanded_during_turn: TurnRecord | None = None
+        self._budgets: dict[str, tuple[tuple[int, ...] | None, TurnDomBudget]] = {}
 
-    def has_turn(self, turn_id: str) -> bool:
-        """Return whether a container is currently tracked for ``turn_id``."""
-        return turn_id in self._containers
+    def select_window(
+        self,
+        turns: list[TurnRecord],
+        *,
+        disclosure: DisclosureLevel,
+        following: bool,
+        prepend: bool,
+        max_turns: int,
+        max_nodes: int,
+    ) -> TranscriptPage:
+        """Keep a reading page or follow the live tail. Disclosure never sizes history."""
+        # Only cache turns visited this pass (the page and its first excluded
+        # neighbor). Never reparse a large, sealed answer on each streaming tick.
+        previous = self._budgets
+        self._budgets = {}
 
-    def is_turn_mounted(self, turn: TurnRecord) -> bool:
-        """Return whether the exact ``TurnRecord`` instance has a tracked container."""
+        def measure(turn: TurnRecord) -> TurnDomBudget:
+            identity = turn.sealed_item_identity() if turn.ended_at is not None else None
+            cached = previous.get(turn.turn_id)
+            if identity is None or cached is None or cached[0] != identity:
+                cached = identity, measure_turn(turn)
+                self._sealed_synced_turn_ids.discard(turn.turn_id)
+            self._budgets[turn.turn_id] = cached
+            return cached[1]
+
+        start = stop = len(turns)
+        page = self._page
+        # Appends preserve offsets; a history reload invalidates the old page.
+        if not turns or turns[-1] is not self._expanded_during_turn:
+            self._expanded_during_turn = None
+        if page and page.turns and page.stop <= stop and turns[page.stop - 1] is page.turns[-1]:
+            if prepend and page.stop == stop and turns[-1].ended_at is None:
+                self._expanded_during_turn = turns[-1]
+            if not following or self._expanded_during_turn is not None:
+                start, stop = page.start, page.stop
+
+        # Keep the admission decision for a reader's existing page. Appending
+        # work or prepending history must not close the result under the cursor.
+        retained = [measure(turn) for turn in reversed(turns[start:stop])]
+        added: list[TurnDomBudget] = []
+        if not retained or prepend:
+            remaining = max_nodes
+            while start:
+                turn = turns[start - 1]
+                budget = measure(turn)
+                remaining -= budget.folded
+                if added and (len(added) >= max_turns or remaining < 0):
+                    # Let visible answers scroll away naturally before trimming.
+                    row = self._mounted_turn(turn)
+                    if row is None or not row.screen.can_view_partial(row):
+                        break
+                start -= 1
+                added.append(budget)
+
+        if retained and not following and page and page.disclosure == disclosure:
+            previews = page.previews
+            if added:
+                previews = previews | _script_previews(added, disclosure, max_nodes)
+        else:
+            previews = _script_previews(retained + added, disclosure, max_nodes)
+        return TranscriptPage(turns[start:stop], start, disclosure, previews)
+
+    def _mounted_turn(self, turn: TurnRecord) -> TranscriptTurnContainer | None:
+        """Return the tracked container only for this exact ``TurnRecord`` instance."""
         container = self._containers.get(turn.turn_id)
-        return container is not None and container.turn is turn
-
-    def invalidate_sealed(self, turn_id: str) -> None:
-        """Force a full ``sync_turn`` on the next pass for a previously sealed turn."""
-        self._sealed_synced_turn_ids.discard(turn_id)
+        return container if container is not None and container.turn is turn else None
 
     def tick_turn(self, turn_id: str, tick: int) -> None:
         """Advance animations for the tracked container matching ``turn_id``, if any."""
@@ -85,18 +178,34 @@ class TranscriptTurnReconciler:
     def sync_turns(
         self,
         scroll: VerticalScroll,
-        windowed_turns: Sequence[TurnRecord],
+        page: TranscriptPage,
         *,
-        hidden_earlier_count: int,
-        disclosure: DisclosureLevel,
         first_turn_model_label: str | None,
-    ) -> None:
-        """Mount each run of new rows before the next retained row, then sync dirty turns."""
+    ) -> bool:
+        """Mount missing rows. Return whether a cold page still needs its older prefix."""
+        self._page = page
+        disclosure = page.disclosure
         pending: list[TranscriptTurnContainer] = []
         dirty: list[tuple[TranscriptTurnContainer, str | None]] = []
 
-        for index, turn in enumerate(windowed_turns, start=hidden_earlier_count):
+        # A dense transcript has roughly two folded widgets per terminal
+        # row. Paint one screen from the live edge first. Avoid a second layout
+        # for short pages; keep the full logical page for scrolling and F3.
+        turns = page.turns
+        if not self._containers and turns:
+            screen = 2 * scroll.app.size.height
+            weights = [self._budgets[t.turn_id][1].folded for t in reversed(turns)]
+            if sum(weights) >= 2 * screen:
+                remaining = screen
+                for count, weight in enumerate(weights):
+                    remaining -= weight
+                    if remaining < 0 and count:
+                        turns = turns[-count:]
+                        break
+
+        for index, turn in enumerate(turns, start=page.stop - len(turns)):
             model_label = first_turn_model_label if index == 0 else None
+            previews = page.previews.get(turn.turn_id, frozenset())
             container = self._containers.get(turn.turn_id)
             if container is None:
                 container = TranscriptTurnContainer(
@@ -109,11 +218,16 @@ class TranscriptTurnReconciler:
                 if pending:
                     scroll.mount(*pending, before=container)
                     pending.clear()
-                if turn.ended_at is not None and turn.turn_id in self._sealed_synced_turn_ids:
-                    if container.disclosure == disclosure or container.try_sync_receipts(
-                        disclosure, model_label
-                    ):
-                        continue
+                if (
+                    turn.turn_id in self._sealed_synced_turn_ids
+                    and container.sandbox_previews == previews
+                    and (
+                        container.disclosure == disclosure
+                        or container.try_sync_receipts(disclosure, model_label)
+                    )
+                ):
+                    continue
+            container.sandbox_previews = previews
             dirty.append((container, model_label))
 
         if pending:
@@ -126,3 +240,4 @@ class TranscriptTurnReconciler:
                 self._sealed_synced_turn_ids.add(turn.turn_id)
             else:
                 self._sealed_synced_turn_ids.discard(turn.turn_id)
+        return len(turns) < len(page.turns)

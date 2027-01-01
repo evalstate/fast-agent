@@ -133,8 +133,8 @@ from fast_agent.ui.live.widgets import (
     SubagentGroupWidget,
     ToolRowWidget,
     TranscriptTurnContainer,
+    UserPromptWidget,
     _ComposerTextArea,
-    turn_dom_node_budget,
 )
 from fast_agent.ui.terminal_streams import supports_interactive_scrollback, use_tty_control_writer
 
@@ -146,6 +146,7 @@ if TYPE_CHECKING:
 
     from fast_agent.config import Settings
     from fast_agent.ui.live.styles import DisclosureLevel
+    from fast_agent.ui.live.transcript_reconciler import TranscriptPage
     from fast_agent.ui.prompt.completion_adapter import CompletionAdapter
 
 
@@ -323,7 +324,67 @@ def _nav_actions(focused: Widget) -> tuple[str, str, list[str]]:
 
 
 class _TranscriptScroll(VerticalScroll):
-    """Transcript scroll container that unsticks auto-scroll immediately on upward wheel scroll."""
+    """Follow the live edge, or anchor a reader to the text in the viewport."""
+
+    _reading_position: tuple[Widget, int, float] | None = None
+    _layout_scroll_y: float | None = None
+
+    def on_mount(self) -> None:
+        self.screen.screen_layout_refresh_signal.subscribe(
+            self, lambda _: self._restore_reading_position(), immediate=True
+        )
+
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        super().watch_scroll_y(old_value, new_value)
+        # Scrollbar drags, page keys and the wheel share the same live edge.
+        app = self.app
+        if not isinstance(app, WorkbenchApp) or self.max_scroll_y == 0:
+            return
+        if new_value < old_value and new_value < self.max_scroll_y and app._sticky_bottom:
+            app._release_sticky_bottom()
+        elif old_value < self.max_scroll_y <= new_value and not app._sticky_bottom:
+            # Let focus/scroll animations finish before checking the live edge.
+            app.call_after_refresh(app.sync_from_store)
+
+    def remember_reading_position(self) -> None:
+        """Bookmark a line of text, not the variable-height steps above it."""
+        # A wheel step or a prepend correction changes scroll_y immediately.
+        # Don't pair it with widget positions from the previous layout.
+        if self.scroll_y != self._layout_scroll_y:
+            return
+        anchor = min(
+            (
+                w
+                for w in self.nav_items_in_view()
+                if isinstance(w, (UserPromptWidget, AssistantProseWidget))
+                and self.can_view_partial(w)
+            ),
+            key=lambda w: w.region.y,
+            default=None,
+        )
+        # An expanded script can fill the viewport with no prose in sight.
+        if anchor is None:
+            focused = self.screen.focused
+            if isinstance(focused, _EXPANDABLE_WIDGET_TYPES) and self.can_view_partial(focused):
+                anchor = focused
+        self._reading_position = (anchor, anchor.region.y, self.scroll_y) if anchor else None
+
+    def _restore_reading_position(self) -> None:
+        self._layout_scroll_y = self.scroll_y
+        # Prepending turns can take several layouts as their children mount.
+        # Follow the text across those layouts, but never fight a user scroll.
+        if self._reading_position is None:
+            return
+        anchor, y, scroll_y = self._reading_position
+        if (
+            self.is_anchored
+            or not anchor.is_attached
+            or self.scroll_y != min(scroll_y, self.max_scroll_y)
+        ):
+            self._reading_position = None
+        elif delta := anchor.region.y - y:
+            self.scroll_to(y=scroll_y + delta, animate=False, immediate=True)
+            self._reading_position = anchor, y, self.scroll_y
 
     def nav_items_in_view(self) -> set[Widget]:
         """Use Textual's cached layout, including a wheel step of overscan on both edges."""
@@ -380,7 +441,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
     ENABLE_COMMAND_PALETTE = False
     AUTO_FOCUS = "#composer-input"
     DEFAULT_DOM_WINDOW_TURNS: ClassVar[int] = 40
-    DEFAULT_DOM_WINDOW_NODES: ClassVar[int] = 1200
+    DEFAULT_DOM_WINDOW_NODES: ClassVar[int] = 512
 
     DEFAULT_CSS = """
     *, Widget, ScrollView, VerticalScroll, TextArea {
@@ -721,8 +782,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._cleared_turn_ids: set[str] = set()
         self._dom_window_turns: int = self.DEFAULT_DOM_WINDOW_TURNS
         self._dom_window_nodes: int = self.DEFAULT_DOM_WINDOW_NODES
-        self._expanded_during_turn: str | None = None
-        self._sealed_dom_budgets: dict[str, tuple[tuple[int, ...], int]] = {}
         self._earlier_banner: EarlierTurnsBanner | None = None
         self._startup_screen: ChromeStatic | None = None
         self._startup_screen_key: tuple[object, ...] | None = None
@@ -1285,12 +1344,15 @@ class WorkbenchApp(FullscreenApp[str | None]):
             self.call_later(lambda: self.call_after_refresh(self._after_screen_resized))
 
     def _request_bottom_scroll(self) -> None:
+        returning = not self._sticky_bottom
         self._sticky_bottom = True
         self._pending_bottom_scroll = True
         if self._ui_mounted:
             scroll = self.query_one("#transcript-scroll", VerticalScroll)
             scroll.anchor()
-            self.call_after_refresh(self._scroll_to_bottom_if_sticky)
+            self.call_after_refresh(
+                self.sync_from_store if returning else self._scroll_to_bottom_if_sticky
+            )
 
     def _scroll_to_bottom_if_sticky(self) -> None:
         if not self._ui_mounted or not self._sticky_bottom:
@@ -1298,7 +1360,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
             return
         scroll = self.query_one("#transcript-scroll", VerticalScroll)
         scroll.anchor()
-        scroll.scroll_end(animate=False, immediate=True)
         self._pending_bottom_scroll = False
 
     def _after_screen_resized(self) -> None:
@@ -1594,125 +1655,42 @@ class WorkbenchApp(FullscreenApp[str | None]):
     def _select_windowed_turns(
         self,
         visible_turns: list[TurnRecord],
-    ) -> tuple[list[TurnRecord], int]:
-        """Select newest-first turns within the DOM turn/node budgets."""
-        # Keep only this window and its first excluded turn. A large fenced
-        # reply just outside the window is considered on every streaming tick.
-        previous_budgets = self._sealed_dom_budgets
-        self._sealed_dom_budgets = {}
-        if not visible_turns or visible_turns[-1].turn_id != self._expanded_during_turn:
-            self._expanded_during_turn = None
-        if not visible_turns:
-            return [], 0
-        active_turn_id = (
-            self.store.active_turn.turn_id if self.store.active_turn is not None else None
+        *,
+        load_earlier: bool = False,
+    ) -> TranscriptPage:
+        return self._turn_reconciler.select_window(
+            visible_turns,
+            disclosure=self.disclosure,
+            following=self._sticky_bottom,
+            prepend=load_earlier,
+            max_turns=self.DEFAULT_DOM_WINDOW_TURNS if load_earlier else self._dom_window_turns,
+            max_nodes=self.DEFAULT_DOM_WINDOW_NODES if load_earlier else self._dom_window_nodes,
         )
-        max_turns = max(1, int(self._dom_window_turns))
-        max_nodes = max(1, int(self._dom_window_nodes))
-        selected_rev: list[TurnRecord] = []
-        node_budget_used = 0
-        for turn in reversed(visible_turns):
-            if turn.ended_at is None:
-                turn_nodes = turn_dom_node_budget(turn)
-            else:
-                # Sealed payloads are stable; late items or replacements
-                # invalidate the same identity check used by receipt sync.
-                identity = turn.sealed_item_identity()
-                cached = previous_budgets.get(turn.turn_id)
-                if cached is not None and cached[0] == identity:
-                    turn_nodes = cached[1]
-                else:
-                    turn_nodes = turn_dom_node_budget(turn)
-                    self._turn_reconciler.invalidate_sealed(turn.turn_id)
-                self._sealed_dom_budgets[turn.turn_id] = (identity, turn_nodes)
-            is_active = active_turn_id is not None and turn.turn_id == active_turn_id
-            # Keep explicitly revealed history through growth and sealing of
-            # the current turn. Resume normal eviction on the next turn.
-            revealed = self._expanded_during_turn is not None and self._turn_reconciler.has_turn(
-                turn.turn_id
-            )
-            must_include = (not selected_rev) or is_active or revealed
-            if not must_include:
-                if len(selected_rev) >= max_turns:
-                    break
-                if node_budget_used + turn_nodes > max_nodes:
-                    # A tool-heavy turn can fill a page by itself. Don't tear
-                    # down its visible answer for a short follow-up: allow up
-                    # to a quarter page of newer turns beside one existing tree.
-                    # Never mount extra history or depend on the current F3 mode.
-                    grace_nodes = min(max_nodes, self.DEFAULT_DOM_WINDOW_NODES) // 4
-                    if node_budget_used <= grace_nodes and self._turn_reconciler.is_turn_mounted(
-                        turn
-                    ):
-                        selected_rev.append(turn)
-                    break
-            selected_rev.append(turn)
-            node_budget_used += turn_nodes
-        selected_rev.reverse()
-        if active_turn_id is not None and not any(
-            t.turn_id == active_turn_id for t in selected_rev
-        ):
-            for idx, turn in enumerate(visible_turns):
-                if turn.turn_id == active_turn_id:
-                    selected_rev = visible_turns[idx:]
-                    break
-        hidden_earlier = len(visible_turns) - len(selected_rev)
-        return selected_rev, hidden_earlier
 
     def action_load_earlier_turns(self) -> None:
-        """Grow the DOM window to reveal earlier turns while preserving scroll position."""
-        if not self._ui_mounted or self._stopping:
+        """Prepend one page without permanently increasing the live window."""
+        if not self._ui_mounted or self._stopping or self._earlier_banner is None:
             return
-        scroll = self.query_one("#transcript-scroll", VerticalScroll)
-        old_max_y = float(scroll.max_scroll_y)
-        old_scroll_y = float(scroll.scroll_y)
         self._release_sticky_bottom()
-        self._dom_window_turns += self.DEFAULT_DOM_WINDOW_TURNS
-        self._dom_window_nodes += self.DEFAULT_DOM_WINDOW_NODES
-        # A single large turn can exceed a whole page. One activation must
-        # still reveal at least the next older turn, without splitting it.
-        if self._earlier_banner is not None:
-            if active := self.store.active_turn:
-                self._expanded_during_turn = active.turn_id
-            required = 0
-            for turn in reversed(self.store.turns):
-                if turn.turn_id in self._cleared_turn_ids:
-                    continue
-                required += turn_dom_node_budget(turn)
-                if not self._turn_reconciler.has_turn(turn.turn_id):
-                    break
-            self._dom_window_nodes = max(self._dom_window_nodes, required)
-        self.sync_from_store()
+        self.sync_from_store(load_earlier=True)
 
-        def _restore_scroll_anchor() -> None:
-            if not self._ui_mounted or self._stopping or self._sticky_bottom:
-                return
-            delta = max(0.0, float(scroll.max_scroll_y) - old_max_y)
-            target_y = min(float(scroll.max_scroll_y), old_scroll_y + delta)
-            scroll.scroll_to(y=target_y, animate=False, immediate=True)
-
-        self.call_after_refresh(_restore_scroll_anchor)
-
-    def sync_from_store(self) -> None:
+    def sync_from_store(self, *, load_earlier: bool = False) -> None:
         """Synchronize transcript widgets, header, phase ribbon, queue bar, and inspector."""
         if not self._ui_mounted:
             return
         self._sync_scheduler.close()
-        scroll = self.query_one("#transcript-scroll", VerticalScroll)
+        scroll = self.query_one("#transcript-scroll", _TranscriptScroll)
 
-        if not self._pending_bottom_scroll:
-            is_anchored = bool(getattr(scroll, "_anchored", False)) and not bool(
-                getattr(scroll, "_anchor_released", False)
+        if not self._pending_bottom_scroll and not load_earlier:
+            # Bottom alignment can give a short transcript a negative scroll_y.
+            self._sticky_bottom = (
+                scroll.is_anchored
+                or scroll.max_scroll_y == 0
+                or scroll.scroll_y >= scroll.max_scroll_y - 0.5
             )
-            if is_anchored:
-                self._sticky_bottom = True
-            elif scroll.max_scroll_y > 0:
-                self._sticky_bottom = scroll.scroll_y >= scroll.max_scroll_y - 0.5
-                if self._sticky_bottom:
-                    scroll.anchor()
-            else:
-                self._sticky_bottom = True
-                scroll.anchor()
+
+        if not self._sticky_bottom:
+            scroll.remember_reading_position()
 
         if not self.store.turns and not self.store.pre_turn_notices:
             self._cleared_turn_ids.clear()
@@ -1723,8 +1701,10 @@ class WorkbenchApp(FullscreenApp[str | None]):
         visible_notices = [
             n for n in self.store.pre_turn_notices if n.item_id not in self._cleared_notice_ids
         ]
-        visible_turns = [t for t in self.store.turns if t.turn_id not in self._cleared_turn_ids]
-        windowed_turns, hidden_earlier_count = self._select_windowed_turns(visible_turns)
+        visible_turns = self.store.turns
+        if self._cleared_turn_ids:
+            visible_turns = [t for t in visible_turns if t.turn_id not in self._cleared_turn_ids]
+        page = self._select_windowed_turns(visible_turns, load_earlier=load_earlier)
 
         first_visible_turn_id = visible_turns[0].turn_id if visible_turns else None
 
@@ -1733,17 +1713,21 @@ class WorkbenchApp(FullscreenApp[str | None]):
             if nid not in live_notice_ids:
                 self._notice_widgets.pop(nid).remove()
         first_existing_turn = self._turn_reconciler.prepare(
-            windowed_turns,
+            page.turns,
             first_visible_turn_id=first_visible_turn_id,
         )
 
-        if hidden_earlier_count > 0:
+        if first_existing_turn is None and page.turns:
+            # A different history has no reading position to preserve.
+            self._sticky_bottom = True
+
+        if page.start > 0:
             if self._earlier_banner is None:
-                banner = EarlierTurnsBanner(hidden_earlier_count)
+                banner = EarlierTurnsBanner(page.start)
                 if self._mount_transcript_header(scroll, banner):
                     self._earlier_banner = banner
             else:
-                self._earlier_banner.set_hidden_count(hidden_earlier_count)
+                self._earlier_banner.set_hidden_count(page.start)
         elif self._earlier_banner is not None:
             self._earlier_banner.remove()
             self._earlier_banner = None
@@ -1769,17 +1753,15 @@ class WorkbenchApp(FullscreenApp[str | None]):
             else:
                 existing_notice.refresh_from_item(notice, disclosure=self.disclosure)
 
-        self._turn_reconciler.sync_turns(
+        if self._turn_reconciler.sync_turns(
             scroll,
-            windowed_turns,
-            hidden_earlier_count=hidden_earlier_count,
-            disclosure=self.disclosure,
+            page,
             first_turn_model_label=self.store.world.model,
-        )
+        ):
+            self.call_after_refresh(self._flush_store_sync)
 
         if self._sticky_bottom:
             scroll.anchor()
-            scroll.scroll_end(animate=False, immediate=True)
             self._pending_bottom_scroll = False
 
         self.query_one("#queued-bar", QueuedInputBar).update_queue(
@@ -1863,25 +1845,19 @@ class WorkbenchApp(FullscreenApp[str | None]):
             shortcuts_overlay.display = False
             shortcuts_widget.display = False
 
-        total_items = self._count_transcript_items()
-        new_items = max(0, total_items - self._live_badge_baseline_count)
+        live = self.store.world.phase != "idle"
+        new_items = 0
+        if not self._sticky_bottom and not live:
+            new_items = self._count_transcript_items() - self._live_badge_baseline_count
         # When everything fits, adding a badge row would reset the transcript's
         # bottom alignment on Tab, even though there's nothing to scroll to.
         show_badge = (
             not self._sticky_bottom
-            and (self.store.world.phase != "idle" or new_items > 0)
+            and (live or new_items > 0)
             and self.query_one("#transcript-scroll", VerticalScroll).max_scroll_y > 0
         )
         if show_badge:
-            badge_label = (
-                f"↓ {new_items} new · End"
-                if (new_items > 0 and self.store.world.phase == "idle")
-                else (
-                    "↓ live · End"
-                    if self.store.world.phase != "idle"
-                    else f"↓ {new_items} new · End"
-                )
-            )
+            badge_label = "↓ live · End" if live else f"↓ {new_items} new · End"
             if badge_label != self._last_live_badge_label:
                 self._last_live_badge_label = badge_label
                 badge.update(
@@ -3304,7 +3280,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._sticky_bottom = False
         self._pending_bottom_scroll = False
         scroll.release_anchor()
-        scroll._anchored = False
+        scroll.anchor(False)
 
     def _return_from_nav_to_composer(self) -> None:
         restore_live = self._was_sticky_before_nav
@@ -3492,14 +3468,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
             0.0,
             min(float(scroll.max_scroll_y), float(scroll.scroll_y) + delta),
         )
-        if delta < 0:
-            self._release_sticky_bottom()
-            scroll.scroll_to(y=target_y, animate=False, immediate=True)
-        else:
-            scroll.scroll_to(y=target_y, animate=False, immediate=True)
-            if target_y >= scroll.max_scroll_y - 0.5:
-                self._sticky_bottom = True
-                scroll.anchor()
+        scroll.scroll_to(y=target_y, animate=False, immediate=True)
         self._refresh_header_and_phase()
         return True
 
@@ -3829,20 +3798,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
                 )
                 return
         await super().on_event(event)
-
-    def _on_transcript_user_scroll(self, *, scrolling_up: bool) -> None:
-        if not self._ui_mounted:
-            return
-        scroll = self.query_one("#transcript-scroll", VerticalScroll)
-        if scrolling_up:
-            self._sticky_bottom = False
-            self._pending_bottom_scroll = False
-            scroll.release_anchor()
-            scroll._anchored = False
-        elif scroll.scroll_y >= scroll.max_scroll_y - 0.5:
-            self._sticky_bottom = True
-            scroll.anchor()
-        self._refresh_header_and_phase()
 
     def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
         self._scroll_transcript_wheel(-1, event)

@@ -23,9 +23,16 @@ the View Mode forward. **Shift+F3** cycles backwards.
 Changes apply to this session only. Set [`tui.detail`](config_file.md#terminal-display-settings)
 to choose the starting mode. `/compact` still compacts conversation history.
 
-In long fullscreen sessions, Live initially shows the newest turns. Turns with
-many sandbox calls take more space, even in Clean. Click **Show earlier** at
-the top of the transcript or focus it and press **Enter** to load older turns.
+In fullscreen, Live shows the newest answers first, then fills in older
+turns above them. A page normally holds up to 40 turns or about 500 UI
+widgets. Switching views doesn't trade those turns for script previews.
+In Standard and Detailed, Live shows the newest script first and may leave
+older scripts folded. Expand a step to inspect recorded code and results
+without rerunning it. Folding it frees the display widgets.
+
+When you scroll back, Live holds your place and signals new activity. Press
+**End** or scroll to the bottom to catch up. To load another page, click
+**Show earlier** at the top of the transcript or focus it and press **Enter**.
 This only changes what Live displays, not the conversation sent to the model.
 
 **F4** opens the inspector.

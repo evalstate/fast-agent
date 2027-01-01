@@ -81,4 +81,8 @@ async def test_cell_open_spacing_and_stdout_pointer_follow_visibility() -> None:
             # The resulting height-only layout change must not render the cell again.
             render.assert_called_once()
         assert cell.styles.margin.bottom == 0
-        assert stdout.label.styles.pointer == "default"
+        assert not cell.query(SandboxStdoutWidget)
+        cell.toggle_expanded()
+        await pilot.pause()
+        restored = cell.query_one(SandboxStdoutWidget)
+        assert restored is not stdout and restored.label.styles.pointer == "pointer"

@@ -167,10 +167,10 @@ async def test_fullscreen_disclosure_and_copy_use_separate_full_payloads() -> No
         await app.mount(card)
         await pilot.pause()
         card.focus()
+        assert not card.query("#sbx-result")
+        card.refresh_from_item(cell, disclosure="calm")
         label = card.query_one("#sbx-result-lbl")
         result = card.query_one("#sbx-result", PayloadStatic)
-        assert not result.display
-        card.refresh_from_item(cell, disclosure="calm")
         assert not result.display
         card.refresh_from_item(cell, disclosure="detail")
         assert result.display

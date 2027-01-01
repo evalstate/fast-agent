@@ -364,8 +364,8 @@ async def test_workbench_minimal_rollup_11_steps_expand_open_collapse_regression
         for other in sbx_widgets:
             if other is not target_sbx:
                 assert not other.has_class("-open")
-                assert other.query_one("#sbx-code", PayloadStatic).display is False
-                assert other.query_one("#sbx-seal", ChromeStatic).display is False
+                assert not other.query("#sbx-code")
+                assert not other.query("#sbx-seal")
 
         # Collapse the group -> regression: must reset open child so rollup NEVER splits!
         rw.toggle_expanded()

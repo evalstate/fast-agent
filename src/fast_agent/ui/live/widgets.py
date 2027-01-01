@@ -242,6 +242,14 @@ def _widget_ready(widget: Widget, required_selector: str) -> bool:
     """Return True only when ``widget`` is mounted, not pruning, and its composed child exists."""
     if not widget.is_mounted or getattr(widget, "_pruning", False):
         return False
+    # IDs here name immediate children. Don't walk a whole call tree or prose
+    # segment list just to check whether composition has finished.
+    if required_selector.startswith("#"):
+        try:
+            widget.get_child_by_id(required_selector[1:])
+        except NoMatches:
+            return False
+        return True
     return bool(widget.query(required_selector))
 
 
@@ -798,14 +806,14 @@ class SandboxChildWidget(ExpandableCard):
         height: auto;
         background: ansi_default;
     }
-    SandboxChildWidget > #sbx-child-result {
+    SandboxChildWidget > .sbx-child-result {
         padding-left: 5;
     }
     """
 
     def __init__(self, call: SandboxChildCall, number: int) -> None:
         self._header = ChromeStatic(Text(), id="sbx-child-header")
-        # Most results are never opened. Mount the payload once, on first inspection.
+        # Only an open result needs a payload widget.
         self._body: PayloadStatic | None = None
         super().__init__(self._header)
         self.call = call
@@ -851,19 +859,23 @@ class SandboxChildWidget(ExpandableCard):
 
     def _refresh_result(self) -> None:
         result = self.call.full_result if self.expanded else ""
-        if result != self._rendered_result:
+        if not self.expanded:
+            if self._body is not None:
+                self._body.remove()
+                self._body = None
+                self._rendered_result = self._copy_hint = ""
+        elif result != self._rendered_result:
             self._rendered_result = result
             _, body, clipped = _render_output(
                 result, automatic=False, copy_hint="c copy full result"
             )
             self._copy_hint = "c copy full result" if clipped else ""
             if self._body is None:
-                self._body = PayloadStatic(body, id="sbx-child-result")
+                # A rapid reopen can overlap the previous payload's removal.
+                self._body = PayloadStatic(body, classes="sbx-child-result")
                 self.mount(self._body)
             else:
                 self._body.update(body)
-        if self._body is not None:
-            _set_display(self._body, self.expanded)
         self._header.update(
             _sandbox_call_line(
                 self.call,
@@ -956,6 +968,47 @@ class SandboxStdoutWidget(ExpandableCard):
             event.stop()
 
 
+class _SandboxBody:
+    """One mount's widgets, including branches not yet composed by Textual.
+
+    Keep references here rather than in the persistent cell's selector cache.
+    """
+
+    def __init__(self, cell: SandboxCellWidget) -> None:
+        self.code = PayloadStatic(Text(), id="sbx-code", classes="sandbox-code step-body")
+        self.elision = ChromeStatic(
+            Text(), id="sbx-code-elision", classes="sandbox-elision step-body"
+        )
+        self.tail = PayloadStatic(Text(), id="sbx-code-tail", classes="sandbox-code-tail step-body")
+        self.rows: list[SandboxChildWidget] = []
+        self.calls = ChromeStatic(Text(), id="sbx-calls", classes="sandbox-calls step-body")
+        self.stdout = SandboxStdoutWidget(cell)
+        self.result_label = ChromeStatic(
+            Text(), id="sbx-result-lbl", classes="sandbox-output-label step-body multiline-chrome"
+        )
+        self.result = PayloadStatic(Text(), id="sbx-result", classes="sandbox-result step-body")
+        self.error_label = ChromeStatic(
+            Text(), id="sbx-error-lbl", classes="sandbox-output-label step-body"
+        )
+        self.error = PayloadStatic(Text(), id="sbx-error", classes="sandbox-error step-body")
+        self.seal = ChromeStatic(Text(), id="sbx-seal", classes="sandbox-seal step-body")
+
+    def widgets(self) -> tuple[Widget, ...]:
+        return (
+            self.code,
+            self.elision,
+            self.tail,
+            *self.rows,
+            self.calls,
+            self.stdout,
+            self.result_label,
+            self.result,
+            self.error_label,
+            self.error,
+            self.seal,
+        )
+
+
 class SandboxCellWidget(ExpandableCard):
     """Interactive first-class PTC ``exec_sandbox`` cell with zero-chrome script selection."""
 
@@ -998,8 +1051,9 @@ class SandboxCellWidget(ExpandableCard):
         self.disclosure: DisclosureLevel = disclosure
         self._tick = 0
         self._hovered = False
-        self._folded_by_user = False
-        self._child_rows: list[SandboxChildWidget] = []
+        self._fold_override: bool | None = None
+        self._body: _SandboxBody | None = None
+        self._removing_body = False
         self._calls_preview = False
         self._stdout_expanded: bool = False
         self._stdout_folded_by_user: bool = False
@@ -1028,17 +1082,31 @@ class SandboxCellWidget(ExpandableCard):
         yield ChromeStatic(
             self._render_header(), id="sbx-header", classes="sandbox-header multiline-chrome"
         )
-        yield PayloadStatic(Text(), id="sbx-code", classes="sandbox-code step-body")
-        yield ChromeStatic(Text(), id="sbx-code-elision", classes="sandbox-elision step-body")
-        yield PayloadStatic(Text(), id="sbx-code-tail", classes="sandbox-code-tail step-body")
-        yield ChromeStatic(Text(), id="sbx-calls", classes="sandbox-calls step-body")
-        output_label = "sandbox-output-label step-body multiline-chrome"
-        yield SandboxStdoutWidget(self)
-        yield ChromeStatic(Text(), id="sbx-result-lbl", classes=output_label)
-        yield PayloadStatic(Text(), id="sbx-result", classes="sandbox-result step-body")
-        yield ChromeStatic(Text(), id="sbx-error-lbl", classes="sandbox-output-label step-body")
-        yield PayloadStatic(Text(), id="sbx-error", classes="sandbox-error step-body")
-        yield ChromeStatic(Text(), id="sbx-seal", classes="sandbox-seal step-body")
+        if not self._is_collapsed():
+            self._body = _SandboxBody(self)
+            yield from self._body.widgets()
+
+    def _release_body(self) -> None:
+        # Keep the header and its focus/navigation identity, not a hidden
+        # tree of code, calls and output. The item owns all of the data.
+        self._calls_preview = self._result_preview = self._stdout_preview = False
+        if self._body is None:
+            return
+        if self.has_focus_within and not self.has_focus:
+            self.screen.set_focus(self)
+        self._removing_body = True
+        removal = self.remove_children(self._body.widgets())
+        self._body = None
+
+        async def finish_removal() -> None:
+            # A second F3 or Enter can reopen the cell before Textual has
+            # freed the old children's IDs. Render the latest state only.
+            await removal
+            self._removing_body = False
+            if not self._is_collapsed():
+                self.refresh_from_item(self.item, force=True)
+
+        self.call_next(finish_removal)
 
     def _is_card_open(self) -> bool:
         return self._is_visually_open()
@@ -1079,11 +1147,15 @@ class SandboxCellWidget(ExpandableCard):
         )
 
     def _is_collapsed(self) -> bool:
-        if self._folded_by_user:
-            return True
-        if self.disclosure == "minimal":
-            return not (self.item.expanded and self.item.auto_expanded_reason == "user")
-        return False
+        if self._fold_override is not None:
+            return self._fold_override
+        if self.item.expanded and self.item.auto_expanded_reason == "user":
+            return False
+        return self.disclosure == "minimal" or (
+            isinstance(self.parent, TranscriptTurnContainer)
+            and self.parent.sandbox_previews is not None
+            and self.item.item_id not in self.parent.sandbox_previews
+        )
 
     def _is_expanded(self) -> bool:
         if self._is_collapsed():
@@ -1109,7 +1181,7 @@ class SandboxCellWidget(ExpandableCard):
         cols = max(24, self.size.width or 80)
         return (
             self.disclosure,
-            self._folded_by_user,
+            self._is_collapsed(),
             self._stdout_expanded,
             self._stdout_folded_by_user,
             cols,
@@ -1156,7 +1228,7 @@ class SandboxCellWidget(ExpandableCard):
         self.item = item
         if disclosure is not None and disclosure != self.disclosure:
             self.disclosure = disclosure
-            self._folded_by_user = False
+            self._fold_override = None
             if disclosure == "minimal" and self.item.auto_expanded_reason == "user":
                 self.item.expanded = False
                 self.item.auto_expanded_reason = None
@@ -1170,14 +1242,23 @@ class SandboxCellWidget(ExpandableCard):
         expanded = self._is_expanded()
         self._set_open_margin(not collapsed and self.has_expandable_body())
 
-        self.query_one("#sbx-header", ChromeStatic).update(self._render_header())
+        self.get_child_by_id("sbx-header", ChromeStatic).update(self._render_header())
+        if self._removing_body:
+            return
+        if collapsed:
+            self._release_body()
+            return
+        if self._body is None:
+            self._body = _SandboxBody(self)
+            self.mount(*self._body.widgets())
+        body = self._body
 
-        # Script: collapsed in minimal mode; visible in calm mode (<=12 lines full; >12 lines head 8 + elision + tail 3)
-        code_widget = self.query_one("#sbx-code", PayloadStatic)
-        elision_widget = self.query_one("#sbx-code-elision", ChromeStatic)
-        tail_widget = self.query_one("#sbx-code-tail", PayloadStatic)
+        # Script: visible in calm mode (<=12 lines full; >12 lines head 8 + elision + tail 3)
+        code_widget = body.code
+        elision_widget = body.elision
+        tail_widget = body.tail
         code_raw = item.code.rstrip("\n")
-        if code_raw.strip() and not collapsed:
+        if code_raw.strip():
             code_lines = code_raw.splitlines()
             if expanded or len(code_lines) <= 12 or item.state == "streaming_code":
                 code_t = highlight_python_ansi16(code_raw)
@@ -1207,7 +1288,7 @@ class SandboxCellWidget(ExpandableCard):
         # Distinct output payloads (stdout / return / error) — computed first so child call
         # tree branches know whether a closing `╰─ stdout` branch follows underneath.
         cols = max(24, self.size.width or 80)
-        stdout = self.query_one(SandboxStdoutWidget)
+        stdout = body.stdout
         stdout_lbl = stdout.label
         stdout_w = stdout.body
         stdout_clean = item.stdout_text.rstrip("\n")
@@ -1222,7 +1303,7 @@ class SandboxCellWidget(ExpandableCard):
             return hdr
 
         self._stdout_preview = False
-        if (not collapsed) and bool(stdout_lines):
+        if stdout_lines:
             word = "line" if len(stdout_lines) == 1 else "lines"
             if item.state == "executing":
                 tail_slice = [
@@ -1272,7 +1353,7 @@ class SandboxCellWidget(ExpandableCard):
         stdout.sync_visibility()
 
         # Child calls / folded batches (uses `╰─` on final row unless `╰─ stdout` follows below)
-        calls_widget = self.query_one("#sbx-calls", ChromeStatic)
+        calls_widget = body.calls
         # Bound automatic disclosure, including while a large batch is streaming.
         # Explicit expansion still makes every retained result navigable.
         self._calls_preview = (
@@ -1283,10 +1364,10 @@ class SandboxCellWidget(ExpandableCard):
         inspect_calls = expanded and any(call.has_result for call in calls)
         self._sync_child_rows(
             calls if inspect_calls else [],
-            before=calls_widget,
+            body=body,
             following=stdout.display or self._calls_preview,
         )
-        show_calls = not collapsed and (not inspect_calls or self._calls_preview)
+        show_calls = not inspect_calls or self._calls_preview
         calls_text = (
             self._render_calls(has_following_branch=bool(stdout_lbl.display))
             if show_calls
@@ -1298,8 +1379,8 @@ class SandboxCellWidget(ExpandableCard):
         else:
             _set_display(calls_widget, False)
 
-        result_lbl = self.query_one("#sbx-result-lbl", ChromeStatic)
-        result_w = self.query_one("#sbx-result", PayloadStatic)
+        result_lbl = body.result_label
+        result_w = body.result
         self._result_preview = False
         if expanded and item.return_text:
             automatic = item.auto_expanded_reason != "user"
@@ -1316,8 +1397,8 @@ class SandboxCellWidget(ExpandableCard):
             _set_display(result_lbl, False)
             _set_display(result_w, False)
 
-        error_lbl = self.query_one("#sbx-error-lbl", ChromeStatic)
-        error_w = self.query_one("#sbx-error", PayloadStatic)
+        error_lbl = body.error_label
+        error_w = body.error
         err_text = (item.error_traceback or item.error_headline or "").rstrip()
         is_redundant_tool_tb = (
             self.disclosure == "calm"
@@ -1326,7 +1407,7 @@ class SandboxCellWidget(ExpandableCard):
             and err_text.count('File "') <= 1
             and "<python-input-" in err_text
         )
-        if (not collapsed) and err_text and not is_redundant_tool_tb:
+        if err_text and not is_redundant_tool_tb:
             error_lbl.update(Text(" error", style=resolve_style("state.fail")))
             error_w.update(
                 _build_expanded_body_text(
@@ -1343,8 +1424,8 @@ class SandboxCellWidget(ExpandableCard):
             _set_display(error_w, False)
 
         # Crisp bottom seal line (hidden when collapsed so closed sandbox is 1 step row)
-        seal_w = self.query_one("#sbx-seal", ChromeStatic)
-        seal_text = Text() if collapsed else self._render_seal()
+        seal_w = body.seal
+        seal_text = self._render_seal()
         if seal_text.plain:
             seal_w.update(seal_text)
             _set_display(seal_w, True)
@@ -1420,13 +1501,13 @@ class SandboxCellWidget(ExpandableCard):
         return seal
 
     def _sync_child_rows(
-        self, calls: list[SandboxChildCall], *, before: Widget, following: bool
+        self, calls: list[SandboxChildCall], *, body: _SandboxBody, following: bool
     ) -> None:
-        if not calls and not self._child_rows:
+        if not calls and not body.rows:
             return
         # Calls append in invocation order; progress and completion mutate them in place.
         # Keep already-mounted rows (including open siblings) on each incremental sync.
-        rows = self._child_rows
+        rows = body.rows
         keep = min(len(rows), len(calls))
         for i in range(keep):
             if rows[i].call.call_id != calls[i].call_id:
@@ -1446,7 +1527,7 @@ class SandboxCellWidget(ExpandableCard):
                 recovered=self.item.state == "completed",
             )
         if len(rows) > keep:
-            self.mount(*rows[keep:], before=before)
+            self.mount(*rows[keep:], before=body.calls)
 
     def _render_calls(self, *, has_following_branch: bool = False) -> Text:
         g = resolve_glyph_set()
@@ -1482,7 +1563,7 @@ class SandboxCellWidget(ExpandableCard):
         if self._calls_preview:
             max_rows = _AUTO_CALL_ROWS
         # When there are interactive rows this static block is just the overflow hint.
-        calls = [] if self._child_rows else self.item.calls[:max_rows]
+        calls = [] if self._body and self._body.rows else self.item.calls[:max_rows]
         for idx, call in enumerate(calls):
             if idx > 0:
                 out.append("\n")
@@ -1509,32 +1590,31 @@ class SandboxCellWidget(ExpandableCard):
         if not _widget_ready(self, "#sbx-header"):
             return
         if self.item.state in ("streaming_code", "executing"):
-            self.query_one("#sbx-header", ChromeStatic).update(self._render_header())
-            calls_widget = self.query_one("#sbx-calls", ChromeStatic)
+            self.get_child_by_id("sbx-header", ChromeStatic).update(self._render_header())
+            body = self._body
+            if body is None:
+                return
+            calls_widget = body.calls
             if calls_widget.display:
                 calls_widget.update(
-                    self._render_calls(
-                        has_following_branch=self.query_one("#sbx-stdout-lbl").display
-                    )
+                    self._render_calls(has_following_branch=body.stdout.label.display)
                 )
-            if (
-                not self._is_collapsed()
-                and self.item.state == "streaming_code"
-                and self.item.code.strip()
-            ):
+            if self.item.state == "streaming_code" and self.item.code.strip():
                 g = resolve_glyph_set()
                 code_t = highlight_python_ansi16(self.item.code.rstrip("\n"))
                 append_streaming_cursor(code_t, glyphs=g, no_color=False)
-                self.query_one("#sbx-code", PayloadStatic).update(code_t)
+                body.code.update(code_t)
 
-    def _reveal_output(self, name: str) -> None:
+    def _reveal_output(self, name: Literal["stdout", "result"]) -> None:
         # The screen runs this callback after layout, even if a transcript
         # replacement or window eviction has since pruned the originating cell.
-        if not self.is_attached or not _widget_ready(self, f"#sbx-{name}-lbl"):
+        if not self.is_attached or self._body is None:
             return
         # The code or another payload can be taller than the whole viewport.
-        label = self.query_one(f"#sbx-{name}-lbl")
-        body = self.query_one(f"#sbx-{name}")
+        if name == "stdout":
+            label, body = self._body.stdout.label, self._body.stdout.body
+        else:
+            label, body = self._body.result_label, self._body.result
         if body.display and not (
             self.screen.can_view_entire(label) and self.screen.can_view_partial(body)
         ):
@@ -1559,8 +1639,9 @@ class SandboxCellWidget(ExpandableCard):
             return
         collapsed = self._is_collapsed()
         if collapsed:
-            self._folded_by_user = False
-            # Detail already exposes the card. Don't promote its separate result.
+            # Reopen the body even outside the preview budget. In Detailed,
+            # keep the automatic limits on calls and the separate result.
+            self._fold_override = False
             if self.disclosure != "detail":
                 self.item.expanded = True
                 self.item.auto_expanded_reason = "user"
@@ -1571,12 +1652,13 @@ class SandboxCellWidget(ExpandableCard):
             self._stdout_folded_by_user = not self._stdout_expanded
         self.refresh_from_item(self.item)
         if self._stdout_expanded or collapsed:
-            self.call_after_refresh(self._reveal_output, "stdout")
+            # Queue behind finish_removal so the refresh lays out the new body.
+            self.call_next(self.call_after_refresh, self._reveal_output, "stdout")
 
     def fold(self) -> None:
         self.item.expanded = False
         self.item.auto_expanded_reason = None
-        self._folded_by_user = True
+        self._fold_override = True
         self._stdout_expanded = False
         self._stdout_folded_by_user = False
         self.refresh_from_item(self.item)
@@ -1586,14 +1668,14 @@ class SandboxCellWidget(ExpandableCard):
         if self._is_card_open() and not self.has_result_preview():
             self.fold()
             return
-        self._folded_by_user = False
+        self._fold_override = None
         self.item.expanded = True
         self.item.auto_expanded_reason = "user"
         self.refresh_from_item(self.item)
         if reveal_result:
-            self.call_after_refresh(self._reveal_output, "result")
+            self.call_next(self.call_after_refresh, self._reveal_output, "result")
         else:
-            self.call_after_refresh(self.scroll_visible, animate=False, force=True)
+            self.call_next(self.call_after_refresh, self.scroll_visible, animate=False, force=True)
 
     def on_click(self, event: events.Click) -> None:
         # Textual also dispatches to ExpandableCard.on_click for the header/seal.
@@ -1605,8 +1687,8 @@ class SandboxCellWidget(ExpandableCard):
             event.stop()
 
     def on_key(self, event: events.Key) -> None:
-        if event.key in ("right", "l") and not self.has_result_preview():
-            for row in self._child_rows:
+        if event.key in ("right", "l") and self._body and not self.has_result_preview():
+            for row in self._body.rows:
                 if row.can_focus:
                     row.focus()
                     event.prevent_default()
@@ -3578,31 +3660,46 @@ def _prose_dom_nodes(item: AssistantProseItem) -> int:
     return count
 
 
-def turn_dom_node_budget(turn: TurnRecord) -> int:
-    """Reserve widgets before mounting, independent of the current View Mode.
+@dataclass(slots=True, frozen=True)
+class TurnDomBudget:
+    """The permanent content of a turn and its optional disclosure costs."""
 
-    Count hidden children too. Clean/Compact add rollups; Detailed instead
-    mounts inspectable call rows. Reserve the larger automatic footprint so
-    cycling modes doesn't evict history. Explicitly opened payloads are extra.
-    """
+    content: int
+    rollups: int
+    cells: tuple[SandboxCellItem, ...]
+
+    @property
+    def folded(self) -> int:
+        return self.content + self.rollups
+
+
+def sandbox_body_nodes(cell: SandboxCellItem, disclosure: DisclosureLevel) -> int:
+    # Three code parts, calls, stdout (three nodes), result and error pairs, seal.
+    nodes = 12
+    if disclosure == "detail" or (cell.expanded and cell.auto_expanded_reason != "user"):
+        calls = cell.calls[:_AUTO_CALL_ROWS]
+        if any(call.has_result for call in calls):
+            nodes += 2 * len(calls)
+    return nodes
+
+
+def measure_turn(turn: TurnRecord) -> TurnDomBudget:
+    """Measure the folded page without inspecting scripts or individual calls."""
     target, _, _ = TranscriptTurnContainer._compute_answer_target(turn)
     nodes = 1 + (target is not None)  # turn container and optional answer header
-    rollups = child_rows = 0
+    rollups = 0
+    cells: list[SandboxCellItem] = []
     in_group = False
     for item in turn.items:
         # Failed tools and always-visible reasoning can split adjacent rollups.
         machinery = is_minimal_machinery_item(item)
         if machinery and not in_group:
-            rollups += 1
+            rollups += 2  # rollup and its lines
         in_group = machinery
 
         if isinstance(item, SandboxCellItem):
-            # Cell + header, three code parts, calls, stdout (three nodes),
-            # result and error pairs, and seal.
-            nodes += 14
-            calls = item.calls[:_AUTO_CALL_ROWS]
-            if any(call.has_result for call in calls):
-                child_rows += len(calls)
+            nodes += 2  # Cell and header survive folding.
+            cells.append(item)
         elif isinstance(item, AssistantProseItem):
             nodes += _prose_dom_nodes(item)
         elif isinstance(item, UserPromptItem):
@@ -3617,7 +3714,15 @@ def turn_dom_node_budget(turn: TurnRecord) -> int:
             # Tool, reasoning and lifecycle cards have a header and body.
             # Reserve both the caption and optional image for image blocks.
             nodes += 3
-    return nodes + 2 * max(rollups, child_rows)  # each row has one child
+    return TurnDomBudget(nodes, rollups, tuple(cells))
+
+
+def turn_dom_node_budget(turn: TurnRecord, *, disclosure: DisclosureLevel = "none") -> int:
+    """Cost of showing this turn alone, before page limits and user choices."""
+    budget = measure_turn(turn)
+    if disclosure in ("none", "minimal"):
+        return budget.folded
+    return budget.content + sum(sandbox_body_nodes(cell, disclosure) for cell in budget.cells)
 
 
 def build_item_widget(
@@ -3820,6 +3925,7 @@ class TranscriptTurnContainer(Vertical):
         self.turn = turn
         self.disclosure: DisclosureLevel = disclosure
         self.model_label: str | None = model_label
+        self.sandbox_previews: frozenset[str] | None = None
         # Model keys can recur before Textual finishes pruning the old widget.
         # Use these maps for identity rather than assigning the keys as DOM ids.
         self._widgets_by_id: dict[str, Widget] = {}
@@ -3929,6 +4035,12 @@ class TranscriptTurnContainer(Vertical):
     def on_mount(self) -> None:
         self.call_later(self.sync_turn, self.turn)
 
+    def _answer_header(self) -> ChromeStatic | None:
+        try:
+            return self.get_child_by_id(f"asst-hdr-{self.turn.turn_id}", ChromeStatic)
+        except NoMatches:
+            return None
+
     def _sync_answer_header_and_prose_roles(self) -> None:
         if not self.is_mounted:
             return
@@ -3942,13 +4054,13 @@ class TranscriptTurnContainer(Vertical):
                 w.set_prose_context(item_id in intermediate_ids, hosted_steps)
                 w.set_class(show_hdr and item_id == target_id, "has-answer-lead")
 
-        hdr_matches = self.query(f"#asst-hdr-{self.turn.turn_id}")
+        hdr_w = self._answer_header()
         if not target_id or target_id not in self._widgets_by_id:
             self._header_target_item_id = None
-            if hdr_matches:
+            if hdr_w is not None:
                 # A streamed answer can become narration or be rolled back.
                 # A hidden header still consumes a node after the target is gone.
-                hdr_matches.first(ChromeStatic).remove()
+                hdr_w.remove()
                 # Textual prunes asynchronously. A replacement answer can arrive
                 # in the same frame and reuse the header pending removal.
                 self.call_after_refresh(self._sync_answer_header_and_prose_roles)
@@ -3956,8 +4068,7 @@ class TranscriptTurnContainer(Vertical):
 
         target_w = self._widgets_by_id[target_id]
         hdr_key = _text_cache_key(hdr_t)
-        if hdr_matches:
-            hdr_w = hdr_matches.first(ChromeStatic)
+        if hdr_w is not None:
             children = list(self.children)
             needs_move = self._header_target_item_id != target_id or (
                 hdr_w in children
@@ -4004,7 +4115,7 @@ class TranscriptTurnContainer(Vertical):
                     it.expanded = False
                     it.auto_expanded_reason = None
                     if isinstance(w, SandboxCellWidget):
-                        w._folded_by_user = False
+                        w._fold_override = None
                         w._stdout_expanded = False
                         w._stdout_folded_by_user = False
                         w.refresh_from_item(it, disclosure=self._nonreceipt_disclosure, force=True)
@@ -4230,7 +4341,7 @@ class TranscriptTurnContainer(Vertical):
             )
             existing = self._widgets_by_id.get(item.item_id)
             if existing is None:
-                if item.item_id == target_id and not self.query(f"#asst-hdr-{self.turn.turn_id}"):
+                if item.item_id == target_id and self._answer_header() is None:
                     hdr_t = self._render_asst_hdr(after_machinery=after_mach)
                     hdr_w = ChromeStatic(
                         hdr_t,
