@@ -92,7 +92,9 @@ To start in scrollback from Python on a POSIX terminal, call
 ## fast-agent go Command
 
 The `fast-agent go` command runs interactive agents and one-shot prompts
-without creating a Python file. On a capable interactive terminal it defaults
+without creating a Python file. [Omit `go` when passing run options](go_command.md#usage),
+for example `fast-agent -m "Hello"`. With no arguments, `fast-agent` shows the
+command overview. On a capable interactive terminal `go` defaults
 to Live fullscreen. On POSIX, use `--live-mode scrollback` for native terminal history.
 See the [`go` terminal display options](go_command.md#terminal-display).
 
@@ -167,10 +169,11 @@ fast-agent session prune --empty
 This preserves sessions with history, titles, previews, or pins and skips
 sessions currently owned by another fast-agent process.
 
-Fork the latest committed checkpoint without stopping its active owner:
+Set `SESSION_ID` to the source session ID to fork its latest committed checkpoint
+without stopping the active owner. Omit `--title` if you don't need a custom title.
 
 ```bash
-fast-agent session fork <session-id> [--title "Branch title"]
+fast-agent session fork "$SESSION_ID" --title "Branch title"
 ```
 
 Resuming an active session fails with owner details rather than opening a

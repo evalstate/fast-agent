@@ -471,13 +471,19 @@ async def test_harness_mcp_runtime_builds_app_sessions_and_closes_owned_instance
         ),
     )
 
-    result = await runtime.server.mcp_server.call_tool("agent", {"message": "hello runtime"})
+    first = await runtime.server.mcp_server.call_tool("agent", {"message": "hello runtime"})
+    second = await runtime.server.mcp_server.call_tool("agent", {"message": "second call"})
+
+    assert isinstance(first.content[0], TextContent)
+    assert isinstance(second.content[0], TextContent)
+    assert first.content[0].text == "runtime:hello runtime"
+    assert second.content[0].text == "runtime:second call"
+    assert factory.agent.messages == ["hello runtime", "second call"]
+    assert len(factory.created) == 1
+    assert factory.disposed == []
+
     await runtime.close()
 
-    assert isinstance(result.content[0], TextContent)
-    assert result.content[0].text == "runtime:hello runtime"
-    assert factory.agent.messages == ["hello runtime"]
-    assert len(factory.created) == 1
     assert factory.disposed == factory.created
     assert factory.agent.shutdown_count == 1
 
@@ -504,12 +510,17 @@ async def test_harness_mcp_runtime_request_scope_disposes_each_call() -> None:
     )
 
     first_response = await runtime.server.mcp_server.call_tool("agent", {"message": "first"})
+    assert len(factory.created) == 1
+    assert factory.disposed == factory.created
+
     second_response = await runtime.server.mcp_server.call_tool("agent", {"message": "second"})
+    assert len(factory.created) == 2
+    assert factory.disposed == factory.created
+
     await runtime.close()
 
     assert isinstance(first_response.content[0], TextContent)
     assert isinstance(second_response.content[0], TextContent)
     assert first_response.content[0].text == "runtime:first"
     assert second_response.content[0].text == "runtime:second"
-    assert len(factory.created) == 2
     assert factory.disposed == factory.created

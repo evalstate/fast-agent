@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import typer
 
 from fast_agent.cli.home_helpers import resolve_workspace_and_home_options
+from fast_agent.cli.routing import ServeCommand, ServeGroup
 from fast_agent.cli.runtime.request_builders import build_command_run_request
 from fast_agent.cli.runtime.runner import run_request
 from fast_agent.cli.shared_options import (
@@ -231,7 +232,8 @@ app = typer.Typer(
         "Expose fast-agent to clients over MCP (http or stdio), ACP, or A2A, "
         "without writing an agent.py file"
     ),
-    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+    cls=ServeGroup,
+    subcommand_metavar="[COMMAND [ARGS]...]",
     add_completion=False,
 )
 
@@ -364,7 +366,7 @@ def serve(
     run_request(request)
 
 
-@app.command("a2a")
+@app.command("a2a", cls=ServeCommand)
 def serve_a2a(
     ctx: typer.Context,
     name: str = typer.Option("fast-agent-a2a", "--name", help="Name for the A2A server"),

@@ -70,25 +70,11 @@ class ReasoningTextAccumulator:
             self._last_char = normalized[-1]
         return normalized
 
-    def extend(self, incoming_parts: Sequence[str]) -> None:
-        for incoming in incoming_parts:
-            self.append(incoming)
-
     def text(self) -> str:
         return "".join(self._parts)
 
     def parts(self) -> list[str]:
         return list(self._parts)
-
-
-def join_reasoning_segments(
-    parts: Sequence[str],
-    *,
-    normalizer: ReasoningDeltaNormalizer = normalize_reasoning_delta,
-) -> str:
-    accumulator = ReasoningTextAccumulator(normalizer=normalizer)
-    accumulator.extend(parts)
-    return accumulator.text()
 
 
 def normalize_reasoning_summary_parts(parts: Sequence[str]) -> list[str]:

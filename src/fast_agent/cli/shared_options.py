@@ -132,12 +132,16 @@ class CommonAgentOptions:
         )
 
     @staticmethod
-    def model():
+    def model(*, picker: bool = False):
+        description = "Select a model for this run."
+        if picker:
+            description += " Omit the value to open the interactive model picker."
         return typer.Option(
             None,
             "--model",
             "--models",
-            help="Select a model for this run (e.g., haiku, sonnet, gpt-4). Omit value on 'go' to open the model picker.",
+            metavar="[MODEL]" if picker else "MODEL",
+            help=description,
         )
 
     @staticmethod
@@ -258,7 +262,10 @@ class CommonAgentOptions:
             False,
             "--shell",
             "-x",
-            help="Enable a local shell runtime and expose shell tools (canonical `shell` under PTC) (bash or pwsh).",
+            help=(
+                "Enable local shell tools (bash or pwsh; canonical `shell` under PTC). "
+                "Use -xx to also enable built-in subagents."
+            ),
         )
 
     @staticmethod

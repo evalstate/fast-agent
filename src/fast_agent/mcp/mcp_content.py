@@ -31,6 +31,18 @@ from fast_agent.mcp.mime_utils import (
 )
 from fast_agent.types import PromptMessageExtended
 
+type PromptContentItem = (
+    str
+    | Path
+    | bytes
+    | dict
+    | ContentBlock
+    | ResourceContents
+    | ReadResourceResult
+    | PromptMessage
+    | PromptMessageExtended
+)
+
 
 @runtime_checkable
 class _EmbeddedResourceLike(Protocol):
@@ -162,16 +174,7 @@ def MCPFile(
 
 
 def MCPPrompt(
-    *content_items: dict
-    | str
-    | Path
-    | bytes
-    | ContentBlock
-    | _EmbeddedResourceLike
-    | ResourceContents
-    | ReadResourceResult
-    | PromptMessage
-    | PromptMessageExtended,
+    *content_items: PromptContentItem | _EmbeddedResourceLike,
     role: MessageRole = "user",
 ) -> list[dict]:
     """
@@ -229,7 +232,7 @@ def _prompt_messages_from_message_like(
     if isinstance(item, PromptMessage):
         return [{"role": item.role, "content": item.content}]
     if isinstance(item, PromptMessageExtended):
-        return [{"role": msg.role, "content": msg.content} for msg in item.from_multipart()]
+        return [{"role": item.role, "content": block} for block in item.content]
     if isinstance(item, ContentBlock):
         return [{"role": role, "content": item}]
     if isinstance(item, str):
@@ -299,30 +302,14 @@ def _prompt_message_from_embedded_resource_like(
 
 
 def User(
-    *content_items: dict
-    | str
-    | Path
-    | bytes
-    | ContentBlock
-    | ResourceContents
-    | ReadResourceResult
-    | PromptMessage
-    | PromptMessageExtended,
+    *content_items: PromptContentItem,
 ) -> list[dict]:
     """Create user message(s) with various content types."""
     return MCPPrompt(*content_items, role="user")
 
 
 def Assistant(
-    *content_items: dict
-    | str
-    | Path
-    | bytes
-    | ContentBlock
-    | ResourceContents
-    | ReadResourceResult
-    | PromptMessage
-    | PromptMessageExtended,
+    *content_items: PromptContentItem,
 ) -> list[dict]:
     """Create assistant message(s) with various content types."""
     return MCPPrompt(*content_items, role="assistant")

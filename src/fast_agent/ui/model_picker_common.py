@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import parse_qsl
 
 from fast_agent.config import get_settings
 from fast_agent.constants import DEFAULT_HOME_DIR, FAST_AGENT_RUNTIME_HOME
@@ -533,6 +534,21 @@ def has_explicit_provider_prefix(model_spec: str) -> bool:
         if prefix and separator and rest and prefix in provider_names:
             return True
     return False
+
+
+def builtin_preset_default_query_pairs(
+    model_spec: str,
+    explicit_pairs: Sequence[tuple[str, str]],
+) -> list[tuple[str, str]]:
+    """Return built-in alias defaults not already present in the explicit query."""
+    from fast_agent.llm.model_factory import ModelFactory
+
+    preset_base = model_spec.rsplit(":", 1)[0]
+    defaults = ModelFactory.MODEL_PRESETS.get(preset_base, "").partition("?")[2]
+    explicit_keys = {key for key, _ in explicit_pairs}
+    return [
+        pair for pair in parse_qsl(defaults, keep_blank_values=True) if pair[0] not in explicit_keys
+    ]
 
 
 def infer_initial_picker_provider(model_spec: str | None) -> str | None:

@@ -1180,6 +1180,43 @@ def _validate_query_constraints(
     _validate_max_tokens_constraints(provider, overrides.max_tokens)
 
 
+def _validated_model_spec(
+    *,
+    raw_input: str,
+    expanded_input: str,
+    provider: Provider,
+    model_name: str,
+    effective_profile: str | None,
+    overrides: ModelQueryOverrides,
+    error_label: str | None = None,
+) -> ParsedModelSpec:
+    """Apply the same query policy to a parsed route and an opaque wire model."""
+    reasoning_effort = overrides.reasoning_effort
+    if overrides.instant is not None:
+        if reasoning_effort is not None:
+            raise ModelConfigError(
+                f"Multiple reasoning settings provided for '{error_label or expanded_input}'."
+            )
+        instant_candidates = _instant_model_candidates(model_name, effective_profile)
+        if not (instant_candidates & {"moonshotai/kimi-k2.5", "moonshotai/kimi-k2.6"}):
+            raise ModelConfigError(
+                "Instant mode is only supported for moonshotai/kimi-k2.5 "
+                f"and moonshotai/kimi-k2.6, got '{model_name}'."
+            )
+        reasoning_effort = ReasoningEffortSetting(kind="toggle", value=not overrides.instant)
+
+    validation_model = _validation_model_name(provider, model_name, effective_profile)
+    _validate_query_constraints(provider, validation_model, overrides)
+    return ParsedModelSpec(
+        raw_input=raw_input,
+        expanded_input=expanded_input,
+        provider=provider,
+        model_name=model_name,
+        reasoning_effort=reasoning_effort,
+        query_overrides=overrides,
+    )
+
+
 class ModelFactory:
     """Factory for creating LLM instances based on model specifications"""
 
@@ -1267,32 +1304,13 @@ class ModelFactory:
             _validate_profile_constraint(provider, default_profile, raw_input)
         effective_profile = merged_overrides.profile or default_profile
 
-        reasoning_effort = merged_overrides.reasoning_effort
-        if merged_overrides.instant is not None:
-            if reasoning_effort is not None:
-                raise ModelConfigError(
-                    f"Multiple reasoning settings provided for '{expanded_model_spec}'."
-                )
-            instant_candidates = _instant_model_candidates(model_name, effective_profile)
-            if not (instant_candidates & {"moonshotai/kimi-k2.5", "moonshotai/kimi-k2.6"}):
-                raise ModelConfigError(
-                    "Instant mode is only supported for moonshotai/kimi-k2.5 "
-                    f"and moonshotai/kimi-k2.6, got '{model_name}'."
-                )
-            reasoning_effort = ReasoningEffortSetting(
-                kind="toggle",
-                value=not merged_overrides.instant,
-            )
-
-        validation_model = _validation_model_name(provider, model_name, effective_profile)
-        _validate_query_constraints(provider, validation_model, merged_overrides)
-        return ParsedModelSpec(
+        return _validated_model_spec(
             raw_input=raw_input,
             expanded_input=expanded_model_spec,
             provider=provider,
             model_name=model_name,
-            reasoning_effort=reasoning_effort,
-            query_overrides=merged_overrides,
+            effective_profile=effective_profile,
+            overrides=merged_overrides,
         )
 
     @classmethod
@@ -1331,31 +1349,14 @@ class ModelFactory:
                 model_name = selected_overlay.model_name
                 _validate_profile_constraint(provider, merged_overrides.profile, model_string)
                 effective_profile = merged_overrides.profile or selected_overlay.manifest.profile
-                reasoning_effort = merged_overrides.reasoning_effort
-                if merged_overrides.instant is not None:
-                    if reasoning_effort is not None:
-                        raise ModelConfigError(
-                            f"Multiple reasoning settings provided for '{selected_overlay.name}'."
-                        )
-                    instant_candidates = _instant_model_candidates(model_name, effective_profile)
-                    if not (instant_candidates & {"moonshotai/kimi-k2.5", "moonshotai/kimi-k2.6"}):
-                        raise ModelConfigError(
-                            "Instant mode is only supported for moonshotai/kimi-k2.5 "
-                            f"and moonshotai/kimi-k2.6, got '{model_name}'."
-                        )
-                    reasoning_effort = ReasoningEffortSetting(
-                        kind="toggle",
-                        value=not merged_overrides.instant,
-                    )
-                validation_model = _validation_model_name(provider, model_name, effective_profile)
-                _validate_query_constraints(provider, validation_model, merged_overrides)
-                parsed = ParsedModelSpec(
+                parsed = _validated_model_spec(
                     raw_input=model_string,
                     expanded_input=selected_overlay.compiled_model_spec,
                     provider=provider,
                     model_name=model_name,
-                    reasoning_effort=reasoning_effort,
-                    query_overrides=merged_overrides,
+                    effective_profile=effective_profile,
+                    overrides=merged_overrides,
+                    error_label=selected_overlay.name,
                 )
             else:
                 parsed = cls.parse_model_spec(

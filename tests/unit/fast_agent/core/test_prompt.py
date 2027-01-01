@@ -104,6 +104,33 @@ def test_message_method():
     assert message.role == "assistant"
 
 
+def test_prompt_constructors_separate_content_from_role_and_metadata() -> None:
+    original = Prompt.assistant("part 1", "part 2", phase="commentary")
+    user = Prompt.user(original)
+    assert user.role == "user"
+    assert user.content == original.content
+    assert user.phase is None
+    assert Prompt.message(original) == user
+
+    answer = Prompt.assistant(user, phase="final_answer")
+    assert answer.role == "assistant"
+    assert answer.content == user.content
+    assert answer.phase == "final_answer"
+    assert original.phase == "commentary"
+
+
+def test_prompt_message_preserves_formatted_roles_but_fixed_constructors_override() -> None:
+    formatted = {"role": "assistant", "content": TextContent(type="text", text="answer")}
+    assert Prompt.message(formatted).role == "assistant"
+    assert Prompt.user(formatted).role == "user"
+    assert Prompt.assistant({**formatted, "role": "user"}).role == "assistant"
+
+    first = PromptMessage(**formatted)
+    assert Prompt.message(first).role == "user"
+    assert Prompt.message(first, "more").role == "assistant"
+    assert Prompt.message(role="assistant").role == "assistant"
+
+
 def test_with_file_paths():
     """Test the Prompt class with file paths."""
     # Create temporary files

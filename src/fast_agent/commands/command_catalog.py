@@ -58,6 +58,16 @@ class CommandSpec:
     examples: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class SessionShortcut:
+    """A top-level shortcut to a single-argument /session action."""
+
+    action: str
+    argument_hint: str
+    example: str
+    completion_help: str
+
+
 def _model_catalog_action(command: str, *, example_provider: str) -> CommandActionSpec:
     return CommandActionSpec(
         action="catalog",
@@ -1251,6 +1261,21 @@ COMMAND_SPECS: Final[tuple[CommandSpec, ...]] = (
     ),
 )
 
+
+SESSION_SHORTCUTS: Final[dict[str, SessionShortcut]] = {
+    "resume": SessionShortcut(
+        action="resume",
+        argument_hint="[session-id|number]",
+        example="1",
+        completion_help="Resume the last session or specified session id",
+    ),
+    "rename": SessionShortcut(
+        action="title",
+        argument_hint="<text>",
+        example="Sprint Notes",
+        completion_help="Set the current session title",
+    ),
+}
 
 _COMMAND_SPECS_BY_NAME: Final[dict[str, CommandSpec]] = {
     spec.command: spec for spec in COMMAND_SPECS

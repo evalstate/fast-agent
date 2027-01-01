@@ -19,7 +19,6 @@ from fast_agent.cli.commands.go import (
     _resolve_model_url_options,
     _select_model_url_listing,
 )
-from fast_agent.cli.constants import GO_SPECIFIC_OPTIONS
 from fast_agent.config import GenericSettings, HuggingFaceSettings, Settings
 from fast_agent.context import Context
 from fast_agent.core.exceptions import ModelConfigError
@@ -647,11 +646,7 @@ def test_invalid_model_url_options(
         )
 
 
-def test_go_cli_model_url_option_validation_and_routing() -> None:
-    assert "--model-url" in GO_SPECIFIC_OPTIONS
-    assert "--model-auth" in GO_SPECIFIC_OPTIONS
-    assert "--model-api-key-env" in GO_SPECIFIC_OPTIONS
-
+def test_go_cli_model_url_option_validation() -> None:
     assert (
         _resolve_model_url_options(
             " https://demo.endpoints.huggingface.cloud ",
@@ -1880,6 +1875,10 @@ def test_opaque_overlay_validates_model_specific_query_flags() -> None:
 
     with pytest.raises(ModelConfigError, match="Instant mode is only supported"):
         ModelFactory.resolve_model_spec(f"{non_kimi.name}?instant=on")
+    with pytest.raises(
+        ModelConfigError, match="Multiple reasoning settings provided for 'renamed-kimi-opaque'"
+    ):
+        ModelFactory.resolve_model_spec(f"{renamed_kimi.name}?instant=on&reasoning=off")
 
 
 @pytest.mark.asyncio

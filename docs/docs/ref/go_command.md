@@ -18,8 +18,30 @@ an `agent.py` file.
 ### Usage
 
 ```bash
-fast-agent go [OPTIONS]
+fast-agent go                       # Start an interactive session
+fast-agent go -m "Explain this"     # Send one message and exit
+fast-agent -m "Explain this"        # Same command, with go omitted
 ```
+
+**You can omit `go` when you pass a run option.** For example, `fast-agent -x`
+and `fast-agent go -x` start the same session. `--home`, `--workspace`, or
+`--agent-profile` with a value also start a session if you don't name a command.
+`fast-agent` on its own shows the command overview and exits. Use `-m` or
+`--message` for a prompt, not a positional argument.
+
+Put root-only options such as `--no-update-check` **before** the command or
+the first run option. An explicit command keeps its own arguments:
+
+```bash
+fast-agent --no-update-check -q --timeout 30 -m "Summarize the plan"
+fast-agent --home ./demo check      # Check configuration, not a chat
+fast-agent -m "serve"               # Send the word "serve", not a server command
+```
+
+Use `fast-agent --help` (or `-h`) for the command list, `fast-agent go --help`
+for run options, and `fast-agent --version` for the installed version.
+`fast-agent -v` (`--verbose`) shows full descriptions in the overview;
+`--no-color` disables color there. These are not agent logging or Live settings.
 
 ### Terminal display
 
@@ -49,9 +71,13 @@ writes only JSON to stdout. See
 - `--servers <server1>,<server2>`: Comma-separated list of server names to enable from config
 - `--url TEXT`: Comma-separated list of HTTP/SSE URLs to connect to directly
 - `--auth TEXT`: Bearer token for authorization with URL-based servers
+- `--a2a <url>`: Connect to a [remote A2A agent](../a2a/client.md) by base URL or AgentCard URL (repeatable).
+- `--a2a-transport <JSONRPC|HTTP+JSON>`: Prefer a specific transport for `--a2a`.
+- `--a2a-oauth` / `--no-a2a-oauth`: Force or disable browser OAuth for `--a2a`.
 - `--agent-profile <name>`: Select a [Hugging Face OAuth identity](../models/providers/huggingface.md#choosing-a-hub-identity) for this run, overriding `HF_PROFILE` without switching the saved login. This is independent of `--model-profile`.
+- `--mcp-protocol <auto|modern|legacy>`: Select the protocol for startup `--url`, `--npx`, `--uvx`, and `--stdio` targets.
 - `--client-metadata-url TEXT`: OAuth Client ID Metadata Document URL for URL-based servers when dynamic client registration is not available
-- `--model`, `--models <model_string>`: Select a [model string](../models/index.md#model-string-format) for this run. Use `--model` without a value to open the [model picker](../models/index.md#selecting-a-model).
+- `--model`, `--models <model_string>`: Select a [model string](../models/index.md#model-string-format) for this run. With `go`, omit the value to open the interactive [model picker](../models/index.md#selecting-a-model). This requires a supported terminal and cannot be combined with `--message`, `--prompt-file`, `--resume`, `--model-url`, or `--model-profile`. On `serve` and `acp`, `--model` requires a value.
 - `--model`, `--models <model1>,<model2>,...`: Run one agent per model in parallel and [compare responses side by side](#comparison-mode-multiple-models)
 - `--local`: Connect to [llama.cpp](../models/providers/llamacpp.md#everyday-usage). `fast-agent local` is shorthand for `fast-agent go --local`.
 - `--base-url <url>`: Override the model endpoint without changing the provider. On resume, use this flag for [sessions started with `--local`](../models/providers/llamacpp.md#resume-a-local-session).
@@ -93,13 +119,15 @@ fast-agent go \
 The trajectory is one self-contained `ATIF-v1.8` JSON document. Recorded
 agent-as-tool invocations are embedded in `subagent_trajectories`; Harbor does
 not need to inspect Fast-Agent session files or private message channels.
-- `--workspace <path>`: Override the workspace root; when `--home` is omitted, the home defaults to `<workspace>/.fast-agent`
+
+- `--workspace <path>`: Use an existing directory as the workspace root; when `--home` is omitted, the home defaults to `<workspace>/.fast-agent`
 - `--home <path>`: Use `<path>` as the `.fast-agent` home itself (cards load from `<path>/agent-cards/`); relative paths resolve under the selected workspace
 - `--no-home`: Run in ephemeral mode (disable implicit home card loading, session persistence/resume, and permission-store side effects)
 - `--isolated`: Embedded one-shot mode. Config, secrets, credentials and model references are still read from the home, but nothing is written there (no sessions, no log file, no telemetry), and shell/filesystem tools, subagents, skills, AgentCards, plugins and hooks are disabled regardless of config. Only MCP servers named with `--servers` or passed via `--url`/`--stdio`/`--npx`/`--uvx` are attached. Requires `--message` or `--prompt-file`; combining it with options that would re-enable any of the above (`--shell`, `--card`, `--skills-dir`, `--resume`, `--no-home`, ...) is an error
 - `--resume [id|latest]`: Resume the latest session (or a specific session id) and restore its saved model, web-search/web-fetch state, Delegate/Orchestrate/Harness capability mode, and per-agent shell availability without opening the startup picker. Saved shell access is restored only in the same local workspace; `--no-shell` disables it and `--shell` explicitly enables it. ACP-originated sessions do not inherit shell access. Older sessions without saved shell state require `--shell`. A session already active in another process is rejected; use `fast-agent session fork <id>` to branch its latest committed checkpoint.
-- `--subagents`: Enable the built-in `subagent` tool for the selected or generated agent
+- `--subagents` / `--no-subagents`: Enable or disable the built-in `subagent` tool for the selected or generated agent
 - `--subagent-model <model_string>`: Enable built-in subagents and force every one to use this model
+- `--herdr` / `--no-herdr`: Enable or disable [Herdr coordination tools](../guides/herdr.md).
 - `--image-gen` / `--no-image-gen`: Enable or disable the built-in `generate_image` and `edit_image` tools. See [image model selection and defaults](config_file.md#image-generation-settings).
 - `--image-gen-model <model_string>` (or `--image-gen=<model_string>`): Enable image generation with a specific model or provider shorthand.
 - `--prompt-file`, `-p <path or uri>`: Path, HTTP(S) URL, `file://` URI, or `hf://` URI to a prompt file to use (either text or JSON)
@@ -118,15 +146,12 @@ not need to inspect Fast-Agent session files or private message channels.
 - `--live`: Explicitly request Live mode. Requires interactive TTY stdin and stdout and a non-dumb terminal; cannot be combined with `--quiet` or one-shot options.
 - `--live-mode <fullscreen|scrollback>`: Choose the starting Live view. This implies `--live` and has the same constraints. [Scrollback](../guides/tui.md#choose-a-terminal-view) needs a POSIX terminal. Windows uses fullscreen.
 - `--timeout`, `-t <seconds>`: Maximum one-shot execution duration for `--message` or `--prompt-file` runs
-
-Global CLI options (apply to all subcommands):
-
-- `--quiet`, `-q`: Disable progress display and logging
-- `--verbose`, `-v`: Enable verbose mode
+- `--quiet`, `-q`: Use plain replies in chat or print only direct output for a one-shot run. Use `fast-agent go -q` for a quiet session with no other run options. `-q` alone does not start a session.
+- `--no-update-check` (root only): Skip startup checks for fast-agent and plugin updates and the recommended plugin offer. This does not disable other network access.
 
 ### Examples
 
-You can omit `go` when passing options. Most examples use your default model.
+Most examples use your default model.
 For explicit selection, set `MODEL` to a [model string](../models/index.md#model-string-format)
 in your shell. For comparisons, set `OTHER_MODEL` to a second model string.
 
@@ -337,7 +362,7 @@ the selected home and then launch immediately.
 
 Typical flow:
 
-1. Resolve the home from `--home`, `--workspace <path>/.fast-agent`, or normal fast-agent settings
+1. Resolve the home from `--home`, `<path>/.fast-agent` when using `--workspace <path>`, or normal fast-agent settings
 2. Reuse the pack if it is already installed there
 3. Otherwise resolve it from the configured marketplace (or `--pack-registry`)
 4. Install it into the home

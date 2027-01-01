@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 import typer
 
 from fast_agent.cli.commands import serve
-from fast_agent.cli.constants import normalize_convenience_flag_args
+from fast_agent.cli.routing import ServeGroup
 from fast_agent.cli.runtime.runner import run_request
 from fast_agent.cli.shared_options import CommonAgentOptions, McpProtocolOption, apply_agent_profile
 
@@ -18,10 +18,13 @@ if TYPE_CHECKING:
 
 app = typer.Typer(
     help="Start fast-agent as an ACP stdio server (convenience wrapper for 'serve --transport acp').",
-    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+    cls=ServeGroup,
+    subcommand_metavar="",
+    context_settings={"help_option_names": ["-h", "--help"]},
     add_completion=False,
 )
 
+# Legacy forwarding policy for fast-agent-acp, not the root command registry.
 ROOT_SUBCOMMANDS = {
     "go",
     "serve",
@@ -113,7 +116,7 @@ def run_acp(
     resume: str | None = typer.Option(
         None,
         "--resume",
-        help="Resume the last session or the specified session id",
+        help="Resume the specified session id",
     ),
     reload: bool = CommonAgentOptions.reload(),
     watch: bool = CommonAgentOptions.watch(),
@@ -167,7 +170,6 @@ def main() -> None:
     """Console script entrypoint for `fast-agent-acp`."""
     from typer._click.exceptions import ClickException, UsageError
 
-    normalize_convenience_flag_args(sys.argv, start_index=1)
     args = sys.argv[1:]
     if args and args[0] in ROOT_SUBCOMMANDS:
         from fast_agent.cli.__main__ import main as root_cli_main

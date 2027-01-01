@@ -46,6 +46,7 @@ def hub_login(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "args",
     [
+        ["--agent-profile", "work"],
         ["--agent-profile", "work", "go"],
         ["go", "--agent-profile=work"],
         ["serve", "--agent-profile", "work"],
@@ -86,6 +87,15 @@ def test_agent_profile_is_scoped_to_invocation(
         assert os.environ["HF_PROFILE"] == "other"
         assert get_token() == "hf_other"
     assert (tmp_path / "token").read_text() == "hf_active"
+
+
+def test_profile_alone_starts_an_interactive_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[AgentRunRequest] = []
+    monkeypatch.setattr(go, "run_request", captured.append)
+    result = CliRunner().invoke(app, ["--agent-profile", "work"])
+    assert result.exit_code == 0, result.output
+    (request,) = captured
+    assert request.is_repl
 
 
 @pytest.mark.parametrize("name", ["unknown", "   "])

@@ -693,10 +693,6 @@ class UsageAccumulator(BaseModel):
         if (turn.prompt.cache_read or 0) > 0 or (turn.prompt.cache_write or 0) > 0:
             self.last_cache_activity_time = turn.timestamp
 
-    def count_tools(self, tool_calls: int) -> None:
-        if self.turns:
-            self.turns[-1].tool_calls = tool_calls
-
     def record_timing(self, timing: InferenceTiming, *, start_index: int) -> None:
         """Attach request timing to the final attempt recorded since ``start_index``."""
         if len(self.turns) > start_index:

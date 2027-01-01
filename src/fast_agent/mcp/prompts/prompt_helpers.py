@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 from mcp_types import PromptMessage
 
-from fast_agent.mcp.helpers.content_helpers import get_text
+from fast_agent.mcp.helpers.content_blocks import get_text, iter_text
 
 if TYPE_CHECKING:
     from fast_agent.types import PromptMessageExtended
@@ -23,21 +23,7 @@ class MessageContent:
 
     @staticmethod
     def get_first_text(message: "PromptMessage | PromptMessageExtended") -> str | None:
-        """
-        Get the first available text content from a message.
-
-        Args:
-            message: A PromptMessage or PromptMessageExtended
-
-        Returns:
-            First text content or None if no text content exists
-        """
+        """Return None, not a display placeholder, when no block has text."""
         if isinstance(message, PromptMessage):
             return get_text(message.content)
-
-        for content in message.content:
-            text = get_text(content)
-            if text is not None:
-                return text
-
-        return None
+        return next(iter_text(message.content), None)

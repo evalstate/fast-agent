@@ -6,6 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from fast_agent.command_actions.config import normalize_plugin_command_name
+from fast_agent.commands.command_catalog import SESSION_SHORTCUTS
 from fast_agent.commands.mcp_command_intents import (
     MCP_TOP_LEVEL_ACTIONS,
     is_mcp_server_name_action,
@@ -775,14 +776,6 @@ def _parse_save_history_alias(remainder: str) -> SaveHistoryCommand:
     return SaveHistoryCommand(filename=_parse_history_alias_filename(remainder))
 
 
-def _parse_resume_alias(remainder: str) -> ResumeSessionCommand:
-    return ResumeSessionCommand(session_id=_parse_single_alias_value(remainder))
-
-
-def _parse_rename_alias(remainder: str) -> TitleSessionCommand:
-    return TitleSessionCommand(title=_parse_single_alias_value(remainder) or "")
-
-
 def _parse_fast_alias(remainder: str) -> ModelFastCommand:
     return ModelFastCommand(value=_parse_single_alias_value(remainder))
 
@@ -812,8 +805,6 @@ _SLASH_ALIAS_PARSERS: dict[str, _SlashAliasParser] = {
     "save": _parse_save_history_alias,
     "load_history": _parse_load_history_alias,
     "load": _parse_load_history_alias,
-    "resume": _parse_resume_alias,
-    "rename": _parse_rename_alias,
     "fast": _parse_fast_alias,
 }
 
@@ -822,6 +813,9 @@ def _parse_slash_alias_command(
     cmd: str,
     remainder: str,
 ) -> str | CommandPayload | None:
+    shortcut = SESSION_SHORTCUTS.get(cmd)
+    if shortcut is not None:
+        return _SESSION_PAYLOAD_FACTORIES[shortcut.action](_parse_single_alias_value(remainder))
     alias_parser = _SLASH_ALIAS_PARSERS.get(cmd)
     if alias_parser is not None:
         return alias_parser(remainder)

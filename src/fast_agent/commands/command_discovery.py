@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, NotRequired, TypedDict, TypeVar
 
 from fast_agent.commands.command_catalog import (
     COMMAND_SPECS,
+    SESSION_SHORTCUTS,
     SKILLS_ADD_SELECTOR,
     CommandActionSpec,
     get_command_spec,
@@ -413,8 +414,15 @@ _SIMPLE_DISCOVERY_COMMANDS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = 
     ("prompts", "List prompt templates", "/prompts", ("/prompts",)),
     ("status", "Show runtime status", "/status", ("/status",)),
     ("reload", "Reload agent definitions", "/reload", ("/reload",)),
-    ("rename", "Shortcut for /session title", "/rename <text>", ("/rename Sprint Notes",)),
-    ("resume", "Shortcut for /session resume", "/resume [session-id|number]", ("/resume 1",)),
+    *(
+        (
+            name,
+            f"Shortcut for /session {shortcut.action}",
+            f"/{name} {shortcut.argument_hint}",
+            (f"/{name} {shortcut.example}",),
+        )
+        for name, shortcut in SESSION_SHORTCUTS.items()
+    ),
     ("usage", "Token/cost summary", "/usage", ("/usage",)),
     ("system", "Show resolved instruction", "/system", ("/system",)),
     ("markdown", "Show markdown buffer", "/markdown", ("/markdown",)),

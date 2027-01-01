@@ -112,6 +112,7 @@ from fast_agent.ui.live.sheets import WorkbenchSheetWidget
 from fast_agent.ui.live.status_bar import format_stdio_retry_status, render_startup_status_bar
 from fast_agent.ui.live.styles import cycle_disclosure_level, resolve_style, view_mode_toast
 from fast_agent.ui.live.terminal_interaction import terminal_app_session
+from fast_agent.ui.live.transcript_reconciler import TranscriptTurnReconciler
 from fast_agent.ui.live.turn_supervisor import TurnOwner
 from fast_agent.ui.live.widgets import (
     AssistantProseWidget,
@@ -712,12 +713,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
         # Key replaceable rows here, not by DOM id: their predecessors can still
         # be awaiting Textual removal when a window change brings them back.
         self._notice_widgets: dict[str, LifecycleWhisperWidget] = {}
-        self._turn_containers: dict[str, TranscriptTurnContainer] = {}
-        self._sealed_synced_turn_ids: set[str] = set()
+        self._turn_reconciler = TranscriptTurnReconciler()
         self._cleared_notice_ids: set[str] = set()
         self._cleared_turn_ids: set[str] = set()
-        self._last_sync_turn_ids: tuple[str, ...] = ()
-        self._last_sync_first_visible_turn_id: str | None = None
         self._dom_window_turns: int = self.DEFAULT_DOM_WINDOW_TURNS
         self._dom_window_nodes: int = self.DEFAULT_DOM_WINDOW_NODES
         self._expanded_during_turn: str | None = None
@@ -1554,9 +1552,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
             self._refresh_header_and_phase()
             active = self.store.active_turn
             if active is not None:
-                container = self._turn_containers.get(active.turn_id)
-                if container is not None:
-                    container.tick_active(self._tick)
+                self._turn_reconciler.tick_turn(active.turn_id, self._tick)
         elif self.store.world.stdio_startups and not self._connecting:
             # Slash commands and sheet effects can leave the turn phase idle.
             if self._w_keybar is not None:
@@ -1623,13 +1619,13 @@ class WorkbenchApp(FullscreenApp[str | None]):
                     turn_nodes = cached[1]
                 else:
                     turn_nodes = turn_dom_node_budget(turn)
-                    self._sealed_synced_turn_ids.discard(turn.turn_id)
+                    self._turn_reconciler.invalidate_sealed(turn.turn_id)
                 self._sealed_dom_budgets[turn.turn_id] = (identity, turn_nodes)
             is_active = active_turn_id is not None and turn.turn_id == active_turn_id
             # Keep explicitly revealed history through growth and sealing of
             # the current turn. Resume normal eviction on the next turn.
-            revealed = (
-                self._expanded_during_turn is not None and turn.turn_id in self._turn_containers
+            revealed = self._expanded_during_turn is not None and self._turn_reconciler.has_turn(
+                turn.turn_id
             )
             must_include = (not selected_rev) or is_active or revealed
             if not must_include:
@@ -1641,11 +1637,8 @@ class WorkbenchApp(FullscreenApp[str | None]):
                     # to a quarter page of newer turns beside one existing tree.
                     # Never mount extra history or depend on the current F3 mode.
                     grace_nodes = min(max_nodes, self.DEFAULT_DOM_WINDOW_NODES) // 4
-                    container = self._turn_containers.get(turn.turn_id)
-                    if (
-                        node_budget_used <= grace_nodes
-                        and container is not None
-                        and container.turn is turn
+                    if node_budget_used <= grace_nodes and self._turn_reconciler.is_turn_mounted(
+                        turn
                     ):
                         selected_rev.append(turn)
                     break
@@ -1682,7 +1675,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
                 if turn.turn_id in self._cleared_turn_ids:
                     continue
                 required += turn_dom_node_budget(turn)
-                if turn.turn_id not in self._turn_containers:
+                if not self._turn_reconciler.has_turn(turn.turn_id):
                     break
             self._dom_window_nodes = max(self._dom_window_nodes, required)
         self.sync_from_store()
@@ -1730,29 +1723,15 @@ class WorkbenchApp(FullscreenApp[str | None]):
         windowed_turns, hidden_earlier_count = self._select_windowed_turns(visible_turns)
 
         first_visible_turn_id = visible_turns[0].turn_id if visible_turns else None
-        current_turn_ids = tuple(t.turn_id for t in windowed_turns)
-        turn_by_id = {t.turn_id: t for t in windowed_turns}
-        retained_prev = tuple(tid for tid in self._last_sync_turn_ids if tid in turn_by_id)
-        retained_curr = tuple(tid for tid in current_turn_ids if tid in self._turn_containers)
-        if retained_prev != retained_curr:
-            self._sealed_synced_turn_ids.clear()
-        elif (
-            first_visible_turn_id != self._last_sync_first_visible_turn_id
-            and first_visible_turn_id is not None
-        ):
-            self._sealed_synced_turn_ids.discard(first_visible_turn_id)
-        self._last_sync_turn_ids = current_turn_ids
-        self._last_sync_first_visible_turn_id = first_visible_turn_id
 
         live_notice_ids = {n.item_id for n in visible_notices}
         for nid in list(self._notice_widgets):
             if nid not in live_notice_ids:
                 self._notice_widgets.pop(nid).remove()
-        for tid in list(self._turn_containers):
-            existing_turn = turn_by_id.get(tid)
-            if existing_turn is None or self._turn_containers[tid].turn is not existing_turn:
-                self._turn_containers.pop(tid).remove()
-                self._sealed_synced_turn_ids.discard(tid)
+        first_existing_turn = self._turn_reconciler.prepare(
+            windowed_turns,
+            first_visible_turn_id=first_visible_turn_id,
+        )
 
         if hidden_earlier_count > 0:
             if self._earlier_banner is None:
@@ -1768,13 +1747,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._sync_startup_screen(scroll)
         if self._startup_screen is not None:
             self._startup_screen.set_class(bool(visible_notices), "-with-notices")
-
-        first_existing_turn: TranscriptTurnContainer | None = None
-        for turn in windowed_turns:
-            existing = self._turn_containers.get(turn.turn_id)
-            if existing is not None:
-                first_existing_turn = existing
-                break
 
         for notice in visible_notices:
             existing_notice = self._notice_widgets.get(notice.item_id)
@@ -1793,48 +1765,13 @@ class WorkbenchApp(FullscreenApp[str | None]):
             else:
                 existing_notice.refresh_from_item(notice, disclosure=self.disclosure)
 
-        older_mounts: list[tuple[TurnRecord, TranscriptTurnContainer, str | None]] = []
-        newer_mounts: list[tuple[TurnRecord, TranscriptTurnContainer, str | None]] = []
-        seen_existing = False
-        to_sync: list[tuple[TurnRecord, TranscriptTurnContainer, str | None]] = []
-
-        for w_idx, turn in enumerate(windowed_turns):
-            store_idx = hidden_earlier_count + w_idx
-            model_lbl = self.store.world.model if store_idx == 0 else None
-            container = self._turn_containers.get(turn.turn_id)
-            if container is not None:
-                seen_existing = True
-                if turn.ended_at is not None and turn.turn_id in self._sealed_synced_turn_ids:
-                    if container.disclosure == self.disclosure or container.try_sync_receipts(
-                        self.disclosure, model_lbl
-                    ):
-                        continue
-                to_sync.append((turn, container, model_lbl))
-                continue
-            container = TranscriptTurnContainer(
-                turn,
-                disclosure=self.disclosure,
-                model_label=model_lbl,
-            )
-            self._turn_containers[turn.turn_id] = container
-            if first_existing_turn is not None and not seen_existing:
-                older_mounts.append((turn, container, model_lbl))
-            else:
-                newer_mounts.append((turn, container, model_lbl))
-
-        if older_mounts:
-            scroll.mount(*(c for _, c, _ in older_mounts), before=first_existing_turn)
-            to_sync = older_mounts + to_sync
-        if newer_mounts:
-            scroll.mount(*(c for _, c, _ in newer_mounts))
-            to_sync.extend(newer_mounts)
-
-        for turn, container, model_lbl in to_sync:
-            container.sync_turn(turn, disclosure=self.disclosure, model_label=model_lbl)
-            if turn.ended_at is not None:
-                self._sealed_synced_turn_ids.add(turn.turn_id)
-            else:
-                self._sealed_synced_turn_ids.discard(turn.turn_id)
+        self._turn_reconciler.sync_turns(
+            scroll,
+            windowed_turns,
+            hidden_earlier_count=hidden_earlier_count,
+            disclosure=self.disclosure,
+            first_turn_model_label=self.store.world.model,
+        )
 
         if self._sticky_bottom:
             scroll.anchor()

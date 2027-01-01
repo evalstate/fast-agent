@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from typer.testing import CliRunner
 
-from fast_agent.cli import main as cli_main
+from fast_agent.cli import __main__ as cli_main
 from fast_agent.cli.commands import discover as discover_cli
 from fast_agent.cli.plugin_offer import offer_recommended_plugins
 from fast_agent.commands.command_catalog import get_command_action_spec, get_command_spec
@@ -295,9 +296,25 @@ def test_plugin_offer_skips_prompt_when_only_discover_is_in_bundle(tmp_path: Pat
 # --- 5. Native CLI tests ---
 
 
-def test_lazy_subcommand_registration() -> None:
-    assert cli_main.LAZY_SUBCOMMANDS["discover"] == "fast_agent.cli.commands.discover:app"
-    assert "discover" in cli_main.LAZY_SUBCOMMAND_HELP
+@pytest.mark.parametrize(
+    "value", ["--serve", "--live=off", "-xx", "--image-gen=a", "--local", "--model"]
+)
+def test_console_preserves_discover_query_values(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    queries = []
+
+    async def execute(options: DiscoverCommandOptions, **kwargs: Any) -> DiscoverySnapshot:
+        queries.append(options.query)
+        return DiscoverySnapshot(mode="search", target="https://registry.example", query=value)
+
+    monkeypatch.setattr(discover_cli, "execute_discover_options", execute)
+    monkeypatch.setattr(sys, "argv", ["fast-agent", "discover", "--query", value, "--json"])
+    with pytest.raises(SystemExit) as exit_info:
+        cli_main.main()
+
+    assert exit_info.value.code == 0
+    assert queries == [value]
 
 
 def test_cli_discover_json_mode_and_options_forwarding(monkeypatch: pytest.MonkeyPatch) -> None:

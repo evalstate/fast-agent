@@ -48,7 +48,7 @@ Hugging Face cache. To allow the download explicitly, add
 ```bash
 fast-agent export latest \
   --privacy-filter \
-  --download-privacy-filter \
+  --download-privacy-filter
 ```
 
 The default model download [`openai/privacy-filter`](https://huggingface.co/openai/privacy-filter) is about 1 GB. Future exports reuse the cached files.

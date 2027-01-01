@@ -819,7 +819,7 @@ fast-agent does not take its first message as a positional argument
 send the task once it reports `idle`:
 
 ```bash
-hc run --bg --name helper fast-agent
+hc run --bg --name helper -- fast-agent go
 hc wait helper
 hc send helper "Review src/x.py and report with hc send $HC_TERMINAL_ID"
 ```

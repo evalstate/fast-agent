@@ -1,24 +1,27 @@
-import inspect
+from unittest.mock import Mock
 
 import pytest
 import typer
 from typer._click.core import ParameterSource
 from typer.core import TyperCommand
+from typer.testing import CliRunner
 
 from fast_agent.cli.commands import go as go_command
 from fast_agent.cli.commands import serve as serve_command
 
 
-def test_serve_http_host_defaults_to_loopback() -> None:
-    host_default = inspect.signature(serve_command.serve).parameters["host"].default
-
-    assert host_default.default == "127.0.0.1"
-
-
-def test_serve_a2a_host_defaults_to_loopback() -> None:
-    host_default = inspect.signature(serve_command.serve_a2a).parameters["host"].default
-
-    assert host_default.default == "127.0.0.1"
+@pytest.mark.parametrize(("args", "host"), [([], "127.0.0.1"), (["--host", "0.0.0.0"], "0.0.0.0")])
+def test_serve_http_defaults_to_loopback_unless_overridden(
+    monkeypatch: pytest.MonkeyPatch, args: list[str], host: str
+) -> None:
+    run = Mock()
+    monkeypatch.setattr(serve_command, "run_request", run)
+    result = CliRunner().invoke(serve_command.app, [*args, "--model", "passthrough", "--no-home"])
+    assert result.exit_code == 0, result.output
+    run.assert_called_once()
+    request = run.call_args.args[0]
+    assert request.transport == "http"
+    assert request.host == host
 
 
 def test_serve_security_warnings_for_wildcard_host() -> None:

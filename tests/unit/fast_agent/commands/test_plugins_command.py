@@ -9,7 +9,6 @@ from typer.testing import CliRunner
 from fast_agent.cards import service as card_service
 from fast_agent.cli.commands import cards as cards_command
 from fast_agent.cli.commands import plugins as plugins_command
-from fast_agent.cli.main import LAZY_SUBCOMMANDS
 from fast_agent.cli.main import app as cli_app
 from fast_agent.commands.context import CommandContext, NonInteractiveCommandIOBase
 from fast_agent.commands.handlers import cards_manager as cards_handlers
@@ -304,10 +303,6 @@ def _write_marketplace_with_pack_source_url_and_plugin(
         ),
         encoding="utf-8",
     )
-
-
-def test_plugins_lazy_subcommand_registered() -> None:
-    assert LAZY_SUBCOMMANDS["plugins"] == "fast_agent.cli.commands.plugins:app"
 
 
 @pytest.mark.parametrize(

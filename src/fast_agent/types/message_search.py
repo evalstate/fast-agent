@@ -20,7 +20,7 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING, Final, Literal
 
-from fast_agent.mcp.helpers.content_helpers import get_text
+from fast_agent.mcp.helpers.content_blocks import iter_text
 
 if TYPE_CHECKING:
     from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
@@ -220,7 +220,7 @@ def _iter_matches(
 
 
 def _content_texts(contents) -> list[str]:
-    return [text for content in contents if (text := get_text(content))]
+    return [text for text in iter_text(contents) if text]
 
 
 def _extract_searchable_text(

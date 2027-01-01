@@ -18,7 +18,7 @@ from fast_agent.a2a.connect import (
 from fast_agent.cli.command_support import ensure_context_object
 from fast_agent.cli.constants import MODEL_PICKER_SENTINEL
 from fast_agent.cli.home_helpers import resolve_workspace_and_home_options
-from fast_agent.cli.prompt_argument_hint import PromptArgumentHintGroup
+from fast_agent.cli.routing import GoGroup
 from fast_agent.cli.runtime.request_builders import (
     DEFAULT_AGENT_CARDS_DIR as _DEFAULT_AGENT_CARDS_DIR,
 )
@@ -61,15 +61,16 @@ DEFAULT_TOOL_CARDS_DIR = _DEFAULT_TOOL_CARDS_DIR
 
 
 app = typer.Typer(
-    cls=PromptArgumentHintGroup,
+    cls=GoGroup,
+    subcommand_metavar="",
     help="Run an interactive agent directly from the command line without creating an agent.py file",
-    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
     add_completion=False,
 )
 local_app = typer.Typer(
-    cls=PromptArgumentHintGroup,
+    cls=GoGroup,
+    subcommand_metavar="",
     help="Connect directly to a running local llama.cpp server (shorthand for 'go --local')",
-    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+    context_settings={"default_map": {"local": True}},
     add_completion=False,
 )
 
@@ -761,7 +762,7 @@ def go(
     auth: str | None = CommonAgentOptions.auth(),
     client_metadata_url: str | None = CommonAgentOptions.client_metadata_url(),
     mcp_protocol: McpProtocolOption | None = CommonAgentOptions.mcp_protocol(),
-    model: str | None = CommonAgentOptions.model(),
+    model: str | None = CommonAgentOptions.model(picker=True),
     agent_profile: str | None = CommonAgentOptions.agent_profile(),
     model_profile: str | None = CommonAgentOptions.model_profile(),
     local: bool = typer.Option(
@@ -874,7 +875,8 @@ def go(
     resume: str | None = typer.Option(
         None,
         "--resume",
-        help="Resume the last session or the specified session id",
+        metavar="[ID]",
+        help="Resume the specified session, or the latest one if no ID is given.",
     ),
     workspace: Path | None = CommonAgentOptions.workspace(),
     home: Path | None = CommonAgentOptions.home(),
@@ -931,6 +933,7 @@ def go(
         raise typer.Exit(1)
 
     apply_agent_profile(ctx, agent_profile)
+    quiet = quiet or bool(ctx.parent and ctx.parent.params.get("quiet"))
     one_shot = message is not None or prompt_file is not None
     if herdr_worker_parent is not None:
         herdr_worker_parent = herdr_worker_parent.strip()

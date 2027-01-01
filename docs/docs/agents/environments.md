@@ -37,17 +37,15 @@ The easiest way to configure environments is to prompt **`fast-agent`**:
 ```bash
 # container
 fast-agent -xx \
--m "configure a docker execution environment (ubuntu) named docker-env " \
-" with a read only mount of the current working directory. make it the default" \
---model codexplan
+  -m "Configure an Ubuntu Docker environment named docker-env with a read-only mount of the current directory. Make it the default." \
+  --model codexplan
 ```
 
 ```bash
 # hf sandbox
-fast-agent -xx --url https://huggingface.co/mcp?bouquet=files \
--m "i want to set up an execution environment (hf sandbox) with my most " \
-" recent dataset attached" \
---model codexplan
+fast-agent -xx --url "https://huggingface.co/mcp?bouquet=files" \
+  -m "Set up an HF sandbox execution environment with my most recent dataset attached." \
+  --model codexplan
 ```
 
 ## Named environments

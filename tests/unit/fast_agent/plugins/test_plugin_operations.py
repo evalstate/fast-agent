@@ -9,7 +9,6 @@ from fast_agent.plugins import operations as plugin_operations
 from fast_agent.plugins.models import MarketplacePlugin
 from fast_agent.plugins.operations import (
     apply_plugin_updates,
-    check_plugin_updates,
     check_plugin_updates_in_roots,
     fetch_marketplace_plugins_with_source_sync,
     install_marketplace_plugin_sync,
@@ -198,7 +197,7 @@ def test_plugin_update_ignores_unrelated_repo_commit_when_plugin_tree_same(
     (repo / "README.md").write_text("unrelated change\n", encoding="utf-8")
     _commit_all(repo, "unrelated")
 
-    updates = check_plugin_updates(destination_root=destination_root)
+    updates = check_plugin_updates_in_roots(destination_roots=(destination_root,))
 
     assert len(updates) == 1
     assert updates[0].status == "up_to_date"
@@ -234,7 +233,7 @@ def test_plugin_install_from_manifest_path_tracks_whole_plugin_directory(
     )
     _commit_all(repo, "update command")
 
-    updates = check_plugin_updates(destination_root=destination_root)
+    updates = check_plugin_updates_in_roots(destination_roots=(destination_root,))
 
     assert len(updates) == 1
     assert updates[0].status == "update_available"
@@ -257,7 +256,7 @@ def test_plugin_update_reports_missing_local_repo_ref(tmp_path: Path) -> None:
     sidecar["repo_ref"] = "missing-ref"
     sidecar_path.write_text(json.dumps(sidecar), encoding="utf-8")
 
-    updates = check_plugin_updates(destination_root=destination_root)
+    updates = check_plugin_updates_in_roots(destination_roots=(destination_root,))
 
     assert len(updates) == 1
     assert updates[0].status == "source_ref_missing"
@@ -276,7 +275,7 @@ def test_plugin_update_reports_missing_local_source_path(tmp_path: Path) -> None
 
     (repo / "plugins" / "finder" / "plugin.yaml").unlink()
 
-    updates = check_plugin_updates(destination_root=destination_root)
+    updates = check_plugin_updates_in_roots(destination_roots=(destination_root,))
 
     assert len(updates) == 1
     assert updates[0].status == "source_path_missing"
@@ -300,7 +299,7 @@ def test_apply_plugin_update_refreshes_stale_source_state(tmp_path: Path) -> Non
         encoding="utf-8",
     )
     _commit_all(repo, "update plugin")
-    stale_updates = check_plugin_updates(destination_root=destination_root)
+    stale_updates = check_plugin_updates_in_roots(destination_roots=(destination_root,))
     assert stale_updates[0].status == "update_available"
 
     _git(repo, "rm", "-r", "plugins/finder")

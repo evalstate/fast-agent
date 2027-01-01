@@ -265,11 +265,11 @@ def test_replay_argv_preserves_flags_strips_resume_and_single_model_and_skips_un
         "sess-42",
     )
 
-    # Multi-model fan-out is preserved; bare -r is stripped.
+    # Multi-model fan-out is preserved; bare --resume is stripped.
     multi = build_cli_resume_command(
         req,
         "sess-42",
-        raw_argv=("fast-agent", "go", "--model", "sonnet,opus", "-r"),
+        raw_argv=("fast-agent", "go", "--model", "sonnet,opus", "--resume"),
         cwd=tmp_path,
     )
     assert multi is not None
@@ -294,6 +294,9 @@ def test_replay_argv_preserves_flags_strips_resume_and_single_model_and_skips_un
         ("fast-agent", "go", "--model-url", "https://host.example", "--model-api-key-env", "KEY"),
         ("fast-agent", "go", "--model-auth", "secret"),
         ("fast-agent", "go", "--auth", "bearer-secret"),
+        ("fast-agent", "--home", "local", "-xx", "--auth=bearer-secret"),
+        ("fast-agent", "--resume", "--model-auth=bearer-secret"),
+        ("fast-agent", "--unknown", "--auth", "bearer-secret"),
     ):
         assert build_cli_resume_command(req, "sess-42", raw_argv=bad_argv, cwd=tmp_path) is None
 
@@ -308,6 +311,37 @@ def test_replay_argv_preserves_flags_strips_resume_and_single_model_and_skips_un
             cwd=tmp_path,
         )
         is None
+    )
+
+
+def test_resume_replay_keeps_root_options_and_flag_like_values(tmp_path: Path) -> None:
+    command = build_cli_resume_command(
+        _make_request(workspace=tmp_path),
+        "sess-42",
+        raw_argv=(
+            "fast-agent",
+            "--home",
+            "local",
+            "--no-update-check",
+            "--instruction",
+            "--model",
+            "--resume",
+            "-xx",
+            "--model=original",
+        ),
+        cwd=tmp_path,
+    )
+    assert command is not None
+    assert command.argv[1:] == (
+        "--home",
+        "local",
+        "--no-update-check",
+        "go",
+        "--instruction",
+        "--model",
+        "-xx",
+        "--resume",
+        "sess-42",
     )
 
 

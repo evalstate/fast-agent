@@ -4,114 +4,50 @@ Prompt class for easily creating and working with MCP prompt content.
 This implementation is the canonical prompt helper for fast-agent runtime code.
 """
 
-from pathlib import Path
+from mcp_types import CallToolRequest, ContentBlock, PromptMessage
 
-from mcp_types import (
-    CallToolRequest,
-    ContentBlock,
-    PromptMessage,
-    ReadResourceResult,
-    ResourceContents,
-)
-
-from fast_agent.mcp.mcp_content import Assistant, MCPPrompt, User
+from fast_agent.mcp.mcp_content import MCPPrompt, PromptContentItem
 from fast_agent.mcp.message_roles import MessageRole
 from fast_agent.types import AssistantMessagePhase, LlmStopReason, PromptMessageExtended
 
 
+def _prompt_parts(
+    items: tuple[PromptContentItem, ...], role: MessageRole
+) -> tuple[MessageRole, list[ContentBlock]]:
+    """Re-role a single typed message, or take the first role from formatted inputs."""
+    if len(items) == 1:
+        item = items[0]
+        if isinstance(item, PromptMessage):
+            return role, [item.content]
+        if isinstance(item, PromptMessageExtended):
+            return role, item.content
+
+    messages = MCPPrompt(*items, role=role)
+    return (messages[0]["role"] if messages else role), [msg["content"] for msg in messages]
+
+
 class Prompt:
-    """
-    A helper class for working with MCP prompt content.
-
-    This class provides static methods to create:
-    - PromptMessage instances
-    - PromptMessageExtended instances
-    - Lists of messages for conversations
-
-    All methods intelligently handle various content types:
-    - Strings become TextContent
-    - Image file paths become ImageContent
-    - Other file paths become EmbeddedResource
-    - TextContent objects are used directly
-    - ImageContent objects are used directly
-    - EmbeddedResource objects are used directly
-    - Pre-formatted messages pass through unchanged
-    """
+    """Construct extended messages from text, files, resources, blocks or messages."""
 
     @classmethod
-    def user(
-        cls,
-        *content_items: str
-        | Path
-        | bytes
-        | dict
-        | ContentBlock
-        | ResourceContents
-        | ReadResourceResult
-        | PromptMessage
-        | PromptMessageExtended,
-    ) -> PromptMessageExtended:
-        """
-        Create a user PromptMessageExtended with various content items.
-        """
-        # Handle PromptMessage and PromptMessageExtended directly
-        if len(content_items) == 1:
-            item = content_items[0]
-            if isinstance(item, PromptMessage):
-                return PromptMessageExtended(role="user", content=[item.content])
-            if isinstance(item, PromptMessageExtended):
-                # Keep the content but change role to user
-                return PromptMessageExtended(role="user", content=item.content)
-
-        # Use the content factory for other types
-        messages = User(*content_items)
-        return PromptMessageExtended(role="user", content=[msg["content"] for msg in messages])
+    def user(cls, *content_items: PromptContentItem) -> PromptMessageExtended:
+        """Create a user message, replacing any input role."""
+        _, content = _prompt_parts(content_items, "user")
+        return PromptMessageExtended(role="user", content=content)
 
     @classmethod
     def assistant(
         cls,
-        *content_items: str
-        | Path
-        | bytes
-        | dict
-        | ContentBlock
-        | ResourceContents
-        | ReadResourceResult
-        | PromptMessage
-        | PromptMessageExtended,
+        *content_items: PromptContentItem,
         stop_reason: LlmStopReason | None = None,
         tool_calls: dict[str, CallToolRequest] | None = None,
         phase: AssistantMessagePhase | None = None,
     ) -> PromptMessageExtended:
-        """
-        Create an assistant PromptMessageExtended with various content items.
-        """
-        # Handle PromptMessage and PromptMessageExtended directly
-        if len(content_items) == 1:
-            item = content_items[0]
-            if isinstance(item, PromptMessage):
-                return PromptMessageExtended(
-                    role="assistant",
-                    content=[item.content],
-                    stop_reason=stop_reason,
-                    tool_calls=tool_calls,
-                    phase=phase,
-                )
-            if isinstance(item, PromptMessageExtended):
-                # Keep the content but change role to assistant
-                return PromptMessageExtended(
-                    role="assistant",
-                    content=item.content,
-                    stop_reason=stop_reason,
-                    tool_calls=tool_calls,
-                    phase=phase,
-                )
-
-        # Use the content factory for other types
-        messages = Assistant(*content_items)
+        """Create an assistant message with the supplied metadata."""
+        _, content = _prompt_parts(content_items, "assistant")
         return PromptMessageExtended(
             role="assistant",
-            content=[msg["content"] for msg in messages],
+            content=content,
             stop_reason=stop_reason,
             tool_calls=tool_calls,
             phase=phase,
@@ -119,36 +55,11 @@ class Prompt:
 
     @classmethod
     def message(
-        cls,
-        *content_items: str
-        | Path
-        | bytes
-        | dict
-        | ContentBlock
-        | ResourceContents
-        | ReadResourceResult
-        | PromptMessage
-        | PromptMessageExtended,
-        role: MessageRole = "user",
+        cls, *content_items: PromptContentItem, role: MessageRole = "user"
     ) -> PromptMessageExtended:
-        """
-        Create a PromptMessageExtended with the specified role and content items.
-        """
-        # Handle PromptMessage and PromptMessageExtended directly
-        if len(content_items) == 1:
-            item = content_items[0]
-            if isinstance(item, PromptMessage):
-                return PromptMessageExtended(role=role, content=[item.content])
-            if isinstance(item, PromptMessageExtended):
-                # Keep the content but change role as specified
-                return PromptMessageExtended(role=role, content=item.content)
-
-        # Use the content factory for other types
-        messages = MCPPrompt(*content_items, role=role)
-        return PromptMessageExtended(
-            role=messages[0]["role"] if messages else role,
-            content=[msg["content"] for msg in messages],
-        )
+        """Create a message, respecting a pre-formatted first item's role."""
+        resolved_role, content = _prompt_parts(content_items, role)
+        return PromptMessageExtended(role=resolved_role, content=content)
 
     @classmethod
     def conversation(cls, *messages) -> list[PromptMessage]:

@@ -6,7 +6,6 @@ import pytest
 from pydantic import ValidationError
 
 from fast_agent.llm.request_params import (
-    STRUCTURED_TOOL_POLICY_VALUES,
     RequestParams,
     is_structured_tool_policy,
     response_mode_to_tool_result_mode,
@@ -15,9 +14,9 @@ from fast_agent.llm.request_params import (
 )
 
 
-def test_is_structured_tool_policy_accepts_declared_values() -> None:
-    for value in STRUCTURED_TOOL_POLICY_VALUES:
-        assert is_structured_tool_policy(value)
+@pytest.mark.parametrize("value", ["auto", "always", "defer", "no_tools"])
+def test_is_structured_tool_policy_accepts_supported_values(value: str) -> None:
+    assert is_structured_tool_policy(value)
 
 
 def test_is_structured_tool_policy_rejects_unknown_values() -> None:

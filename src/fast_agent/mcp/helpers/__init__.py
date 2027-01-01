@@ -1,12 +1,10 @@
-"""
-Helper modules for working with MCP content (Fast Agent namespace).
+"""Public MCP block helpers. Only message conversion needs the extended message model."""
 
-This mirrors the legacy fast_agent.mcp.helpers API to provide a stable,
-cycle-free import path now that PromptMessageExtended lives in fast_agent.mcp.
-"""
+from typing import TYPE_CHECKING
 
-from .content_helpers import (
-    ensure_multipart_messages,
+from fast_agent import _lazy_export
+
+from .content_blocks import (
     get_image_data,
     get_resource_text,
     get_resource_uri,
@@ -15,10 +13,26 @@ from .content_helpers import (
     is_resource_content,
     is_resource_link,
     is_text_content,
-    normalize_to_extended_list,
     split_thinking_content,
     text_content,
 )
+
+if TYPE_CHECKING:
+    from .message_conversion import ensure_multipart_messages, normalize_to_extended_list
+
+_CONVERSION_EXPORTS = {
+    name: ("fast_agent.mcp.helpers.message_conversion", name)
+    for name in ("ensure_multipart_messages", "normalize_to_extended_list")
+}
+
+
+def __getattr__(name: str):
+    return _lazy_export(__name__, _CONVERSION_EXPORTS, name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
+
 
 __all__ = [
     "ensure_multipart_messages",

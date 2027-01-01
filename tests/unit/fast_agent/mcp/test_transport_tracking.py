@@ -10,9 +10,15 @@ from mcp_types import (
 from fast_agent.mcp.transport_tracking import ChannelEvent, ChannelName, TransportChannelMetrics
 
 
-def test_ping_response_not_counted_as_post_response():
+def test_ping_response_not_counted_as_post_response() -> None:
     metrics = TransportChannelMetrics()
-    metrics.register_ping_request(1)
+    metrics.record_event(
+        ChannelEvent(
+            channel="post-json",
+            event_type="message",
+            message=JSONRPCRequest(jsonrpc="2.0", id=1, method="ping"),
+        )
+    )
 
     message = JSONRPCResponse(jsonrpc="2.0", id=1, result={})
     metrics.record_event(
@@ -25,6 +31,7 @@ def test_ping_response_not_counted_as_post_response():
 
     snapshot = metrics.snapshot()
     assert snapshot.post_json is not None
+    assert snapshot.post_json.message_count == 2
     assert snapshot.post_json.response_count == 0
     assert snapshot.post_json.request_count == 0
     assert snapshot.post_json.notification_count == 0
@@ -259,31 +266,7 @@ def test_stdio_error_only_event_is_visible() -> None:
     assert snapshot.stdio.activity_buckets == ["none", "error"]
 
 
-def test_response_channel_ignores_requests_until_response_arrives() -> None:
-    metrics = TransportChannelMetrics()
-
-    metrics.record_event(
-        ChannelEvent(
-            channel="post-json",
-            event_type="message",
-            message=JSONRPCRequest(jsonrpc="2.0", id=42, method="tools/call"),
-        )
-    )
-
-    assert metrics.consume_response_channel(42) is None
-
-    metrics.record_event(
-        ChannelEvent(
-            channel="get",
-            event_type="message",
-            message=JSONRPCResponse(jsonrpc="2.0", id=42, result={}),
-        )
-    )
-
-    assert metrics.consume_response_channel(42) == "get"
-
-
-def test_response_channel_expires_old_attribution_without_losing_counts() -> None:
+def test_post_json_tracks_many_responses_without_losing_counts() -> None:
     metrics = TransportChannelMetrics()
     for request_id in range(2048):
         metrics.record_event(
@@ -294,14 +277,13 @@ def test_response_channel_expires_old_attribution_without_losing_counts() -> Non
             )
         )
 
-    assert metrics.consume_response_channel(0) is None
-    assert metrics.consume_response_channel(2047) == "post-json"
     channel = metrics.snapshot().post_json
     assert channel is not None
+    assert channel.message_count == 2048
     assert channel.response_count == 2048
 
 
-def test_response_channel_records_error_response() -> None:
+def test_jsonrpc_error_response_is_counted_as_response() -> None:
     metrics = TransportChannelMetrics()
 
     metrics.record_event(
@@ -316,7 +298,12 @@ def test_response_channel_records_error_response() -> None:
         )
     )
 
-    assert metrics.consume_response_channel(7) == "get"
+    channel = metrics.snapshot().get
+    assert channel is not None
+    assert channel.message_count == 1
+    assert channel.response_count == 1
+    assert channel.request_count == 0
+    assert channel.notification_count == 0
 
 
 @pytest.mark.parametrize(

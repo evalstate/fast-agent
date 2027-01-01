@@ -273,3 +273,14 @@ def test_command_discovery_includes_rename_alias() -> None:
     assert detail is not None
     assert "Shortcut for /session title" in detail
     assert "`/rename <text>`" in detail
+
+
+def test_command_discovery_includes_resume_alias() -> None:
+    index = render_commands_index_markdown()
+    detail = render_command_detail_markdown("resume")
+
+    assert "- `/resume`" in index
+    assert detail is not None
+    assert "Shortcut for /session resume" in detail
+    assert "`/resume [session-id|number]`" in detail
+    assert "`/resume 1`" in detail

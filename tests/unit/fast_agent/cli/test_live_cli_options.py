@@ -12,12 +12,6 @@ import typer
 from typer.testing import CliRunner
 
 from fast_agent.cli import __main__ as cli_main
-from fast_agent.cli.constants import (
-    GO_SPECIFIC_OPTIONS,
-    normalize_convenience_flag_args,
-    normalize_model_flag_args,
-    normalize_resume_flag_args,
-)
 from fast_agent.cli.runtime.program_resume import build_cli_resume_command, capture_cli_invocation
 from fast_agent.cli.runtime.request_builders import build_command_run_request
 from fast_agent.config import Settings, TUISettings
@@ -78,35 +72,27 @@ def _base_request_kwargs(**overrides: Any) -> dict[str, Any]:
     return base
 
 
-def test_live_options_in_go_specific_options() -> None:
-    assert "--live" in GO_SPECIFIC_OPTIONS
-    assert "--no-live" not in GO_SPECIFIC_OPTIONS
-    assert "--live-mode" in GO_SPECIFIC_OPTIONS
-
-
-def test_convenience_flag_normalization_for_live() -> None:
-    args = ["fast-agent", "--live=stream", "--shell"]
-    normalize_convenience_flag_args(args, start_index=1)
-    assert args == ["fast-agent", "--live", "--live-mode", "stream", "--shell"]
-
-    args2 = ["fast-agent", "--live=false"]
-    normalize_convenience_flag_args(args2, start_index=1)
-    assert args2 == ["fast-agent", "--live", "--live-mode", "false"]
-
-    args3 = ["fast-agent", "--live=workbench"]
-    normalize_convenience_flag_args(args3, start_index=1)
-    assert args3 == ["fast-agent", "--live", "--live-mode", "workbench"]
-
-    args4 = ["fast-agent", "--live=screen"]
-    normalize_convenience_flag_args(args4, start_index=1)
-    assert args4 == ["fast-agent", "--live", "--live-mode", "screen"]
-    req_screen = build_command_run_request(**_base_request_kwargs(live_mode="screen"))
-    assert req_screen.live is True
-    assert req_screen.live_mode == "fullscreen"
-
-    req_reflow = build_command_run_request(**_base_request_kwargs(live_mode="reflow"))
-    assert req_reflow.live is True
-    assert req_reflow.live_mode == "fullscreen"
+@pytest.mark.parametrize(
+    ("args", "mode"),
+    [
+        (["--live=stream"], "scrollback"),
+        (["--live=screen"], "fullscreen"),
+        (["--live-mode", "reflow"], "fullscreen"),
+        (["--live=on"], None),
+        (["--model", "--live=workbench"], "fullscreen"),
+    ],
+)
+def test_implicit_go_live_options(
+    monkeypatch: pytest.MonkeyPatch, args: list[str], mode: str | None
+) -> None:
+    run = Mock()
+    monkeypatch.setattr("fast_agent.cli.commands.go.run_request", run)
+    result = CliRunner().invoke(cli_main.app, [*args, "--no-home"])
+    assert result.exit_code == 0, result.output
+    run.assert_called_once()
+    request = run.call_args.args[0]
+    assert request.live is True
+    assert request.live_mode == mode
 
 
 def test_build_command_run_request_live_validation() -> None:
@@ -323,96 +309,15 @@ async def test_use_live_elicitation_prompt_intercepts_elicitation() -> None:
 
 
 @pytest.mark.parametrize(
-    ("argv", "expected"),
-    [
-        (
-            ["fast-agent", "--message", "--live=off"],
-            ["fast-agent", "--message", "--live=off"],
-        ),
-        (
-            ["fast-agent", "--message", "--live=stream"],
-            ["fast-agent", "--message", "--live=stream"],
-        ),
-        (
-            ["fast-agent", "-m", "--live=on"],
-            ["fast-agent", "-m", "--live=on"],
-        ),
-        (
-            ["fast-agent", "-m", "-xx"],
-            ["fast-agent", "-m", "-xx"],
-        ),
-        (
-            ["fast-agent", "-qm", "--live=off"],
-            ["fast-agent", "-qm", "--live=off"],
-        ),
-        (
-            ["fast-agent", "--prompt-file", "--live=screen"],
-            ["fast-agent", "--prompt-file", "--live=screen"],
-        ),
-        (
-            ["fast-agent", "--message", "--image-gen=foo"],
-            ["fast-agent", "--message", "--image-gen=foo"],
-        ),
-        (
-            ["fast-agent", "--message", "--live=off", "--live=stream"],
-            ["fast-agent", "--message", "--live=off", "--live", "--live-mode", "stream"],
-        ),
-        (
-            ["fast-agent", "--message=--live=off", "--live=stream"],
-            ["fast-agent", "--message=--live=off", "--live", "--live-mode", "stream"],
-        ),
-        (
-            ["fast-agent", "-m--live=off", "--live=stream"],
-            ["fast-agent", "-m--live=off", "--live", "--live-mode", "stream"],
-        ),
-        (
-            ["fast-agent", "--", "--live=off"],
-            ["fast-agent", "--", "--live=off"],
-        ),
-        (
-            ["fast-agent", "--resume", "--live=off"],
-            ["fast-agent", "--resume", "--live", "--live-mode", "off"],
-        ),
-        (
-            ["fast-agent", "--model", "--live=stream"],
-            ["fast-agent", "--model", "--live", "--live-mode", "stream"],
-        ),
-    ],
-)
-def test_convenience_flag_normalization_skips_option_values(
-    argv: list[str],
-    expected: list[str],
-) -> None:
-    args = list(argv)
-    normalize_convenience_flag_args(args, start_index=1)
-    assert args == expected
-
-
-def test_resume_and_model_normalizers_skip_option_values_and_double_dash() -> None:
-    resume_value_args = ["fast-agent", "go", "--message", "--resume"]
-    normalize_resume_flag_args(resume_value_args, start_index=1)
-    assert resume_value_args == ["fast-agent", "go", "--message", "--resume"]
-
-    resume_after_dash = ["fast-agent", "go", "--", "--resume"]
-    normalize_resume_flag_args(resume_after_dash, start_index=1)
-    assert resume_after_dash == ["fast-agent", "go", "--", "--resume"]
-
-    model_value_args = ["fast-agent", "go", "--message", "--model"]
-    normalize_model_flag_args(model_value_args, start_index=1)
-    assert model_value_args == ["fast-agent", "go", "--message", "--model"]
-
-    model_after_dash = ["fast-agent", "go", "--", "--model"]
-    normalize_model_flag_args(model_after_dash, start_index=1)
-    assert model_after_dash == ["fast-agent", "go", "--", "--model"]
-
-
-@pytest.mark.parametrize(
     ("argv", "expected_message", "expected_prompt_file"),
     [
         (["fast-agent", "--message", "--live=off", "--no-home"], "--live=off", None),
         (["fast-agent", "--message", "--live=stream", "--no-home"], "--live=stream", None),
         (["fast-agent", "-m", "--live=on", "--no-home"], "--live=on", None),
         (["fast-agent", "-m", "-xx", "--no-home"], "-xx", None),
+        (["fast-agent", "-qm", "--live=off", "--no-home"], "--live=off", None),
+        (["fast-agent", "-m--live=off", "--no-home"], "--live=off", None),
+        (["fast-agent", "--message=--image-gen=foo", "--no-home"], "--image-gen=foo", None),
         (["fast-agent", "--prompt-file", "--live=screen", "--no-home"], None, "--live=screen"),
         (["fast-agent", "--message", "--resume", "--no-home"], "--resume", None),
         (["fast-agent", "--message", "--model", "--no-home"], "--model", None),

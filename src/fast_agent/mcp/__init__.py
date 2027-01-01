@@ -1,15 +1,4 @@
-"""
-MCP utilities and types for fast-agent.
-
-Public API:
-- `FastAgent`: main application facade (compatibility re-export).
-- `Prompt`: helper for constructing MCP prompts/messages.
-- `PromptMessageExtended`: canonical message container used internally by providers.
-- Helpers from `fast_agent.mcp.helpers` (re-exported for convenience).
-
-Note: Backward compatibility for legacy `PromptMessageMultipart` imports is handled
-via `fast_agent.mcp.prompt_message_multipart`, which subclasses `PromptMessageExtended`.
-"""
+"""MCP utilities, prompt construction and public block and message helpers."""
 
 from importlib import import_module
 from typing import TYPE_CHECKING, Any

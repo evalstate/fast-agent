@@ -438,7 +438,7 @@ async def test_get_capabilities_returns_none_when_initialize_raises(monkeypatch)
 
 
 # ---------------------------------------------------------------------------
-# _fetch_server_tools — error propagation
+# _fetch_server_tools_snapshot — error propagation
 # ---------------------------------------------------------------------------
 
 
@@ -458,7 +458,7 @@ async def test_fetch_server_tools_reraises_infrastructure_error() -> None:
         execute_error=AttributeError("broken transport"),
     )
     with pytest.raises(AttributeError, match="broken transport"):
-        await aggregator._fetch_server_tools("broken")
+        await aggregator._fetch_server_tools_snapshot("broken")
 
 
 @pytest.mark.asyncio
@@ -470,8 +470,9 @@ async def test_fetch_server_tools_returns_empty_for_mcp_error() -> None:
             ErrorData(code=METHOD_NOT_FOUND_ERROR_CODE, message="Method not found")
         ),
     )
-    tools = await aggregator._fetch_server_tools("no-tools")
-    assert tools == []
+    snapshot = await aggregator._fetch_server_tools_snapshot("no-tools")
+    assert snapshot.tools == []
+    assert snapshot.is_partial is False
 
 
 @pytest.mark.asyncio
@@ -481,8 +482,9 @@ async def test_fetch_server_tools_returns_empty_for_not_implemented_error() -> N
         "legacy",
         execute_error=NotImplementedError("list_tools not supported"),
     )
-    tools = await aggregator._fetch_server_tools("legacy")
-    assert tools == []
+    snapshot = await aggregator._fetch_server_tools_snapshot("legacy")
+    assert snapshot.tools == []
+    assert snapshot.is_partial is False
 
 
 @pytest.mark.asyncio
@@ -493,8 +495,9 @@ async def test_fetch_server_tools_returns_empty_for_method_not_found_message() -
         "msg-only",
         execute_error=_make_mcp_error_none_code("Method not found on this server"),
     )
-    tools = await aggregator._fetch_server_tools("msg-only")
-    assert tools == []
+    snapshot = await aggregator._fetch_server_tools_snapshot("msg-only")
+    assert snapshot.tools == []
+    assert snapshot.is_partial is False
 
 
 @pytest.mark.asyncio
@@ -506,7 +509,7 @@ async def test_fetch_server_tools_reraises_non_probe_mcp_error() -> None:
         execute_error=McpError.from_error_data(ErrorData(code=-32600, message="Invalid request")),
     )
     with pytest.raises(McpError):
-        await aggregator._fetch_server_tools("bad-req")
+        await aggregator._fetch_server_tools_snapshot("bad-req")
 
 
 @pytest.mark.asyncio
@@ -522,8 +525,9 @@ async def test_fetch_server_tools_nonpersistent_success() -> None:
             ]
         ),
     )
-    tools = await aggregator._fetch_server_tools("fs")
-    assert [t.name for t in tools] == ["read_file", "write_file"]
+    snapshot = await aggregator._fetch_server_tools_snapshot("fs")
+    assert [t.name for t in snapshot.tools] == ["read_file", "write_file"]
+    assert snapshot.is_partial is False
 
 
 @pytest.mark.asyncio
@@ -535,7 +539,7 @@ async def test_fetch_server_tools_reraises_mcp_error_when_tools_advertised() -> 
         execute_error=McpError.from_error_data(ErrorData(code=-32600, message="Invalid request")),
     )
     with pytest.raises(McpError):
-        await aggregator._fetch_server_tools("broken")
+        await aggregator._fetch_server_tools_snapshot("broken")
 
 
 # ---------------------------------------------------------------------------
