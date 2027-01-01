@@ -23,14 +23,17 @@ from mcp_types import (
     CompleteResult,
     ContentBlock,
     DiscoverResult,
+    EmptyResult,
     GetPromptResult,
     InputRequiredResult,
     ListPromptsResult,
     ListResourcesResult,
     ListResourceTemplatesResult,
     ListToolsResult,
+    PingRequest,
     PromptReference,
     ReadResourceResult,
+    RequestParams,
     RequestParamsMeta,
     ResourceTemplateReference,
     TextContent,
@@ -381,8 +384,11 @@ class MCPClientConnection:
 
     async def ping(self, read_timeout_seconds: float | None = None) -> object:
         """Send a legacy health ping; modern runtimes never call this."""
-        del read_timeout_seconds
-        return await self.client.session.send_ping()
+        return await self.client.session.send_request(
+            PingRequest(params=RequestParams()),
+            EmptyResult,
+            request_read_timeout_seconds=read_timeout_seconds,
+        )
 
     def seed_tool_listing(
         self,
