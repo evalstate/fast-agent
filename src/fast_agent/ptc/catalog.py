@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from fast_agent.ptc.search import SearchDocument
     from fast_agent.ptc.stubs import PtcFunction
 
+MAX_HELPER_NAMES: Final = 256
 PTC_SEARCH_EXTRA_THRESHOLD: Final = 3
 """Legacy extra-function count threshold (superseded by PTC_SEARCH_EXTRA_BYTE_THRESHOLD)."""
 PTC_SEARCH_EXTRA_BYTE_THRESHOLD: Final = 32_768
@@ -72,6 +73,8 @@ class PtcBindings:
 
     functions: dict[str, ToolRoute]
     listed: dict[str, ToolRoute]
+    # Reservations only, never a source of callable definitions.
+    helper_names: tuple[str, ...] = ()
 
 
 def unavailable_tool_message(name: str) -> str:
@@ -107,6 +110,7 @@ class PtcNameLedger:
         self._names: dict[ToolRoute, str] = {}
         self._identities: dict[str, ToolRoute] = {}
         self.listed: dict[str, ToolRoute] = {}
+        self.helper_names: set[str] = set()
 
     def allocate(
         self,
@@ -137,16 +141,41 @@ class PtcNameLedger:
         return name
 
     def snapshot(self) -> PtcBindings:
-        return PtcBindings(self._identities.copy(), self.listed.copy())
+        return PtcBindings(
+            self._identities.copy(), self.listed.copy(), tuple(sorted(self.helper_names))
+        )
 
     def restore(self, bindings: PtcBindings) -> None:
         # Restored names enter generated Python stubs and the sandbox prelude.
         for name in bindings.functions:
             if not name.isascii() or not name.isidentifier() or keyword.iskeyword(name):
                 raise ValueError(f"Invalid PTC function name: {name!r}")
+        self.restore_helper_names(bindings.helper_names)
         self._identities = bindings.functions.copy()
         self._names = {route: name for name, route in bindings.functions.items()}
         self.listed = bindings.listed.copy()
+
+    def restore_helper_names(self, names: Collection[str]) -> None:
+        """Keep old calls from reaching a new tool, even if the definition is gone."""
+        if (
+            len(names) > MAX_HELPER_NAMES
+            or len(self.helper_names.union(names)) > MAX_HELPER_NAMES
+            or any(
+                len(n) > 64
+                or not n.isascii()
+                or not n.isidentifier()
+                or n.startswith("_")
+                or keyword.iskeyword(n)
+                for n in names
+            )
+        ):
+            raise ValueError("Invalid PTC helper reservations")
+        # The verified registry and the name-only bindings may arrive separately.
+        self.helper_names.update(names)
+
+    def assigned(self, name: str) -> bool:
+        """Has this name ever been assigned to a tool in this conversation?"""
+        return name in self._identities
 
     def retired(self, current: Collection[str]) -> frozenset[str]:
         """Names assigned earlier in the conversation that are not in ``current``."""
@@ -156,6 +185,7 @@ class PtcNameLedger:
         self._names.clear()
         self._identities.clear()
         self.listed.clear()
+        self.helper_names.clear()
 
 
 @dataclass(frozen=True, slots=True)

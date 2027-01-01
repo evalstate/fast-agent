@@ -90,7 +90,7 @@ SANDBOX_MODULES = _PROFILE_MODULES | {
 }
 # Helpers defined by the runtime (the prelude's settle, the store functions) must remain
 # callable alongside tool functions.
-_RESERVED_GLOBALS = frozenset(dir(builtins)) | {"settle"} | STORE_FUNCTION_NAMES
+SANDBOX_GLOBALS = frozenset(dir(builtins)) | {"settle"} | STORE_FUNCTION_NAMES
 _JSON_SCALAR_TYPES = {
     "string": "str",
     "integer": "int",
@@ -276,11 +276,11 @@ def build_functions(
     # ptc-vocab-v0: preserve the parent rendering exactly in the comparison arm.
     ordered = tools if profile_names else sorted(tools, key=function_order)
     modules = _PROFILE_MODULES if profile_names else SANDBOX_MODULES
-    globals_in_use = _RESERVED_GLOBALS | modules | reserved_names
+    globals_in_use = SANDBOX_GLOBALS | modules | reserved_names
     for tool in ordered:
         candidate = _global_identifier(tool.name, globals_in_use)
         if ledger is None:
-            python_name = _unique(candidate, functions)
+            python_name = _unique(candidate, functions, reserved_names)
         else:
             route = routes.get(tool.name) if routes else None
             if route is None:
@@ -726,10 +726,10 @@ def _global_identifier(name: str, reserved_names: frozenset[str]) -> str:
     return f"{identifier}_tool" if identifier in reserved_names else identifier
 
 
-def _unique(name: str, existing: Mapping[str, object]) -> str:
+def _unique(name: str, existing: Mapping[str, object], reserved: frozenset[str]) -> str:
     candidate = name
     suffix = 2
-    while candidate in existing:
+    while candidate in existing or candidate in reserved:
         candidate = f"{name}_{suffix}"
         suffix += 1
     return candidate

@@ -78,6 +78,30 @@ exposure settings are independent of enablement:
 
 --8<-- "_generated/ptc_config_snippet.md"
 
+Set `ptc.function_persistence: session` to let the model
+[save checked helpers by name](../guides/ptc.md#calling-a-helper-by-name-preview)
+for this agent's session. The preview is off by default; it requires
+PTC, canonical names and type checking. [Local session resume](../guides/ptc.md#resuming-a-saved-helper)
+restores verified definitions without running them. An explicit fork gets an
+independent copy. New sessions start empty.
+
+To make this the default wherever you already use checked, canonical PTC,
+add this to your shell profile and restart fast-agent from that environment:
+
+```sh
+export PTC__FUNCTION_PERSISTENCE=session
+```
+
+This does **not** enable PTC itself. Use `--ptc` for a specific launch or
+`PTC__ENABLED=true` to default to PTC as well. The active YAML file takes
+precedence: `ptc.function_persistence: "off"` opts out, as does disabling PTC
+or type checking, or selecting profile names. An explicit incompatible
+`session` setting in that file is an error.
+
+`~/.fast-agent/fast-agent.yaml` can contribute plugin settings and on-demand
+MCP servers. It isn't a general defaults layer for project configs. Selecting it
+with `--home ~/.fast-agent` makes it the active home instead.
+
 #### Sandbox environment
 
 `os.environ` and `os.getenv()` see the same filtered snapshot on each `exec_sandbox`

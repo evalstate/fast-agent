@@ -1055,18 +1055,18 @@ COMMAND_SPECS: Final[tuple[CommandSpec, ...]] = (
     ),
     CommandSpec(
         command="helpers",
-        summary="Inspect stored Python helpers for this agent and session",
+        summary="Inspect session and stored Python helpers for this agent",
         usage="/helpers [list|show <ref>|log [ref]|diff <ref> [ref]|export [ref]]",
         actions=(
             CommandActionSpec(
-                "list", "Show signatures and checked reload counts", usage="/helpers list"
+                "list", "Show signatures, status, calls and checked reloads", usage="/helpers list"
             ),
             CommandActionSpec(
                 "show", "Print source without executing it", usage="/helpers show <name[@revision]>"
             ),
             CommandActionSpec(
                 "log",
-                "Show recent writes and checked loads",
+                "Show recent helper activity in local sandbox cells",
                 usage="/helpers log [name[@revision]]",
             ),
             CommandActionSpec(

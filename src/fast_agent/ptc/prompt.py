@@ -32,6 +32,7 @@ PTC_BATCHING_INSTRUCTION = PTC_BATCHING_INSTRUCTION_TEMPLATE.format(tool=PTC_TOO
 # modules are pre-imported because models routinely use them without importing in fresh runs.
 _PREIMPORTS = "asyncio, collections, csv, datetime, itertools, json, math, os, pathlib, re"
 # ptc-vocab-v0: preserve the comparison arm's prompt and runtime.
+PREIMPORTED_MODULES = frozenset(_PREIMPORTS.split(", "))
 _PROFILE_PREIMPORTS = "asyncio, collections, datetime, itertools, json, math, os, pathlib, re"
 
 
@@ -80,7 +81,7 @@ subclassing built-ins (except `object` and `type`), `async with`, `async for`, `
 - Include `{{"media_id": ...}}` handles in the final expression to see media. \
 Printing handles does not attach them. Structured results with media look like \
 `{{"structured_content": ..., "content": [...]}}`.
-- {store_note}{type_check_note} Runtime errors leave earlier side effects intact; don't repeat them.
+- {store_note}{type_check_note} Runtime errors leave earlier side effects intact; don't repeat them.{persist_note}
 """
 
 _FUNCTIONS_BLOCK = """
@@ -139,11 +140,21 @@ _READ_LIMITS_NOTE = (
 _READ_LIMITS_ADVICE = " For larger or binary files, use {commands} via `{shell}`."
 _COMMANDS_NOTE = " Use functions for commands and network access."
 _TYPE_CHECK_NOTE = " Type-check failures prevent execution."
-# Each run gets a fresh sandbox; the store is the only state that carries between runs.
-_STORE_NOTE = (
-    "Each run starts in a fresh sandbox; variables, functions and imports reset. "
+_DATA_NOTE = (
     'Persist data with `await store("rows", rows)` then `rows = await load("rows")`. '
     "`store` preserves `RuntimeError` from `settle`; for display use `json.dumps(rows, default=str)`."
+)
+_STORE_NOTE = (
+    "Each run starts in a fresh sandbox; variables, functions and imports reset. " + _DATA_NOTE
+)
+_SESSION_NOTE = (
+    "Each cell starts fresh; variables, imports and ordinary definitions reset. " + _DATA_NOTE
+)
+_PERSIST_NOTE = (
+    "\n- For repeated work, start the cell with `@persist` on its own line above `def` or "
+    "`async def`. Pass inputs explicitly; no captured variables. Omit annotations or use "
+    "bare built-ins. Call by name now and, after success, in later cells here. Await only "
+    "async helpers. Re-declare to replace; skip one-offs."
 )
 # ptc-vocab-v0: keep the profile comparison arm unchanged.
 _PROFILE_STORE_NOTE = (
@@ -273,6 +284,7 @@ def render_instructions(
     canonical: bool,
     direct_shell_tool: str | None,
     type_check: bool,
+    session_helpers: bool = False,
 ) -> str:
     """Render the prose instructions section of ``exec_sandbox``."""
     upfront_names = {function.python_name for function in catalog.upfront}
@@ -319,7 +331,12 @@ def render_instructions(
         shell_batch_note=_SHELL_BATCH_NOTE.format(function=shell.python_name) if shell else "",
         shared_note=_SHARED_NOTE.format(functions=shared) if shared else "",
         input_note=_FREEFORM_INPUT_NOTE if freeform else "",
-        store_note=_STORE_NOTE if canonical else _PROFILE_STORE_NOTE,
+        persist_note=_PERSIST_NOTE if session_helpers else "",
+        store_note=_SESSION_NOTE
+        if session_helpers
+        else _STORE_NOTE
+        if canonical
+        else _PROFILE_STORE_NOTE,
         type_check_note=_TYPE_CHECK_NOTE if type_check else "",
     )
 

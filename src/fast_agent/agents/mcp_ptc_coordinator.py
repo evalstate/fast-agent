@@ -45,6 +45,7 @@ from fast_agent.ptc.catalog import (
     ToolRoute,
 )
 from fast_agent.ptc.context_blocks import (
+    helpers_announced,
     notice_target_index,
     recent_ptc_messages,
     shown_definitions,
@@ -56,6 +57,7 @@ from fast_agent.ptc.definitions import (
 )
 from fast_agent.ptc.mentions import render_tool_definitions
 from fast_agent.ptc.search import SEARCH_FUNCTION_NAME, ToolSearchResult
+from fast_agent.ptc.session_helpers import HELPER_NOTICE_META
 from fast_agent.ptc.store import SandboxStore
 from fast_agent.ptc.vocabulary import (
     PtcFunctionNames,
@@ -303,9 +305,11 @@ class McpPtcCoordinator:
         return self.decision.canonical
 
     def on_llm_attached(self, llm: FastAgentLLMProtocol) -> PtcDecision:
+        self._decision = self.decide(llm)
         if self._runtime is not None:
             self._runtime.reset_description_baseline()
-        self._decision = self.decide(llm)
+            if self._runtime.helper_preview:
+                self._runtime.set_helper_provider(llm.provider.config_name)
         self._sync_canonical(llm, self._decision)
         return self._decision
 
@@ -343,6 +347,8 @@ class McpPtcCoordinator:
         assert self._context is not None and self._context.config is not None
         if self._runtime is None:
             self._runtime = ProgrammaticToolRuntime(self._context.config.ptc, ledger=self._names)
+            if self._runtime.helper_preview and (llm := self._llm_provider()):
+                self._runtime.set_helper_provider(llm.provider.config_name)
         self._runtime.function_names = self.decision.function_names
         self._runtime.search_enabled = self._search_setting()
         self._runtime.search_forced = self._context.ptc_search_forced
@@ -765,6 +771,10 @@ class McpPtcCoordinator:
         notices: list[TextContent] = []
         catalog = runtime.catalog
 
+        if use_history and (reminder := runtime.helper_notice()):
+            assert reminder.meta is not None
+            if not helpers_announced(context, reminder.meta[HELPER_NOTICE_META]):
+                notices.append(reminder)
         upfront = runtime.description_versions(use_history=use_history)
         shown = shown_definitions(context)
         announced = _last_tool_sources_fingerprint(context)

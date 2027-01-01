@@ -48,6 +48,7 @@ from fast_agent.session.locking import (
     SessionOwner,
     SessionOwnerLease,
 )
+from fast_agent.session.ptc_checkpoint import HelperScope, read_store
 from fast_agent.session.snapshot import (
     PtcStoreProvider,
     SessionChildLinkSnapshot,
@@ -189,7 +190,7 @@ def _sanitize_component(name: str, limit: int = 100) -> str:
 
 
 def ptc_store_filename(agent_name: str) -> str:
-    """The session file holding the values an agent's PTC code kept with ``store()``."""
+    """The per-agent checkpoint for PTC data and optional session helpers."""
     return f"ptc_store_{_sanitize_component(agent_name)}.json"
 
 
@@ -895,6 +896,7 @@ class Session:
             agent.ptc_store if isinstance(agent, PtcStoreProvider) else None
         )
         ptc_state: str | None = None
+        functions: str | None = None
         ptc_unlink = False
         ptc_revision: int | None = None
         if ptc_store is not None:
@@ -902,7 +904,8 @@ class Session:
             rev = ptc_store.revision
             if saved_entry is None or saved_entry[0]() is not ptc_store or saved_entry[1] != rev:
                 ptc_revision = rev
-                if len(ptc_store) == 0:
+                functions = ptc_store.function_state
+                if len(ptc_store) == 0 and functions is None:
                     ptc_unlink = True
                 else:
                     ptc_state = ptc_store.to_state()
@@ -982,6 +985,17 @@ class Session:
                 return None
 
             if ptc_state is not None:
+                if functions is not None:
+                    scope = HelperScope(self.manager.workspace_dir, self.directory, ptc_agent_name)
+                    sealed = await _run_cancellable_thread(
+                        save_cancel, scope.seal, ptc_state, functions
+                    )
+                    if sealed is None:
+                        # Don't lose ordinary data or cache the failed helper save.
+                        ptc_revision = None
+                        logger.warning("Session helpers could not be saved: local key unavailable.")
+                    else:
+                        ptc_state = sealed
                 staged_ptc = await _run_cancellable_thread(
                     save_cancel,
                     atomic_stage_bytes,
@@ -2640,6 +2654,7 @@ class SessionManager:
                 source_dir=source_dir,
                 snapshot=source_snapshot,
                 dest_dir=staging_dir,
+                session_dir=session_dir,
             )
             forked_snapshot = clone_session_snapshot_for_fork(
                 source_snapshot,
@@ -2818,15 +2833,16 @@ class SessionManager:
             except HistoryReconstructionError as exc:
                 raise ValueError(f"Cannot fork history for agent {agent_name!r}: {exc}") from exc
 
-    @staticmethod
     def _copy_fork_ptc_store_files(
+        self,
         *,
         source_dir: pathlib.Path,
         snapshot: SessionSnapshot,
         dest_dir: pathlib.Path,
+        session_dir: pathlib.Path,
     ) -> None:
-        """Copy PTC store files under their own names, which the cloned snapshot keeps."""
-        for agent_snapshot in snapshot.continuation.agents.values():
+        """Copy data and bind verified functions to the final, not staging, directory."""
+        for agent_name, agent_snapshot in snapshot.continuation.agents.items():
             filename = agent_snapshot.ptc_store_file
             if filename is None:
                 continue
@@ -2835,7 +2851,8 @@ class SessionManager:
                 continue
             dest_path = _resolve_contained_session_file(dest_dir, filename, must_exist=False)
             dest_path.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write_bytes(dest_path, src_path.read_bytes())
+            scope = HelperScope(self.workspace_dir, source_dir, agent_name)
+            atomic_write_bytes(dest_path, scope.fork(read_store(src_path), session_dir))
 
     def _has_owned_descendant(self, session_dir: pathlib.Path) -> bool:
         children_dir = session_dir / "children"

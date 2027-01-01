@@ -441,6 +441,26 @@ class ProgrammaticToolCallingSettings(BaseModel):
     type_check: bool = True
     """Type-check code against generated tool stubs before running it."""
 
+    function_persistence: Literal["off", "session"] = "off"
+    """Opt in to checked @persist definitions for this agent, including local session resume."""
+
+    @field_validator("function_persistence", mode="before")
+    @classmethod
+    def _persistence_mode(cls, value: object) -> object:
+        # Some YAML loaders treat unquoted `off` as a boolean.
+        return "off" if value is False else value
+
+    @model_validator(mode="after")
+    def _check_persistence(self) -> "ProgrammaticToolCallingSettings":
+        if self.function_persistence == "session" and (
+            self.enabled is False or not self.type_check or self.function_names != "canonical"
+        ):
+            raise ValueError(
+                "ptc.function_persistence: session requires PTC enabled, "
+                "function_names: canonical and type_check: true."
+            )
+        return self
+
     output_guidance: Literal["auto", "off", "print", "helpers"] = "auto"
     """How the code tool tells the model to read bounded shell captures, which the model
     sees only when printed or returned. `print` says to print the exit code and only the

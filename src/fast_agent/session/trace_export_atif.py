@@ -52,6 +52,7 @@ from fast_agent.mcp.prompt import Prompt
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.mcp.prompt_serialization import load_messages
 from fast_agent.privacy.sanitizer import RedactionSummary, TraceSanitizer
+from fast_agent.ptc.session_helpers import HELPERS_META, helper_trace
 from fast_agent.ptc.vocabulary import PTC_VOCABULARY_META
 from fast_agent.session.atif_models import (
     AtifAgent,
@@ -345,6 +346,8 @@ def _tool_result_extra(
     vocabulary = (result.meta or {}).get(PTC_VOCABULARY_META)
     if isinstance(vocabulary, int):
         extra["ptc_vocabulary"] = vocabulary
+    if helpers := helper_trace((result.meta or {}).get(HELPERS_META)):
+        extra["ptc_helpers"] = helpers
     ptc_calls = (result.meta or {}).get(FAST_AGENT_PTC_CALLS)
     if isinstance(ptc_calls, list):
         extra["ptc_calls"] = ptc_calls

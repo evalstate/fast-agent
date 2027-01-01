@@ -149,12 +149,17 @@ async def _running(
     search: bool = False,
     enabled: bool = True,
     name: str = "late-ptc",
+    session_helpers: bool = False,
 ) -> AsyncGenerator[McpAgent]:
     agent = McpAgent(
         AgentConfig(name, instruction="Be concise.", skills=[], servers=[]),
         context=Context(
             config=Settings(
-                ptc=ProgrammaticToolCallingSettings(enabled=enabled, search=search),
+                ptc=ProgrammaticToolCallingSettings(
+                    enabled=enabled,
+                    search=search,
+                    function_persistence="session" if session_helpers else "off",
+                ),
             ),
             server_registry=ServerRegistry(),
         ),
@@ -773,3 +778,62 @@ async def test_upfront_to_search_remembers_only_previous_exposures(
         await agent.generate("after removal", RequestParams(max_iterations=1))
         text = recorded[-1].last_message.all_text() or ""
         assert "Removed" in text and "demo__op_0" in text and "demo__op_1" not in text
+
+
+@pytest.mark.asyncio
+async def test_session_helper_announcement_on_handoff_and_compaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def reminders(call: _RecordedCall) -> list[str]:
+        return [
+            block.text
+            for block in call.last_message.content
+            if isinstance(block, TextContent) and "<fastagent:session-helpers>" in block.text
+        ]
+
+    async with _running(session_helpers=True) as agent:
+        calls = _record_llm(agent, monkeypatch)
+        await agent.generate("start", RequestParams(max_iterations=1))
+        baseline = calls[0].sandbox_description
+        assert "@persist" in baseline and "functions and imports reset" not in baseline
+        assert not reminders(calls[0])
+        code = '@persist\nasync def audit(row: str, tag="secret-tag"):\n    return row + tag'
+        saved = await agent.call_tool("exec_sandbox", {"code": code})
+        assert not saved.is_error
+        assert "secret-tag" not in (get_text(saved.content[0]) or "")
+        agent.load_message_history(
+            [
+                *agent.message_history,
+                PromptMessageExtended(role="user", content=[], tool_results={"parent": saved}),
+                Prompt.assistant("saved"),
+            ]
+        )
+        await agent.generate("ordinary turn", RequestParams(max_iterations=1))
+        assert not reminders(calls[-1])
+        assert calls[-1].sandbox_description == baseline
+
+        await agent.attach_llm(ModelFactory.create_factory("passthrough"))
+        switched = _record_llm(agent, monkeypatch)
+        await agent.generate("handoff", RequestParams(max_iterations=1))
+        [notice] = reminders(switched[-1])
+        assert "async audit(row: str, tag=…)" in notice and "secret-tag" not in notice
+        assert "return row" not in notice and "await helpers()" in notice
+        assert len(user_authored_content(switched[-1].last_message.content)) == 1
+        called = await agent.call_tool("exec_sandbox", {"code": 'await audit("fresh:")'})
+        assert "fresh:secret-tag" in (get_text(called.content[0]) or "")
+        await agent.generate("follow up", RequestParams(max_iterations=1))
+        assert not reminders(switched[-1])
+
+        checkpoint = PromptMessageExtended(
+            role="user",
+            content=[TextContent(type="text", text="Summary.")],
+            channels={FAST_AGENT_COMPACTION_CHANNEL: [TextContent(type="text", text="{}")]},
+        )
+        agent.load_message_history([*agent.message_history, checkpoint, Prompt.assistant("ack")])
+        await agent.generate("after compaction", RequestParams(max_iterations=1))
+        assert reminders(switched[-1]) == [notice]
+        assert switched[-1].sandbox_description == baseline
+        agent.clear()
+        await agent.generate("fresh conversation", RequestParams(max_iterations=1))
+        assert not reminders(switched[-1])
+        assert (await agent.call_tool("exec_sandbox", {"code": 'await audit("new")'})).is_error

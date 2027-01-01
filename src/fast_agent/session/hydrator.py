@@ -21,6 +21,7 @@ from fast_agent.mcp.prompts.prompt_load import (
 from fast_agent.mcp.server_lifecycle import server_inventory_for
 from fast_agent.ptc.catalog import PtcBindings
 
+from .ptc_checkpoint import HelperScope, read_store
 from .snapshot import (
     ImageGenSessionAgent,
     PtcBindingsRestorer,
@@ -325,14 +326,14 @@ class SessionHydrator:
             await self._restore_agent_transcript(
                 session, agent_name, agent, agent_snapshot, policy, state
             )
-        # History refresh also clears name reservations when it replaces the transcript.
-        if policy.restore_runtime_state or agent_name in state.loaded_agents:
-            await self._restore_ptc_bindings(agent, agent_name, agent_snapshot, state.warnings)
         if policy.restore_runtime_state:
-            # After the transcript: loading history as a new conversation clears the store.
+            # History replacement clears the store. Reserve verified helper names
+            # before reconciling newly connected tools, so they cannot claim one.
             self._restore_agent_ptc_store(
                 session, agent, agent_name, agent_snapshot, state.warnings
             )
+        if policy.restore_runtime_state or agent_name in state.loaded_agents:
+            await self._restore_ptc_bindings(agent, agent_name, agent_snapshot, state.warnings)
         if policy.restore_prompt:
             self._restore_agent_prompt(agent_name, agent, agent_snapshot, state)
 
@@ -450,17 +451,47 @@ class SessionHydrator:
         agent_snapshot: SessionAgentSnapshot,
         warnings: list[SessionHydrationWarning],
     ) -> None:
+        from .session_manager import ptc_store_filename
+
         filename = agent_snapshot.ptc_store_file
         if filename is None:
             return
-        if not isinstance(agent, PtcStoreProvider) or (store := agent.ptc_store) is None:
+        store = agent.ptc_store if isinstance(agent, PtcStoreProvider) else None
+        if store is None:
             reason = "programmatic tool calling is not enabled"
         else:
             try:
-                store.restore((session.directory / filename).read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                reason = f"{filename} could not be read ({exc})"
+                if filename != ptc_store_filename(agent_name):
+                    raise ValueError("unexpected PTC filename")
+                document = json.loads(read_store(session.directory / filename))
+                store.restore_values(document)
+            except (OSError, ValueError, RecursionError) as exc:
+                store.clear()
+                reason = f"could not read the PTC checkpoint ({type(exc).__name__})"
             else:
+                if "functions" not in document:
+                    return
+                try:
+                    if (
+                        isinstance(session, StoredSession)
+                        or session.manager.get_owned_session(session) is not session
+                    ):
+                        raise ValueError("not an owned session")
+                    scope = HelperScope(
+                        session.manager.workspace_dir, session.directory, agent_name
+                    )
+                    store.restore_verified_functions(scope.verify(document))
+                except (OSError, ValueError, RuntimeError):
+                    warnings.append(
+                        SessionHydrationWarning(
+                            code="ptc-helpers-restore-skipped",
+                            message=(
+                                f"Could not verify saved PTC helpers for {agent_name!r}. "
+                                "Stored data was restored. Re-declare trusted helpers with @persist."
+                            ),
+                            agent_name=agent_name,
+                        )
+                    )
                 return
         warnings.append(
             SessionHydrationWarning(

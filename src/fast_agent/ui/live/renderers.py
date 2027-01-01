@@ -2369,31 +2369,41 @@ def render_inspector_lines(
         )
         if world.sandbox_helpers:
             helpers = world.sandbox_helpers
-            lines.append(_fit_line(Text(f"Helpers · {len(helpers)}", style=strong), cols))
+            unavailable = sum(1 for helper in helpers if helper.native and helper.reason)
+            if unavailable:
+                callable_count = sum(1 for helper in helpers if helper.native and not helper.reason)
+                header = (
+                    f"Helpers · {len(helpers)} "
+                    f"({callable_count} callable, {unavailable} unavailable)"
+                )
+            else:
+                header = f"Helpers · {len(helpers)}"
+            lines.append(_fit_line(Text(header, style=strong), cols))
             for helper in helpers:
-                signature = helper.signature
+                signature = sanitize_display_text(helper.signature, preserve_newlines=False)
                 if len(signature) > 180:
                     signature = signature[:179] + "…"
                 row = Text("  " + signature, style=strong)
                 pin = f"@{helper.revision[:10]}"
-                details = [f"key {helper.key!r}"]
+                details = [sanitize_display_text(helper.provenance, preserve_newlines=False)]
                 if row.cell_len + 2 + len(pin) <= cols:
                     row.append(f"  {pin}", style=muted)
                 else:
                     details.insert(0, pin)
                 lines.extend(_wrap_cell_text(row, cols))
-                if helper.author:
-                    details.append(sanitize_display_text(helper.author, preserve_newlines=False))
                 detail = Text("    " + " · ".join(details), style=muted)
-                status_style = warn if helper.saved_in is None else muted
-                if detail.cell_len + 3 + len(helper.status) > cols:
+                status = sanitize_display_text(helper.status, preserve_newlines=False)
+                if helper.native:
+                    status += f" · {helper.usage}"
+                status_style = warn if helper.saved_in is None or helper.reason else muted
+                if detail.cell_len + 3 + len(status) > cols:
                     lines.extend(_wrap_cell_text(detail, cols))
-                    detail = Text("    " + helper.status, style=status_style)
+                    detail = Text("    " + status, style=status_style)
                 else:
-                    detail.append(" · " + helper.status, style=status_style)
+                    detail.append(" · " + status, style=status_style)
                 lines.extend(_wrap_cell_text(detail, cols))
             lines.extend(
-                _wrap_cell_text(Text("/helpers for source, log & diff", style=muted), cols)
+                _wrap_cell_text(Text("/helpers for source, log, diff & export", style=muted), cols)
             )
         lines.append(
             _fit_line(Text("/mcp for channels, timelines & capabilities", style=muted), cols)

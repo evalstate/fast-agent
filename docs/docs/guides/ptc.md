@@ -102,7 +102,88 @@ appear as `{"$runtime_error": "..."}` dictionaries instead of exceptions.
 A failed script does not undo calls that already ran. If formatting fails,
 load the saved results rather than repeating the calls.
 
-## Reusing a small function in a live conversation
+## Reusing a small function in a session
+
+### Calling a helper by name (preview)
+
+`store()` saves a value. `@persist` saves a checked definition that the same
+agent can call by name, including after a local session resume. Opt in with
+`fast-agent.yaml`:
+
+```yaml
+ptc:
+  enabled: true
+  function_persistence: session
+```
+
+The default is `off`. To opt in across projects, set
+[`PTC__FUNCTION_PERSISTENCE=session`](../ref/config_file.md#programmatic-tool-calling-ptc)
+in your shell environment. This setting does not switch PTC on by itself.
+It requires canonical names and type checking. The model learns the syntax
+in the `exec_sandbox` description; no new model-facing tool is added.
+
+```python
+@persist
+def latest(rows):
+    return max(rows, key=lambda row: row["day"])
+
+
+latest([{"day": 1}, {"day": 2}])
+```
+
+The result includes `Saved: latest(rows)` and the row for day 2. The next
+cell can call `latest([{"day": 3}, {"day": 4}])` directly. Nothing in the
+first cell is replayed. Each sandbox is still fresh: ordinary definitions,
+variables and imports reset. Use `await` only for an `async def`.
+
+- Put marked definitions first, before imports or statements. Pass data in
+  arguments or call `await load("rows")` inside an async helper. Put extra
+  imports inside the helper. Omit types or use bare built-ins, not `list[dict]`.
+  Defaults must be literal scalars. Don't embed secrets in source.
+- `await helpers()` lists signatures, revisions, direct dependencies and
+  readiness. `await helper_source("latest")` returns the editable declaration.
+  Re-declare it with `@persist` to replace it. `await forget_helper("latest")`
+  removes it from the next cell onward without affecting stored data. You can
+  reuse the name for a helper, but a new tool can't take it in this session,
+  even after a restart.
+- Changes commit together on success. An uncaught error keeps previous
+  revisions, **not** a rollback of tool actions or `store` writes. A checked
+  declaration never calls its body unless the submitted code calls it.
+- Helpers may depend on other helpers, but not in cycles. If one changes,
+  re-declare its dependents to accept the new revision. A changed or missing
+  tool blocks affected helpers. Normal tool permissions still apply.
+- The preview allows 32 active helpers, up to 8 KiB per definition and
+  64 KiB total, with 256 distinct names over a session. Use a public ASCII
+  name, at most 64 characters, distinct from sandbox and tool names.
+- Compaction and compatible model changes keep the working copy. On a
+  different provider it is dormant. `/clear`, a new session or another agent
+  starts with no helpers.
+
+### Resuming a saved helper
+
+With session history enabled, restart in the same workspace and run
+`fast-agent go --resume <session-id>`. With the preview still enabled, the
+same agent can use the helper from the example in its first cell:
+
+```python
+latest([{"day": 5}, {"day": 6}])  # returns {"day": 6}
+```
+
+Resume restores definitions, not the interpreter. It runs no saved code.
+The next call checks the helper and caller against current tools and permissions.
+An explicit session fork gets its own copy. Editing or forgetting `latest` in
+the fork doesn't change the original.
+
+Source is saved as plain text in the agent's PTC checkpoint, separate from
+`store()` keys. fast-agent verifies the definitions against a private local key
+in `$XDG_STATE_HOME/fast-agent/ptc-checkpoint.key` (by default,
+`~/.local/state/fast-agent/ptc-checkpoint.key`). This detects edits and copies
+to other sessions, not changes by a process with access to the key. If verification
+fails, fast-agent warns and keeps valid stored data. A transcript, raw data
+import or older checkpoint without definitions cannot install helpers.
+Re-declare a trusted definition with `@persist` to save it.
+
+### Explicit reload (also works with the preview off)
 
 Each `exec_sandbox` call starts fresh. With canonical tool names and type
 checking enabled, this explicit Python pattern works without a decorator:
@@ -152,6 +233,13 @@ shows recognised functions for the active agent, with their signatures,
 keys, revision IDs and author models when known. It hides bodies and default
 values. In the example above, the key is `helper` and the function is `latest`.
 
+- **Native · callable**: call the helper by name. **Stale** means a saved
+  dependency changed; **blocked** means a required capability or dependency
+  is unavailable. `calls 5 · 2 later cells` means this revision's body ran
+  five times in total, with calls in two distinct cells after the save.
+  A loop can add many calls in one cell. Skipped branches and unawaited
+  coroutines don't count. Entering the body counts even if the cell fails.
+  `—` means unknown and `≥` marks a lower bound after an interrupted reading.
 - **Stored · not checked**: the literal was saved, but the checked reload
   path hasn't loaded this definition yet.
 - **Checked · 1 reload**: the initial cell checked the helper, and a later
@@ -159,8 +247,9 @@ values. In the example above, the key is `helper` and the function is `latest`.
   or a failed type check doesn't count either. Multiple calls in one cell
   count as one load, even if the cell later fails. These are **not** invocation
   counts or a guarantee that the current tools still match.
-- **Restored · source only**: a session checkpoint included this helper.
-  You can inspect it, but checked reuse requires a fresh literal store.
+- **Restored · source only**: this is a `store()` literal, not a native
+  `@persist` definition. You can inspect it, but checked reload requires a
+  fresh literal store.
 
 Use `/helpers` at the terminal to list helpers. These commands don't run the
 source or add it to a model request:
@@ -168,22 +257,25 @@ source or add it to a model request:
 | Command | Result |
 | --- | --- |
 | `/helpers show latest` | Display the saved declaration. |
-| `/helpers log [latest]` | Show saves and checked loads by sandbox cell and model. |
-| `/helpers diff latest` | Compare with the previous declaration under this key. |
+| `/helpers log [latest]` | Show saves, edits, removals, body entries and checked reloads by cell and model. |
+| `/helpers diff latest` | Compare with the previous saved declaration. |
 | `/helpers diff latest@abc123 latest@def456` | Compare two retained revisions. Use unique prefixes from the log. |
 | `/helpers export [latest]` | Write one or all current helpers to a new private temporary directory. |
 
 Use `name@revision` when names collide or to inspect an older revision. A
-revision identifies both the key and the exact source. Export writes
+stored revision identifies the key and source. A native revision identifies
+the source and its bindings. Export writes
 `source.py.txt` and `manifest.json` under each revision and a metadata-only
 `events.jsonl`. Source can contain secrets. Delete the snapshot when done;
 fast-agent never imports it.
 
-The inspector tracks up to 64 current helpers, 32 previous definitions and
-256 recent events per agent. Only the current index travels with saved data;
-history and counts start fresh on resume. Changing models doesn't start a new
-session. `/clear` or a new session clears this view. Ordinary data, computed
-strings and older checkpoints without the index aren't scanned for helpers.
+The inspector tracks up to 64 current stored helpers in addition to the native
+working copy. Each group retains up to 32 previous definitions and 256 recent
+events per agent. On resume, native helpers keep their current revisions,
+authors and call totals. The log starts with restoration events; previous
+revisions and diffs aren't saved. Stored literals keep their index, not their
+checked reload counts. Ordinary data and older checkpoints aren't scanned for
+helpers.
 
 ## When to use Code Mode
 

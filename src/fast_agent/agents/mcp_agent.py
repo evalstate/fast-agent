@@ -1243,11 +1243,15 @@ class McpAgent(ABC, ToolAgent):
         return self._ptc.enabled
 
     def restore_ptc(self, enabled: bool) -> None:
-        """Resume a session's PTC setting; falls back to direct tools where it cannot be served."""
+        """Start restoring this session, even if it falls back to direct tools."""
+        # Runtime-only hydration need not replace the transcript. Don't carry
+        # values or callable definitions across sessions, even in a dormant runtime.
+        self._ptc.reset_conversation()
         self._ptc.restore(enabled)
 
     async def clear_session_ptc(self, *, refresh_instruction: bool) -> None:
-        """Drop the previous session's override when starting a new conversation."""
+        """Drop the previous session's PTC state when starting a new conversation."""
+        self._ptc.reset_conversation()
         if not self._ptc.clear_session_override():
             return
         if refresh_instruction:

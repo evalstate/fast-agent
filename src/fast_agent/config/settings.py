@@ -14,6 +14,7 @@ from fast_agent.plugins.models import (
     PluginToolSpec,
 )
 from fast_agent.tools.environment_config import EnvironmentSpec
+from fast_agent.utils.action_normalization import parse_boolean_alias
 
 from ._validation import _normalize_provider_section_aliases
 from .discovery import DiscoverySettings
@@ -425,6 +426,18 @@ class Settings(BaseSettings):
         generic = values.get("generic")
         if isinstance(generic, GenericSettings) and generic.image_policy_only:
             values["generic"] = generic.model_dump(exclude_unset=True)
+        # A project opting out of checked, canonical PTC also opts out of
+        # PTC__FUNCTION_PERSISTENCE. An explicit conflicting opt-in still fails validation.
+        ptc = values.get("ptc")
+        if isinstance(ptc, dict) and (
+            ptc.get("function_names") == "profile"
+            or any(
+                parse_boolean_alias(str(ptc[key])) is False
+                for key in ("enabled", "type_check")
+                if key in ptc
+            )
+        ):
+            values["ptc"] = {"function_persistence": "off", **ptc}
         raw_mcp = values.get("mcp")
         if isinstance(raw_mcp, MCPSettings):
             values = _migrate_legacy_mcp_settings_values(values)

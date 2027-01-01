@@ -10,6 +10,7 @@ ptc:
   tool_format: 'auto'
   inherit_env: []
   type_check: true
+  function_persistence: 'off'
   output_guidance: 'auto'
   max_duration_seconds: 30.0
   max_memory_mb: 256

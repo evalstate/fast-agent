@@ -63,7 +63,17 @@ _MISSING = object()
 class SandboxStore:
     """Host-side key/value store exposed to sandbox code as ``store``, ``load`` and ``stored``."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        on_reset: Callable[[], None] | None = None,
+        on_restore_functions: Callable[[str], None] | None = None,
+    ) -> None:
+        self._on_reset = on_reset
+        self._on_restore_functions = on_restore_functions
+        # Kept apart from values, eviction and the source-only helper index. Only
+        # the session layer can authorize a saved registry, never a raw data load.
+        self._function_state: str | None = None
         self._values: dict[str, str] = {}
         self._auto_keys: set[str] = set()
         # Only a literal written by a live cell qualifies for checked exec recovery.
@@ -76,6 +86,22 @@ class SandboxStore:
 
     def __len__(self) -> int:
         return len(self._values)
+
+    @property
+    def function_state(self) -> str | None:
+        """An immutable snapshot for the same commit as the ordinary values."""
+        return self._function_state
+
+    def update_functions(self, state: str | None) -> None:
+        if state != self._function_state:
+            self._function_state = state
+            self.revision += 1
+
+    def restore_verified_functions(self, state: str) -> None:
+        """Install only after host verification. With the preview off, keep it inert."""
+        if self._on_restore_functions:
+            self._on_restore_functions(state)
+        self.update_functions(state)
 
     def keys(self) -> tuple[str, ...]:
         """Snapshot the stored names without reading or measuring their values."""
@@ -124,8 +150,11 @@ class SandboxStore:
         return load
 
     def clear(self) -> None:
+        if self._on_reset:
+            self._on_reset()
         self.helpers = HelperHistory()
-        if self._values or self._auto_keys:
+        if self._values or self._auto_keys or self._function_state is not None:
+            self._function_state = None
             self._values.clear()
             self._auto_keys.clear()
             self._literal_keys.clear()
@@ -133,7 +162,7 @@ class SandboxStore:
             self.revision += 1
 
     def to_state(self) -> str:
-        """Serialize the store as a JSON document for session persistence."""
+        """Serialize data only. Session checkpoints add a separate verified registry."""
         values = ",".join(f"{json.dumps(key)}:{encoded}" for key, encoded in self._values.items())
         auto_part = (
             f',"auto_keys":{json.dumps(sorted(self._auto_keys), ensure_ascii=False, separators=(",", ":"))}'
@@ -145,8 +174,11 @@ class SandboxStore:
         return f'{{"version":{_STATE_VERSION},"values":{{{values}}}{auto_part}{helper_part}}}'
 
     def restore(self, state: str) -> None:
-        """Replace the contents with a document written by ``to_state``."""
-        document = json.loads(state)
+        """Raw imports restore data, not callable functions."""
+        self.restore_values(json.loads(state))
+
+    def restore_values(self, document: object) -> None:
+        self.clear()
         if not isinstance(document, Mapping) or document.get("version") != _STATE_VERSION:
             raise ValueError("unsupported sandbox store document")
         values = document.get("values")
@@ -161,7 +193,6 @@ class SandboxStore:
             else set()
         )
         self._size = sum(_entry_bytes(key, value) for key, value in self._values.items())
-        self.helpers = HelperHistory()
         self.helpers.restore(document.get("helper_index"), values, self._auto_keys)
         self.revision += 1
 
