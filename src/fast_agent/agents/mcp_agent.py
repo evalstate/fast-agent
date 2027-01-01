@@ -1472,6 +1472,11 @@ class McpAgent(ABC, ToolAgent):
 
         tool = self._execution_tools.get(name)
         if tool is not None and (not builtin_only or is_builtin_function_metadata(tool.meta)):
+            denial = await self._local_permission_denial(
+                name, "local", arguments, tool_use_id, request_params
+            )
+            if denial is not None:
+                return denial
             return await super().call_tool(
                 name,
                 arguments,
