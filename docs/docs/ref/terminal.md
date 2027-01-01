@@ -154,6 +154,35 @@ includes the main agent, each named `hc` worker and in-process subagents
 grouped together. Indented rows break down that total; don't add them again.
 Workers that span turns contribute only their new calls to each turn.
 
+For local `hc` workers, the row names the harness and worker, for example
+`fast-agent · review`, `Claude · tests` or `Codex · build`. In a saved Live
+session, fast-agent can also meter `claude` and `codex` launched directly
+by `hc` without wrappers or hooks. It matches Claude Code’s PID file or
+Codex’s open rollout file (`/proc` on Linux, system `lsof` on macOS), then
+reads usage records from that session’s local transcript. Only the worker
+identity and usage are saved with the parent, not the transcript.
+
+The agent running the turn owns the worker, even if you switch agents
+before the worker starts responding. `pending` means the worker is still
+busy and has no new calls to show. `unavailable` means a matched session
+didn't report readable usage.
+
+CLI metering is best effort:
+
+- Only the main Claude Code or Codex session is followed. Subagents that
+  these CLIs run in separate transcripts aren't included.
+- Overlapping launches of the same CLI session share one meter. If they
+  belong to different agents or parent sessions, fast-agent skips ambiguous
+  calls rather than guessing who made them.
+- A shared Codex daemon, disabled history, or a very short run can prevent
+  matching. Use `codex --no-daemon` for a dedicated local Codex process.
+- When Live exits or loses its Herdr connection, it tries one last read.
+  Saved usage survives a restart, but monitoring doesn't resume for workers
+  that were already running.
+
+Set `FAST_AGENT_DISABLE_NATIVE_USAGE=1` before starting fast-agent to
+disable this discovery.
+
 Pricing works offline without a plugin. Fast-agent uses positive costs
 reported by the provider or looks up rates in its bundled pricing catalog.
 `≈` marks a list-price estimate for a subscription, not a bill.
@@ -594,9 +623,16 @@ Interactive fast-agent sessions emit the
 [Program Status Protocol (OSC 7501)](https://www.superlogical.com/rex/docs/build/program-status)
 by default. Supporting terminals and managers, including herdr-core and the new
 Herdr app, can show when fast-agent is idle, working, or waiting for human input.
-The report includes a session title and a compact context/model and cost summary
-(or token counts when pricing is unavailable). Metadata changes retain the current
-state; exiting clears the report.
+The report includes a session title, context usage, model and the active agent's
+running cost. In saved sessions, each fast-agent worker updates its own cost
+as it makes model calls, even during its first turn. It uses the same pricing
+catalog as [F4 → Cost](#live-inference-and-cost). `≈` marks a list-price
+estimate, not a bill. If any call can't be priced, the report shows token
+counts instead of an incomplete total.
+
+A plugin can replace the cost line after a turn, for example with
+`$turn ($session)`. The next model call updates the running cost again.
+Metadata changes retain the current state; exiting clears the report.
 
 For example, when the live terminal waits for [MCP sign-in](../mcp/mcp-oauth.md),
 it reports `state=blocked:app=fast-agent:kind=auth`. Herdr can show **Needs you**

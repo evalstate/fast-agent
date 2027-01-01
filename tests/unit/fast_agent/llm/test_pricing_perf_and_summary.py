@@ -896,6 +896,7 @@ def test_hc_child_ledgers_are_named_cached_and_priced(
     [again] = collect_hc_child_ledger_snapshots(manager, parent=parent, parent_agent_name="lead")
     assert collect_hc_child_ledger_snapshots(manager, parent=parent, parent_agent_name="x") == ()
 
+    assert ledger.harness == "fast-agent"
     assert (ledger.child_session_id, ledger.display_name) == (child.session_id, "reviewer")
     assert [attempt.prompt.total for attempt in ledger.attempts] == [1000]
     assert again.attempts == ledger.attempts

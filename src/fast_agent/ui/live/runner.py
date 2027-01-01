@@ -63,6 +63,7 @@ from fast_agent.ui.terminal_streams import (
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
     from contextlib import AbstractContextManager
+    from pathlib import Path
 
     from fast_agent.config import Settings
     from fast_agent.llm.response_telemetry import RequestTimingCapture
@@ -768,6 +769,27 @@ async def run_live_interactive(
             progress_listener_name,
             LiveProgressBusListener(store=store, reducer=reducer),
         )
+        usage_task = None
+        if (
+            eff_sm is not None
+            and store.world.herdr_terminal_id
+            and not _resolve_no_home(prompt_provider)
+        ):
+            from fast_agent.integrations.hc_usage import monitor_native_usage
+
+            def worker_owner() -> tuple[Path, str] | None:
+                session = eff_sm.current_session
+                if session is None:
+                    return None
+                # A wake can target another agent, and F5 can change the selection mid-turn.
+                turn = store.active_turn
+                return session.directory, turn.agent_name if turn else controller.current_agent
+
+            usage_task = asyncio.create_task(
+                monitor_native_usage(
+                    worker_owner, controller.sync_world, running=eff_sm.running_native_workers
+                )
+            )
         try:
             while True:
                 shared_completion_adapter.update_context(
@@ -893,6 +915,10 @@ async def run_live_interactive(
                     break
         finally:
             observer_active = False
+            if usage_task is not None:
+                usage_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await usage_task
             with suppress(Exception):
                 event_bus.remove_listener(progress_listener_name)
             if wake_task is not None and not wake_task.done():

@@ -1464,7 +1464,10 @@ class SessionManager:
         self._owned_by_dir: dict[pathlib.Path, Session] = {}
         self._current_session: Session | None = None
         self._terminal_binding: SessionTerminalAttachmentSnapshot | None = None
+        self._terminal_default_agent: str | None = None
         self._terminal_trace: TraceContext | None = None
+        # Activity is local to this Live monitor, never restored from a saved ledger.
+        self.running_native_workers: set[str] = set()
 
     @property
     def retain_multiple(self) -> bool:
@@ -2854,7 +2857,9 @@ class SessionManager:
                 home_dir=self.home_dir,
                 session_id=session.session_id,
                 session_dir=session.directory,
-                agent_name=session.snapshot.continuation.active_agent,
+                # Workers can start before the first turn saves an active agent.
+                agent_name=session.snapshot.continuation.active_agent
+                or self._terminal_default_agent,
                 trace_context=self._terminal_trace,
             )
         )
@@ -2876,8 +2881,11 @@ class SessionManager:
         finally:
             publish(previous)
 
-    def bind_terminal(self, terminal_id: str, *, core_id: str | None = None) -> None:
+    def bind_terminal(
+        self, terminal_id: str, *, core_id: str | None = None, default_agent: str | None = None
+    ) -> None:
         """Bind active interactive sessions in this manager to a terminal identity."""
+        self._terminal_default_agent = default_agent
         self._terminal_binding = SessionTerminalAttachmentSnapshot(
             core_id=core_id,
             terminal_id=terminal_id,

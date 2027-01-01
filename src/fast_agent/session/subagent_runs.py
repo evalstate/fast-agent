@@ -6,9 +6,10 @@ import json
 import re
 import unicodedata
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 import fast_agent.trace as trace
 from fast_agent.constants import FAST_AGENT_SYNTHETIC_FINAL_CHANNEL, FAST_AGENT_USAGE
@@ -79,6 +80,7 @@ class HcChildLedgerSnapshot:
     display_name: str
     running: bool
     attempts: tuple[TurnUsage, ...]
+    harness: str | None = None
 
 
 def subagent_alias_slug(*, label: str | None, task: str) -> str:
@@ -448,6 +450,59 @@ def _hc_child_usage_ledger(child: SessionLike) -> UsageLedger | None:
     return UsageLedger(label=f"hc:{name}", attempts=attempts)
 
 
+class NativeWorkerLedger(BaseModel):
+    """Only metering data belongs in the parent session, never CLI conversations."""
+
+    harness: str  # Stable registry key, independent of the installed readers.
+    agent: str
+    name: str
+    attempts: list[TurnUsage] = []
+
+    def save(self, directory: Path, key: str) -> None:
+        from fast_agent.session.atomic_io import atomic_write_bytes
+
+        if not directory.is_dir() or (directory / "hc-usage").is_symlink():
+            return
+        atomic_write_bytes(
+            directory / "hc-usage" / f"{key}.json",
+            self.model_dump_json(exclude_computed_fields=True, exclude_defaults=True).encode(),
+        )
+
+
+@lru_cache(maxsize=128)
+def _native_ledger(path: Path, mtime_ns: int, size: int) -> NativeWorkerLedger:
+    return NativeWorkerLedger.model_validate_json(path.read_bytes())
+
+
+def _native_workers(
+    directory: Path, agent: str | None, running: set[str]
+) -> list[HcChildLedgerSnapshot]:
+    workers = []
+    folder = directory / "hc-usage"
+    if folder.is_symlink():
+        return []
+    for path in folder.glob("*.json"):
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            stat = path.stat()
+            ledger = _native_ledger(path, stat.st_mtime_ns, stat.st_size)
+        except (OSError, ValidationError):
+            continue
+        if agent is not None and ledger.agent != agent:
+            continue
+        workers.append(
+            HcChildLedgerSnapshot(
+                child_session_id=f"native:{path.stem}",
+                display_name=ledger.name,
+                running=path.stem in running,
+                attempts=tuple(ledger.attempts),
+                harness=ledger.harness,
+            )
+        )
+    return workers
+
+
 def collect_hc_child_ledger_snapshots(
     manager: "SessionManager | None",
     *,
@@ -474,8 +529,10 @@ def collect_hc_child_ledger_snapshots(
         ),
         key=lambda child: (child.snapshot.created_at, child.session_id),
     )
-    ledgers: list[HcChildLedgerSnapshot] = []
+    running_native = manager.running_native_workers
+    ledgers = _native_workers(target_parent.directory, parent_agent_name, running_native)
     for child in children:
+        ledgers.extend(_native_workers(child.directory, None, running_native))
         snapshot = child.snapshot
         link = snapshot.execution.child_link
         extras = snapshot.metadata.extras
@@ -503,6 +560,7 @@ def collect_hc_child_ledger_snapshots(
                 display_name=display_name,
                 running=running,
                 attempts=_hc_child_attempts(child, snapshot),
+                harness="fast-agent",
             )
         )
     return tuple(ledgers)

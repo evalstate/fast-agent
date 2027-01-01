@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from contextlib import suppress
 from dataclasses import dataclass
@@ -105,6 +106,38 @@ raise SystemExit(99)
             await server.wait_closed()
     sockets.cleanup()
     assert not calls.exists(), "hc executable must never be launched"
+
+
+@pytest.mark.asyncio
+async def test_child_events_subscribe_to_only_this_parent(unix_core) -> None:
+    start, _ = unix_core
+    child = {"address": "t4", "parent": "t3dz", "pid": 123, "argv": ["claude"], "state": "live"}
+    event = {
+        "method": "event",
+        "params": {"terminal": "t4", "type": "finished", "data": {"exit_code": 0}},
+    }
+    server = await start(_reply(child, dict(child, state="finished")) + json.dumps(event) + "\n")
+    events = [
+        e async for e in herdr_terminals.child_events("t3dz", os.environ["HC_TERMINAL_SOCKET"])
+    ]
+    assert events == [("created", "t4", child), ("finished", "t4", {"exit_code": 0})]
+    [request] = server.requests
+    assert request["method"] == "events.subscribe"
+    assert request["params"] == {"children_of": "t3dz"}
+
+
+@pytest.mark.asyncio
+async def test_child_events_reconcile_a_finish_lost_during_a_gap(unix_core) -> None:
+    start, _ = unix_core
+    worker = {"address": "t4", "parent": "t3dz", "state": "live"}
+    missed = json.dumps({"method": "missed", "params": {"seq": 8, "terminals": []}}) + "\n"
+    stale = {"seq": 7, "terminal": "t4", "type": "created", "data": worker}
+    replay = json.dumps({"method": "event", "params": stale}) + "\n"
+    await start(_reply(worker) + missed + replay + missed)
+    events = [
+        e async for e in herdr_terminals.child_events("t3dz", os.environ["HC_TERMINAL_SOCKET"])
+    ]
+    assert events == [("created", "t4", worker), ("finished", "t4", {})]
 
 
 @pytest.mark.asyncio

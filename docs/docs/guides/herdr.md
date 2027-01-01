@@ -173,6 +173,27 @@ Cast asset:
 - `--atif2 run.atif.jsonl` [records local workers](atif.md#record-local-herdr-workers)
   under `run.children/`.
 
+## Check worker costs
+
+Press **F4**, then **2** for **Cost**. Each indented row is already included
+in the turn total. In this example, `verify` (Codex) and `count` (Claude)
+worked on both turns. The second turn counts only their new calls, plus the
+main agent and the new fast-agent worker, `audit`.
+
+![The Cost tab shows the main agent, fast-agent, Codex and Claude across two turns, with calls, input, cached input, output and estimated costs](herdr-worker-costs.png)
+
+In a saved Live session, fast-agent can read usage from local Claude Code
+and Codex CLI sessions launched through `hc`. If Codex uses a shared daemon,
+start the worker with `codex --no-daemon` so fast-agent can match its session.
+`≈` marks a list-price estimate, not a bill. See
+[Live inference and cost](../ref/terminal.md#live-inference-and-cost) for
+how matching works and how to disable it.
+
+To add support for another CLI, start with the
+[harness registry](https://github.com/evalstate/fast-agent/blob/main/src/fast_agent/integrations/harnesses/__init__.py).
+The example at the top shows how to register an executable, its aliases
+and an optional usage reader.
+
 ## Take over a worker
 
 Click the worker in Herdr or attach from another terminal:

@@ -506,6 +506,7 @@ class DelegatedReceiptEntry:
     count: int = 1
     calls: int = 0
     cached_input_tokens: int = 0
+    harness: str | None = None
 
 
 @dataclass(slots=True)

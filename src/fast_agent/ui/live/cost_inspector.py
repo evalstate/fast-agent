@@ -4,27 +4,17 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from rich.style import Style
 from rich.text import Text
 
+from fast_agent.integrations.harnesses import HARNESSES
+from fast_agent.ui.cost_display import format_cost
 from fast_agent.ui.live.status_bar import _fit_line, _fmt_tokens, _join_left_right
 from fast_agent.ui.live.styles import resolve_style, sanitize_display_text
 
 if TYPE_CHECKING:
     from fast_agent.ui.live.model import SessionActivityStore, TurnRecord
     from fast_agent.ui.live.styles import GlyphSet
-
-
-def format_cost(amount: float | None, status: str = "priced", approx: bool = False) -> str:
-    if amount is None or status == "unpriced":
-        return "unpriced"
-    if status == "partial" and amount == 0:
-        return "unpriced"
-    if status == "free" or amount == 0:
-        return "free"
-    prefix = ("≥" if status == "partial" else "") + ("≈" if approx else "")
-    # Preserve small per-call prices instead of reporting $0.000.
-    value = "<$0.0001" if amount < 0.0001 else f"${amount:.4f}"
-    return prefix + value
 
 
 def turn_cost(turn: TurnRecord) -> str:
@@ -121,12 +111,23 @@ def render_cost(
         for index, child in enumerate(children):
             branch = glyphs.tree_last if index == len(children) - 1 else glyphs.tree_mid
             child_name = sanitize_display_text(child.name, preserve_newlines=False)
-            ledger = f"hc:{child_name}" if child.kind == "hc" else "subagents"
+            ledger = Text(f"  {branch} ", muted)
+            if child.harness and (harness := HARNESSES.get(child.harness)):
+                color = None if no_color else harness.color
+                ledger.append(harness.title, Style(color=color, bold=True, dim=False))
+                ledger.append(f" · {child_name}")
+            else:
+                ledger.append(f"hc:{child_name}" if child.kind == "hc" else "subagents")
             price = format_cost(child.cost_usd, child.cost_status, child.cost_is_approx)
             if child.running and not child.calls:
                 price = "pending"
+            elif child.harness and not child.calls:
+                # No observation is different from a call with zero tokens.
+                values = columns("—", "—", "—", "—", "unavailable")
+                lines.append(_join_left_right(ledger, Text(values, muted), cols=cols))
+                continue
             row(
-                Text(f"  {branch} {ledger}", muted),
+                ledger,
                 child.calls,
                 child.input_tokens,
                 child.cached_input_tokens,

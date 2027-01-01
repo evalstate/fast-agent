@@ -86,6 +86,58 @@ def test_cost_ledger_breaks_down_delegated_turn() -> None:
     assert any("incl. workers" in t.plain for t in render_inspector_lines(store, cols=78))
 
 
+def test_cost_ledger_distinguishes_worker_harnesses_and_missing_cost() -> None:
+    from rich.console import Console
+
+    from fast_agent.ui.live.cost_inspector import render_cost
+    from fast_agent.ui.live.styles import UNICODE_GLYPHS
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    worker = TurnUsage(
+        provider=Provider.ANTHROPIC,
+        usage_schema=UsageSchema.ANTHROPIC,
+        model="unknown",
+        prompt=PromptTokenUsage(total=1),
+        completion=CompletionTokenUsage(total=1),
+    )
+    children = [
+        HcChildLedgerSnapshot("a", "review", False, (worker,), harness="fast-agent"),
+        HcChildLedgerSnapshot("b", "research", False, (), harness="claude"),
+        HcChildLedgerSnapshot("c", "build", False, (worker,), harness="codex"),
+        HcChildLedgerSnapshot("d", "legacy", False, (), harness="retired-adapter"),
+    ]
+    watermark = ReceiptWatermark()
+    busy = HcChildLedgerSnapshot("e", "working", True, (), harness="claude")
+    summary = build_turn_summary(hc_children=[*children, busy], watermark=watermark)
+    assert summary.turn_cost.total_calls == 2
+    assert summary.cost_accruing
+    assert not build_turn_summary(hc_children=children, watermark=watermark).delegated
+    reducer.begin_turn("delegate")
+    reducer.set_pending_turn_summary(summary)
+    reducer.end_turn()
+    ledger = _cost(store)
+    assert "hc:legacy" in ledger
+    assert next(line for line in ledger.splitlines() if "Claude · working" in line).endswith(
+        "pending"
+    )
+    assert next(line for line in ledger.splitlines() if "Claude · research" in line).endswith(
+        "unavailable"
+    )
+    assert next(line for line in ledger.splitlines() if "Codex · build" in line).endswith(
+        "unpriced"
+    )
+    console = Console(color_system="truecolor")
+    for no_color in (False, True):
+        rows = render_cost(store, cols=90, glyphs=UNICODE_GLYPHS, no_color=no_color)
+        for name in ("fast-agent · review", "Claude · research", "Codex · build"):
+            row = next(r for r in rows if name in r.plain)
+            title = row.get_style_at_offset(console, row.plain.index(name))
+            assert (title.color is None) == no_color
+            assert not title.dim
+            assert row.get_style_at_offset(console, row.plain.index("·")).dim
+
+
 def test_history_keeps_full_prices_and_separate_cache_column_across_resize() -> None:
     store = SessionActivityStore()
     reducer = ActivityReducer(store)

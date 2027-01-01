@@ -703,7 +703,12 @@ def price_turn_usage(attempt: TurnUsage, *, catalog: PricingCatalog | None = Non
     catalog, then an upstream-reported zero (free). Anything else is unpriced.
     """
     if attempt.cost_usd is not None and attempt.cost_usd > 0:
-        return PricedAttempt(attempt.cost_usd, "priced", pricing_version=PROVIDER_PRICING_VERSION)
+        return PricedAttempt(
+            attempt.cost_usd,
+            "priced",
+            is_approx=attempt.cost_is_approx,
+            pricing_version=PROVIDER_PRICING_VERSION,
+        )
     provider = provider_name(attempt)
     if provider in LOCAL_PROVIDERS:
         return _FREE
@@ -718,7 +723,7 @@ def price_turn_usage(attempt: TurnUsage, *, catalog: PricingCatalog | None = Non
     return PricedAttempt(
         cost,
         "priced",
-        is_approx=provider in SUBSCRIPTION_PROVIDERS,
+        is_approx=attempt.cost_is_approx or provider in SUBSCRIPTION_PROVIDERS,
         pricing_version=catalog.catalog_version,
     )
 

@@ -165,6 +165,7 @@ class _HerdrLifecycleReporter:
         forked_from: str | None,
         context_usage: str | None,
         token_usage: str | None,
+        provider_attempts: int | None = None,
         prompt: str | None = None,
     ) -> None:
         del model, pinned, forked_from, prompt
@@ -179,6 +180,7 @@ class _HerdrLifecycleReporter:
                 title=title,
                 context_usage=context_usage,
                 token_usage=token_usage,
+                provider_attempts=provider_attempts,
             )
 
     def report_session_usage(self, usage: str) -> None:
@@ -297,6 +299,7 @@ def report_session_metadata(
     forked_from: str | None = None,
     context_usage: str | None = None,
     token_usage: str | None = None,
+    provider_attempts: int | None = None,
     prompt: str | None = None,
 ) -> None:
     """Report current session presentation metadata via OSC 7501."""
@@ -312,6 +315,7 @@ def report_session_metadata(
                 forked_from=forked_from,
                 context_usage=context_usage,
                 token_usage=token_usage,
+                provider_attempts=provider_attempts,
                 prompt=prompt,
             )
     except Exception:

@@ -264,7 +264,7 @@ def test_resolve_hc_parent_session_validation(
 
     parent_mgr = SessionManager(cwd=tmp_path, home_override=home_dir, respect_env_override=False)
     parent = parent_mgr.create_session()
-    parent_mgr.bind_terminal("t1", core_id="core-xyz")
+    parent_mgr.bind_terminal("t1", core_id="core-xyz", default_agent="lead")
 
     request = AgentRunRequest(
         name="worker",
@@ -312,6 +312,7 @@ def test_resolve_hc_parent_session_validation(
     target = resolve_hc_parent_session(request)
     assert target is not None
     assert target.parent_session_id == parent.session_id
+    assert target.parent_agent_name == "lead"  # no saved parent turn yet
     assert target.hc_terminal_id == "t2"
     assert target.hc_name == "worker"
 

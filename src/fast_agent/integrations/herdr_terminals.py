@@ -9,8 +9,12 @@ import re
 import sys
 from contextlib import suppress
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from fast_agent.utils.type_narrowing import is_str_object_dict
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
 
 # Core can spend up to three seconds collecting replies from remote machines.
 _TIMEOUT_SECONDS = 4.0
@@ -151,3 +155,59 @@ async def list_herdr_terminals(*, include_self: bool = False) -> tuple[HerdrTerm
     return tuple(
         t for row in rows if (t := _terminal(_object(row), caller, include_self=include_self))
     )
+
+
+async def child_events(
+    caller: str, socket_path: str
+) -> AsyncIterator[tuple[str, str, dict[str, object]]]:
+    """Passive scoped feed. Unlike a terminal listing this catches short one-shot CLIs."""
+    request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "events.subscribe",
+        "params": {"children_of": caller},
+    }
+    reader, writer = await _open_endpoint(socket_path)
+    try:
+        writer.write(json.dumps(request).encode() + b"\n")
+        await writer.drain()
+        live: set[str] = set()
+        snapshot_seq = -1
+        while line := await reader.readline():
+            message = _object(json.loads(line))
+            if "error" in message:
+                return
+            if "result" in message or message.get("method") == "missed":
+                snapshot = _object(message.get("result", message.get("params")))
+                rows = snapshot.get("terminals")
+                if not isinstance(rows, list):
+                    continue
+                if type(seq := snapshot.get("seq")) is int:
+                    snapshot_seq = seq
+                # A missed finish (including a removed terminal) must still
+                # release its reader and trigger the last usage read.
+                current: set[str] = set()
+                for row in rows:
+                    data = _object(row)
+                    address = _address(data.get("address"))
+                    if address and data.get("state") == "live":
+                        current.add(address)
+                        yield "created", address, data
+                for address in live - current:
+                    yield "finished", address, {}
+                live = current
+            elif message.get("method") == "event":
+                event = _object(message.get("params"))
+                if type(seq := event.get("seq")) is int and seq <= snapshot_seq:
+                    continue  # Already covered by the snapshot after a gap.
+                kind = _text(event.get("type"))
+                address = _address(event.get("terminal"))
+                if kind == "created":
+                    live.add(address)
+                elif kind in ("finished", "removed", "lost"):
+                    live.discard(address)
+                yield kind, address, _object(event.get("data"))
+    finally:
+        writer.close()
+        with suppress(OSError):
+            await writer.wait_closed()
