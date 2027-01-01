@@ -1,6 +1,6 @@
 import httpx2
 import pytest
-from mcp.client.auth import OAuthFlowError, OAuthRegistrationError
+from mcp.client.oauth import OAuthError, PreRegistrationRequiredError
 from mcp.shared.exceptions import (
     ConnectionClosedError,
     MCPError,
@@ -17,7 +17,7 @@ from fast_agent.mcp.failures import (
 
 
 def test_oauth_failure_uses_typed_cause_and_redacts_target() -> None:
-    cause = OAuthRegistrationError("Registration failed")
+    cause = PreRegistrationRequiredError("Registration failed")
     outer = ServerInitializationError(
         "MCP initialization failed",
         "Registration failed for https://user:pass@example.com/mcp?token=secret",
@@ -77,21 +77,21 @@ def test_explicit_auth_rejection_does_not_offer_oauth_override() -> None:
 
 def test_oauth_failure_guidance_distinguishes_server_and_exact_endpoint() -> None:
     configured = classify_mcp_failure(
-        OAuthFlowError("flow failed"),
+        OAuthError("flow failed"),
         server_name="docs",
         origin="central",
         surface="configured_attach",
         input_ref="docs",
     )
     configured_connect = classify_mcp_failure(
-        OAuthFlowError("flow failed"),
+        OAuthError("flow failed"),
         server_name="docs",
         origin="central",
         surface="terminal_connect",
         input_ref="https://example.test/custom/mcp",
     )
     ad_hoc = classify_mcp_failure(
-        OAuthFlowError("flow failed"),
+        OAuthError("flow failed"),
         server_name="example",
         origin="session",
         surface="terminal_connect",
@@ -126,7 +126,7 @@ def test_oauth_registration_copilot_guidance_requires_copilot_hostname(
     has_copilot_hint: bool,
 ) -> None:
     failure = classify_mcp_failure(
-        OAuthRegistrationError("Registration failed"),
+        PreRegistrationRequiredError("Registration failed"),
         server_name="copilot",
         origin="session",
         surface="terminal_connect",

@@ -104,7 +104,7 @@ else:
                 await anext(changes)
 
     explicit = tmp_path / "override.atif.jsonl"
-    async with cli("t1", "--atif2", str(output), "--atif2-tool-errors"):
+    async with cli("t1", "--atif2", str(output), "--atif2-exclude-tool-errors"):
         await ready("t1")
         async with cli("t2"):
             await ready("t2")

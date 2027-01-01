@@ -34,6 +34,8 @@ if TYPE_CHECKING:
     from openai.types.responses.response_usage import ResponseUsage
 
     from fast_agent.llm.provider.request_images import ImageFitReport
+    from fast_agent.llm.repetition import RepetitionGuard
+    from fast_agent.trace.staging import Link
 
 
 TokenCount = Annotated[int, Field(ge=0)]
@@ -368,6 +370,14 @@ def usage_from_openai_chat(
         raw_reasoning_tokens = usage.model_extra.get("reasoning_tokens")
         if isinstance(raw_reasoning_tokens, int) and not isinstance(raw_reasoning_tokens, bool):
             reasoning = raw_reasoning_tokens
+    # HF can report more reasoning tokens than completion tokens (Glimmer on
+    # DeepInfra). Keep the validated totals, cost and raw usage, not a made-up split.
+    if (
+        provider is Provider.HUGGINGFACE
+        and reasoning is not None
+        and reasoning > usage.completion_tokens
+    ):
+        reasoning = None
     return TurnUsage(
         provider=provider,
         upstream_provider=upstream_provider,
@@ -751,23 +761,55 @@ class RequestUsage:
     partial: bool = False
 
     input_images: dict[str, int] | None = None
+    withhold_media: bool = False
+    converter_image_losses: int = 0
+    image_links: tuple[Link | None, ...] = ()
     image_fit: "ImageFitReport | None" = None
+    guard: "RepetitionGuard | None" = None
 
-    def begin_attempt(self, *, dispatch: bool = True) -> None:
+    def begin_attempt(self, *, dispatch: bool = True, cause: str = "original") -> None:
         """One identity across all snapshots and the terminal ATIF step."""
         self.attempt += 1
         self.input_images = None
+        # In-place resend attempts reuse the converted payload. Only an
+        # outer transport retry runs the converter again.
+        if cause == "transport_retry":
+            self.converter_image_losses = 0
         self.image_fit = None
         self.response_id = f"{self.request_id}:{self.attempt}"
         self.failure = None
         self.pending = None
         self.partial = False
+        if self.guard:
+            # The transport knows the actual send boundary after normalization and fitting.
+            self.guard.cause = cause
+            self.guard.dispatched = False
+            self.guard.visible_match = None
+            self.guard.stream_veto = "unobserved_stream"
+            self.guard.length_trailer = None
+            self.guard.length_recovery_skip = None
+            dispatch = False
         self.attempt_started_at = trace.model_started(
             self.response_id, model=self.model, dispatch=dispatch
         )
         self.receipt_times.clear()
         if self.attempt_started_at is not None:
             self.attempt_clock = RequestTimingCapture(start_time=time.perf_counter())
+
+    def guard_dispatched(self) -> None:
+        if not self.guard or self.response_id is None:
+            return
+        self.guard.dispatched = True
+        self.attempt_started_at = trace.model_started(
+            self.response_id, model=self.model, dispatch=True
+        )
+        if self.attempt_started_at is not None:
+            self.attempt_clock = RequestTimingCapture(start_time=time.perf_counter())
+            trace.note(
+                "repetition.dispatch",
+                response_id=self.response_id,
+                **self.guard.metadata(self.request_id, self.attempt, opening=True),
+            )
 
     def observe(self, turn: TurnUsage, *, partial: bool) -> None:
         """Snapshots replace, never add. The final provider return takes precedence."""
@@ -801,6 +843,11 @@ class RequestUsage:
 
 
 _request_usage: ContextVar[RequestUsage | None] = ContextVar("request_usage", default=None)
+
+
+def current_inference() -> RequestUsage | None:
+    """Context-local request for converters without an accumulator instance."""
+    return _request_usage.get()
 
 
 def create_character_usage(

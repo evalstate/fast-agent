@@ -142,5 +142,16 @@ def main():
         raise SystemExit(130) from None
 
 
+def standalone_main() -> None:
+    """Process entry point; embedded callers of main() never opt into GC changes."""
+    policy = os.getenv("FAST_AGENT_SHUTDOWN", "auto")
+    if sys.implementation.name == "cpython" and policy in ("auto", "fast"):
+        from fast_agent.cli.fast_exit import run_standalone
+
+        run_standalone(main, policy)
+    else:
+        main()
+
+
 if __name__ == "__main__":
-    main()
+    standalone_main()

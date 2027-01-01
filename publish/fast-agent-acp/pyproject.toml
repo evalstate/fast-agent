@@ -29,5 +29,5 @@ Issues = "https://github.com/evalstate/fast-agent/issues"
 [project.scripts]
 fast-agent-acp = "fast_agent_acp.cli:main"
 
-[tool.hatch.build]
+[tool.hatch.build.targets.wheel]
 packages = ["src/fast_agent_acp"]

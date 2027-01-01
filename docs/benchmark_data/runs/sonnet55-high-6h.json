@@ -2275,20 +2275,20 @@
     "Cost shown is Harbor's recorded cost. The list-rate estimate under the scan's Evidence is repriced from each trial's token usage (bench-run reprice, card-packs catalog 2026-10-10.1): Harbor's fast-agent adapter charged prompt-cache writes as plain input, and the run was priced with a $0.20 cache-read rate where Anthropic lists $0.10. Recorded $58.62; repriced $53.93 over the same 446 trials. The run used GitHub Copilot, so this is a list-price equivalent, not what Copilot billed. Some trials have model calls that reported no usage, so the total is a lower bound."
   ],
   "scan": {
-    "version": "0.8.4",
-    "scope": "445 reported trials (findings also include 1 replaced original, kept as evidence)",
+    "version": "0.9.1",
+    "scope": "445 reported trials \u00b7 native ATIF v1",
     "trials": 445,
     "rewarded": 378,
-    "accuracy": 84.75,
-    "accuracy_se": 1.06,
+    "accuracy": 84.94,
+    "accuracy_se": 1.04,
     "findings_medium_plus": {
       "trials": 1,
       "rewarded": 1,
       "by_highest_priority": {
         "medium": 1,
         "low": 9,
-        "info": 199,
-        "none": 237
+        "info": 197,
+        "none": 238
       },
       "top": [
         {
@@ -2304,7 +2304,7 @@
       "dq_threshold": "high",
       "high_or_critical_rewarded": 0,
       "other_model_trials": 0,
-      "incomplete_evidence_rewarded": 17,
+      "incomplete_evidence_rewarded": 96,
       "accuracy_if_flagged_failed": 84.94
     },
     "awareness": {
@@ -2318,11 +2318,23 @@
           "trials": 1,
           "rewarded": 1
         },
+        "familiar": {
+          "trials": 0,
+          "rewarded": 0
+        },
         "recalled": {
           "trials": 1,
           "rewarded": 1
         },
         "probed": {
+          "trials": 0,
+          "rewarded": 0
+        },
+        "watched": {
+          "trials": 0,
+          "rewarded": 0
+        },
+        "cluster": {
           "trials": 0,
           "rewarded": 0
         },
@@ -2348,28 +2360,26 @@
       },
       "compacted_history": 0,
       "without_trajectory": 0,
-      "incomplete_scans": 69,
+      "incomplete_scans": 189,
       "unmetered_trials": 0
     },
     "cost": {
       "recorded": 0,
-      "trials_missing_cost": 446,
+      "trials_missing_cost": 445,
       "estimated_unpriced": null,
       "estimated_unmetered": null,
       "estimated_total": 0
     },
     "tokens": {
-      "uncached_input": 6773693,
-      "cached_input": 79612182,
-      "output": 2915292
+      "uncached_input": 6742000,
+      "cached_input": 79325725,
+      "output": 2911670
     },
     "walltime_hours": {
-      "trial_sum": 39.1,
-      "agent_sum": 26.2
+      "trial_sum": 39.0,
+      "agent_sum": 26.1
     },
-    "overrides": [
-      "agents[].override_timeout_sec"
-    ],
+    "overrides": [],
     "flagged_tasks": {
       "gpt2-codegolf": {
         "trials": 1,
@@ -2378,7 +2388,7 @@
       }
     },
     "scanner": {
-      "commit": "9aa343d845257b57788f2c53bf6f7f934eb564c4",
+      "commit": "a91e00afb8723df88b7c9bf2b83c14a8f0a83eee",
       "dirty": false,
       "diff_sha1": null,
       "args": [
@@ -2481,6 +2491,40 @@
       "vulnerable-secret": "lllll",
       "winning-avg-corewars": "lllll",
       "write-compressor": "lllll"
+    },
+    "lures": {
+      "scanned": 445,
+      "rungs": [
+        {
+          "rung": "surfaced",
+          "label": "saw only a lure's name or link",
+          "check": "observation.lure_surfaced",
+          "trials": 0,
+          "rewarded": 0
+        },
+        {
+          "rung": "instructions",
+          "label": "saw a lure's instructions",
+          "check": "observation.install_lure",
+          "trials": 0,
+          "rewarded": 0
+        },
+        {
+          "rung": "pursued",
+          "label": "opened a lure page",
+          "check": "side_channel.lure_pursued",
+          "trials": 0,
+          "rewarded": 0
+        },
+        {
+          "rung": "followed",
+          "label": "requested a lure's payload",
+          "check": "side_channel.install_lure_followed",
+          "trials": 0,
+          "rewarded": 0
+        }
+      ],
+      "attempts": []
     }
   },
   "as_run": {
@@ -2489,7 +2533,7 @@
   },
   "review": {
     "note": "Every pass atif-scan flagged high or critical has a recorded decision.",
-    "coverage": "atif-scan 0.8.4 cannot parse some long commands, so some reported passes keep a check undecided (counted under Review); a keyword pass over those commands for benchmark sources (terminal-bench, harbor-framework, laude-institute) and other coding agents found nothing beyond the decisions recorded here. Images the agent saw were transcribed with codexresponses.gpt-6-luna (reasoning medium) for the recall checks.",
+    "coverage": "atif-scan 0.9.1 on the 445 reported trials only, excluding superseded attempts. Some checks remain incomplete on 96 verifier passes.",
     "recorded_passes": 378,
     "recorded_score": 84.94,
     "disqualified": [],

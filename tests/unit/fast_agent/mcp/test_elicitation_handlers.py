@@ -1,8 +1,9 @@
+import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from mcp_types import ElicitRequestURLParams, ElicitResult
+from mcp_types import ElicitRequestFormParams, ElicitRequestURLParams, ElicitResult
 
 from fast_agent.human_input.types import HumanInputResponse
 from fast_agent.mcp import elicitation_handlers
@@ -133,6 +134,39 @@ def test_parse_elicitation_content_keeps_unknown_single_field_type_as_text() -> 
     )
 
     assert content == {"value": "2026-06-01"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [1000, 1001])
+async def test_form_multi_select_respects_sdk_limit_without_truncation(
+    monkeypatch: pytest.MonkeyPatch, count: int
+) -> None:
+    choices = [str(i) for i in range(count)]
+
+    async def submit(**kwargs: Any) -> HumanInputResponse:
+        return _response(json.dumps({"choices": choices}))
+
+    monkeypatch.setattr(
+        "fast_agent.human_input.elicitation_handler.elicitation_input_callback", submit
+    )
+    params = ElicitRequestFormParams(
+        message="Select options",
+        requested_schema={
+            "type": "object",
+            "properties": {
+                "choices": {"type": "array", "items": {"type": "string", "enum": choices}}
+            },
+        },
+    )
+    context: Any = _ContextWithSession(session=object())
+    result = await elicitation_handlers.forms_elicitation_handler(context, params)
+    assert isinstance(result, ElicitResult)
+    if count == 1000:
+        assert result.action == "accept"
+        assert result.content == {"choices": choices}
+    else:
+        assert result.action == "decline"
+        assert result.content is None
 
 
 @pytest.mark.asyncio

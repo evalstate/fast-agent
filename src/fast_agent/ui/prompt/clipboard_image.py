@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from fast_agent.mcp.mime_utils import guess_mime_type, is_image_mime_type
+from fast_agent.trace.runtime import current_staging
 from fast_agent.utils.text import casefold_text
 
 if TYPE_CHECKING:
@@ -88,6 +89,8 @@ def _save_image_as_png(image: "Image") -> PastedClipboardImage:
             target_path.unlink()
         raise
     target_path.chmod(0o600)
+    if (staging := current_staging()) is not None:
+        staging.record_clipboard_png(target_path.stem)
     return PastedClipboardImage(path=target_path, width=normalized.width, height=normalized.height)
 
 
@@ -99,9 +102,24 @@ def _first_image_path(paths: list[str]) -> Path | None:
     return None
 
 
-def _new_clipboard_image_path() -> Path:
+def _clipboard_image_directory() -> Path:
     user_id: int | str = "user" if platform.system() == "Windows" else os.getuid()
-    image_dir = Path(tempfile.gettempdir()) / f"fast-agent-clipboard-{user_id}"
+    return Path(tempfile.gettempdir()) / f"fast-agent-clipboard-{user_id}"
+
+
+def is_captured_clipboard_png(path: Path) -> bool:
+    """Recognize a PNG produced by the clipboard path in this trace, not by name alone."""
+    staging = current_staging()
+    return (
+        staging is not None
+        and path.suffix == ".png"
+        and staging.is_clipboard_png(path.stem)
+        and path.parent == _clipboard_image_directory()
+    )
+
+
+def _new_clipboard_image_path() -> Path:
+    image_dir = _clipboard_image_directory()
     image_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     image_dir.chmod(0o700)
     return image_dir / f"fast-agent-clipboard-{uuid.uuid4().hex}.png"

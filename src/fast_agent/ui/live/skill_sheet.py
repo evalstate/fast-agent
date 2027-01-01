@@ -135,7 +135,7 @@ def _read_full_skill_markdown(entry: InstalledSkillEntry) -> list[str]:
     try:
         if entry.manifest_path.exists() and entry.manifest_path.is_file():
             raw_file = entry.manifest_path.read_text(encoding="utf-8")
-            parsed = frontmatter.loads(raw_file)
+            parsed = frontmatter.loads(raw_file.removeprefix("\ufeff"))
             raw_body = str(parsed.content or "")
     except Exception:
         raw_body = ""

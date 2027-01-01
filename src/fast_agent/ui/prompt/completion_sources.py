@@ -25,6 +25,7 @@ from fast_agent.commands.shared_command_intents import (
 from fast_agent.llm.model_selection import ModelSelectionCatalog
 from fast_agent.mcp.common import SEP as MCP_TOOL_SEP
 from fast_agent.mcp.connect_targets import mcp_connect_flag_descriptions
+from fast_agent.types.view_mode import VIEW_MODES
 from fast_agent.ui.prompt.command_help import HELP_TOPIC_DESCRIPTIONS
 from fast_agent.utils.commandline import join_commandline, split_commandline
 from fast_agent.utils.text import starts_with_casefold, strip_casefold
@@ -310,10 +311,15 @@ def _mcp_connect_completions(
     connect_context = completer._mcp_connect_context(remainder)
 
     if connect_context.context in {"target", "new_token"} and connect_context.target_count == 0:
-        completions = [completer._mcp_connect_target_hint(connect_context.partial)]
-        if include_configured:
-            completions.extend(completer._complete_configured_mcp_servers(connect_context.partial))
-        return completions
+        partial = connect_context.partial
+        configured = (
+            list(completer._complete_configured_mcp_servers(partial)) if include_configured else []
+        )
+        # Live treats an empty insertion as a ghost hint, not a Tab candidate.
+        hint = completer._mcp_connect_target_hint(
+            "" if configured and completer.live_mode else partial
+        )
+        return [hint, *configured]
 
     if connect_context.context == "new_token" and connect_context.target_count > 0:
         return _mcp_connect_flag_completions("", start_position=0)
@@ -1662,6 +1668,9 @@ def command_completions(
     text_lower: str,
 ) -> list[Completion] | None:
     """Return command-specific completions or ``None`` when unhandled."""
+    if text_lower.startswith("/view ") and completer.live_mode:
+        return _value_completions(text[len("/view ") :], VIEW_MODES, display_meta="View Mode")
+
     providers: tuple[
         "Callable[[AgentCompleter, str, str], list[Completion] | None]",
         ...,

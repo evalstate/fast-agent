@@ -119,8 +119,16 @@ class SandboxChildCall:
     cell_item_id: str = ""
 
     @property
+    def has_result(self) -> bool:
+        return (
+            self.state not in ("queued", "running")
+            and bool(self.full_result)
+            and not self.full_result.isspace()
+        )
+
+    @property
     def result_artifact(self) -> CopyArtifact | None:
-        if self.state in ("queued", "running") or not self.full_result.strip():
+        if not self.has_result:
             return None
         name = f"{self.server_name}.{self.tool_name}" if self.server_name else self.tool_name
         return CopyArtifact(
@@ -364,6 +372,22 @@ class AssistantProseItem:
     def plain_text(self) -> str:
         return self.markdown_text
 
+    @property
+    def has_response(self) -> bool:
+        return self.copyable and bool(self.markdown_text) and not self.markdown_text.isspace()
+
+    @property
+    def response_artifact(self) -> CopyArtifact | None:
+        if not self.has_response:
+            return None
+        return CopyArtifact(
+            item_id=self.item_id,
+            kind="prose",
+            label="assistant response",
+            content=self.markdown_text,
+            language="markdown",
+        )
+
 
 @dataclass(slots=True)
 class UserPromptItem:
@@ -417,6 +441,7 @@ class LifecycleNoticeItem:
     timestamp: float = field(default_factory=time.time)
     compaction: CompactionDelta | None = None
     expanded: bool = False
+    compact_message: str | None = None
 
 
 @dataclass(slots=True)
@@ -571,6 +596,11 @@ class TurnRecord:
     phases_seen: list[LivePhase] = field(default_factory=list)
     receipt: TurnReceiptItem | None = None
     exit_code: int = 0
+    sealed_revision: int = 0
+
+    def sealed_item_identity(self) -> tuple[int, ...]:
+        """Key both the widget budget and receipt-only sync, including late updates."""
+        return (self.sealed_revision, *map(id, self.items))
 
     @property
     def is_command_turn(self) -> bool:
@@ -645,6 +675,7 @@ class QueuedInputMessage:
     timestamp: float = field(default_factory=time.time)
     payload: Any = None
     new_turn_only: bool = False
+    compact_text: str | None = None
 
 
 @dataclass(slots=True)
@@ -765,6 +796,7 @@ class SessionActivityStore:
         self.next_sandbox_number: int = 1
         self.startup_dismissed: bool = False
         self.version: int = 0
+        self.stream_rollbacks: int = 0
         self._items_by_id: dict[str, TranscriptItem] = {}
         self._listeners: list[Callable[[int], None]] = []
 
@@ -926,16 +958,8 @@ class SessionActivityStore:
                             language=fence.language or None,
                         )
                     )
-                if item.markdown_text.strip():
-                    artifacts.append(
-                        CopyArtifact(
-                            item_id=item.item_id,
-                            kind="prose",
-                            label="assistant response",
-                            content=item.markdown_text,
-                            language="markdown",
-                        )
-                    )
+                if response := item.response_artifact:
+                    artifacts.append(response)
             elif isinstance(item, ToolRowItem):
                 if item.file_edit is not None and (
                     item.file_edit.full_patch or item.file_edit.diff_lines

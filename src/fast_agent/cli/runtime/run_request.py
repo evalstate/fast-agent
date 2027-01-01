@@ -31,6 +31,19 @@ def resolve_execution_mode(
     return "repl"
 
 
+@dataclass(frozen=True, slots=True)
+class ResumeEndpoint:
+    """Original connection options, including launches resumed through hc recovery."""
+
+    requested_model: str | None = None
+    local: bool = False
+    base_url: str | None = None
+    model_url: str | None = None
+    model_api: Literal["chat", "responses"] | None = None
+    model_auth: str | None = field(default=None, repr=False)
+    model_api_key_env: str | None = None
+
+
 @dataclass(slots=True)
 class AgentRunRequest:
     """Normalized request used by the CLI runtime."""
@@ -80,7 +93,7 @@ class AgentRunRequest:
     workspace: Path | None = None
     trajectory_output: Path | None = None
     atif2_output: Path | None = None
-    atif2_tool_errors: bool = False
+    atif2_exclude_tool_errors: bool = False
     atif_parent: TraceContext | None = field(default=None, init=False, repr=False, compare=False)
     # Execution-only correlation for dual output, including isolated runs.
     atif_session_id: str | None = field(default=None, init=False, repr=False, compare=False)
@@ -92,6 +105,8 @@ class AgentRunRequest:
     image_gen: bool | None = None
     image_gen_model: str | None = None
     model_base_url: str | None = None
+    resume_endpoint: ResumeEndpoint | None = None
+    resume_model_override: str | None = None
     isolated: bool = False
     ptc: bool | None = None
     ptc_search: bool | None = None
@@ -252,7 +267,7 @@ class AgentRunRequest:
             "result_file": self.result_file,
             "trajectory_output": self.trajectory_output,
             "atif2_output": self.atif2_output,
-            "atif2_tool_errors": self.atif2_tool_errors,
+            "atif2_exclude_tool_errors": self.atif2_exclude_tool_errors,
             "trajectory_format": self.trajectory_format,
             "resume": self.resume,
             "startup_mcp_servers": self.startup_mcp_servers,

@@ -43,6 +43,7 @@ from fast_agent.llm.request_params import RequestParams
 from fast_agent.mcp.helpers.content_helpers import get_text
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.mcp.tool_result_metadata import tool_result_media_preview_exclusion
+from fast_agent.trace.runtime import copy_for_inference
 from fast_agent.types.llm_stop_reason import LlmStopReason
 from fast_agent.utils.count_display import format_bytes
 
@@ -696,7 +697,7 @@ def _trim_summary_source_for_budget(
     if estimate_tokens(summary_source) + request_tokens <= budget:
         return summary_source
 
-    trimmed = [msg.model_copy(deep=True) for msg in summary_source]
+    trimmed = [copy_for_inference(msg) for msg in summary_source]
     # Pass 1: progressively shrink oversized tool_results text blocks first (oldest first).
     for char_limit in (4_000, 1_500, 500):
         for msg in trimmed:

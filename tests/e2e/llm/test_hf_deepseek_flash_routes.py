@@ -12,7 +12,7 @@ from fast_agent.core import Core
 from fast_agent.llm.model_factory import ModelFactory
 from fast_agent.types.llm_stop_reason import LlmStopReason
 
-_FLASH_0731_BACKENDS = ("baseten", "deepinfra", "together", "novita", "fireworks-ai", "scaleway")
+_FLASH_0731_BACKENDS = ("baseten", "deepinfra")
 
 
 @pytest.mark.e2e
@@ -22,6 +22,7 @@ _FLASH_0731_BACKENDS = ("baseten", "deepinfra", "together", "novita", "fireworks
     [
         "deepseek-hf",
         "deepseek-hf-coreweave",
+        "deepseek41-hf",
         *(f"hf.deepseek-ai/DeepSeek-V4-Flash-0731:{backend}" for backend in _FLASH_0731_BACKENDS),
     ],
 )

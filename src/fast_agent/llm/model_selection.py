@@ -119,8 +119,8 @@ class ModelSelectionCatalog:
             _builtin_entry("haiku45", fast=True),
         ),
         Provider.ANTHROPIC_VERTEX: (
-            _builtin_entry("anthropic-vertex.sonnet", display_label="Claude Sonnet 5.5 · Vertex"),
-            _builtin_entry("anthropic-vertex.opus", display_label="Claude Opus 5.5 · Vertex"),
+            _builtin_entry("anthropic-vertex.sonnet", display_label="Claude Sonnet 5.6 · Vertex"),
+            _builtin_entry("anthropic-vertex.opus", display_label="Claude Opus 5.6 · Vertex"),
             _builtin_entry(
                 "anthropic-vertex.haiku",
                 display_label="Claude Haiku 5.5 · Vertex",
@@ -256,12 +256,14 @@ class ModelSelectionCatalog:
                 display_label="DeepSeek V4.1 Flash (coreweave)",
                 description="1214 checkpoint",
             ),
-            # _builtin_entry(
-            #     "DeepSeek V4.1 Flash (novita)",
-            #     display_label="DeepSeek V4.1 Flash 0910 (novita)",
-            #     description="original 10 September checkpoint",
-            #     current=False,
-            # ),
+            _builtin_entry(
+                "GLM 5.4 (primeintellect)",
+                display_label="GLM 5.4 (primeintellect)",
+            ),
+            _builtin_entry(
+                "GLM 5.4 (modal)",
+                display_label="GLM 5.4 (modal)",
+            ),
             _builtin_entry(
                 "ergo",
                 display_label="Amazon Ergo (amazon-bedrock)",
@@ -269,29 +271,29 @@ class ModelSelectionCatalog:
             ),
             _builtin_entry(
                 "hy4",
-                display_label="Hy4 (together)",
+                display_label="Hy4 (deepinfra)",
             ),
             _builtin_entry(
-                "hy4-flash",
-                display_label="Hy4 Flash (deepinfra)",
+                "hy4.1-flash",
+                display_label="Hy4.1 Flash (deepinfra)",
                 fast=True,
             ),
             _builtin_entry(
                 "beam",
-                display_label="Beam 1.0 (together)",
+                display_label="Beam 1.0 (reflection)",
                 description="text-only HF route via OpenRouter",
             ),
             _builtin_entry(
                 "glimmer",
-                display_label="Muse Glimmer 30B (together)",
+                display_label="Muse Glimmer 30B (deepinfra)",
             ),
             _builtin_entry(
                 "inkling",
                 display_label="Inkling 2 Small (deepinfra)",
             ),
             _builtin_entry(
-                "Kimi K3.1 Pro (together)",
-                display_label="Kimi K3.1 Pro (together)",
+                "Kimi K3.1 Pro (fireworks-ai)",
+                display_label="Kimi K3.1 Pro (fireworks-ai)",
                 description="image-only HF route",
             ),
             _builtin_entry(
@@ -301,24 +303,14 @@ class ModelSelectionCatalog:
                 current=False,
             ),
             _builtin_entry(
-                "Kimi K3 (together)",
-                display_label="Kimi K3 (together)",
-                description="image-only HF route",
-                current=False,
+                "GLM 5.3 (deepinfra)",
+                display_label="GLM 5.3 (deepinfra)",
             ),
             _builtin_entry(
-                "GLM 5.3 (together)",
-                display_label="GLM 5.3 (together)",
-            ),
-            # _builtin_entry("GLM 5.3 (novita)", display_label="GLM 5.3 (novita)"),
-            # _builtin_entry("GLM 5.3 (zai-org)", display_label="GLM 5.3 (zai-org)"),
-            _builtin_entry(
-                "GLM 5.3 Flash (together)",
-                display_label="GLM 5.3 Flash (together)",
+                "GLM 5.3 Flash (deepinfra)",
+                display_label="GLM 5.3 Flash (deepinfra)",
                 fast=True,
             ),
-            # _builtin_entry("GLM 5.3 Flash (novita)", display_label="GLM 5.3 Flash (novita)", fast=True),
-            # _builtin_entry("GLM 5.3 Flash (zai-org)", display_label="GLM 5.3 Flash (zai-org)", fast=True),
             _builtin_entry(
                 "kimi26",
                 display_label="Kimi 2.6",

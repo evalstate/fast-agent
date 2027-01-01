@@ -242,7 +242,10 @@ async def _require_skills_server(aggregator: "MCPAggregator", server_name: str) 
     server_name = aggregator._resolve_server_key(server_name)
     if server_name not in aggregator.server_names:
         raise ValueError(f"Server '{server_name}' not found")
-    if not server_supports_mcp_skills(await aggregator.get_capabilities(server_name)):
+    capabilities = await aggregator.get_capabilities(server_name)
+    if capabilities is None:
+        raise ValueError(f"Server '{server_name}' is unavailable")
+    if not server_supports_mcp_skills(capabilities):
         raise ValueError(f"Server '{server_name}' does not support the skills extension")
     if not await aggregator.server_supports_feature(server_name, "resources"):
         raise ValueError(f"Server '{server_name}' does not support resources")

@@ -72,3 +72,118 @@ To inspect your own runs, see [ATIF v2](../../../guides/atif.md#inspect-a-trajec
   example a server-side fallback).
 - Findings are review priorities, not verdicts. Each run page shows the score if every
   flagged pass were counted as a failure.
+
+### Qwen4-35B-A3B High with PTC · fast-agent 0.11.9
+
+[High with PTC on 0.11.9](../../run/?id=tb21-qwen4-35b-a3b-high-fa119-ptc-6h)
+replaces [the 0.10.80 PTC run](../../run/?id=qwen4-35b-a3b-high-ptc-6h) on the board.
+[Compare the two runs](../../compare/?a=qwen4-35b-a3b-high-ptc-6h&b=tb21-qwen4-35b-a3b-high-fa119-ptc-6h).
+The [non-PTC result](../../run/?id=qwen4-35b-a3b-high-6h) stays current.
+
+For this pair only, we allowed a route difference: 0.11.9 adds
+`streaming_timeout=600` for provider streams. Both runs used the fixed-QEMU
+snapshot and a six-hour agent deadline. The new run served FP8 weights on
+two H200 GPUs with vLLM 0.36.0 and tensor parallelism. The score difference
+cannot be attributed to fast-agent alone.
+
+The verifier recorded 351 passes as run and 359 after we replaced 11
+unrewarded infrastructure failures. Review excluded 9 passes,
+leaving **350/445 (78.65%)**. A provider error interrupted
+`extract-moves-from-video__4CjVjoP`; its verifier zero counts.
+All 445 scored attempts have both ATIF v1.8 and v2.0 recordings.
+
+We use ATIF v2 session totals for token counts. Across 10 attempts, v2
+includes 28 failed context compaction calls that Harbor and ATIF v1 omitted.
+That adds 8,051,969 input tokens (including 7,385,344 cached tokens) and
+229,376 output tokens compared with Harbor. The scanner’s run facts follow
+Harbor. This accounting difference does not affect verifier rewards.
+
+The scan covers only the 445 scored attempts. Separately, the site’s run
+totals include recorded usage from the 11 replaced attempts where available:
+another 22,901,405 input tokens and 255,955 output tokens. Provider usage is
+complete for 444 of the 445 scored attempts, so token totals are lower bounds.
+No dollar total is available.
+
+### Muse Glimmer 1.5 30B · 27–28 December 2026
+
+The [High run on fast-agent 0.11.6](../../run/?id=tb21-muse-glimmer-15-30b-high-fa116-ptc-6h)
+replaces [High on 0.11.2](../../run/?id=muse-glimmer-15-30b-high-ptc-6h) on the board.
+The earlier result (392/445 after review) remains available for
+[comparison](../../compare/?a=muse-glimmer-15-30b-high-ptc-6h&b=tb21-muse-glimmer-15-30b-high-fa116-ptc-6h).
+The serving setup also changed: vLLM 0.36.0 used one replica across two H200s
+instead of two independent replicas. The difference cannot be attributed to
+fast-agent alone.
+
+Both new runs used BF16 weights, programmatic tool calling (PTC) and the same
+six-hour deadline. [Compare High and XHigh](../../compare/?a=tb21-muse-glimmer-15-30b-high-fa116-ptc-6h&b=tb21-muse-glimmer-15-30b-xhigh-fa116-ptc-6h).
+
+| Run | As run | After infrastructure replacements | Excluded on review | Reviewed |
+| --- | ---: | ---: | ---: | ---: |
+| [High](../../run/?id=tb21-muse-glimmer-15-30b-high-fa116-ptc-6h) | 386 | 406 | 2 | **404 (90.79%)** |
+| [XHigh](../../run/?id=tb21-muse-glimmer-15-30b-xhigh-fa116-ptc-6h) | 396 | 404 | 6 | **398 (89.44%)** |
+
+High needed 27 replacement jobs for 24 infrastructure failures because three
+replacements also failed. XHigh needed eight for eight. All 890 scored attempts
+have verifier results. Two agent errors count as failures: High ran out of time
+on `train-fasttext` and XHigh exhausted the repetition limit on `gcode-to-text`.
+
+We compared both native ATIF formats for 889 attempts. For the High timeout
+only the original v1.8 recording was available. The two formats agreed on
+which passes atif-scan 0.9.1 flagged high or critical. We excluded two of eight
+flagged passes at High and five of nine at XHigh for looking up upstream OCaml
+source. A medium-priority XHigh finding led to one more exclusion: a search
+for the `mteb-leaderboard` reference solution. Ordinary searches for MTEB
+leaderboard data were allowed. Each decision is on its run page.
+
+### NemoChonk Nano · 26–27 December 2026
+
+Each run used fast-agent 0.11.6 through the Hugging Face Mistral route and
+covered all 445 attempts. After review, both runs with programmatic tool
+calling (PTC) scored **380/445**. The High PTC run had 392 verifier passes
+after infrastructure replacements. We excluded 12 of those passes on review.
+
+| Run | As run | After infrastructure replacements | Excluded on review | Reviewed |
+| --- | ---: | ---: | ---: | ---: |
+| [High without PTC](../../run/?id=tb21-nemochonk-nano-high-noptc-6h) | 380 | 389 | 14 | **375 (84.27%)** |
+| [High with PTC](../../run/?id=tb21-nemochonk-nano-high-ptc-6h) | 371 | 392 | 12 | **380 (85.39%)** |
+| [XHigh without PTC](../../run/?id=tb21-nemochonk-nano-xhigh-noptc-6h) | 376 | 402 | 30 | **372 (83.60%)** |
+| [XHigh with PTC](../../run/?id=tb21-nemochonk-nano-xhigh-ptc-6h) | 397 | 403 | 23 | **380 (85.39%)** |
+
+Compare [High with and without PTC](../../compare/?a=tb21-nemochonk-nano-high-noptc-6h&b=tb21-nemochonk-nano-high-ptc-6h)
+or [XHigh with and without PTC](../../compare/?a=tb21-nemochonk-nano-xhigh-noptc-6h&b=tb21-nemochonk-nano-xhigh-ptc-6h).
+
+We reviewed every pass flagged high or critical by atif-scan 0.9.1. At High,
+we excluded 13 of 16 without PTC and 10 of 12 with PTC. At XHigh, we excluded
+25 of 25 without PTC and 14 of 16 with PTC. For example, we retained renderers
+that compared individual pixels for debugging but excluded one that hard-coded
+two pixel values in the final program.
+
+Reviewing tool calls beyond the flagged passes identified more targeted
+benchmark lookups. At High, we found one more without PTC and two with PTC.
+At XHigh, we found five more without PTC and nine with PTC. A deliberate
+search for benchmark material counts even when it returns nothing. We also
+exclude looking up the upstream fix on `fix-ocaml-gc`.
+
+We compared native ATIF v1 and v2 recordings for 1,779 attempts. The remaining
+XHigh attempt without PTC, `merge-diff-arc-agi-task__gfTP8pK`, had a connection
+error and no recording. Its verifier zero stands. For two High PTC attempts,
+we recovered 12 missing image files from the same attempts’ inline v1 images.
+All matched the SHA-256 digests and sizes recorded in v2. We masked token-like
+strings and signed URL signatures before rescanning the public copies.
+Costs include recorded usage on replaced attempts and are lower bounds.
+
+### Historical review with atif-scan 0.9.1
+
+We rescanned the 445 scored attempts in each of 24 ATIF v1 runs. We did not rerun
+agents or change verifier results. We excluded two Grok 4.7 medium passes for seeking
+other trajectories for the same task and one GPT-6.1 Terra medium pass for deliberately
+searching for benchmark material. A deliberate lookup need not succeed to count.
+
+We retained the WAL recovery by Qwen4-35B-A3B high without PTC: the agent restored
+inputs and repaired the log itself. The corresponding PTC attempt is **pending review**
+for separate activity before the repair. It still counts but has not been cleared.
+Kimi K3.1 Pro's GPT-2 request failed before returning an answer. Its local C
+implementation passed.
+
+The run pages distinguish requests from successful access. They also show flagged
+failures, which do not change the score. Some excerpts are withheld for disclosure review.

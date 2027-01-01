@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+from mcp_types import CallToolResult, TextContent
 from typer.testing import CliRunner
 
 from fast_agent import trace
@@ -35,7 +36,7 @@ def _workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize(
     "options",
     [
-        ["--atif2-tool-errors"],
+        ["--atif2-exclude-tool-errors"],
         ["--atif2", "run.jsonl"],
         ["--atif2", "run.atif.jsonl", "--results", "run.atif-e.jsonl"],
         ["--atif2", "run.atif.jsonl", "--results", "run.atif.jsonl/out.json"],
@@ -89,25 +90,26 @@ def test_preflight_checks_aliases_and_existing_journal(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("exclude_errors", [False, True])
 async def test_live_has_one_journal_across_turns_and_normal_exit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exclude_errors: bool
 ) -> None:
     requests: list[AgentRunRequest] = []
     monkeypatch.setattr(go, "run_request", requests.append)
     output = tmp_path / "run.atif.jsonl"
     journal = tmp_path / "run.atif-e.jsonl"
+    policy = ["--atif2-exclude-tool-errors"] if exclude_errors else []
     result = CliRunner().invoke(
         app,
-        ["go", "--model", "passthrough", "--live", "--atif2", str(output), "--atif2-tool-errors"],
+        ["go", "--model", "passthrough", "--live", "--atif2", str(output), *policy],
     )
     assert result.exit_code == 0, result.output
     (request,) = requests
-    assert request.atif2_tool_errors
     for args in (("--atif2", str(output)), (f"--atif2-output={output}",)):
         resume = build_cli_resume_command(
             request,
             "real-session",
-            raw_argv=("fast-agent", "go", "--live", *args, "--atif2-tool-errors"),
+            raw_argv=("fast-agent", "go", "--live", *args, *policy),
         )
         assert resume is not None
         assert resume.argv[-4:] == ("go", "--live", "--resume", "real-session")
@@ -118,6 +120,10 @@ async def test_live_has_one_journal_across_turns_and_normal_exit(
             with trace.invocation("agent", [prompt]):
                 assert prompt in journal.read_text()
                 assert not output.exists()
+                with trace.action("lookup", "lookup") as receipt:
+                    receipt(
+                        CallToolResult(is_error=True, content=[TextContent(text="retry later")])
+                    )
         raise PromptExitError("done")
 
     with pytest.raises(PromptExitError):
@@ -132,11 +138,42 @@ async def test_live_has_one_journal_across_turns_and_normal_exit(
     assert len(trajectories) == 1
     assert trajectories[0]["session_id"] == "real-session"
     assert trajectories[0]["trajectory"]["status"] == "completed"
+    for path in (journal, output):
+        raw = path.read_text()
+        assert "tool_error" in raw
+        assert ("retry later" in raw) is not exclude_errors
     assert [r["step"]["content"][0]["text"] for r in records if r["type"] == "step"] == [
         "first turn",
         "next turn",
     ]
     assert not trace.enabled()
+
+
+def test_native_instructions_match_v1_system_step(tmp_path: Path) -> None:
+    (tmp_path / "role.md").write_text("Check each answer carefully.")
+    result = CliRunner().invoke(
+        app,
+        [
+            "go",
+            "--isolated",
+            "--model",
+            "passthrough",
+            "--instruction",
+            "role.md",
+            "-m",
+            "hello",
+            "--atif2",
+            "run.atif.jsonl",
+            "--trajectory-output",
+            "v1.json",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    first = json.loads((tmp_path / "v1.json").read_text())["steps"][0]
+    assert first["source"] == "system" and "Check each answer carefully." in first["message"]
+    records = map(json.loads, (tmp_path / "run.atif.jsonl").read_text().splitlines())
+    (agent,) = [row["trajectory"]["agent"] for row in records if row["type"] == "trajectory"]
+    assert agent["system_instructions"] == first["message"]
 
 
 def test_parallel_prompt_file_captures_all_branches_even_if_results_fail(
@@ -166,7 +203,7 @@ def test_parallel_prompt_file_captures_all_branches_even_if_results_fail(
     assert "compare offline" in (tmp_path / "v1.json").read_text()
     records = [json.loads(line) for line in (tmp_path / "run.atif.jsonl").read_text().splitlines()]
     assert {"passthrough", "silent"} <= {
-        r["trajectory"]["agent"]["name"] for r in records if r["type"] == "trajectory"
+        r["trajectory"]["agent"]["role"] for r in records if r["type"] == "trajectory"
     }
     user_steps = [
         r["step"] for r in records if r["type"] == "step" and r["step"]["source"] == "user"

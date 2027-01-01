@@ -15,7 +15,7 @@ from fast_agent.constants import (
 from fast_agent.core.exceptions import ModelConfigError
 from fast_agent.interfaces import AgentProtocol, FastAgentLLMProtocol, LLMFactoryProtocol
 from fast_agent.llm.compaction_support import CompactAt, CompactionMode
-from fast_agent.llm.model_aliases import BUILTIN_MODEL_ALIASES
+from fast_agent.llm.model_aliases import BUILTIN_MODEL_ALIASES, RETIRED_HF_PICKER_NAMES
 from fast_agent.llm.model_database import ModelDatabase
 from fast_agent.llm.model_overlays import (
     load_model_overlay_registry,
@@ -872,6 +872,11 @@ def _resolve_provider_and_model_name(
             bedrock_pattern_matches=bedrock_pattern_matches,
         )
     if provider is None:
+        if replacement := RETIRED_HF_PICKER_NAMES.get(model_spec):
+            raise ModelConfigError(
+                f"The Hugging Face picker name '{model_spec}' was retired. "
+                f"Use '{replacement}' for the current route or specify an explicit hf.model:provider."
+            )
         raise ModelConfigError(
             f"Unknown model or provider for: {model_spec}. Model name parsed as '{model_name}'"
         )

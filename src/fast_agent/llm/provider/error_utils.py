@@ -12,6 +12,7 @@ from fast_agent.constants import (
     OPENAI_COMPACTION_ITEMS,
     REASONING,
 )
+from fast_agent.llm.provider.tls_errors import PROVIDER_TLS_REMEDIATION, ProviderTLSError
 from fast_agent.llm.provider_types import Provider
 from fast_agent.mcp.helpers.content_helpers import text_content
 from fast_agent.types import PromptMessageExtended
@@ -141,8 +142,27 @@ def build_stream_failure_response(
 
     Returns:
         A PromptMessageExtended with an assistant message describing the error
-        and the raw error details in the FAST_AGENT_ERROR_CHANNEL.
+        and error details in the FAST_AGENT_ERROR_CHANNEL (sanitized for TLS).
     """
+    if isinstance(error, ProviderTLSError):
+        summary = text_content(f"{error.category}: {error.summary}")
+        tls_payload = {
+            "schema": PROVIDER_ERROR_SCHEMA,
+            "error_type": type(error).__name__,
+            "status": None,
+            "category": error.category,
+            "remediation": PROVIDER_TLS_REMEDIATION[error.category],
+        }
+        return PromptMessageExtended(
+            role="assistant",
+            content=[summary],
+            channels={
+                FAST_AGENT_ERROR_CHANNEL: [summary],
+                FAST_AGENT_PROVIDER_ERROR: [text_content(json.dumps(tls_payload))],
+            },
+            stop_reason=LlmStopReason.ERROR,
+        )
+
     provider_label = provider.value if isinstance(provider, Provider) else str(provider)
 
     detail = strip_str_to_none(getattr(error, "message", None)) or str(error).strip()

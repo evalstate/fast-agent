@@ -591,9 +591,9 @@ async def test_openresponses_inlines_local_file_image_as_data_uri(tmp_path) -> N
     part = {"type": "input_image", "image_url": img_path.as_uri()}
     from typing import Any, cast
 
-    normalized, uploaded = await llm._normalize_input_image_part(cast("Any", None), part)
+    normalized, changed = await llm._normalize_input_image_part(cast("Any", None), part)
 
-    assert uploaded is False
+    assert changed is True
     expected_b64 = base64.b64encode(raw_png).decode("ascii")
     assert normalized["image_url"] == f"data:image/png;base64,{expected_b64}"
 

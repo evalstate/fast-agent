@@ -10,7 +10,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 import httpx2
-from mcp.client.auth import OAuthFlowError, OAuthRegistrationError
+from mcp.client.oauth import OAuthError, PreRegistrationRequiredError
 from mcp.shared.exceptions import (
     ConnectionClosedError,
     MCPError,
@@ -143,8 +143,8 @@ def _select_typed_cause(exceptions: list[BaseException]) -> BaseException:
         asyncio.CancelledError,
         OAuthFlowCancelledError,
         OAuthCallbackTimeoutError,
-        OAuthRegistrationError,
-        OAuthFlowError,
+        PreRegistrationRequiredError,
+        OAuthError,
         SessionNotFoundError,
         RequestTimeoutError,
         ConnectionClosedError,
@@ -172,7 +172,7 @@ def _failure_kind_and_stage(
         return "cancelled", default_stage
     if isinstance(cause, OAuthCallbackTimeoutError):
         return "timeout", "auth"
-    if isinstance(cause, (OAuthRegistrationError, OAuthFlowError)):
+    if isinstance(cause, OAuthError):
         return "oauth_failed", "auth"
     if isinstance(cause, httpx2.HTTPStatusError):
         if cause.response.status_code in {401, 403}:
@@ -299,7 +299,7 @@ def _failure_remediation(
             if login_target
             else "Authenticate on the fast-agent host, then retry."
         )
-        if isinstance(selected, OAuthRegistrationError):
+        if isinstance(selected, PreRegistrationRequiredError):
             guidance = (
                 "Configure `--client-metadata-url <https-url>` (CIMD) or use bearer "
                 "authentication with `--auth <token>`, then retry."

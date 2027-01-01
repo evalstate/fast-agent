@@ -1,13 +1,14 @@
 """Render tool definitions as Python function stubs for the programmatic tool sandbox.
 
 Every tool becomes a keyword-only ``async def`` whose parameters come from the tool's JSON
-input schema. The same stubs are shown to the model and used by Monty's type checker, so
-code that calls a tool incorrectly is rejected before any tool runs. The one difference is
-``UNSTRUCTURED_RETURNS``: the checker sees ``Any``, because Monty rejects indexing a
-``str | Any`` result as a dict even though parsed JSON text arrives as one.
+input schema. Monty's type checker sees the same signatures without the documentation,
+with a few adjustments. For ``UNSTRUCTURED_RETURNS`` the checker sees ``Any``, because
+Monty rejects indexing a ``str | Any`` result as a dict even though parsed JSON text
+arrives as one.
 
 Closed object parameters differ too: the model sees their fields inline (``{gte?: str}``), the
 checker sees a private ``TypedDict``, so a dict literal with an unknown key is rejected.
+For ``**kwargs`` only unambiguous scalar types are narrowed in the checker.
 """
 
 from __future__ import annotations
@@ -31,8 +32,9 @@ if TYPE_CHECKING:
 
     from fast_agent.ptc.catalog import PtcNameLedger
 
-# Modules importable inside Monty; a tool must not shadow them.
-SANDBOX_MODULES = frozenset(
+# ptc-vocab-v0: the comparison arm has no name ledger. Keep its original
+# reservations so e.g. io_tool cannot silently start dispatching to io.
+_PROFILE_MODULES = frozenset(
     {
         "annotationlib",
         "asyncio",
@@ -67,9 +69,28 @@ SANDBOX_MODULES = frozenset(
         "unicodedata",
     }
 )
+# All top-level modules advertised by the sandbox. Reserve the additional
+# names for new canonical bindings only; persisted assignments take priority.
+SANDBOX_MODULES = _PROFILE_MODULES | {
+    "ast",
+    "builtins",
+    "difflib",
+    "errno",
+    "heapq",
+    "html",
+    "io",
+    "operator",
+    "pydantic",
+    "quopri",
+    "shlex",
+    "string",
+    "textwrap",
+    "token",
+    "types",
+}
 # Helpers defined by the runtime (the prelude's settle, the store functions) must remain
 # callable alongside tool functions.
-_RESERVED_GLOBALS = frozenset(dir(builtins)) | SANDBOX_MODULES | {"settle"} | STORE_FUNCTION_NAMES
+_RESERVED_GLOBALS = frozenset(dir(builtins)) | {"settle"} | STORE_FUNCTION_NAMES
 _JSON_SCALAR_TYPES = {
     "string": "str",
     "integer": "int",
@@ -131,7 +152,8 @@ class PtcFunction:
     tool_name: str
     description: str
     parameters: tuple[PtcParameter, ...]
-    accepts_extra: bool
+    extra_annotation: str | None
+    """Checker type for **kwargs, or None if no extras are accepted."""
     returns: str
     returns_shape: str | None = None
     """Compact rendering of the output schema, e.g. ``{id: str, tags?: list[str]}``."""
@@ -140,6 +162,7 @@ class PtcFunction:
     """FastMCP wrapped a non-object return as structured ``{"result": value}``."""
     typed_dicts: tuple[PtcTypedDict, ...] = ()
     """Definitions the type checker's stub needs, inner objects first."""
+    extra_display: str | None = None
 
     def bind_arguments(self, kwargs: Mapping[str, Any]) -> dict[str, Any]:
         """Map supplied keywords to schema names, preserving explicit null values."""
@@ -147,10 +170,12 @@ class PtcFunction:
         arguments: dict[str, Any] = {}
         for name, value in kwargs.items():
             parameter = by_python_name.get(name)
-            if parameter is None:
-                arguments[name] = value
-            else:
-                arguments[parameter.schema_name] = value
+            key = parameter.schema_name if parameter is not None else name
+            if key in arguments:
+                raise TypeError(
+                    f"{self.python_name}() got multiple values for keyword argument {key!r}"
+                )
+            arguments[key] = value
         return arguments
 
     def signature(self, *, type_check: bool = False) -> str:
@@ -161,12 +186,15 @@ class PtcFunction:
         parameters = ", ".join(
             _render_parameter(parameter, type_check=type_check) for parameter in self._ordered()
         )
-        if self.accepts_extra:
+        if self.extra_annotation is not None:
             extra_name = "kwargs"
             parameter_names = {parameter.python_name for parameter in self.parameters}
             while extra_name in parameter_names:
                 extra_name += "_"
-            extra = f"**{extra_name}: Any"
+            annotation = self.extra_annotation
+            if not type_check and self.extra_display is not None:
+                annotation = self.extra_display
+            extra = f"**{extra_name}: {annotation}"
             parameters = f"{parameters}, {extra}" if parameters else extra
         if parameters and not parameters.startswith("**"):
             parameters = f"*, {parameters}"
@@ -182,7 +210,7 @@ class PtcFunction:
 
     def stub(self, *, type_check: bool = False) -> str:
         lines = [f"async def {self.signature(type_check=type_check)}:"]
-        docstring = self._docstring()
+        docstring = "" if type_check else self._docstring()
         if docstring:
             first, *rest = _docstring_literal(docstring).split("\n")
             body = "\n".join([first, *(f"    {line}" if line else "" for line in rest)])
@@ -247,8 +275,10 @@ def build_functions(
     typed_dict_names: set[str] = set()
     # ptc-vocab-v0: preserve the parent rendering exactly in the comparison arm.
     ordered = tools if profile_names else sorted(tools, key=function_order)
+    modules = _PROFILE_MODULES if profile_names else SANDBOX_MODULES
+    globals_in_use = _RESERVED_GLOBALS | modules | reserved_names
     for tool in ordered:
-        candidate = _global_identifier(tool.name, reserved_names)
+        candidate = _global_identifier(tool.name, globals_in_use)
         if ledger is None:
             python_name = _unique(candidate, functions)
         else:
@@ -256,7 +286,9 @@ def build_functions(
             if route is None:
                 route = ToolRoute.from_tool(tool)
             python_name = ledger.allocate(route, candidate, functions, reserved_names)
-        function = _build_function(tool, python_name, typed_dict_names)
+        function = _build_function(
+            tool, python_name, typed_dict_names, typed_extras=not profile_names
+        )
         if profile_names:
             returns = "Any" if function.returns == UNSTRUCTURED_RETURNS else function.returns
             function = replace(function, builtin=False, returns=returns)
@@ -302,7 +334,9 @@ def _shell_examples(text: str) -> str:
     )
 
 
-def _build_function(tool: Tool, python_name: str, typed_dict_names: set[str]) -> PtcFunction:
+def _build_function(
+    tool: Tool, python_name: str, typed_dict_names: set[str], *, typed_extras: bool
+) -> PtcFunction:
     options = tool_ptc_options(tool)
     shell = bool(options) and tool_source(tool) == SHELL_TOOL_SOURCE
     ptc_schema = options.get("input_schema")
@@ -343,7 +377,19 @@ def _build_function(tool: Tool, python_name: str, typed_dict_names: set[str]) ->
     # Only an explicitly open schema gets **kwargs. JSON Schema allows extra properties when
     # the key is absent, but treating that as closed keeps typo detection in the type check.
     additional = schema.get("additionalProperties")
-    accepts_extra = additional is True or isinstance(additional, Mapping)
+    extra_annotation = "Any" if additional is True or isinstance(additional, Mapping) else None
+    extra_display = None
+    # Pattern keys need not obey additionalProperties. A raw key in **{"from": ...}
+    # binds to the original field, but the checker only knows its Python alias `from_`.
+    if typed_extras and isinstance(additional, Mapping) and not schema.get("patternProperties"):
+        members = shown.members(additional, depth=0)
+        extra_display = _union(members)
+        # Monty rejects valid computed values against e.g. TypedDict and list[float].
+        if all(m in _JSON_SCALAR_TYPES.values() for m in members) and all(
+            p.python_name == p.schema_name for p in parameters
+        ):
+            extra_annotation = extra_display
+
     returns_schema = options.get("returns")
     # A declared program value is returned as is; MCP structured content may be wrapped.
     program_schema = returns_schema if isinstance(returns_schema, Mapping) else None
@@ -372,7 +418,8 @@ def _build_function(tool: Tool, python_name: str, typed_dict_names: set[str]) ->
         builtin=is_builtin_tool(tool),
         description=_shell_examples(description) if shell else description,
         parameters=tuple(parameters),
-        accepts_extra=accepts_extra,
+        extra_annotation=extra_annotation,
+        extra_display=extra_display if extra_display != extra_annotation else None,
         returns=returns,
         returns_shape=returns_shape if returns_shape != returns else None,
         unwrap_result=wrapped is not None,
@@ -516,7 +563,7 @@ class _Renderer:
             # Like tool arguments, an object without additionalProperties is treated as closed
             # so that misspelled keys are caught.
             additional = schema.get("additionalProperties")
-            if properties and additional in (None, False):
+            if properties and additional in (None, False) and not schema.get("patternProperties"):
                 if self.mode == "display":
                     return [self._object(schema, properties, depth)]
                 if self.typed_dicts is not None:
@@ -670,14 +717,13 @@ def _parameter_identifier(name: str) -> str:
     return f"{identifier}_" if keyword.iskeyword(identifier) else identifier
 
 
-def _global_identifier(name: str, reserved_names: frozenset[str] = frozenset()) -> str:
+def _global_identifier(name: str, reserved_names: frozenset[str]) -> str:
     identifier = _parameter_identifier(name)
     # Monty star-imports the type-check stubs, which skips private (``_``-prefixed) names,
     # so a tool function must have a public name to resolve during type checking.
     if identifier.startswith("_"):
         identifier = f"tool{identifier}"
-    reserved = identifier in _RESERVED_GLOBALS or identifier in reserved_names
-    return f"{identifier}_tool" if reserved else identifier
+    return f"{identifier}_tool" if identifier in reserved_names else identifier
 
 
 def _unique(name: str, existing: Mapping[str, object]) -> str:

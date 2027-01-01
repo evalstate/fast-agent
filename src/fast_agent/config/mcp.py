@@ -4,7 +4,7 @@ import warnings
 from typing import Any, Literal
 
 from mcp_types import Implementation
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from fast_agent.mcp.provider_management import (
     normalize_access_token,
@@ -35,6 +35,8 @@ class MCPServerAuthSettings(BaseModel):
     # If the auth block is omitted entirely, fast-agent starts unauthenticated
     # and escalates to OAuth on a 401 challenge.
     oauth: bool = True
+    # Prefer a device code plus approval link where supported. False forces PKCE.
+    device_code: bool = True
 
     # Forward the inbound request bearer token to matching upstream services.
     # "huggingface" applies only to hf.co, huggingface.co, and *.hf.space URLs.
@@ -239,6 +241,8 @@ class MCPServerSettings(BaseModel):
     Represents the configuration for an individual server.
     """
 
+    _from_global_home: bool = PrivateAttr(default=False)
+
     name: str | None = None
     """The name of the server."""
 
@@ -328,6 +332,9 @@ class MCPServerSettings(BaseModel):
 
     include_instructions: bool = True
     """Whether to include this server's instructions in the system prompt (default: True)."""
+
+    tools: list[str] | None = None
+    """Allowed local tool names or glob patterns for client-managed servers. An empty list hides all tools."""
 
     definition_cache: bool = True
     """Whether to reuse MCP tool listings in memory and persist eligible listings (default: True)."""
@@ -423,6 +430,8 @@ class MCPServerSettings(BaseModel):
     @model_validator(mode="after")
     def _normalize_management_specific_settings(self) -> "MCPServerSettings":
         if self.management == "provider":
+            if self.tools is not None:
+                raise ValueError("tools filtering requires a client-managed MCP server")
             validation = validate_provider_managed_server_settings(self)
             if not validation.has_exactly_one_source():
                 raise ValueError(

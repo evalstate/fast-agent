@@ -19,6 +19,7 @@ from fast_agent.llm.internal.passthrough import PassthroughLLM
 from fast_agent.mcp.helpers.content_helpers import text_content
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.trace import capture_run
+from fast_agent.trace.writer import journal_path
 from fast_agent.types import RequestParams
 from fast_agent.types.llm_stop_reason import LlmStopReason
 
@@ -47,6 +48,24 @@ def _notes(output: Path, kind: str) -> list[dict[str, Any]]:
 
 def lookup() -> str:
     return "original receipt"
+
+
+async def test_initial_resolved_instructions_are_recorded_once(tmp_path: Path) -> None:
+    agent = LlmAgent(AgentConfig("worker", instruction="Workspace: {{workspaceRoot}}"))
+    agent.set_instruction_context({"workspaceRoot": "demo-fixture"})
+    await agent.attach_llm(_offline)
+    output = tmp_path / "instructions.atif.jsonl"
+    async with capture_run(output):
+        await agent.send("go")
+        assert "Workspace: demo-fixture" in journal_path(output).read_text()
+        agent.set_instruction("Replacement instructions")
+        await agent.send("continue")
+
+    (trajectory,) = _records(output, "trajectory")
+    assert trajectory["agent"]["role"] == "worker"
+    assert trajectory["agent"]["system_instructions"] == "Workspace: demo-fixture"
+    assert journal_path(output).read_text().count("Workspace: demo-fixture") == 1
+    assert [s["source"] for s in _records(output, "step")] == ["user", "agent"] * 2
 
 
 async def test_turn_only_records_new_input_including_repeated_interventions(tmp_path: Path) -> None:
@@ -135,9 +154,9 @@ async def test_unsaved_clone_links_to_the_declaring_action(tmp_path: Path, built
         assert install_subagent_tool(agent)
         name = SUBAGENT_TOOL_NAME
     else:
-        child = LlmAgent(AgentConfig("worker", save_trajectory=False))
+        child = LlmAgent(AgentConfig("worker", instruction="Inspect", save_trajectory=False))
         await child.attach_llm(_offline)
-        agent = AgentsAsToolsAgent(AgentConfig("parent"), [child])
+        agent = AgentsAsToolsAgent(AgentConfig("parent", instruction="Delegate"), [child])
         name = "agent__worker"
     await agent.attach_llm(_offline)
     output = tmp_path / "child.atif.jsonl"
@@ -148,13 +167,21 @@ async def test_unsaved_clone_links_to_the_declaring_action(tmp_path: Path, built
         await agent.shutdown()
 
     parent, clone = _records(output, "trajectory")
-    assert parent["agent"]["name"] == "parent"
+    assert parent["agent"]["name"] == clone["agent"]["name"] == "fast-agent"
+    assert parent["agent"]["role"] == "parent"
+    if not builtin:
+        assert parent["agent"]["system_instructions"] == "Delegate"
+        assert clone["agent"]["system_instructions"] == "Inspect"
     assert clone["status"] == "completed"
     assert clone["parent_reason"] == "subagent"
     steps = _records(output, "step")
     (action,) = [act for step in steps for act in step.get("actions", [])]
     assert clone["parent_action_id"] == action["action_id"]
     assert action["name"] == name
+    assert action["canonical"]["type"] == "subagent"
+    assert action["canonical"]["subagent"]["agent_name"] == clone["agent"]["role"]
+    if builtin:
+        assert action["canonical"]["subagent"]["prompt"] == "delegated"
     assert action["output"][0]["text"] == "delegated"
     assert sum(step["source"] == "user" for step in steps) == 2
 
@@ -171,7 +198,7 @@ async def test_failed_spawn_still_has_a_child_without_exporting_the_exception(
     await parent.attach_llm(_offline)
     output = tmp_path / "failed.atif.jsonl"
     try:
-        async with capture_run(output):
+        async with capture_run(output, exclude_tool_errors=True):
             await parent.generate(
                 '***CALL_TOOL agent__worker {"message": "delegated"}',
                 RequestParams(tool_result_mode="passthrough"),
@@ -199,7 +226,7 @@ async def test_parallel_branches_share_one_intent_not_action_ids(tmp_path: Path)
         await parallel.send("***CALL_TOOL lookup {}")
 
     trajectories = _records(output, "trajectory")
-    routes = {t["agent"]["name"]: t for t in trajectories}
+    routes = {t["agent"]["role"]: t for t in trajectories}
     assert set(routes) == {"parallel", "one", "two", "aggregate"}
     assert routes["parallel"]["step_count"] == 1
     steps = _records(output, "step")

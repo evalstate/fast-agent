@@ -314,7 +314,9 @@ async def test_extension_guards_reject_before_dispatch(method: str, capabilities
     aggregator = _GuardAggregator(
         server_names=["demo"], connection_persistence=False, context=Context()
     )
-    with pytest.raises(ValueError, match="does not support"):
+    unavailable = capabilities is None and method != "read_directory"
+    expected = "is unavailable" if unavailable else "does not support"
+    with pytest.raises(ValueError, match=expected):
         if method == "list_skills":
             await aggregator.list_skills("demo")
         elif method == "get_skill":

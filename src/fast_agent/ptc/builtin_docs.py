@@ -40,7 +40,8 @@ def _document(function: PtcFunction, summary: str, **args: str) -> PtcFunction:
     )
 
 
-def _shell_docs(function: PtcFunction, shell_name: str) -> PtcFunction:
+def _shell_docs(function: PtcFunction, tool: Tool, shell_name: str) -> PtcFunction:
+    timeout = tool.input_schema["properties"]["timeout"]
     dialect = shell_dialect(shell_name)
     if dialect in {"pwsh", "powershell"}:
         command = "PowerShell code. Do not detach with Start-Process, Start-Job or trailing &."
@@ -58,13 +59,14 @@ def _shell_docs(function: PtcFunction, shell_name: str) -> PtcFunction:
         command=command,
         working_directory="Override cwd for this command only.",
         background=(
-            "Use background=True for servers or services that must survive session exit. "
-            "Use the stop action of `process` when done. Incompatible with timeout."
+            "Use background=True for servers or services that must survive session exit, "
+            "not slow builds or tests. Omit timeout. Use the stop action of `process` when done."
         ),
         timeout=(
-            "Seconds until process-group kill. Suppresses normal auto-yield. "
-            "For longer work, omit timeout. Use only for "
-            "explicit deadlines or disposable probes; inspect partial results before retrying."
+            f"Hard deadline: {timeout['minimum']}–{timeout['maximum']} seconds. "
+            "Suppresses normal auto-yield and kills the process group on expiry. "
+            "For longer work, omit timeout and wait in the foreground. "
+            "Inspect partial results before retrying."
         ),
         check="True waits and raises on failure, timeout or stop. Otherwise check exit_code.",
     )
@@ -94,7 +96,7 @@ def compact_builtin_docs(function: PtcFunction, tool: Tool) -> PtcFunction:
     """Called only for local runtime tools in the canonical sandbox vocabulary."""
     meta = tool.meta or {}
     if SHELL_NAME_META in meta:
-        return _shell_docs(function, meta[SHELL_NAME_META])
+        return _shell_docs(function, tool, meta[SHELL_NAME_META])
     if tool.name == PROCESS_TOOL_NAME and "default" in tool.input_schema["properties"]["wait_sec"]:
         return _process_docs(function, tool)
 
@@ -112,7 +114,10 @@ def compact_builtin_docs(function: PtcFunction, tool: Tool) -> PtcFunction:
             "or an error with match locations.",
             path="Absolute or relative file path.",
             new_string="Full contents on create; replacement on edit. Empty deletes matched text.",
-            old_string="Exact match. Omit or pass empty to create; fails if the file exists.",
+            old_string=(
+                "Exact, unique text to replace. Omit or pass empty to create only; "
+                "fails if the file exists."
+            ),
             replace_all="Replace all non-overlapping matches. Default: require one match.",
         )
     if tool.name == ATTACH_MEDIA_TOOL_NAME and MEDIA_FORMATS_META in meta:

@@ -356,7 +356,9 @@ def _wake_item_label(item: object, *, include_source: bool) -> str:
     )
 
 
-def _strip_wake_envelopes(text: str, metadata: object, *, batch: bool) -> str:
+def _strip_wake_envelopes(
+    text: str, metadata: object, *, batch: bool, warnings_only: bool = False
+) -> str:
     # The generated envelopes contain model-facing context; the metadata
     # carries the UI labels in the same order. Don't parse the untrusted body
     # as XML (event data is JSON and task status text can contain anything).
@@ -365,7 +367,10 @@ def _strip_wake_envelopes(text: str, metadata: object, *, batch: bool) -> str:
     batch = batch or (isinstance(items, list) and len(items) > 1)
 
     def format_item(match: re.Match[str]) -> str:
-        label = _wake_item_label(next(item_iter, None), include_source=batch)
+        item = next(item_iter, None)
+        if warnings_only and match["tag"] not in ("mcp-event-gap", "mcp-event-terminated"):
+            return ""
+        label = _wake_item_label(item, include_source=batch)
         body = match["body"].strip("\n")
         if match["tag"] in ("mcp-event-gap", "mcp-event-terminated"):
             body = unescape(body)
@@ -373,11 +378,17 @@ def _strip_wake_envelopes(text: str, metadata: object, *, batch: bool) -> str:
         parts = (body, label) if not batch and match["tag"] == "mcp-event" else (label, body)
         return "\n".join(filter(None, parts))
 
+    if warnings_only:
+        # Consume metadata for every envelope, including deliveries hidden by the heading.
+        warnings = (format_item(match) for match in _WAKE_ENVELOPE.finditer(text))
+        return "\n\n".join(filter(None, warnings))
     return _WAKE_ENVELOPE.sub(format_item, text)
 
 
-def mcp_wake_summary_text(message: PromptMessageExtended, *, strip_envelopes: bool = False) -> str:
-    """Extract display text, optionally replacing model-facing envelopes with item labels."""
+def mcp_wake_summary_text(
+    message: PromptMessageExtended, *, strip_envelopes: bool = False, compact_events: bool = False
+) -> str:
+    """Extract display text, optionally omitting event data or replacing envelopes with labels."""
     parts: list[str] = []
     for content in message.content:
         if not isinstance(content, TextContent):
@@ -393,8 +404,11 @@ def mcp_wake_summary_text(message: PromptMessageExtended, *, strip_envelopes: bo
         if text.startswith(preamble):
             stripped = text[len(preamble) :].lstrip("\n")
             text = stripped or text
-        if strip_envelopes:
-            text = _strip_wake_envelopes(text, meta[meta_key], batch=len(message.content) > 1)
+        warnings_only = compact_events and meta_key == MCP_EVENTS_BLOCK_META
+        if strip_envelopes or warnings_only:
+            text = _strip_wake_envelopes(
+                text, meta[meta_key], batch=len(message.content) > 1, warnings_only=warnings_only
+            )
         if text:
             parts.append(text)
     return "\n\n".join(parts)

@@ -10,7 +10,8 @@ fast.harness(
     *,
     model: str | None = None,
     environment: "'EnvironmentSelection'" = None,
-    hc_parent: "'HcParentSessionTarget | None'" = None
+    hc_parent: "'HcParentSessionTarget | None'" = None,
+    hydration_policy: "'SessionHydrationPolicy | None'" = None
 ) -> AgentHarness
 ```
 Creates a headless `AgentHarness` for typed, session-oriented Python usage.

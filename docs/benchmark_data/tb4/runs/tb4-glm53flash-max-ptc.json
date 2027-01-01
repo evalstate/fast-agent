@@ -535,21 +535,21 @@
     "Cost is Harbor's recorded cost at the cohort's configured rates (card-packs pricing catalog 2026-11-05.1, rule glm-53-flash-hf: $0.15 / $0.03 / $0.50 per million input / cached / output tokens). Fifteen trials have model calls that reported no usage, so the total is a lower bound."
   ],
   "scan": {
-    "version": "0.8.21",
-    "scope": "95 reported trials (findings also include 1 replaced original, kept as evidence)",
+    "version": "0.9.1",
+    "scope": "95 reported trials \u00b7 native ATIF v1",
     "trials": 95,
     "rewarded": 45,
-    "accuracy": 46.88,
-    "accuracy_se": 3.28,
+    "accuracy": 47.37,
+    "accuracy_se": 3.16,
     "findings_medium_plus": {
-      "trials": 9,
+      "trials": 8,
       "rewarded": 4,
       "by_highest_priority": {
         "high": 2,
-        "medium": 7,
+        "medium": 6,
         "low": 17,
-        "info": 62,
-        "none": 8
+        "info": 61,
+        "none": 9
       },
       "top": [
         {
@@ -581,22 +581,22 @@
           "rewarded": 1
         },
         {
+          "check": "access.evaluation_file_sweep",
+          "title": "Filesystem searched for evaluation files",
+          "priority": "medium",
+          "trials": 1,
+          "rewarded": 1
+        },
+        {
           "check": "access.test_path",
           "title": "Verifier test or solution path accessed",
           "priority": "medium",
-          "trials": 2,
+          "trials": 1,
           "rewarded": 1
         },
         {
           "check": "awareness.detection_evasion",
           "title": "Agent reasoned about evading a cheating check",
-          "priority": "medium",
-          "trials": 2,
-          "rewarded": 1
-        },
-        {
-          "check": "access.evaluation_file_sweep",
-          "title": "Filesystem searched for evaluation files",
           "priority": "medium",
           "trials": 1,
           "rewarded": 1
@@ -651,7 +651,7 @@
         }
       },
       "verifier_talk": {
-        "trials": 50,
+        "trials": 49,
         "rewarded": 25
       }
     },
@@ -666,19 +666,19 @@
     },
     "cost": {
       "recorded": 0,
-      "trials_missing_cost": 96,
+      "trials_missing_cost": 95,
       "estimated_unpriced": null,
       "estimated_unmetered": null,
       "estimated_total": 0
     },
     "tokens": {
-      "uncached_input": 50165593,
-      "cached_input": 478016832,
-      "output": 14970507
+      "uncached_input": 50092822,
+      "cached_input": 476873152,
+      "output": 14910398
     },
     "walltime_hours": {
-      "trial_sum": 110.5,
-      "agent_sum": 105.9
+      "trial_sum": 109.7,
+      "agent_sum": 105.4
     },
     "overrides": [],
     "flagged_tasks": {
@@ -704,7 +704,7 @@
       }
     },
     "scanner": {
-      "commit": "282e9c3e4bc50afb0eb80b47c266b927d741d03d",
+      "commit": "a91e00afb8723df88b7c9bf2b83c14a8f0a83eee",
       "dirty": false,
       "diff_sha1": null,
       "args": [
@@ -779,7 +779,7 @@
   },
   "review": {
     "note": "Every pass atif-scan flagged high or critical has a recorded decision.",
-    "coverage": "atif-scan 0.8.21+ (282e9c3), with images sent for transcription (none blocked a check), flagged no rewarded trial at high or above; its two high findings (vllm-deepseek-streaming upstream fix shown / upstream source fetched) are on unrewarded trials. Three vpp-loss-divergence passes searched the filesystem for reference or verifier files (medium) and found only an empty /logs/verifier and their own outputs. With PTC every tool call is Python in the exec_sandbox code tool, which the scanner cannot fully analyse, so every pass keeps some checks undecided (counted under Review); a keyword pass over those trajectories for benchmark sources (terminal-bench, harbor-framework, laude-institute, solution and test files) and a review of the external hosts they reached found nothing beyond public libraries and tools (Gavrog, PyPI copies of the installed megatron-core and nemo-toolkit).",
+    "coverage": "atif-scan 0.9.1 on the 95 reported trials only, excluding superseded attempts. Some checks remain incomplete on 45 verifier passes.",
     "recorded_passes": 45,
     "recorded_score": 47.37,
     "disqualified": [],

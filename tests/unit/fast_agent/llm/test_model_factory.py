@@ -232,7 +232,7 @@ def test_explicit_anthropic_vertex_provider_preserves_model_name(model_name: str
 @pytest.mark.parametrize(
     ("alias", "wire_id"),
     [
-        ("sonnet", "claude-sonnet-5-5"),
+        ("sonnet", "claude-sonnet-5-6"),
         ("opus55", "claude-opus-5-5"),
         ("haiku55", "claude-haiku-5-5"),
         ("fable52", "claude-fable-5-2"),
@@ -382,8 +382,8 @@ def test_parse_model_spec_to_model_config_matches_parse_model_string() -> None:
     [
         ("qwen35:nebius", "Qwen/Qwen3.5-397B-A17B:nebius", 0.6, 0.95, True),
         ("qwen36instruct", "Qwen/Qwen3.6-35B-A3B:deepinfra", 0.7, 0.8, False),
-        ("kimi25", "moonshotai/Kimi-K2.5:novita", 1.0, 0.95, True),
-        ("kimi25instant", "moonshotai/Kimi-K2.5:novita", 0.6, 0.95, False),
+        ("kimi25", "moonshotai/Kimi-K2.5", 1.0, 0.95, True),
+        ("kimi25instant", "moonshotai/Kimi-K2.5", 0.6, 0.95, False),
         ("kimi26", "moonshotai/Kimi-K2.6:deepinfra", 1.0, 0.95, True),
         ("kimi26instant", "moonshotai/Kimi-K2.6:deepinfra", 0.6, 0.95, False),
     ],
@@ -413,9 +413,20 @@ def test_qwen36_alias_sets_deepinfra_sampling_defaults() -> None:
     assert config.reasoning_effort == ReasoningEffortSetting(kind="toggle", value=True)
 
 
+def test_retired_hf_picker_name_suggests_migration_without_redirecting() -> None:
+    retired = "Kimi K3.1 Pro (together)"
+    with pytest.raises(ModelConfigError, match="Use 'kimi'"):
+        ModelFactory.parse_model_string(f"{retired}?reasoning=high")
+
+    explicit = "hf.moonshotai/Kimi-K3.1-Pro:together"
+    pinned = ModelFactory.parse_model_string(explicit)
+    assert pinned.model_name == "moonshotai/Kimi-K3.1-Pro:together"
+    assert ModelFactory.parse_model_string(retired, presets={retired: explicit}) == pinned
+
+
 def test_kimi_alias_matches_current_promoted_kimi_defaults() -> None:
     assert ModelFactory.parse_model_string("kimi") == ModelFactory.parse_model_string(
-        "hf.moonshotai/Kimi-K3.1-Pro:together"
+        "hf.moonshotai/Kimi-K3.1-Pro:fireworks-ai"
     )
 
 
@@ -648,7 +659,7 @@ def test_model_query_web_tool_flags():
 def test_model_query_web_tool_flags_boolean_aliases():
     config = ModelFactory.parse_model_string("sonnet?web_search=yes&web_fetch=disable")
     assert config.provider == Provider.ANTHROPIC
-    assert config.model_name == "claude-sonnet-5-5"
+    assert config.model_name == "claude-sonnet-5-6"
     assert config.web_search is True
     assert config.web_fetch is False
 
@@ -1043,35 +1054,29 @@ def test_huggingface_alias_without_provider():
     assert config.model_name == "moonshotai/Kimi-K2-Instruct-0905"
 
 
-def test_glimmer_alias_uses_together_with_recommended_sampling() -> None:
+def test_glimmer_alias_uses_deepinfra_with_recommended_sampling() -> None:
     config = ModelFactory.parse_model_string("glimmer")
 
     assert config.provider == Provider.HUGGINGFACE
-    assert config.model_name == "meta-models/Muse-Glimmer-30B:together"
+    assert config.model_name == "meta-models/Muse-Glimmer-30B:deepinfra"
     assert config.temperature == 1.0
     assert config.top_p == 0.95
     assert config.top_k == 64
 
 
-@pytest.mark.parametrize(
-    ("alias", "model_name"),
-    (
-        ("inkling", "thinkingmachines/Inkling-2-Small:deepinfra"),
-        ("Inkling 2 Small (together)", "thinkingmachines/Inkling-2-Small:together"),
-    ),
-)
-def test_inkling_aliases_pin_backend_without_sampling_defaults(alias: str, model_name: str) -> None:
-    config = ModelFactory.parse_model_string(alias)
+def test_inkling_alias_pins_backend_without_sampling_defaults() -> None:
+    config = ModelFactory.parse_model_string("inkling")
 
     assert config.provider == Provider.HUGGINGFACE
-    assert config.model_name == model_name
+    assert config.model_name == "thinkingmachines/Inkling-2-Small:deepinfra"
     assert config.temperature is None
 
 
-def test_builtin_glm_alias_uses_glm_53_default() -> None:
-    config = ModelFactory.parse_model_string("glm")
+@pytest.mark.parametrize("alias", ("glm", "glm54"))
+def test_builtin_glm_alias_uses_glm_54_default(alias: str) -> None:
+    config = ModelFactory.parse_model_string(alias)
     assert config.provider == Provider.HUGGINGFACE
-    assert config.model_name == "zai-org/GLM-5.3:together"
+    assert config.model_name == "zai-org/GLM-5.4:primeintellect"
 
 
 def test_zaiglm_alias_uses_native_zai_provider() -> None:
@@ -1095,7 +1100,7 @@ def test_opus_alias_resolves_to_current_catalog_model():
 def test_claude_alias_resolves_to_current_sonnet():
     config = ModelFactory.parse_model_string("claude")
     assert config.provider == Provider.ANTHROPIC
-    assert config.model_name == "claude-sonnet-5-5"
+    assert config.model_name == "claude-sonnet-5-6"
 
 
 @pytest.mark.parametrize("alias", ["gemini38", "gemini38flash", "gemini3.8flash"])
@@ -1942,10 +1947,12 @@ def test_grok_47_fast_selection(selection: str) -> None:
 @pytest.mark.parametrize(
     ("alias", "wire_model", "provider"),
     [
-        ("opus", "claude-opus-5-5", Provider.ANTHROPIC),
+        ("opus", "claude-opus-5-6", Provider.ANTHROPIC),
+        ("opus56", "claude-opus-5-6", Provider.ANTHROPIC),
         ("opus55", "claude-opus-5-5", Provider.ANTHROPIC),
         ("opus5", "claude-opus-5", Provider.ANTHROPIC),
         ("copilot.opus", "claude-opus-5.5", Provider.COPILOT),
+        ("copilot.opus56", "claude-opus-5.6", Provider.COPILOT),
         ("copilot.opus55", "claude-opus-5.5", Provider.COPILOT),
         ("copilot.claude-opus-5", "claude-opus-5", Provider.COPILOT),
     ],
@@ -1970,11 +1977,13 @@ def test_builtin_aliases_resolve_to_catalog_models() -> None:
 @pytest.mark.parametrize(
     ("alias", "wire_model", "provider"),
     [
-        ("sonnet", "claude-sonnet-5-5", Provider.ANTHROPIC),
-        ("claude", "claude-sonnet-5-5", Provider.ANTHROPIC),
+        ("sonnet", "claude-sonnet-5-6", Provider.ANTHROPIC),
+        ("claude", "claude-sonnet-5-6", Provider.ANTHROPIC),
+        ("sonnet56", "claude-sonnet-5-6", Provider.ANTHROPIC),
         ("sonnet55", "claude-sonnet-5-5", Provider.ANTHROPIC),
         ("sonnet5", "claude-sonnet-5", Provider.ANTHROPIC),
-        ("copilot.sonnet", "claude-sonnet-5.5", Provider.COPILOT),
+        ("copilot.sonnet", "claude-sonnet-5.6", Provider.COPILOT),
+        ("copilot.sonnet56", "claude-sonnet-5.6", Provider.COPILOT),
         ("copilot.sonnet55", "claude-sonnet-5.5", Provider.COPILOT),
     ],
 )
@@ -2063,11 +2072,11 @@ def test_compact_at_query_reaches_the_llm() -> None:
     assert llm.compact_at_override == CompactAt(tokens=150_000)
 
 
-def test_beam_alias_pins_together_without_sampling_defaults() -> None:
+def test_beam_alias_pins_reflection_without_sampling_defaults() -> None:
     config = ModelFactory.parse_model_string("beam")
 
     assert config.provider == Provider.HUGGINGFACE
-    assert config.model_name == "reflection/Beam-1.0-501B-A23B:together"
+    assert config.model_name == "reflection/Beam-1.0-501B-A23B:reflection"
     assert config.temperature is None
     assert config.reasoning_effort is None
 

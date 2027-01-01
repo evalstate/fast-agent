@@ -441,14 +441,14 @@
       ],
       "height": 27,
       "idle_time_limit": 2.0,
-      "line_count": 66,
+      "line_count": 64,
       "notes": "Live with a scripted local model and a tmux caption showing each shortcut.",
       "path": "docs/docs/assets/tui/tui-transcript.cast",
       "present": true,
       "problems": [],
       "record_command": "uv run scripts/docs.py cast-build tui-transcript",
       "recorder": "tui-transcript",
-      "timestamp": 1797781633,
+      "timestamp": 1798055397,
       "title": "Inspect a tool search and its Python code",
       "width": 88
     }

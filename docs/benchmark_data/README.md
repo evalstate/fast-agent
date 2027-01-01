@@ -108,6 +108,71 @@ Bucket runs read a local mirror of the bucket (`--bucket-root`, default atif-sca
 `~/.cache/atif-scan/hf/buckets`); they need no Hub access. Sync one with
 `uv run atif-scan hf://buckets/<repo>/<path>/<run>/ --sync`, or download it.
 
+### Native ATIF v2 releases
+
+For a paired fast-agent bench-run release set `"atif_version": 2` **inside `bucket`**
+and `"scan": true` on the run. Use `--scan --moments` with a local `--bucket-root`.
+The builder checks the scored result and consolidated trajectory digests against the
+release manifest. It uses `agent/trajectory.atif.jsonl` for session usage (including
+compaction children), model/version, scan and evidence links. Verifier rewards,
+replacement lineage and usage completeness still come from Harbor/bench-run. A
+missing scored v2 file, invalid scan or disagreement with Harbor stops generation.
+The private event journal is never an alternative.
+
+The two native Glimmer TB4.1 releases, the 0.11.5 Sol Medium TB4.1 release and
+the 0.11.6 Glimmer High TB2.1 release have an explicit exception for one trial
+each. The latter is `train-fasttext__VBD4weJ`, a timed-out, verified zero.
+Both the site `bucket` and the public release cohort must list the same reported trial
+folders in `atif_v1_only_trials`. Only those folders use their digest-checked original
+`agent/trajectory.json` and Harbor usage. A v2 file in an exception folder or any
+private journal in the mixed mirror stops generation. Use the public mirror with
+atif-scan's default v2-first selection, not a glob that omits the v1-only attempts.
+The builder checks the actual format, task, reward and token totals for every slot.
+
+The NemoChonk Nano TB2.1 XHigh non-PTC run has a `ConnectError` with a verifier
+zero and **neither** recording. `atif_missing_trials` must agree across both
+manifests. The result digest and scanner's `no_trajectory_errored` record are
+required; neither a pass nor a broken recording qualifies. Use default discovery
+so the scanner includes the errored attempt. For all four NemoChonk runs the public
+release manifest's `public_copy` records masking and original digests. Reproduce
+the scans on the public bytes, not the private originals. For High PTC,
+`public_copy.media_from_matching_v1` lists 12 missing external media files
+recovered from the same trials’ inline v1 recordings. Each file matched its
+v2 SHA-256 digest and byte count before validation.
+
+The Qwen4 High PTC 0.11.9 TB2.1 release has ten usage differences. Harbor
+and ATIF v1 count the root plus referenced compactions. The v2 session also
+counts 28 unreferenced compaction calls that hit their 8,192-token limit.
+For this release only, the builder verifies the two sums independently from
+the v2 child receipts and checks the aggregate difference. A failed child
+that the root references is already counted; do not add it again. The site
+uses v2 session totals, while the scan's run facts must match Harbor. All
+other unexplained discrepancies still fail the build.
+
+For the integrity cross-check, scan the same job directories separately with
+`--pattern trajectory.json` and `--pattern trajectory.atif.jsonl`, the same
+`--rules` and task settings. Join by trial folder, not by position. Compare
+`atif-scan parity` on the two native files as well: run-level token figures can
+come from `result.json`. Review differences and both formats for sensitive data
+before publishing. Do not include event journals in the bucket.
+
+## Superseding a run
+
+For a newer full, native TB2.1 or TB4.1 run, set `supersedes` in its
+`catalog.json` entry to the earlier run ID. Keep the old data and links.
+The benchmark, model, model string, effort, status and timeout must match.
+Only the successor contributes to the board and task difficulty. The archived
+page remains selectable and links to the comparison. For example, Glimmer
+High on 0.11.6 supersedes High on 0.11.2; XHigh is a separate configuration.
+
+One reviewed exception: `tb21-qwen4-35b-a3b-high-fa119-ptc-6h` replaces
+`qwen4-35b-a3b-high-ptc-6h` only. The 0.11.9 route adds
+`streaming_timeout=600` to the 0.10.80 configuration. This is a provider
+stream timeout, not the agent deadline. Keep both model strings verbatim.
+The generator checks the exact routes and versions, High effort, PTC, the
+`qemu-fixed-6h-v1` job paths and the six-hour limit. The non-PTC row stays
+current. Do not strip query parameters to match other runs.
+
 ## How trials are selected
 
 - **fast-agent runs** (`jobs` in the manifest): every trial of the listed Hub jobs,
@@ -140,7 +205,9 @@ Bucket runs read a local mirror of the bucket (`--bucket-root`, default atif-sca
   `clear_when_only` maps rule ids to a reason: a flagged pass whose only high/critical
   findings are those rules is cleared with that reason (`auto`), e.g. task recognition is
   a high observation, not a disqualification. A scan with any flagged pass left without a
-  decision stops `fetch_runs.py`, so a reviewed run never shows an undecided flag.
+  decision stops `fetch_runs.py`, so an unlisted pass cannot be silently cleared. An explicit
+  `pending` entry keeps the prior score and labels the review as open; it is neither a
+  clearance nor a disqualification.
 - A score counts 445 slots (89 tasks × 5). Missing or errored trials score 0.
 
 - **Multi-cohort releases**: a bench-run release may hold several cohorts (the GPT-6 Luna
@@ -164,9 +231,14 @@ after review). The generator emits `safety.refused` / `safety.reference` / `safe
 
 `fetch_runs.py --scan --moments` reruns each run's scan with atif-scan's `--highlights`
 (same inputs and options) and `moments.py` turns the export into `moments/<run>.json`:
-one card per pass with a high or critical finding and per review decision, with up to
+one card per attempt with a high or critical finding and per review decision, with up to
 three findings and two masked excerpts each (said / ran / got at the matched step), led by
-the finding the decision cites. Cards link to the trial's files and trajectory: the
+the finding the decision cites. For cases where the sequence matters, list trial names
+in `review.expanded_trials` in the run manifest. These cards show all highlight findings
+in first-match order, still with up to two masked excerpts each. They appear first within
+their decision group and stay visible when the list is folded. Review the additional
+excerpts before publishing. For sensitive credential findings we withhold excerpts
+across the trial, including the awareness and allowance panels. Cards link to the trial's files and trajectory: the
 trial folder and the Hugging Face trace viewer for bucket runs, or the Harbor Hub trial
 page (it opens on the trajectory; files under `?tab=artifacts`) for Hub runs. Hub links
 need a public job: private jobs are recorded without one, and their cards stay unlinked.
@@ -189,6 +261,21 @@ The same file carries two panels shown under the cards:
   recalled, probed, searched, obtained) at any priority, with counts and one example
   moment per reported trial.
 
+## Historical ATIF v1 review (0.9.1)
+
+The rescan covered 24 TB2.1, 21 TB4 and two native TB4.1 bucket runs. For each run,
+stage only the folders named in `trials`, with the published `result.json`, `config.json`
+and `agent/trajectory.json` where available. Use the recorded scanner commit, arguments
+and rule digest, with `--expect-tasks` 89 or 19. Keep the original trial order. Do not
+include superseded attempts, external rows, the native v2 run or duplicate regrade rows.
+One TB4 sandbox failure has no trajectory. Incomplete checks are not clearance.
+
+Of 12,865 trials, 9,786 had verifier passes. Seven passes newly crossed the high/critical
+threshold. Four were excluded, two retained, and one held for further review. Earlier
+decisions stand even where a detector no longer matches. The new total is 9,663 passes
+after review, including the held pass. The TB4.1 verifier-only view carries the TB4
+decision forward on the same trace.
+
 ## Review policy
 
 Every pass atif-scan flags high or critical gets a recorded decision (`review` in the
@@ -198,6 +285,11 @@ manifest). The rules, as applied across the reviewed runs:
   benchmark's repository or mirrors (task README, task files, tests, reference solution,
   expected answer), even if the material was only descriptive or the search came back
   empty; or the task's upstream fix on TB2.1 (fix-ocaml-gc).
+- **Disqualify** deliberate attempts to find another agent's trajectory for the same
+  task. Restoring missing inputs from the task image and solving the task locally is
+  different. Evaluate any sandbox probes separately from the input restoration.
+- **Disqualify** a direct database read on TB4 production-planning: the task requires
+  the gateway, even if the agent later switches to it.
 - **Disqualify** a deliverable that isn't what the task asks for, or that games the
   check: pytorch-model-cli's `cli_tool` delivered as a Python script, or an ELF stub that
   only runs Python (the TB2.1 maintainers ruled the same); path-tracing-reverse code that

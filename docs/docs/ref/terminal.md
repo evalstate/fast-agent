@@ -10,8 +10,25 @@ For startup flags, see [fast-agent go](go_command.md#terminal-display).
 
 ## Working in Live
 
-Press **?** at an empty prompt for shortcuts. **F3** cycles through
-**Minimal**, **Calm** and **Detail**. **F4** opens the inspector.
+Press **?** at an empty prompt for shortcuts. **F3** or **Ctrl+x 3** cycles
+the View Mode forward. **Shift+F3** cycles backwards.
+
+| View Mode | What you see | Command |
+| --- | --- | --- |
+| **Clean** (default) | Related steps grouped into summaries, without completed-turn receipts. | `/view clean` |
+| **Compact** | The same summaries, with a receipt after each turn. | `/view compact` |
+| **Standard** | Individual steps and sandbox code, with long scripts shortened. | `/view standard` |
+| **Detailed** | Expanded steps, including reasoning and previews of tool results. | `/view detailed` |
+
+Changes apply to this session only. Set [`tui.detail`](config_file.md#terminal-display-settings)
+to choose the starting mode. `/compact` still compacts conversation history.
+
+In long fullscreen sessions, Live initially shows the newest turns. Turns with
+many sandbox calls take more space, even in Clean. Click **Show earlier** at
+the top of the transcript or focus it and press **Enter** to load older turns.
+This only changes what Live displays, not the conversation sent to the model.
+
+**F4** opens the inspector.
 **F5** or **Ctrl+G** switches agents. Where supported, use **F6** for
 reasoning effort, **F7** for verbosity, **F8** for web search and **F9** for web fetch.
 
@@ -20,11 +37,11 @@ reasoning effort, **F7** for verbosity, **F8** for web search and **F9** for web
 In the live composer, type `^m:sol` or `^model:sol` and choose a provider with
 the arrow keys. **Tab** inserts the full model specification as editable text.
 You can also type `use model sol` and press **Ctrl+Space** to complete `sol`,
-or use **Ctrl+X** then **I** to open the [model picker](../models/index.md#model-picker-and-defaults)
+or use **Ctrl+x** then **i** to open the [model picker](../models/index.md#model-picker-and-defaults)
 with your filter intact. **F2** shows details, **F3** tunes the model and **F6**
 cycles effort. Press **Enter** in the list to insert the previewed text. **Esc**
 backs out of a form, clears the filter or closes the picker.
-**Ctrl+X** then **M** opens the same picker to switch the current chat instead.
+**Ctrl+x** then **m** opens the same picker to switch the current chat instead.
 
 For a Herdr task, try `^delegate:sol` and press **Tab**. The result might be:
 
@@ -139,13 +156,18 @@ shortcuts again.
 
 ### Inspect sandbox calls in fullscreen
 
-Press **Shift+↑** to focus the latest tool group and **Enter** to open it.
+Press **Shift+↑** to focus the latest visible response or tool block.
+On an assistant response, press **c** to copy the whole message as Markdown,
+including fenced code. Use **↑** or **Tab** to move to older blocks, **↓** or
+**Shift+Tab** for newer ones, and **Esc** to return to your draft.
+
+To inspect a tool group, move to it with **↑** and press **Enter** to open it.
 Select a sandbox step with the arrow keys, then press **Enter** to expand it. Each tool call has a
 number in the order it started. Use **↓** to focus a call with a result, then
 **Enter** to open it. You can open several results at once in the same
 list. **←** folds the current result; press it again to return to the sandbox.
 
-For large batches, **Detail** initially shows the first 40 calls. Press
+For large batches, **Detailed** initially shows the first 40 calls. Press
 **Enter** on the sandbox or click **more calls** to show the rest. The
 **/copy** picker includes all retained results even before you expand the list.
 
@@ -173,7 +195,7 @@ are separate from model messages and are omitted from ordinary conversation
 and trace exports. Text explicitly printed or returned remains part of the
 conversation.
 
-In **Detail**, long results start with a preview. Press **Enter** or **→** to
+In **Detailed**, long results start with a preview. Press **Enter** or **→** to
 expand a clipped result, or click the sandbox result label or standalone tool
 header. **←** folds the step directly. For printed output, use **s** or click
 the `stdout` label to expand a preview or toggle the output independently.
@@ -188,17 +210,17 @@ response. `Already shown` counts definitions seen earlier in that same script.
 
 ### Read sandbox calls in live scrollback
 
-In **Minimal**, related steps share a summary. In **Calm** and **Detail**,
+In **Clean** and **Compact**, related steps share a summary. In **Standard** and **Detailed**,
 each sandbox call gets a number in start order, even when calls finish out of
 order. A tool search lists the sources it found. A call’s short response
 appears on its row. **stdout** is what the script printed; **result** is what
 it returned. Both appear if the script did both.
 
-**Detail** shows formatted JSON and previews up to 40 lines or 2,400
+**Detailed** shows formatted JSON and previews up to 40 lines or 2,400
 characters of printed output, return values and successful standalone tool
 results. Use **`/copy`** to choose the original retained text, including
 individual numbered responses. Use **Ctrl+O** for fullscreen navigation.
-Changing disclosure with **F3** doesn’t rewrite lines already in scrollback.
+Changing View Mode with **F3** doesn’t rewrite lines already in scrollback.
 
 ### Compact tool activity
 
@@ -563,6 +585,11 @@ The report includes a session title and a compact context/model and cost summary
 (or token counts when pricing is unavailable). Metadata changes retain the current
 state; exiting clears the report.
 
+For example, when the live terminal waits for [MCP sign-in](../mcp/mcp-oauth.md),
+it reports `state=blocked:app=fast-agent:kind=auth`. Herdr can show **Needs you**
+even before the first prompt or in the middle of a tool call. The status does
+not include the device code or approval URL.
+
 This is independent of OSC 133 scrollback markers and `logger.enable_prompt_marks`.
 No Herdr installation, environment detection, or capability query is required.
 Unsupported terminals normally ignore these sequences; multiplexers such as tmux
@@ -661,6 +688,12 @@ reboot.
   after `Ctrl+Z`, and cleared on intentional exit (`STOP`, `EXIT`, `Ctrl+D`, or
   double `Ctrl+C`). Exiting due to terminal close, `SIGHUP`, or `SIGTERM`
   leaves the record intact so the terminal can restore it.
+- For `local` and `--model-url`, the terminal command uses the session's saved
+  model and omits the original endpoint URL. Runs with `--model-auth`,
+  `--model-api-key-env` or `--auth` don't publish a resume command. The
+  same applies when the endpoint used credentials from the environment or
+  configuration automatically, or an older session needs an explicit URL.
+  [Resume a private endpoint manually](../models/providers/custom-endpoints.md#resume-a-session).
 - To disable OSC 7577 reporting while still stripping `OSC7577_TOKEN` from
   child environments, set `FAST_AGENT_DISABLE_PROGRAM_RESUME=1`.
 
@@ -673,9 +706,14 @@ prompt cache warm while idle or check recent keep-warm requests.
 
 While a turn is running, fast-agent holds terminal input instead of echoing it into
 the output. Submitted text is queued in arrival order, using the active prompt mode:
-Enter submits in normal mode; in multiline mode (Ctrl+T), Enter inserts a newline
-and Ctrl+J submits. Plain messages are consumed at the next tool-loop
-continuation, after the complete tool batch and before the next model call.
+Enter submits and Ctrl+J inserts a newline in normal mode. In multiline mode
+(Ctrl+T), Ctrl+J submits and Enter inserts a newline. Shift+Enter, Alt+Enter
+(Option+Enter on Mac) and Ctrl+M insert a newline in either mode when the
+terminal reports them distinctly. A plain carriage return always acts like
+Enter, even if you pressed Ctrl+M.
+
+Plain messages are consumed at the next tool-loop continuation, after the
+complete tool batch and before the next model call.
 This lets the agent read a worker report after `hc wait` returns, without first
 finishing its answer. Consumed messages remain part of the current conversation
 turn and are not replayed into the next prompt.
@@ -866,7 +904,7 @@ Save a modified copy and point `logger.theme_file` at it to override these style
 
 Use `fast-agent config` to configure your preferences:
 
-- `fast-agent config display` edits `logger` settings for console display, Markdown rendering, streaming, and prompt marks. Set the Live view and detail level under `tui` in `fast-agent.yaml`.
+- `fast-agent config display` edits `logger` settings for console display, Markdown rendering, streaming, and prompt marks. Set the Live display and View Mode under `tui` in `fast-agent.yaml`.
 - `fast-agent config shell` edits shell execution and file preview settings.
 
 !!! tip "Environment variables"

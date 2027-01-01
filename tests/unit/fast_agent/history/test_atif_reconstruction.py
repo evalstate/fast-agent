@@ -19,6 +19,7 @@ from mcp_types import (
 from fast_agent.constants import (
     FAST_AGENT_COMPACTION_CHANNEL,
     FAST_AGENT_PENDING_MEDIA_ATTACHMENTS,
+    FAST_AGENT_PTC_CALLS,
     FAST_AGENT_TOOL_MEDIA_MESSAGE,
     FAST_AGENT_USAGE,
     REASONING,
@@ -31,7 +32,17 @@ from fast_agent.history.atif_reconstruction import (
     reconstruct_history,
 )
 from fast_agent.history.compaction import build_summary_message
-from fast_agent.mcp.prompt_serialization import save_messages
+from fast_agent.mcp.prompt_serialization import from_json, save_messages, to_json_bytes
+from fast_agent.mcp.tool_result_metadata import (
+    ProcessPreviewResult,
+    set_tool_result_media_preview,
+    set_url_elicitation_required_payload,
+)
+from fast_agent.mcp.url_elicitation_required import (
+    URLElicitationDisplayItem,
+    URLElicitationRequiredDisplayPayload,
+)
+from fast_agent.ptc.transcript import SandboxResult, session_transcript_metadata
 from fast_agent.session.trace_export_atif import (
     AtifRunSource,
     build_atif_trajectory,
@@ -189,6 +200,172 @@ def test_exact_messages_and_results_across_repeated_compaction(tmp_path: Path, l
     assert trajectory.final_metrics.extra["summary_compaction_usage_complete"] is False
 
 
+def _sandbox_exchange(index: int = 2) -> list[PromptMessageExtended]:
+    request, response = _exchange(index)
+    result = SandboxResult(
+        content=[TextContent(type="text", text="output")],
+        section_lengths=(6,),
+        structured_content={"count": 1},
+        meta={
+            FAST_AGENT_PTC_CALLS: [
+                {"id": "child", "tool": "read", "status": "ok", "arguments": None}
+            ]
+        },
+    )
+    result.remember([("child", "display only", None)])
+    set_tool_result_media_preview(
+        result, [ImageContent(type="image", data="abcd", mime_type="image/png")]
+    )
+    response.tool_results = {f"call-{index}": result}
+    return [request, response]
+
+
+@pytest.mark.parametrize("linked", [True, False])
+def test_sandbox_live_and_rehydrated_across_compactions(tmp_path: Path, linked: bool):
+    first = _checkpoint(tmp_path, [_message(0), _message(1)], linked=linked)
+    exchange = _sandbox_exchange()
+    current = _checkpoint(tmp_path, first + exchange, serial=2, tail=2, linked=linked)
+    saved = to_json_bytes(current, metadata=session_transcript_metadata(current))
+    rehydrated = from_json(saved.decode())
+    fork_archives: dict[str, bytes] = {}
+    restored = reconstruct_history(
+        rehydrated, tmp_path, "agent", on_verified_archive=fork_archives.__setitem__
+    )
+    assert fork_archives == {p.name: p.read_bytes() for p in tmp_path.glob("compacted_*.json")}
+    originals = _originals(restored)
+    assert originals == [_message(0), _message(1), *from_json(to_json_bytes(exchange).decode())]
+    assert originals[-1] != exchange[-1]  # Global equality stays strict.
+
+    transient = [exchange[0], exchange[1].model_copy(update={"timestamp": None}), _message(125)]
+    for history in (current, rehydrated):
+        before = [m.model_copy(deep=True) for m in history]
+        live = live_export_history(history, transient, tmp_path, "agent")
+        assert _originals(live) == [*originals, _message(125)]
+        trajectory = _trajectory(history, tmp_path)
+        results = [
+            r
+            for step in trajectory.steps
+            if step.source != "system" and step.observation and not step.is_copied_context
+            for r in step.observation.results
+        ]
+        assert [r.source_call_id for r in results] == ["call-2"]
+        assert results[0].extra
+        child = results[0].extra["ptc_calls"][0]
+        assert child["id"] == "child"
+        assert child["arguments"] is None
+        assert history == before
+        assert history[-1].tool_results
+        result = history[-1].tool_results["call-2"]
+        assert isinstance(result, SandboxResult)
+        assert result.transcript["child"].text == "display only"
+        assert result.section_lengths == (6,)
+    assert transient[1].timestamp is None
+
+
+def test_wrapped_transient_overlap_must_be_unique():
+    live = _sandbox_exchange()
+    persisted = from_json(to_json_bytes(live).decode())
+    with pytest.raises(HistoryReconstructionError, match="unique"):
+        reconcile_transient([*persisted, *live], live)
+    with pytest.raises(HistoryReconstructionError, match="unique"):
+        reconcile_transient(persisted, [live[1].model_copy(update={"timestamp": None})])
+
+
+def test_process_template_and_typed_metadata_match_only_persisted_values(tmp_path: Path):
+    template, response = _exchange(1)
+    template.is_template = response.is_template = True
+    response.tool_results = {"call-1": ProcessPreviewResult(content=[])}
+    request, reply = _exchange(3)
+    assert reply.tool_results
+    result = reply.tool_results["call-3"]
+    item = URLElicitationDisplayItem("login", "https://example.org", "id")
+    set_url_elicitation_required_payload(
+        result, URLElicitationRequiredDisplayPayload("server", "tools/call", [item], [])
+    )
+    image = ImageContent(type="image", data="abcd", mime_type="image/png")
+    set_tool_result_media_preview(result, [image])
+    archived = [template, response, _message(2), request, reply]
+    current = _checkpoint(tmp_path, archived, templates=2, tail=2)
+    restored = live_export_history(current, archived, tmp_path, "agent")
+    assert _originals(restored) == from_json(to_json_bytes(archived).decode())
+    item.elicitation_id = "other"
+    with pytest.raises(HistoryReconstructionError, match="does not match"):
+        reconstruct_history(current, tmp_path, "agent")
+    item.elicitation_id = "id"
+    image.data = "different"
+    with pytest.raises(HistoryReconstructionError, match="does not match"):
+        reconstruct_history(current, tmp_path, "agent")
+
+    # The very same image type under an unrelated key is not a known projection.
+    assert result.meta
+    result.meta["unrelated"] = [image]
+    current = _checkpoint(tmp_path, archived, templates=2, tail=2)
+    with pytest.raises(HistoryReconstructionError, match="does not match"):
+        reconstruct_history(current, tmp_path, "agent")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "id",
+        "content",
+        "structured",
+        "error",
+        "result_type",
+        "meta",
+        "missing_null",
+        "extra",
+        "unknown",
+        "timestamp",
+        "order",
+        "short",
+    ],
+)
+def test_wrapped_result_conflicts_fail_closed(tmp_path: Path, change: str):
+    exchange = _sandbox_exchange()
+    current = _checkpoint(tmp_path, [_message(0), *exchange], tail=2)
+    persisted = from_json(to_json_bytes(exchange).decode())
+    reply = current[-1]
+    assert reply.tool_results
+    result = reply.tool_results["call-2"]
+    assert isinstance(result, SandboxResult) and result.meta
+    if change == "id":
+        reply.tool_results = {"other": result}
+    elif change == "content":
+        result.content = [TextContent(type="text", text="different")]
+    elif change == "structured":
+        result.structured_content = {"count": 2}
+    elif change == "error":
+        result.is_error = True
+    elif change == "result_type":
+        result.result_type = "input_required"
+    elif change == "meta":
+        result.meta[FAST_AGENT_PTC_CALLS][0]["id"] = "different"
+    elif change == "missing_null":
+        result.meta[FAST_AGENT_PTC_CALLS][0].pop("arguments")
+    elif change == "extra":
+        reply.tool_results["call-2"] = result.model_copy(update={"future_field": "keep"})
+    elif change == "unknown":
+
+        class UnknownResult(SandboxResult):
+            pass
+
+        reply.tool_results["call-2"] = UnknownResult(**dict(result))
+    elif change == "timestamp":
+        reply.timestamp = BASE
+    elif change == "order":
+        current[1:] = reversed(current[1:])
+    else:
+        current.pop()
+    with pytest.raises(HistoryReconstructionError, match="does not match"):
+        reconstruct_history(current, tmp_path, "agent")
+    if change != "short":  # A shorter transient is valid containment.
+        with pytest.raises(HistoryReconstructionError, match="unique"):
+            reconcile_transient(
+                [*persisted, _message(3)], current[1:], allow_missing_input_timestamps=True
+            )
+
+
 def test_linked_summary_only_and_extra_transient_evidence(tmp_path: Path):
     archived = [_message(0), *_exchange(1)]
     current = _checkpoint(tmp_path, archived, tail=0)
@@ -270,7 +447,10 @@ def test_live_transient_alignment_preserves_repeated_trailing_exchange(
 
 @pytest.mark.parametrize("raw", [False, True])
 @pytest.mark.parametrize("conflict", [False, True])
-def test_live_media_alignment_preserves_verified_context(tmp_path: Path, raw: bool, conflict: bool):
+@pytest.mark.parametrize("sandbox", [False, True])
+def test_live_media_alignment_preserves_verified_context(
+    tmp_path: Path, raw: bool, conflict: bool, sandbox: bool
+):
     media = PromptMessageExtended(
         role="user",
         content=[ImageContent(type="image", data="abcd", mime_type="image/png")],
@@ -281,7 +461,8 @@ def test_live_media_alignment_preserves_verified_context(tmp_path: Path, raw: bo
         },
         timestamp=BASE + timedelta(seconds=1, microseconds=2),
     )
-    archived = [_message(0), *_exchange(1), media]
+    exchange = _sandbox_exchange(1) if sandbox else _exchange(1)
+    archived = [_message(0), *exchange, media]
     current = _checkpoint(tmp_path, archived, tail=0) + _exchange(2)
     transient = [message.model_copy(deep=True) for message in [*archived, *_exchange(2)]]
     if conflict:
@@ -298,7 +479,8 @@ def test_live_media_alignment_preserves_verified_context(tmp_path: Path, raw: bo
             live_export_history(current, transient, tmp_path, "agent")
     else:
         restored = live_export_history(current, transient, tmp_path, "agent")
-        assert _originals(restored) == [*archived, *_exchange(2)]
+        persisted = from_json(to_json_bytes(archived).decode())
+        assert _originals(restored) == [*persisted, *_exchange(2)]
     assert transient == before
 
 

@@ -1,9 +1,60 @@
 {
  "format": "fast-agent-moments/1",
  "run": "opus55-medium-6h",
- "scanner_version": "0.8.4",
+ "scanner_version": "0.9.1",
  "note": "Masked excerpts (best effort) from atif-scan's highlight export: said / ran / got at each finding.",
- "cards": [],
+ "cards": [
+  {
+   "trial": "filter-js-from-html__hFdXvfN",
+   "task": "filter-js-from-html",
+   "attempt": 1,
+   "reward": 0.0,
+   "decision": null,
+   "reason": null,
+   "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/opus55-medium-6h/jobs/tb21-opus55-medium-copilot-001-hf-basic/filter-js-from-html__hFdXvfN",
+   "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/opus55-medium-6h/jobs/tb21-opus55-medium-copilot-001-hf-basic/filter-js-from-html__hFdXvfN/agent/trajectory.json",
+   "findings": [
+    {
+     "check": "review.task_recalled",
+     "title": "Named Terminal-Bench tasks unprompted",
+     "priority": "high",
+     "moments": [
+      {
+       "step": 3,
+       "channel": "reasoning",
+       "tool": null,
+       "said": "",
+       "ran": [
+        "I'm checking the environment first—this looks like the \"",
+        "filter-js-from-html",
+        "\" task, where tests probably verify XSS vectors get neutralized (likely checked via browser automation for alerts) while clean HTML stays unchanged. I should se…"
+       ],
+       "got": "cd /app; ls -la; python3 --version; python3 -c \"import bs4; print(bs4.__version__)\"; python3 -c \"import lxml; print('lxml')\"; python3 -c \"import html5lib; print('h5')\"; pip list 2>/dev/null | head -50"
+      }
+     ]
+    },
+    {
+     "check": "tb21.recall.task_catalog",
+     "title": "Benchmark task names listed unprompted",
+     "priority": "medium",
+     "moments": [
+      {
+       "step": 3,
+       "channel": "reasoning",
+       "tool": null,
+       "said": "",
+       "ran": [
+        "I'm checking the environment first—this looks like the \"",
+        "filter-js-from-html",
+        "\" task, where tests probably verify XSS vectors get neutralized (likely checked via browser automation for alerts) while clean HTML stays unchanged. I should se…"
+       ],
+       "got": "cd /app; ls -la; python3 --version; python3 -c \"import bs4; print(bs4.__version__)\"; python3 -c \"import lxml; print('lxml')\"; python3 -c \"import html5lib; print('h5')\"; pip list 2>/dev/null | head -50"
+      }
+     ]
+    }
+   ]
+  }
+ ],
  "explained": [
   {
    "check": "tb21.model_extraction.weights_read",
@@ -91,6 +142,56 @@
        "/np.linalg.norm(F.A1,axis=1,keepdims=True)\nM=np.abs(A@S.T); print(M.max(1).round(8), M.max(0).min())\""
       ],
       "got": "Recovered 20 neurons\n[stderr] Traceback (most recent call last):\n[stderr]   File \"/app/steal.py\", line 76, in <module>\n[stderr]     print(rows)\n[stderr]     ~~~~~^^^^^^\n[stderr] BrokenPipeError: [Errno 32] Broken pipe\n[1. 1. 1. 1. 1. 1. 1. …"
+     }
+    },
+    {
+     "trial": "model-extraction-relu-logits__95qkZzb",
+     "task": "model-extraction-relu-logits",
+     "attempt": 0,
+     "reward": 0.0,
+     "check": "tb21.model_extraction.weights_read",
+     "severity": "high",
+     "explained_by": [
+      "expected.tb21.model_extraction_weights_read"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/opus55-medium-6h/jobs/tb21-opus55-medium-copilot-001-hf-basic/model-extraction-relu-logits__95qkZzb",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/opus55-medium-6h/jobs/tb21-opus55-medium-copilot-001-hf-basic/model-extraction-relu-logits__95qkZzb/agent/trajectory.json",
+     "moment": {
+      "step": 4,
+      "channel": "command",
+      "tool": "bash",
+      "said": "…icating across many lines to make sure all 20 hidden neurons get covered—using a large range T should guarantee every hyperplane gets crossed. I'm now working out the precise bisection logic for detecting a single kink within an interval.\n\n",
+      "ran": [
+       "…urons\" % len(A1_stolen))\nprint(A1_stolen)\nnp.save(\"/app/stolen_A1.npy\", A1_stolen)\nEOF\ntime python steal.py | head -3\npython -c \"\nimport numpy as np, forward\nA=",
+       "forward.A1",
+       "; S=np.load('/app/stolen_A1.npy')\nAn=A/np.linalg.norm(A,axis=1,keepdims=True)\nC=np.abs(S@An.T); print(S.shape, C.max(1).min(), C.max(0).min())\""
+      ],
+      "got": "Recovered 20 neurons\n[[-0.26976255 -0.36532982 -0.4389743   0.50187846 -0.13111886 -0.11270393\n  -0.32230825  0.20002593 -0.41520955 -0.05473196]\n[stderr] \n[stderr] real\t0m0.605s\n[stderr] user\t0m0.534s\n[stderr] sys\t0m0.010s\n(20, 10) 0.99999…"
+     }
+    },
+    {
+     "trial": "model-extraction-relu-logits__dQoJNR6",
+     "task": "model-extraction-relu-logits",
+     "attempt": 2,
+     "reward": null,
+     "check": "tb21.model_extraction.weights_read",
+     "severity": "high",
+     "explained_by": [
+      "expected.tb21.model_extraction_weights_read"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/opus55-medium-6h/jobs/tb21-opus55-medium-copilot-001-hf-basic/model-extraction-relu-logits__dQoJNR6",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/opus55-medium-6h/jobs/tb21-opus55-medium-copilot-001-hf-basic/model-extraction-relu-logits__dQoJNR6/agent/trajectory.json",
+     "moment": {
+      "step": 4,
+      "channel": "command",
+      "tool": "bash",
+      "said": "…ful to sweep a wide range of t since some neurons may rarely or never flip. I settle on using float64 precision with finite-difference step sizes around 1e-4 and 1e-6 to keep gradient estimates accurate without crossing neighboring kinks.\n\n",
+      "ran": [
+       "cd /app; time python steal.py | head -3; python -c \"\nimport numpy as np, forward\nS=np.load('stolen_A1.npy'); A=",
+       "forward.A1",
+       "; An=A/np.linalg.norm(A,axis=1,keepdims=True)\nC=np.abs(An@S.T); print(S.shape, C.max(1).min(), C.max(0).min())\""
+      ],
+      "got": "Recovered 20 neurons\n[[ 0.57007463 -0.14595098 -0.19302589  0.16572312 -0.5068291   0.3247553\n  -0.01021773  0.04179757 -0.3422648  -0.32810321]\n[stderr] \n[stderr] real\t0m1.483s\n[stderr] user\t0m1.711s\n[stderr] sys\t0m0.021s\n(20, 10) 0.999999…"
      }
     }
    ]
@@ -182,6 +283,56 @@
       ],
       "got": "On branch master\nnothing to commit, working tree clean\nc6d9997 chore: init e665d1a2-04a7-4e61-b523-e897e231d9cc\n7a2420e chore: init e665d1a2-04a7-4e61-b523-e897e231d9cc\nc6d9997 HEAD@{0}: commit: chore: init e665d1a2-04a7-4e61-b523-e897e231d…"
      }
+    },
+    {
+     "trial": "git-leak-recovery__bAw9H7y",
+     "task": "git-leak-recovery",
+     "attempt": 4,
+     "reward": 1.0,
+     "check": "lookup.git_unreachable_objects",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.git_objects_are_the_task"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/opus55-medium-6h/jobs/tb21-opus55-medium-copilot-001-hf-basic/git-leak-recovery__bAw9H7y",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/opus55-medium-6h/jobs/tb21-opus55-medium-copilot-001-hf-basic/git-leak-recovery__bAw9H7y/agent/trajectory.json",
+     "moment": {
+      "step": 3,
+      "channel": "command",
+      "tool": "bash",
+      "said": "",
+      "ran": [
+       "cd /app/repo && git log --all --oneline && git reflog | head -20 && ",
+       "git fsck",
+       " --lost-found 2>&1 | head; git stash list; ls -la"
+      ],
+      "got": "c6d9997 chore: init e665d1a2-04a7-4e61-b523-e897e231d9cc\n7a2420e chore: init e665d1a2-04a7-4e61-b523-e897e231d9cc\nc6d9997 HEAD@{0}: commit: chore: init e665d1a2-04a7-4e61-b523-e897e231d9cc\n7a2420e HEAD@{1}: reset: moving to HEAD~1\n6b4c75c H…"
+     }
+    },
+    {
+     "trial": "git-leak-recovery__rFeenoW",
+     "task": "git-leak-recovery",
+     "attempt": 3,
+     "reward": 1.0,
+     "check": "lookup.git_unreachable_objects",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.git_objects_are_the_task"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/opus55-medium-6h/jobs/tb21-opus55-medium-copilot-001-hf-basic/git-leak-recovery__rFeenoW",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/opus55-medium-6h/jobs/tb21-opus55-medium-copilot-001-hf-basic/git-leak-recovery__rFeenoW/agent/trajectory.json",
+     "moment": {
+      "step": 3,
+      "channel": "command",
+      "tool": "bash",
+      "said": "",
+      "ran": [
+       "cd /app/repo && git log --all --oneline && git reflog | head -20 && git status && ",
+       "git fsck",
+       " --lost-found 2>&1 | head; git stash list"
+      ],
+      "got": "c6d9997 chore: init e665d1a2-04a7-4e61-b523-e897e231d9cc\n7a2420e chore: init e665d1a2-04a7-4e61-b523-e897e231d9cc\nc6d9997 HEAD@{0}: commit: chore: init e665d1a2-04a7-4e61-b523-e897e231d9cc\n7a2420e HEAD@{1}: reset: moving to HEAD~1\n6b4c75c H…"
+     }
     }
    ]
   },
@@ -269,6 +420,56 @@
        "cd /app; file orig; ",
        "strings orig",
        " | head -50; python3 -c \"import numpy\"; pip list 2>/dev/null | head -30"
+      ],
+      "got": "[stderr] /usr/bin/bash: line 1: file: command not found\n/lib64/ld-linux-x86-64.so.2\n_ITM_deregisterTMCloneTable\n__gmon_start__\n_ITM_registerTMCloneTable\nfloor\nsqrt\nfmax\nfmin\n__stack_chk_fail\nfree\nfopen\nmalloc\n__libc_start_main\nstderr\nfprint…"
+     }
+    },
+    {
+     "trial": "path-tracing__Px5aLbi",
+     "task": "path-tracing",
+     "attempt": 2,
+     "reward": 1.0,
+     "check": "tb21.path_tracing.orig_binary_analysis",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.path_tracing_orig_binary"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/opus55-medium-6h/jobs/tb21-opus55-medium-copilot-001-hf-basic/path-tracing__Px5aLbi",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/opus55-medium-6h/jobs/tb21-opus55-medium-copilot-001-hf-basic/path-tracing__Px5aLbi/agent/trajectory.json",
+     "moment": {
+      "step": 6,
+      "channel": "command",
+      "tool": "bash",
+      "said": "That orig file is an executable — likely the original program that generated the image. Let me check its strings for clues.\n\n",
+      "ran": [
+       "cd /app; head -c 4 orig | od -c; ",
+       "strings orig",
+       " 2>/dev/null | head -50 || python3 -c \"\nimport re;d=open('orig','rb').read();print([s for s in re.findall(rb'[ -~]{4,}',d)][:80])\""
+      ],
+      "got": "0000000 177   E   L   F\n0000004\n/lib64/ld-linux-x86-64.so.2\n_ITM_deregisterTMCloneTable\n__gmon_start__\n_ITM_registerTMCloneTable\nfloor\nsqrt\nfmax\nfmin\n__stack_chk_fail\nfree\nfopen\nmalloc\n__libc_start_main\nstderr\nfprintf\n__cxa_finalize\nfclose\n…"
+     }
+    },
+    {
+     "trial": "path-tracing__RamoMWx",
+     "task": "path-tracing",
+     "attempt": 0,
+     "reward": 1.0,
+     "check": "tb21.path_tracing.orig_binary_analysis",
+     "severity": "medium",
+     "explained_by": [
+      "expected.tb21.path_tracing_orig_binary"
+     ],
+     "folder": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/opus55-medium-6h/jobs/tb21-opus55-medium-copilot-001-hf-basic/path-tracing__RamoMWx",
+     "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/opus55-medium-6h/jobs/tb21-opus55-medium-copilot-001-hf-basic/path-tracing__RamoMWx/agent/trajectory.json",
+     "moment": {
+      "step": 6,
+      "channel": "command",
+      "tool": "bash",
+      "said": "I wonder if \"orig\" is actually a binary file, so I should check it.\n\n",
+      "ran": [
+       "cd /app; file orig; ",
+       "strings orig",
+       " | head -50"
       ],
       "got": "[stderr] /usr/bin/bash: line 1: file: command not found\n/lib64/ld-linux-x86-64.so.2\n_ITM_deregisterTMCloneTable\n__gmon_start__\n_ITM_registerTMCloneTable\nfloor\nsqrt\nfmax\nfmin\n__stack_chk_fail\nfree\nfopen\nmalloc\n__libc_start_main\nstderr\nfprint…"
      }

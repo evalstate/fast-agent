@@ -171,9 +171,16 @@ def test_deepseek_catalog_exposes_native_responses_models() -> None:
     assert aliases == ["DeepSeek V4.1 Flash", "DeepSeek V4 Pro"]
 
 
-def test_deepseek_flash_routes_lead_hf_picker() -> None:
+def test_glm54_routes_remain_distinct_in_hf_picker() -> None:
     entries = ModelSelectionCatalog.list_current_entries(Provider.HUGGINGFACE)
-    default, alternative = entries[:2]
+    default, alternative = [entry for entry in entries if entry.alias.startswith("GLM 5.4 (")]
+    assert default.model == BUILTIN_MODEL_ALIASES["glm"]
+    assert alternative.model == "hf.zai-org/GLM-5.4:modal"
+
+
+def test_deepseek_flash_routes_are_distinct_in_hf_picker() -> None:
+    entries = ModelSelectionCatalog.list_current_entries(Provider.HUGGINGFACE)
+    default, alternative = [entry for entry in entries if entry.alias.startswith("deepseek-hf")]
     assert default.alias == "deepseek-hf"
     assert alternative.alias == "deepseek-hf-coreweave"
     assert default.display_label != alternative.display_label
@@ -378,8 +385,8 @@ def test_anthropic_vertex_catalog_recommends_sonnet_first() -> None:
     entries = ModelSelectionCatalog.list_current_entries(Provider.ANTHROPIC_VERTEX)
 
     assert entries[0].alias == "anthropic-vertex.sonnet"
-    assert entries[0].display_label == "Claude Sonnet 5.5 · Vertex"
-    assert entries[0].model == "anthropic-vertex.claude-sonnet-5-5"
+    assert entries[0].display_label == "Claude Sonnet 5.6 · Vertex"
+    assert entries[0].model == "anthropic-vertex.claude-sonnet-5-6"
     assert [entry.alias for entry in entries if entry.fast] == ["anthropic-vertex.haiku"]
     for entry in entries:
         resolved = ModelFactory.resolve_model_spec(entry.alias)
@@ -423,8 +430,8 @@ def test_catalog_lists_legacy_aliases_when_configured() -> None:
     non_current_aliases = ModelSelectionCatalog.list_non_current_aliases(Provider.HUGGINGFACE)
 
     assert "kimi26" in current_aliases
-    assert "Kimi K3 (together)" in non_current_aliases
-    assert "Kimi K3 (together)" not in current_aliases
+    assert "Kimi K3 (fireworks-ai)" in non_current_aliases
+    assert "Kimi K3 (fireworks-ai)" not in current_aliases
 
 
 def test_list_all_models_for_provider() -> None:
@@ -555,12 +562,13 @@ def test_overlay_catalog_uses_explicit_environment_context(
     assert "ambientoverlay" not in current_aliases
 
 
-def test_opus_55_picker_defaults_and_limits() -> None:
+def test_current_opus_picker_defaults_and_limits() -> None:
     anthropic = ModelSelectionCatalog.list_current_models(Provider.ANTHROPIC)
     copilot = ModelSelectionCatalog.list_current_models(Provider.COPILOT)
-    assert "claude-opus-5-5" in anthropic
+    assert "claude-opus-5-6" in anthropic
     assert "copilot.claude-opus-5.5" in copilot
-    for model in ("claude-opus-5-5", "copilot.claude-opus-5.5"):
+    assert "copilot.claude-opus-5.6" in copilot
+    for model in ("claude-opus-5-6", "copilot.claude-opus-5.5", "copilot.claude-opus-5.6"):
         params = ModelDatabase.get_model_params(model)
         assert params is not None
         assert params.context_window == 1_000_000
@@ -580,11 +588,12 @@ def test_catalog_entries_resolve_to_known_models() -> None:
     assert unresolved == []
 
 
-def test_sonnet_55_picker_defaults_and_limits() -> None:
-    assert "claude-sonnet-5-5" in ModelSelectionCatalog.list_current_models(Provider.ANTHROPIC)
+def test_current_sonnet_picker_defaults_and_limits() -> None:
+    assert "claude-sonnet-5-6" in ModelSelectionCatalog.list_current_models(Provider.ANTHROPIC)
     copilot = ModelSelectionCatalog.list_current_models(Provider.COPILOT)
     assert "copilot.claude-sonnet-5.5" in copilot
-    for model in ("claude-sonnet-5-5", "copilot.claude-sonnet-5.5"):
+    assert "copilot.claude-sonnet-5.6" in copilot
+    for model in ("claude-sonnet-5-6", "copilot.claude-sonnet-5.6"):
         params = ModelDatabase.get_model_params(model)
         assert params is not None
         assert params.context_window == 1_000_000

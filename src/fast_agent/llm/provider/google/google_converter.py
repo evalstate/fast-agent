@@ -4,6 +4,7 @@ from typing import Any, TypeAlias
 # Import necessary types from google.genai
 from google.genai import types
 from mcp_types import (
+    AudioContent,
     BlobResourceContents,
     CallToolRequestParams,
     CallToolResult,
@@ -16,6 +17,7 @@ from mcp_types import (
     Tool,
 )
 
+from fast_agent.llm.provider.converter_media import record_converter_media
 from fast_agent.llm.provider.google.signed_parts import restore_signed_parts
 from fast_agent.mcp.helpers.content_helpers import (
     canonicalize_tool_result_content_for_llm,
@@ -51,11 +53,32 @@ class GoogleConverter:
         """
         google_contents: list[types.Content] = []
         for message in messages:
-            parts = [
-                google_part
-                for part_content in message.content
-                if (google_part := self._content_block_to_google_part(part_content)) is not None
-            ]
+            parts: list[types.Part] = []
+            for slot, part_content in enumerate(message.content):
+                google_part = self._content_block_to_google_part(part_content)
+                if google_part is None:
+                    record_converter_media(
+                        part_content,
+                        converter="google",
+                        action="omitted",
+                        reason=(
+                            "unsupported_audio"
+                            if isinstance(part_content, AudioContent)
+                            else "no_media_output"
+                        ),
+                        slot=slot,
+                    )
+                    continue
+                if google_part.text is not None:
+                    record_converter_media(
+                        part_content,
+                        converter="google",
+                        action="placeholder",
+                        reason="media_to_text",
+                        slot=slot,
+                        placeholder_slot=len(parts) if message.role != "assistant" else None,
+                    )
+                parts.append(google_part)
             if message.role == "assistant" and message.tool_calls:
                 parts.extend(
                     types.Part(
@@ -235,8 +258,20 @@ class GoogleConverter:
             source="google",
         )
 
-        for item in canonical_content:
+        for slot, item in enumerate(canonical_content):
             text, media_part = self._google_tool_result_item_part(item)
+            if media_part is None:
+                record_converter_media(
+                    item,
+                    converter="google",
+                    action="omitted" if text is None else "placeholder",
+                    reason=(
+                        "unsupported_audio"
+                        if isinstance(item, AudioContent)
+                        else ("no_media_output" if text is None else "media_to_text")
+                    ),
+                    slot=slot,
+                )
             if text is not None:
                 textual_outputs.append(text)
             if media_part is not None:

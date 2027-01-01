@@ -24,6 +24,7 @@ from fast_agent.core.exceptions import (
     ServerInitializationError,
     walk_exception_chain,
 )
+from fast_agent.core.exit_status import block_fast_exit, exit_status, mark_exit_ready
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.llm.reasoning_effort import reasoning_setting_telemetry_value
 from fast_agent.mcp.connect_targets import redact_mcp_url
@@ -877,7 +878,7 @@ async def _run_cli_flow(
                 request.atif2_output,
                 agent_name=request.target_agent_name or default_name,
                 session_id=request.atif_session_id,
-                include_tool_errors=request.atif2_tool_errors,
+                exclude_tool_errors=request.atif2_exclude_tool_errors,
                 parent=request.atif_parent,
             ) as capture,
             AsyncExitStack() as stack,
@@ -947,6 +948,7 @@ async def _run_cli_flow(
     )
     if one_shot_response is not None and one_shot_response.stop_reason == LlmStopReason.ERROR:
         raise typer.Exit(1)
+    mark_exit_ready("outputs")
     if request.is_repl:
         raise PromptExitError("User requested to exit fast-agent session")
 
@@ -1051,7 +1053,7 @@ async def _pick_startup_model(request: AgentRunRequest, settings: Settings) -> s
         # Resume exactly what was shown, even if a newer session has appeared.
         request.force_model_picker = False
         request.resume = choice.session_id
-        request.model = _resume_bootstrap_model(request)
+        request.model = await _resume_bootstrap_model(request)
         return "session resumption"
 
     request.model = choice
@@ -1074,11 +1076,13 @@ async def _select_startup_model_if_needed(request: AgentRunRequest) -> str | Non
             )
         return await _pick_startup_model(request, settings)
 
-    if request.model is not None:
+    if request.model is not None and (request.resume is None or "," in request.model):
         return None
 
     if request.resume is not None:
-        request.model = _resume_bootstrap_model(request)
+        request.model = await _resume_bootstrap_model(request)
+        if request.resume_model_override:
+            return None  # The CLI supplied the replacement, not the snapshot.
         # Resuming a session: the persisted session snapshot owns the model
         # (restored by session hydration during run). Showing the startup
         # picker here is both misleading and ineffective -- its selection is
@@ -1257,6 +1261,7 @@ def _build_fast_agent(request: AgentRunRequest):
         fast._settings._herdr_override = request.herdr if request.is_repl else bool(request.herdr)
         fast._settings._herdr_worker_parent = request.herdr_worker_parent
 
+    fast._settings._parallel_stdio_startup = request.mode == "interactive" and not request.is_repl
     if not request.is_repl and not runtime_quiet and fast._settings.logger.show_chat:
         # Scrollback installs its own event-bus listener. Prevent the Rich dock
         # from painting during Core.initialize before scrollback owns stdout.
@@ -1653,7 +1658,7 @@ async def _run_initialized_agent_request(
             startup.capture_prompts()
             await cli_agent()
     else:
-        # Remote auth needs an unobstructed primary screen and ordinary stdin.
+        # Unidentified servers may need the primary screen and ordinary stdin.
         screen = startup_screen.get()
         if screen is not None and screen.expecting_workbench:
             screen.fallback()
@@ -1661,10 +1666,10 @@ async def _run_initialized_agent_request(
 
 
 def _early_workbench_status(fast: Any, request: AgentRunRequest) -> str | None:
-    """Show a composer before agent setup unless startup may need stdin.
+    """Show a composer before agent setup when startup won't need stdin.
 
-    HTTP/SSE may need a terminal prompt for authentication. Leave those
-    launches (including mixed configurations) on the normal startup path.
+    Questions and browser authentication from MCP servers are answered inside
+    the workbench. Servers we can't identify stay on the normal startup path.
     """
     screen = startup_screen.get()
     if screen is None or not screen.expecting_workbench:
@@ -1673,12 +1678,10 @@ def _early_workbench_status(fast: Any, request: AgentRunRequest) -> str | None:
     names = set(request.server_list or ())
     for agent in fast.agents.values():
         names.update(getattr(agent.get("config"), "servers", None) or ())
-    if not names:
-        return "Starting agent"
 
     registry = _server_registry(fast)
     configured = fast.config.get("mcp", {}).get("servers", {})
-    has_stdio = False
+    connecting = False
     for name in names:
         server = (request.startup_mcp_servers or {}).get(name)
         if server is None and registry is not None:
@@ -1686,12 +1689,9 @@ def _early_workbench_status(fast: Any, request: AgentRunRequest) -> str | None:
         config = server.model_dump() if server is not None else configured.get(name)
         if config is None:
             return None
-        if not config.get("load_on_start", True) or config.get("management") == "provider":
-            continue
-        if config.get("url") or config.get("transport", "stdio") != "stdio":
-            return None
-        has_stdio = True
-    return "Connecting tools" if has_stdio else "Starting agent"
+        if config.get("load_on_start", True) and config.get("management") != "provider":
+            connecting = True
+    return "Connecting tools" if connecting else "Starting agent"
 
 
 def _server_registry(fast: Any) -> ServerRegistry | None:
@@ -1846,6 +1846,7 @@ async def run_agent_request(request: AgentRunRequest) -> None:
             with herdr_startup_hold():
                 await resolve_hc_startup_recovery(request)
         startup_model_source_override = await _select_startup_model_if_needed(request)
+        request.resume_endpoint = None  # Drop startup-only connection options, including raw auth.
     except PromptExitError as exc:
         raise SystemExit(0) from exc
     except SessionCheckpointBusyError as exc:
@@ -1857,6 +1858,22 @@ async def run_agent_request(request: AgentRunRequest) -> None:
     _configure_stdio_server_console(request)
 
     fast = _build_fast_agent(request)
+    if (status := exit_status.get()) is not None:
+        settings = fast._settings
+        if request.schema_model:
+            block_fast_exit("python.schema")
+        if settings.otel and settings.otel.enabled:
+            block_fast_exit("telemetry")
+        if status.policy == "auto" and (
+            request.reload
+            or request.watch
+            or request.environment
+            or settings.default_environment != "local"
+            or settings._plugin_tools
+            or settings._plugin_post_user_turn
+            or settings._plugin_tool_call_review
+        ):
+            block_fast_exit("custom_configuration")
     _apply_fast_args(
         fast,
         request,

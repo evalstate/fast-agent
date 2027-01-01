@@ -196,6 +196,7 @@ def _review(raw: dict[str, Any]) -> dict[str, Any] | None:
         "reasons": tally(review["disqualified"]),
         "cleared": len(review.get("cleared", [])),
         "clearedReasons": tally(review.get("cleared", [])),
+        **({"pending": len(review["pending"])} if review.get("pending") else {}),
     }
 
 
@@ -451,7 +452,7 @@ def _rescore_run(
     old_review = raw.get("review") or {}
     decisions = {
         item["trial"]: (kind, item)
-        for kind in ("cleared", "disqualified")
+        for kind in ("cleared", "disqualified", "pending")
         for item in old_review.get(kind, [])
     }
     for item in index.get("decisions", []):
@@ -462,7 +463,7 @@ def _rescore_run(
         raise ValueError(f"{original}: rescore trial set does not match the source run")
     flagged = (base.get("scan") or {}).get("cells", "-" * len(ordered))
     old_safety = set((base.get("safety") or {}).get("refused", []))
-    kept: dict[str, list[dict[str, Any]]] = {"cleared": [], "disqualified": []}
+    kept: dict[str, list[dict[str, Any]]] = {"cleared": [], "disqualified": [], "pending": []}
     cells: list[str] = []
     safety = []
     for i, name in enumerate(ordered):
@@ -731,6 +732,66 @@ def _samples(
     return out
 
 
+def _same_configuration(current: dict[str, Any], previous: dict[str, Any]) -> bool:
+    # This one reviewed TB2.1 pair added a provider stream timeout, not a new
+    # agent deadline. Pin both recordings rather than normalising model strings.
+    if (previous["id"], current["id"]) == (
+        "qwen4-35b-a3b-high-ptc-6h",
+        "tb21-qwen4-35b-a3b-high-fa119-ptc-6h",
+    ):
+        route = "hf.Qwen/Qwen4-35B-A3B-FP8?reasoning=high"
+        for row, version, model_string in (
+            (previous, "0.10.80", route + "&ptc=on"),
+            (current, "0.11.9", route + "&streaming_timeout=600&ptc=on"),
+        ):
+            jobs = (
+                "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/"
+                f"tb21/qemu-fixed-6h-v1/{row['id']}/jobs/"
+            )
+            if not (
+                row["benchmark"] == "terminal-bench-2.1"
+                and row["model"] == "Qwen4-35B-A3B"
+                and row["modelString"] == model_string
+                and row["effort"] == "high"
+                and row["status"] == "PTC"
+                and row["timeout"] == "6h"
+                and row["harness"] == "fast-agent"
+                and row["harnessVersion"] == version
+                and row["jobs"]
+                and all(job["url"] == jobs + job["id"] for job in row["jobs"])
+            ):
+                return False
+        return True
+
+    identity = ("benchmark", "model", "modelString", "effort", "status", "timeout")
+    return all(current[key] == previous[key] for key in identity)
+
+
+def _link_reruns(catalog: dict[str, Any], runs: list[dict[str, Any]]) -> None:
+    """Keep prior native results addressable, but out of the board and aggregates."""
+    native = {
+        r["id"]: r
+        for r in runs
+        if r["benchmark"] in {"terminal-bench-2.1", "terminal-bench-4.1-subset"}
+        and r["tier"] == "ours"
+        and not r.get("rescore")
+        and not r.get("sample")
+    }
+    for run_id, spec in catalog["runs"].items():
+        if "supersedes" not in spec:
+            continue
+        previous_id = spec["supersedes"]
+        if run_id not in native or previous_id not in native:
+            raise ValueError(f"{run_id}: supersession requires two native TB2.1 or TB4.1 runs")
+        current, previous = native[run_id], native[previous_id]
+        if not _same_configuration(current, previous):
+            raise ValueError(f"{run_id}: configuration differs from {previous_id}")
+        if current["date"] <= previous["date"] or previous.get("supersededBy"):
+            raise ValueError(f"{previous_id}: expected a single, later successor")
+        current["supersedes"] = previous_id
+        previous["supersededBy"] = run_id
+
+
 def build() -> dict[str, Any]:
     catalog = _load(DATA_DIR / "catalog.json")
     benches = {b["id"]: b for b in catalog["benchmarks"]}
@@ -747,6 +808,9 @@ def build() -> dict[str, Any]:
                 [r for r in runs if r["benchmark"] == source_bench["id"]],
             )
     runs += _samples(catalog, runs, benches)
+    _link_reruns(catalog, runs)
+    archived = [r for r in runs if r.get("supersededBy")]
+    runs = [r for r in runs if not r.get("supersededBy")]
 
     for bench in measured:
         real = [r for r in runs if r["benchmark"] == bench["id"] and not r.get("sample")]
@@ -788,6 +852,7 @@ def build() -> dict[str, Any]:
         "families": catalog["families"],
         "pricing": pricing,
         "runs": runs,
+        **({"archivedRuns": archived} if archived else {}),
         "claims": claims,
         "comparisons": [
             {**c, "benchmark": c.get("benchmark", default_bench)} for c in catalog["comparisons"]

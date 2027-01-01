@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import os
-import queue
 import shutil
 import sys
 import threading
 import time
+import weakref
+from contextlib import suppress
+from contextvars import Context
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
@@ -284,36 +286,20 @@ def _collect_process_resource_snapshot(
     )
 
 
-@dataclass(frozen=True, slots=True)
-class _SampleRequest:
-    working_directory: str
-    pid: int | None
-    loop: asyncio.AbstractEventLoop
-    future: asyncio.Future[ProcessResourceSnapshot | None]
-
-
 class _ProcessResourceSampler:
-    """Run observations on one daemon worker so a blocked syscall cannot block exit."""
+    """One best-effort observation at a time, with no idle worker.
+
+    A filesystem syscall can outlive the caller's deadline. Keep that work
+    off the loop's executor (which must join on shutdown), and skip samples
+    while it is busy rather than queuing stale observations.
+    """
 
     def __init__(
         self,
         collector: Callable[[str, int | None], ProcessResourceSnapshot] | None = None,
     ) -> None:
         self._collector = collector or _collect_process_resource_snapshot
-        self._requests: queue.Queue[_SampleRequest] = queue.Queue(maxsize=1)
-        self._thread: threading.Thread | None = None
-        self._thread_lock = threading.Lock()
-
-    def _ensure_started(self) -> None:
-        with self._thread_lock:
-            if self._thread is not None:
-                return
-            self._thread = threading.Thread(
-                target=self._run,
-                name="fast-agent-resource-observer",
-                daemon=True,
-            )
-            self._thread.start()
+        self._busy = threading.Lock()
 
     @staticmethod
     def _deliver(
@@ -323,21 +309,24 @@ class _ProcessResourceSampler:
         if not future.done():
             future.set_result(snapshot)
 
-    def _run(self) -> None:
-        while True:
-            request = self._requests.get()
-            try:
-                snapshot = self._collector(request.working_directory, request.pid)
-            except Exception:
-                snapshot = None
-            try:
-                request.loop.call_soon_threadsafe(
-                    self._deliver,
-                    request.future,
-                    snapshot,
-                )
-            except RuntimeError:
-                continue
+    def _collect(
+        self,
+        working_directory: str,
+        pid: int | None,
+        recipient: weakref.ReferenceType[asyncio.Future[ProcessResourceSnapshot | None]],
+    ) -> None:
+        try:
+            snapshot = self._collector(working_directory, pid)
+        except Exception:
+            snapshot = None
+        finally:
+            # Cancellation of the waiter cannot interrupt the syscall.
+            self._busy.release()
+
+        # Don't keep a timed-out caller's event loop alive on this thread.
+        if (future := recipient()) is not None:
+            with suppress(RuntimeError):  # Loop closed before delivery.
+                future.get_loop().call_soon_threadsafe(self._deliver, future, snapshot)
 
     async def sample(
         self,
@@ -346,20 +335,24 @@ class _ProcessResourceSampler:
         *,
         timeout_seconds: float = _SAMPLE_TIMEOUT_SECONDS,
     ) -> ProcessResourceSnapshot | None:
-        self._ensure_started()
         loop = asyncio.get_running_loop()
         future: asyncio.Future[ProcessResourceSnapshot | None] = loop.create_future()
-        try:
-            self._requests.put_nowait(
-                _SampleRequest(
-                    working_directory=working_directory,
-                    pid=pid,
-                    loop=loop,
-                    future=future,
-                )
-            )
-        except queue.Full:
+        if not self._busy.acquire(blocking=False):
             return None
+        try:
+            worker = threading.Thread(
+                target=self._collect,
+                args=(working_directory, pid, weakref.ref(future)),
+                name="fast-agent-resource-observer",
+                daemon=True,
+            )
+            # Even on interpreters with thread context inheritance enabled,
+            # a blocked observation must not retain the caller's resources.
+            Context().run(worker.start)
+        except BaseException:
+            self._busy.release()
+            raise
+
         try:
             async with asyncio.timeout(timeout_seconds):
                 return await future

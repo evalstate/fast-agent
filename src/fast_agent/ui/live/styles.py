@@ -16,6 +16,7 @@ from rich.errors import MarkupError
 from rich.style import Style
 from rich.text import Span, Text
 
+from fast_agent.types.view_mode import VIEW_MODE_NAMES, LiveDetailLevel
 from fast_agent.ui.context_usage_display import (
     resolve_compaction_trigger_fraction,
     resolve_context_severity,
@@ -29,16 +30,20 @@ if TYPE_CHECKING:
 
 type WidthTier = Literal["xs", "s", "m", "l"]
 type GlyphMode = Literal["auto", "unicode", "ascii"]
-type DisclosureLevel = Literal["minimal", "calm", "detail"]
+type DisclosureLevel = LiveDetailLevel
 
 
-def cycle_disclosure_level(current: DisclosureLevel) -> DisclosureLevel:
-    """Cycle progressive disclosure: ``minimal`` -> ``calm`` -> ``detail`` -> ``minimal``."""
-    if current == "minimal":
-        return "calm"
-    if current == "calm":
-        return "detail"
-    return "minimal"
+_DISCLOSURE_LEVELS = tuple(VIEW_MODE_NAMES)
+
+
+def view_mode_toast(level: DisclosureLevel) -> str:
+    return f"View Mode: {VIEW_MODE_NAMES[level]}"
+
+
+def cycle_disclosure_level(current: DisclosureLevel, *, reverse: bool = False) -> DisclosureLevel:
+    """Cycle through Live view modes, wrapping in either direction."""
+    index = _DISCLOSURE_LEVELS.index(current) + (-1 if reverse else 1)
+    return _DISCLOSURE_LEVELS[index % len(_DISCLOSURE_LEVELS)]
 
 
 # Semantic ANSI-16 + SGR style table (zero 24-bit RGB, zero background fills except focus/needs_you).
@@ -79,6 +84,8 @@ LIVE_STYLES: dict[str, str] = {
     "code.pill": "bright_black reverse",
     "pill.idle": "bright_black reverse",
     "pill.active": "bold cyan reverse",
+    "attachment.tile": "cyan reverse",
+    "attachment.tile_missing": "red reverse",
     "tab.active": "bold cyan underline",
     "tree.branch": "dim magenta",
     "needs_you": "reverse yellow",

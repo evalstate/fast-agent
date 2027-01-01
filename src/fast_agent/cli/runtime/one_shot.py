@@ -59,18 +59,17 @@ async def structured_call(
     schema_source: "StructuredSchemaSource",
     structured_tool_policy: "StructuredToolPolicy | None" = None,
 ) -> tuple[Any | None, Any]:
+    request_params = None
+    if structured_tool_policy is not None:
+        from fast_agent.types import RequestParams
+
+        request_params = RequestParams(structured_tool_policy=structured_tool_policy)
+
     if isinstance(schema_source, type) and issubclass(schema_source, BaseModel):
-        return await agent_obj.structured(prompt, schema_source)
-    if structured_tool_policy is None:
+        return await agent_obj.structured(prompt, schema_source, request_params)
+    if request_params is None:
         return await agent_obj.structured_schema(prompt, schema_source)
-
-    from fast_agent.types import RequestParams
-
-    return await agent_obj.structured_schema(
-        prompt,
-        schema_source,
-        RequestParams(structured_tool_policy=structured_tool_policy),
-    )
+    return await agent_obj.structured_schema(prompt, schema_source, request_params)
 
 
 async def run_one_shot_payload(
@@ -151,22 +150,24 @@ async def _structured_harness_call(
     agent_name: str | None,
     structured_tool_policy: "StructuredToolPolicy | None" = None,
 ) -> tuple[Any | None, "PromptMessageExtended"]:
+    request_params = None
+    if structured_tool_policy is not None:
+        from fast_agent.types import RequestParams
+
+        request_params = RequestParams(structured_tool_policy=structured_tool_policy)
+
     if isinstance(schema_source, type) and issubclass(schema_source, BaseModel):
-        return await harness_session.structured(prompt, schema_source, agent_name=agent_name)
-    if structured_tool_policy is None:
-        return await harness_session.structured_schema(
+        return await harness_session.structured(
             prompt,
             schema_source,
             agent_name=agent_name,
+            request_params=request_params,
         )
-
-    from fast_agent.types import RequestParams
-
     return await harness_session.structured_schema(
         prompt,
         schema_source,
         agent_name=agent_name,
-        request_params=RequestParams(structured_tool_policy=structured_tool_policy),
+        request_params=request_params,
     )
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import ssl
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -26,6 +27,7 @@ from fast_agent.llm.model_url_discovery import (
 from fast_agent.llm.provider.openai.llm_generic import GenericLLM
 from fast_agent.llm.provider.openai.llm_openai import OpenAILLM
 from fast_agent.llm.provider.openai.runtime_context_window import (
+    RuntimeProbeCache,
     clamp_outbound_max_tokens,
     clear_runtime_context_window_cache,
     discover_runtime_context_window,
@@ -139,6 +141,32 @@ class TestRuntimeContextWindowDiscovery:
         assert call_count == 1
         assert seen_headers[0]["authorization"] == "Bearer secret-token"
         assert seen_headers[0]["x-custom"] == "yes"
+
+    @pytest.mark.asyncio
+    async def test_authenticated_probes_do_not_share_tls_failures_or_results(self) -> None:
+        async def probe(cache: RuntimeProbeCache, *, reject: bool) -> int | None:
+            async def handle(request: httpx.Request) -> httpx.Response:
+                await asyncio.sleep(0)
+                if reject:
+                    raise httpx.ConnectError("TLS") from ssl.SSLCertVerificationError()
+                return httpx.Response(200, json={"data": [{"id": "test", "max_model_len": 8192}]})
+
+            return await discover_runtime_context_window(
+                base_url="https://example.invalid/v1",
+                wire_model_name="test",
+                cache=cache,
+                transport=httpx.MockTransport(handle),
+            )
+
+        private = RuntimeProbeCache(ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
+        other = RuntimeProbeCache(ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
+        first, second = await asyncio.gather(
+            probe(private, reject=True), probe(other, reject=False), return_exceptions=True
+        )
+        assert isinstance(first, httpx.ConnectError)
+        assert second == 8192
+        with pytest.raises(httpx.ConnectError):
+            await probe(private, reject=True)
 
     @pytest.mark.asyncio
     async def test_single_flight_deduplication_and_negative_caching(self) -> None:

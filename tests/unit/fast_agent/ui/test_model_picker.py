@@ -271,7 +271,7 @@ def test_codex_inactive_provider_is_shown_as_auth_on_select() -> None:
     ("provider", "alias", "model"),
     [
         (Provider.GOOGLE_VERTEX, "neon", "gemini-4-neon"),
-        (Provider.ANTHROPIC_VERTEX, "sonnet", "claude-sonnet-5-5"),
+        (Provider.ANTHROPIC_VERTEX, "sonnet", "claude-sonnet-5-6"),
     ],
 )
 def test_vertex_split_picker_only_suggests_setup_when_unavailable(

@@ -23,6 +23,7 @@ from fast_agent.skills.models import (
     SKILL_MANIFEST_FILENAME,
     SKILL_MANIFEST_FILENAME_LOWER,
     SKILL_NAME_PATTERN,
+    WINDOWS_RESERVED_NAMES,
     MarketplaceSkill,
 )
 from fast_agent.skills.registry import SkillManifest, SkillRegistry
@@ -175,6 +176,10 @@ def _validate_manifest_name(name: str) -> None:
             "Does not meet Agent Skills specification: skill name must be 1-64 "
             "characters, lowercase letters, numbers, and hyphens only, and must not "
             "start or end with a hyphen."
+        )
+    if name.casefold() in WINDOWS_RESERVED_NAMES:
+        raise DirectSkillSourceError(
+            f"Skill name '{name}' is reserved on Windows. Choose a portable name."
         )
 
 

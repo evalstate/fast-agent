@@ -10,7 +10,6 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from prompt_toolkit.application import get_app_or_none, in_terminal, run_in_terminal
-from prompt_toolkit.filters import Condition
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.lexers import Lexer
@@ -40,6 +39,7 @@ from fast_agent.ui.prompt.clipboard_image import (
     paste_clipboard_image_to_temp_png,
 )
 from fast_agent.ui.prompt.editor import get_text_from_editor
+from fast_agent.ui.prompt.newline_keys import bind_newline_keys
 from fast_agent.ui.prompt.parser import try_parse_hash_agent_command
 from fast_agent.ui.prompt.pasted_paths import (
     pasted_image_tokens,
@@ -189,15 +189,6 @@ def _session_state_module() -> Any:
     from fast_agent.ui.prompt import input as input_state
 
     return input_state
-
-
-def _has_any_completions() -> bool:
-    from prompt_toolkit.application.current import get_app
-
-    state = get_app().current_buffer.complete_state
-    if state is None:
-        return False
-    return bool(state.completions)
 
 
 def _event_or_fallback_app(event: Any, fallback_app: Any | None) -> Any | None:
@@ -458,11 +449,6 @@ def _add_completion_keybindings(
             return
         event.current_buffer.start_completion(select_last=True)
 
-    @kb.add("c-m", filter=Condition(lambda: _has_any_completions()), eager=True)
-    @kb.add("enter", filter=Condition(lambda: _has_any_completions()), eager=True)
-    def _(event) -> None:
-        _accept_completion(event.current_buffer)
-
 
 def _add_cycle_keybindings(
     kb: AgentKeyBindings,
@@ -551,25 +537,24 @@ def _add_multiline_keybindings(
     app: Any | None,
     on_toggle_multiline: Callable[[bool], None] | None,
 ) -> None:
-    @kb.add("c-m", filter=Condition(lambda: not _session_state_module().in_multiline_mode))
-    def _(event) -> None:
-        """Enter: accept input when not in multiline mode."""
-        event.current_buffer.validate_and_handle()
-
-    @kb.add("c-j", filter=Condition(lambda: not _session_state_module().in_multiline_mode))
-    def _(event) -> None:
-        """Ctrl+J: Insert newline when in normal mode."""
+    def insert_newline(event) -> None:
         event.current_buffer.insert_text("\n")
 
-    @kb.add("c-m", filter=Condition(lambda: _session_state_module().in_multiline_mode))
-    def _(event) -> None:
-        """Enter: Insert newline when in multiline mode."""
-        event.current_buffer.insert_text("\n")
+    def enter(event) -> None:
+        if _accept_completion(event.current_buffer):
+            return
+        if _session_state_module().in_multiline_mode:
+            insert_newline(event)
+        else:
+            event.current_buffer.validate_and_handle()
 
-    @kb.add("c-j", filter=Condition(lambda: _session_state_module().in_multiline_mode))
-    def _(event) -> None:
-        """Ctrl+J (equivalent to Ctrl+Enter): Submit in multiline mode."""
-        event.current_buffer.validate_and_handle()
+    def ctrl_j(event) -> None:
+        if _session_state_module().in_multiline_mode:
+            event.current_buffer.validate_and_handle()
+        else:
+            insert_newline(event)
+
+    bind_newline_keys(kb, enter=enter, ctrl_j=ctrl_j, newline=insert_newline)
 
     @kb.add("c-t")
     def _(event) -> None:

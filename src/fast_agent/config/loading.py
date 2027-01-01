@@ -16,6 +16,7 @@ from fast_agent.home import (
     ConfigDiscoveryResult,
     discover_config_files,
     find_config_in_directory,
+    find_secrets_in_directory,
     resolve_fast_agent_home,
 )
 from fast_agent.plugins.models import (
@@ -27,6 +28,7 @@ from fast_agent.plugins.models import (
 )
 
 from ._validation import _normalize_provider_section_aliases, deep_merge
+from .mcp import MCPSettings
 from .settings import Settings
 
 
@@ -130,27 +132,19 @@ def _is_active_config(config_path: Path, active_config_file: Path | None) -> boo
     return active_config_file is not None and config_path.resolve() == active_config_file.resolve()
 
 
+def _global_home_settings(home: Path | None, active_config_file: Path | None) -> dict[str, Any]:
+    """Only plugin selections and on-demand MCP servers augment the active config."""
+    if home is None:
+        return {}
+    config = find_config_in_directory(home)
+    if config is None or _is_active_config(config, active_config_file):
+        return {}
+    return load_yaml_mapping(config)
+
+
 def _merge_home_plugin_settings(
-    settings: dict[str, Any],
-    *,
-    global_plugin_home: Path | None,
-    active_config_file: Path | None,
+    settings: dict[str, Any], home_settings: dict[str, Any]
 ) -> dict[str, Any]:
-    """Merge only global plugin selections into the active settings.
-
-    General config discovery intentionally picks one main config file. Plugins are
-    different: global plugin installs should augment project-local plugin
-    selections instead of replacing them.
-    """
-    if global_plugin_home is None:
-        return settings
-    home_config = find_config_in_directory(global_plugin_home)
-    if home_config is None:
-        return settings
-    if _is_active_config(home_config, active_config_file):
-        return settings
-
-    home_settings = load_yaml_mapping(home_config)
     home_plugins = _plugin_settings_mapping(home_settings)
     if home_plugins is None:
         return settings
@@ -165,6 +159,37 @@ def _merge_home_plugin_settings(
 
     merged["plugins"] = plugin_settings
     return merged
+
+
+def _server_entries(settings: dict[str, Any]) -> dict[str, Any]:
+    mcp = settings.get("mcp")
+    servers = mcp.get("servers") if isinstance(mcp, dict) else None
+    return servers if isinstance(servers, dict) else {}
+
+
+def _merge_global_mcp_servers(
+    active: MCPSettings | None, home: Path | None, home_settings: dict[str, Any]
+) -> None:
+    """Import detached servers only after local config and secrets have been resolved."""
+    if active is None or home is None:
+        return
+
+    # Never combine credentials or transport fields across the project/user boundary.
+    servers = _server_entries(home_settings)
+    selected = {name: entry for name, entry in servers.items() if name not in active.servers}
+    if not selected:
+        return
+    secrets = _server_entries(load_yaml_mapping(find_secrets_in_directory(home)))
+    selected = deep_merge(selected, {k: v for k, v in secrets.items() if k in selected})
+
+    registry = MCPSettings.model_validate({"servers": selected})
+    for name, server in registry.servers.items():
+        if server.management == "provider":
+            continue  # Provider-managed servers cannot be attached with /connect.
+        server.load_on_start = False
+        server._from_global_home = True
+        active.servers[name] = server
+        active.server_declarations[name] = registry.server_declarations[name]
 
 
 def _expand_user_path(path: Path, *, home: Path) -> Path:
@@ -508,11 +533,8 @@ def get_settings(
 
     sources = _load_settings_sources(config_path, home=home_override, no_home=no_home)
     global_plugin_home = _resolve_global_plugin_home(no_home=no_home)
-    merged_settings = _merge_home_plugin_settings(
-        sources.merged_settings,
-        global_plugin_home=global_plugin_home,
-        active_config_file=sources.config_file,
-    )
+    home_settings = _global_home_settings(global_plugin_home, sources.config_file)
+    merged_settings = _merge_home_plugin_settings(sources.merged_settings, home_settings)
 
     if sources.secrets_file and sources.secrets_file.exists():
         merged_settings = deep_merge(merged_settings, load_yaml_mapping(sources.secrets_file))
@@ -529,6 +551,7 @@ def get_settings(
         global_plugin_home=global_plugin_home,
         no_home=no_home,
     )
+    _merge_global_mcp_servers(loaded_settings.mcp, global_plugin_home, home_settings)
     _set_cached_settings(loaded_settings)
     return loaded_settings
 

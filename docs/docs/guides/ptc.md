@@ -48,7 +48,8 @@ Find three trending papers on Hugging Face. Return only their titles and links.
 
 The model can use `search_tools()` to find the relevant Python function
 and then call it to get the papers. In Live fullscreen, press **Shift+↑**
-and **Enter** to open the latest tool group. Expand a step to see the Python
+to enter the transcript, **↑** to move from the reply to its tool group,
+and **Enter** to open it. Expand a step to see the Python
 and its result. [Watch a tool search and call](tui.md#inspect-an-mcp-call).
 
 ## What does the model know about a tool?
@@ -71,6 +72,35 @@ Here both functions are selected, but the model already has the first
 definition (`●`). Only the second (`○`) adds tokens. Press **Ctrl+F** to
 filter by visibility or see which tools actually ran. The same filter works
 in the [Tools tab for one MCP server](../mcp/client-servers.md#inspect-tools-by-server).
+
+## What a batch looks like
+
+For example, if a server provides `get_orders(customer_id=...)` returning
+a list, the model can count orders for two customers without printing the
+orders themselves:
+
+```python
+ids = ["alice", "bob"]
+orders = await asyncio.gather(*[get_orders(customer_id=i) for i in ids])
+print({i: len(rows) for i, rows in zip(ids, orders)})
+```
+
+`asyncio` is already imported. The square brackets matter: Monty can run
+ordinary Python generators, but unpacking a generator of tool calls into
+`gather` can fail. To keep results even when one call fails, wrap each call
+in `settle(...)` and check for exceptions before using the results.
+Save mixed results with `await store("rows", rows)` before formatting
+them. After `rows = await load("rows")`, check `isinstance(row, RuntimeError)`
+to identify failed tool calls. The store preserves the error type and
+message, not a traceback. Convert other exception types to plain data
+before storing. For display, `json.dumps(rows, default=str)` converts
+unsupported values to strings, but doesn't convert dictionary keys.
+
+When resuming on a version older than 0.11.8, stored `RuntimeError` values
+appear as `{"$runtime_error": "..."}` dictionaries instead of exceptions.
+
+A failed script does not undo calls that already ran. If formatting fails,
+load the saved results rather than repeating the calls.
 
 ## When to use Code Mode
 

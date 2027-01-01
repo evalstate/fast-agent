@@ -73,6 +73,7 @@ async def test_model_completion_is_lazy_and_never_inserts_partial_provider(
         rendered = "\n".join(row.plain for row, _ in layout_frame(frame, 80, 7))
         assert "Codex" in rendered and "OpenAI" in rendered
         assert "Plan" in rendered and "$ Metered" in rendered
+        assert "^x i" in rendered
         draft, _ = adapter.apply_candidate(before, len(before), candidates, None)
         expected = (
             f"Delegate to Herdr workers using {PLAN.spec}: "

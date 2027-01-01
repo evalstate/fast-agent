@@ -14,9 +14,11 @@ import shlex
 import textwrap
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
+from mcp.shared.exceptions import MCPError
+from mcp_types import INVALID_PARAMS
 from prompt_toolkit.application import Application
 from prompt_toolkit.data_structures import Point
 from prompt_toolkit.key_binding import KeyBindings
@@ -122,6 +124,7 @@ class EventsPickerItem:
     descriptor: EventDescriptor | None = None
     subscription: EventSubscription | None = None
     can_push: bool = True
+    argument_hint: str = ""
 
     @property
     def is_subscribed(self) -> bool:
@@ -158,8 +161,10 @@ class EventsPickerItem:
         return _required_argument_names(self.descriptor)
 
     def prefill_command(self) -> str | None:
-        """Draft ``/events subscribe`` command for an available subscribable event with required args."""
-        if self.kind != "available" or not self.is_subscribable or not self.required_args:
+        """Draft a command if the schema or a rejected empty subscription requires input."""
+        if self.kind != "available" or not self.is_subscribable:
+            return None
+        if not self.required_args and not self.argument_hint:
             return None
         arg_placeholders = " ".join(f"{arg}=" for arg in self.required_args)
         return (
@@ -167,11 +172,21 @@ class EventsPickerItem:
             f"{shlex.quote(self.name)} {arg_placeholders}"
         )
 
+    @property
+    def row_key(self) -> str:
+        if self.subscription is not None:
+            return f"sub:{self.subscription.key}"
+        return f"avail:{self.server_name}:{self.name}"
+
+    @property
+    def arguments_text(self) -> str:
+        return _format_arguments_inline(self.subscription.arguments) if self.subscription else ""
+
     def format_row(self, *, subscribed: bool = False) -> str:
         """Render the single-line list row label."""
         if self.kind == "subscribed" and self.subscription is not None:
             sub = self.subscription
-            args_text = _format_arguments_inline(sub.arguments)
+            args_text = self.arguments_text
             head = f"● {self.server_name} {self.name}"
             if args_text:
                 head = f"{head} {args_text}"
@@ -222,6 +237,9 @@ def format_event_detail_fragments(item: EventsPickerItem | None) -> StyleAndText
         if sub.min_poll_ms is not None:
             meta_parts.append(f"every {format_poll_interval(sub.min_poll_ms)}")
         fragments.append(("class:muted", " · ".join(meta_parts) + "\n"))
+        if sub.last_received_at is not None:
+            received = sub.last_received_at.isoformat(timespec="seconds")
+            fragments.append(("class:muted", f"Last received: {received}\n"))
         if sub.arguments:
             fragments.append(("", f"Args: {_format_arguments_inline(sub.arguments)}\n"))
 
@@ -466,20 +484,53 @@ class EventsPickerController:
         *,
         manager: EventsPickerManager,
         descriptors_by_server: Mapping[str, Sequence[EventDescriptor]],
+        server_key: str | None = None,
     ) -> None:
         self.manager = manager
+        self.server_key = server_key
+        # A server inspector targets the exact registry key, even when two
+        # attached servers share a display name.
         display_fn = (
             manager.display_server_name
-            if isinstance(manager, _DisplayServerNameManager)
+            if server_key is None and isinstance(manager, _DisplayServerNameManager)
             else _identity_server_name
         )
         self.state = EventsPickerState.from_data(
-            subscriptions=manager.subscriptions(),
+            subscriptions=self._subscriptions(),
             descriptors_by_server=descriptors_by_server,
             display_server_name=display_fn,
             can_push=manager.can_push,
         )
         self._mutation_in_flight = False
+
+    def _subscriptions(self) -> list[EventSubscription]:
+        subs = self.manager.subscriptions()
+        if self.server_key is None:
+            return subs
+        return [sub for sub in subs if sub.server_name == self.server_key]
+
+    def server_items(self) -> tuple[EventsPickerItem, ...]:
+        """Keep each type in catalogue order alongside its individual subscriptions."""
+        assert self.server_key is not None
+        # Discovery is cached, but the model and background deliveries can
+        # change the manager's subscriptions while the sheet is open.
+        self.state.refresh_subscriptions(self._subscriptions())
+        by_name: dict[str, list[EventsPickerItem]] = {}
+        for sub in self.state.subscriptions:
+            by_name.setdefault(sub.name, []).append(sub)
+        rows: list[EventsPickerItem] = []
+        for item in self.state.available_by_server[self.server_key]:
+            matches = by_name.pop(item.name, [])
+            # Keep a way to add another argument set, but don't duplicate
+            # the default subscription as a second, apparently inactive row.
+            if not any(
+                s.is_active and s.subscription and not s.subscription.arguments for s in matches
+            ):
+                rows.append(item)
+            rows.extend(matches)
+        for remaining in by_name.values():
+            rows.extend(remaining)
+        return tuple(rows)
 
     @property
     def mutation_in_flight(self) -> bool:
@@ -500,9 +551,23 @@ class EventsPickerController:
                 item.server_name, item.name, {}, wake=True, origin="user"
             )
         except Exception as exc:
+            if isinstance(exc, MCPError) and exc.code == INVALID_PARAMS:
+                from fast_agent.ui.live.styles import sanitize_display_text
+
+                # Some servers require a choice between individually optional filters.
+                # Never guess a filter or retry with a broader subscription.
+                reason = sanitize_display_text(exc.message, preserve_newlines=False).strip()
+                hint = f"Enter to add arguments · {reason}" if reason else "Enter to add arguments"
+                offers = self.state.available_by_server[item.server_name]
+                self.state.available_by_server[item.server_name] = tuple(
+                    replace(offer, argument_hint=hint) if offer.row_key == item.row_key else offer
+                    for offer in offers
+                )
+                self.state.status_message = ""
+                return None
             self.state.status_message = f"Subscribe failed: {exc}"
             return None
-        self.state.refresh_subscriptions(self.manager.subscriptions())
+        self.state.refresh_subscriptions(self._subscriptions())
         display_server = self.state.display_server_name(sub.server_name)
         message = f"Subscribed to `{sub.name}` on `{display_server}` as `{sub.key}`."
         self.state.status_message = f"Subscribed to {display_server}/{sub.name}"
@@ -531,7 +596,7 @@ class EventsPickerController:
         except Exception as exc:
             self.state.status_message = f"Wake toggle failed: {exc}"
             return
-        self.state.refresh_subscriptions(self.manager.subscriptions())
+        self.state.refresh_subscriptions(self._subscriptions())
         mode = "wake" if updated.wake else "passive"
         self.state.status_message = f"{updated.key}: {mode}"
 
@@ -550,7 +615,7 @@ class EventsPickerController:
         except Exception as exc:
             self.state.status_message = f"Unsubscribe failed: {exc}"
             return
-        self.state.refresh_subscriptions(self.manager.subscriptions())
+        self.state.refresh_subscriptions(self._subscriptions())
         self.state.status_message = (
             f"Removed subscription {key}" if removed else f"Subscription {key} not found"
         )
@@ -744,8 +809,10 @@ class _EventsPicker:
                 if not item.is_subscribable:
                     state.status_message = f"{item.name} is not subscribable"
                     return
-                if item.required_args:
-                    state.status_message = "Press Enter to fill required arguments"
+                if item.prefill_command():
+                    state.status_message = (
+                        "" if item.argument_hint else "Press Enter to fill required arguments"
+                    )
                     return
                 self._spawn(self._subscribe_item(item, exit_after=False))
 
@@ -876,7 +943,12 @@ class _EventsPicker:
         return max((cols // 2) - 6, 24)
 
     def _render_footer(self) -> StyleAndTextTuples:
-        status = self.state.status_message or (f"{len(self.state.subscriptions)} subscription(s)")
+        current = self.state.current
+        status = (
+            self.state.status_message
+            or (current.argument_hint if current else "")
+            or f"{len(self.state.subscriptions)} subscription(s)"
+        )
         return [
             ("class:focus", f" {status}\n"),
             ("class:muted", _KEY_HINTS),

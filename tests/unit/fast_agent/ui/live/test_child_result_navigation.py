@@ -149,13 +149,13 @@ async def test_navigation_through_long_group_and_disclosure_changes() -> None:
         assert app.focused is group
         assert app._list_expandable_widgets() == [group]
         assert not cell.query(SandboxChildWidget)
-        await pilot.press("f3", "f3")
+        await pilot.press("shift+f3")
         assert app.disclosure == "detail"
         cell.focus()
         await pilot.press("right", "space")
         assert app.focused is cell.query_one(SandboxChildWidget)
         await pilot.press("f3")
-        assert app.disclosure == "minimal"
+        assert app.disclosure == "none"
         group = app.query_one(MinimalRollupWidget)
         assert app.focused is group
         assert app._list_expandable_widgets() == [group]

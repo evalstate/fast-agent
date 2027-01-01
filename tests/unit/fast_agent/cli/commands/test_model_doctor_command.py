@@ -143,7 +143,7 @@ def test_anthropic_vertex_doctor_uses_selected_home_and_recommends_sonnet(
     assert "Vertex AI access was not checked." in result.output
     assert "Model Garden" in result.output
     model_lines = [line.strip() for line in result.output.splitlines() if "--model" in line]
-    assert model_lines[0].startswith("Claude Sonnet 5.5 (recommended): ")
+    assert model_lines[0].startswith("Claude Sonnet 5.6 (recommended): ")
     assert [line.split("--model ")[1] for line in model_lines] == [
         "anthropic-vertex.sonnet",
         "anthropic-vertex.opus",

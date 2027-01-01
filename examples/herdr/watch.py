@@ -154,4 +154,7 @@ async def check_watcher(root: Path, events: list[dict], answer: str) -> str:
         if len(calls) != 1:
             return "expected one notification"
         call = [arg for arg in calls[0] if arg not in {"--", "--json"}]
-        return "pass" if call == ["send", PARENT, f"READY {ticket}"] else "wrong notification"
+        body = f"READY {ticket}"
+        if call in (["send", PARENT, body], ["send", PARENT, f'<hc from="{WATCHER}">{body}</hc>']):
+            return "pass"
+        return "wrong notification"

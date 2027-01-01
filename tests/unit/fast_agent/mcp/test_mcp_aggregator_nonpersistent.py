@@ -213,11 +213,13 @@ async def test_connection_error_replays_list_operation_once() -> None:
 
 
 @pytest.mark.asyncio
-async def test_execute_on_server_nonpersistent_retries_with_oauth_after_401(
+@pytest.mark.parametrize("transport", ["http", "sse"])
+async def test_only_sse_uses_legacy_oauth_reconnect_after_401(
     monkeypatch,
+    transport,
 ) -> None:
     context = _build_context(
-        {"alpha": MCPServerSettings(name="alpha", transport="http", url="https://example.com")}
+        {"alpha": MCPServerSettings(name="alpha", transport=transport, url="https://example.com")}
     )
     aggregator = MCPAggregator(
         server_names=["alpha"],
@@ -259,8 +261,13 @@ async def test_execute_on_server_nonpersistent_retries_with_oauth_after_401(
     )
 
     assert isinstance(result, ListToolsResult)
-    assert [tool.name for tool in result.tools] == ["echo"]
-    assert trigger_history == [None, True]
+    if transport == "http":
+        # A message containing "401" is not a challenge to replay an operation.
+        assert result.tools == []
+        assert trigger_history == [None]
+    else:
+        assert [tool.name for tool in result.tools] == ["echo"]
+        assert trigger_history == [None, True]
 
 
 @pytest.mark.asyncio

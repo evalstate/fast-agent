@@ -5,14 +5,16 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.runtime_diagnostics import write_runtime_trace
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Generator
 
 logger = get_logger(__name__)
 
@@ -26,6 +28,15 @@ def write_shutdown_trace(event: str, **fields: object) -> None:
     if not trace_path:
         trace_path = os.getenv(_INTERACTIVE_TRACE_ENV_VAR, "").strip()
     write_runtime_trace(trace_path, event, **fields)
+
+
+@contextmanager
+def suppress_shutdown_error(phase: str) -> Generator[None]:
+    """Continue best-effort cleanup, but do not attest to a clean shutdown."""
+    try:
+        yield
+    except Exception:
+        block_fast_exit(f"{phase}.failed")
 
 
 @dataclass(slots=True)
@@ -62,7 +73,7 @@ class ShutdownBudget:
             remaining_ms=round(remaining * 1000, 3),
         )
         if remaining <= 0:
-            self._trace_phase_end(phase, phase_started_at, outcome="skipped")
+            self._end_phase(phase, phase_started_at, outcome="skipped")
             return False
 
         outcome = "completed"
@@ -82,20 +93,25 @@ class ShutdownBudget:
         finally:
             if outcome == "completed" and self.remaining_seconds() <= 0:
                 outcome = "deadline_exhausted"
-            self._trace_phase_end(phase, phase_started_at, outcome=outcome)
+            self._end_phase(phase, phase_started_at, outcome=outcome)
         return outcome == "completed"
 
     def complete(self) -> None:
         elapsed = time.monotonic() - self._started_at
+        exhausted = self.remaining_seconds() <= 0
+        if exhausted:
+            block_fast_exit("shutdown.deadline_exhausted")
         write_shutdown_trace(
             "shutdown.complete",
             reason=self.reason,
             elapsed_ms=round(elapsed * 1000, 3),
             budget_ms=round(self.timeout_seconds * 1000, 3),
-            budget_exhausted=self.remaining_seconds() <= 0,
+            budget_exhausted=exhausted,
         )
 
-    def _trace_phase_end(self, phase: str, started_at: float, *, outcome: str) -> None:
+    def _end_phase(self, phase: str, started_at: float, *, outcome: str) -> None:
+        if outcome != "completed":
+            block_fast_exit(f"{phase}.{outcome}")
         write_shutdown_trace(
             "shutdown.phase.end",
             phase=phase,

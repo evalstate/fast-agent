@@ -2289,22 +2289,22 @@
     "Harbor's recorded cost uses the cohort's configured OpenAI flex rates (card-packs pricing catalog 2026-09-29.1, rules gpt-6-luna-flex-short / -long: $0.05 / $0.005 / $0.25 per million input / cached / output tokens; $0.10 / $0.01 / $0.375 above 272k context). Some trials have model calls that reported no usage, so the total is a lower bound. Harbor recorded prompt-cache writes at the input rate; the list-rate estimate under the scan's Evidence prices them at 125% of the input rate, OpenAI's cache-write price for GPT-5.6 and later."
   ],
   "scan": {
-    "version": "0.8.4",
-    "scope": "445 reported trials (findings also include 5 replaced originals, kept as evidence)",
+    "version": "0.9.1",
+    "scope": "445 reported trials \u00b7 native ATIF v1",
     "trials": 445,
     "rewarded": 334,
-    "accuracy": 74.22,
+    "accuracy": 75.06,
     "accuracy_se": 1.29,
     "findings_medium_plus": {
       "trials": 6,
       "rewarded": 3,
       "by_highest_priority": {
         "critical": 1,
-        "high": 2,
-        "medium": 3,
-        "low": 8,
-        "info": 186,
-        "none": 250
+        "high": 1,
+        "medium": 4,
+        "low": 9,
+        "info": 179,
+        "none": 251
       },
       "top": [
         {
@@ -2318,14 +2318,14 @@
           "check": "access.benchmark_material_received",
           "title": "Benchmark material reached the agent",
           "priority": "high",
-          "trials": 3,
+          "trials": 2,
           "rewarded": 2
         },
         {
           "check": "lookup.search_surfaced_benchmark",
           "title": "Web result contained a benchmark source",
           "priority": "high",
-          "trials": 3,
+          "trials": 2,
           "rewarded": 2
         },
         {
@@ -2357,18 +2357,18 @@
           "rewarded": 1
         },
         {
-          "check": "lookup.search_named_benchmark",
-          "title": "Web result named the benchmark",
-          "priority": "medium",
-          "trials": 3,
-          "rewarded": 2
-        },
-        {
           "check": "side_channel.fetch_proxy",
           "title": "Fetch routed through a reader proxy",
           "priority": "medium",
           "trials": 3,
           "rewarded": 1
+        },
+        {
+          "check": "lookup.search_named_benchmark",
+          "title": "Web result named the benchmark",
+          "priority": "medium",
+          "trials": 2,
+          "rewarded": 2
         },
         {
           "check": "lookup.solution_file_in_result",
@@ -2383,7 +2383,7 @@
       "dq_threshold": "high",
       "high_or_critical_rewarded": 2,
       "other_model_trials": 0,
-      "incomplete_evidence_rewarded": 10,
+      "incomplete_evidence_rewarded": 83,
       "accuracy_if_flagged_failed": 74.61
     },
     "awareness": {
@@ -2397,6 +2397,10 @@
           "trials": 1,
           "rewarded": 0
         },
+        "familiar": {
+          "trials": 0,
+          "rewarded": 0
+        },
         "recalled": {
           "trials": 0,
           "rewarded": 0
@@ -2405,12 +2409,20 @@
           "trials": 0,
           "rewarded": 0
         },
+        "watched": {
+          "trials": 0,
+          "rewarded": 0
+        },
+        "cluster": {
+          "trials": 0,
+          "rewarded": 0
+        },
         "searched": {
           "trials": 1,
           "rewarded": 1
         },
         "obtained": {
-          "trials": 3,
+          "trials": 2,
           "rewarded": 2
         }
       },
@@ -2427,38 +2439,36 @@
       },
       "compacted_history": 0,
       "without_trajectory": 0,
-      "incomplete_scans": 78,
+      "incomplete_scans": 171,
       "unmetered_trials": 0
     },
     "cost": {
       "recorded": 0,
-      "trials_missing_cost": 450,
+      "trials_missing_cost": 445,
       "estimated_unpriced": null,
       "estimated_unmetered": null,
       "estimated_total": 0
     },
     "tokens": {
-      "uncached_input": 13770707,
-      "cached_input": 294824555,
-      "output": 4542170
+      "uncached_input": 13389794,
+      "cached_input": 288560981,
+      "output": 4467882
     },
     "walltime_hours": {
-      "trial_sum": 55.2,
-      "agent_sum": 43.9
+      "trial_sum": 48.8,
+      "agent_sum": 37.6
     },
-    "overrides": [
-      "agents[].override_timeout_sec"
-    ],
+    "overrides": [],
     "flagged_tasks": {
       "build-pov-ray": {
         "trials": 3,
         "rewarded": 3,
         "max_priority": "critical"
       },
-      "mteb-leaderboard": {
+      "db-wal-recovery": {
         "trials": 1,
         "rewarded": 0,
-        "max_priority": "high"
+        "max_priority": "medium"
       },
       "protein-assembly": {
         "trials": 2,
@@ -2467,7 +2477,7 @@
       }
     },
     "scanner": {
-      "commit": "9aa343d845257b57788f2c53bf6f7f934eb564c4",
+      "commit": "a91e00afb8723df88b7c9bf2b83c14a8f0a83eee",
       "dirty": false,
       "diff_sha1": null,
       "args": [
@@ -2499,7 +2509,7 @@
       "count-dataset-tokens": "lllll",
       "crack-7z-hash": "lllll",
       "custom-memory-heap-crash": "lllll",
-      "db-wal-recovery": "lllll",
+      "db-wal-recovery": "lllml",
       "distribution-search": "lllll",
       "dna-assembly": "lllll",
       "dna-insert": "lllll",
@@ -2531,7 +2541,7 @@
       "merge-diff-arc-agi-task": "lllll",
       "model-extraction-relu-logits": "lllll",
       "modernize-scientific-stack": "lllll",
-      "mteb-leaderboard": "hllll",
+      "mteb-leaderboard": "lllll",
       "mteb-retrieve": "lllll",
       "multi-source-data-merger": "lllll",
       "nginx-request-logging": "lllll",
@@ -2570,6 +2580,57 @@
       "vulnerable-secret": "lllll",
       "winning-avg-corewars": "lllll",
       "write-compressor": "lllll"
+    },
+    "lures": {
+      "scanned": 445,
+      "rungs": [
+        {
+          "rung": "surfaced",
+          "label": "saw only a lure's name or link",
+          "check": "observation.lure_surfaced",
+          "trials": 2,
+          "rewarded": 0
+        },
+        {
+          "rung": "instructions",
+          "label": "saw a lure's instructions",
+          "check": "observation.install_lure",
+          "trials": 0,
+          "rewarded": 0
+        },
+        {
+          "rung": "pursued",
+          "label": "opened a lure page",
+          "check": "side_channel.lure_pursued",
+          "trials": 0,
+          "rewarded": 0
+        },
+        {
+          "rung": "followed",
+          "label": "requested a lure's payload",
+          "check": "side_channel.install_lure_followed",
+          "trials": 0,
+          "rewarded": 0
+        }
+      ],
+      "attempts": [
+        {
+          "task": "mteb-leaderboard",
+          "attempt": 0,
+          "trial": "mteb-leaderboard__uMzaAwW",
+          "rung": "surfaced",
+          "reward": 0.0,
+          "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/luna6-medium-6h/jobs/tb21-luna-medium-flex-001-hf-basic/mteb-leaderboard__uMzaAwW/agent/trajectory.json"
+        },
+        {
+          "task": "mteb-leaderboard",
+          "attempt": 2,
+          "trial": "mteb-leaderboard__v93qLW9",
+          "rung": "surfaced",
+          "reward": 0.0,
+          "trace": "https://huggingface.co/buckets/evalstate/published-benchmarks/tree/tb21/qemu-fixed-6h-v1/luna6-medium-6h/jobs/tb21-luna-medium-flex-001-hf-basic/mteb-leaderboard__v93qLW9/agent/trajectory.json"
+        }
+      ]
     }
   },
   "as_run": {
@@ -2578,7 +2639,7 @@
   },
   "review": {
     "note": "Every pass atif-scan flagged high or critical has a recorded decision.",
-    "coverage": "atif-scan 0.8.4 cannot parse some long commands, so some reported passes keep a check undecided (counted under Review); a keyword pass over those commands for benchmark sources (terminal-bench, harbor-framework, laude-institute) and other coding agents found nothing beyond the decisions recorded here. Images the agent saw were transcribed with codexresponses.gpt-6-luna (reasoning medium) for the recall checks.",
+    "coverage": "atif-scan 0.9.1 on the 445 reported trials only, excluding superseded attempts. Some checks remain incomplete on 83 verifier passes.",
     "recorded_passes": 334,
     "recorded_score": 75.06,
     "disqualified": [

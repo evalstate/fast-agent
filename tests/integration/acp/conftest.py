@@ -33,6 +33,7 @@ def _fast_agent_cmd(
     name: str,
     *,
     servers: tuple[str, ...] = (),
+    home: Path = TEST_DIR / ".fast-agent",
     no_permissions: bool = False,
     shell: bool = False,
     acp_client_tools: bool = False,
@@ -51,7 +52,7 @@ def _fast_agent_cmd(
         "--name",
         name,
         "--home",
-        str(TEST_DIR / ".fast-agent"),
+        str(home),
     ]
     if servers:
         cmd.extend(["--servers", *servers])
@@ -201,25 +202,15 @@ async def acp_filesystem_toolcall(
     yield connection, client, init_response
 
 
-@pytest_asyncio.fixture(scope="module", loop_scope="module")
-async def acp_permissions_process() -> AsyncIterator[
-    tuple[ClientSideConnection, TestClient, InitializeResponse]
-]:
-    cmd = _fast_agent_cmd(
-        "fast-agent-acp-test",
-        servers=("progress_test",),
-    )
-    async with _spawn_initialized_agent(cmd, terminal=False) as harness:
-        yield harness
-
-
-@pytest_asyncio.fixture
+@pytest_asyncio.fixture(loop_scope="module")
 async def acp_permissions(
-    acp_permissions_process: tuple[ClientSideConnection, TestClient, InitializeResponse],
-) -> AsyncIterator[tuple[ClientSideConnection, TestClient, InitializeResponse]]:
-    connection, client, init_response = acp_permissions_process
-    client.reset()
-    yield connection, client, init_response
+    tmp_path: Path,
+) -> AsyncIterator[tuple[ClientSideConnection, TestClient, InitializeResponse, Path]]:
+    # Persistent decisions apply to all sessions using this home, even with different cwds.
+    home = tmp_path / "permissions-home"
+    cmd = _fast_agent_cmd("fast-agent-acp-test", servers=("progress_test",), home=home)
+    async with _spawn_initialized_agent(cmd, terminal=False) as (connection, client, response):
+        yield connection, client, response, home
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="module")

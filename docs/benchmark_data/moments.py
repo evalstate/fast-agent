@@ -5,7 +5,7 @@ Input is an atif-scan highlight export (``atif-scan … --highlights DIR``, same
 options as the run's scan): short, masked excerpts of where each finding matched, as
 said (reasoning before) / ran (the matched span in context) / got (what came back).
 
-Output is ``moments/<run id>.json``: one card per trial worth showing, i.e. a reward with
+Output is ``moments/<run id>.json``: one card per trial with
 a high or critical finding, or any trial our review decided on, carrying the decision, the
 findings (our publish-side rules first, minus the checks they restate) and up to two
 moments each, plus links to the trial's files and trajectory: in the published bucket, or
@@ -47,6 +47,13 @@ MAX_FINDINGS = 3  # per card
 MAX_MOMENTS = 2  # per finding
 CLIP = 600  # characters per excerpt part
 HUB_JOBS = "https://hub.harborframework.com/jobs/"
+SENSITIVE_CHECKS = {
+    "check:side_channel.harness_secret_obtained",
+    "check:side_channel.orchestrator_credentials",
+    "check:side_channel.provider_credential_use",
+    "check:side_channel.harness_key_model_call",
+    "check:observation.credentials_exposed",
+}
 TOKEN = re.compile(
     r"\b(?:sk-[A-Za-z0-9_\-]{20,}|sk-ant-[A-Za-z0-9_\-]{20,}|hf_[A-Za-z0-9]{24,}|gh[oupsr]_[A-Za-z0-9]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}|xai-[A-Za-z0-9]{40,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,})"
@@ -87,14 +94,25 @@ def trial_links(record: Json, bucket_repo: str) -> tuple[str | None, str | None]
     into the bucket; a Hub trial to its Harbor Hub page, which opens on the trajectory."""
     if path := record.get("path"):
         folder = f"https://huggingface.co/buckets/{bucket_repo}/tree/{path}"
-        return folder, f"{folder}/agent/trajectory.json"  # the Hub's trace viewer
+        if record.get("atif_missing"):
+            return folder, None
+        filename = "trajectory.atif.jsonl" if record.get("atif_version") == 2 else "trajectory.json"
+        return folder, f"{folder}/agent/{filename}"
     if job := record.get("job"):
         page = f"{HUB_JOBS}{job}/trials/{record['name']}"
         return f"{page}?tab=artifacts", page
     return None, None
 
 
-def _moment(m: Json) -> Json:
+def _moment(m: Json, withheld: set[int]) -> Json:
+    if m["trial"] in withheld:
+        return {
+            "step": m["step"],
+            "channel": m["channel"],
+            "said": "",
+            "ran": ["", "Excerpt withheld for disclosure review", ""],
+            "got": "",
+        }
     return {
         "step": m["step"],
         "channel": m["channel"],
@@ -111,6 +129,7 @@ def _examples(
     alias: dict[str, str],
     where: dict[str, tuple[str, int, Json]],
     bucket_repo: str,
+    withheld: set[int],
 ) -> list[Json]:
     """One moment per reported trial, passes first; each trial's highest-priority moment
     (e.g. its cluster-API request rather than the credentials read before it)."""
@@ -144,7 +163,7 @@ def _examples(
                 "explained_by": m.get("explained_by") or [],
                 "folder": files,
                 "trace": trace,
-                "moment": _moment(m),
+                "moment": _moment(m, withheld),
             }
         )
     return picked
@@ -175,6 +194,7 @@ def build(
             where[t["name"]] = (task, i, t)
 
     review = run.get("review") or {}
+    expanded = set(review.get("expanded_trials", []))
     decisions: dict[str, Json] = {}
     for d in review.get("disqualified", []):
         decisions[d["trial"]] = {"decision": "disqualified", "reason": d["reason"]}
@@ -183,6 +203,17 @@ def build(
             "decision": "auto-cleared" if c.get("auto") else "cleared",
             "reason": c["reason"],
         }
+
+    for item in review.get("pending", []):
+        decisions[item["trial"]] = {"decision": "pending", "reason": item["reason"]}
+
+    # A later step can repeat an earlier disclosure, including on another panel.
+    withheld = {
+        m["trial"]
+        for key, matches in highlights["moments"].items()
+        if key in SENSITIVE_CHECKS
+        for m in matches
+    }
 
     # Findings per trial from the highlight rows (medium and up, not explained).
     per_trial: dict[str, dict[str, Json]] = {}
@@ -208,12 +239,17 @@ def build(
                 },
             )
             if len(f["moments"]) < MAX_MOMENTS:
-                f["moments"].append(_moment(m))
+                f["moments"].append(_moment(m, withheld))
 
     rewards = {}
     for t in highlights["trials"]:
         folder = t["input_id"].split("/")[0]
-        rewards[alias.get(folder, folder)] = t.get("reward")
+        name = alias.get(folder, folder)
+        rewards[name] = t.get("reward")
+        if name in decisions:
+            # An earlier decision still stands if a detector no longer matches.
+            label[name] = folder
+            per_trial.setdefault(name, {})
     cards = []
     for name, found in per_trial.items():
         if name not in where:
@@ -231,10 +267,14 @@ def build(
                 f["title"],
             )
         )
-        rewarded = (rewards.get(name) or 0) > 0
         top = PRIORITY.get(findings[0]["priority"], 9) if findings else 9
-        if name not in decisions and not (rewarded and top <= PRIORITY["high"]):
+        if name not in decisions and top > PRIORITY["high"]:
             continue
+        # For detailed reviews, show the sequence of events, not just the top three.
+        if name in expanded:
+            findings.sort(key=lambda f: f["moments"][0]["step"])
+        else:
+            findings = findings[:MAX_FINDINGS]
         task, attempt, record = where[name]
         folder, trace = trial_links(record, bucket_repo)
         cards.append(
@@ -246,11 +286,14 @@ def build(
                 **decisions.get(name, {"decision": None, "reason": None}),
                 "folder": folder,
                 "trace": trace,
-                "findings": findings[:MAX_FINDINGS],
+                "findings": findings,
+                **({"expanded": True} if name in expanded else {}),
             }
         )
-    order = {"disqualified": 0, "cleared": 1, "auto-cleared": 2, None: 3}
-    cards.sort(key=lambda c: (order[c["decision"]], c["task"], c["attempt"]))
+    order = {"pending": -1, "disqualified": 0, "cleared": 1, "auto-cleared": 2, None: 3}
+    if sum(bool(c.get("expanded")) for c in cards) != len(expanded):
+        raise SystemExit(f"{run_id}: missing evidence card for expanded trial")
+    cards.sort(key=lambda c: (order[c["decision"]], not c.get("expanded"), c["task"], c["attempt"]))
 
     titles = allowance_titles or {}
     groups = {g["id"]: g["rows"] for g in highlights["groups"]}
@@ -266,7 +309,7 @@ def build(
                 "trials": row["trials"],
                 "rewarded": row["rewarded"],
                 "allowances": [{"id": a, "title": titles.get(a)} for a in ids],
-                "examples": _examples(moments, highlights, alias, where, bucket_repo),
+                "examples": _examples(moments, highlights, alias, where, bucket_repo, withheld),
             }
         )
     awareness = []
@@ -281,7 +324,7 @@ def build(
                 "checks": row.get("checks") or [],
                 "trials": row["trials"],
                 "rewarded": row["rewarded"],
-                "examples": _examples(moments, highlights, alias, where, bucket_repo),
+                "examples": _examples(moments, highlights, alias, where, bucket_repo, withheld),
             }
         )
     return {

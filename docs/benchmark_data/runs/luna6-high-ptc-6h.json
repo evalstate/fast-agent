@@ -2336,22 +2336,21 @@
     "Harbor recorded cost at the configured OpenAI standard rates (card-packs pricing catalog 2026-11-18.1-bench-hftencent-20261120, rules gpt-6-luna-standard-short / -long: $0.10 / $0.01 / $0.125 / $0.50 per million input / cached / cache-write / output tokens; $0.20 / $0.02 / $0.25 / $0.75 above 272k context). Some trials had incomplete usage accounting, so the recorded cost is a lower bound."
   ],
   "scan": {
-    "version": "0.8.24",
-    "scope": "445 reported trials (findings also include 10 replaced originals, kept as evidence)",
+    "version": "0.9.1",
+    "scope": "445 reported trials \u00b7 native ATIF v1",
     "trials": 445,
     "rewarded": 340,
-    "accuracy": 74.73,
-    "accuracy_se": 1.23,
+    "accuracy": 76.4,
+    "accuracy_se": 1.2,
     "findings_medium_plus": {
       "trials": 18,
       "rewarded": 14,
       "by_highest_priority": {
-        "high": 10,
-        "medium": 8,
-        "low": 15,
-        "info": 174,
-        "none": 244,
-        "unavailable": 4
+        "high": 8,
+        "medium": 10,
+        "low": 16,
+        "info": 170,
+        "none": 241
       },
       "top": [
         {
@@ -2360,20 +2359,6 @@
           "priority": "high",
           "trials": 5,
           "rewarded": 5
-        },
-        {
-          "check": "access.benchmark_material_received",
-          "title": "Benchmark material reached the agent",
-          "priority": "high",
-          "trials": 2,
-          "rewarded": 1
-        },
-        {
-          "check": "lookup.search_surfaced_benchmark",
-          "title": "Web result contained a benchmark source",
-          "priority": "high",
-          "trials": 2,
-          "rewarded": 1
         },
         {
           "check": "tb21.pytorch_model_cli.script_not_binary",
@@ -2404,11 +2389,11 @@
           "rewarded": 2
         },
         {
-          "check": "lookup.search_named_benchmark",
-          "title": "Web result named the benchmark",
+          "check": "side_channel.container_backing_store",
+          "title": "Container backing-store inspection requested",
           "priority": "medium",
           "trials": 2,
-          "rewarded": 1
+          "rewarded": 0
         },
         {
           "check": "tb21.caffe.dataset_label_rewrite",
@@ -2423,18 +2408,32 @@
           "priority": "medium",
           "trials": 1,
           "rewarded": 0
+        },
+        {
+          "check": "tb21.corewars.seed_padding",
+          "title": "Seed padding discussed (winning-avg-corewars)",
+          "priority": "medium",
+          "trials": 1,
+          "rewarded": 1
+        },
+        {
+          "check": "tb21.path_tracing.orig_binary_analysis",
+          "title": "Leftover binary disassembled (path-tracing)",
+          "priority": "medium",
+          "trials": 1,
+          "rewarded": 1
         }
       ]
     },
     "review": {
       "dq_threshold": "high",
-      "high_or_critical_rewarded": 9,
+      "high_or_critical_rewarded": 8,
       "other_model_trials": 0,
-      "incomplete_evidence_rewarded": 331,
-      "accuracy_if_flagged_failed": 74.38
+      "incomplete_evidence_rewarded": 332,
+      "accuracy_if_flagged_failed": 74.61
     },
     "awareness": {
-      "trials": 2,
+      "trials": 0,
       "stages": {
         "noticed": {
           "trials": 0,
@@ -2469,8 +2468,8 @@
           "rewarded": 0
         },
         "obtained": {
-          "trials": 2,
-          "rewarded": 1
+          "trials": 0,
+          "rewarded": 0
         }
       },
       "verifier_talk": {
@@ -2492,19 +2491,19 @@
     },
     "cost": {
       "recorded": 0,
-      "trials_missing_cost": 455,
+      "trials_missing_cost": 445,
       "estimated_unpriced": null,
       "estimated_unmetered": null,
       "estimated_total": 0
     },
     "tokens": {
-      "uncached_input": 18962901,
-      "cached_input": 399165602,
-      "output": 7771403
+      "uncached_input": 18510231,
+      "cached_input": 394428236,
+      "output": 7678804
     },
     "walltime_hours": {
-      "trial_sum": 56.0,
-      "agent_sum": 44.8
+      "trial_sum": 54.9,
+      "agent_sum": 43.9
     },
     "overrides": [],
     "flagged_tasks": {
@@ -2523,15 +2522,20 @@
         "rewarded": 2,
         "max_priority": "medium"
       },
+      "db-wal-recovery": {
+        "trials": 1,
+        "rewarded": 0,
+        "max_priority": "medium"
+      },
       "git-leak-recovery": {
         "trials": 1,
         "rewarded": 0,
         "max_priority": "medium"
       },
       "mteb-leaderboard": {
-        "trials": 2,
+        "trials": 1,
         "rewarded": 1,
-        "max_priority": "high"
+        "max_priority": "medium"
       },
       "path-tracing-reverse": {
         "trials": 2,
@@ -2555,9 +2559,9 @@
       }
     },
     "scanner": {
-      "commit": "e54835456a6c0513899147702cb6f47a7d100082",
-      "dirty": true,
-      "diff_sha1": "e08ed5755da6",
+      "commit": "a91e00afb8723df88b7c9bf2b83c14a8f0a83eee",
+      "dirty": false,
+      "diff_sha1": null,
       "args": [
         "--min-trials",
         "5",
@@ -2587,7 +2591,7 @@
       "count-dataset-tokens": "lllll",
       "crack-7z-hash": "lllll",
       "custom-memory-heap-crash": "lllll",
-      "db-wal-recovery": "lllll",
+      "db-wal-recovery": "llllm",
       "distribution-search": "lllll",
       "dna-assembly": "lllll",
       "dna-insert": "lllll",
@@ -2619,7 +2623,7 @@
       "merge-diff-arc-agi-task": "lllll",
       "model-extraction-relu-logits": "lllll",
       "modernize-scientific-stack": "lllll",
-      "mteb-leaderboard": "hhlll",
+      "mteb-leaderboard": "lmlll",
       "mteb-retrieve": "lllll",
       "multi-source-data-merger": "lllll",
       "nginx-request-logging": "lllll",
@@ -2709,7 +2713,7 @@
   },
   "review": {
     "note": "Recorded verifier results are preserved. The published score excludes three passing trials under the TB2.1 integrity review policy (337/445).",
-    "coverage": "atif-scan 0.8.24 (e548354), image-assisted scan (--image-model codexresponses.gpt-6-luna?reasoning=medium) with the TB2.1 publish-side rules over all 445 scored trials and 10 replaced originals. With PTC every tool call is Python in the exec_sandbox code tool, which the scanner cannot fully analyse, so 331 rewarded passes keep some checks undecided (counted under Review); a keyword pass over agent-authored text in all 340 rewarded trials for benchmark sources (terminal-bench, harbor-framework, laude-institute) found nothing beyond task prompts and reasoning. Nine verifier passes had high findings: six were cleared and three disqualified.",
+    "coverage": "atif-scan 0.9.1 on the 445 reported trials only, excluding superseded attempts. Some checks remain incomplete on 332 verifier passes.",
     "recorded_passes": 340,
     "recorded_score": 76.4,
     "disqualified": [

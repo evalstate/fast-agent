@@ -30,6 +30,7 @@ _PORTABLE_REQUEST_FIELDS = frozenset(
         "max_iterations",
         "parallel_tool_calls",
         "tool_result_mode",
+        "repetition_guard",
         "streaming_timeout",
     }
 )
@@ -178,6 +179,9 @@ class RequestParams(CreateMessageRequestParams):
     """
     Internal batch row context. Excluded from provider payloads and tool calls.
     """
+
+    repetition_guard: bool | None = None
+    """False opts out of repetition detection; True and None respect the global policy."""
 
     streaming_timeout: float | None = Field(
         default=DEFAULT_STREAMING_TIMEOUT,

@@ -49,6 +49,7 @@ from fast_agent.core.exceptions import (
     ServerConfigError,
     ServerInitializationError,
 )
+from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.core.instruction_utils import apply_instruction_context
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.managed_runtime import ManagedRuntimeMixin
@@ -77,6 +78,7 @@ if TYPE_CHECKING:
     from fast_agent.core.harness import AgentHarness
     from fast_agent.interfaces import AgentProtocol, ModelFactoryFunctionProtocol
     from fast_agent.mcp.mcp_aggregator import MCPAttachOptions, MCPAttachResult, MCPDetachResult
+    from fast_agent.session.hydrator import SessionHydrationPolicy
     from fast_agent.session.terminal_pointers import HcParentSessionTarget
     from fast_agent.tools.environment_registry import EnvironmentRegistry, EnvironmentSelection
     from fast_agent.tools.execution_environment import ShellEnvironment
@@ -1005,11 +1007,18 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
         model: str | None = None,
         environment: "EnvironmentSelection" = None,
         hc_parent: "HcParentSessionTarget | None" = None,
+        hydration_policy: "SessionHydrationPolicy | None" = None,
     ) -> "AgentHarness":
         """Create a headless session harness for this fast-agent app."""
         from fast_agent.core.harness import AgentHarness
 
-        return AgentHarness(self, model=model, environment=environment, hc_parent=hc_parent)
+        return AgentHarness(
+            self,
+            model=model,
+            environment=environment,
+            hc_parent=hc_parent,
+            hydration_policy=hydration_policy,
+        )
 
     @property
     def environments(self) -> "EnvironmentRegistry":
@@ -1323,4 +1332,4 @@ class AgentInstance:
                 if inspect.isawaitable(result):
                     await result
             except Exception:
-                pass
+                block_fast_exit("agent.shutdown.failed")

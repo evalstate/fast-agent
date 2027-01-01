@@ -129,18 +129,31 @@ class HuggingFaceLLM(OpenAICompatibleLLM):
                         self._reasoning_disable_warning_emitted = True
         super().set_reasoning_effort(setting)
 
+    def _ensure_resolved_model_spec(self, provider: Provider) -> None:
+        super()._ensure_resolved_model_spec(provider)
+        # Direct construction and hf.default_provider can select the route at bind time.
+        spec = self._resolved_model_spec
+        profile = self._route_profile(self._model_name)
+        if profile and spec.model_params is not None:
+            params = profile.limit_model_params(spec.model_params)
+            if params is not spec.model_params:
+                self._resolved_model_spec = replace(spec, model_params=params)
+
     def _apply_prompt_context_window(self) -> None:
-        profile = self._route_profile(self.default_request_params.model)
-        if profile is None:
+        if self._explicit_context_window is not None:
             return
-        if profile.context_window is not None:
-            self._usage_accumulator.set_context_window_size(profile.context_window)
-        if profile.prompt_context_window is None:
+        profile = self._route_profile(self.default_request_params.model)
+        if profile is None or profile.prompt_context_window is None:
             return
         prompt_context_window = profile.prompt_context_window
         max_tokens = self.default_request_params.max_tokens
-        model_context_window = profile.context_window or self._resolved_model_spec.context_window
+        # Reserve output for compaction only. The outbound clamp subtracts the
+        # prompt itself and needs the full window, not the remaining prompt budget.
+        model_context_window = self._resolved_model_spec.context_window
+        self._context_window_override = model_context_window
         if max_tokens is not None and model_context_window is not None:
+            if profile.max_output_tokens is not None:
+                max_tokens = min(max_tokens, profile.max_output_tokens)
             prompt_context_window = max(model_context_window - max_tokens, 1)
         self._usage_accumulator.set_context_window_size(prompt_context_window)
 
@@ -236,7 +249,7 @@ class HuggingFaceLLM(OpenAICompatibleLLM):
         self, request: _OpenAICompletionRequest
     ) -> _OpenAICompletionResponse:
         if not self._uses_huggingface_router():
-            # The size limit is the router's; custom endpoints get requests unchanged.
+            # Custom endpoints use only the shared Chat image-count policy.
             return await super()._run_openai_completion_request(request)
         budget = self._image_budget()
         fitted, report = self._fit_request_images(request, budget)
@@ -442,6 +455,9 @@ class HuggingFaceLLM(OpenAICompatibleLLM):
             model=normalized_model,
             backend=backend,
         )
+
+    def _uses_prompt_image_limits(self) -> bool:
+        return not self._uses_huggingface_router()
 
     def _uses_extended_stream_timeouts(self) -> bool:
         return not self._uses_huggingface_router()

@@ -281,17 +281,6 @@ def test_go_ptc_flag_requests_programmatic_tool_calling(monkeypatch, flags, expe
             ["--model", "generic.one", "--base-url", "   "],
             "Cannot be empty",
         ),
-        (
-            [
-                "--model",
-                "generic.one",
-                "--base-url",
-                "https://gateway.example/v1",
-                "--resume",
-                "last",
-            ],
-            "Cannot be combined with --resume",
-        ),
     ),
 )
 def test_go_rejects_invalid_model_base_url_combinations(

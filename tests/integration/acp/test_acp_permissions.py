@@ -56,10 +56,10 @@ def _tool_executed_successfully(client: TestClient) -> bool:
 
 @pytest.mark.integration
 async def test_permission_request_sent_when_tool_called(
-    acp_permissions: tuple[ClientSideConnection, TestClient, InitializeResponse],
+    acp_permissions: tuple[ClientSideConnection, TestClient, InitializeResponse, Path],
 ) -> None:
     """Test that a permission request is sent when a tool is called."""
-    connection, client, _init_response = acp_permissions
+    connection, client, _init_response, _home = acp_permissions
     # Queue a rejection so the tool doesn't actually execute
     client.queue_permission_cancelled()
 
@@ -88,10 +88,10 @@ async def test_permission_request_sent_when_tool_called(
 
 @pytest.mark.integration
 async def test_allow_once_permits_execution_without_persistence(
-    acp_permissions: tuple[ClientSideConnection, TestClient, InitializeResponse],
+    acp_permissions: tuple[ClientSideConnection, TestClient, InitializeResponse, Path],
 ) -> None:
     """Test that allow_once permits execution but doesn't persist."""
-    connection, client, _init_response = acp_permissions
+    connection, client, _init_response, home = acp_permissions
     # Queue allow_once
     client.queue_permission_selected("allow_once")
 
@@ -117,16 +117,16 @@ async def test_allow_once_permits_execution_without_persistence(
         assert _tool_executed_successfully(client), "Tool should have executed with allow_once"
 
         # No auths.md file should exist (allow_once doesn't persist)
-        auths_file = Path(tmpdir) / ".fast-agent" / "auths.md"
+        auths_file = home / "auths.md"
         assert not auths_file.exists()
 
 
 @pytest.mark.integration
 async def test_allow_always_persists(
-    acp_permissions: tuple[ClientSideConnection, TestClient, InitializeResponse],
+    acp_permissions: tuple[ClientSideConnection, TestClient, InitializeResponse, Path],
 ) -> None:
     """Test that allow_always permits execution and persists."""
-    connection, client, _init_response = acp_permissions
+    connection, client, _init_response, home = acp_permissions
     # Queue allow_always
     client.queue_permission_selected("allow_always")
 
@@ -152,19 +152,31 @@ async def test_allow_always_persists(
         assert _tool_executed_successfully(client), "Tool should have executed with allow_always"
 
         # auths.md file should exist with allow_always
-        auths_file = Path(tmpdir) / ".fast-agent" / "auths.md"
+        auths_file = home / "auths.md"
         assert auths_file.exists()
         content = auths_file.read_text()
         assert "allow_always" in content
         assert "progress_task" in content
+        assert not (Path(tmpdir) / ".fast-agent" / "auths.md").exists()
+
+        # The same live session must ask again after the configured home is reset.
+        await connection.prompt(
+            session_id=session_id, prompt=[TextContentBlock(text="/status authreset")]
+        )
+        assert not auths_file.exists()
+        client.reset()
+        client.queue_permission_selected("reject_once")
+        await connection.prompt(session_id=session_id, prompt=[TextContentBlock(text=prompt_text)])
+        assert not client.permission_outcomes
+        assert not _tool_executed_successfully(client)
 
 
 @pytest.mark.integration
 async def test_reject_once_blocks_without_persistence(
-    acp_permissions: tuple[ClientSideConnection, TestClient, InitializeResponse],
+    acp_permissions: tuple[ClientSideConnection, TestClient, InitializeResponse, Path],
 ) -> None:
     """Test that reject_once blocks execution but doesn't persist."""
-    connection, client, _init_response = acp_permissions
+    connection, client, _init_response, home = acp_permissions
     # Queue reject_once
     client.queue_permission_selected("reject_once")
 
@@ -192,16 +204,16 @@ async def test_reject_once_blocks_without_persistence(
         )
 
         # No auths.md file should exist (reject_once doesn't persist)
-        auths_file = Path(tmpdir) / ".fast-agent" / "auths.md"
+        auths_file = home / "auths.md"
         assert not auths_file.exists()
 
 
 @pytest.mark.integration
 async def test_reject_always_blocks_and_persists(
-    acp_permissions: tuple[ClientSideConnection, TestClient, InitializeResponse],
+    acp_permissions: tuple[ClientSideConnection, TestClient, InitializeResponse, Path],
 ) -> None:
     """Test that reject_always blocks execution and persists."""
-    connection, client, _init_response = acp_permissions
+    connection, client, _init_response, home = acp_permissions
     # Queue reject_always
     client.queue_permission_selected("reject_always")
 
@@ -229,7 +241,7 @@ async def test_reject_always_blocks_and_persists(
         )
 
         # auths.md file should exist with reject_always
-        auths_file = Path(tmpdir) / ".fast-agent" / "auths.md"
+        auths_file = home / "auths.md"
         assert auths_file.exists()
         content = auths_file.read_text()
         assert "reject_always" in content

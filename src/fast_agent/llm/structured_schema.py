@@ -4,8 +4,6 @@ import json
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
-from jsonschema.exceptions import SchemaError
-from jsonschema.validators import validator_for
 from pydantic import BaseModel
 
 from fast_agent.io.source_resolver import read_text_source
@@ -18,6 +16,8 @@ StructuredSchemaSource = dict[str, Any] | PydanticModel
 
 
 def validate_json_schema_definition(schema: dict[str, Any]) -> dict[str, Any]:
+    from jsonschema.validators import validator_for
+
     if not isinstance(schema, dict):
         raise TypeError("Structured schema must be a JSON object")
     validator_class = validator_for(schema)
@@ -26,12 +26,16 @@ def validate_json_schema_definition(schema: dict[str, Any]) -> dict[str, Any]:
 
 
 def validate_json_instance(instance: Any, schema: dict[str, Any]) -> None:
+    from jsonschema.validators import validator_for
+
     validator_class = validator_for(schema)
     validator = validator_class(schema)
     validator.validate(instance)
 
 
 def load_json_schema_file(path: str | Path) -> dict[str, Any]:
+    from jsonschema.exceptions import SchemaError
+
     try:
         raw_text = read_text_source(path, label="JSON schema file")
     except ValueError as exc:

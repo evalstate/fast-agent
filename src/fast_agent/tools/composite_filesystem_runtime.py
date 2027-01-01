@@ -27,7 +27,7 @@ def _runtime_supports_tool(runtime: FilesystemRuntime, tool_name: str) -> bool:
     return tool_name in _tool_names(runtime)
 
 
-def _unsupported_tool_result(name: str) -> CallToolResult:
+def unsupported_filesystem_tool_result(name: str) -> CallToolResult:
     message = f"Error: unsupported filesystem tool '{name}'"
     return set_fatal_tool_error(
         CallToolResult(
@@ -67,6 +67,13 @@ class CompositeFilesystemRuntime:
             key=lambda tool: tool.name,
         )
 
+    def runtime_for_tool(self, name: str) -> FilesystemRuntime | None:
+        """Resolve the concrete runtime so permission and dispatch use the same target."""
+        target = _runtime_for_tool(self.primary, self.fallback, name)
+        if isinstance(target, CompositeFilesystemRuntime):
+            return target.runtime_for_tool(name)
+        return target
+
     async def call_tool(
         self,
         name: str,
@@ -75,9 +82,9 @@ class CompositeFilesystemRuntime:
         *,
         request_params: RequestParams | None = None,
     ) -> CallToolResult:
-        target_runtime = _runtime_for_tool(self.primary, self.fallback, name)
+        target_runtime = self.runtime_for_tool(name)
         if target_runtime is None:
-            return _unsupported_tool_result(name)
+            return unsupported_filesystem_tool_result(name)
 
         return await target_runtime.call_tool(
             name,
