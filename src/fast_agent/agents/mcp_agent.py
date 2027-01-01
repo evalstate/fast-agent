@@ -1200,15 +1200,9 @@ class McpAgent(ABC, ToolAgent):
                 self._codex_web_search.sync()
                 tool = self._ptc.local_function(route.name)
                 if tool is not None:
-                    denial = await self._codex_web_search.permission_error(
-                        tool.name, arguments, tool_use_id
+                    return await self._call_local_function(
+                        tool, arguments, tool_use_id, request_params
                     )
-                    if denial is not None:
-                        return denial
-                    if self._execution_tools.get(tool.name) is tool:
-                        return await super().call_tool(
-                            tool.name, arguments, tool_use_id, request_params=request_params
-                        )
         elif route.destination is not None and self._mcp_tool_listed(route):
             return await self._aggregator.call_tool(
                 route.name,
@@ -1243,9 +1237,6 @@ class McpAgent(ABC, ToolAgent):
         """Call ``name`` as a local tool, or else through the MCP router."""
         with self._codex_web_search.turn(request_params):
             self._codex_web_search.sync()
-            denial = await self._codex_web_search.permission_error(name, arguments, tool_use_id)
-            if denial is not None:
-                return denial
             local_result = await self._call_local_tool(
                 name,
                 arguments,
@@ -1472,18 +1463,33 @@ class McpAgent(ABC, ToolAgent):
 
         tool = self._execution_tools.get(name)
         if tool is not None and (not builtin_only or is_builtin_function_metadata(tool.meta)):
+            return await self._call_local_function(tool, arguments, tool_use_id, request_params)
+        return None
+
+    async def _call_local_function(
+        self,
+        tool: FunctionTool,
+        arguments: dict[str, Any] | None,
+        tool_use_id: str | None,
+        request_params: RequestParams | None,
+    ) -> CallToolResult:
+        """Check the selected function once, whether called directly or through a PTC route."""
+        name = tool.name
+        if tool is self._codex_web_search.tool:
+            denial = await self._codex_web_search.permission_error(name, arguments, tool_use_id)
+        else:
             denial = await self._local_permission_denial(
                 name, "local", arguments, tool_use_id, request_params
             )
-            if denial is not None:
-                return denial
-            return await super().call_tool(
-                name,
-                arguments,
-                tool_use_id,
-                request_params=request_params,
+        if denial is not None:
+            return denial
+        # An approval belongs to this function, not a replacement registered while waiting.
+        if self._execution_tools.get(name) is not tool:
+            return CallToolResult(
+                content=[TextContent(type="text", text=unavailable_tool_message(name))],
+                is_error=True,
             )
-        return None
+        return await super().call_tool(name, arguments, tool_use_id, request_params=request_params)
 
     async def _call_human_input_tool(
         self, arguments: dict[str, Any] | None = None
