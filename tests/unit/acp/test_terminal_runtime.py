@@ -655,3 +655,15 @@ async def test_timeout_preserves_partial_output_when_kill_fails() -> None:
         "terminal/output",
         "terminal/release",
     ]
+
+
+@pytest.mark.asyncio
+async def test_execute_clamps_output_byte_limit_to_default_cap() -> None:
+    create_params = await create_params_for(
+        {
+            "command": "echo hi",
+            "outputByteLimit": 10_000_000_000,
+        }
+    )
+
+    assert create_params["outputByteLimit"] == DEFAULT_TERMINAL_OUTPUT_BYTE_LIMIT
