@@ -20,6 +20,7 @@ from fast_agent.ui.command_payloads import (
     LoadPromptCommand,
     McpConnectCommand,
     PacksCommand,
+    PinSessionCommand,
     ResumeSessionCommand,
     SaveHistoryCommand,
     ShellCommand,
@@ -137,6 +138,26 @@ type ExpectedParseResult = str | CommandPayload | dict[str, object]
             "/session title Sprint Notes",
             TitleSessionCommand(title="Sprint Notes"),
             id="session-title",
+        ),
+        pytest.param(
+            "/session title User's dashboard",
+            TitleSessionCommand(title="User's dashboard"),
+            id="session-title-apostrophe",
+        ),
+        pytest.param(
+            "/session new User's dashboard",
+            CreateSessionCommand(session_name="User's dashboard"),
+            id="session-new-apostrophe",
+        ),
+        pytest.param(
+            "/session pin User's dashboard",
+            PinSessionCommand(title="User's dashboard"),
+            id="session-pin-apostrophe",
+        ),
+        pytest.param(
+            "/session fork User's dashboard",
+            ForkSessionCommand(title="User's dashboard"),
+            id="session-fork-apostrophe",
         ),
         pytest.param(
             "/rename Sprint Notes",
