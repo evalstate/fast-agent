@@ -2367,6 +2367,34 @@ def render_inspector_lines(
                 Text(f"ptc: {ptc_status} · stored(): {keys_str or 'none'}", style=muted), cols
             )
         )
+        if world.sandbox_helpers:
+            helpers = world.sandbox_helpers
+            lines.append(_fit_line(Text(f"Helpers · {len(helpers)}", style=strong), cols))
+            for helper in helpers:
+                signature = helper.signature
+                if len(signature) > 180:
+                    signature = signature[:179] + "…"
+                row = Text("  " + signature, style=strong)
+                pin = f"@{helper.revision[:10]}"
+                details = [f"key {helper.key!r}"]
+                if row.cell_len + 2 + len(pin) <= cols:
+                    row.append(f"  {pin}", style=muted)
+                else:
+                    details.insert(0, pin)
+                lines.extend(_wrap_cell_text(row, cols))
+                if helper.author:
+                    details.append(sanitize_display_text(helper.author, preserve_newlines=False))
+                detail = Text("    " + " · ".join(details), style=muted)
+                status_style = warn if helper.saved_in is None else muted
+                if detail.cell_len + 3 + len(helper.status) > cols:
+                    lines.extend(_wrap_cell_text(detail, cols))
+                    detail = Text("    " + helper.status, style=status_style)
+                else:
+                    detail.append(" · " + helper.status, style=status_style)
+                lines.extend(_wrap_cell_text(detail, cols))
+            lines.extend(
+                _wrap_cell_text(Text("/helpers for source, log & diff", style=muted), cols)
+            )
         lines.append(
             _fit_line(Text("/mcp for channels, timelines & capabilities", style=muted), cols)
         )

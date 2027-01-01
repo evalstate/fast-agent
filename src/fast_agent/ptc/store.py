@@ -11,7 +11,12 @@ import base64
 import json
 import math
 from collections.abc import Awaitable, Callable, Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from fast_agent.ptc.helper_history import HelperCell, HelperHistory
+
+if TYPE_CHECKING:
+    from fast_agent.ptc.stored_exec import HelperDeclaration
 
 STORE_FUNCTION_NAMES = frozenset({"store", "load", "stored"})
 _STORE_STUBS = """\
@@ -64,6 +69,7 @@ class SandboxStore:
         # Only a literal written by a live cell qualifies for checked exec recovery.
         # Never serialize this provenance or infer it from the value on restore.
         self._literal_keys: set[str] = set()
+        self.helpers = HelperHistory()
         self._size = 0
         # Bumped on every change, so savers can skip writing an unchanged store.
         self.revision = 0
@@ -75,26 +81,33 @@ class SandboxStore:
         """Snapshot the stored names without reading or measuring their values."""
         return tuple(self._values)
 
-    def functions(self, *, literal: tuple[str, str] | None = None) -> dict[str, Any]:
-        functions = {"store": self._store, "load": self._load, "stored": self._stored}
-        if literal is not None:
-            # Only the first statement was verified to be a literal store. A second
-            # write, even one producing the same text, must invalidate that provenance.
-            async def store(key: Any = _MISSING, value: Any = _MISSING) -> None:
-                nonlocal literal
-                await self._store(key, value)
-                if literal == (key, value):
-                    self._literal_keys.add(key)
-                literal = None
+    def functions(
+        self,
+        *,
+        literal: tuple[str, HelperDeclaration] | None = None,
+        cell: HelperCell = HelperCell(0),
+    ) -> dict[str, Any]:
+        async def store(key: Any = _MISSING, value: Any = _MISSING) -> None:
+            nonlocal literal
+            self._write(key, value)
+            # Only the first statement was verified. Even an identical subsequent
+            # dynamic write invalidates both the provenance and the current listing.
+            declaration = None
+            if literal is not None and key == literal[0] and value == literal[1].source:
+                declaration = literal[1]
+                self._literal_keys.add(key)
+            literal = None
+            self.helpers.written(key, declaration, cell)
 
-            functions["store"] = store
-        return functions
+        return {"store": store, "load": self._load, "stored": self._stored}
 
     def literal_source(self, key: str) -> str | None:
         """Only expose bounded declaration literals from this live store to the checker."""
         return json.loads(self._values[key]) if key in self._literal_keys else None
 
-    def checked_loader(self, expected_key: str, source: str) -> Callable[..., Awaitable[Any]]:
+    def checked_loader(
+        self, expected_key: str, source: str, *, cell: HelperCell = HelperCell(0)
+    ) -> Callable[..., Awaitable[Any]]:
         """The recognized prefix's first load must still match what Monty checked."""
         first = True
 
@@ -105,11 +118,13 @@ class SandboxStore:
                 if key != expected_key or key not in self._literal_keys or value != source:
                     raise RuntimeError("Stored function changed after type checking")
                 first = False
+                self.helpers.checked_load(key, cell)
             return value
 
         return load
 
     def clear(self) -> None:
+        self.helpers = HelperHistory()
         if self._values or self._auto_keys:
             self._values.clear()
             self._auto_keys.clear()
@@ -125,7 +140,9 @@ class SandboxStore:
             if self._auto_keys
             else ""
         )
-        return f'{{"version":{_STATE_VERSION},"values":{{{values}}}{auto_part}}}'
+        index = self.helpers.checkpoint()
+        helper_part = f',"helper_index":{_dumps(index)}' if index else ""
+        return f'{{"version":{_STATE_VERSION},"values":{{{values}}}{auto_part}{helper_part}}}'
 
     def restore(self, state: str) -> None:
         """Replace the contents with a document written by ``to_state``."""
@@ -144,9 +161,11 @@ class SandboxStore:
             else set()
         )
         self._size = sum(_entry_bytes(key, value) for key, value in self._values.items())
+        self.helpers = HelperHistory()
+        self.helpers.restore(document.get("helper_index"), values, self._auto_keys)
         self.revision += 1
 
-    async def _store(self, key: Any = _MISSING, value: Any = _MISSING) -> None:
+    def _write(self, key: Any, value: Any) -> None:
         if key is _MISSING or value is _MISSING:
             raise TypeError("store() needs key= and value=")
         _check_key(key)

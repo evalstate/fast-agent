@@ -775,7 +775,7 @@ def _live_help_markdown(
 ) -> str:
     commands = (
         "- MCP: `/mcp` servers · `/mcp cache` tool catalog cache · `/mcp connect <target> [--name <n>]` (alias `/connect`) · `/mcp attach|disconnect|reconnect <server>` · `/a2a` remote agents\n"
-        "- Standard commands: `/model` / `/model switch`, `/image-gen`, `/tools`, `/a2a`, `/tasks`, `/events`, `/process`, `/skills`, `/session`, `/compact`, `/warm`, `/prompts`, `/system`, `/usage`, `/subagents`, `/card`, `/agent`, `/plugins` (`/plugins review`), `/reload`, `!cmd`\n"
+        "- Standard commands: `/model` / `/model switch`, `/image-gen`, `/tools`, `/helpers`, `/a2a`, `/tasks`, `/events`, `/process`, `/skills`, `/session`, `/compact`, `/warm`, `/prompts`, `/system`, `/usage`, `/subagents`, `/card`, `/agent`, `/plugins` (`/plugins review`), `/reload`, `!cmd`\n"
     )
     if mode is None:
         return (

@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from fast_agent.mcp.aggregator_status import ServerStatus
     from fast_agent.mcp.background_wake import BackgroundWake
     from fast_agent.mcp.stdio_startup import StdioStartupProgress
+    from fast_agent.ptc.helper_history import HelperSummary
     from fast_agent.ui.live.keymap_spec import InspectorTab
 
 type SteeringChoice = Literal["steer", "queue"]
@@ -788,6 +789,7 @@ class WorldStateSnapshot:
     wake_paused: bool = False
     ptc_enabled: bool = False
     sandbox_stored_keys: list[str] = field(default_factory=list)
+    sandbox_helpers: tuple[HelperSummary, ...] = ()
     context_tokens_used: int = 0
     context_window_max: int | None = None
     context_used_pct: float | None = None

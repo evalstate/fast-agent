@@ -142,6 +142,46 @@ source. It doesn't infer functions from computed values, tool output or a
 restored data store. After resuming, supply the literal definition again.
 If checking fails, **nothing in that cell ran**, including the `store`.
 
+### Inspecting session helpers
+
+Open **F4 → 5 · MCP & PTC** in either Live view. Below `stored()`, **Helpers**
+shows recognised functions for the active agent, with their signatures,
+keys, revision IDs and author models when known. It hides bodies and default
+values. In the example above, the key is `helper` and the function is `latest`.
+
+- **Stored · not checked**: the literal was saved, but the checked reload
+  path hasn't loaded this definition yet.
+- **Checked · 1 reload**: the initial cell checked the helper, and a later
+  cell reloaded it. The initial check doesn't count as reuse. A simple `load`
+  or a failed type check doesn't count either. Multiple calls in one cell
+  count as one load, even if the cell later fails. These are **not** invocation
+  counts or a guarantee that the current tools still match.
+- **Restored · source only**: a session checkpoint included this helper.
+  You can inspect it, but checked reuse requires a fresh literal store.
+
+Use `/helpers` at the terminal to list helpers. These commands don't run the
+source or add it to a model request:
+
+| Command | Result |
+| --- | --- |
+| `/helpers show latest` | Display the saved declaration. |
+| `/helpers log [latest]` | Show saves and checked loads by sandbox cell and model. |
+| `/helpers diff latest` | Compare with the previous declaration under this key. |
+| `/helpers diff latest@abc123 latest@def456` | Compare two retained revisions. Use unique prefixes from the log. |
+| `/helpers export [latest]` | Write one or all current helpers to a new private temporary directory. |
+
+Use `name@revision` when names collide or to inspect an older revision. A
+revision identifies both the key and the exact source. Export writes
+`source.py.txt` and `manifest.json` under each revision and a metadata-only
+`events.jsonl`. Source can contain secrets. Delete the snapshot when done;
+fast-agent never imports it.
+
+The inspector tracks up to 64 current helpers, 32 previous definitions and
+256 recent events per agent. Only the current index travels with saved data;
+history and counts start fresh on resume. Changing models doesn't start a new
+session. `/clear` or a new session clears this view. Ordinary data, computed
+strings and older checkpoints without the index aren't scanned for helpers.
+
 ## When to use Code Mode
 
 Try `--ptc` for batches of lookups or large results you can filter in code.

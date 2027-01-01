@@ -1054,6 +1054,42 @@ COMMAND_SPECS: Final[tuple[CommandSpec, ...]] = (
         ),
     ),
     CommandSpec(
+        command="helpers",
+        summary="Inspect stored Python helpers for this agent and session",
+        usage="/helpers [list|show <ref>|log [ref]|diff <ref> [ref]|export [ref]]",
+        actions=(
+            CommandActionSpec(
+                "list", "Show signatures and checked reload counts", usage="/helpers list"
+            ),
+            CommandActionSpec(
+                "show", "Print source without executing it", usage="/helpers show <name[@revision]>"
+            ),
+            CommandActionSpec(
+                "log",
+                "Show recent writes and checked loads",
+                usage="/helpers log [name[@revision]]",
+            ),
+            CommandActionSpec(
+                "diff",
+                "Compare with the previous version or compare two revisions",
+                usage="/helpers diff <name> | /helpers diff <old-ref> <new-ref>",
+            ),
+            CommandActionSpec(
+                "export",
+                "Save source and activity to a new private, local directory",
+                usage="/helpers export [name[@revision]]",
+            ),
+        ),
+        default_action="list",
+        examples=(
+            "/helpers",
+            "/helpers show run",
+            "/helpers log",
+            "/helpers diff run",
+            "/helpers export run",
+        ),
+    ),
+    CommandSpec(
         command="tools",
         summary="List tools (default), view a schema, manage tool caches, or select PTC functions",
         usage="/tools [list [--all]|view <tool-name>|select [<function>...]|cache [status|refresh|clear|mode]|ptc]",

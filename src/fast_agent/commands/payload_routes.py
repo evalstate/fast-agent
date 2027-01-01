@@ -14,6 +14,7 @@ from fast_agent.commands.handlers import compact as compact_handlers
 from fast_agent.commands.handlers import discover as discover_handlers
 from fast_agent.commands.handlers import display as display_handlers
 from fast_agent.commands.handlers import events as events_handlers
+from fast_agent.commands.handlers import helpers as helpers_handlers
 from fast_agent.commands.handlers import history as history_handlers
 from fast_agent.commands.handlers import mcp_runtime as mcp_runtime_handlers
 from fast_agent.commands.handlers import model as model_handlers
@@ -44,6 +45,7 @@ from fast_agent.ui.command_payloads import (
     EventsCommand,
     ExportSessionCommand,
     ForkSessionCommand,
+    HelpersCommand,
     HistoryFixCommand,
     HistoryReviewCommand,
     HistoryRewindCommand,
@@ -118,6 +120,7 @@ class CommandOutcomeRoute:
 
 
 OUTCOME_ROUTES: tuple[CommandOutcomeRoute, ...] = (
+    CommandOutcomeRoute(HelpersCommand, "catalog", "argument", helpers_handlers.handle_helpers),
     CommandOutcomeRoute(ListToolsCommand, "catalog", "argument", tools_handlers.handle_list_tools),
     CommandOutcomeRoute(
         ListSkillsCommand, "catalog", "agent_name", skills_handlers.handle_list_skills

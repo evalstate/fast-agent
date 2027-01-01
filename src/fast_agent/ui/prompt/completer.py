@@ -304,12 +304,14 @@ class CompletionEngine:
             "subagents": _catalog_command_description("subagents"),
             "reload": "Reload AgentCards from disk",
             "help": "Show commands and shortcuts",
+            "helpers": _catalog_command_description("helpers"),
             "EXIT": "Exit fast-agent, terminating any running workflows",
             "STOP": "Stop this prompting session and move to next workflow step",
         }
         if is_human_input:
             self.commands.pop("prompt", None)  # Remove prompt command in human input mode
             self.commands.pop("tools", None)  # Remove tools command in human input mode
+            self.commands.pop("helpers", None)
             self.commands.pop("usage", None)  # Remove usage command in human input mode
         self._add_plugin_commands()
         if live_extra_commands:

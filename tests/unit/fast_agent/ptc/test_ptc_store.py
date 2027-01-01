@@ -165,6 +165,10 @@ async def test_stored_values_are_saved_forked_and_resumed_with_the_session(tmp_p
     try:
         await original.list_tools()
         await original.call_tool(PTC_TOOL_NAME, {"code": "await store('rows', [(1, b'x')])"})
+        helper = await original.call_tool(
+            PTC_TOOL_NAME, {"code": "await store('helper', 'def twice(n): return 2*n')"}
+        )
+        assert not helper.is_error
         # Save the way a turn end does: the hook passes a HistoryAgent wrapper.
         original.load_message_history([Prompt.user("keep the rows")])
         message = original.message_history[-1]
@@ -199,6 +203,10 @@ async def test_stored_values_are_saved_forked_and_resumed_with_the_session(tmp_p
                 )
             )
         for agent in (resumed, started_without_ptc):
+            assert agent.ptc_store is not None
+            (summary,) = agent.ptc_store.helpers.summaries()
+            assert summary.name == "twice" and summary.saved_in is None
+            assert agent.ptc_store.literal_source("helper") is None
             loaded.append(
                 await agent.call_tool(PTC_TOOL_NAME, {"code": "await load('rows') == [(1, b'x')]"})
             )

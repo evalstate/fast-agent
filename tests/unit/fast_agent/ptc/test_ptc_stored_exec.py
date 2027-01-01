@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import warnings
 from typing import Any
 
@@ -301,3 +302,48 @@ async def test_reload_uses_current_tool_signature(runtime, run, calls) -> None:
     text = await run(f"{_LOAD}\nawait run(9)", error=True)
     assert "NOT executed" in text and "other" in text
     assert calls == []
+
+
+async def test_observation_tracks_real_checked_loads_not_failed_checks(runtime, run, calls) -> None:
+    await run(f"{_save()}\n{_LOAD}\nawait run(1)")
+    first_state = runtime.store.to_state()
+    await run(
+        f'{_save(_SOURCE.replace("day=day", "day=5"))}\n{_LOAD}\nawait run("bad")', error=True
+    )
+    assert runtime.store.to_state() == first_state
+    (initial,) = runtime.store.helpers.summaries()
+    assert initial.checked and not initial.reloads
+    assert runtime.store.helpers.previous(initial.key) is None
+
+    # The checked load completed before the later exception. Do not lose or replay it.
+    await run(f"{_LOAD}\nawait run(2)\n1 / 0", error=True)
+    (summary,) = runtime.store.helpers.summaries()
+    assert summary.reloads == 1 and calls == [1, 2]
+    assert first_state == runtime.store.to_state()
+    assert runtime.store.revision == 1
+
+
+async def test_invalid_or_missing_inspector_hints_do_not_change_plain_data(runtime, run) -> None:
+    await run(_save())
+    original = json.loads(runtime.store.to_state())
+    for hints in [None, [], "bad", {"helper": {}}, {"helper": {"revision": "wrong"}}]:
+        runtime.store.restore(json.dumps({**original, "helper_index": hints}))
+        assert not runtime.store.helpers.summaries()
+        assert (await run(f'await load("helper") == {_SOURCE!r}')).endswith("true")
+    original["values"]["helper"] = "def changed(): return 1"
+    runtime.store.restore(json.dumps(original))
+    assert not runtime.store.helpers.summaries()
+    assert "not defined" in await run(f"{_LOAD}\nchanged()", error=True)
+
+
+async def test_inspection_bounds_do_not_evict_real_store_data(runtime, run, monkeypatch) -> None:
+    from fast_agent.ptc import helper_history
+
+    monkeypatch.setattr(helper_history, "_MAX_CURRENT", 1)
+    await run(_save())
+    await run('await store("second", "def twice(n): return n * 2")')
+    assert runtime.store.helpers.truncated
+    assert len(runtime.store.helpers.summaries()) == 1
+    assert (await run(f"{_LOAD}\nawait run(6)")).endswith("day 6")
+    runtime.reset_conversation()
+    assert not runtime.store.helpers.truncated and not runtime.store.helpers.events

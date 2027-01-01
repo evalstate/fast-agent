@@ -53,6 +53,7 @@ from fast_agent.ptc.definitions import (
     result_versions,
     visible_signatures,
 )
+from fast_agent.ptc.helper_history import HelperCell
 from fast_agent.ptc.output import (
     SHOW_HELPER,
     SLICE_FILE_HELPER,
@@ -764,6 +765,7 @@ class ProgrammaticToolRuntime:
         parent_call_started_at: float | None = None,
         cwd: str | None = None,
         on_search: SearchObserver | None = None,
+        model_name: str | None = None,
     ) -> CallToolResult:
         """Run model code; nested call ids derive from ``parent_call_id`` when it is known.
 
@@ -790,6 +792,7 @@ class ProgrammaticToolRuntime:
             parent_call_started_at=parent_call_started_at,
             cwd=cwd,
             on_search=observe,
+            model_name=model_name,
         )
         result.meta = {
             **(result.meta or {}),
@@ -810,6 +813,7 @@ class ProgrammaticToolRuntime:
         parent_call_started_at: float | None,
         cwd: str | None,
         on_search: SearchObserver | None,
+        model_name: str | None,
     ) -> CallToolResult:
         """Execute validated code and collect nested calls."""
         # Accept both input formats: history can contain calls made before a model switch.
@@ -866,14 +870,17 @@ class ProgrammaticToolRuntime:
                 if self._settings.type_check and self.vocabulary == 1
                 else (None, None)
             )
-            lookup.update(self._store.functions(literal=literal))
+            cell = HelperCell(
+                self._executions, model_name.partition("?")[0][:120] if model_name else None
+            )
+            lookup.update(self._store.functions(literal=literal, cell=cell))
             try:
                 async with await self._checkout(catalog) as session:
                     await session.feed_run(prelude)
                     trace.canonical("script_exec", language="python", source=code)
                     try:
                         value = await self._feed(
-                            session, code, lookup, output, files, cwd, stored_exec
+                            session, code, lookup, output, files, cwd, stored_exec, cell
                         )
                     except Exception:
                         # A failed gather can leave sibling tools running. Settle them before
@@ -1068,6 +1075,7 @@ class ProgrammaticToolRuntime:
         files: SandboxFilesystem,
         cwd: str | None,
         stored_exec: StoredExec | None,
+        cell: HelperCell,
     ) -> Any:
         from pydantic_monty import MontyRuntimeError, MontySyntaxError, MontyTypingError
 
@@ -1097,7 +1105,7 @@ class ProgrammaticToolRuntime:
         except (MontyTypingError, MontySyntaxError, MontyRuntimeError) as exc:
             exc.add_note(f"In stored definition of `{stored_exec.name}`:")
             raise
-        lookup["load"] = self._store.checked_loader(stored_exec.key, stored_exec.source)
+        lookup["load"] = self._store.checked_loader(stored_exec.key, stored_exec.source, cell=cell)
         return await run(stored_exec.caller)
 
     def _success(

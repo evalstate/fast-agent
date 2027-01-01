@@ -1153,7 +1153,10 @@ class CompletionAdapter:
         if len(candidates) > 1 and selected_idx is None and not sel.is_reference:
             stripped_texts = [c.text.rstrip(" ") for c in candidates]
             lcp = _longest_common_prefix(stripped_texts)
-            if len(lcp) > len(current_slice):
+            # When the prefix is already the first command (/help vs /helpers),
+            # commit its trailing space too. Keep explicit selections independent.
+            whole_command = sel.kind == "command" and lcp == stripped_texts[0]
+            if len(lcp) > len(current_slice) and not whole_command:
                 return (start, end, lcp)
 
         return (start, end, sel.text)

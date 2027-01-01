@@ -971,10 +971,12 @@ class McpPtcCoordinator:
                 search_arguments, result, name=self._name, tool_call_id=call_id
             )
 
+        llm = self._llm_provider()
         try:
             result = await runtime.execute(
                 arguments,
                 dispatch,
+                model_name=llm.model_name if llm is not None else None,
                 catalog=catalog,
                 parent_call_id=tool_use_id,
                 parent_call_started_at=parent_call_started_at,

@@ -185,6 +185,12 @@ class McpReconnectCommand(CommandBase):
 
 
 @dataclass(frozen=True, slots=True)
+class HelpersCommand(CommandBase):
+    argument: str | None = None
+    kind: Literal["helpers"] = "helpers"
+
+
+@dataclass(frozen=True, slots=True)
 class ListToolsCommand(CommandBase):
     argument: str | None = None
     kind: Literal["list_tools"] = "list_tools"
@@ -536,6 +542,7 @@ CommandPayload = (
     | McpConnectCommand
     | McpDisconnectCommand
     | McpReconnectCommand
+    | HelpersCommand
     | ListToolsCommand
     | ListPromptsCommand
     | ListSkillsCommand

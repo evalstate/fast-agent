@@ -151,6 +151,13 @@ cached listing can count as an operation without sending an HTTP request.
 For HTTP POST JSON, `resp` counts JSON-RPC replies, including errors. A dash
 means unavailable or unmeasured, for example on SSE streams.
 
+When an agent saves a [Python helper](../guides/ptc.md#inspecting-session-helpers),
+**F4 → 5** also shows its signature, key, revision, author model when known
+and checked reloads in later sandbox cells. Use `/helpers` to list them,
+`/helpers show <name>` for source, `/helpers log` for activity, and
+`/helpers diff <name>` to compare revisions. A restored helper marked
+**source only** is available for inspection, not automatic execution.
+
 The Cost tab shows the active agent’s session total, including its workers
 and subagents. Turns appear newest first. When a turn finishes, its total
 includes the main agent, each named `hc` worker and in-process subagents

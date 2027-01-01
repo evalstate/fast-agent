@@ -4277,21 +4277,24 @@ class ActivityReducer:
         enabled = getattr(agent, "ptc_enabled", False) is True
         store = getattr(agent, "ptc_store", None) if enabled else None
         keys = list(store.keys()) if store is not None else []
+        helpers = store.helpers.summaries() if store is not None else ()
         aggregator = getattr(agent, "aggregator", None)
         read_status = getattr(aggregator, "cached_server_status", None)
         servers = {
             name: MCPServerHealth.from_status(name, status)
             for name, status in (read_status().items() if callable(read_status) else ())
         }
-        if (enabled, keys, servers) == (
+        if (enabled, keys, helpers, servers) == (
             world.ptc_enabled,
             world.sandbox_stored_keys,
+            world.sandbox_helpers,
             world.mcp_servers,
         ):
             return False
 
         world.ptc_enabled = enabled
         world.sandbox_stored_keys = keys
+        world.sandbox_helpers = helpers
         world.mcp_servers = servers
         if notify:
             self.store.notify()

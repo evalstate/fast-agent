@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -1567,6 +1568,33 @@ def _tools_command_completions(
     return _subcommand_completions(partial, subcommands)
 
 
+def _helpers_command_completions(
+    completer: "AgentCompleter", text: str, text_lower: str
+) -> list[Completion] | None:
+    if not text_lower.startswith("/helpers "):
+        return None
+    tail = text[len("/helpers ") :].lstrip()
+    action, space, arguments = tail.partition(" ")
+    if not space:
+        return _subcommand_completions(action, _catalog_subcommands("helpers"))
+    action = action.casefold()
+    if action not in {"show", "diff", "log", "export"}:
+        return []
+    previous, _, partial = arguments.rpartition(" ")
+    if len(previous.split()) >= (2 if action == "diff" else 1):
+        return []
+    store = getattr(completer._current_agent_object(), "ptc_store", None)
+    if store is None:
+        return []
+    items = store.helpers.summaries()
+    counts = Counter(item.name for item in items)
+    choices = {
+        (item.ref if counts[item.name] > 1 or "@" in partial else item.name): item.signature
+        for item in items
+    }
+    return _subcommand_completions(partial, choices)
+
+
 def _help_command_completions(
     _completer: "AgentCompleter",
     text: str,
@@ -1675,6 +1703,7 @@ def command_completions(
         _image_gen_command_completions,
         _process_command_completions,
         _tools_command_completions,
+        _helpers_command_completions,
         _history_command_completions,
         _compact_command_completions,
         _warm_command_completions,
