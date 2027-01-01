@@ -47,7 +47,8 @@ ad-hoc connection:
 
 Configure your editor to launch `uvx fast-agent-acp` over stdio. With no model or agent card
 configured, the launcher answers locally with setup instructions. It does not select a paid model,
-run tools, start MCP servers, or save the prompt. Invalid explicit settings are still errors.
+run tools, start MCP servers, or save the prompt. Your client may keep its own history.
+Invalid explicit settings are still errors.
 Use `--model passthrough` for an echo-only transport check.
 
 Choose a model with `--model`, `FAST_AGENT_MODEL`, or `default_model` in `fast-agent.yaml`.
@@ -74,6 +75,22 @@ The dedicated `fast-agent-acp` launcher can advertise a Codex OAuth terminal met
 client sets `auth.terminal` (separate from tool `terminal`). Append the advertised
 `--acp-login codex` to the launch arguments, then reconnect after successful exit.
 Do not call `authenticate` for a terminal method.
+
+### Trying Toad
+
+With [Toad](https://github.com/batrachianai/toad) and `fast-agent-acp` on your `PATH`,
+run one of these commands from your project directory. Quote the **whole agent command**
+so its options go to fast-agent, not Toad.
+
+```bash
+toad acp "fast-agent-acp --model passthrough"  # Echo only; no credentials needed
+toad acp "fast-agent-acp --model codexplan -x"  # Codex with shell and file tools
+```
+
+Toad 0.6.20 may append “The agent failed to start” to a prompt error even after connecting.
+Read the error above it or send `/setup` in the same session. For a saved conversation,
+start `toad` without `acp`, press **Ctrl+R** on Home, select the session and press **Enter**.
+Running `toad acp` again starts a new conversation.
 
 ### Customizing Agents
 
@@ -194,6 +211,8 @@ commands can access other locations allowed to the agent process.
 By default, ACP asks before running shell commands, file operations and MCP tools, including
 calls made through programmatic tool calling (PTC). Reading configured skills and asking you for
 input do not require a separate approval. Inspect the command and resolved targets before approving.
+The built-in file and shell previews show targets, not file bodies or environment values.
+If your client does not show enough detail to evaluate a request, reject it.
 When permissions are enabled, use the checked file tools inside PTC; direct Python host file access
 via `open()` or `pathlib` is disabled.
 

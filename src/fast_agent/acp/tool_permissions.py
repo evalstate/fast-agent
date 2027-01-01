@@ -19,9 +19,11 @@ from uuid import uuid4
 
 from acp.schema import (
     AllowedOutcome,
+    ContentToolCallContent,
     DeniedOutcome,
     PermissionOption,
     RequestPermissionResponse,
+    TextContentBlock,
     ToolCallUpdate,
 )
 
@@ -33,7 +35,7 @@ from fast_agent.acp.permission_store import (
 )
 from fast_agent.acp.tool_call_context import get_acp_tool_call_meta
 from fast_agent.acp.tool_kind_inference import infer_tool_kind
-from fast_agent.acp.tool_titles import build_tool_title, tool_call_locations
+from fast_agent.acp.tool_titles import build_tool_title, permission_preview, tool_call_locations
 from fast_agent.core.logging.logger import get_logger
 
 if TYPE_CHECKING:
@@ -217,7 +219,8 @@ class ACPToolPermissionManager:
         """
         title = build_tool_title(tool_name=tool_name, server_name=server_name)
 
-        # Create ToolCallUpdate object per ACP spec with raw_input for full argument visibility
+        # Some clients show content but not rawInput or locations when asking for consent.
+        preview = permission_preview(tool_name, server_name, arguments)
         tool_kind = infer_tool_kind(tool_name, arguments)
 
         tool_call_id = tool_call_id or uuid4().hex
@@ -227,6 +230,9 @@ class ACPToolPermissionManager:
             kind=tool_kind,
             status="pending",
             locations=tool_call_locations(tool_name, server_name, arguments),
+            content=[ContentToolCallContent(content=TextContentBlock(text=preview))]
+            if preview
+            else None,
             raw_input=arguments,  # Include full arguments so client can display them
             field_meta=get_acp_tool_call_meta(),
         )

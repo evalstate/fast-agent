@@ -232,12 +232,27 @@ async def test_tools_use_the_requesting_workspaces(
         assert len(file_requests) == 4
         for call in file_requests:
             assert call["locations"] == [{"path": call["rawInput"]["path"]}]
+            assert (
+                json.dumps(call["rawInput"]["path"], ensure_ascii=False)
+                in call["content"][0]["content"]["text"]
+            )
             assert all(
                 update["title"] == call["title"]
                 for params in client.params("session/update")
                 if (update := params["update"]).get("toolCallId") == call["toolCallId"]
                 and "title" in update
             )
+        commands = [
+            request["toolCall"]
+            for request in client.params("session/request_permission")
+            if "command" in request["toolCall"]["rawInput"]
+        ]
+        assert len(commands) == 2
+        for command in commands:
+            preview = command["content"][0]["content"]["text"]
+            assert "pwd" in preview
+            assert json.dumps(command["rawInput"]["cwd"], ensure_ascii=False) in preview
+
         reads = {(p["sessionId"], p["path"]) for p in client.params("fs/read_text_file")}
         writes = [(p["sessionId"], p["path"]) for p in client.params("fs/write_text_file")]
         terminals = [(p["sessionId"], p.get("cwd")) for p in client.params("terminal/create")]

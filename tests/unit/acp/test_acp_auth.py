@@ -12,7 +12,11 @@ from google.genai.errors import ClientError as GoogleClientError
 from openai import AuthenticationError, RateLimitError
 
 from fast_agent.acp.server.agent_acp_server import AgentACPServer
-from fast_agent.acp.server.provider_auth import auth_required, provider_prompt_error
+from fast_agent.acp.server.provider_auth import (
+    auth_required,
+    provider_prompt_error,
+    provider_request_failed,
+)
 from fast_agent.config.settings import Settings
 from fast_agent.context import Context
 from fast_agent.core.exceptions import ProviderCredentialRejectedError, ProviderKeyError
@@ -30,6 +34,13 @@ if TYPE_CHECKING:
     from acp import Client as ACPClient
 
     from fast_agent.interfaces import AgentProtocol
+
+
+def test_provider_failure_without_status_includes_safe_client_guidance() -> None:
+    error = provider_request_failed(None)
+    assert isinstance(error.data, dict)
+    assert "model doctor" in error.data["details"]
+    assert "statusCode" not in error.data
 
 
 class _Agent:

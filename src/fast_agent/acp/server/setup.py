@@ -23,16 +23,16 @@ if TYPE_CHECKING:
     from acp import Agent, Client
     from acp.schema import SystemPrompt
 
-_SETUP = """**No model configured.** This is local setup. Your message was not sent to a
-provider or saved. Tools and MCP servers are disabled.
+_SETUP = """**No model configured.** Fast-agent did not save your message or send it to a
+provider. Your client may keep its own history. Tools and MCP servers are disabled.
 
-1. Choose a model in your editor's agent launch settings with `--model <model>` or
+1. Choose a model in your agent launch command with `--model <model>` or
    `FAST_AGENT_MODEL`. You can also set `default_model` in `fast-agent.yaml`.
 2. For Codex, choose `codexplan` and run `uvx fast-agent-acp auth provider login codex`
    in a separate terminal under the same account. For an API-key provider, configure
    its key in the agent process environment or `fast-agent.secrets.yaml`.
    Never paste credentials into chat.
-3. Restart the editor's agent process and send your message again.
+3. Restart the agent and send your message again.
 
 To test the connection without a provider, use `--model passthrough` (echo only)."""
 

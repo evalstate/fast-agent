@@ -126,6 +126,9 @@ async def test_acp_initialize_survives_missing_provider_keys_and_prompts_fail_la
     assert isinstance(data, dict)
     assert data["reason"] == "credentials_required"
     assert data["configFile"] == "fast-agent.secrets.yaml"
+    # Some clients (including Toad) display only error.data.details on prompt failures.
+    assert "OPENAI_API_KEY" in data["details"]
+    assert "Restart" in data["details"]
     assert data["envVars"] == ["OPENAI_API_KEY"]
     assert "OpenAI" in str(exc_info.value)
     assert "Restart" in str(exc_info.value)
@@ -246,7 +249,10 @@ async def test_acp_streamed_401_requires_reconnect_without_leaking_credentials(
             with pytest.raises(RequestError) as forbidden:
                 await conn.prompt(session_id=session_id, prompt=prompt)
             assert forbidden.value.code == -32603
-            assert forbidden.value.data == {"statusCode": 403}
+            assert isinstance(forbidden.value.data, dict)
+            assert forbidden.value.data["statusCode"] == 403
+            assert "permission" in forbidden.value.data["details"]
+            assert diagnostic not in str(forbidden.value.data)
             assert (await conn.auth_status()).state == "authenticated"
             assert not client.states
 
@@ -254,6 +260,8 @@ async def test_acp_streamed_401_requires_reconnect_without_leaking_credentials(
             with pytest.raises(RequestError, match="rate limiting") as limited:
                 await conn.prompt(session_id=session_id, prompt=prompt)
             assert limited.value.code == -32603
+            assert isinstance(limited.value.data, dict)
+            assert "rate limiting" in limited.value.data["details"]
             assert (await conn.auth_status()).state == "authenticated"
             assert not client.states
 
@@ -263,6 +271,7 @@ async def test_acp_streamed_401_requires_reconnect_without_leaking_credentials(
             assert rejected.value.code == -32000
             assert isinstance(rejected.value.data, dict)
             assert rejected.value.data["reason"] == "rejected"
+            assert "rejected" in rejected.value.data["details"]
             assert "OPENAI_API_KEY" in str(rejected.value)
             assert client.states == ["unauthenticated"]
             assert (await conn.auth_status()).state == "unauthenticated"
@@ -404,7 +413,9 @@ async def test_codex_terminal_method_appends_to_wrapper_and_rechecks_on_reconnec
         with pytest.raises(RequestError) as missing:
             await conn.prompt(session_id=session.session_id, prompt=[TextContentBlock(text="test")])
         assert missing.value.code == -32000
+        assert isinstance(missing.value.data, dict)
         assert "uvx fast-agent-acp auth provider login codex" in str(missing.value)
+        assert "login codex" in missing.value.data["details"]
         assert (await conn.auth_status()).state == "unauthenticated"
 
     root_cmd = [sys.executable, "-m", "fast_agent.cli", "serve", "--transport", "acp", *options]

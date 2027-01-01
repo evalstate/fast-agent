@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
 CONFIG_FILE = "fast-agent.secrets.yaml"
 DOCS_URL = "https://fast-agent.ai/ref/config_file/"
-RECONNECT = "Restart the editor’s agent process, then explicitly retry your prompt."
+RECONNECT = "Restart the agent, then explicitly retry your prompt."
 AuthState = Literal["authenticated", "unauthenticated", "not_required", "unknown"]
 
 # These routes require a key from config or the process environment.
@@ -136,6 +136,8 @@ def auth_required(agent: object, *, rejected: bool = False) -> RequestError:
     action = credential_instructions(agent)
     message = f"{name} {need}. {action} {RECONNECT} Do not put credentials in chat."
     data = {
+        # Some clients only render data.details, not the JSON-RPC error message.
+        "details": message,
         "configFile": CONFIG_FILE,
         "docsUrl": DOCS_URL,
         "reason": "rejected" if rejected else "credentials_required",
@@ -156,10 +158,11 @@ def provider_request_failed(status: int | None) -> RequestError:
         hint = "The provider is temporarily unavailable. Retry later."
     else:
         hint = "Check the provider configuration with ‘fast-agent model doctor’."
-    data = {"statusCode": status} if status is not None else None
-    return RequestError(
-        RequestError.internal_error().code, f"Model provider request failed. {hint}", data
-    )
+    message = f"Model provider request failed. {hint}"
+    data: dict[str, object] = {"details": message}
+    if status is not None:
+        data["statusCode"] = status
+    return RequestError(RequestError.internal_error().code, message, data)
 
 
 def _google_key_rejected(details: object) -> bool:

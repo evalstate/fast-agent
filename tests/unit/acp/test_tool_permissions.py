@@ -518,6 +518,56 @@ class TestACPToolPermissionManager:
         assert request["tool_call"].rawInput == arguments
 
     @pytest.mark.asyncio
+    async def test_permission_preview_exposes_targets_not_file_bodies(self, temp_dir: Path) -> None:
+        manager, connection = _manager(temp_dir, FakeAgentSideConnection())
+        target = str(temp_dir / "étang.txt")
+        await manager.check_permission(
+            "apply_patch",
+            "local_filesystem",
+            {"paths": [target, "relative.txt"], "patch": "private-body"},
+        )
+        call = connection.permission_requests[0]["tool_call"]
+        preview = call.content[0].content.text
+        assert "étang.txt" in preview and "relative.txt" in preview
+        assert "unresolved" in preview
+        assert "private-body" not in preview
+        assert [loc.path for loc in call.locations] == [target]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "env",
+        [{"PRIVATE": "private-value"}, [{"name": "PRIVATE", "value": "private-value"}]],
+    )
+    async def test_shell_permission_preview_is_literal_and_omits_env_values(
+        self, temp_dir: Path, env: object
+    ) -> None:
+        manager, connection = _manager(temp_dir, FakeAgentSideConnection())
+        arguments = {
+            "command": "echo ```[link](https://example.org)\n\x1b\u202e",
+            "args": ["first arg", "second"],
+            "env": env,
+        }
+        await manager.check_permission("execute", "acp_terminal", arguments)
+        call = connection.permission_requests[0]["tool_call"]
+        assert call.title == "execute"
+        assert call.raw_input == arguments
+        preview = call.content[0].content.text
+        assert "first arg" in preview and "second" in preview
+        assert "PRIVATE" in preview and "private-value" not in preview
+        assert "unresolved" in preview
+        assert "````" in preview and r"\n\u001b\u202e" in preview
+
+    @pytest.mark.asyncio
+    async def test_mcp_permission_does_not_repeat_arbitrary_inputs(self, temp_dir: Path) -> None:
+        manager, connection = _manager(temp_dir, FakeAgentSideConnection())
+        await manager.check_permission(
+            "execute", "remote", {"command": "private", "path": "/private"}
+        )
+        call = connection.permission_requests[0]["tool_call"]
+        assert call.content is None
+        assert call.raw_input["command"] == "private"
+
+    @pytest.mark.asyncio
     async def test_builtin_server_omits_server_name_in_title(self, temp_dir: Path) -> None:
         """Built-in ACP tools should omit the server name in titles."""
         manager, connection = _manager(
