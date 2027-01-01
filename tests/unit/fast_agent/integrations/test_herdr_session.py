@@ -92,6 +92,7 @@ def test_report_session_maps_persisted_and_active_metadata(monkeypatch) -> None:
             "forked_from": "session-0",
             "context_usage": "35.0% - gpt-5.6-sol",
             "token_usage": "$0.0123",
+            "provider_attempts": 1,
             "prompt": "Check the latest auth changes",
         }
     ]
@@ -150,12 +151,7 @@ def test_usage_metadata_falls_back_to_tokens_when_any_cost_is_unavailable() -> N
             ),
         ]
     )
-    agent = SimpleNamespace(usage_accumulator=usage)
-
-    context_usage, token_usage = herdr_session._usage_metadata(
-        cast("AgentProtocol", agent),
-        model=None,
-    )
+    context_usage, token_usage = herdr_session._usage_metadata(usage, model=None)
 
     assert context_usage is None
     assert token_usage == "500 in · 75 out"
@@ -183,6 +179,7 @@ def test_report_current_session_clears_metadata_without_a_session(monkeypatch) -
             "forked_from": None,
             "context_usage": None,
             "token_usage": None,
+            "provider_attempts": None,
             "prompt": None,
         }
     ]

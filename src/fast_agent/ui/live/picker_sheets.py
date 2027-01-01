@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from rich.text import Text
 
 from fast_agent.commands.handlers.events import EventsPickerResult
-from fast_agent.commands.mcp_command_intents import ToolsCacheQuery
+from fast_agent.commands.mcp_command_intents import ToolsCacheQuery, mcp_server_command
 from fast_agent.mcp.common import SEP
 from fast_agent.tools.tool_surface import LARGE_STUB_TOKENS
 from fast_agent.ui.events_picker import (
@@ -74,6 +74,7 @@ if TYPE_CHECKING:
     from fast_agent.mcp.definition_tags import ServerToolCacheMode, ServerToolCacheState
     from fast_agent.mcp.events_extension import EventDescriptor
     from fast_agent.mcp.events_subscriptions import EventServerSnapshot
+    from fast_agent.mcp.stdio_startup import StdioStartupProgress
     from fast_agent.skills.mcp_registry import McpRegistrySkill
     from fast_agent.skills.mcp_runtime import McpSkillListSkillsResult
     from fast_agent.tools.tool_surface import ToolContextCounts
@@ -1655,6 +1656,7 @@ class McpServerSheet:
         *,
         refresh_status: Callable[[], Awaitable[dict[str, ServerStatus]]] | None = None,
         reconnect_server: Callable[[str], Awaitable[str | None]] | None = None,
+        read_startups: Callable[[], tuple[StdioStartupProgress, ...]] | None = None,
         cache_action: Callable[[ToolsCacheQuery], Awaitable[str]] | None = None,
         read_context: Callable[[], Awaitable[dict[str, ToolContextCounts]]] | None = None,
         read_tools: Callable[[str], Awaitable[tuple[ToolEntry, ...]]] | None = None,
@@ -1673,6 +1675,7 @@ class McpServerSheet:
         self._stale_cache: dict[str, str] = {}
         self._refresh_status = refresh_status
         self._reconnect_server = reconnect_server
+        self._read_startups = read_startups
         self._cache_action = cache_action
         self._read_context = read_context
         self._context: dict[str, ToolContextCounts] = {}
@@ -1776,7 +1779,7 @@ class McpServerSheet:
             SheetTab("activity", key="activity"),
         ]
         st = self._statuses.get(srv)
-        if st is not None:
+        if st is not None and not st.startup_failure:
             if st.tool_cache is not None or srv in self._stale_cache:
                 tabs.append(SheetTab("cache", key="cache"))
             count = st.tools_count
@@ -1955,7 +1958,7 @@ class McpServerSheet:
     async def open_cache(self) -> None:
         """Start /mcp cache at the first server with a local catalog."""
         for name, status in self._statuses.items():
-            if status.tool_cache is not None:
+            if status.tool_cache is not None and not status.startup_failure:
                 self._select_server_by_name(name)
                 self._set_view("cache")
                 await self._load_context()
@@ -2306,20 +2309,30 @@ class McpServerSheet:
             return SheetStep()
         if self._guard_mutation():
             return SheetStep()
+        label = self._statuses[srv].server_name
         if self._reconnect_server is None:
-            return SheetStep(done=True, result=f"/mcp reconnect {srv}")
+            return SheetStep(done=True, result=mcp_server_command("reconnect", label))
         target_srv: str = srv
-        self._status_msg = f"reconnecting {target_srv}…"
+        retry = bool(self._statuses[srv].startup_failure)
+        if retry:
+            self._detail_scroll = 0
+        self._status_msg = f"retrying {label}…" if retry else f"reconnecting {label}…"
         self._status_kind = "info"
 
         async def _do_reconnect() -> None:
             assert self._reconnect_server is not None
-            msg = await self._reconnect_server(target_srv)
             self._prompts_cache.pop(target_srv, None)
             self._resources_cache.pop(target_srv, None)
             self._events.pop(target_srv, None)
             self._skills.pop(target_srv, None)
-            await self._reload_after_change(target_srv, msg or f"reconnected {target_srv}")
+            message = None
+            try:
+                msg = await self._reconnect_server(target_srv)
+                message = msg or f"reconnected {label}"
+            finally:
+                # Cancellation can invalidate an attachment just like a failed retry.
+                self._status_msg = ""
+                await self._reload_after_change(target_srv, message)
 
         return SheetStep(effect=_do_reconnect)
 
@@ -2381,11 +2394,26 @@ class McpServerSheet:
         self._compact = compact_viewport(cols, rows)
 
     def frame(self, *, cols: int = 120) -> SheetFrame:
+        frame = self._server_frame(cols)
+        if self._read_startups and (pending := self._read_startups()):
+            from fast_agent.ui.live.status_bar import format_stdio_retry_status
+
+            if progress := format_stdio_retry_status(pending, cols=cols):
+                return replace(frame, status=progress, status_kind="info")
+        return frame
+
+    def _server_frame(self, cols: int) -> SheetFrame:
         self._last_cols = cols
         g = resolve_glyph_set()
         names = self._server_names()
         inspections = self._build_inspections(g)
         cur_srv = self._current_server_name()
+        startup_failed = cur_srv is not None and bool(self._statuses[cur_srv].startup_failure)
+        connection_actions = (
+            (action_hint("r", "retry", priority=PRIO_ACTION), action_hint("d", "dismiss"))
+            if startup_failed
+            else (action_hint("r", "reconnect"),)
+        )
 
         # Tabbed server detail view
         if self._view != "list" and cur_srv is not None and cur_srv in inspections:
@@ -2703,7 +2731,7 @@ class McpServerSheet:
                     )
             else:
                 if not turn_active:
-                    actions.append(action_hint("r", "reconnect"))
+                    actions.extend(connection_actions)
                 actions.append(action_hint("ctrl+r", "refresh status"))
             detail_hints = (
                 *actions,
@@ -2741,7 +2769,8 @@ class McpServerSheet:
 
         total_n = len(self._statuses)
         connected_n = sum(1 for st in self._statuses.values() if st.is_connected is not False)
-        offline_n = sum(1 for st in self._statuses.values() if st.is_connected is False)
+        failed_n = sum(1 for st in self._statuses.values() if st.startup_failure)
+        offline_n = total_n - connected_n - failed_n
         error_n = sum(
             1
             for name, insp in inspections.items()
@@ -2759,6 +2788,8 @@ class McpServerSheet:
             summary = "no servers"
         else:
             sum_parts = [f"{connected_n}/{total_n} connected"]
+            if failed_n:
+                sum_parts.append(f"{failed_n} failed")
             if error_n:
                 sum_parts.append(f"{error_n} {'error' if error_n == 1 else 'errors'}")
             if attention_n:
@@ -2830,7 +2861,7 @@ class McpServerSheet:
 
         list_status = self._status_msg
         list_status_kind = self._status_kind
-        if not list_status and cur_srv is not None:
+        if not list_status and cur_srv is not None and not startup_failed:
             cur_err = (self._statuses[cur_srv].error_message or "").strip()
             if cur_err:
                 list_status = f"{cur_srv}: {cur_err}"
@@ -2845,10 +2876,10 @@ class McpServerSheet:
         else:
             list_actions: list[SheetHint] = [action_hint("a", "activity")]
             if not turn_active:
-                list_actions.append(action_hint("r", "reconnect"))
+                list_actions.extend(connection_actions)
                 list_actions.append(action_hint("c", "connect"))
             frame_hints = list_hints(
-                enter="open",
+                enter="details" if startup_failed else "open",
                 actions=list_actions,
             )
         empty_msg = (
@@ -2882,11 +2913,11 @@ class McpServerSheet:
             return SheetStep(done=True, result="/events select")
         srv = self._current_server_name()
         if ch == "d":
-            if not srv:
+            if not srv or self._guard_mutation():
                 return SheetStep()
-            if self._guard_mutation():
-                return SheetStep()
-            return SheetStep(done=True, result=f"/mcp disconnect {srv}")
+            return SheetStep(
+                done=True, result=mcp_server_command("disconnect", self._statuses[srv].server_name)
+            )
         if ch == "p":
             if not srv:
                 return SheetStep()

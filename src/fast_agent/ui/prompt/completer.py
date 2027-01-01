@@ -58,6 +58,7 @@ from fast_agent.mcp.connect_targets import (
     redact_mcp_url,
 )
 from fast_agent.mcp.provider_management import provider_managed_base_url
+from fast_agent.mcp.server_lifecycle import server_inventory_for
 from fast_agent.ptc.mentions import TOOL_MENTION_SERVER, resolve_tool_mention_surface
 from fast_agent.tools.tool_surface import ToolExposure, resolve_tool_surface
 from fast_agent.ui.prompt.attachment_tokens import (
@@ -1353,30 +1354,31 @@ class CompletionEngine:
             if parts:
                 server_targets[server_name] = " · ".join(parts)
 
-    def _list_configured_mcp_servers(self) -> list[tuple[str, str | None]]:
+    def _complete_configured_mcp_servers(self, partial: str, *, use_labels: bool = False):
         runtime_servers = self._runtime_mcp_servers()
         settings_servers = self._settings_mcp_servers()
-
-        configured = runtime_servers.configured | settings_servers.configured
-        configured.difference_update(runtime_servers.attached)
         server_targets = {
             **settings_servers.server_targets,
             **runtime_servers.server_targets,
         }
+        inventory = server_inventory_for(self._current_agent_object())
+        if inventory is not None:
+            # /connect takes a registry key; /mcp attach uses the inspector's labels.
+            candidates = [(s.label if use_labels else s.key, s.key) for s in inventory.attachable]
+        else:
+            configured = runtime_servers.configured | settings_servers.configured
+            candidates = [(name, name) for name in configured - runtime_servers.attached]
 
-        return [
-            (server_name, server_targets.get(server_name)) for server_name in sorted(configured)
-        ]
-
-    def _complete_configured_mcp_servers(self, partial: str):
-        for server_name, server_url in self._list_configured_mcp_servers():
-            if partial and not starts_with_casefold(server_name, partial):
+        for label, key in sorted(candidates):
+            if partial and not (
+                starts_with_casefold(label, partial) or starts_with_casefold(key, partial)
+            ):
                 continue
             yield Completion(
-                server_name,
+                join_commandline([label], syntax="posix"),
                 start_position=-len(partial),
-                display=server_name,
-                display_meta=self._format_mcp_server_meta(server_url),
+                display=label,
+                display_meta=self._format_mcp_server_meta(server_targets.get(key)),
             )
 
     def _mcp_connect_target_hint(self, partial: str) -> Completion:

@@ -121,6 +121,8 @@ class TurnUsage(BaseModel):
     requested_service_tier: str | None = None
     service_tier: str | None = None
     cost_usd: CostUsd | None = None
+    cost_is_approx: bool = Field(default=False, exclude_if=lambda value: not value)
+    """The source represents list-price usage, not a billed amount."""
     discarded: bool = Field(default=False, exclude_if=lambda value: not value)
     """Billed response discarded before completion; never advances conversation context."""
     timestamp: float | None = Field(default_factory=time.time)

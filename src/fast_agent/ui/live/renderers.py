@@ -15,6 +15,7 @@ from rich.style import Style
 from rich.text import Text
 
 from fast_agent.ui.context_usage_display import resolve_context_severity
+from fast_agent.ui.cost_display import format_cost
 from fast_agent.ui.live.animation import (
     _BRAILLE_BASE as _BRAILLE_BASE,
 )
@@ -42,7 +43,7 @@ from fast_agent.ui.live.animation import (
 from fast_agent.ui.live.animation import (
     render_diffuse_cloud_frame as render_diffuse_cloud_frame,
 )
-from fast_agent.ui.live.cost_inspector import format_cost, render_cost, turn_cost
+from fast_agent.ui.live.cost_inspector import render_cost, turn_cost
 from fast_agent.ui.live.inspector_view import (
     inference_turns,
     inspector_tab_bar,
@@ -2333,7 +2334,7 @@ def render_inspector_lines(
             for srv in world.mcp_servers.values():
                 if srv.state in ("connected", "on-demand"):
                     glyph, s_style = g.done_dot, muted
-                elif srv.state in ("disconnected", "auth_expired"):
+                elif srv.unavailable:
                     glyph, s_style = g.fail, fail
                 else:
                     glyph, s_style = g.running, warn

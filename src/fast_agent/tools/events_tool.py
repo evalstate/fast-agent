@@ -89,7 +89,8 @@ _EVENTS_INPUT_SCHEMA: Final[dict[str, Any]] = {
 class EventsAggregatorProtocol(Protocol):
     """Minimal aggregator surface required by ``execute_events_tool``."""
 
-    server_names: list[str]
+    @property
+    def server_names(self) -> list[str]: ...
 
     @property
     def events(self) -> EventSubscriptionManager: ...

@@ -8,16 +8,27 @@ import re
 import subprocess
 import sys
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
 from fast_agent.integrations import herdr_lifecycle, herdr_session, program_status
 from fast_agent.integrations.program_status import ProgramStatus, ProgramStatusReporter
+from fast_agent.llm.provider_types import Provider
+from fast_agent.llm.usage_tracking import (
+    CompletionTokenUsage,
+    PromptTokenUsage,
+    TurnUsage,
+    UsageAccumulator,
+    UsageSchema,
+)
 from fast_agent.ui import prompt_marks
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from pathlib import Path
+
+    from fast_agent.interfaces import AgentProtocol
 
 
 class TtyStream(io.StringIO):
@@ -264,7 +275,7 @@ def test_session_presentation_is_no_longer_gated_on_herdr(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        herdr_session, "_usage_metadata", lambda agent, *, model: ("42% - example", "$0.1000")
+        herdr_session, "_usage_metadata", lambda usage, *, model: ("42% - example", "$0.1000")
     )
     herdr_session.report_session(None)
     herdr_lifecycle.report_prompt_mark("A")
@@ -397,6 +408,73 @@ report_prompt_mark("D")
         check=True,
     )
     assert piped.stdout == piped.stderr == b""
+
+
+def test_live_copilot_cost_before_first_turn_finishes(
+    terminal: TtyStream, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))  # Use the bundled catalog.
+    usage = UsageAccumulator()
+    agent = cast(
+        "AgentProtocol",
+        SimpleNamespace(
+            name="worker",
+            config=SimpleNamespace(model="copilot.gemini-4-neon"),
+            usage_accumulator=usage,
+        ),
+    )
+    attempt = TurnUsage(
+        provider=Provider.COPILOT,
+        usage_schema=UsageSchema.OPENAI_CHAT,
+        model="gemini-4-neon",
+        prompt=PromptTokenUsage(total=27_000, cache_read=20_000),
+        completion=CompletionTokenUsage(total=1_000),
+    )
+    herdr_lifecycle.report_prompt_mark("C")
+    usage.add_turn(attempt)
+    herdr_session.report_session(None, agent=agent)
+    usage.add_turn(attempt)
+    herdr_session.report_session(None, agent=agent)
+
+    updates = [r for r in reports(terminal) if "msg" in r]
+    assert [r["state"] for r in updates] == ["working", "working"]
+    assert [r["msg"].split(" · ")[-1] for r in updates] == ["≈$0.0390", "≈$0.0780"]
+
+
+def test_new_inference_replaces_previous_plugin_summary_but_refresh_does_not(
+    terminal: TtyStream,
+) -> None:
+    attempt = TurnUsage(
+        provider=Provider.RESPONSES,
+        usage_schema=UsageSchema.OPENAI_RESPONSES,
+        model="model",
+        prompt=PromptTokenUsage(total=100),
+        completion=CompletionTokenUsage(total=10),
+        cost_usd=0.02,
+    )
+    usage = UsageAccumulator(turns=[attempt])
+    agent = cast(
+        "AgentProtocol",
+        SimpleNamespace(
+            name="agent", config=SimpleNamespace(model="model"), usage_accumulator=usage
+        ),
+    )
+    herdr_lifecycle.report_prompt_mark("C")
+    herdr_session.report_session(None, agent=agent)
+    herdr_lifecycle.report_session_usage("$0.02 ($0.02)")
+    herdr_lifecycle.report_prompt_mark("D")
+    herdr_lifecycle.report_prompt_mark("C")
+    herdr_session.report_session(None, agent=agent)
+    assert reports(terminal)[-1]["msg"].endswith("$0.02 ($0.02)")
+
+    usage.add_turn(attempt)
+    herdr_session.report_session(None, agent=agent)
+    assert reports(terminal)[-1]["msg"] == "model · $0.0400"
+
+    herdr_lifecycle.report_session_usage("$0.02 ($0.04)")
+    herdr_session.report_session(None, agent=agent)
+    herdr_lifecycle.report_prompt_mark("D")
+    assert reports(terminal)[-1]["msg"] == "model · $0.02 ($0.04)"
 
 
 def test_plugin_cost_survives_live_metadata_but_not_session_switch(terminal: TtyStream) -> None:

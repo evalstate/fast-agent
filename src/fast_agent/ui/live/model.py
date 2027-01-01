@@ -29,7 +29,9 @@ if TYPE_CHECKING:
     from rich.text import Text
 
     from fast_agent.llm.response_telemetry import RequestTimingCapture
+    from fast_agent.mcp.aggregator_status import ServerStatus
     from fast_agent.mcp.background_wake import BackgroundWake
+    from fast_agent.mcp.stdio_startup import StdioStartupProgress
     from fast_agent.ui.live.keymap_spec import InspectorTab
 
 type SteeringChoice = Literal["steer", "queue"]
@@ -506,6 +508,7 @@ class DelegatedReceiptEntry:
     count: int = 1
     calls: int = 0
     cached_input_tokens: int = 0
+    harness: str | None = None
 
 
 @dataclass(slots=True)
@@ -617,13 +620,41 @@ class MCPServerHealth:
 
     server_name: str
     state: Literal[
-        "connected", "degraded", "reconnecting", "auth_expired", "disconnected", "on-demand"
+        "connected",
+        "degraded",
+        "reconnecting",
+        "auth_expired",
+        "disconnected",
+        "failed",
+        "on-demand",
     ]
     transport: str | None = None
     tool_count: int | None = None
     tool_call_count: int = 0
     operation_count: int = 0
     error_message: str | None = None
+
+    @classmethod
+    def from_status(cls, name: str, status: ServerStatus) -> MCPServerHealth:
+        if status.startup_failure:
+            state = "failed"
+        elif status.is_connected is None:
+            state = "on-demand"
+        else:
+            state = "connected" if status.is_connected else "disconnected"
+        return cls(
+            server_name=name,
+            state=state,
+            transport=status.transport,
+            tool_count=status.tools_count,
+            tool_call_count=status.tool_call_count,
+            operation_count=status.operation_count,
+            error_message=status.error_message,
+        )
+
+    @property
+    def unavailable(self) -> bool:
+        return self.state in ("disconnected", "failed", "auth_expired")
 
 
 @dataclass(slots=True)
@@ -749,6 +780,7 @@ class WorldStateSnapshot:
     phase_detail: str = ""
     phase_started_at: float = field(default_factory=time.monotonic)
     mcp_servers: dict[str, MCPServerHealth] = field(default_factory=dict)
+    stdio_startups: tuple[StdioStartupProgress, ...] = ()
     background_tasks: dict[str, BackgroundTaskSnapshot] = field(default_factory=dict)
     background_watches: list[BackgroundWatchSnapshot] = field(default_factory=list)
     wake_paused: bool = False

@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import io
 import time
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
 
+from fast_agent.mcp.stdio_startup import StdioStartupProgress
 from fast_agent.ui.live.animation import TV_SWITCH_OFF_TICKS
 from fast_agent.ui.live.model import (
     AssistantProseItem,
@@ -22,6 +24,7 @@ from fast_agent.ui.live.model import (
 )
 from fast_agent.ui.live.reducer import ActivityReducer
 from fast_agent.ui.live.status_bar import (
+    format_stdio_retry_status,
     render_shortcuts_card,
     render_startup_status_bar,
     render_status_bar,
@@ -233,6 +236,72 @@ def test_startup_snow_changes_texture_without_pulsing_or_moving_the_model() -> N
     ready = _bar(world, cols=100)
     assert first.plain.index(world.model) == ready.plain.index(world.model)
     assert _conduit(first) != _conduit(ready)
+
+
+def test_stdio_status_respects_individual_clocks_and_interactive_priority() -> None:
+    world = _world(None)
+    world.phase = "waiting"
+    world.phase_detail = "Connecting tools"
+    now = time.monotonic()
+    first = StdioStartupProgress("local", now - 7, handshake="discovery")
+    second = StdioStartupProgress("new", now - 2, handshake="initializing")
+    world.stdio_startups = (first, second)
+
+    assert "waiting for MCP discovery (7s)" in _bar(world).plain
+    assert "new" not in _bar(world).plain
+    assert "esc" not in _bar(world).plain
+    assert "esc to interrupt" in _bar(world, can_interrupt_stdio=True).plain
+    assert "discovery" not in _bar(world, toast="Copied").plain
+
+    world.stdio_startups = (second,)
+    assert "Connecting tools" in _bar(world).plain
+    world.stdio_startups = (replace(second, started_at=now - 6),)
+    assert "waiting for MCP initialization (6s)" in _bar(world).plain
+
+
+@pytest.mark.parametrize("cols", [24, 40, 65, 80, 110])
+@pytest.mark.parametrize("ascii_mode", [False, True])
+def test_stdio_status_fits_complete_servers_and_counts_overflow(
+    cols: int, ascii_mode: bool
+) -> None:
+    world = _world(None)
+    now = time.monotonic()
+    world.stdio_startups = (
+        StdioStartupProgress("\x1b[31mcroncierge\x1b[0m", now - 6, package_activity="downloading"),
+        StdioStartupProgress("notes", now - 7, handshake="discovery"),
+        StdioStartupProgress("search", now - 10, handshake="fallback"),
+    )
+    bar = render_startup_status_bar(
+        world,
+        cols=cols,
+        elapsed=11,
+        status="Connecting",
+        glyphs=ASCII_GLYPHS if ascii_mode else UNICODE_GLYPHS,
+        no_color=True,
+    )
+    assert bar.cell_len <= cols
+    assert "enter queue" in bar.plain
+    assert "\x1b" not in bar.plain
+    if ascii_mode:
+        assert bar.plain.isascii()
+    if cols < 80:
+        assert "+2" in bar.plain
+        assert "notes" not in bar.plain
+    elif cols == 80:
+        assert "notes discovery" in bar.plain and "+1" in bar.plain
+        assert "search" not in bar.plain
+    else:
+        assert all(s in bar.plain for s in ("croncierge", "notes", "search", "legacy init"))
+        assert "+1" not in bar.plain and "+2" not in bar.plain
+
+
+def test_narrow_sheet_keeps_the_phase_and_clock_for_a_long_server_name() -> None:
+    name = "\x1b[31m" + "long-" * 20
+    pending = (StdioStartupProgress(name, time.monotonic() - 5, handshake="discovery"),)
+    status = format_stdio_retry_status(pending, cols=32)
+    assert len(status) <= 28
+    assert "\x1b" not in status
+    assert status.endswith("discovery 5s")
 
 
 def test_ready_holds_the_flash_then_contracts_in_the_idle_gauge_only() -> None:

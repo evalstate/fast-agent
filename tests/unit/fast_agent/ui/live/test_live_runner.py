@@ -600,6 +600,56 @@ async def test_stream_mode_runner_executes_ptc_and_elicitation_end_to_end(
 
 
 @pytest.mark.asyncio
+async def test_native_worker_owner_follows_the_turn_not_the_agent_picker(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from fast_agent.integrations import hc_usage
+    from fast_agent.session.session_manager import SessionManager
+    from fast_agent.ui.live import runner
+
+    tty = io.StringIO()
+    monkeypatch.setattr(tty, "isatty", lambda: True)
+    monkeypatch.setattr(sys, "stdout", tty)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setenv("HC_TERMINAL_ID", "t1")
+    manager = SessionManager(
+        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
+    )
+    session = manager.create_session()
+    agents = {name: _make_fake_agent(name) for name in ("coder", "reviewer")}
+    provider = SimpleNamespace(registered_agents=lambda: agents, _agent=agents.get)
+    get_owner = asyncio.get_running_loop().create_future()
+
+    async def monitor(owner, *args, **kwargs):
+        get_owner.set_result(owner)
+
+    async def drive(*, controller, **kwargs):
+        owner = await asyncio.wait_for(get_owner, timeout=2)
+        controller.reducer.begin_turn("delegate", agent_name="coder")
+        controller.set_active_agent("reviewer")
+        assert owner() == (session.directory, "coder")
+        controller.reducer.end_turn()
+        assert owner() == (session.directory, "reviewer")
+        return runner.HostHandoff(reason="ctrl_d")
+
+    monkeypatch.setattr(hc_usage, "monitor_native_usage", monitor)
+    monkeypatch.setattr(runner, "_run_stream_mode", drive)
+    try:
+        await runner.run_live_interactive(
+            prompt_provider=provider,
+            send_func=AsyncMock(),
+            default_agent="coder",
+            available_agents=list(agents),
+            session_manager=manager,
+            live_mode="scrollback",
+        )
+    finally:
+        manager.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "scenario", ["normal", "empty", "cleared", "hangup", "scrollback", "round_trip"]
 )

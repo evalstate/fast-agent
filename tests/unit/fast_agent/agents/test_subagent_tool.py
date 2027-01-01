@@ -77,6 +77,7 @@ from fast_agent.types import LlmStopReason, PromptMessageExtended, RequestParams
 from fast_agent.ui.console_display import ConsoleDisplay
 from fast_agent.ui.progress.display import RichProgressDisplay
 from fast_agent.ui.progress_display import progress_display
+from tests.support.mcp_lifecycle import seed_attachment
 
 if TYPE_CHECKING:
     from acp import AgentSideConnection
@@ -507,10 +508,10 @@ class RecordingAttachmentMcpAgent(McpAgent):
         server_config: MCPServerSettings | None = None,
         options: MCPAttachOptions | None = None,
     ) -> MCPAttachResult:
-        del server_config, options
+        del options
         self.attachment_calls.append(server_name)
-        if server_name not in self.aggregator._attached_server_names:
-            self.aggregator._attached_server_names.append(server_name)
+        if not self.aggregator._servers.is_attached(server_name):
+            seed_attachment(self.aggregator, server_name, server_config)
         return MCPAttachResult(
             server_name=server_name,
             transport="stdio",
@@ -916,12 +917,15 @@ async def test_isolated_clone_preserves_environment_and_runtime_mcp_attachments(
     )
     await parent.initialize()
     await parent.attach_mcp_server(server_name="runtime")
+    await parent.attach_mcp_server(
+        server_name="card", server_config=MCPServerSettings(name="runtime", command="echo")
+    )
 
     clone = await parent.spawn_isolated_instance()
     try:
         assert clone._shell_environment is environment
-        assert clone.attachment_calls == ["runtime"]
-        assert clone.list_attached_mcp_servers() == ["runtime"]
+        assert clone.attachment_calls == ["runtime", "card"]
+        assert clone.list_attached_mcp_servers() == ["runtime", "card"]
     finally:
         await clone.shutdown()
         await parent.shutdown()

@@ -273,6 +273,8 @@ def _kv_parts(
 
 
 def _health_word_and_slot(status: ServerStatus) -> tuple[str, str]:
+    if status.startup_failure:
+        return ("failed", "state.fail")
     if status.is_connected is False:
         if status.error_message and "initializing" in status.error_message:
             return ("pending", "muted")
@@ -2421,6 +2423,25 @@ def _render_activity_table_section(
     return lines
 
 
+def _startup_failure_lines(
+    summary: str | None,
+    details: str,
+    *,
+    sym: _ChannelSymbols,
+    no_color: bool,
+    col_width: int = INSPECT_WIDTH,
+) -> tuple[Text, ...]:
+    # The redacted diagnostic usually already includes the short list message.
+    if summary and summary not in details:
+        details = f"{summary}\n{details}"
+    body = Text(details, style=resolve_style("text", no_color=no_color))
+    body.stylize(resolve_style("state.fail", no_color=no_color), 0, len(details.partition("\n")[0]))
+    return (
+        _section_rule("connection failed", sym=sym, no_color=no_color, col_width=col_width),
+        *_wrap_cell_text(body, col_width),
+    )
+
+
 def build_mcp_view_lines(
     server_name: str,
     status: ServerStatus,
@@ -2438,6 +2459,14 @@ def build_mcp_view_lines(
     sym = _channel_symbols(g)
     avail_w = max(32, cols - 3)
 
+    if tab == "connection" and status.startup_failure:
+        return _startup_failure_lines(
+            status.startup_failure.summary,
+            status.startup_failure.details,
+            sym=sym,
+            no_color=is_no_color,
+            col_width=avail_w,
+        )
     if tab == "cache":
         return _render_cache_view(status, context, sym=sym, no_color=is_no_color, col_width=avail_w)
 
@@ -2523,6 +2552,23 @@ def build_mcp_inspection(
     sym = _channel_symbols(g)
 
     health_word, health_slot = _health_word_and_slot(status)
+    if status.startup_failure:
+        return McpInspection(
+            title=server_name,
+            meta=f"{status.transport or 'stdio'} · {health_word}",
+            lines=_startup_failure_lines(
+                status.startup_failure.summary,
+                status.startup_failure.details,
+                sym=sym,
+                no_color=is_no_color,
+            ),
+            anchors=(0,),
+            health=health_word,
+            health_slot=health_slot,
+            attention_count=1,
+            first_issue=health_word,
+            failed=True,
+        )
     attention_items = _collect_attention_items(status, template_expected=template_expected)
     is_failed = (
         status.is_connected is False

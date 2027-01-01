@@ -1542,6 +1542,48 @@ def test_get_completions_for_mcp_reconnect_servers() -> None:
     assert "docs" in names
 
 
+def test_failed_target_completes_for_retry_or_dismissal_not_cache() -> None:
+    from tests.support.mcp_lifecycle import inventory_with_failure
+
+    inventory = inventory_with_failure(attached="ready", failed="internal", name="broken")
+    agent = SimpleNamespace(
+        aggregator=SimpleNamespace(list_attached_servers=lambda: ["ready"]),
+        mcp_server_inventory=lambda: inventory,
+    )
+    completer = CompletionEngine(
+        agents=["agent1"],
+        current_agent="agent1",
+        agent_provider=cast("AgentApp", _ProviderStub(agent)),
+    )
+    assert [c.text for c in _complete("/mcp reconnect b", completer)] == ["broken"]
+    assert [c.text for c in _complete("/mcp disconnect b", completer)] == ["broken"]
+    assert not _complete("/mcp cache clear b", completer)
+
+    inventory = inventory_with_failure(attached="docs", failed="card_docs", name="docs")
+    for action in ("disconnect", "reconnect"):
+        assert [c.text for c in _complete(f"/mcp {action} d", completer)] == [
+            "'docs [docs]'",
+            "'docs [card_docs]'",
+        ]
+    assert [c.text for c in _complete("/mcp cache clear d", completer)] == ["'docs [docs]'"]
+
+
+def test_attach_completion_round_trips_the_detached_label_not_the_active_alias() -> None:
+    from fast_agent.mcp.server_lifecycle import ServerLifecycle
+
+    servers = ServerLifecycle(["docs", "card_docs"])
+    servers.begin("card_docs", MCPServerSettings(name="docs", command="two"))
+    servers.attach("card_docs")
+    inventory = servers.inventory(lambda _: "docs")
+    agent = SimpleNamespace(mcp_server_inventory=lambda: inventory)
+    completer = CompletionEngine(
+        agents=["agent1"],
+        current_agent="agent1",
+        agent_provider=cast("AgentApp", _ProviderStub(agent)),
+    )
+    assert [c.text for c in _complete("/mcp attach d", completer)] == ["'docs [docs]'"]
+
+
 def test_get_completions_for_mcp_connect_flags() -> None:
     completer = CompletionEngine(agents=["agent1"])
 
@@ -2861,7 +2903,9 @@ async def test_tools_completion_uses_cached_surface_without_network_or_status_ca
 
     # Warmed bypass/partial server: returns cached tool name with zero refresh/status calls.
     tool = Tool(name="hf_jobs", description="Run HF jobs", input_schema={"type": "object"})
-    agent._aggregator._attached_server_names.append("huggingface_co")
+    from tests.support.mcp_lifecycle import seed_attachment
+
+    seed_attachment(agent._aggregator, "huggingface_co")
     agent._aggregator._server_cache_states["huggingface_co"] = ServerToolCacheState(
         server_name="huggingface_co",
         mode="bypass",

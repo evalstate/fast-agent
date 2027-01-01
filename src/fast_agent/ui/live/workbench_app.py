@@ -109,7 +109,7 @@ from fast_agent.ui.live.sheet_host import (
     make_selection_sheet,
 )
 from fast_agent.ui.live.sheets import WorkbenchSheetWidget
-from fast_agent.ui.live.status_bar import render_startup_status_bar
+from fast_agent.ui.live.status_bar import format_stdio_retry_status, render_startup_status_bar
 from fast_agent.ui.live.styles import cycle_disclosure_level, resolve_style, view_mode_toast
 from fast_agent.ui.live.terminal_interaction import terminal_app_session
 from fast_agent.ui.live.transcript_reconciler import TranscriptTurnReconciler
@@ -727,6 +727,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._pending_bottom_scroll: bool = True
         self._tick: int = 0
         self._last_wake_refresh_sec: int = -1
+        self._last_stdio_sheet_status = ""
         self._request_clock: tuple[int, float | None] | None = None
         # Unbind Textual's inherited App.BINDINGS ctrl+q -> quit so it never kills the app.
         self._bindings.key_to_bindings.pop("ctrl+q", None)
@@ -948,18 +949,24 @@ class WorkbenchApp(FullscreenApp[str | None]):
         return bool(self.store.queued_inputs or draft.strip())
 
     def show_startup_failure(self) -> None:
-        """Stop dispatch and allow the user to recover drafts before exiting."""
+        """Keep the failure visible without dispatching or discarding unsent input."""
         if not self._in_app_context() and self._app_context is not None:
             self._run_in_app_context(self.show_startup_failure)
             return
         self._connecting = False
         self._startup_failed = True
+        self._toast_text = ""
         self.store.startup_dismissed = True
-        self.reducer.add_notice(
-            "error",
-            "Startup failed. Nothing was sent. Copy your draft before exiting; "
-            "use ↑ in an empty composer to recover queued messages.",
-        )
+        if self.startup_has_input():
+            self.reducer.add_notice(
+                "error",
+                "Nothing was sent. Copy your draft before exiting; "
+                "use ↑ in an empty composer to recover queued messages.",
+            )
+        elif self._w_composer is not None:
+            # There is no session to send to. Give Enter to the diagnostic card.
+            self._w_composer.display = False
+            self.call_after_refresh(self.action_focus_or_toggle_latest)
         self.sync_from_store()
 
     def finish_startup(
@@ -1546,6 +1553,10 @@ class WorkbenchApp(FullscreenApp[str | None]):
             active = self.store.active_turn
             if active is not None:
                 self._turn_reconciler.tick_turn(active.turn_id, self._tick)
+        elif self.store.world.stdio_startups and not self._connecting:
+            # Slash commands and sheet effects can leave the turn phase idle.
+            if self._w_keybar is not None:
+                self._refresh_keybar(self._w_keybar)
         elif self.store.world.external_wake_active:
             now_sec = int(time.monotonic())
             if now_sec != self._last_wake_refresh_sec:
@@ -1908,6 +1919,18 @@ class WorkbenchApp(FullscreenApp[str | None]):
         if keybar_key != self._last_keybar_key:
             self._last_keybar_key = keybar_key
             keybar_widget.update(keybar_text, layout=False)
+        # The inspector replaces the keybar. Its clock must advance even if a
+        # toast masks the hidden bar, but don't repaint the whole sheet at 10 Hz.
+        if self.store.world.stdio_startups or self._last_stdio_sheet_status:
+            sheet = self._open_sheet()
+            status = ""
+            if sheet is not None:
+                status = format_stdio_retry_status(
+                    self.store.world.stdio_startups, cols=cols or self.size.width
+                )
+                if status != self._last_stdio_sheet_status:
+                    sheet.refresh_sheet()
+            self._last_stdio_sheet_status = status
 
     def _count_transcript_items(self) -> int:
         return sum(len(turn.items) for turn in self.store.turns)
@@ -2002,12 +2025,26 @@ class WorkbenchApp(FullscreenApp[str | None]):
 
             ascii_mode = resolve_glyph_set() is ASCII_GLYPHS
             sep = " . " if ascii_mode else " · "
-            hint = "up edit queue" if ascii_mode else "↑ edit queue"
-            out = Text("Startup failed", style=resolve_style("state.fail"))
-            out.append(
-                sep + (self._toast_text or f"{hint}{sep}ctrl+c twice to exit"),
-                style=resolve_style("structure"),
-            )
+            extra = ""
+            if self._toast_text:
+                hint = self._toast_text
+            elif self._w_composer and self._w_composer.text.strip():
+                hint = "ctrl+c clear draft"
+            elif self.store.queued_inputs:
+                hint = "ctrl+d twice to quit"
+                extra = "up edit queue" if ascii_mode else "↑ edit queue"
+            else:
+                hint = "ctrl+d to quit"
+                if isinstance(self.focused, LifecycleWhisperWidget):
+                    extra = "enter fold" if self.focused._is_card_open() else "enter details"
+            title = "Startup failed"
+            if cols < len(title + sep + hint):
+                title = "Failed"
+            out = Text(title, style=resolve_style("state.fail"))
+            out.append(sep, style=resolve_style("structure"))
+            out.append(hint, style=resolve_style("text"))
+            if extra and out.cell_len + len(sep + extra) <= cols:
+                out.append(sep + extra, style=resolve_style("muted"))
             out.truncate(cols)
             return out
         if self._connecting and self.store.active_elicitation is None:
@@ -2034,6 +2071,13 @@ class WorkbenchApp(FullscreenApp[str | None]):
             active_elicitation=self.store.active_elicitation,
             multiline=self.multiline_mode,
             disclosure=self.disclosure,
+            can_interrupt_stdio=(
+                self._active_turn_task is not None
+                and not self._active_turn_task.done()
+                and not has_draft
+                and not self.shortcuts_open
+                and not self.store.inspector_open
+            ),
             toast=self._toast_text or None,
             show_startup_hints=show_startup,
             startup_exit_tick=self._startup_exit_tick(),
@@ -2800,6 +2844,15 @@ class WorkbenchApp(FullscreenApp[str | None]):
                     event.stop()
                     sheet.host.handle_event(ev)
                     return
+        if self._startup_failed and sheet is None:
+            if event.key == "ctrl+d":
+                event.prevent_default()
+                event.stop()
+                self.action_handle_ctrl_d()
+                return
+            if self._w_composer is not None and not self._w_composer.display:
+                # Never forward typing to a hidden editor on a failed startup.
+                return
         if event.key in ("shift+up", "shift+down") and self._transcript_nav_active():
             event.prevent_default()
             event.stop()

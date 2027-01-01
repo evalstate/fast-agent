@@ -303,10 +303,11 @@ async def _close_hc_terminal_binding(session_manager: "SessionManager | None") -
 
 async def _bind_hc_terminal_session(
     request: AgentRunRequest,
-    session_manager: "SessionManager | None",
+    session: HarnessAppSession,
 ) -> None:
     from fast_agent.session.session_manager import SessionManager as ConcreteSessionManager
 
+    session_manager = session.env.session_manager
     if (
         not request.is_repl
         or request.no_home
@@ -319,7 +320,11 @@ async def _bind_hc_terminal_session(
     if env is None:
         return
     core_id = await asyncio.to_thread(read_hc_core_id)
-    session_manager.bind_terminal(env.terminal_id, core_id=core_id)
+    session_manager.bind_terminal(
+        env.terminal_id,
+        core_id=core_id,
+        default_agent=session.agent_app.resolve_target_agent_name(request.target_agent_name),
+    )
 
 
 def _inherit_worker_capture(
@@ -379,7 +384,7 @@ async def _run_harness_session(
 
                 await resume_session_if_requested(session.agent_app, request)
                 _inherit_worker_capture(request, hc_parent, session.env.session_manager)
-                await _bind_hc_terminal_session(request, session.env.session_manager)
+                await _bind_hc_terminal_session(request, session)
                 try:
                     await _run_flow_with_usage_report(
                         invoke_flow(session),

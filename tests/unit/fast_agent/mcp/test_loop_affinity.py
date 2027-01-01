@@ -17,6 +17,7 @@ from fast_agent.mcp.mcp_aggregator import MCPAggregator, NamespacedTool
 from fast_agent.mcp.mcp_connection_manager import MCPConnectionManager
 from fast_agent.tools.tool_surface import resolve_tool_surface
 from fast_agent.utils.async_utils import run_coroutine, run_in_thread
+from tests.support.mcp_lifecycle import seed_attachment
 
 if TYPE_CHECKING:
     from fast_agent.interfaces import FastAgentLLMProtocol
@@ -126,7 +127,7 @@ async def test_aggregator_cached_list_tools_skips_load_and_refresh() -> None:
 
     # Attached bypass/partial server (even with initialized=False): returns cached tools without refresh.
     tool = Tool(name="hf_jobs", description="Run jobs", input_schema={"type": "object"})
-    aggregator._attached_server_names.append("demo")
+    seed_attachment(aggregator, "demo")
     aggregator._server_cache_states["demo"] = ServerToolCacheState(
         server_name="demo",
         mode="bypass",
@@ -185,7 +186,7 @@ async def test_warm_prompt_cache_uses_cached_tools_without_mcp_refresh() -> None
 
     agent._aggregator._refresh_server_tools = fail_refresh  # type: ignore[method-assign]
     tool = Tool(name="hf_jobs", description="Run jobs", input_schema={"type": "object"})
-    agent._aggregator._attached_server_names.append("demo")
+    seed_attachment(agent._aggregator, "demo")
     agent._aggregator._server_cache_states["demo"] = ServerToolCacheState(
         server_name="demo",
         mode="bypass",

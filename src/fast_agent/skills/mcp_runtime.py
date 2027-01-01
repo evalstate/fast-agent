@@ -92,7 +92,9 @@ class _VerificationMismatchError(Exception):
 class McpSkillRuntimeAggregatorProtocol(Protocol):
     """Minimal aggregator surface required by ``McpSkillRuntimeManager``."""
 
-    server_names: list[str]
+    @property
+    def server_names(self) -> list[str]: ...
+
     _mcp_skill_registries: dict[str, McpSkillRegistry]
 
     def _resolve_server_key(self, server_name: str) -> str: ...

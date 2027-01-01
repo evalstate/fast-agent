@@ -148,8 +148,14 @@ class _FakeConnectionManager:
             for name, session in sessions.items()
         }
 
-    async def get_server(self, server_name: str, callback_runtime: Any) -> SimpleNamespace:
-        del callback_runtime
+    async def get_server(
+        self,
+        server_name: str,
+        *,
+        server_config: MCPServerSettings | None = None,
+        callback_runtime: Any,
+    ) -> SimpleNamespace:
+        del server_config, callback_runtime
         return self.running_servers[server_name]
 
     async def disconnect_server(self, server_name: str) -> None:
@@ -178,9 +184,16 @@ async def _attach_fake_aggregator(
     )
     agg.initialized = True
     for name in sessions:
-        discovery = await agg._discover_server_attachment(name)
-        await agg._commit_server_attachment(name, discovery)
+        await _discover_and_commit(agg, name)
     return agg
+
+
+async def _discover_and_commit(agg: MCPAggregator, name: str) -> None:
+    config = agg._server_config(name)
+    assert config is not None
+    agg._servers.begin(name, config)
+    discovery = await agg._discover_server_attachment(name)
+    await agg._commit_server_attachment(name, discovery)
 
 
 # ---------------------------------------------------------------------------
@@ -492,8 +505,7 @@ async def test_detach_reattach_during_blocked_refresh_does_not_overwrite_replace
     cast("Any", agg._persistent_connection_manager).running_servers["demo"] = SimpleNamespace(
         client=new_session, is_healthy=lambda: True
     )
-    discovery = await agg._discover_server_attachment("demo")
-    await agg._commit_server_attachment("demo", discovery)
+    await _discover_and_commit(agg, "demo")
 
     # Release the stale refresh from generation 1
     gate.set()
@@ -532,8 +544,7 @@ async def test_detach_reattach_during_permission_approval_rejects_call() -> None
         ) -> ToolPermissionResult:
             del tool_name, server_name, arguments, tool_use_id
             # Reattach while permission is pending -> bumps attachment_id
-            discovery = await agg._discover_server_attachment("demo")
-            await agg._commit_server_attachment("demo", discovery)
+            await _discover_and_commit(agg, "demo")
             return ToolPermissionResult.allow()
 
     agg.set_permission_handler(cast("Any", _ReattachingPermissionHandler()))
@@ -810,7 +821,7 @@ async def test_temporary_clients_do_not_share_connection_catalog(
         )
 
     monkeypatch.setattr("fast_agent.mcp.mcp_aggregator.gen_client", temporary_client)
-    await agg._commit_server_attachment("demo", await agg._discover_server_attachment("demo"))
+    await agg.attach_server(server_name="demo")
     assert (await agg.list_tools()).tools[0].name == "demo__second"
 
 
@@ -1014,8 +1025,7 @@ async def test_attachment_swap_inside_on_tool_start_aborts_before_send() -> None
             cast("Any", agg._persistent_connection_manager).running_servers["demo"] = (
                 SimpleNamespace(client=new_session, is_healthy=lambda: True)
             )
-            discovery = await agg._discover_server_attachment("demo")
-            await agg._commit_server_attachment("demo", discovery)
+            await _discover_and_commit(agg, "demo")
             return "tc-swap"
 
         async def on_tool_progress(

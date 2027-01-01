@@ -25,6 +25,7 @@ from fast_agent.core.exceptions import (
 )
 from fast_agent.mcp.connect_targets import redact_mcp_url
 from fast_agent.mcp.oauth_client import OAuthCallbackTimeoutError, OAuthFlowCancelledError
+from fast_agent.utils.text import sanitize_display_text
 
 type MCPFailureOrigin = Literal["central", "card", "session"]
 type MCPFailureSurface = Literal[
@@ -97,6 +98,36 @@ def redact_mcp_failure_text(value: str) -> str:
     redacted = _URL_RE.sub(redact_url, value)
     redacted = _SECRET_RE.sub(lambda match: f"{match.group(1)}: [REDACTED]", redacted)
     return _AUTH_OPTION_RE.sub(r"\1[REDACTED]", redacted)
+
+
+def startup_failure_diagnostic(error: Exception) -> tuple[str, str]:
+    """Return a one-line reason and plain diagnostics, never retaining the exception graph."""
+    details = sanitize_display_text(str(error)).strip() or type(error).__name__
+    reason = details
+    if isinstance(error, ServerInitializationError):
+        reason = error.details.removesuffix(error.stdio_stderr).strip() or error.message
+        if isinstance(error.__cause__, TimeoutError):
+            # A download line isn't the cause of a handshake timeout.
+            reason = (
+                reason.partition(". ")[0]
+                if reason.startswith("No MCP handshake")
+                else error.message
+            )
+        elif error.stdio_stderr:
+            # The SDK usually just reports "Connection closed" when a launcher exits.
+            reason = error.stdio_stderr.rstrip().rpartition("\n")[-1]
+        elif isinstance(error.__cause__, (FileNotFoundError, PermissionError)):
+            # Skip the command line (and its arguments) in favor of the OS diagnostic.
+            reason = reason.partition("\n")[2] or reason
+    # Keep traceback frames and nested "Caused by" lines in the inspector only.
+    if reason.startswith("Traceback "):
+        reason = reason.rstrip().rpartition("\n")[-1]
+    else:
+        reason = reason.partition("\n")[0]
+    summary = " ".join(redact_mcp_failure_text(sanitize_display_text(reason)).split())
+    if len(summary) > 160:
+        summary = summary[:159] + "…"
+    return summary or type(error).__name__, redact_mcp_failure_text(details)
 
 
 def classify_mcp_failure(
@@ -217,7 +248,11 @@ def _failure_detail(outer: BaseException, selected: BaseException) -> str | None
         return f"HTTP {response.status_code} {response.reason_phrase}".strip()
     if isinstance(selected, MCPError):
         code = f" ({selected.code})" if selected.code is not None else ""
-        return redact_mcp_failure_text(f"{selected.message}{code}")
+        detail = f"{selected.message}{code}"
+        # Keep process diagnostics when the SDK only reports "Connection closed".
+        if isinstance(outer, ServerInitializationError) and outer.stdio_stderr:
+            detail += f"\n\n{outer.stdio_stderr}"
+        return redact_mcp_failure_text(detail)
     if isinstance(outer, FastAgentError) and outer.details:
         return redact_mcp_failure_text(outer.details)
     detail = str(selected).strip()
@@ -310,6 +345,8 @@ def _failure_remediation(
             guidance += " Use the ACP client's Stop/Cancel action to cancel an in-flight attempt."
         return guidance
     if kind == "timeout":
+        if surface == "startup_stdio":
+            return "Verify the command, network access and package installation, then retry."
         return "Verify server/network startup, increase `--timeout` if appropriate, and retry."
     if kind == "process":
         return "Verify the executable, arguments, permissions, and working directory."

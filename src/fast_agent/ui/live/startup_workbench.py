@@ -14,19 +14,22 @@ from fast_agent.core.logging.listeners import EventListener, convert_log_event
 from fast_agent.core.logging.transport import AsyncEventBus
 from fast_agent.event_progress import ProgressAction
 from fast_agent.llm.model_display_name import format_model_display_name
+from fast_agent.mcp.stdio_startup import observe_stdio_startups
 from fast_agent.ui.console import capture_console_for_live
 from fast_agent.ui.live.model import SessionActivityStore
 from fast_agent.ui.live.reducer import ActivityReducer
 from fast_agent.ui.live.runner import prepare_live_terminal, prepare_workbench_size, run_workbench
 from fast_agent.ui.live.styles import sanitize_display_text
 from fast_agent.ui.startup_screen import startup_screen
-from fast_agent.ui.terminal_streams import use_tty_control_stream
+from fast_agent.ui.terminal_streams import is_tty_stream, use_tty_control_stream
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
     from fast_agent.config import Settings
+    from fast_agent.core.exceptions import ServerInitializationError
     from fast_agent.core.logging.events import Event
+    from fast_agent.ui.live.model import LifecycleNoticeItem
     from fast_agent.ui.live.workbench_app import WorkbenchApp
 
 
@@ -55,6 +58,22 @@ class StartupWorkbench:
         self.stdout = sys.stdout
         self.capture = ExitStack()
         self.task: asyncio.Task[str | None]
+        self.server_failure: LifecycleNoticeItem | None = None
+
+    def report_server_error(self, error: ServerInitializationError) -> None:
+        """Lead with the process's last diagnostic, not just 'Connection closed'."""
+        from fast_agent.mcp.failures import redact_mcp_failure_text, startup_failure_diagnostic
+
+        name = sanitize_display_text(error.server_name or "", preserve_newlines=False)
+        title = (
+            f"MCP server '{redact_mcp_failure_text(name)}' failed to start"
+            if name
+            else "MCP server failed to start"
+        )
+        reason, details = startup_failure_diagnostic(error)
+        self.server_failure = self.app.reducer.add_notice(
+            "error", f"{title}\n{details}", compact_message=f"{title}\n{reason}"
+        )
 
     def capture_prompts(self) -> None:
         """Use the mounted workbench for questions during MCP initialization."""
@@ -149,6 +168,7 @@ async def startup_workbench(
     # Keep Herdr status visible during login, before the live runner takes over.
     startup.capture.enter_context(use_tty_control_stream(startup.stdout))
     startup.capture.enter_context(capture_console_for_live(capture))
+    startup.capture.enter_context(observe_stdio_startups(reducer.update_stdio_startup))
     screen.workbench = startup
     startup.task = asyncio.create_task(run_workbench(app, ready=ready), name="startup-workbench")
     startup.task.add_done_callback(on_exit)
@@ -175,14 +195,21 @@ async def startup_workbench(
             screen.expecting_workbench = False
             try:
                 if not startup.task.done():
-                    if failed and app.startup_has_input():
-                        # Let the user recover text without copying it to disk or stderr.
+                    if failed and (startup.server_failure or app.startup_has_input()):
                         app.show_startup_failure()
                     else:
                         app.exit("startup_error" if failed else None)
                     await startup.task
             finally:
                 startup.stop_capture()
+                # Preserve redirected diagnostics, but don't dump a second copy
+                # onto the shell after the user dismisses the fullscreen error.
+                if (
+                    failed
+                    and startup.server_failure
+                    and (not app.is_startup_failed or not is_tty_stream(sys.stderr))
+                ):
+                    errors.append(startup.server_failure.message)
                 if failed and errors:
                     # The CLI may already have reported the error to Rich
                     # and raised SystemExit while the alternate screen was up.

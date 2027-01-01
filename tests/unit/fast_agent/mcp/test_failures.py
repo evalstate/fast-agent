@@ -13,7 +13,34 @@ from fast_agent.mcp.failures import (
     classify_mcp_failure,
     redact_mcp_failure_text,
     render_mcp_failure,
+    startup_failure_diagnostic,
 )
+
+
+def test_startup_warning_keeps_nested_errors_and_stderr_in_the_inspector() -> None:
+    error = ServerInitializationError(
+        "Could not connect",
+        "ConnectError: connection refused\nCaused by: connection refused",
+    )
+    summary, details = startup_failure_diagnostic(error)
+    assert summary == "ConnectError: connection refused"
+    assert "Caused by:" in details
+
+    error = ServerInitializationError(
+        "Timed out",
+        "No MCP handshake completed within 15.0s. Try a longer timeout.",
+        stdio_stderr="Recent stderr:\n  Downloading package; api_key=secret",
+    )
+    error.__cause__ = TimeoutError()
+    summary, details = startup_failure_diagnostic(error)
+    assert "15.0s" in summary and "Downloading" not in summary
+    assert "Downloading" in details and "secret" not in details
+
+    error = ServerInitializationError("Startup timed out after 10s", "Try a longer timeout.")
+    error.__cause__ = TimeoutError()
+    summary, details = startup_failure_diagnostic(error)
+    assert summary == "Startup timed out after 10s"
+    assert "Try a longer timeout" in details
 
 
 def test_oauth_failure_uses_typed_cause_and_redacts_target() -> None:

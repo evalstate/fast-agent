@@ -14,6 +14,7 @@ from typing import (
 
 from rich.text import Text
 
+from fast_agent.commands.mcp_command_intents import mcp_server_command
 from fast_agent.commands.results import CommandOutcome
 from fast_agent.mcp.connect_targets import (
     McpConnectMode,
@@ -28,8 +29,11 @@ from fast_agent.mcp.failures import (
     MCPFailureSurface,
     classify_mcp_failure,
     render_mcp_failure,
+    startup_failure_diagnostic,
 )
 from fast_agent.mcp.mcp_aggregator import MCPAttachOptions, MCPAttachResult, MCPDetachResult
+from fast_agent.mcp.server_lifecycle import ServerPhase, server_inventory_for
+from fast_agent.mcp.stdio_startup import STDIO_STARTUP_TIMEOUT_SECONDS
 from fast_agent.mcp.tasks_extension import server_supports_tasks
 from fast_agent.tools.tool_surface import CachedToolSurfaceProvider, ToolSurfaceProvider
 from fast_agent.utils.commandline import join_commandline
@@ -41,6 +45,7 @@ if TYPE_CHECKING:
     from fast_agent.commands.context import CommandContext
     from fast_agent.config import MCPServerSettings
     from fast_agent.mcp.oauth_client import OAuthEvent
+    from fast_agent.mcp.server_lifecycle import ServerInventory
     from fast_agent.tools.tool_surface import ToolSurface
 
 
@@ -139,10 +144,6 @@ def _resolve_configured_source_from_context(
     if server_config is None:
         return None
     return _describe_server_config_source(server_config)
-
-
-def _mcp_server_command(action: str, server_name: str) -> str:
-    return join_commandline(["/mcp", action, server_name], syntax="posix")
 
 
 def _configured_connect_server(
@@ -388,6 +389,10 @@ def _agent_has_tool_cache_tags(
     return False
 
 
+def _server_inventory(ctx: CommandContext | None, agent_name: str) -> ServerInventory | None:
+    return server_inventory_for(ctx.agent_provider._agent(agent_name)) if ctx else None
+
+
 async def handle_mcp_list(
     ctx: "CommandContext | None" = None,
     *,
@@ -395,11 +400,22 @@ async def handle_mcp_list(
     agent_name: str,
 ) -> CommandOutcome:
     outcome = CommandOutcome()
-    attached = await manager.list_attached_mcp_servers(agent_name)
-    try:
-        detached = await manager.list_configured_detached_mcp_servers(agent_name)
-    except Exception:
-        detached = []
+    inventory = _server_inventory(ctx, agent_name)
+    if inventory is None:
+        attached = await manager.list_attached_mcp_servers(agent_name)
+        failed_names = []
+        try:
+            detached = await manager.list_configured_detached_mcp_servers(agent_name)
+        except Exception:
+            detached = []
+    else:
+        attached = [
+            s.label
+            for s in inventory.servers
+            if s.phase in (ServerPhase.ATTACHED, ServerPhase.PROVIDER)
+        ]
+        failed_names = [s.label for s in inventory.servers if s.failure]
+        detached = sorted(s.label for s in inventory.attachable)
 
     if not attached:
         outcome.add_message("No MCP servers attached.", channel="warning", right_info="mcp")
@@ -417,6 +433,15 @@ async def handle_mcp_list(
                 agent_name=agent_name,
             )
 
+    if failed_names:
+        outcome.add_message(
+            "Failed MCP connections: "
+            + ", ".join(sorted(failed_names))
+            + ". See /mcp for details.",
+            channel="warning",
+            right_info="mcp",
+            agent_name=agent_name,
+        )
     if detached:
         outcome.add_message(
             "Configured but detached: " + ", ".join(detached),
@@ -436,11 +461,17 @@ async def handle_mcp_attach(
     server_name: str,
 ) -> CommandOutcome:
     outcome = CommandOutcome()
-    source = _resolve_configured_source_from_context(ctx, server_name)
+    inventory = _server_inventory(ctx, agent_name)
+    try:
+        key = inventory.attachment_key(server_name) if inventory else server_name
+    except ValueError as exc:
+        outcome.add_message(str(exc), channel="warning", right_info="mcp", agent_name=agent_name)
+        return outcome
+    source = _resolve_configured_source_from_context(ctx, key)
     try:
         result = await manager.attach_mcp_server(
             agent_name,
-            server_name,
+            key,
             server_config=None,
         )
     except Exception as exc:
@@ -460,7 +491,7 @@ async def handle_mcp_attach(
         return outcome
 
     if result.already_attached:
-        reconnect_command = _mcp_server_command("reconnect", server_name)
+        reconnect_command = mcp_server_command("reconnect", server_name)
         outcome.add_message(
             (
                 f"MCP server '{server_name}' is already attached via {result.transport}. "
@@ -544,7 +575,9 @@ def _default_connect_timeout_seconds(
 ) -> float:
     # OAuth-backed URL servers often need additional non-callback time for
     # metadata discovery and token exchange after the browser callback.
-    return 30.0 if (mode == "url" and trigger_oauth is not False) else 10.0
+    if mode == "url":
+        return 30.0 if trigger_oauth is not False else 10.0
+    return STDIO_STARTUP_TIMEOUT_SECONDS
 
 
 def _connect_server_config(
@@ -876,26 +909,37 @@ async def _execute_connect_plan(
 
 
 async def handle_mcp_disconnect(
-    ctx,
+    ctx: CommandContext | None,
     *,
     manager: McpRuntimeManager,
     agent_name: str,
     server_name: str,
 ) -> CommandOutcome:
-    del ctx
     outcome = CommandOutcome()
+    inventory = _server_inventory(ctx, agent_name)
     try:
-        result = await manager.detach_mcp_server(agent_name, server_name)
+        key = inventory.connection_key(server_name) if inventory else server_name
+    except ValueError as exc:
+        outcome.add_message(str(exc), channel="warning", right_info="mcp", agent_name=agent_name)
+        return outcome
+    try:
+        result = await manager.detach_mcp_server(agent_name, key) if key is not None else None
     except Exception as exc:
         outcome.add_message(f"Failed to disconnect MCP server: {exc}", channel="error")
         return outcome
 
-    if not result.detached:
+    if result is None or not result.detached:
         outcome.add_message(
             f"MCP server '{server_name}' was not attached.",
             channel="warning",
             right_info="mcp",
             agent_name=agent_name,
+        )
+        return outcome
+
+    if inventory and key and inventory.failure(key):
+        outcome.add_message(
+            f"Dismissed failed MCP server '{server_name}'.", right_info="mcp", agent_name=agent_name
         )
         return outcome
 
@@ -921,25 +965,30 @@ async def handle_mcp_reconnect(
     manager: McpRuntimeManager,
     agent_name: str,
     server_name: str,
-    attached_keys: tuple[str, ...] | None = None,
+    selected: bool = False,
 ) -> CommandOutcome:
     outcome = CommandOutcome()
+    inventory = _server_inventory(ctx, agent_name)
+    if inventory is not None:
+        try:
+            key = inventory.connection_key(server_name, selected=selected)
+        except ValueError as exc:
+            outcome.add_message(
+                str(exc), channel="warning", right_info="mcp", agent_name=agent_name
+            )
+            return outcome
+    else:
+        try:
+            attached = await manager.list_attached_mcp_servers(agent_name)
+        except Exception as exc:
+            outcome.add_message(f"Failed to list attached MCP servers: {exc}", channel="error")
+            return outcome
+        key = server_name if server_name in attached else None
 
-    try:
-        # Inspector selections carry registry keys, not the manager's display names.
-        attached_servers = (
-            attached_keys
-            if attached_keys is not None
-            else await manager.list_attached_mcp_servers(agent_name)
-        )
-    except Exception as exc:
-        outcome.add_message(f"Failed to list attached MCP servers: {exc}", channel="error")
-        return outcome
-
-    if server_name not in attached_servers:
+    if key is None:
         configured = await manager.list_configured_detached_mcp_servers(agent_name)
         if server_name in configured:
-            attach_command = _mcp_server_command("attach", server_name)
+            attach_command = mcp_server_command("attach", server_name)
             outcome.add_message(
                 (
                     f"MCP server '{server_name}' is configured but not attached. "
@@ -964,19 +1013,26 @@ async def handle_mcp_reconnect(
     try:
         result = await manager.attach_mcp_server(
             agent_name,
-            server_name,
+            key,
             server_config=None,
             options=MCPAttachOptions(force_reconnect=True),
         )
     except Exception as exc:
-        outcome.add_message(f"Failed to reconnect MCP server: {exc}", channel="error")
+        current = _server_inventory(ctx, agent_name)
+        saved = current.failure(key) if current else None
+        # An aborted retry may have restored an older diagnostic.
+        if saved and (not inventory or saved is not inventory.failure(key)):
+            reason = saved.summary
+        else:
+            reason = startup_failure_diagnostic(exc)[1]
+        outcome.add_message(f"Failed to reconnect MCP server: {reason}", channel="error")
         return outcome
 
     tools_via_search = await _server_tools_via_search(
         ctx, agent_name=agent_name, server_name=result.server_name
     )
     summary = _format_connect_summary(
-        server_name=server_name,
+        server_name=inventory.label(key) if inventory else result.server_name,
         verb="reconnected",
         counts=_mcp_attach_counts(result),
         reconnected=True,

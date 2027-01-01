@@ -14,14 +14,17 @@ from fast_agent.integrations.program_resume import (
     report_program_resume_session,
 )
 from fast_agent.llm.model_display_name import format_model_display_name
+from fast_agent.llm.pricing import aggregate_priced_attempts
 from fast_agent.session import extract_session_title
 from fast_agent.ui.context_usage_display import format_compact_context_usage_percent
+from fast_agent.ui.cost_display import format_cost
 from fast_agent.utils.count_display import format_compact_count
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from fast_agent.interfaces import AgentProtocol
+    from fast_agent.llm.usage_tracking import UsageAccumulator
     from fast_agent.session import Session, SessionManager, SessionSnapshot
 
 _PROMPT_LIMIT = 200
@@ -67,11 +70,10 @@ def _reported_model(agent: "AgentProtocol | None", configured_model: object) -> 
 
 
 def _usage_metadata(
-    agent: "AgentProtocol | None",
+    usage: "UsageAccumulator | None",
     *,
     model: str | None,
 ) -> tuple[str | None, str | None]:
-    usage = agent.usage_accumulator if agent is not None else None
     context_percentage = (
         format_compact_context_usage_percent(usage.context_usage_percentage)
         if usage is not None
@@ -84,10 +86,10 @@ def _usage_metadata(
 
     if usage is None:
         return context_usage, None
-    costs = [turn.cost_usd for turn in usage.turns]
-    if costs and all(cost is not None for cost in costs):
-        total_cost_usd = sum(cost for cost in costs if cost is not None)
-        return context_usage, f"${total_cost_usd:.4f}"
+    # The sidebar has room for one total; don't present a partial price as the full cost.
+    price = aggregate_priced_attempts(usage.turns)
+    if price.cost_usd is not None and not price.unpriced_calls:
+        return context_usage, format_cost(price.cost_usd, price.status, price.is_approx)
 
     summary = usage.summary
     token_parts: list[str] = []
@@ -151,7 +153,8 @@ def report_session(
     model = _reported_model(agent, extras.get("model"))
     forked_from = snapshot.continuation.lineage.forked_from if snapshot is not None else None
     display_title, prompt = _session_presentation(snapshot)
-    context_usage, token_usage = _usage_metadata(agent, model=model)
+    usage = agent.usage_accumulator if agent is not None else None
+    context_usage, token_usage = _usage_metadata(usage, model=model)
     report_session_metadata(
         session_id=session.session_id if session is not None else None,
         title=display_title,
@@ -161,6 +164,7 @@ def report_session(
         forked_from=forked_from if isinstance(forked_from, str) else None,
         context_usage=context_usage,
         token_usage=token_usage,
+        provider_attempts=len(usage.turns) if usage is not None else None,
         prompt=prompt,
     )
 

@@ -25,6 +25,7 @@ from fast_agent.commands.shared_command_intents import (
 from fast_agent.llm.model_selection import ModelSelectionCatalog
 from fast_agent.mcp.common import SEP as MCP_TOOL_SEP
 from fast_agent.mcp.connect_targets import mcp_connect_flag_descriptions
+from fast_agent.mcp.server_lifecycle import server_inventory_for
 from fast_agent.types.view_mode import VIEW_MODES
 from fast_agent.utils.commandline import join_commandline, split_commandline
 from fast_agent.utils.text import starts_with_casefold, strip_casefold
@@ -278,17 +279,27 @@ def _attached_mcp_servers_for_completion(completer: "AgentCompleter") -> list[st
     return []
 
 
-def _complete_attached_mcp_servers(completer: "AgentCompleter", partial: str) -> list[Completion]:
-    attached = _attached_mcp_servers_for_completion(completer)
+def _complete_mcp_connections(
+    completer: "AgentCompleter", partial: str, *, include_failed: bool = True
+) -> list[Completion]:
+    inventory = server_inventory_for(completer._current_agent_object())
+    if inventory is not None:
+        targets = [
+            (server.label, server.key, server.failure is not None)
+            for server in inventory.reconnectable
+            if include_failed or not server.failure
+        ]
+    else:
+        targets = [(name, name, False) for name in _attached_mcp_servers_for_completion(completer)]
     return [
         Completion(
-            server,
+            join_commandline([label], syntax="posix"),
             start_position=-len(partial),
-            display=server,
-            display_meta="attached mcp server",
+            display=label,
+            display_meta="connection failed" if failed else "attached mcp server",
         )
-        for server in attached
-        if starts_with_casefold(server, partial)
+        for label, key, failed in targets
+        if starts_with_casefold(label, partial) or starts_with_casefold(key, partial)
     ]
 
 
@@ -1214,7 +1225,7 @@ def _mcp_cache_completions(completer: "AgentCompleter", remainder: str) -> list[
             )
     elif action.casefold() not in ("refresh", "clear"):
         return []
-    return _complete_attached_mcp_servers(completer, partial)
+    return _complete_mcp_connections(completer, partial, include_failed=False)
 
 
 def _mcp_prefix_completion(
@@ -1223,10 +1234,13 @@ def _mcp_prefix_completion(
     text_lower: str,
 ) -> list[Completion] | None:
     for prefix, completion_fn in (
-        ("/mcp attach ", lambda owner, partial: owner._complete_configured_mcp_servers(partial)),
+        (
+            "/mcp attach ",
+            lambda owner, partial: owner._complete_configured_mcp_servers(partial, use_labels=True),
+        ),
         ("/mcp cache ", _mcp_cache_completions),
-        ("/mcp disconnect ", _complete_attached_mcp_servers),
-        ("/mcp reconnect ", _complete_attached_mcp_servers),
+        ("/mcp disconnect ", _complete_mcp_connections),
+        ("/mcp reconnect ", _complete_mcp_connections),
         ("/mcp connect ", _mcp_connect_completions),
         (
             "/connect ",

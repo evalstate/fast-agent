@@ -200,6 +200,7 @@ def _delegated_entry(
     *,
     running: bool = False,
     count: int = 1,
+    harness: str | None = None,
 ) -> DelegatedReceiptEntry:
     from fast_agent.ui.live.model import DelegatedReceiptEntry
 
@@ -217,6 +218,7 @@ def _delegated_entry(
         output_tokens=totals.output_tokens,
         running=running,
         count=count,
+        harness=harness,
     )
 
 
@@ -255,12 +257,21 @@ def build_turn_summary(
     all_hc: list[TurnUsage] = []
     hc_entries: list[DelegatedReceiptEntry] = []
     for child in hc_children:
+        # An identified session with no readable usage gets one row, not a
+        # fictitious free call or a permanent entry on every subsequent turn.
+        unavailable = (
+            child.harness is not None
+            and not child.attempts
+            and child.child_session_id not in watermark.hc_attempt_counts
+        )
         delta = watermark.delta(child.child_session_id, child.attempts, advance=advance_watermark)
         hc_delta.extend(delta)
         all_hc.extend(child.attempts)
-        if delta or child.running:
+        if delta or child.running or unavailable:
             hc_entries.append(
-                _delegated_entry("hc", child.display_name, delta, running=child.running)
+                _delegated_entry(
+                    "hc", child.display_name, delta, running=child.running, harness=child.harness
+                )
             )
     hc_entries.sort(key=lambda entry: (not entry.running, -(entry.cost_usd or 0.0), entry.name))
 

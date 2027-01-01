@@ -22,6 +22,7 @@ from fast_agent.ui.context_usage_display import (
     resolve_context_severity,
 )
 from fast_agent.utils.links import parse_link_uri
+from fast_agent.utils.text import sanitize_display_text as sanitize_display_text
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -436,31 +437,11 @@ def truncate_text_cells(text: Text, max_cells: int, *, ellipsis: str = "…") ->
     return copied
 
 
-_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])")
-
-
 def sanitize_osc_text(value: str) -> str:
     """Strip C0, DEL, and C1 control bytes so untrusted text can never inject OSC/CSI."""
     return "".join(
         ch for ch in value if ord(ch) >= 0x20 and ord(ch) != 0x7F and not (0x80 <= ord(ch) <= 0x9F)
     )
-
-
-def sanitize_display_text(value: str, *, preserve_newlines: bool = True, tab_size: int = 4) -> str:
-    """Strip untrusted ANSI escapes, CR, C0, DEL, and C1 controls at payload boundaries."""
-    if not value:
-        return ""
-    cleaned = _ANSI_ESCAPE_RE.sub("", value.replace("\r\n", "\n").replace("\r", "\n"))
-    if tab_size > 0 and "\t" in cleaned:
-        cleaned = cleaned.expandtabs(tab_size)
-    out: list[str] = []
-    for ch in cleaned:
-        code = ord(ch)
-        if ch == "\n":
-            out.append("\n" if preserve_newlines else " ")
-        elif code >= 0x20 and code != 0x7F and not (0x80 <= code <= 0x9F):
-            out.append(ch)
-    return "".join(out)
 
 
 def format_osc8_link(uri: str, label: str) -> str:

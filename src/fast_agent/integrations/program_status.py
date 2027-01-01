@@ -84,9 +84,8 @@ class ProgramStatusReporter:
         self._context: str | None = None
         self._usage: str | None = None
         self._plugin_usage: str | None = None
-        self._metadata: tuple[str | None, str | None, str | None, str | None, str | None] | None = (
-            None
-        )
+        self._usage_owner: tuple[str | None, str | None] | None = None
+        self._provider_attempts: int | None = None
         self._last_sequence: str | None = None
         self._last_window_title: str = ""
 
@@ -122,15 +121,19 @@ class ProgramStatusReporter:
         context_usage: str | None,
         token_usage: str | None,
         agent_name: str | None = None,
+        provider_attempts: int | None = None,
     ) -> None:
-        metadata = (session_id, title, context_usage, token_usage, agent_name)
-        if metadata == self._metadata:
-            return
-        if self._metadata is not None and (
-            session_id != self._metadata[0] or agent_name != self._metadata[4]
-        ):
+        # A post-turn plugin summary belongs to this agent's completed attempts.
+        # Refreshing the title or context must not erase it, but new usage must.
+        owner = (session_id, agent_name)
+        if self._usage_owner is not None and owner != self._usage_owner:
             self._plugin_usage = None
-        self._metadata = metadata
+            self._provider_attempts = None
+        self._usage_owner = owner
+        if provider_attempts is not None:
+            if self._provider_attempts is not None and provider_attempts != self._provider_attempts:
+                self._plugin_usage = None
+            self._provider_attempts = provider_attempts
         self._title = title
         self._context = context_usage
         self._usage = token_usage
@@ -171,8 +174,6 @@ class ProgramStatusReporter:
     def _emit(self, *, force: bool = False) -> None:
         if not self._active:
             return
-        # A refreshed title/context/token count must not erase plugin pricing.
-        # Keep the last completed-turn projection until replaced or the session changes.
         usage = self._plugin_usage or self._usage
         queued = f"{self._queued} queued" if self._queued else None
         message = (
