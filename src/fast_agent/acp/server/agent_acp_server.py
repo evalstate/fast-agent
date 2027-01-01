@@ -268,15 +268,6 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         Negotiates protocol version and advertises capabilities.
         """
         try:
-            # ACP version negotiation: respond with the client's version when supported,
-            # otherwise with the latest protocol version we support (see InitializeResponse).
-            negotiated_version = (
-                protocol_version if protocol_version == PROTOCOL_VERSION else PROTOCOL_VERSION
-            )
-
-            # Store negotiated protocol version
-            self._protocol_version = negotiated_version
-
             # Store client info
             if client_info:
                 self._client_info = {
@@ -375,7 +366,8 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
             ]
 
             response = InitializeResponse(
-                protocol_version=negotiated_version,
+                # We implement a single ACP version, even when the client requests a newer one.
+                protocol_version=PROTOCOL_VERSION,
                 agent_capabilities=agent_capabilities,
                 agent_info=agent_info,
                 auth_methods=auth_methods,
@@ -387,6 +379,7 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
                 protocol_version=response.protocol_version,
             )
 
+            self._protocol_version = response.protocol_version
             self._initialized = True
             return response
         except Exception as e:

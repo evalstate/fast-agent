@@ -103,24 +103,23 @@ async def test_initialize_does_not_advertise_mcp_servers_without_mcp_agents() ->
 
 
 @pytest.mark.asyncio
-async def test_initialize_keeps_supported_protocol_version() -> None:
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"protocolVersion": 0},
+        {"protocolVersion": PROTOCOL_VERSION},
+        {"protocolVersion": 2, "info": {"name": "editor", "version": "1"}, "capabilities": {}},
+    ],
+)
+async def test_initialize_reports_supported_protocol_version(params: dict[str, Any]) -> None:
     server = _build_server(_build_instance(["main"]))
+    router = build_agent_router(server, use_unstable_protocol=True)
 
-    response = await server.initialize(protocol_version=PROTOCOL_VERSION)
+    response = await router("initialize", params, is_notification=False)
 
     assert response.protocol_version == PROTOCOL_VERSION
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("requested_version", [0, PROTOCOL_VERSION + 1])
-async def test_initialize_negotiates_down_to_supported_protocol_version(
-    requested_version: int,
-) -> None:
-    server = _build_server(_build_instance(["main"]))
-
-    response = await server.initialize(protocol_version=requested_version)
-
-    assert response.protocol_version == PROTOCOL_VERSION
+    assert response.agent_info is not None
+    assert response.agent_capabilities is not None
 
 
 def test_build_history_updates_maps_supported_message_roles() -> None:
