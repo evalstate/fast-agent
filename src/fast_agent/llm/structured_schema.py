@@ -94,18 +94,3 @@ def load_structured_schema_source(
         return load_pydantic_model(schema_model)
     assert json_schema is not None
     return load_json_schema_file(json_schema)
-
-
-def resolve_local_ref(root: dict[str, Any], ref: str) -> Any:
-    if not ref.startswith("#/"):
-        return None
-
-    target: Any = root
-    for part in ref[2:].split("/"):
-        if not isinstance(target, dict):
-            return None
-        key = part.replace("~1", "/").replace("~0", "~")
-        if key not in target:
-            return None
-        target = target[key]
-    return target

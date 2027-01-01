@@ -131,28 +131,6 @@ def scan_agent_card_directory(
     )
 
 
-def scan_agent_card_path(
-    path: Path,
-    *,
-    server_names: set[str] | None = None,
-    extra_agent_names: set[str] | None = None,
-) -> list[AgentCardScanResult]:
-    path = path.expanduser()
-    if path.is_dir():
-        return scan_agent_card_directory(
-            path,
-            server_names=server_names,
-            extra_agent_names=extra_agent_names,
-        )
-    if not path.exists() or not is_agent_card_path(path):
-        return []
-    return _scan_agent_card_files(
-        [path],
-        server_names=server_names,
-        extra_agent_names=extra_agent_names,
-    )
-
-
 def _replace_scan_errors(
     entry: AgentCardScanResult,
     errors: list[str],

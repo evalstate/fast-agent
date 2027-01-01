@@ -335,10 +335,6 @@ def _resolve_enabled_plugin_dir(*, destination_root: Path, name: str) -> Path:
     return direct_dir
 
 
-def check_plugin_updates(*, destination_root: Path) -> list[PluginUpdateInfo]:
-    return check_plugin_updates_in_roots(destination_roots=(destination_root,))
-
-
 def check_plugin_updates_in_roots(
     *,
     destination_roots: Sequence[Path],

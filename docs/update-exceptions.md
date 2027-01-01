@@ -27,6 +27,23 @@ When upgrading any dependency listed below:
 
 ---
 
+## `typer`
+
+- **Lazy commands and omitted `go` (`src/fast_agent/cli/main.py`, `src/fast_agent/cli/routing.py`)**:
+  Typer 0.35.0 uses its vendored `typer._click` command/context types. The
+  root registers help-only commands for lazy help and typo suggestions, then
+  resolves the selected Typer app once. Routing and terminal resume replay use
+  `TyperOption` spellings, flag/count behavior and `nargs` to skip literal values.
+  Typer still requires a value for a non-flag option, so `go` expands bare
+  `--model`, `--models` and `--resume` before parsing.
+  - On upgrade, recheck the group/command `parse_args` and `get_command` hooks,
+    help and suggestions, and whether optional values are supported natively.
+    Run `tests/unit/fast_agent/commands/test_cli_main_routing.py`,
+    `tests/unit/fast_agent/cli/test_lazy_root_help.py` and
+    `tests/unit/fast_agent/integrations/test_program_resume.py`.
+
+---
+
 ## `rich`
 
 - **Reusing the progress display (`src/fast_agent/ui/progress/display.py`)**
@@ -494,13 +511,12 @@ Upgrade `mcp[skills]` and `mcp-types` together.
     a public strict-modern mode. Before adding extensions with lifespan hooks,
     compare the SDK's `_start_extensions()` and per-request error handling
     with this custom entry path; selecting a fixed version skips discovery.
-- **Server session connection & cleanup hooks (`src/fast_agent/mcp/server/harness_adapter.py`, `src/fast_agent/mcp/server/instance_lease_pool.py`)**
+- **Server session connection & cleanup hooks (`src/fast_agent/mcp/server/harness_adapter.py`)**
   - `harness_adapter.py` reads `call._ctx.request_context.session._connection`
-    for per-connection server session identity; `instance_lease_pool.py` pushes
-    cleanup callbacks onto `session._exit_stack`.
-  - Check on upgrade: verify `ServerSession._connection` and
-    `ServerSession._exit_stack` or switch to public server-session lifecycle
-    hooks when added.
+    for per-connection server session identity and pushes cleanup callbacks onto
+    `connection.exit_stack`.
+  - Check on upgrade: verify `ServerSession._connection` and its `exit_stack`
+    or switch to public server-session lifecycle hooks when added.
 
 - **Hydrated tool listing seeding (`src/fast_agent/mcp/client_connection.py`)**
   - `MCPClientConnection.seed_tool_listing()` calls the private

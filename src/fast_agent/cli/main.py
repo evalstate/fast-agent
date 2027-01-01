@@ -13,7 +13,7 @@ import os
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, NamedTuple
 
 import typer
 import typer.main
@@ -22,81 +22,77 @@ from typer._click.formatting import HelpFormatter
 from typer.core import TyperCommand
 
 from fast_agent.cli.command_support import ensure_context_object
-from fast_agent.cli.constants import (
-    normalize_convenience_flag_args,
-    normalize_model_flag_args,
-    normalize_resume_flag_args,
-    option_value_step,
-)
 from fast_agent.cli.display import print_section_header
 from fast_agent.cli.home_helpers import resolve_workspace_and_home_options
 from fast_agent.cli.prompt_argument_hint import PromptArgumentHintGroup
+from fast_agent.cli.routing import expand_serve_alias, option_arities, option_arity, root_prefix
 from fast_agent.cli.shared_options import CommonAgentOptions, apply_agent_profile
-from fast_agent.cli.terminal import Application
 from fast_agent.cli.update_check import (
     check_for_update_notice,
     default_plugin_roots,
     should_run_update_check,
 )
 from fast_agent.constants import FAST_AGENT_SHELL_CHILD_ENV
+from fast_agent.ui.console import SurrogateSafeConsole
 from fast_agent.ui.console import console as shared_console
 
-LAZY_SUBCOMMANDS: dict[str, str] = {
-    "go": "fast_agent.cli.commands.go:app",
-    "local": "fast_agent.cli.commands.go:local_app",
-    "serve": "fast_agent.cli.commands.serve:app",
-    "acp": "fast_agent.cli.commands.acp:app",
-    "scaffold": "fast_agent.cli.commands.setup:app",
-    "check": "fast_agent.cli.commands.check_config:app",
-    "cards": "fast_agent.cli.commands.cards:app",
-    "plugins": "fast_agent.cli.commands.plugins:app",
-    "skills": "fast_agent.cli.commands.skills:app",
-    "config": "fast_agent.cli.commands.config:app",
-    "model": "fast_agent.cli.commands.model:app",
-    "auth": "fast_agent.cli.commands.auth:app",
-    "session": "fast_agent.cli.commands.session:app",
-    "batch": "fast_agent.cli.commands.batch:app",
-    "quickstart": "fast_agent.cli.commands.quickstart:app",
-    "bootstrap": "fast_agent.cli.commands.quickstart:app",
-    "demo": "fast_agent.cli.commands.demo:app",
-    "discover": "fast_agent.cli.commands.discover:app",
-    "export": "fast_agent.cli.commands.export:app",
-}
 
-LAZY_SUBCOMMAND_HELP: dict[str, str] = {
-    "acp": "Start fast-agent as an ACP stdio server (convenience wrapper for 'serve --transport acp').",
-    "auth": "Inspect and manage provider and MCP credentials.",
-    "batch": "Run batch processing jobs.",
-    "bootstrap": "Create fast-agent quickstarts",
-    "cards": "Manage card packs (list/add/remove/update/publish).",
-    "check": "Check and diagnose FastAgent configuration",
-    "config": "Configure fast-agent settings interactively.",
-    "demo": "Demo commands for UI features.",
-    "discover": "Discover MCP servers, skills, docs, agents, and registries from a URL or ARD search.",
-    "export": "Export persisted session traces.",
-    "go": "Run an interactive agent directly from the command line without creating an agent.py file",
-    "local": "Connect directly to a running local llama.cpp server (shorthand for 'go --local')",
-    "model": "Interactive model reference setup.",
-    "plugins": "Manage command plugins (list/add/remove/update).",
-    "quickstart": "Create fast-agent quickstarts",
-    "scaffold": "Initialize a new FastAgent project with configuration files and example agent.",
-    "serve": "Expose fast-agent to clients over MCP (http or stdio), ACP, or A2A, without writing an agent.py file",
-    "session": "Maintain persisted sessions.",
-    "skills": (
-        "Manage skills (list/available/search/add/remove/update). Add supports marketplace "
-        "selectors, GitHub URLs, GitHub paths, and local paths."
+class _CommandSpec(NamedTuple):
+    help: str
+    summary: str | None = None
+    module: str | None = None  # Defaults to the command name.
+    app: str = "app"
+
+
+# Welcome, root help and typo suggestions must not load the command modules.
+_COMMANDS = {
+    "go": _CommandSpec(
+        "Run an interactive agent directly from the command line without creating an agent.py file",
+        "Start an interactive session",
     ),
+    "local": _CommandSpec(
+        "Connect directly to a running local llama.cpp server (shorthand for 'go --local')",
+        "Connect to a local llama.cpp server",
+        module="go",
+        app="local_app",
+    ),
+    "serve": _CommandSpec(
+        "Expose fast-agent to clients over MCP (http or stdio), ACP, or A2A, without writing an agent.py file",
+        "Expose fast-agent over MCP, ACP or A2A",
+    ),
+    "acp": _CommandSpec(
+        "Start fast-agent as an ACP stdio server (convenience wrapper for 'serve --transport acp').",
+        "Start an ACP stdio server",
+    ),
+    "export": _CommandSpec("Export persisted session traces."),
+    "session": _CommandSpec("Maintain persisted sessions."),
+    "check": _CommandSpec("Check and diagnose FastAgent configuration", module="check_config"),
+    "cards": _CommandSpec("Manage card packs (list/add/remove/update/publish)."),
+    "plugins": _CommandSpec("Manage command plugins (list/add/remove/update)."),
+    "skills": _CommandSpec(
+        "Manage skills (list/available/search/add/remove/update). Add supports marketplace "
+        "selectors, GitHub URLs, GitHub paths, and local paths.",
+        "Manage skills (list/available/search/add/remove/update)",
+    ),
+    "config": _CommandSpec("Configure fast-agent settings interactively."),
+    "model": _CommandSpec("Interactive model reference setup."),
+    "auth": _CommandSpec("Inspect and manage provider and MCP credentials."),
+    "discover": _CommandSpec(
+        "Discover MCP servers, skills, docs, agents, and registries from a URL or ARD search.",
+        "Search for MCP servers, skills, docs and agents",
+    ),
+    "batch": _CommandSpec("Run batch processing jobs."),
+    "scaffold": _CommandSpec(
+        "Initialize a new FastAgent project with configuration files and example agent.",
+        "Create a project with configuration and an example agent",
+        module="setup",
+    ),
+    "quickstart": _CommandSpec("Create fast-agent quickstarts"),
+    "bootstrap": _CommandSpec("Create fast-agent quickstarts", module="quickstart"),
+    "demo": _CommandSpec("Demo commands for UI features."),
 }
 
 _ROOT_HELP_CONTEXT_KEY = "fast_agent_lazy_root_help"
-
-
-def _resolve_root_verbosity(*, verbose: bool, quiet: bool) -> int:
-    if verbose:
-        return 1
-    if quiet:
-        return -1
-    return 0
 
 
 def _installed_package_version(package_name: str) -> str:
@@ -108,52 +104,41 @@ def _installed_package_version(package_name: str) -> str:
 
 # TyperGroup overrides require vendored base types, not standalone Click types.
 class LazyGroup(PromptArgumentHintGroup):
-    lazy_subcommands: ClassVar[dict[str, str]] = {}
-    lazy_subcommand_help: ClassVar[dict[str, str]] = {}
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._pending = set(_COMMANDS)
+        for name, spec in _COMMANDS.items():
+            self.add_command(TyperCommand(name=name, help=spec.help))
 
     def parse_args(self, ctx: Context, args: list[str]) -> list[str]:
-        normalize_convenience_flag_args(args)
-        command_index = _first_root_command_index(args)
-        first_command = args[command_index] if command_index is not None else None
-        if first_command == "local" and command_index is not None:
-            args[command_index : command_index + 1] = ["go", "--local"]
-            first_command = "go"
-        elif first_command not in self.lazy_subcommands:
-            local_flag_index = _find_option_index(args, "--local")
-            if local_flag_index is not None:
-                args.insert(local_flag_index, "go")
-                first_command = "go"
-        if first_command == "go":
-            normalize_resume_flag_args(args)
-            normalize_model_flag_args(args)
+        # Only the first token after root options can select a command. Never
+        # search the arguments of an explicit command for go/serve switches.
+        prefix = root_prefix(args, option_arities(self))
+        if prefix is None:
+            return super().parse_args(ctx, args)
+        index, start_session = prefix
+        if index == len(args) and start_session:
+            args = [*args, "go"]
+        elif index < len(args):
+            first = args[index]
+            if first == "--serve" or first.startswith("--serve="):
+                args = args[:index] + expand_serve_alias(args[index:])
+            elif first.startswith("-") and first not in {"-", "--", *ctx.help_option_names}:
+                go = self.get_command(ctx, "go")
+                if go is not None and option_arity(first, option_arities(go)) is not None:
+                    args = [*args[:index], "go", *args[index:]]
         return super().parse_args(ctx, args)
 
-    def list_commands(self, ctx: Context) -> list[str]:
-        del ctx
-        return sorted(self.lazy_subcommands)
-
     def get_command(self, ctx: Context, cmd_name: str) -> Command | None:
-        if ctx.meta.get(_ROOT_HELP_CONTEXT_KEY) is True:
-            short_help = self.lazy_subcommand_help.get(cmd_name)
-            return TyperCommand(name=cmd_name, help=short_help) if short_help is not None else None
-        target = self.lazy_subcommands.get(cmd_name)
-        if not target:
-            return None
-        module_path, app_name = target.split(":", 1)
-        module = importlib.import_module(module_path)
-        typer_app = getattr(module, app_name)
-        command = typer.main.get_command(typer_app)
-        command.name = cmd_name
-        return command
-
-    def format_commands(self, ctx: Context, formatter: HelpFormatter) -> None:
-        rows = [
-            (command_name, self.lazy_subcommand_help[command_name])
-            for command_name in self.list_commands(ctx)
-        ]
-        if rows:
-            with formatter.section("Commands"):
-                formatter.write_dl(rows)
+        if cmd_name in self._pending and not ctx.meta.get(_ROOT_HELP_CONTEXT_KEY):
+            spec = _COMMANDS[cmd_name]
+            module = importlib.import_module(f"fast_agent.cli.commands.{spec.module or cmd_name}")
+            command = typer.main.get_command(getattr(module, spec.app))
+            # Reuse the same command for option discovery and invocation.
+            command.name = cmd_name
+            self.add_command(command)
+            self._pending.remove(cmd_name)
+        return super().get_command(ctx, cmd_name)
 
     def format_help(self, ctx: Context, formatter: HelpFormatter) -> None:
         ctx.meta[_ROOT_HELP_CONTEXT_KEY] = True
@@ -165,76 +150,43 @@ class LazyGroup(PromptArgumentHintGroup):
 
 app = typer.Typer(
     cls=LazyGroup,
-    help="Use `fast-agent go --help` for interactive shell arguments and options.",
-    add_completion=False,  # We'll add this later when we have more commands
+    subcommand_metavar="[COMMAND [ARGS]...]",
+    help=(
+        "Start a session with `fast-agent go`. You can omit `go` when passing run options. "
+        "See `fast-agent go --help`."
+    ),
+    context_settings={"help_option_names": ["-h", "--help"]},
+    add_completion=False,
 )
-LazyGroup.lazy_subcommands = LAZY_SUBCOMMANDS
-LazyGroup.lazy_subcommand_help = LAZY_SUBCOMMAND_HELP
 
 
-def _find_option_index(args: list[str], target: str) -> int | None:
-    index = 0
-    while index < len(args):
-        arg = args[index]
-        if arg == "--":
-            return None
-        if arg == target:
-            return index
-        index += option_value_step(args, index)
-    return None
-
-
-def _first_root_command_index(args: list[str]) -> int | None:
-    """Skip option values even when a profile or workspace is named like a command."""
-    index = 0
-    while index < len(args):
-        arg = args[index]
-        if arg == "--":
-            return index + 1 if index + 1 < len(args) else None
-        if not arg.startswith("-") or arg == "-":
-            return index
-        index += option_value_step(args, index)
-    return None
-
-
-# Shared application context
-application = Application()
-# Use shared console to match app-wide styling
-console = shared_console
-
-
-def show_welcome(update_notice: str | None = None) -> None:
-    """Show a welcome message with available commands, using new styling."""
+def show_welcome(
+    update_notice: str | None = None, *, verbose: bool = False, color: bool = True
+) -> None:
+    """Show the command overview without importing any of the agents."""
     from rich.table import Table
 
+    console = (
+        shared_console
+        if color
+        else SurrogateSafeConsole(color_system=None, stderr=shared_console.stderr)
+    )
     header_title = f"fast-agent v{_installed_package_version('fast-agent-mcp')}"
     print_section_header(console, header_title, color="blue")
 
-    # Commands list (no boxes), matching updated check styling
     table = Table(show_header=True, box=None)
     table.add_column("Command", style="green", header_style="bold bright_white")
     table.add_column("Description", header_style="bold bright_white")
-
-    table.add_row("[bold]go[/bold]", "Start an interactive session")
-    table.add_row("go -x", "Start an interactive session with a local shell tool")
-    table.add_row("[bold]serve[/bold]", "Expose fast-agent over MCP (http/stdio) or ACP")
-    table.add_row(
-        "[bold]acp[/bold]", "Start fast-agent as an ACP stdio server (for Zed, Toad, etc.)"
-    )
-    table.add_row("[bold]export[/bold]", "Export a persisted session trace")
-    table.add_row("session", "Maintain persisted sessions")
-    table.add_row("check", "Show current configuration")
-    table.add_row("cards", "Manage card packs (list/add/remove/update/publish)")
-    table.add_row("plugins", "Manage command plugins (list/add/remove/update)")
-    table.add_row("skills", "Manage skills (list/available/search/add/remove/update)")
-    table.add_row("config", "Configure settings interactively (shell, model)")
-    table.add_row("auth", "Manage OAuth tokens in the OS keyring for MCP servers")
-    table.add_row("batch", "Run batch processing jobs")
-    table.add_row("scaffold", "Create agent template and configuration")
-    table.add_row("quickstart", "Create example applications (workflow, researcher, etc.)")
-    table.add_row("demo", "Run local UI demos (no model calls)")
-
+    for name, spec in _COMMANDS.items():
+        if name == "bootstrap" and not verbose:
+            continue  # Legacy alias for quickstart.
+        label = f"[bold]{name}[/bold]" if name in {"go", "serve", "acp", "export"} else name
+        table.add_row(label, spec.help if verbose else spec.summary or spec.help)
     console.print(table)
+    console.print(
+        "Use [cyan]fast-agent go --help[/cyan] for run options. "
+        "You can omit [cyan]go[/cyan] with options such as [cyan]-x[/cyan] or [cyan]-m TEXT[/cyan]."
+    )
 
     if update_notice:
         console.print()
@@ -248,9 +200,15 @@ def show_welcome(update_notice: str | None = None) -> None:
 @app.callback(invoke_without_command=True)
 def main(
     ctx: typer.Context,
-    verbose: bool = typer.Option(False, "--verbose", "-v", help="Enable verbose mode"),
-    quiet: bool = typer.Option(False, "--quiet", "-q", help="Disable output"),
-    color: bool = typer.Option(True, "--color/--no-color", help="Enable/disable color output"),
+    verbose: bool = typer.Option(
+        False, "--verbose", "-v", help="Show full command descriptions in the overview"
+    ),
+    quiet: bool = typer.Option(
+        False, "--quiet", "-q", help="For go, print plain replies or just the one-shot output"
+    ),
+    color: bool = typer.Option(
+        True, "--color/--no-color", help="Enable/disable color in the command overview"
+    ),
     agent_profile: str | None = CommonAgentOptions.agent_profile(),
     version: bool = typer.Option(False, "--version", help="Show version and exit"),
     no_update_check: bool = typer.Option(
@@ -258,16 +216,8 @@ def main(
         "--no-update-check",
         help="Skip startup network checks (fast-agent/plugin updates, recommended plugins)",
     ),
-    workspace: Path | None = typer.Option(
-        None,
-        "--workspace",
-        help="Override the workspace root; default home resolves under this directory",
-    ),
-    home: Path | None = typer.Option(
-        None,
-        "--home",
-        help="Use PATH as the fast-agent home itself (contains agent-cards/, sessions/, etc.)",
-    ),
+    workspace: Path | None = CommonAgentOptions.workspace(),
+    home: Path | None = CommonAgentOptions.home(),
 ) -> None:
     """fast-agent - Build effective agents using Model Context Protocol (MCP).
 
@@ -295,15 +245,6 @@ def main(
     context_payload["workspace"] = resolved_workspace
     context_payload["home"] = resolved_home
 
-    application.verbosity = _resolve_root_verbosity(verbose=verbose, quiet=quiet)
-    if not color:
-        # Recreate consoles without color when --no-color is provided
-        from fast_agent.ui.console import console as base_console
-        from fast_agent.ui.console import error_console as base_error_console
-
-        application.console = base_console.__class__(color_system=None)
-        application.error_console = base_error_console.__class__(color_system=None, stderr=True)
-
     update_notice: str | None = None
     if (
         not version
@@ -318,9 +259,9 @@ def main(
 
     # Handle version flag
     if version:
-        console.print(f"fast-agent-mcp v{_installed_package_version('fast-agent-mcp')}")
+        typer.echo(f"fast-agent-mcp v{_installed_package_version('fast-agent-mcp')}")
         raise typer.Exit()
 
     # Show welcome message if no command was invoked
     if ctx.invoked_subcommand is None:
-        show_welcome(update_notice=update_notice)
+        show_welcome(update_notice=update_notice, verbose=verbose, color=color)

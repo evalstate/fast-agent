@@ -1,3 +1,5 @@
+"""CLI routing contracts, exercised through the actual Typer app and console entry point."""
+
 from __future__ import annotations
 
 import sys
@@ -5,156 +7,136 @@ from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
 import pytest
-import typer.main
-from typer.core import TyperOption
 from typer.testing import CliRunner
 
 from fast_agent.cli import __main__ as cli_main
-from fast_agent.cli import constants as cli_constants
-from fast_agent.cli.__main__ import _first_positional_argument
+from fast_agent.cli.commands import acp, go, serve
+from fast_agent.cli.runtime.session_resume import resume_session_id
+from fast_agent.ui.live.stream_renderer import strip_ansi
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
+    from fast_agent.cli.runtime.run_request import AgentRunRequest
 
-@pytest.mark.parametrize(
-    ("arguments", "expected"),
-    [
-        (["--agent-profile", "serve", "go", "--help"], "go"),
-        (["--home", "demo", "demo", "--help"], "demo"),
-        (["--home", "demo", "--message", "hi"], None),
-        (["-m", "serve", "--help"], None),
-        (["--home=demo", "cards", "--help"], "cards"),
-        (["--", "demo"], "demo"),
-    ],
-)
-def test_first_positional_argument_skips_option_values(
-    arguments: list[str],
-    expected: str | None,
-) -> None:
-    assert _first_positional_argument(arguments) == expected
+    Launch = Callable[[list[str]], AgentRunRequest]
 
 
-@pytest.mark.parametrize(
-    ("argv", "expected"),
-    [
-        (
-            ["fast-agent", "--agent-profile", "serve", "--model", "kimi"],
-            ["fast-agent", "go", "--agent-profile", "serve", "--model", "kimi"],
-        ),
-        (
-            ["fast-agent", "--home", "demo", "--message", "hi", "--help"],
-            ["fast-agent", "go", "--home", "demo", "--message", "hi", "--help"],
-        ),
-        (
-            ["fast-agent", "-m", "serve", "--help"],
-            ["fast-agent", "go", "-m", "serve", "--help"],
-        ),
-        (
-            ["fast-agent", "-m", "hello", "-q", "--help"],
-            ["fast-agent", "go", "-m", "hello", "-q", "--help"],
-        ),
-        (
-            ["fast-agent", "--json-schema", "schema.json", "--message", "hello", "--help"],
-            ["fast-agent", "go", "--json-schema", "schema.json", "--message", "hello", "--help"],
-        ),
-        (
-            ["fast-agent", "--pack", "alpha", "--help"],
-            ["fast-agent", "go", "--pack", "alpha", "--help"],
-        ),
-        (
-            ["fast-agent", "--environment", "hf-gpu", "--help"],
-            ["fast-agent", "go", "--environment", "hf-gpu", "--help"],
-        ),
-        (
-            ["fast-agent", "-E", "hf-gpu", "--help"],
-            ["fast-agent", "go", "-E", "hf-gpu", "--help"],
-        ),
-        (
-            ["fast-agent", "--no-shell", "--help"],
-            ["fast-agent", "go", "--no-shell", "--help"],
-        ),
-        (
-            ["fast-agent", "--mcp-protocol", "modern", "--help"],
-            ["fast-agent", "go", "--mcp-protocol", "modern", "--help"],
-        ),
-    ],
-)
-def test_root_go_options_auto_route_to_go(
-    argv: list[str],
-    expected: list[str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: list[str] = []
+@pytest.fixture
+def launch(monkeypatch: pytest.MonkeyPatch) -> Launch:
+    requests: list[AgentRunRequest] = []
+    for command in (go, serve, acp):
+        monkeypatch.setattr(command, "run_request", requests.append)
+    monkeypatch.setattr(go, "_maybe_offer_recommended_plugins", lambda *_: None)
+    monkeypatch.setattr(go, "_resolve_request_update_notice", lambda **_: None)
 
-    def capture_app() -> None:
-        captured.extend(sys.argv)
+    def invoke(args: list[str]) -> AgentRunRequest:
+        result = CliRunner().invoke(cli_main.app, args)
+        assert result.exit_code == 0, (result.output, result.exception)
+        (request,) = requests
+        return request
 
-    monkeypatch.setattr(sys, "argv", argv)
-    monkeypatch.setattr(cli_main, "app", capture_app)
-
-    cli_main.main()
-
-    assert captured == expected
+    return invoke
 
 
 @pytest.mark.parametrize(
-    ("argv", "expected"),
+    "args",
     [
-        (
-            ["fast-agent", "--model"],
-            ["fast-agent", "go", "--model", "__picker__"],
-        ),
-        (
-            ["fast-agent", "--model", "--home", "cards"],
-            ["fast-agent", "go", "--model", "__picker__", "--home", "cards"],
-        ),
-        (
-            ["fast-agent", "go", "--model"],
-            ["fast-agent", "go", "--model", "__picker__"],
-        ),
-        (
-            ["fast-agent", "go", "--model="],
-            ["fast-agent", "go", "--model", "__picker__"],
-        ),
-        (
-            ["fast-agent", "go", "--models", "-x"],
-            ["fast-agent", "go", "--models", "__picker__", "-x"],
-        ),
-        (
-            ["fast-agent", "serve", "--model"],
-            ["fast-agent", "serve", "--model"],
-        ),
+        ["--quiet", "--timeout", "30", "-m", "serve"],
+        ["-t", "30", "-mserve", "-q"],
+        ["-q", "go", "-t30", "--message=serve"],
+        ["-m", "serve", "--timeout=30", "-q"],
+        ["go", "-qm", "serve", "--timeout", "30"],
     ],
 )
-def test_bare_model_flag_adds_picker_sentinel_only_for_go(
-    argv: list[str],
-    expected: list[str],
-    monkeypatch: pytest.MonkeyPatch,
+def test_run_options_are_order_independent(launch: Launch, args: list[str]) -> None:
+    request = launch([*args, "--no-home"])
+    assert request.mode == "interactive"
+    assert request.message == "serve"
+    assert request.quiet is True
+    assert request.timeout_seconds == 30
+
+
+def test_short_cluster_routes_the_entire_option_to_go(launch: Launch) -> None:
+    request = launch(["-qx", "-mhi", "--no-home"])
+    assert request.shell_runtime is True
+    assert request.quiet is True
+    assert request.message == "hi"
+
+
+@pytest.mark.parametrize("args", [["--isolated", "-m", "hi"], ["-mhi", "--isolated"]])
+def test_isolated_routes_to_one_shot(launch: Launch, args: list[str]) -> None:
+    request = launch(args)
+    assert request.isolated is True
+    assert request.message == "hi"
+
+
+@pytest.mark.parametrize("option", ["--home", "--workspace"])
+def test_session_selector_alone_starts_go(
+    launch: Launch, option: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    captured: list[str] = []
-
-    def capture_app() -> None:
-        captured.extend(sys.argv)
-
-    monkeypatch.setattr(sys, "argv", argv)
-    monkeypatch.setattr(cli_main, "app", capture_app)
-
-    cli_main.main()
-
-    assert captured == expected
+    (tmp_path / "demo").mkdir()
+    monkeypatch.chdir(tmp_path)
+    request = launch([option, "demo", "--no-update-check"])
+    assert request.is_repl
+    assert (request.home if option == "--home" else request.workspace) == tmp_path / "demo"
 
 
-@pytest.mark.parametrize("command", [[], ["go"]])
-def test_bare_model_sets_force_model_picker_on_request(command, monkeypatch) -> None:
-    run = Mock()
-    monkeypatch.setattr("fast_agent.cli.commands.go.run_request", run)
-    monkeypatch.setattr(sys, "argv", ["fast-agent", *command, "--model", "--no-home"])
-    with pytest.raises(SystemExit) as exit_info:
-        cli_main.main()
-    assert exit_info.value.code == 0
-    run.assert_called_once()
-    request = run.call_args.args[0]
+@pytest.mark.parametrize("args", [["--home", "demo", "--version"], ["--version", "--home=demo"]])
+def test_version_keeps_root_precedence(args: list[str]) -> None:
+    result = CliRunner().invoke(cli_main.app, args)
+    assert result.exit_code == 0, result.output
+    assert "fast-agent-mcp v" in strip_ansi(result.output)
+
+
+@pytest.mark.parametrize(
+    ("args", "usage"),
+    [
+        (["-h"], "fast-agent [OPTIONS]"),
+        (["--home", "serve", "--help"], "fast-agent [OPTIONS]"),
+        (["--home=demo", "cards", "-h"], "fast-agent cards [OPTIONS]"),
+        (["--home", "demo", "demo", "--help"], "fast-agent demo [OPTIONS]"),
+        (["--", "demo", "--help"], "fast-agent demo [OPTIONS]"),
+        (["--pack", "alpha", "--help"], "fast-agent go [OPTIONS]"),
+        (["--no-shell", "-h"], "fast-agent go [OPTIONS]"),
+        (["-E", "hf-gpu", "--help"], "fast-agent go [OPTIONS]"),
+        (["--model-url", "http://localhost:8000", "-h"], "fast-agent go [OPTIONS]"),
+        (["--model-auth", "token", "-h"], "fast-agent go [OPTIONS]"),
+        (["--model-api-key-env", "KEY", "-h"], "fast-agent go [OPTIONS]"),
+        (["--serve", "-h"], "fast-agent serve [OPTIONS]"),
+    ],
+)
+def test_help_targets_selected_command(args: list[str], usage: str) -> None:
+    result = CliRunner().invoke(cli_main.app, args, prog_name="fast-agent")
+    assert result.exit_code == 0, result.output
+    assert usage in strip_ansi(result.output)
+
+
+@pytest.mark.parametrize(
+    ("args", "error"),
+    [
+        (["--home"], "requires an argument"),
+        (["--home", "demo", "--no-home"], "Cannot combine --no-home with --home"),
+        (["--unknown", "-m", "hello"], "No such option: --unknown"),
+        (["serv"], "Did you mean 'serve'"),
+        (["go", "--modle", "example"], "No such option: --modle"),
+        (["serve", "--model"], "requires an argument"),
+        (["acp", "--resume"], "requires an argument"),
+        (["go", "--", "-xx"], "No such command"),
+    ],
+)
+def test_invalid_input_is_reported_by_typer(args: list[str], error: str) -> None:
+    result = CliRunner().invoke(cli_main.app, args)
+    assert result.exit_code == 2, result.output
+    assert error in strip_ansi(result.output)
+
+
+@pytest.mark.parametrize(
+    "args", [["--model"], ["go", "--model="], ["--models", "-x"], ["go", "--model"]]
+)
+def test_bare_model_opens_picker(launch: Launch, args: list[str]) -> None:
+    request = launch([*args, "--no-home"])
     assert request.model is None
     assert request.force_model_picker is True
 
@@ -169,118 +151,64 @@ def test_bare_model_sets_force_model_picker_on_request(command, monkeypatch) -> 
 def test_bare_model_rejects_incompatible_go_options(extra_args: list[str]) -> None:
     result = CliRunner().invoke(cli_main.app, ["go", "--model", *extra_args])
     assert result.exit_code == 2
+    assert "--model without a value" in strip_ansi(result.output)
 
 
-def test_resume_sentinel_is_not_added_for_batch(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("args", "resume"),
+    [
+        (["--resume"], None),
+        (["go", "--resume=", "-x"], None),
+        (["--resume", "latest"], None),
+        (["--resume", "serve"], "serve"),
+    ],
+)
+def test_resume_resolves_latest_and_named_sessions(
+    launch: Launch, args: list[str], resume: str | None
 ) -> None:
-    captured: list[str] = []
-
-    def capture_app() -> None:
-        captured.extend(sys.argv)
-
-    monkeypatch.setattr(sys, "argv", ["fast-agent", "batch", "run", "--resume"])
-    monkeypatch.setattr(cli_main, "app", capture_app)
-
-    cli_main.main()
-
-    assert captured == ["fast-agent", "batch", "run", "--resume"]
+    request = launch(args)
+    assert request.resume is not None
+    assert resume_session_id(request) == resume
 
 
-def test_resume_sentinel_is_added_for_go(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("args", "transport"),
+    [
+        (["--serve", "mcp"], "http"),
+        (["--serve=stdio"], "stdio"),
+        (["--serve", "acp"], "acp"),
+        (["serve", "a2a"], "a2a"),
+        (["acp"], "acp"),
+    ],
+)
+def test_server_aliases_and_agent_shorthand(
+    launch: Launch, args: list[str], transport: str
 ) -> None:
-    captured: list[str] = []
-
-    def capture_app() -> None:
-        captured.extend(sys.argv)
-
-    monkeypatch.setattr(sys, "argv", ["fast-agent", "go", "--resume"])
-    monkeypatch.setattr(cli_main, "app", capture_app)
-
-    cli_main.main()
-
-    assert captured == ["fast-agent", "go", "--resume", "__latest__"]
+    request = launch(["--home", "demo", *args, "-xx", "--image-gen=xai"])
+    assert request.mode == "serve"
+    assert request.transport == transport
+    assert request.shell_runtime is True
+    assert request.subagents is True
+    assert request.image_gen is True
+    assert request.image_gen_model == "xai"
 
 
-def test_root_resume_auto_routes_to_go_and_adds_sentinel(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: list[str] = []
-
-    def capture_app() -> None:
-        captured.extend(sys.argv)
-
-    monkeypatch.setattr(sys, "argv", ["fast-agent", "--resume"])
-    monkeypatch.setattr(cli_main, "app", capture_app)
-
-    cli_main.main()
-
-    assert captured == ["fast-agent", "go", "--resume", "__latest__"]
+def test_serve_option_value_does_not_enable_tools(launch: Launch) -> None:
+    request = launch(["--serve=stdio", "--name", "-xx", "--no-home"])
+    assert request.name == "-xx"
+    assert request.shell_runtime is False
+    assert request.subagents is None
 
 
-def test_root_xx_expands_shell_and_subagents_then_routes_to_go(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: list[str] = []
-
-    def capture_app() -> None:
-        captured.extend(sys.argv)
-
-    monkeypatch.setattr(sys, "argv", ["fast-agent", "-xx", "--help"])
-    monkeypatch.setattr(cli_main, "app", capture_app)
-
-    cli_main.main()
-
-    assert captured == ["fast-agent", "go", "--shell", "--subagents", "--help"]
-
-
-def test_root_serve_mcp_routes_to_serve_command(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: list[str] = []
-
-    def capture_app() -> None:
-        captured.extend(sys.argv)
-
-    monkeypatch.setattr(sys, "argv", ["fast-agent", "--serve", "mcp", "--model", "haiku"])
-    monkeypatch.setattr(cli_main, "app", capture_app)
-
-    cli_main.main()
-
-    assert captured == ["fast-agent", "serve", "--model", "haiku"]
-
-
-def test_root_serve_transport_routes_to_serve_command(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: list[str] = []
-
-    def capture_app() -> None:
-        captured.extend(sys.argv)
-
-    monkeypatch.setattr(sys, "argv", ["fast-agent", "--home", "demo", "--serve=stdio"])
-    monkeypatch.setattr(cli_main, "app", capture_app)
-
-    cli_main.main()
-
-    assert captured == ["fast-agent", "--home", "demo", "serve", "--transport", "stdio"]
-
-
-def test_demo_subcommand_still_detected_after_env_option_value(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: list[str] = []
-
-    def capture_app() -> None:
-        captured.extend(sys.argv)
-
-    monkeypatch.setattr(sys, "argv", ["fast-agent", "--home", "demo", "demo", "--help"])
-    monkeypatch.setattr(cli_main, "app", capture_app)
-
-    cli_main.main()
-
-    assert captured == ["fast-agent", "--home", "demo", "demo", "--help"]
+@pytest.mark.parametrize(
+    ("args", "model"), [(["-xx", "--image-gen="], None), (["--image-gen=xai", "-xx"], "xai")]
+)
+def test_implicit_go_shorthand(launch: Launch, args: list[str], model: str | None) -> None:
+    request = launch([*args, "--no-home"])
+    assert request.shell_runtime is True
+    assert request.subagents is True
+    assert request.image_gen is True
+    assert request.image_gen_model == model
 
 
 def test_main_converts_keyboard_interrupt_to_clean_exit(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -294,19 +222,18 @@ def test_main_converts_keyboard_interrupt_to_clean_exit(monkeypatch: pytest.Monk
 
 @pytest.mark.parametrize("command", [[], ["go"]])
 @pytest.mark.parametrize(
-    ("flag_order", "expect_picker", "expect_resume"),
+    ("flag_order", "expect_picker"),
     [
-        (["--atif2-exclude-tool-errors", "--model"], True, None),
-        (["--model", "--atif2-exclude-tool-errors"], True, None),
-        (["--atif2-exclude-tool-errors", "--resume"], False, cli_constants.RESUME_LATEST_SENTINEL),
-        (["--resume", "--atif2-exclude-tool-errors"], False, cli_constants.RESUME_LATEST_SENTINEL),
+        (["--atif2-exclude-tool-errors", "--model"], True),
+        (["--model", "--atif2-exclude-tool-errors"], True),
+        (["--atif2-exclude-tool-errors", "--resume"], False),
+        (["--resume", "--atif2-exclude-tool-errors"], False),
     ],
 )
 def test_cli_main_preserves_bare_model_and_resume_with_atif2_flag_across_orders(
     command: list[str],
     flag_order: list[str],
     expect_picker: bool,
-    expect_resume: str | None,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -329,33 +256,8 @@ def test_cli_main_preserves_bare_model_and_resume_with_atif2_flag_across_orders(
     assert request.atif2_output == trace_path.resolve()
     assert request.atif2_exclude_tool_errors is True
     assert request.force_model_picker is expect_picker
-    assert request.resume == expect_resume
-
-
-def test_cli_option_arity_matches_typer_commands() -> None:
-    from fast_agent.cli.commands.acp import app as acp_app
-    from fast_agent.cli.commands.go import app as go_app
-    from fast_agent.cli.commands.serve import app as serve_app
-
-    for label, typer_app in (
-        ("root", cli_main.app),
-        ("go", go_app),
-        ("serve", serve_app),
-        ("acp", acp_app),
-    ):
-        cmd = typer.main.get_command(typer_app)
-        for param in cmd.params:
-            if not isinstance(param, TyperOption):
-                continue
-            for opt in (*param.opts, *param.secondary_opts):
-                if param.is_flag:
-                    expected = (1, 1)
-                elif opt in cli_constants.LONG_OPTIONS_WITH_OPTIONAL_VALUES:
-                    expected = (2, 1)
-                else:
-                    expected = (2, 2)
-                actual = (
-                    cli_constants.option_value_step([opt, "value"], 0),
-                    cli_constants.option_value_step([opt, "--other"], 0),
-                )
-                assert actual == expected, f"{label} {opt!r} arity mismatch: {actual} != {expected}"
+    if expect_picker:
+        assert request.resume is None
+    else:
+        assert request.resume is not None
+        assert resume_session_id(request) is None

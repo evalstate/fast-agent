@@ -2,10 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from fast_agent.llm.structured_schema import (
-    load_pydantic_model,
-    resolve_local_ref,
-)
+from fast_agent.llm.structured_schema import load_pydantic_model
 
 
 def _write_schema_module(tmp_path: Path) -> None:
@@ -36,11 +33,3 @@ def test_load_pydantic_model_rejects_empty_class_path_segment(
 
     with pytest.raises(ValueError, match="Could not resolve schema model"):
         load_pydantic_model("schema_models:Answer..Nested")
-
-
-def test_resolve_local_ref_handles_escaped_keys_and_missing_paths() -> None:
-    root = {"$defs": {"path/with~tilde": {"type": "string"}, "nullable": None}}
-
-    assert resolve_local_ref(root, "#/$defs/path~1with~0tilde") == {"type": "string"}
-    assert resolve_local_ref(root, "#/$defs/nullable") is None
-    assert resolve_local_ref(root, "#/$defs/missing") is None

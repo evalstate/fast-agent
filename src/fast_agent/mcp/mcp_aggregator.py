@@ -1526,14 +1526,6 @@ class MCPAggregator(ContextDependent):
                 observed_invalidation=observed_invalidation,
             )
 
-    async def _fetch_server_tools(
-        self,
-        server_name: str,
-        *,
-        cache_mode: CacheMode = "use",
-    ) -> list[Tool]:
-        return (await self._fetch_server_tools_snapshot(server_name, cache_mode=cache_mode)).tools
-
     async def _fetch_server_prompts(
         self,
         server_name: str,

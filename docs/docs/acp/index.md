@@ -167,7 +167,7 @@ Tool calls in ACP mode prompt for permission by default. You will see options fo
 
 - Disable prompts entirely with `fast-agent-acp --no-permissions` (all tools are allowed).
 - Persistent “Always” decisions are stored in the fast-agent home (default `.fast-agent/auths.md`) so you can audit or edit them later. The file is only created when you choose an “Always” option.
-- “Once” decisions are remembered only for the current session and are not written to disk. Removing the permissions file clears any saved Always rules. Use `fast-agent --home <path>` or `home` in the config file to relocate the home.
+- “Once” decisions are remembered only for the current session and are not written to disk. Removing the permissions file clears any saved Always rules. Use `fast-agent-acp --home <path>` or `home` in the config file to relocate the home.
 
 ### `--no-home` in ACP mode
 

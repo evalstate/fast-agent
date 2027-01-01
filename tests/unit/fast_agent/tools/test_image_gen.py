@@ -13,7 +13,6 @@ import typer
 from mcp_types import ImageContent, TextContent
 from PIL import Image
 
-from fast_agent.cli.constants import normalize_convenience_flag_args
 from fast_agent.cli.runtime.request_builders import validate_image_gen_conflicts
 from fast_agent.config import ImageGenSettings, Settings
 from fast_agent.core.agent_card_loader import load_agent_cards
@@ -328,15 +327,7 @@ async def test_svg_inline_and_validation_errors(
     assert "JPEG" in err_res.content[0].text
 
 
-def test_cli_flag_normalization_conflicts_and_agent_card(tmp_path: Path) -> None:
-    args = ["--model", "sonnet", "--image-gen=xai.grok-imagine-image-2.0"]
-    normalize_convenience_flag_args(args)
-    assert args == ["--model", "sonnet", "--image-gen-model", "xai.grok-imagine-image-2.0"]
-
-    args_empty = ["--image-gen="]
-    normalize_convenience_flag_args(args_empty)
-    assert args_empty == ["--image-gen"]
-
+def test_image_gen_conflicts_and_agent_card(tmp_path: Path) -> None:
     with pytest.raises(
         typer.BadParameter, match="Cannot combine --image-gen-model with --no-image-gen"
     ):

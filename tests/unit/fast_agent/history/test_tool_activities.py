@@ -9,9 +9,7 @@ from fast_agent.constants import (
     FAST_AGENT_PTC_CALLS,
 )
 from fast_agent.history.tool_activities import (
-    message_tool_call_count,
     message_tool_counts,
-    message_tool_error_count,
     remote_tool_activities,
     tool_activities_for_message,
     tool_invocation_counts,
@@ -107,8 +105,7 @@ def test_remote_tool_activities_prefer_raw_assistant_order() -> None:
     assert events[0].arguments == {"message": "top models"}
     assert events[1].result is not None
     assert get_text(events[1].result.content[0]) == '{"ok":true}'
-    assert message_tool_call_count(message) == 1
-    assert message_tool_error_count(message) == 0
+    assert message_tool_counts(message) == (1, 0)
 
 
 def test_remote_tool_activities_fallback_to_server_tool_channel() -> None:
@@ -136,8 +133,7 @@ def test_remote_tool_activities_fallback_to_server_tool_channel() -> None:
         "huggingface_mcp/hf_whoami",
     ]
     assert events[1].is_error is True
-    assert message_tool_call_count(message) == 1
-    assert message_tool_error_count(message) == 1
+    assert message_tool_counts(message) == (1, 1)
 
 
 def test_tool_activities_include_standard_tool_calls_and_results() -> None:

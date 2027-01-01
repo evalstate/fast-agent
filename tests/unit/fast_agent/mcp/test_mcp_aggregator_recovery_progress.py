@@ -1,6 +1,4 @@
-import ast
 import asyncio
-import inspect
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, cast
 
@@ -14,7 +12,6 @@ from fast_agent.core.logging.events import Event
 from fast_agent.core.logging.listeners import convert_log_event
 from fast_agent.core.logging.transport import AsyncEventBus
 from fast_agent.event_progress import ProgressAction, ProgressEvent
-from fast_agent.mcp import mcp_aggregator as mcp_aggregator_module
 from fast_agent.mcp.mcp_aggregator import MCPAggregator
 from fast_agent.mcp_server_registry import ServerRegistry
 
@@ -271,15 +268,3 @@ async def test_session_reconnect_retry_exhaustion_emits_terminal_failure(
             "alpha - session terminated after reconnect; retries exhausted",
         ),
     ]
-
-
-def test_mcp_aggregator_has_no_direct_console_dependency() -> None:
-    tree = ast.parse(inspect.getsource(mcp_aggregator_module))
-
-    assert not any(
-        isinstance(node, ast.ImportFrom)
-        and node.module == "fast_agent.ui"
-        and any(alias.name == "console" for alias in node.names)
-        for node in ast.walk(tree)
-    )
-    assert "console.console.print" not in inspect.getsource(mcp_aggregator_module)

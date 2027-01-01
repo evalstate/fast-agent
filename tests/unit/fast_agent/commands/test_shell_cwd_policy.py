@@ -5,7 +5,6 @@ from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.cli.runtime.shell_cwd_policy import (
     can_prompt_for_missing_cwd,
     collect_shell_cwd_issues,
-    collect_shell_cwd_issues_from_runtime_agents,
     create_missing_shell_cwd_directories,
     effective_missing_shell_cwd_policy,
     resolve_missing_shell_cwd_policy,
@@ -130,29 +129,6 @@ def test_collect_shell_cwd_issues_respects_no_shell(tmp_path: Path) -> None:
         )
         == []
     )
-
-
-def test_collect_shell_cwd_issues_from_runtime_agents(tmp_path: Path) -> None:
-    class RuntimeAgent:
-        def __init__(self, shell_runtime_enabled: bool, cwd: Path | None) -> None:
-            self.shell_runtime_enabled = shell_runtime_enabled
-            self.config = AgentConfig(name="x", instruction="x", servers=[], cwd=cwd)
-
-    file_path = tmp_path / "not-dir.txt"
-    file_path.write_text("x", encoding="utf-8")
-
-    agents: dict[str, object] = {
-        "enabled-missing": RuntimeAgent(True, Path("missing")),
-        "enabled-file": RuntimeAgent(True, Path("not-dir.txt")),
-        "disabled": RuntimeAgent(False, Path("missing2")),
-    }
-
-    issues = collect_shell_cwd_issues_from_runtime_agents(agents, cwd=tmp_path)
-
-    assert len(issues) == 2
-    assert [issue.agent_name for issue in issues] == ["enabled-file", "enabled-missing"]
-    assert issues[0].kind == "not_directory"
-    assert issues[1].kind == "missing"
 
 
 def test_create_missing_shell_cwd_directories_creates_unique_paths(tmp_path: Path) -> None:

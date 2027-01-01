@@ -1,6 +1,7 @@
+import pytest
+
 from fast_agent.utils.reasoning_chunk_join import (
     ReasoningTextAccumulator,
-    join_reasoning_segments,
     join_reasoning_summary_parts,
     normalize_reasoning_delta,
 )
@@ -26,24 +27,23 @@ def test_normalize_reasoning_delta_inserts_space_after_sentence_break() -> None:
     )
 
 
-def test_normalize_reasoning_delta_inserts_space_before_single_word_sentence_start() -> None:
-    assert join_reasoning_segments(["done.", "Next"]) == "done. Next"
-
-
-def test_normalize_reasoning_delta_inserts_space_before_markdown_after_sentence_break() -> None:
-    assert join_reasoning_segments(["done.", "`next` step"]) == "done. `next` step"
-
-
-def test_normalize_reasoning_delta_inserts_space_before_markdown_list_after_sentence_break() -> (
-    None
-):
-    assert join_reasoning_segments(["done.", "- next step"]) == "done. - next step"
-
-
-def test_normalize_reasoning_delta_inserts_space_before_markdown_heading_after_sentence_break() -> (
-    None
-):
-    assert join_reasoning_segments(["done.", "# Next step"]) == "done. # Next step"
+@pytest.mark.parametrize(
+    ("parts", "expected"),
+    [
+        (["done.", "Next"], "done. Next"),
+        (["done.", "`next` step"], "done. `next` step"),
+        (["done.", "- next step"], "done. - next step"),
+        (["done.", "# Next step"], "done. # Next step"),
+    ],
+)
+def test_reasoning_text_accumulator_inserts_space_after_sentence_break_variants(
+    parts: list[str],
+    expected: str,
+) -> None:
+    accumulator = ReasoningTextAccumulator(normalizer=normalize_reasoning_delta)
+    for part in parts:
+        accumulator.append(part)
+    assert accumulator.text() == expected
 
 
 def test_normalize_reasoning_delta_preserves_contractions() -> None:
@@ -133,21 +133,19 @@ def test_reasoning_text_accumulator_defaults_to_identity_join() -> None:
     assert accumulator.parts() == ["thinking", " harder"]
 
 
-def test_join_reasoning_segments_preserves_heading_paragraph_breaks() -> None:
-    assert join_reasoning_segments(
-        [
-            (
-                "**Deciding on naming and implementation**\n\n"
-                "I think I should prepare an implementation checklist, "
-                "needing just one or two from them."
-            ),
-            (
-                "**Identifying key decisions**\n\n"
-                "I think I should emphasize that there are really only "
-                "three decisions to make."
-            ),
-        ]
-    ) == (
+def test_reasoning_text_accumulator_preserves_heading_paragraph_breaks() -> None:
+    accumulator = ReasoningTextAccumulator(normalizer=normalize_reasoning_delta)
+    accumulator.append(
+        "**Deciding on naming and implementation**\n\n"
+        "I think I should prepare an implementation checklist, "
+        "needing just one or two from them."
+    )
+    accumulator.append(
+        "**Identifying key decisions**\n\n"
+        "I think I should emphasize that there are really only "
+        "three decisions to make."
+    )
+    assert accumulator.text() == (
         "**Deciding on naming and implementation**\n\n"
         "I think I should prepare an implementation checklist, "
         "needing just one or two from them.\n\n"

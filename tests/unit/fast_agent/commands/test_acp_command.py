@@ -163,7 +163,7 @@ def test_acp_entrypoint_formats_usage_errors_without_changing_root_exit_code(
         acp_command.main()
 
     assert exc_info.value.code == 1
-    assert "No such command" in capsys.readouterr().err
+    assert "No such option" in capsys.readouterr().err
     result = CliRunner().invoke(root_app, ["--unknown-option"])
     assert result.exit_code == 2
     assert "No such option" in result.output
@@ -184,7 +184,7 @@ def test_acp_entrypoint_falls_back_when_rich_error_rendering_fails(
         acp_command.main()
 
     assert exc_info.value.code == 1
-    assert "Error: No such command" in capsys.readouterr().err
+    assert "Error: No such option" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

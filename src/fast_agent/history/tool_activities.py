@@ -256,10 +256,6 @@ def message_tool_call_count(message: PromptMessageExtended) -> int:
     return message_tool_counts(message)[0]
 
 
-def message_tool_error_count(message: PromptMessageExtended) -> int:
-    return message_tool_counts(message)[1]
-
-
 def display_remote_tool_activities(
     display: Any,
     message: "PromptMessageExtended",

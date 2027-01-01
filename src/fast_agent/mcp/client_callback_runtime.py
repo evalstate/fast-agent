@@ -311,12 +311,6 @@ class MCPClientCallbackRuntime:
         self._pending_url_elicitations = []
         return items
 
-    def consume_pending_url_elicitations(self) -> list[URLElicitationDisplayItem]:
-        """Return and clear URL elicitations received during the active request."""
-        items = self._pending_url_elicitations
-        self._pending_url_elicitations = []
-        return items
-
     async def _handle_message(self, message: object) -> None:
         if isinstance(message, ProgressNotification) and self.transport_notification_handler:
             self.transport_notification_handler("notifications/progress")

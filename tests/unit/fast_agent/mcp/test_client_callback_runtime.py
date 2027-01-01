@@ -166,15 +166,17 @@ async def test_runtime_forms_callback_queues_url_elicitation() -> None:
 
     assert runtime.elicitation_callback is not None
     request_context: Any = None
-    result = await runtime.elicitation_callback(request_context, params)
+    with runtime.url_elicitation_scope() as scope:
+        result = await runtime.elicitation_callback(request_context, params)
 
-    assert isinstance(result, ElicitResult)
-    assert result.action == "accept"
-    queued = runtime.consume_pending_url_elicitations()
-    assert len(queued) == 1
-    assert queued[0].message == "Authenticate to continue"
-    assert queued[0].url == "https://example.com/auth"
-    assert queued[0].elicitation_id == "url-1"
+        assert isinstance(result, ElicitResult)
+        assert result.action == "accept"
+        queued = runtime.consume_url_elicitations(scope)
+        assert len(queued) == 1
+        assert queued[0].message == "Authenticate to continue"
+        assert queued[0].url == "https://example.com/auth"
+        assert queued[0].elicitation_id == "url-1"
+        assert runtime.consume_url_elicitations(scope) == []
 
 
 @pytest.mark.asyncio

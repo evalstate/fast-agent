@@ -234,8 +234,9 @@ async def test_fetch_server_tools_optimistic_fallback_when_capability_missing() 
         context=context,
     )
 
-    tools = await aggregator._fetch_server_tools("alpha")
-    assert [tool.name for tool in tools] == ["echo"]
+    snapshot = await aggregator._fetch_server_tools_snapshot("alpha")
+    assert [tool.name for tool in snapshot.tools] == ["echo"]
+    assert snapshot.is_partial is False
 
 
 @pytest.mark.asyncio
